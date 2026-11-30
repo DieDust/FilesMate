@@ -1,8 +1,8 @@
 # FilesMate
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-FilesMate 是面向 Windows 11 的开源文件管理器，使用 Rust 编写，以 GPUI 实现 GPU 加速界面。支持标签页、分屏浏览、NTFS 文件名索引、文档正文搜索和快速预览。
+FilesMate 是面向 Windows 11 x64 的开源文件管理器，提供 Windows 文件资源管理器之外的选择。使用 Rust 编写，以 GPUI 实现 GPU 加速界面。支持标签页、双窗格分屏、文件树、NTFS 文件名索引、文档正文搜索、快速预览和批量重命名。
 
 ## 内置皮肤
 
@@ -47,9 +47,9 @@ FilesMate 是面向 Windows 11 的开源文件管理器，使用 Rust 编写，�
 
 ## 下载与构建
 
-Rust 预览版面向 **Windows 11 x64**。
+适用于 **Windows 11 x64**。
 
-[GitHub 预发布](https://github.com/DieDust/FilesMate/releases/tag/v0.1.0-test-beta.20261130.polish236) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261130.polish236.zh-CN.md)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261130.polish236.zh-CN.md)
 
 ## 致谢
 

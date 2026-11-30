@@ -1,0 +1,4 @@
+# Keep third-party source separate from the project's language statistics.
+/vendor/** linguist-vendored
+/components/lertaro/Core/** linguist-vendored
+/components/lertaro/PluginSdk/** linguist-vendored

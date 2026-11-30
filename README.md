@@ -1,8 +1,8 @@
 # FilesMate
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
-FilesMate is an open-source file manager for Windows 11, written in Rust with a GPU-accelerated GPUI interface. Browse in tabs and split panes, find indexed filenames on NTFS, search inside documents, and preview files as you work.
+FilesMate is an open-source file manager for Windows 11 x64 and an alternative to Windows File Explorer. Built in Rust with GPU-accelerated GPUI, it supports tabs, dual-pane browsing, and an expandable folder tree. Find files with the NTFS filename index, search inside supported documents, or use Quick Preview and batch rename.
 
 ## Skins
 
@@ -47,9 +47,9 @@ FilesMate is an open-source file manager for Windows 11, written in Rust with a 
 
 ## Download and build
 
-The Rust preview targets **Windows 11 x64**.
+FilesMate runs on **Windows 11 x64**.
 
-[GitHub pre-release](https://github.com/DieDust/FilesMate/releases/tag/v0.1.0-test-beta.20261130.polish236) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261130.polish236.md)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261130.polish236.md)
 
 ## Credits
 
