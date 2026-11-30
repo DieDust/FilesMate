@@ -16,6 +16,11 @@ jobs:
       - name: Build and test the Rust desktop
         shell: pwsh
         run: |
+          # Index fixtures require physical paths rather than the runner profile's 8.3 alias.
+          $testTemp = Join-Path $env:RUNNER_TEMP 'filesmate-tests'
+          New-Item -ItemType Directory -Path $testTemp -Force | Out-Null
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$installation) { throw 'Visual Studio C++ tools are required' }
