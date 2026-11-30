@@ -8,7 +8,7 @@ serde.workspace = true
 serde_json.workspace = true
 fm-contracts.workspace = true
 windows.workspace = true
-windows-core = "=0.61.2"
+windows-core = "=0.62.2"
 accesskit.workspace = true
 accesskit_windows.workspace = true
 
