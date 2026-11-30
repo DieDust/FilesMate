@@ -3,4 +3,20 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      rust-security:
+        applies-to: security-updates
+        patterns: ['*']
+      windows-sdk:
+        patterns: ['windows', 'windows-core']
+      rust-patches:
+        update-types: ['patch']
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      workflows:
+        patterns: ['*']
