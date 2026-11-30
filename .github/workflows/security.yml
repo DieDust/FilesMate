@@ -53,6 +53,9 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal --component rust-src --no-self-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           'RUSTUP_TOOLCHAIN=1.96.0' >> $env:GITHUB_ENV
+          # Extract with the same desktop features enabled by the release workflow.
+          'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_FEATURES=default,filesmate-rust/native-search-default,filesmate-rust/experimental-compact-hot-display,filesmate-rust/c-folder-cover-v4' >> $env:GITHUB_ENV
+          'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES=-test' >> $env:GITHUB_ENV
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: ${{ matrix.language }}
@@ -60,6 +63,7 @@ jobs:
           config: |
             paths-ignore:
               - 'vendor/**'
+              - 'crates/desktop/src/host_search_page/tests/**'
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:${{ matrix.language }}
