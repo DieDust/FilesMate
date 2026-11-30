@@ -1,0 +1,14 @@
+{
+  "source_release": "v0.1.0-test-beta.20261130.polish236",
+  "files": {
+    "filesmate-mf-waveform-worker.exe": "d80ec01b6c52a5771e7000f71d9a8838ba80f98e1a006889a6c7aef2e42b7387",
+    "filesmate-office-preview-x64.exe": "cd5198ec8960dd66d71156751f113cc8c67157f01802e78df25c0b46eb05008b",
+    "filesmate-office-preview-x86.exe": "a32ff1b71f3e92801a400628dfdee7961475ec1d0e2a9563365e08040c3ab147"
+  },
+  "pdfium": {
+    "version": "157.0.8100.0",
+    "url": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8100/pdfium-win-x64.tgz",
+    "archive_sha256": "51621bcc1d9be9ea448f4b84b0516862b928e3968d3fca899af1a6d6e2848d6d",
+    "dll_sha256": "ae913f407e8d3f5cdbf08a9869564d647b13e132e01eb376c0a5a33b7a227a45"
+  }
+}

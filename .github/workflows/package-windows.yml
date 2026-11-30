@@ -1,0 +1,155 @@
+name: Package Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing FilesMate release tag
+        required: true
+        type: string
+      attach_to_release:
+        description: Attach the verified installer to the existing GitHub Release
+        default: false
+        type: boolean
+  push:
+    tags: ['v*-test-beta.*.polish*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: '1.96.0'
+    steps:
+      - name: Validate the requested release tag
+        id: version
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+-test-beta\.[0-9]{8}\.polish[0-9]+$') {
+            throw 'Select a FilesMate tag supported by the installer version format.'
+          }
+          "tag=$env:TAG" >> $env:GITHUB_OUTPUT
+          "FILESMATE_RELEASE_VERSION=$($env:TAG.Substring(1))" >> $env:GITHUB_ENV
+      - name: Check out the packaging recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: packaging
+      - name: Check out the release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          persist-credentials: false
+          path: release-source
+      - name: Record the source commit
+        id: source
+        shell: pwsh
+        run: |
+          $sourceCommit = git -C release-source rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "commit=$sourceCommit" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Set up the compiler and NSIS
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --disable-pip-version-check psutil==7.2.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install nsis --version=3.13 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile the tag for Windows x64
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$install) { throw 'The Microsoft C++ compiler and Windows SDK are required.' }
+          $devcmd = Join-Path $install 'Common7\Tools\VsDevCmd.bat'
+          $vcRuntime = Get-ChildItem -LiteralPath (Join-Path $install 'VC\Redist\MSVC') -Recurse -File -Filter vcruntime140.dll |
+            Where-Object FullName -like '*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$vcRuntime) { throw 'The Visual Studio x64 redistributable is missing.' }
+          "VC_RUNTIME=$($vcRuntime.FullName)" >> $env:GITHUB_ENV
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'filesmate-target'
+          "CARGO_TARGET_DIR=$($env:CARGO_TARGET_DIR)" >> $env:GITHUB_ENV
+          $build = Join-Path $env:RUNNER_TEMP 'filesmate-build.cmd'
+          @"
+          @echo off
+          call "$devcmd" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p filesmate-rust --bin filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4
+          if errorlevel 1 exit /b 1
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p fm-index -p fm-platform-windows --bin filesmate-index-worker --bin fm-shell-menu-host
+          "@ | Set-Content -LiteralPath $build -Encoding ascii
+          & cmd.exe /d /c $build
+          exit $LASTEXITCODE
+      - name: Verify the staged application and create the installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          $application = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
+          $stage = Join-Path $env:RUNNER_TEMP 'filesmate-stage'
+          python packaging/installer/build/Build-Release.py --source release-source --cargo-output $application --vc-runtime $env:VC_RUNTIME --makensis $compiler --stage $stage --out installer-out --version $env:FILESMATE_RELEASE_VERSION
+          exit $LASTEXITCODE
+      - name: Install in the disposable runner and verify the installed payload
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -LiteralPath installer-out -Filter '*-Setup-x64.exe' -File
+          if (@($installer).Count -ne 1) { throw 'Expected exactly one x64 installer.' }
+          $destination = Join-Path $env:RUNNER_TEMP 'FilesMate-Install-Check'
+          $setup = Start-Process -FilePath $installer.FullName -ArgumentList '/S', "/D=$destination" -PassThru -WindowStyle Hidden
+          if (!$setup.WaitForExit(90000)) { throw 'Installer smoke test timed out.' }
+          if ($setup.ExitCode -ne 0) { throw "Installer smoke test failed with exit code $($setup.ExitCode)." }
+          $manifest = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'filesmate-stage\setup\PackageManifest.json') | ConvertFrom-Json
+          foreach ($file in $manifest.files) {
+            $installed = Get-FileHash -LiteralPath (Join-Path $destination $file.path) -Algorithm SHA256
+            if ($installed.Hash -ine $file.sha256) { throw "Installed file differs from manifest: $($file.path)" }
+          }
+      - name: Store the verified installer and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FilesMate-Windows-x64-${{ steps.version.outputs.tag }}
+          path: installer-out/
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    if: github.event_name == 'workflow_dispatch' && inputs.attach_to_release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: FilesMate-Windows-x64-${{ needs.package.outputs.tag }}
+          path: installer-out
+      - name: Attach to the selected release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.package.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.package.outputs.commit }}
+        shell: bash
+        run: |
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          test "$tag_commit" = "$SOURCE_COMMIT"
+          gh release view "$TAG" --json tagName --jq '.tagName' | grep -Fx "$TAG"
+          cd installer-out
+          sha256sum --check SHA256SUMS.txt
+          gh release upload "$TAG" *-Setup-x64.exe SHA256SUMS.txt

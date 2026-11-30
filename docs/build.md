@@ -9,6 +9,12 @@ cargo build --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust
 
 The executable is written to `target/x86_64-pc-windows-msvc/release/filesmate-rust.exe`. Set `FILESMATE_RELEASE_VERSION` before building to embed a release version in the Windows resources.
 
+## Package an installer on GitHub
+
+Run **Package Windows installer** with an existing release tag from the Actions tab. The workflow compiles the tag, tests filename search on the staged application, builds the NSIS installer, and verifies the installed files on a Windows runner. Download the installer and its checksum from the run's artifacts. Select **Attach the verified installer to the existing GitHub Release** to publish the same verified files there.
+
+[Package Windows installer](https://github.com/DieDust/FilesMate/actions/workflows/package-windows.yml) · [Runtime inputs](../installer/runtime/README.md)
+
 To try the desktop build in a disposable profile, place a text file named `.filesmate-portable` containing `FilesMate portable v1` beside the executable. Launch from that writable folder. Settings and other profile files are written to the adjacent `FilesMateData` directory.
 
 ## Runtime components
