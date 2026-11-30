@@ -1,142 +1,60 @@
-<div align="center">
-  <img src="src/FilesMate.App/Assets/Branding/FilesMate.svg" width="88" alt="FilesMate logo" />
-  <h1>FilesMate</h1>
-  <p>A Windows file manager with tabs, flexible pane layouts, file previews and global search.</p>
-  <p><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
-  <p><a href="https://github.com/DieDust/FilesMate/releases">Download</a> · <a href="#features">Features</a> · <a href="#community">Community</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
-  <p><img src="https://img.shields.io/badge/Windows_11-x64-0078D4" alt="Windows 11 x64" /> <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache 2.0" /> <img src="https://img.shields.io/badge/status-preview-orange" alt="Preview software" /></p>
-</div>
+# FilesMate
 
-![FilesMate 1.1.210 with demonstration files (Chinese interface)](docs/images/workspace-1.1.210.png)
+**English** · [简体中文](README.zh-CN.md)
 
-Browse folders in two or three panes, keep common locations in favorites, and collect files in the shelf before moving them. Preview documents and media as you browse, check names before a batch rename, and use global search after closing the main window.
+FilesMate is an open-source file manager for Windows 11, written in Rust with a GPU-accelerated GPUI interface. Browse in tabs and split panes, find indexed filenames on NTFS, search inside documents, and preview files as you work.
 
-## Download and get started
+## Skins
 
-Choose the [installer (~83 MiB)](https://github.com/DieDust/FilesMate/releases/download/v1.1.210-preview.1/FilesMate-Setup-1.1.210-preview.1-win-x64.exe) or [portable ZIP (~170 MiB)](https://github.com/DieDust/FilesMate/releases/download/v1.1.210-preview.1/FilesMate-Portable-1.1.210-preview.1-win-x64.zip) from [1.1.210-preview.1](https://github.com/DieDust/FilesMate/releases/tag/v1.1.210-preview.1). Both include .NET and WinUI runtimes and require **Windows 11 22H2 (build 22621) or later, x64**. WebView2 Runtime is required for PDF and HTML previews.
+| Mist Blue · Light | Warm Paper · Light |
+| :--- | :--- |
+| <a href="docs/screenshots/en-US/skin-mist-blue-light.png"><img src="docs/screenshots/en-US/skin-mist-blue-light.png" alt="FilesMate in the Mist Blue light skin" width="340"></a> | <a href="docs/screenshots/en-US/skin-warm-paper-light.png"><img src="docs/screenshots/en-US/skin-warm-paper-light.png" alt="FilesMate in the Warm Paper light skin" width="340"></a> |
+| **Mist Blue · Dark** | **Warm Paper · Dark** |
+| <a href="docs/screenshots/en-US/skin-mist-blue-dark.png"><img src="docs/screenshots/en-US/skin-mist-blue-dark.png" alt="FilesMate in the Mist Blue dark skin" width="340"></a> | <a href="docs/screenshots/en-US/skin-warm-paper-dark.png"><img src="docs/screenshots/en-US/skin-warm-paper-dark.png" alt="FilesMate in the Warm Paper dark skin" width="340"></a> |
 
-For the installer, follow the setup guide and configure indexing in **Settings → Search**. Installed copies update through **Settings → About → Check for updates**, using the existing HTTPS server with a signed manifest and installer hash verification.
+… More skins and custom colors in **Settings → Appearance**.
 
-For the portable ZIP, extract it to a writable folder and run **FilesMate.App.exe**. Settings, indexes and temporary data stay in the adjacent **data** folder. To update, close the portable app, replace its program files and keep **data**. Portable copies use manual ZIP updates and skip folder associations and login startup by default.
+## Browse and search
 
-## New in 1.1.210-preview.1
+<table>
+<tr><th colspan="2" align="left">Tabs and split panes</th></tr>
+<tr><td colspan="2"><a href="docs/screenshots/en-US/split-panes.png"><img src="docs/screenshots/en-US/split-panes-wide.png" alt="Two folders open side by side in FilesMate" width="702"></a></td></tr>
+<tr><td colspan="2">Browse two folders side by side and move tabs between windows.</td></tr>
+<tr><th width="340" align="left">Editable address bar</th><th width="340" align="left">Global search</th></tr>
+<tr><td width="340"><a href="docs/screenshots/en-US/address-bar.png"><img src="docs/screenshots/en-US/address-bar.png" alt="The full path selected for editing in the address bar" width="340"></a></td><td width="340"><a href="docs/screenshots/en-US/global-search.png"><img src="docs/screenshots/en-US/global-search.png" alt="The launcher showing indexed filename matches" width="340"></a></td></tr>
+<tr><td width="340">Press <kbd>Ctrl+L</kbd> to edit the path or paste a new location.</td><td width="340">Press <kbd>Alt+Space</kbd> to find indexed filenames, or search document contents from the full search page.</td></tr>
+</table>
 
-- Add a recursive folder view with relative paths and sorting within branches.
-- Add combined folder filters for names, types/extensions, dates and sizes, with current-folder or recursive scope.
-- Add skin presets, color editing and import/export; improve appearance persistence and previews shared with global search.
-- Improve toolbar ordering, visibility and edit previews, along with menus, breadcrumbs and selection feedback.
-- Improve document-preview theming, cancellation and resource cleanup.
-- Allow undo backups to be disabled; group replacement backups by parent folder and operation batch while retaining old-backup compatibility.
-- Add a portable ZIP with an independent adjacent data folder; update by replacing program files and keeping data.
+## Customize your workspace
 
-Known limitation: expanding large recursive trees and fast scrolling can still cause noticeable delays.
-Known dependency risk: NPOI 2.7.6 retains ImageSharp 2.1.11 with three High and two Moderate security advisories involving particular image-processing paths: out-of-bounds access, excessive memory allocation and a non-progressing loop. These vulnerabilities are not fixed in this release. The release owner accepted deferring the upgrade; audit findings remain visible.
+| Editable context menu | Customizable toolbar |
+| :--- | :--- |
+| <a href="docs/screenshots/en-US/context-menu-editor.png"><img src="docs/screenshots/en-US/context-menu-editor.png" alt="The context menu editor with command and submenu columns" width="340"></a> | <a href="docs/screenshots/en-US/toolbar-layout.png"><img src="docs/screenshots/en-US/toolbar-layout.png" alt="The toolbar editor showing a preview and command groups" width="340"></a> |
+| Reorder commands, hide entries, and arrange submenus. | Reorder toolbar groups and edit button labels with a live preview. |
+| **Bookmarks** | **Tags and icons** |
+| <a href="docs/screenshots/en-US/bookmarks.png"><img src="docs/screenshots/en-US/bookmarks.png" alt="Bookmark groups in FilesMate settings" width="340"></a> | <a href="docs/screenshots/en-US/tag-icons.png"><img src="docs/screenshots/en-US/tag-icons.png" alt="The tag icon picker filled with Kubai icons" width="340"></a> |
+| Group frequently used folders and add them to the bookmark bar. | Group tags by type and choose a Kubai line icon for each type. |
 
-[Release verification](docs/verification/2026-10-09-release-1.1.210.md)
+## Work with files
 
-## Features
+| Quick Preview | Batch rename |
+| :--- | :--- |
+| <a href="docs/screenshots/en-US/quick-preview.png"><img src="docs/screenshots/en-US/quick-preview.png" alt="A rendered Markdown document with an outline in Quick Preview" width="340"></a> | <a href="docs/screenshots/en-US/batch-rename.png"><img src="docs/screenshots/en-US/batch-rename.png" alt="Original filenames and proposed numbered names in the batch rename panel" width="340"></a> |
+| Press **Space** to preview supported documents, images, and audio. | Preview sequence numbers and naming rules before renaming the selected files. |
+| **Find locking processes** | **Tree view** |
+| <a href="docs/screenshots/en-US/lock-owners.png"><img src="docs/screenshots/en-US/lock-owners.png" alt="An expanded locking process and its open paths" width="340"></a> | <a href="docs/screenshots/en-US/tree-view.png"><img src="docs/screenshots/en-US/tree-view.png" alt="A nested folder tree with continuous guide lines" width="340"></a> |
+| See which processes are using a file or folder and request a lock release. | Expand folders in place and choose whether to show their guide lines. |
 
-### Compression and extraction
+## Download and build
 
-Create ZIP or 7z archives with the bundled engine, or select an installed archive app in Settings. Automatic selection tries CompactMate, Bandizip, 7-Zip, and WinRAR for supported commands before using the built-in engine. Extraction includes progress, cancellation, and replace, skip or keep-both choices.
+The Rust preview targets **Windows 11 x64**.
 
-The built-in engine also handles supported encrypted archives and multi-volume sets, with password prompts when needed. See [tested formats, behavior and limits](docs/archive-support.md).
+[GitHub pre-release](https://github.com/DieDust/FilesMate/releases/tag/v0.1.0-test-beta.20261130.polish236) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261130.polish236.md)
 
-### Tabs and flexible pane layouts
+## Credits
 
-Keep folders open in tabs, or choose a two- or three-pane layout. The compact picker offers horizontal, vertical, and asymmetric arrangements; select the active layout again to return to a single pane. Reopen a closed tab with `Ctrl+Shift+T` and restore tabs at startup. Idle-tab hibernation is configurable.
+The tag picker includes 1,285 Kubai line icons. Their individual SVG sources and MIT license are included in the repository.
 
-### Independent global search
+[Tag icon sources and license](crates/desktop/assets/kubai-tag-icons/README.md)
 
-With background search enabled, press **Alt+Space** by default to search indexed filenames and applications. Filter by type, preview supported files, or jump to their folder. The search process can stay open when you close the file manager; its shortcut, residency and login startup are configurable.
-
-Search covers **filenames and applications**. Categories appear directly in a scrollable row, and **View more** opens a full search tab with location, type, size, date, and advanced filters. You choose the index scope; the file manager builds and refreshes the index.
-
-### Media thumbnails, folder covers and previews
-
-Switch to **Large icons** to recognize images and supported videos from their thumbnails. Folders can show an automatic cover taken from their contents; choose a cover from an image or video inside the folder through **Folder appearance**, or restore the automatic cover. Thumbnail sizes are adjustable. Video thumbnails depend on Windows format and codec support.
-
-Use **Alt+P** for the side preview, or **Space** for quick preview. Inspect text and code, images, PDF, Markdown and supported Office formats without repeatedly opening another application. Format support and conversion behavior depend on the file and installed Windows components.
-
-### Favorites and groups
-
-Keep frequently used files and folders in the **favorites bar** below the address bar. Drag items into it, save the current folder with the star, and collect related locations into groups. Reorder favorites, rename their labels, or organize them in the favorites manager. These are references: removing a favorite does not delete its file. Enable the bar in the first-run guide or Settings.
-
-### Jump through large folders by first letter
-
-Enable **Alphabet navigation** and sort by name to jump directly to a letter instead of scrolling through a long list. Move over the right-hand navigation area to reveal the letters, then choose one; the letter indicator confirms your position.
-
-The feature is **off by default**, available in the first-run guide and **Settings → Files & folders → Alphabet navigation**. When enabled, it stays hidden below **20 items** and in **dual-pane mode** by default, leaving space for files. Both conditions are configurable.
-
-### File shelf
-
-Gather files from different folders into the **file shelf**, then copy or move the selected items to a destination. The shelf stores references to the originals; collecting them does not create duplicate file copies. Removing a shelf reference does not delete the original.
-
-### Batch rename with a before-and-after view
-
-Select several items and press **F2**. Choose a naming rule, inspect original and proposed names in a compact table, and check reported issues before applying. Extensions are preserved by default. Supported rename operations can be undone with **Ctrl+Z**.
-
-### Appearance and workspace settings
-
-Choose light, dark or system theme; adjust glass transparency, accent color and layered or unified surfaces. Use FilesMate icons or Windows file-association icons. Customize home sections, bookmarks, tags and folder views. **English, Simplified Chinese and Japanese** are included; changing the language automatically restarts the app after transfers finish and restores tabs.
-
-<details>
-<summary>More everyday tools</summary>
-
-| Tool | What it does |
-| --- | --- |
-| Bookmarks and tags | Keep frequently used locations and tagged files within reach. |
-| Folder views | Details/icon views, sortable and resizable columns, per-folder or global preferences. |
-| Optional letter navigation | Jump by initial in larger folders; off by default, with item-count and dual-pane conditions. |
-| Chinese filename sorting | Optional offline pinyin-based ordering for mixed Chinese/English names. |
-| Conflict handling | Replace eligible files, skip, or keep both with a numbered name; merge folders and resolve nested conflicts. |
-| Delete feedback | Distinguish recycling from permanent deletion. Windows asks before deleting a file that cannot fit in the Recycle Bin. |
-| Undo backups | Review and manage retained replacement backups in Settings. Permanent deletion is not undoable. |
-| Drag selection | Select across scrolling content, including mouse-wheel scrolling during a drag. |
-
-</details>
-
-## Keyboard essentials
-
-| Shortcut | Action |
-| --- | --- |
-| `Alt+Space` | Global search, when enabled; configurable |
-| `Ctrl+L` | Edit the current path |
-| `F2` | Rename or batch rename |
-| `Space` / `Alt+P` | Quick preview / side preview |
-| `Ctrl+Shift+T` | Reopen a closed tab |
-| `Ctrl+Shift+P` | Search commands |
-| `Ctrl+Z` | Undo a supported operation |
-
-## Community
-
-**FilesMate QQ group: `984027951`**. Scan in QQ to join, share ideas and discuss everyday usage. The group is primarily Chinese-speaking; English bug reports and contributions are welcome on GitHub.
-
-<img src="docs/images/community-qq.jpg" width="280" alt="FilesMate QQ community QR code, group 984027951" />
-
-For reproducible bugs, [open an issue](https://github.com/DieDust/FilesMate/issues) with the app version, Windows version and steps. Report vulnerabilities through [private security reporting](https://github.com/DieDust/FilesMate/security/advisories/new), not public issues or the group.
-
-## Build from source
-
-Use **Windows 11 x64**, **PowerShell 7**, the **.NET 10 SDK** selected by `global.json`, and Windows/WinUI build prerequisites. Packaging additionally needs Inno Setup 6.
-
-This preview retains the five ImageSharp 2.1.11 advisories described in [the release verification record](docs/verification/2026-10-09-release-1.1.210.md). Default build/test scripts keep strict audit errors. The packaging command explicitly accepts only those findings and leaves the audit enabled; review the risk record before using it.
-
-```powershell
-git clone https://github.com/DieDust/FilesMate.git
-cd FilesMate
-pwsh ./scripts/build.ps1 -Configuration Release
-pwsh ./scripts/test.ps1 -Configuration Release
-# Optional: create a self-contained installer
-pwsh ./scripts/package.ps1 -IncludePortable -AllowLegacyImageSharpRisk
-```
-
-Build in a separate checkout if your installation uses a development output directory. No update-signing private key is needed to build or package. Forks distributing updates must use their own feed and signing identity; see [updates](docs/updates.md).
-
-[Contributing](CONTRIBUTING.md) · [Architecture](docs/architecture.md) · [Localization](docs/localization.md) · [Security](SECURITY.md) · [Release checks and limitations](docs/public-release.md)
-
-## License and credits
-
-[Apache License 2.0](LICENSE). Adapted Files Community UI code and bundled dependencies retain their respective licenses. See [NOTICE](NOTICE), [third-party notices](THIRD-PARTY-NOTICES.md) and [asset provenance](docs/assets.md). FilesMate is independent, not an official release of Files Community or Microsoft.
-
-Screenshots show the actual app using demonstration files. Community artwork was supplied by the maintainer.
+[Apache-2.0](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](https://github.com/DieDust/FilesMate/issues)

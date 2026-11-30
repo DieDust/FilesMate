@@ -1,0 +1,29 @@
+[package]
+name = "fm-application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+fm-contracts.workspace = true
+fm-settings.workspace = true
+fm-platform-windows.workspace = true
+fm-directory.workspace = true
+fm-operations.workspace = true
+fm-query.workspace = true
+fm-index.workspace = true
+fm-preview.workspace = true
+
+rusqlite.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+sha2 = "=0.10.9"
+
+[features]
+lertaro-runtime = ["experimental-compact-index"]
+lertaro-qa = ["lertaro-runtime"]
+experimental-native-filename-index = ["lertaro-runtime", "fm-index/experimental-native-filename-index"]
+default = []
+experimental-compact-index = ["fm-index/experimental-compact-index", "fm-directory/experimental-compact-index"]
+experimental-compact-hot-display = ["experimental-compact-index", "fm-index/experimental-compact-hot-display"]
+
+experimental-compact-test-hooks = ["experimental-compact-index", "fm-index/experimental-compact-test-hooks", "fm-directory/experimental-compact-test-hooks"]

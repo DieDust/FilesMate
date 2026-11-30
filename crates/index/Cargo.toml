@@ -1,0 +1,36 @@
+[package]
+name = "fm-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+experimental-native-filename-index = []
+experimental-compact-shadow = ["experimental-compact-index"]
+experimental-compact-hot-display = ["experimental-compact-shadow"]
+experimental-compact-test-hooks = ["experimental-compact-index"]
+experimental-compact-index = ["dep:filesmate-compact-index-slice", "dep:fm-settings"]
+
+[dependencies]
+fm-settings = { workspace = true, optional = true }
+filesmate-compact-index-slice = { path = "../../experimental/compact-index-core", optional = true, features = ["guarded"] }
+serde.workspace = true
+fm-contracts.workspace = true
+fm-platform-windows.workspace = true
+fm-query.workspace = true
+fm-guarded-sql.workspace = true
+fm-directory.workspace = true
+memchr = "=2.8.3"
+rusqlite.workspace = true
+serde_json.workspace = true
+notify.workspace = true
+regex = "=1.13.1"
+
+[[bin]]
+name = "filesmate-native-index"
+path = "src/bin/filesmate-native-index.rs"
+required-features = ["experimental-native-filename-index"]
+
+[dev-dependencies]
+fm-settings.workspace = true
+filesmate-compact-index-slice = { path = "../../experimental/compact-index-core", features = ["guarded", "fault-injection"] }
+fm-operations.workspace = true

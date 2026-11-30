@@ -1,0 +1,442 @@
+//! Windows mutation primitives. The business layer supplies captured identities.
+use crate::*;
+use fm_contracts::Cancel;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use windows::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo};
+use windows::{
+    Win32::{System::Com::*, UI::Shell::*},
+    core::{HRESULT, Ref, implement},
+};
+#[path = "shell_progress.rs"]
+mod shell_progress;
+use shell_progress::{shell_step, with_global_progress};
+#[path = "shell_observation.rs"]
+mod shell_observation;
+pub use shell_observation::ShellObservation;
+
+pub fn mutation_lease(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(0x10000)
+        .share_mode(1)
+        .custom_flags(0x02000000 | 0x00200000)
+        .open(path)
+}
+/// Batch fingerprinting and rename share one owned handle, denying foreign writes/deletes.
+pub fn batch_lease(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(0x80000000 | 0x10000)
+        .share_mode(1)
+        .custom_flags(0x02000000 | 0x00200000)
+        .open(path)
+}
+/// Until stream-aware receipts exist, never silently drop alternate file data.
+pub fn reject_alternate_streams(path: &Path) -> io::Result<()> {
+    #[repr(C)]
+    struct StreamData {
+        size: i64,
+        name: [u16; 296],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstStreamW(
+            path: *const u16,
+            level: u32,
+            data: *mut StreamData,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
+        fn FindNextStreamW(handle: *mut std::ffi::c_void, data: *mut StreamData) -> i32;
+        fn FindClose(handle: *mut std::ffi::c_void) -> i32;
+    }
+    let path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == 47 { 92 } else { c })
+        .chain(Some(0))
+        .collect();
+    let mut data = StreamData {
+        size: 0,
+        name: [0; 296],
+    };
+    let handle = unsafe { FindFirstStreamW(path.as_ptr(), 0, &mut data, 0) };
+    if handle as isize == -1 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(38) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let result = (|| {
+        loop {
+            let len = data
+                .name
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(data.name.len());
+            if &data.name[..len] != "::$DATA".encode_utf16().collect::<Vec<_>>().as_slice() {
+                return Err(io::Error::other(
+                    "alternate data streams require stream-aware copy/undo; original retained",
+                ));
+            }
+            if unsafe { FindNextStreamW(handle, &mut data) } == 0 {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(38) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+        }
+    })();
+    unsafe { FindClose(handle) };
+    result
+}
+/// Rename the object referred to by the lease, rather than re-opening its path.
+pub fn rename_leased(file: &File, target: &Path) -> io::Result<()> {
+    let full = std::path::absolute(target)?;
+    let name: Vec<u16> = full.as_os_str().encode_wide().collect();
+    // FILE_RENAME_INFO is variable length. Vec<u64> preserves HANDLE alignment.
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // Include a terminating WCHAR independently of alignment padding. Win32 path
+    // conversion also reads the terminator for fully-qualified DOS paths.
+    let bytes = offset + (name.len() + 1) * 2;
+    let mut buffer = vec![0u64; bytes.div_ceil(8)];
+    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = HANDLE::default();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            info as *const _,
+            bytes as u32,
+        )
+        .map_err(io::Error::other)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Recycled {
+    pub parsing: String,
+    pub file: LocatedFile,
+}
+#[implement(IFileOperationProgressSink)]
+struct Sink {
+    source: LocatedFile,
+    cancel: Cancel,
+    recycle: bool,
+    progress_only: bool,
+    receipt: Arc<Mutex<Option<Result<(String, PathBuf), String>>>>,
+}
+fn aborted() -> windows::core::Error {
+    windows::core::Error::from_hresult(HRESULT(0x80004004u32 as i32))
+}
+fn shell_name(item: &IShellItem, kind: SIGDN) -> windows::core::Result<String> {
+    unsafe {
+        let p = item.GetDisplayName(kind)?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Ok(s.map_err(|_| aborted())?)
+    }
+}
+impl Sink_Impl {
+    fn before(&self) -> windows::core::Result<()> {
+        if self.cancel.is_cancelled() || (!self.progress_only && verify(&self.source).is_err()) {
+            return Err(aborted());
+        }
+        Ok(())
+    }
+    fn after(&self, hr: HRESULT, item: Ref<'_, IShellItem>) {
+        // Global notifications may include descendants. Only the original
+        // per-item sink is allowed to publish this operation's object receipt.
+        if self.progress_only { return; }
+        let value = if hr.is_err() {
+            Err(format!("Shell item outcome 0x{:08X}", hr.0))
+        } else if let Some(item) = item.as_ref() {
+            (|| -> windows::core::Result<_> {
+                Ok((
+                    shell_name(item, SIGDN_DESKTOPABSOLUTEPARSING)?,
+                    PathBuf::from(shell_name(item, SIGDN_FILESYSPATH)?),
+                ))
+            })()
+            .map_err(|e| e.to_string())
+        } else {
+            Err("Shell omitted the new object; outcome must be checked, no automatic retry".into())
+        };
+        *self.receipt.lock().unwrap() = Some(value);
+    }
+}
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        self.before()
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        self.before()?;
+        if self.progress_only { return Ok(()); }
+        if !self.recycle || flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            return Err(aborted());
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        hr: HRESULT,
+        new: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        self.after(hr, new);
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        flags: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        self.before()?;
+        if !self.progress_only && flags & TSF_OVERWRITE_EXIST.0 as u32 != 0 { return Err(aborted()); }
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        hr: HRESULT,
+        new: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        self.after(hr, new);
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if self.progress_only { self.before() } else { Err(aborted()) }
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if self.progress_only { self.before() } else { Err(aborted()) }
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        if self.progress_only { self.before() } else { Err(aborted()) }
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<'_, IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(aborted())
+        } else {
+            Ok(())
+        }
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+fn shell_operation_observed(
+    source: &LocatedFile,
+    parsing: &str,
+    destination: Option<&Path>,
+    cancel: &Cancel,
+) -> io::Result<ShellObservation> {
+    unsafe {
+        shell_step("initialize_sta", || CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok())
+            .map_err(io::Error::other)?;
+    }
+    let _apartment = Apartment;
+    verify(source)?;
+    let receipt = Arc::new(Mutex::new(None));
+    let sink: IFileOperationProgressSink = Sink {
+        source: source.clone(),
+        cancel: cancel.clone(),
+        recycle: destination.is_none(),
+        progress_only: false,
+        receipt: receipt.clone(),
+    }
+    .into();
+    let progress: IFileOperationProgressSink = Sink {
+        source: source.clone(), cancel: cancel.clone(), recycle: destination.is_none(),
+        progress_only: true, receipt: receipt.clone(),
+    }.into();
+    let wide: Vec<u16> = parsing.encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        (|| -> windows::core::Result<()> {
+            let op: IFileOperation = shell_step("create_operation", ||
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER))?;
+            with_global_progress(&op, &progress, || {
+            // No confirmation auto-accept: inability to recycle must never authorize permanent deletion.
+            shell_step("set_flags", || op.SetOperationFlags(FILEOPERATION_FLAGS(
+                FOF_SILENT.0
+                    | FOF_NOERRORUI.0
+                    | FOFX_EARLYFAILURE.0
+                    | FOFX_RECYCLEONDELETE.0
+                    | FOF_NOCONFIRMMKDIR.0
+                    | if destination.is_some() { FOF_RENAMEONCOLLISION.0 } else { 0 },
+            )))?;
+            let item: IShellItem = shell_step("parse_source", ||
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None))?;
+            if let Some(destination) = destination {
+                let parent = destination.parent().ok_or_else(aborted)?;
+                let shell_parent = shell_file_path(parent).map_err(|e| {
+                    windows::core::Error::new(
+                        windows::core::HRESULT(0x80070057u32 as i32),
+                        e.to_string(),
+                    )
+                })?;
+                let dir: Vec<u16> = shell_parent.encode_utf16().chain(Some(0)).collect();
+                let name: Vec<u16> = destination
+                    .file_name()
+                    .ok_or_else(aborted)?
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect();
+                let folder: IShellItem = shell_step("parse_destination", ||
+                    SHCreateItemFromParsingName(PCWSTR(dir.as_ptr()), None))?;
+                shell_step("queue_move", || op.MoveItem(&item, &folder, PCWSTR(name.as_ptr()), &sink))?;
+            } else {
+                shell_step("queue_recycle", || op.DeleteItem(&item, &sink))?;
+            }
+            shell_step("perform", || op.PerformOperations())?;
+            if shell_step("get_aborted", || op.GetAnyOperationsAborted())?.as_bool() {
+                return Err(aborted());
+            }
+            Ok(())
+            })
+        })()
+    };
+    let received = receipt.lock().unwrap().take();
+    Ok(shell_observation::resolve_observation(result, received, locate))
+}
+pub fn recycle(source: &LocatedFile, cancel: &Cancel) -> io::Result<Recycled> {
+    recycle_observed(source,cancel)?.into_result()
+}
+pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<ShellObservation> {
+    let path = source
+        .path
+        .to_str()
+        .ok_or_else(|| {
+            io::Error::other(
+                "Shell recycle receipt requires a Unicode parsing name; source retained",
+            )
+        })?
+        .replace('/', "\\");
+    let path = shell_file_path(Path::new(&path))?;
+    if locate(Path::new(&path))?.id != source.id {
+        return Err(io::Error::other(
+            "Shell parsing path resolves to another identity; source retained",
+        ));
+    }
+    shell_operation_observed(source, &path, None, cancel)
+}
+fn shell_file_path(path: &Path) -> io::Result<String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("Shell path requires Unicode"))?
+        .replace('/', "\\");
+    let normalized = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    };
+    if normalized.encode_utf16().count() >= 260 {
+        return Err(io::Error::other(
+            "Shell operation path exceeds supported parsing budget; source retained",
+        ));
+    }
+    Ok(normalized)
+}
+#[cfg(test)]
+mod shell_path_separator_tests {
+    use super::*;
+    #[test]
+    fn dos_and_unc_separators_preserve_shell_namespace_and_budget() {
+        for input in ["C:/owned/folder", "C:\\owned/folder", "\\\\?\\C:\\owned\\folder"] {
+            assert_eq!(shell_file_path(Path::new(input)).unwrap(), "C:\\owned\\folder");
+        }
+        assert_eq!(shell_file_path(Path::new("\\\\?\\UNC\\server\\share/folder")).unwrap(), "\\\\server\\share\\folder");
+        assert!(shell_file_path(Path::new(&format!("C:/{}", "a".repeat(260)))).is_err());
+    }
+}
+pub fn restore_recycled(source:&Recycled,destination:&Path,cancel:&Cancel)->io::Result<LocatedFile> {
+    Ok(restore_recycled_observed(source,destination,cancel)?.into_result()?.file)
+}
+pub fn restore_recycled_observed(
+    source: &Recycled,
+    destination: &Path,
+    cancel: &Cancel,
+) -> io::Result<ShellObservation> {
+    if destination.try_exists()? {
+        return Err(io::Error::other("restore path is occupied"));
+    }
+    shell_operation_observed(&source.file, &source.parsing, Some(destination), cancel)
+}
+
+#[cfg(test)]
+#[path = "shell_progress_tests.rs"]
+mod shell_progress_tests;
+
+#[cfg(test)]
+#[path = "shell_recovery_collision_tests.rs"]
+mod recovery_collision_tests;

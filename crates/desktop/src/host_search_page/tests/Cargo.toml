@@ -1,0 +1,15 @@
+[package]
+name = "filesmate-search-page-host-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "harness.rs"
+
+[dependencies]
+fm-contracts = { path = "../../../../contracts" }
+fm-query = { path = "../../../../query" }
+fm-settings = { path = "../../../../settings" }

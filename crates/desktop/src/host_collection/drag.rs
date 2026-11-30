@@ -1,0 +1,359 @@
+//! Reference drag adapters. File mutation always goes through OperationHub.
+use super::*;
+use fm_application::collection::Captured;
+
+#[derive(Clone)]
+pub(crate) struct ReferenceDrag {
+    original:Collection,
+    captured:Captured,
+    preferences:Entity<settings::State>,
+}
+impl ReferenceDrag {
+    pub(crate) fn preview_references(&self,original:&fm_settings::Preferences,surface:fm_settings::bookmarks::Surface,
+        before:Option<u64>,count:usize,cx:&App)->crate::navigation_drop::ReferenceDropPreview {
+        if !self.current(cx) {return crate::navigation_drop::ReferenceDropPreview::Rejected;}
+        crate::navigation_drop::reference_incoming_preview(original,surface,before,count,Some(&self.captured.files))
+    }
+    fn current(&self,cx:&App)->bool {
+        self.preferences.read(cx).prefs.collection==self.original
+            && bridge::unchanged_capture(&self.original,&self.captured)
+    }
+}
+
+/// Reference insertion and treating a saved filesystem directory as a destination are distinct gestures.
+#[derive(Clone)]
+pub(crate) enum DropDestination {
+    References { surface: fm_settings::bookmarks::Surface, before: Option<u64>, folder: Option<u64> },
+    Tabs,
+    Directory { file: LocatedFile, origin: CommandOrigin },
+}
+impl DropDestination {
+    pub(crate) fn bookmark_group(folder: u64) -> Self {
+        Self::References { surface: fm_settings::bookmarks::Surface::Bar, before: None, folder: Some(folder) }
+    }
+}
+
+impl Browser {
+    pub(crate) fn receive_internal_drop(&mut self, source: &FileDrag,
+        destination: DropDestination, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if !source.claim.valid() {self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);return;}
+        if !source.claim.take() { return; }
+        self.receive_drop(Incoming::Internal(source.source.clone(),source.claim.clone()), destination, modifiers, cx);
+    }
+
+    pub(crate) fn receive_external_drop(&mut self, paths: &ExternalPaths,
+        destination: DropDestination, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if paths.move_transfer().is_some() {
+            match destination {
+                DropDestination::Directory{file,origin}=>self.receive_native_move(paths,file,origin,cx),
+                DropDestination::References{..}|DropDestination::Tabs=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
+            }
+            return;
+        }
+        // A path-only or unnegotiated platform event is still COPY-only.
+        if matches!(destination, DropDestination::Directory { .. })
+            && (modifiers.shift || modifiers.alt) {
+            self.navigation_drop_notice("系统入站拖放目前只支持复制；未执行移动或链接".into(), cx);
+            return;
+        }
+        self.receive_drop(Incoming::External(paths.paths().to_vec()), destination, modifiers, cx);
+    }
+
+    pub(crate) fn bookmark_group_drop_from_pin(&mut self, drag: &navigation::PinDrag, folder: u64, cx: &mut Context<Self>) {
+        use fm_settings::bookmarks::Surface;
+        if drag.surface == Surface::Bar {
+            self.drop_bookmark_in_group(drag, Some(folder), None, cx);
+            return;
+        }
+        let pins = self.preferences.read(cx).prefs.navigation.references(Surface::Sidebar);
+        let file = (pins == drag.original.as_slice()).then(|| pins.iter()
+            .find(|pin| pin.id == drag.id && pin.unavailable.is_none()))
+            .flatten().map(|pin| pin.directory.clone());
+        if let Some(file) = file {
+            self.receive_drop(Incoming::Pin(file), DropDestination::bookmark_group(folder),
+                Modifiers::default(), cx);
+        }
+    }
+
+    fn receive_drop(&mut self, incoming: Incoming, destination: DropDestination,
+        modifiers: Modifiers, cx: &mut Context<Self>) {
+        self.sync_collection(cx);
+        if self.session_closing.is_some() || self.collection_busy(cx) || self.pending_operations.len() >= 4 {
+            self.navigation_drop_notice("当前有操作进行中；未接受拖放".into(), cx); return;
+        }
+        let source_claim=match &incoming {Incoming::Internal(_,claim)=>Some(claim.clone()),_=>None};
+        let reference = match &incoming {
+            Incoming::Internal(FileDragSource::Collection(r),_) => Some(r.clone()), _ => None,
+        };
+        if reference.as_ref().is_some_and(|r| !r.current(cx)) {
+            self.navigation_drop_notice("拖放引用源已变化；未执行操作".into(), cx); return;
+        }
+        let original = self.preferences.read(cx).prefs.clone();
+        if matches!(destination, DropDestination::References { .. })
+            && !self.preferences.read(cx).sidebar_writable() {
+            self.navigation_drop_notice("当前配置为只读；未添加书签引用".into(),cx); return;
+        }
+        if let DropDestination::References { surface, before: Some(id), .. } = &destination {
+            if !original.navigation.references(*surface).iter().any(|pin| pin.id == *id) {
+                self.navigation_drop_notice("书签目标已移除；未添加引用".into(), cx); return;
+            }
+        }
+        // Capture the destination before waiting for the source actor.
+        if let DropDestination::Directory { file, .. } = &destination {
+            if let Err(error) = fm_application::file_drop::capture(next(), CommandOrigin::List,
+                OperationKind::Copy, vec![], &file.path, Some(file.id)) {
+                self.navigation_drop_notice(error, cx); return;
+            }
+        }
+        let request = next();
+        let mut captured = reference.as_ref().map(|r| r.captured.files.clone());
+        let (source, paths) = match incoming {
+            Incoming::Internal(FileDragSource::Directory {client,ticket,revision,selection_revision,one},_) => {
+                // Queue capture in the UI event, before a subsequent click can
+                // enqueue a selection change on the same directory actor.
+                let (reply,rx)=std::sync::mpsc::sync_channel(1);
+                if let Err(error)=client.send(DirectoryCommand::CaptureSelection {ticket,revision,expected_selection_revision:selection_revision,one,request,reply}) {
+                    self.navigation_drop_notice(error,cx);return;
+                }
+                (Some((ticket,rx)), None)
+            },
+            Incoming::External(paths) => (None, Some(paths)),
+            Incoming::Pin(file) => {
+                captured = Some(vec![file]);
+                (None, None)
+            }
+            _ => (None, None),
+        };
+        let external = paths.is_some();
+        let epoch = self.collection.epoch;
+        self.collection.pending = Some(request); self.collection.drop_pending = true;
+        let session = self.tabs[self.active].session.id;
+        let source_directory = self.tabs[self.active].session.directory.clone();
+        let background_destination = destination.clone();
+        let task = cx.background_executor().spawn(async move {
+            let files = if let Some((ticket,rx)) = source {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
+                    DirectoryUpdate::Captured {ticket:actual,request:id,result} if actual==ticket && id==request => result?,
+                    _ => return Err("拖放捕获回执不匹配；未执行操作".into()),
+                }
+            } else if let Some(paths) = paths {
+                if paths.is_empty() || paths.len() > DIRECTORY_OPERATION_LIMIT {
+                    return Err("拖放需要 1–1024 项；未执行部分操作".to_string());
+                }
+                paths.iter().map(|path| fm_platform_windows::locate(path).map_err(|e|e.to_string()))
+                    .collect::<Result<Vec<_>,_>>()?
+            } else { captured.ok_or("拖放源缺失")? };
+            use fm_platform_windows::native_drag as native;
+            let kind = match &background_destination {
+                DropDestination::Tabs => {native::validate_directory_references(&files)?; None},
+                DropDestination::References { .. } => {
+                    for file in &files {
+                        let entry=fm_platform_windows::inspect(&file.path).map_err(|e|e.to_string())?;
+                        if entry.file!=*file || entry.is_link {return Err("引用源已变化或是链接；未添加部分引用".into());}
+                    }
+                    None
+                },
+                DropDestination::Directory { file, .. } => {
+                    if !external && !files.is_empty() && files.iter().all(|source| {
+                        source.path.parent().is_some_and(|parent| {
+                            fm_platform_windows::locate(parent).is_ok_and(|parent| parent.id == file.id)
+                        })
+                    }) {
+                        return Ok(None);
+                    }
+                    native::validate_transfer(&files,file)?;
+                    Some(if external { OperationKind::Copy } else {
+                        native::transfer_kind(native::DropModifiers { control:modifiers.control,
+                            shift:modifiers.shift, alt:modifiers.alt }, &files, file)?
+                    })
+                },
+            };
+            Ok::<_,String>(Some((files,kind)))
+        });
+        cx.spawn(async move |owner,cx| {
+            let result = task.await;
+            let _ = owner.update(cx, |s,cx| {
+                if !crate::navigation_drop::drop_reply_current(s.collection.pending,s.collection.drop_pending,request) { return; }
+                s.collection.pending = None; s.collection.drop_pending = false;
+                s.sync_collection(cx);
+                if source_claim.as_ref().is_some_and(|claim|!claim.valid()) || s.collection.epoch != epoch || s.session_closing.is_some() || s.collection_busy(cx)
+                    || s.tabs[s.active].session.id != session
+                    || reference.as_ref().is_some_and(|r| !r.current(cx)) {
+                    s.navigation_drop_notice("拖放期间窗口、来源或操作状态已变化；未执行操作".into(),cx); return;
+                }
+                let (files,kind) = match result {
+                    Ok(Some(result)) => result,
+                    Ok(None) => { cx.notify(); return; },
+                    Err(error) => { s.navigation_drop_notice(error,cx); return; },
+                };
+                match destination {
+                    DropDestination::Tabs => {
+                        if s.tabs[s.active].session.directory != source_directory {
+                            s.navigation_drop_notice("拖放期间目录已变化；未新增标签".into(),cx);return;
+                        }
+                        s.commit_dropped_tabs(&files,cx);
+                    },
+                    DropDestination::References { surface, before, folder } => {
+                        // Prepare the entire batch against a clone. Capacity, bad
+                        // entries and concurrent edits cannot partially add pins.
+                        use crate::settings_tab::bookmarks::FOLDERS;
+                        let state = s.preferences.read(cx);
+                        if !state.sidebar_writable() || state.prefs.navigation != original.navigation
+                            || state.prefs.bookmark_next_id != original.bookmark_next_id
+                            || folder.is_some() && state.prefs.extensions.get(FOLDERS) != original.extensions.get(FOLDERS) {
+                            s.navigation_drop_notice("书签列表已变化；未添加引用".into(),cx); return;
+                        }
+                        let result = crate::navigation_drop::prepare_references(&s.preferences.read(cx).prefs,surface,&files,before)
+                            .and_then(|(mut candidate, selected)| {
+                                if let Some(folder) = folder {
+                                    let mut folders = crate::settings_tab::bookmarks::Folders::read(&candidate);
+                                    for pin in candidate.navigation.references(surface) {
+                                        if files.iter().any(|file| file.id == pin.directory.id) {
+                                            folders.assign(pin.id, Some(folder))?;
+                                        }
+                                    }
+                                    folders.write(&mut candidate);
+                                }
+                                Ok((candidate, selected))
+                            });
+                        match result {
+                            Ok((candidate,selected)) => {
+                                if s.commit_dropped_pins(surface,candidate,selected,cx) {
+                                    s.navigation_drop_feedback("已添加快捷入口".into(),cx);
+                                    if let Some(folder) = folder { s.refresh_bookmark_drop_folder(folder, cx); }
+                                }
+                            }, Err(error) => s.navigation_drop_notice(error,cx),
+                        }
+                    },
+                    DropDestination::Directory {file,origin} => {
+                        let origin=if s.accessibility_dispatch {CommandOrigin::Accessibility}else{origin};
+                        match fm_application::file_drop::capture(request,origin,kind.expect("directory kind"),
+                            files,&file.path,Some(file.id)) {
+                            Ok(intent) => {s.restore_list_focus=true;
+                                s.operations.update(cx,|hub,cx|hub.dispatch(intent,cx));},
+                            Err(error) => s.navigation_drop_notice(error,cx),
+                        }
+                    },
+                }
+                cx.notify();
+            });
+        }).detach(); cx.notify();
+    }
+}
+
+enum Incoming { Internal(FileDragSource,bridge::DropClaim), External(Vec<PathBuf>), Pin(LocatedFile) }
+
+impl Browser {
+    pub(crate) fn collection_row_drag(&self,id:u64,cx:&App)->Option<FileDrag> {
+        if self.collection_busy(cx){return None;}
+        let original=self.collection.controller.persisted().clone();
+        let captured=self.collection.controller.capture_row(original.revision,id).ok()?;
+        let destination = crate::drag_destination::Hint::default();
+        destination.capture(captured.files.clone());
+        Some(FileDrag{preview:Default::default(),native_press:Default::default(),destination,count:captured.files.len(),icons:captured.files.iter().take(3).map(|file|crate::drag_visuals::FileIcon{
+            name:file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned(),
+            directory:self.tabs[self.active].cache.values().find(|row|row.entry.file==*file).is_some_and(|row|row.entry.is_dir),
+        }).collect(),theme:self.theme.clone(),claim:Default::default(),
+            source:FileDragSource::Collection(ReferenceDrag{original,captured,preferences:self.preferences.clone()})})
+    }
+    pub(crate) fn cancel_collection_drop(&mut self,cx:&mut Context<Self>)->bool {
+        if !self.collection.drop_pending {return false;}
+        self.collection.drop_pending=false;self.collection.pending=None;
+        cx.notify();
+        true
+    }
+    pub(crate) fn collection_drop_internal(&mut self,source:&FileDrag,cx:&mut Context<Self>) {
+        if !source.claim.valid(){self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);return;}
+        if !source.claim.take(){return;}
+        if source.count==0 || source.count>fm_settings::collection::ITEM_LIMIT {
+            self.operation_error(fm_settings::localization::tr("收纳每次最多接收 256 项；未添加部分引用").into(),cx);return;
+        }
+        self.collection_receive(Incoming::Internal(source.source.clone(),source.claim.clone()),cx);
+    }
+    pub(crate) fn collection_drop_external(&mut self,paths:&ExternalPaths,cx:&mut Context<Self>) {
+        if paths.move_transfer().is_some(){self.operation_error("系统移动不能加入收纳引用；未执行操作".into(),cx);return;}
+        if paths.paths().is_empty() || paths.paths().len()>fm_settings::collection::ITEM_LIMIT {
+            self.operation_error(fm_settings::localization::tr("收纳每次最多接收 256 项；未添加部分引用").into(),cx);return;
+        }
+        self.collection_receive(Incoming::External(paths.paths().to_vec()),cx);
+    }
+    fn collection_receive(&mut self,incoming:Incoming,cx:&mut Context<Self>) {
+        self.sync_collection(cx);
+        if !self.is_primary || self.tabs[self.active].kind!=TabKind::Directory || self.collection_busy(cx) {
+            self.operation_error(fm_settings::localization::tr("收纳当前不可接收拖入；未添加引用").into(),cx);return;
+        }
+        let source_claim=match &incoming {Incoming::Internal(_,claim)=>Some(claim.clone()),_=>None};
+        let reference=match &incoming {Incoming::Internal(FileDragSource::Collection(r),_)=>Some(r.clone()),_=>None};
+        if reference.as_ref().is_some_and(|r|!r.current(cx)) {
+            self.operation_error(fm_settings::localization::tr("收纳来源已变化；未添加引用").into(),cx);return;
+        }
+        let id=next();let epoch=self.collection.epoch;
+        let original=self.preferences.read(cx).prefs.collection.clone();let copy=original.clone();
+        // Strip UI entities before crossing to the background executor.
+        let (source,paths)=match incoming {
+            Incoming::Internal(FileDragSource::Directory{client,ticket,revision,selection_revision,one},_)=>(Some((client,ticket,revision,selection_revision,one)),None),
+            Incoming::External(paths)=>(None,Some(paths)),
+            _=>(None,None),
+        };
+        let captured=reference.as_ref().map(|r|r.captured.files.clone());
+        self.collection.pending=Some(id);self.collection.drop_pending=true;
+        let task=cx.background_executor().spawn(async move {
+            let files=if let Some((client,ticket,revision,selection_revision,one))=source {bridge::capture_directory(client,ticket,revision,selection_revision,one,id)?}
+                else if let Some(paths)=paths {paths.iter().map(|p|fm_platform_windows::locate(p).map_err(|e|e.to_string())).collect::<Result<Vec<_>,_>>()?}
+                else {captured.ok_or(fm_settings::localization::tr("收纳来源缺失"))?};
+            bridge::prepare_references(&copy,files)
+        });
+        cx.spawn(async move|owner,cx| {
+            let result:Result<Collection,String>=task.await;
+            let _=owner.update(cx,|s,cx| {
+                if s.collection.pending!=Some(id) || !s.collection.drop_pending {return;}
+                s.collection.pending=None;s.collection.drop_pending=false;s.sync_collection(cx);
+                if source_claim.as_ref().is_some_and(|claim|!claim.valid()) || s.collection.epoch!=epoch || s.preferences.read(cx).prefs.collection!=original
+                    || reference.as_ref().is_some_and(|r|!r.current(cx)) || s.session_closing.is_some() || s.collection_busy(cx) {
+                    s.operation_error(fm_settings::localization::tr("收纳或来源已变化；未添加引用").into(),cx);return;
+                }
+                match result {
+                    Ok(candidate)=>{if s.collection_commit(original.revision,candidate,cx) {
+                        s.collection.open=true;s.collection.focus_pending=true;
+                        s.operation_error(fm_settings::localization::tr("已加入收纳引用；原文件保持原位").into(),cx);
+                    }},
+                    Err(error)=>s.operation_error(error,cx),
+                }
+                cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    pub(crate) fn drop_collection_files(&mut self,source:&ReferenceDrag,target:PathBuf,expected:Option<FileId>,
+        kind:OperationKind,origin:CommandOrigin,cx:&mut Context<Self>) {
+        self.sync_collection(cx);
+        if self.collection_busy(cx) || self.pending_operations.len()>=4 || !source.current(cx) || self.session_closing.is_some() {
+            self.operation_error(fm_settings::localization::tr("收纳来源已变化或共享操作忙碌；未执行拖出").into(),cx);return;
+        }
+        let id=next();
+        let origin=if self.accessibility_dispatch {CommandOrigin::Accessibility}else{origin};
+        let target=match fm_application::file_drop::capture(id,origin,kind,vec![],&target,expected) {
+            Ok(intent)=>intent.target,Err(error)=>{self.operation_error(error,cx);return;}
+        };
+        let reference=source.clone();let original=source.original.clone();let captured=source.captured.clone();
+        self.collection.pending=Some(id);self.collection.drop_pending=true;
+        let task=cx.background_executor().spawn(async move {bridge::prepare_transfer(&original,&captured,&target,kind,id,origin)});
+        cx.spawn(async move|owner,cx| {
+            let result=task.await;
+            let _=owner.update(cx,|s,cx| {
+                if s.collection.pending!=Some(id) || !s.collection.drop_pending {return;}
+                s.collection.pending=None;s.collection.drop_pending=false;
+                if !reference.current(cx) || s.session_closing.is_some() || s.collection_busy(cx) {
+                    s.operation_error(fm_settings::localization::tr("收纳来源已变化或共享操作忙碌；未执行拖出").into(),cx);return;
+                }
+                match result {
+                    Ok(request)=>{
+                        s.restore_list_focus=true;
+                        s.operations.update(cx,|hub,cx|hub.request(request,cx));
+                    },
+                    Err(error)=>s.operation_error(error,cx),
+                }
+                cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+}

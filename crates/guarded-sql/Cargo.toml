@@ -1,0 +1,8 @@
+[package]
+name = "fm-guarded-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite.workspace = true

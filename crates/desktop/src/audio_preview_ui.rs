@@ -1,0 +1,279 @@
+//! Reference-based audio card. Signal bars always come from verified PCM bins.
+use super::*;
+use crate::preview_window::body_style;
+use std::{sync::{atomic::{AtomicUsize, Ordering}, mpsc}, time::Duration};
+
+static SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
+struct Supervisor;
+impl Drop for Supervisor { fn drop(&mut self) { SUPERVISORS.fetch_sub(1, Ordering::AcqRel); } }
+
+fn waveform_error(error:&str)->String {
+    let label=if error.starts_with("[unsupported]") { "此格式的波形尚未支持" }
+        else if error.starts_with("[budget]") { "波形读取已达到资源上限" }
+        else if error.starts_with("[changed]") { "文件已变化，请重新打开预览" }
+        else if error.starts_with("[cancelled]") { "波形读取已取消" }
+        else if error.starts_with("[busy]") { "波形读取繁忙，请稍后重新打开" }
+        else { "无法读取此文件的波形" };
+    if error.starts_with("[read]") {
+        let detail=error.split_once(']').map_or(error,|(_,detail)|detail.trim());
+        format!("{label} · {}",detail.chars().take(240).collect::<String>())
+    } else {label.to_owned()}
+}
+
+impl MediaView {
+    pub(crate) fn audio_only(&self)->bool {
+        matches!(self.file.path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+            "wav"|"mp3"|"flac"|"m4a"|"aac"|"wma"|"ogg")
+    }
+    pub(super) fn cancel_waveform(&mut self) {
+        let previous_generation=self.waveform_generation;
+        self.waveform_cancel.cancel();
+        self.waveform_generation=self.waveform_generation.wrapping_add(1);
+        record(serde_json::json!({"event":"audio_waveform_revoked","file":self.file,
+            "previous_generation":previous_generation,"generation":self.waveform_generation,
+            "had_task":self.waveform_task.is_some()}));
+        self.waveform_task=None;
+        self.waveform_started=false;
+    }
+    pub(super) fn cancel_source_poll(&mut self) {
+        self.source_poll_cancel.cancel();
+        self.source_poll_generation=self.source_poll_generation.wrapping_add(1);
+        self.source_poll_task=None;
+    }
+    /// Foreground timer only schedules/receives bounded work. Source opening and
+    /// metadata are performed by the existing job-limited worker, never render.
+    fn ensure_source_poll(&mut self,cx:&mut Context<Self>) {
+        if self.source_poll_task.is_some() {return;}
+        self.source_poll_cancel=Cancel::default();
+        let cancel=self.source_poll_cancel.clone();
+        let file=self.file.clone();let generation=self.source_poll_generation;
+        self.source_poll_task=Some(cx.spawn(async move |entity,cx| {
+            loop {
+                Timer::after(Duration::from_secs(2)).await;
+                if cancel.is_cancelled() {break;}
+                // A skipped busy tick does not spawn a waiter or withdraw data.
+                if SUPERVISORS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<4).then_some(n+1)).is_err() {continue;}
+                let permit=Supervisor;
+                let file=file.clone();let worker_file=file.clone();let worker_cancel=cancel.clone();
+                let (send,receive)=mpsc::sync_channel(1);
+                if let Err(error)=std::thread::Builder::new().name("audio-source-probe".into()).stack_size(256*1024).spawn(move|| {
+                    let _permit=permit;
+                    let _=send.send(waveform::source_version(&worker_file,&worker_cancel));
+                }) {
+                    record(serde_json::json!({"event":"audio_source_probe_start_failed","file":file,"reason":error.to_string()}));
+                    continue;
+                }
+                loop {
+                    Timer::after(Duration::from_millis(25)).await;
+                    if cancel.is_cancelled() {return;}
+                    let result=match receive.try_recv() {
+                        Ok(result)=>result,
+                        Err(mpsc::TryRecvError::Empty)=>continue,
+                        Err(mpsc::TryRecvError::Disconnected)=>Err("[read] source probe supervisor disconnected".into()),
+                    };
+                    let accepted=entity.update(cx,|view,cx| {
+                        if view.source_poll_generation!=generation || view.source_poll_cancel.is_cancelled() || view.file!=file {return false;}
+                        match result {
+                            Ok(stamp)=> {
+                                let changed=view.source_native_version.is_none_or(|old|old!=stamp) || view.source_poll_needs_reload;
+                                view.source_native_version=Some(stamp);view.source_poll_needs_reload=false;
+                                if changed {
+                                    // Revoke admission before clearing the displayed signal.
+                                    view.cancel_waveform();view.waveform=None;view.stop(cx);
+                                    view.waveform_message="文件已变化，正在重新读取…".into();
+                                    record(serde_json::json!({"event":"audio_source_probe_changed","file":view.file,
+                                        "source_stamp":stamp.json(),
+                                        "generation":view.waveform_generation,"old_result_withdrawn":true}));
+                                    view.ensure_waveform(cx);
+                                }
+                            }
+                            Err(error) if error.starts_with("[busy]") || error.starts_with("[cancelled]")=>{},
+                            Err(error)=> {
+                                if !view.source_poll_needs_reload || view.waveform.is_some() || view.waveform_task.is_some() {
+                                    view.cancel_waveform();view.waveform=None;view.stop(cx);
+                                }
+                                view.source_poll_needs_reload=true;
+                                // Do not rerun decode in every render while unreadable.
+                                view.waveform_started=true;
+                                view.waveform_message=waveform_error(&error);
+                                record(serde_json::json!({"event":"audio_source_probe_failed","file":view.file,
+                                    "reason":error,"old_result_withdrawn":true}));
+                            }
+                        }
+                        cx.notify();true
+                    });
+                    if !matches!(accepted,Ok(true)) {return;}
+                    break;
+                }
+            }
+        }));
+    }
+    pub(super) fn ensure_waveform(&mut self,cx:&mut Context<Self>) {
+        self.ensure_source_poll(cx);
+        if self.waveform_started { return; }
+        self.waveform_started=true;
+        self.waveform=None;
+        if SUPERVISORS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<4).then_some(n+1)).is_err() {
+            self.source_poll_needs_reload=true;
+            self.waveform_message="波形后台任务繁忙，请稍后重新打开".into();return;
+        }
+        let permit=Supervisor;
+        self.waveform_cancel=Cancel::default();
+        let cancel=self.waveform_cancel.clone();
+        let file=self.file.clone();let generation=self.waveform_generation;
+        let (send,receive)=mpsc::sync_channel(1);
+        self.waveform_message="正在读取真实波形…".into();
+        record(serde_json::json!({"event":"audio_waveform_requested","file":file,"generation":generation}));
+        let spawn=std::thread::Builder::new().name("audio-waveform-supervisor".into()).stack_size(256*1024).spawn(move|| {
+            let _permit=permit;
+            let mut result=Err("[busy] worker slot unavailable".to_owned());
+            for _ in 0..20 {
+                if cancel.is_cancelled() {result=Err("[cancelled] before worker admission".into());break;}
+                result=waveform::analyze_versioned(&file,&cancel);
+                if !result.as_ref().is_err_and(|error|error.starts_with("[busy]")) {break;}
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _=send.send(result);
+        });
+        if let Err(error)=spawn {self.source_poll_needs_reload=true;self.waveform_message=format!("无法启动波形后台读取 · {error}");return;}
+        self.waveform_task=Some(cx.spawn(async move |entity,cx| {
+            loop {
+                Timer::after(Duration::from_millis(25)).await;
+                let result=match receive.try_recv() {
+                    Ok(result)=>result,
+                    Err(mpsc::TryRecvError::Empty)=>continue,
+                    Err(mpsc::TryRecvError::Disconnected)=>Err("[read] waveform supervisor disconnected".into()),
+                };
+                let _=entity.update(cx,|view,cx| {
+                    if view.waveform_generation!=generation || view.waveform_cancel.is_cancelled() {return;}
+                    match result {
+                        Ok(verified) if verified.waveform.complete=> {
+                            let wave=verified.waveform;
+                            view.source_native_version=Some(verified.source);
+                            view.source_poll_needs_reload=false;
+                            record(serde_json::json!({"event":"audio_waveform_ready","file":view.file,"generation":generation,
+                                "source_stamp":verified.source.json(),
+                                "sample_rate":wave.metadata.sample_rate,"channels":wave.metadata.channels,
+                                "bits":wave.metadata.bits_per_sample,"frames":wave.metadata.frame_count,
+                                "bins":wave.bins.len(),"bytes_read":wave.bytes_read,"complete":wave.complete}));
+                            view.waveform=Some(Arc::new(wave));view.waveform_message.clear();
+                        }
+                        Ok(_)=>view.waveform_message="波形未完整读取".into(),
+                        Err(error)=> {
+                            if error.starts_with("[busy]") {view.source_poll_needs_reload=true;}
+                            record(serde_json::json!({"event":"audio_waveform_unavailable","file":view.file,"generation":generation,"reason":error}));
+                            view.waveform_message=waveform_error(&error);
+                        }
+                    }
+                    cx.notify();
+                });
+                break;
+            }
+        }));
+    }
+    fn audio_loop_button(&self,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
+        let t=self.theme.read(cx).clone();let checked=self.looping;
+        let edge=crate::preview_window::common_header::metrics(&t).action_edge;
+        let label = fm_settings::localization::tr("preview.animation.loop");
+        let hint = t.clone();
+        let ink = if checked { t.accent } else { t.muted };
+        semantic::element(div().id("audio-loop").flex_shrink_0().min_h(px(edge))
+            .px(px(t.gap*0.75)).gap(px(t.gap * 0.5)).flex().items_center().justify_center()
+            .rounded(px(crate::ui_style::CornerRadii::new(&t).control)).text_color(rgb(ink))
+            .when(checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)))
+            .track_focus(&self.focus[8]).cursor_pointer()
+            .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, checked)))
+            .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint {text: label.to_owned(), theme: hint.clone()}).into())
+            .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Refresh, t.details_font_size, ink))
+            .child(label)
+            .on_click(cx.listener(|view,e:&ClickEvent,w,cx| {if !e.is_keyboard(){w.focus(&view.focus[8]);view.command(8,cx);}cx.stop_propagation();}))
+            .on_key_down(cx.listener(|view,e:&KeyDownEvent,_,cx| {if matches!(e.keystroke.key.as_str(),"enter"|"space") {if !e.is_held{view.command(8,cx);}cx.stop_propagation();}})),
+            184,1,fm_platform_windows::accessibility::Role::Button,label,Some(semantic::Route::Media(8)),Some(self.focus[8].clone()),frame)
+            .checked(checked)
+    }
+    pub(super) fn render_audio(&mut self,_w:&mut Window,cx:&mut Context<Self>)->AnyElement {
+        let t=self.theme.read(cx).clone();let common=crate::preview_window::common_header::metrics(&t);
+        let frame=self.frame.clone().unwrap_or_else(||semantic::frame(0,t.clone()));
+        let inset = body_style::inset(&t);
+        let small_font=common.mode_font;let waveform_height=audio_waveform_height(&t);
+        let height=audio_card_height(&t);
+        let body_height=height-common.footer_height;
+        let duration=self.status.as_ref().filter(|s|s.duration_ms>0).map(|s|s.duration_ms)
+            .or_else(||self.waveform.as_ref().map(|wave|wave.display_duration_ms())).unwrap_or(0);
+        let position=self.draft_seek.or_else(||self.status.as_ref().map(|s|s.position_ms)).unwrap_or(0);
+        let ratio=self.waveform.as_ref().map(|wave|wave.played_ratio(position))
+            .unwrap_or_else(||if duration>0 {(position as f32/duration as f32).clamp(0.,1.)}else{0.});
+        let elapsed=presentation::audio_elapsed(position);
+        let total=if duration>0 {presentation::format_ms(duration)}else{"—".into()};
+        let silent=self.waveform.as_ref().is_some_and(|wave|wave.bins.iter().filter(|b|b.frames>0).all(|b|b.minimum==0&&b.maximum==0));
+        let metadata=self.waveform.as_ref().map(|wave| {
+            let m=wave.metadata;let channels=match m.channels {1=>"单声道".into(),2=>"立体声".into(),n=>format!("{n} 声道")};
+            let khz=if m.sample_rate%1000==0 {format!("{}",m.sample_rate/1000)}else{format!("{:.1}",m.sample_rate as f64/1000.)};
+            let extension=self.file.path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+            // MF produces PCM16 for analysis. That is not the original bit depth
+            // of compressed files; only the direct PCM WAV decoder attests it.
+            let depth=if extension=="WAV" {format!(" / {} bit",m.bits_per_sample)}else{String::new()};
+            format!("{extension} · {khz} kHz{depth} · {channels}")
+        }).unwrap_or_else(||self.file.path.extension().unwrap_or_default().to_string_lossy().to_uppercase());
+        let failed=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Failed);
+        let mut footer = metadata;
+        if silent { footer.push_str(" · 无声样本"); }
+        if failed { footer.push_str(&format!(" · 无法播放：{}", self.message)); }
+        else if self.muted { footer.push_str(" · 已静音"); }
+        let clock=|id,value:String|semantic::element(div().flex_shrink_0().text_size(px(small_font)).text_color(rgb(t.muted))
+            .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
+        let playing=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Playing);
+        let transport=div().w_full().min_w_0().h(px(common.action_edge)).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
+            .child(self.button(80,if playing {"暂停"}else{"播放"},0,&frame,cx))
+            .child(clock(180,elapsed)).child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
+            .child(clock(181,total)).child(self.audio_loop_button(&frame,cx));
+        let wave=self.waveform.clone();let color=t.accent;let unplayed=rgba((t.muted<<8)|0x55);
+        let graph=if let Some(wave)=wave {
+            let label=format!("真实 PCM16 波形 · {} 帧 · {} 声道 · {} bins",wave.metadata.frame_count,wave.metadata.channels,wave.bins.len());
+            semantic::element(div().w_full().h(px(waveform_height)).flex_none().child(canvas(|_,_,_|(),move|b,_,window,_| {
+                let width=f32::from(b.size.width);let height=f32::from(b.size.height);
+                let count=(width/6.).floor().max(1.)as usize;let count=count.min(wave.bins.len());
+                let step=width/count as f32;let bar=(step*0.43).clamp(1.,3.);
+                for i in 0..count {
+                    let bins=&wave.bins[i*wave.bins.len()/count..((i+1)*wave.bins.len()/count).max(i*wave.bins.len()/count+1)];
+                    let covered=bins.iter().any(|b|b.frames>0);if !covered {continue;}
+                    let minimum=bins.iter().filter(|b|b.frames>0).map(|b|b.minimum).min().unwrap_or(0)as f32/32768.;
+                    let maximum=bins.iter().filter(|b|b.frames>0).map(|b|b.maximum).max().unwrap_or(0)as f32/32768.;
+                    let top=height*(0.5-maximum*0.5);let bottom=height*(0.5-minimum*0.5);
+                    let ink=if (i as f32+0.5)/count as f32<=ratio {rgb(color).into()}else{unplayed};
+                    window.paint_quad(fill(Bounds::new(point(b.left()+px(i as f32*step),b.top()+px(top)),
+                        size(px(bar),px((bottom-top).max(1.)))),ink).corner_radii(px(bar/2.)));
+                }
+            }).size_full()),185,1,fm_platform_windows::accessibility::Role::Image,label,None,None,&frame).into_any_element()
+        } else {
+            semantic::element(div().w_full().h(px(waveform_height)).flex_none().flex().items_center().justify_center().overflow_hidden()
+                .text_color(rgb(t.muted)).text_size(px(small_font)).child(self.waveform_message.clone()),185,1,
+                fm_platform_windows::accessibility::Role::Label,self.waveform_message.clone(),None,None,&frame).into_any_element()
+        };
+        let player = body_style::panel(div(), &t, t.raised).w_full().min_w_0()
+            .flex().flex_col().p(px(t.gap)).gap(px(t.gap * 0.75))
+            .child(graph).child(transport);
+        body_style::workspace(&t).w_full().min_w_0().h(px(height)).flex_shrink_0().flex().flex_col()
+            .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
+            .child(div().w_full().min_w_0().h(px(body_height)).flex_shrink_0().p(px(inset)).child(player))
+            .child(div().w_full().min_w_0().h(px(common.footer_height)).flex_shrink_0().flex().items_center()
+                .px(px(inset)).border_t_1().border_color(crate::preview_window::common_header::divider_color(&t))
+                .bg(rgb(t.raised)).gap(px(t.gap*0.5))
+                .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(if failed{t.danger}else{t.muted}))
+                    .child(crate::ui_elided_label::label(footer.clone(),small_font,crate::ui_elided_label::Elide::Middle)),183,1,
+                    fm_platform_windows::accessibility::Role::Label,footer,None,None,&frame))
+                .child(self.button(85,if self.muted{"取消静音"}else{"静音"},5,&frame,cx)))
+            .into_any_element()
+    }
+}
+
+pub(crate) fn audio_card_height(theme: &ThemeSnapshot) -> f32 {
+    let header = crate::preview_window::common_header::metrics(theme);
+    // Outer insets, card padding and border, and the waveform-to-controls gap.
+    body_style::inset(theme) * 2. + theme.gap * 2.75 + 2.
+        + audio_waveform_height(theme) + header.action_edge + header.footer_height
+}
+
+fn audio_waveform_height(theme: &ThemeSnapshot) -> f32 {
+    (theme.details_font_size * 3.5).max(48.)
+}

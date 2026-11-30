@@ -1,0 +1,965 @@
+//! A separate, process-shared thumbnail actor. No GPUI types or interactive Preview lane.
+pub use fm_preview::thumbnails::{is_image,is_video};
+#[path = "view_thumbnail_discovery.rs"]
+mod discovery;
+#[path = "poster_stat.rs"]
+mod poster_stat;
+#[path = "view_thumbnail_cache.rs"]
+mod disk_cache;
+use fm_contracts::{Cancel, Entry, FileId, RowId, Ticket};
+use fm_preview::{Pixels, thumbnails};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak, atomic::{AtomicBool, Ordering}},
+    task::{Context, Poll, Waker},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const MAX_PENDING: usize = 128;
+pub const MAX_REQUESTS: usize = 256;
+pub const MAX_EVENTS: usize = 16;
+pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const CACHE_ITEMS: usize = 128;
+static PERSIST_THUMBNAILS: AtomicBool = AtomicBool::new(true);
+
+pub fn persist_thumbnails(enabled: bool) {
+    PERSIST_THUMBNAILS.store(enabled, Ordering::Release);
+}
+
+/// Lossless mapping of the frozen view Token; all fields participate in identity checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Token {
+    pub owner: u64,
+    pub source_epoch: u64,
+    pub sequence: u64,
+    pub ticket: Ticket,
+    pub revision: u64,
+    pub query_generation: u64,
+    pub index: usize,
+    pub row: RowId,
+    pub physical_edge: u32,
+}
+#[derive(Clone)]
+pub struct Request {
+    pub token: Token,
+    pub entry: Entry,
+    pub cancel: Cancel,
+}
+pub use fm_preview::thumbnails::{FolderFileTypes, FolderOccupancy};
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    FolderNonempty { token: Token },
+    Manifest {
+        token: Token,
+        candidates: Vec<Entry>,
+        occupancy: FolderOccupancy,
+        file_types: FolderFileTypes,
+        folder_poster: Option<Arc<Pixels>>,
+    },
+    FolderPoster { token: Token, pixels: Option<Arc<Pixels>> },
+    Image {
+        token: Token,
+        candidate: Entry,
+        pixels: Option<Arc<Pixels>>,
+    },
+    DiscoveryFailed {
+        token: Token,
+    },
+    Invalidated {
+        token: Token,
+    },
+}
+impl Event {
+    pub fn token(&self) -> Token {
+        match self {
+            Self::FolderNonempty { token }
+            | Self::Manifest { token, .. }
+            | Self::FolderPoster { token, .. }
+            | Self::Image { token, .. }
+            | Self::DiscoveryFailed { token }
+            | Self::Invalidated { token } => *token,
+        }
+    }
+}
+trait Backend: Send + Sync + 'static {
+    fn current(&self, entry: &Entry) -> io::Result<bool>;
+    fn discover(&self, entry: &Entry, cancel: &Cancel) -> io::Result<Vec<Entry>>;
+    fn folder_stamp(&self, entry: &Entry) -> io::Result<u128> {
+        Ok(entry.modified_ms as u128)
+    }
+    fn begin_discovery(
+        &self,
+        entry: &Entry,
+        cancel: &Cancel,
+    ) -> io::Result<Box<dyn discovery::Scan>> {
+        Ok(Box::new(discovery::Complete(self.discover(entry, cancel)?)))
+    }
+    fn stamp(&self, entry: &Entry) -> io::Result<u128>;
+    fn decode(&self, entry: &Entry, edge: u32, cancel: &Cancel) -> io::Result<Pixels>;
+}
+struct Native;
+impl Backend for Native {
+    fn folder_stamp(&self, entry: &Entry) -> io::Result<u128> {
+        Ok(std::fs::metadata(&entry.file.path)?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos())
+    }
+    fn current(&self, entry: &Entry) -> io::Result<bool> {
+        Ok(thumbnails::same_source(
+            entry,
+            &fm_platform_windows::inspect(&entry.file.path)?,
+        ))
+    }
+    fn discover(&self, entry: &Entry, cancel: &Cancel) -> io::Result<Vec<Entry>> {
+        thumbnails::discover(entry, cancel)
+    }
+    fn begin_discovery(
+        &self,
+        entry: &Entry,
+        cancel: &Cancel,
+    ) -> io::Result<Box<dyn discovery::Scan>> {
+        Ok(Box::new(thumbnails::DiscoveryCursor::open(entry, cancel)?))
+    }
+    fn stamp(&self, entry: &Entry) -> io::Result<u128> {
+        let source = fm_platform_windows::source_lease(&entry.file.path, false)?;
+        if fm_platform_windows::identity(&source)? != entry.file.id {
+            return Err(io::Error::other("thumbnail identity changed"));
+        }
+        let metadata = source.metadata()?;
+        if metadata.len() != entry.size {
+            return Err(io::Error::other("thumbnail size changed"));
+        }
+        Ok(metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos())
+    }
+    fn decode(&self, entry: &Entry, edge: u32, cancel: &Cancel) -> io::Result<Pixels> {
+        thumbnails::read_observed(&entry.file, edge, cancel, &mut crate::observe_decoder)
+    }
+}
+#[derive(Clone, Eq, PartialEq)]
+struct Key {
+    id: FileId,
+    path: PathBuf,
+    size: u64,
+    modified_ms: u64,
+    stamp: u128,
+    edge: u32,
+}
+struct Cached {
+    key: Key,
+    pixels: Arc<Pixels>,
+}
+#[derive(Clone)]
+struct Work {
+    request: Request,
+    candidates: Vec<Entry>,
+    manifest_sent: bool,
+    nonempty_sent: bool,
+    folder_video: Option<(Key, bool)>,
+    discovery_done: bool,
+}
+#[derive(Default)]
+struct State {
+    closed: bool,
+    owners: HashSet<u64>,
+    active: HashMap<Token, Work>,
+    queue: VecDeque<Token>,
+    events: VecDeque<Event>,
+    cache: VecDeque<Cached>,
+    bytes: usize,
+    wakers: HashMap<u64, Waker>,
+    discovery_epoch: u64,
+    discovery_stats: (usize, usize, usize),
+}
+impl State {
+    fn live(&self, token: Token) -> bool {
+        !self.closed
+            && self
+                .active
+                .get(&token)
+                .is_some_and(|w| !w.request.cancel.is_cancelled())
+    }
+    fn remove(&mut self, token: Token) {
+        if let Some(work) = self.active.remove(&token) {
+            work.request.cancel.cancel();
+        }
+        self.queue.retain(|t| *t != token);
+        self.events.retain(|e| e.token() != token);
+    }
+    fn prune(&mut self) {
+        let expired: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(_, w)| w.request.cancel.is_cancelled())
+            .map(|(t, _)| *t)
+            .collect();
+        for token in expired {
+            self.remove(token);
+        }
+    }
+    fn cached(&mut self, key: &Key) -> Option<Arc<Pixels>> {
+        let index = self.cache.iter().position(|c| c.key == *key)?;
+        let cached = self.cache.remove(index)?;
+        let pixels = cached.pixels.clone();
+        self.cache.push_back(cached);
+        Some(pixels)
+    }
+    fn store(&mut self, key: Key, pixels: Arc<Pixels>) {
+        // Expire older content for the same file path, including sub-millisecond changes.
+        self.evict(|old| old.id == key.id && old.path == key.path && old.stamp != key.stamp);
+        let cost = pixels.bgra.len();
+        if cost > CACHE_BYTES {
+            return;
+        }
+        while self.bytes + cost > CACHE_BYTES || self.cache.len() >= CACHE_ITEMS {
+            if let Some(old) = self.cache.pop_front() {
+                self.bytes -= old.pixels.bgra.len();
+            } else {
+                break;
+            }
+        }
+        self.bytes += cost;
+        self.cache.push_back(Cached { key, pixels });
+    }
+    fn evict(&mut self, matches: impl Fn(&Key) -> bool) {
+        self.cache.retain(|c| !matches(&c.key));
+        self.bytes = self.cache.iter().map(|c| c.pixels.bgra.len()).sum();
+    }
+}
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+struct Driver {
+    shared: Arc<Shared>,
+}
+impl Drop for Driver {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.closed = true;
+        let tokens: Vec<_> = state.active.keys().copied().collect();
+        for token in tokens {
+            state.remove(token);
+        }
+        state.cache.clear();
+        state.bytes = 0;
+        let wakers: Vec<_> = state.wakers.drain().map(|(_, w)| w).collect();
+        drop(state);
+        self.shared.changed.notify_all();
+        for waker in wakers {
+            waker.wake();
+        }
+        // No join on the UI thread. Cancellation kills and reaps the owned decoder child.
+    }
+}
+#[derive(Clone)]
+pub struct Service(Arc<Driver>);
+pub struct Receiver {
+    shared: Arc<Shared>,
+    owner: u64,
+}
+pub struct Next(Arc<Receiver>);
+#[derive(Clone, Copy, Debug)]
+pub struct Stats {
+    pub requests: usize,
+    pub pending: usize,
+    pub events: usize,
+    pub cache_items: usize,
+    pub cache_bytes: usize,
+    pub discovery_items: usize,
+    pub discovery_bytes: usize,
+    pub discovery_cursors: usize,
+}
+impl Service {
+    pub fn shared() -> io::Result<Self> {
+        static INSTANCE: OnceLock<Mutex<Weak<Driver>>> = OnceLock::new();
+        let mut instance = INSTANCE
+            .get_or_init(|| Mutex::new(Weak::new()))
+            .lock()
+            .unwrap();
+        if let Some(driver) = instance.upgrade() {
+            return Ok(Self(driver));
+        }
+        let service = Self::start_worker(Arc::new(Native), crate::data_paths::configured_directory())?;
+        *instance = Arc::downgrade(&service.0);
+        Ok(service)
+    }
+    #[cfg(test)]
+    fn start(backend: Arc<dyn Backend>) -> io::Result<Self> {
+        Self::start_worker(backend, None)
+    }
+    fn start_worker(backend: Arc<dyn Backend>, cache_root: Option<PathBuf>) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        });
+        let worker = shared.clone();
+        thread::Builder::new()
+            .name("view-thumbnails".into())
+            .spawn(move || run(worker, backend, cache_root))?;
+        Ok(Self(Arc::new(Driver { shared })))
+    }
+    pub fn receiver(&self, owner: u64) -> io::Result<Receiver> {
+        let mut state = self.0.shared.state.lock().unwrap();
+        if state.owners.len() >= fm_contracts::DIRECTORY_PANELS {
+            return Err(io::Error::other("thumbnail owner budget exceeded"));
+        }
+        if !state.owners.insert(owner) {
+            return Err(io::Error::other("thumbnail owner already attached"));
+        }
+        Ok(Receiver {
+            shared: self.0.shared.clone(),
+            owner,
+        })
+    }
+    /// Nonblocking admission. Caller must fail returned tokens through the view receiver.
+    /// `start` is ordered nearest-visible first; this batch takes precedence over old queued work.
+    pub fn submit(&self, start: Vec<Request>, cancel: &[Token]) -> Vec<Token> {
+        let shared = &self.0.shared;
+        let mut state = shared.state.lock().unwrap();
+        for token in cancel {
+            state.remove(*token);
+        }
+        state.prune();
+        let mut failed = vec![];
+        let mut admitted = vec![];
+        for mut request in start {
+            let token = request.token;
+            if request.cancel.is_cancelled() {
+                continue;
+            }
+            if state.closed
+                || request.entry.is_link
+                || !(1..=500).contains(&token.physical_edge)
+                || !state.owners.contains(&token.owner)
+            {
+                failed.push(token);
+                continue;
+            }
+            if state.active.contains_key(&token) {
+                continue;
+            }
+            if admitted.len() >= MAX_PENDING {
+                failed.push(token);
+                continue;
+            }
+            let previous = state
+                .active
+                .keys()
+                .find(|t| t.owner == token.owner && t.row == token.row)
+                .copied();
+            if let Some(previous) = previous {
+                if (previous.source_epoch, previous.sequence)
+                    >= (token.source_epoch, token.sequence)
+                {
+                    continue;
+                }
+                state.remove(previous);
+            }
+            if state.queue.len() >= MAX_PENDING {
+                if let Some(old) = state.queue.pop_back() {
+                    state.remove(old);
+                    failed.push(old);
+                }
+            }
+            if state.active.len() >= MAX_REQUESTS {
+                failed.push(token);
+                continue;
+            }
+            request.cancel = request.cancel.child();
+            state.active.insert(
+                token,
+                Work {
+                    request,
+                    candidates: vec![],
+                    manifest_sent: false,
+                    nonempty_sent: false,
+                    folder_video: None,
+                    discovery_done: false,
+                },
+            );
+            state.queue.push_front(token);
+            admitted.push(token);
+        }
+        // Preserve caller's near-to-far order within the newest batch.
+        state.queue.retain(|t| !admitted.contains(t));
+        for token in admitted.into_iter().rev() {
+            if state.active.contains_key(&token) {
+                state.queue.push_front(token);
+            }
+        }
+        shared.changed.notify_all();
+        failed
+    }
+    pub fn close_owner(&self, owner: u64) {
+        close_owner(&self.0.shared, owner);
+    }
+    /// Call for watched content changes. Folder covers also invalidate when a child changes.
+    /// Returned tokens are delivered synchronously by the host, avoiding an unbounded control queue.
+    pub fn invalidate_paths(&self, paths: &[PathBuf]) -> Vec<Token> {
+        let shared = &self.0.shared;
+        let mut state = shared.state.lock().unwrap();
+        state.discovery_epoch = state.discovery_epoch.wrapping_add(1);
+        let affected: Vec<_> = state
+            .active
+            .iter()
+            .filter(|(_, w)| {
+                paths.iter().any(|p| {
+                    related(p, &w.request.entry.file.path)
+                        || w.candidates.iter().any(|c| related(p, &c.file.path))
+                })
+            })
+            .map(|(t, _)| *t)
+            .collect();
+        for token in &affected {
+            state.remove(*token);
+        }
+        state.evict(|k| paths.iter().any(|p| related(p, &k.path)));
+        shared.changed.notify_all();
+        affected
+    }
+    pub fn stats(&self) -> Stats {
+        let s = self.0.shared.state.lock().unwrap();
+        Stats {
+            requests: s.active.len(),
+            pending: s.queue.len(),
+            events: s.events.len(),
+            cache_items: s.cache.len(),
+            cache_bytes: s.bytes,
+            discovery_items: s.discovery_stats.0,
+            discovery_bytes: s.discovery_stats.1,
+            discovery_cursors: s.discovery_stats.2,
+        }
+    }
+}
+fn related(a: &Path, b: &Path) -> bool {
+    let a = fm_contracts::path_key(a);
+    let b = fm_contracts::path_key(b);
+    a == b
+        || a.strip_prefix(&b).is_some_and(|s| s.starts_with("005c"))
+        || b.strip_prefix(&a).is_some_and(|s| s.starts_with("005c"))
+}
+fn close_owner(shared: &Shared, owner: u64) {
+    let mut state = shared.state.lock().unwrap();
+    state.owners.remove(&owner);
+    let tokens: Vec<_> = state
+        .active
+        .keys()
+        .filter(|t| t.owner == owner)
+        .copied()
+        .collect();
+    for token in tokens {
+        state.remove(token);
+    }
+    if state.owners.is_empty() {
+        state.cache.clear();
+        state.bytes = 0;
+    }
+    let waker = state.wakers.remove(&owner);
+    drop(state);
+    shared.changed.notify_all();
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+impl Receiver {
+    /// One async consumer per owner. Registering a waker performs no file IO.
+    pub fn next(self: &Arc<Self>) -> Next {
+        Next(self.clone())
+    }
+    /// Blocking only on a background executor; never call from the UI thread.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<Event> {
+        let end = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap();
+        loop {
+            state.prune();
+            if let Some(index) = state
+                .events
+                .iter()
+                .position(|e| e.token().owner == self.owner)
+            {
+                let event = state.events.remove(index);
+                self.shared.changed.notify_all();
+                return event;
+            }
+            if state.closed || !state.owners.contains(&self.owner) || Instant::now() >= end {
+                return None;
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, end.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .0;
+        }
+    }
+    pub fn is_closed(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.closed || !state.owners.contains(&self.owner)
+    }
+}
+impl Future for Next {
+    type Output = Option<Event>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let receiver = &self.0;
+        let mut state = receiver.shared.state.lock().unwrap();
+        state.prune();
+        if let Some(index) = state
+            .events
+            .iter()
+            .position(|e| e.token().owner == receiver.owner)
+        {
+            let event = state.events.remove(index);
+            state.wakers.remove(&receiver.owner);
+            receiver.shared.changed.notify_all();
+            return Poll::Ready(event);
+        }
+        if state.closed || !state.owners.contains(&receiver.owner) {
+            return Poll::Ready(None);
+        }
+        state.wakers.insert(receiver.owner, cx.waker().clone());
+        Poll::Pending
+    }
+}
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        close_owner(&self.shared, self.owner);
+    }
+}
+fn emit(shared: &Shared, event: Event, cancel: &Cancel) -> bool {
+    let token = event.token();
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        if cancel.is_cancelled() || !state.live(token) {
+            return false;
+        }
+        if state.events.len() < MAX_EVENTS {
+            state.events.push_back(event);
+            let waker = state.wakers.remove(&token.owner);
+            drop(state);
+            shared.changed.notify_all();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            return true;
+        }
+        state = shared
+            .changed
+            .wait_timeout(state, Duration::from_millis(20))
+            .unwrap()
+            .0;
+        state.prune();
+    }
+}
+fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, cache_root: Option<PathBuf>) {
+    let _ = fm_platform_windows::thumbnail_preview::lower_background_priority();
+    let mut folders = discovery::Store::default();
+    let mut disk = None;
+    let mut last_policy = None;
+    loop {
+        let enabled = PERSIST_THUMBNAILS.load(Ordering::Acquire);
+        if last_policy != Some(enabled) {
+            last_policy = Some(enabled);
+            disk = None;
+            if let Some(root) = &cache_root {
+                if enabled { disk = disk_cache::Cache::open(root).ok(); }
+                else { let _ = disk_cache::remove(root); }
+            }
+        }
+        let (owners, epoch) = {
+            let state = shared.state.lock().unwrap();
+            (state.owners.clone(), state.discovery_epoch)
+        };
+        folders.maintain(&owners, epoch);
+        shared.state.lock().unwrap().discovery_stats = folders.stats();
+        let work = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                state.prune();
+                if state.closed {
+                    return;
+                }
+                if let Some(token) = state.queue.pop_front() {
+                    if let Some(work) = state.active.get(&token).cloned() {
+                        break Some(work);
+                    }
+                }
+                if state.queue.is_empty() {
+                    if let Some(work) = state
+                        .active
+                        .values()
+                        .filter(|w| {
+                            w.request.entry.is_dir
+                                && !w.discovery_done
+                                && !w.request.cancel.is_cancelled()
+                        })
+                        .max_by_key(|w| w.request.token.sequence)
+                        .cloned()
+                    {
+                        break Some(work);
+                    }
+                }
+                if state.queue.is_empty() {
+                    drop(
+                        shared
+                            .changed
+                            .wait_timeout(state, Duration::from_millis(100))
+                            .unwrap(),
+                    );
+                    break None;
+                }
+            }
+        };
+        let Some(work) = work else {
+            continue;
+        };
+        let token = work.request.token;
+        let result = process(&shared, backend.as_ref(), &work, &mut folders, disk.as_mut());
+        shared.state.lock().unwrap().discovery_stats = folders.stats();
+        if result.is_err() {
+            settle_failed(&shared, token);
+        }
+    }
+}
+/// A read-interlock child may stop while the viewport lease stays live. Every
+/// remaining slot still needs a terminal reply; a cancelled/replaced viewport
+/// is filtered by live/emit and must receive nothing.
+fn settle_failed(shared: &Shared, token: Token) {
+    let work = {
+        let mut state = shared.state.lock().unwrap();
+        if !state.live(token) { return; }
+        let work = state.active.get_mut(&token).unwrap();
+        work.discovery_done = true;
+        work.clone()
+    };
+    if work.manifest_sent {
+        // The view's manifest is immutable. DiscoveryFailed cannot replace a
+        // nonempty manifest; duplicate terminals for Ready slots are ignored.
+        for candidate in work.candidates {
+            if !emit(shared, Event::Image { token, candidate, pixels: None }, &work.request.cancel) {
+                break;
+            }
+        }
+    } else {
+        emit(shared, Event::DiscoveryFailed { token }, &work.request.cancel);
+    }
+}
+fn continue_discovery(shared: &Shared, token: Token, complete: bool) {
+    let mut state = shared.state.lock().unwrap();
+    if !state.live(token) {
+        return;
+    }
+    state.active.get_mut(&token).unwrap().discovery_done = complete;
+    // A full queue defers this low-priority continuation in its already-bounded lease.
+    // The actor picks unfinished leases when queued visible work has drained.
+    if !complete && state.queue.len() < MAX_PENDING && !state.queue.contains(&token) {
+        state.queue.push_back(token);
+    }
+    shared.changed.notify_all();
+}
+fn process(
+    shared: &Shared,
+    backend: &dyn Backend,
+    work: &Work,
+    folders: &mut discovery::Store,
+    disk: Option<&mut disk_cache::Cache>,
+) -> io::Result<()> {
+    let request = &work.request;
+    let guard = fm_contracts::file_reads()
+        .enter(
+            &request.entry.file.path,
+            request.entry.is_dir,
+            &request.cancel,
+        )
+        .map_err(io::Error::other)?;
+    let result = process_with_cancel(shared, backend, work, folders, &guard.cancel, disk);
+    if guard.cancel.is_cancelled() {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "thumbnail read interrupted"))
+    } else {
+        result
+    }
+}
+// Register the selected path/version even on a cold cache. Query metadata by name only.
+fn folder_registration(shared: &Shared, path: &Path, edge: u32) -> Option<(Key,Option<Arc<Pixels>>)> {
+    let (id,size,stamp) = poster_stat::version(path)?;
+    let wanted = Key { id,path:path.to_owned(),size,stamp,modified_ms:(stamp/1_000_000) as u64,edge };
+    let mut state = shared.state.lock().unwrap();
+    let key = state.cache.iter().filter(|c| same_video_version(&c.key,&wanted))
+        .min_by_key(|c| (c.key.edge < edge,c.key.edge.abs_diff(edge))).map(|c|c.key.clone());
+    let pixels = key.and_then(|k|state.cached(&k));
+    Some((wanted,pixels))
+}
+
+fn same_video_version(a:&Key,b:&Key) -> bool {
+    a.path==b.path && a.id==b.id && a.size==b.size && a.stamp==b.stamp
+}
+
+// A direct video request already did the identity/version checks. Update only living
+// folder leases registered for this exact file; no new directory or decoder request.
+fn publish_folder_poster(shared:&Shared,path:&Path,version:Option<&Key>,pixels:Option<&Arc<Pixels>>) {
+    let mut updates=Vec::new();
+    {
+        let mut state=shared.state.lock().unwrap();
+        for (&token,work) in &mut state.active {
+            if work.request.cancel.is_cancelled() { continue; }
+            let Some((wanted,shown)) = &mut work.folder_video else { continue };
+            if wanted.path != path { continue; }
+            let exact=version.is_some_and(|key| same_video_version(key,wanted));
+            let next = if exact && !*shown && pixels.is_some() { pixels.cloned() }
+                else if !exact && *shown { None } else { continue };
+            *shown=next.is_some();
+            updates.push((token,work.request.cancel.clone(),next));
+        }
+    }
+    for (token,cancel,pixels) in updates {
+        emit(shared,Event::FolderPoster{token,pixels},&cancel);
+    }
+}
+
+fn process_with_cancel(
+    shared: &Shared,
+    backend: &dyn Backend,
+    work: &Work,
+    folders: &mut discovery::Store,
+    cancel: &Cancel,
+    mut disk: Option<&mut disk_cache::Cache>,
+) -> io::Result<()> {
+    let request = &work.request;
+    let token = request.token;
+    if !backend.current(&request.entry)? {
+        // Retrying an obsolete captured root would spin until the directory watch updates it.
+        emit(shared, Event::DiscoveryFailed { token }, cancel);
+        continue_discovery(shared, token, true);
+        return Ok(());
+    }
+    let (candidates, complete, occupancy, file_types, folder_video) = if request.entry.is_dir {
+        let live = {
+            let state = shared.state.lock().unwrap();
+            state
+                .active
+                .iter()
+                .filter(|(t, w)| state.live(**t) && w.request.entry.is_dir && !w.discovery_done)
+                .map(|(t, w)| (*t, w.request.entry.clone()))
+                .collect::<Vec<_>>()
+        };
+        let Some(batch) = folders.next(backend, work, &live, cancel)? else {
+            continue_discovery(shared, token, false);
+            thread::park_timeout(Duration::from_millis(1));
+            return Ok(());
+        };
+        if !batch.complete {
+            // One early positive fact, never an early empty or a partial media manifest.
+            if batch.occupancy == FolderOccupancy::Nonempty && !work.nonempty_sent {
+                {
+                    let mut state = shared.state.lock().unwrap();
+                    if !state.live(token) { return Ok(()); }
+                    state.active.get_mut(&token).unwrap().nonempty_sent = true;
+                }
+                if !emit(shared, Event::FolderNonempty { token }, cancel) { return Ok(()); }
+            }
+            // An immutable manifest must describe the final bounded candidate
+            // set. Publishing each partial set repeatedly invalidates the view
+            // lease, discards ready photos and restarts the folder animation.
+            continue_discovery(shared, token, false);
+            thread::park_timeout(Duration::from_millis(1));
+            return Ok(());
+        }
+        if work.manifest_sent {
+            if work.candidates.len() != batch.candidates.len()
+                || work
+                    .candidates
+                    .iter()
+                    .zip(&batch.candidates)
+                    .any(|(a, b)| !thumbnails::same_entry(a, b))
+            {
+                // The frozen view manifest is immutable. Cache progress and request a fresh
+                // lease; the next demand paints the grown snapshot without starting over.
+                continue_discovery(shared, token, true);
+                emit(shared, Event::Invalidated { token }, cancel);
+            } else {
+                continue_discovery(shared, token, batch.complete);
+            }
+            thread::park_timeout(Duration::from_millis(1));
+            return Ok(());
+        }
+        (batch.candidates, batch.complete, batch.occupancy, batch.file_types, batch.folder_video)
+    } else {
+        (backend.discover(&request.entry, cancel)?, true, FolderOccupancy::Unknown, FolderFileTypes::default(), None)
+    };
+    if candidates.len() > if request.entry.is_dir { 3 } else { 1 }
+        || candidates
+            .iter()
+            .any(|c| c.is_dir || c.is_link || !thumbnails::supports_file(&c.file.path))
+    {
+        return Err(io::Error::other("thumbnail discovery violated contract"));
+    }
+    let registration=folder_video.as_deref().and_then(|p|folder_registration(shared,p,token.physical_edge));
+    let folder_poster=registration.as_ref().and_then(|(_,p)|p.clone());
+    {
+        let mut state = shared.state.lock().unwrap();
+        if !state.live(token) {
+            return Ok(());
+        }
+        let current = state.active.get_mut(&token).unwrap();
+        current.folder_video=registration.map(|(key,p)|(key,p.is_some()));
+        current.candidates = candidates.clone();
+        current.manifest_sent = request.entry.is_dir;
+    }
+    if request.entry.is_dir
+        && !emit(
+            shared,
+            Event::Manifest {
+                token,
+                candidates: candidates.clone(),
+                occupancy,
+                file_types,
+                folder_poster,
+            },
+            cancel,
+        )
+    {
+        return Ok(());
+    }
+    if candidates.is_empty() && !request.entry.is_dir {
+        emit(
+            shared,
+            Event::Image {
+                token,
+                candidate: request.entry.clone(),
+                pixels: None,
+            },
+            cancel,
+        );
+    }
+    for candidate in candidates {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        // Defensive boundary for custom backends as well as native discovery.
+        if request.entry.is_dir && thumbnails::is_video(&candidate.file.path) {
+            return Err(io::Error::other("video must be a cache-only folder insert"));
+        }
+        match backend.current(&candidate) {
+            Ok(true) => {}
+            Ok(false) => {
+                folders.remove(&request.entry);
+                continue_discovery(shared, token, true);
+                emit(shared, Event::Invalidated { token }, cancel);
+                return Ok(());
+            }
+            Err(_) => {
+                emit(
+                    shared,
+                    Event::Image {
+                        token,
+                        candidate,
+                        pixels: None,
+                    },
+                    cancel,
+                );
+                continue;
+            }
+        }
+        let stamp = match backend.stamp(&candidate) {
+            Ok(stamp) => stamp,
+            Err(_) => {
+                emit(
+                    shared,
+                    Event::Image {
+                        token,
+                        candidate,
+                        pixels: None,
+                    },
+                    cancel,
+                );
+                continue;
+            }
+        };
+        let key = Key {
+            id: candidate.file.id,
+            path: candidate.file.path.clone(),
+            size: candidate.size,
+            modified_ms: candidate.modified_ms,
+            stamp,
+            edge: token.physical_edge,
+        };
+        let standalone_video=!request.entry.is_dir && thumbnails::is_video(&candidate.file.path);
+        if standalone_video { publish_folder_poster(shared,&key.path,Some(&key),None); }
+        let allow_disk = disk.is_some() && disk_cache::eligible(&candidate)
+            && PERSIST_THUMBNAILS.load(Ordering::Acquire);
+        let cached = shared.state.lock().unwrap().cached(&key);
+        let cached = cached.or_else(|| {
+            if !allow_disk { return None; }
+            disk.as_deref().and_then(|cache| cache.get(&key)).map(Arc::new)
+        });
+        let save = allow_disk && cached.is_none();
+        let pixels = cached.or_else(|| {
+            backend
+                .decode(&candidate, token.physical_edge, cancel)
+                .ok()
+                .filter(|p| thumbnails::validate_pixels(p, token.physical_edge).is_ok())
+                .map(Arc::new)
+        });
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        if !backend.current(&candidate).unwrap_or(false)
+            || backend.stamp(&candidate).ok() != Some(stamp)
+        {
+            if standalone_video { publish_folder_poster(shared,&key.path,None,None); }
+            folders.remove(&request.entry);
+            continue_discovery(shared, token, true);
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .evict(|k| k.id == candidate.file.id && k.path == candidate.file.path);
+            emit(shared, Event::Invalidated { token }, cancel);
+            return Ok(());
+        }
+        if let Some(pixels) = &pixels {
+            let mut state = shared.state.lock().unwrap();
+            if !state.live(token) {
+                return Ok(());
+            }
+            if state.cached(&key).is_none() {
+                state.store(key.clone(), pixels.clone());
+            }
+            drop(state);
+            if standalone_video { publish_folder_poster(shared,&key.path,Some(&key),Some(pixels)); }
+        }
+        if !emit(
+            shared,
+            Event::Image {
+                token,
+                candidate,
+                pixels: pixels.clone(),
+            },
+            cancel,
+        ) {
+            return Ok(());
+        }
+        if save && !cancel.is_cancelled() && PERSIST_THUMBNAILS.load(Ordering::Acquire) {
+            if let (Some(cache), Some(pixels)) = (disk.as_deref_mut(), pixels) {
+                let _ = cache.put(&key, &pixels);
+            }
+        }
+    }
+    continue_discovery(shared, token, complete);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "view_thumbnails_tests.rs"]
+mod tests;

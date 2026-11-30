@@ -1,0 +1,96 @@
+//! Minimal hub adapter; integration owns the existing confirmation/notification surfaces.
+use crate::*;
+use fm_application::operation_policy::{Admitted, Preferences};
+pub(super) fn snapshot(cx: &App) -> Preferences {
+    let shared = shared_preferences::entity(cx);
+    let p = &shared.read(cx).prefs;
+    Preferences {
+        operations: p.operations.clone(),
+        file_backup: p.file_backup.clone(),
+    }
+}
+impl OperationHub {
+    pub(super) fn sync_operation_preferences(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.operation_policy.apply(snapshot(cx)) {
+            self.message = e;
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+    /// Call after every existing shared-hub admission guard, including recycle/native Shell gates.
+    pub(super) fn request_with_preferences(
+        &mut self,
+        request: FileRequest,
+        content: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = (|| {
+            if self.busy || self.system_pending > 0 || self.operation_ids_exhausted {
+                return Err("Shared operation center is busy or unavailable".to_owned());
+            }
+            self.operation_policy.apply(snapshot(cx))?;
+            match self.operation_policy.prepare(request)? {
+                Some(admitted) => self.start_preference_request(admitted, content).map(|()| true),
+                None => {
+                    self.message =
+                        "Recycle confirmation required for the captured selection".into();
+                    Ok(false)
+                }
+            }
+        })();
+        let accepted = result.unwrap_or_else(|error| { self.message = error; false });
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+        accepted
+    }
+    fn start_preference_request(&mut self, admitted: Admitted, content: Option<Vec<u8>>) -> Result<(), String> {
+        let recycle = matches!(admitted.request.command, FileCommand::Recycle);
+        let tracked=recycle.then(||admitted.request.clone());
+        self.runtime.operate_request_with_content(
+            admitted.request,
+            self.roots.clone(),
+            admitted.preferences,
+            admitted.approval,
+            content,
+        )?;
+        if let Some(request)=tracked {self.delete_feedback.started(request);}
+        self.busy = true;
+        self.progress = None;
+        self.conflict = None;
+        self.operation_effects = None;
+        self.message = if recycle { fm_settings::localization::tr("正在移到回收站").into() }
+            else { "Operation captured; preparing".into() };
+        Ok(())
+    }
+    /// The caller must re-run current recycle/native Shell/native-drag admission guards.
+    pub(super) fn confirm_preference_delete(&mut self, operation: u64, cx: &mut Context<Self>) {
+        let result = (|| {
+            if self.busy || self.system_pending > 0 || self.operation_ids_exhausted {
+                return Err("Shared operation center is busy or unavailable".to_owned());
+            }
+            self.operation_policy.apply(snapshot(cx))?;
+            let admitted = self.operation_policy.confirm_delete(operation)?;
+            self.start_preference_request(admitted, None)
+        })();
+        if let Err(e) = result {
+            self.delete_feedback.error(operation,e.clone());
+            self.message = e;
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+    pub(super) fn accept_operation_effects(
+        &mut self,
+        effects: fm_operations::preferences::Effects,
+    ) {
+        record(serde_json::json!({"event":"operation_policy_effects","effects":effects}));
+        self.operation_effects = Some(effects);
+    }
+    pub(super) fn take_operation_notification(
+        &mut self,
+    ) -> Option<fm_operations::preferences::CompletionNotice> {
+        self.operation_effects
+            .as_mut()
+            .and_then(|e| e.notification.take())
+    }
+}

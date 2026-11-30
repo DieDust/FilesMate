@@ -1,0 +1,228 @@
+//! Source-only contract for the flattened Preferences extension of Next12.
+//! It plans a full atomic snapshot replacement; it does not open or save a
+//! Store, publish an active preference, query an index, or touch live profiles.
+use serde_json::{Map, Value};
+
+pub const KEY: &str = "filesmate.search_type_priority";
+pub const VERSION: u64 = 1;
+const APP: &str = "registered_apps";
+const RAW: [&str; 7] = ["application", "shortcut", "document", "folder",
+    "image", "media", "other"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lane { Legacy, Canonical }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rank {
+    pub lane: Lane,
+    pub order: Vec<String>,
+    pub observed_legacy: Vec<String>,
+}
+impl Rank {
+    pub fn projected(&self) -> Vec<String> { project(&self.order) }
+    pub fn mirror_conflict(&self) -> bool {
+        self.lane == Lane::Canonical && self.projected() != self.observed_legacy
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Error {
+    Shape(&'static str),
+    UnknownType(String),
+    DuplicateType(String),
+    UnsupportedVersion(u64),
+    Stale,
+    Overflow,
+    LegacyMirrorConflict,
+}
+
+fn project(order: &[String]) -> Vec<String> {
+    order.iter().filter(|kind| kind.as_str() != APP).cloned().collect()
+}
+
+fn checked_order(value: &Value, allow_app: bool) -> Result<Vec<String>, Error> {
+    let a = value.as_array().ok_or(Error::Shape("type order"))?;
+    if a.len() > RAW.len() + if allow_app { 1 } else { 0 } {
+        return Err(Error::Shape("type count"));
+    }
+    let mut result = Vec::with_capacity(a.len());
+    for v in a {
+        let s = v.as_str().ok_or(Error::Shape("type name"))?;
+        if !RAW.contains(&s) && !(allow_app && s == APP) {
+            return Err(Error::UnknownType(s.to_owned()));
+        }
+        if result.iter().any(|item| item == s) {
+            return Err(Error::DuplicateType(s.to_owned()));
+        }
+        result.push(s.to_owned());
+    }
+    Ok(result)
+}
+
+fn obj<'a>(v: &'a Value, step: &'static str) -> Result<&'a Map<String, Value>, Error> {
+    v.as_object().ok_or(Error::Shape(step))
+}
+fn sub<'a>(m: Option<&'a Map<String, Value>>, key: &'static str)
+    -> Result<Option<&'a Map<String, Value>>, Error>
+{
+    m.and_then(|m| m.get(key)).map(|v| obj(v, key)).transpose()
+}
+
+pub fn read(prefs: &Value) -> Result<Rank, Error> {
+    let prefs = obj(prefs, "preferences")?;
+    let search = sub(Some(prefs), "search")?;
+    let ranking = sub(search, "ranking")?;
+    let observed_legacy = ranking.and_then(|m| m.get("type_priority"))
+        .map(|v| checked_order(v, false)).transpose()?.unwrap_or_default();
+    let Some(ext) = prefs.get(KEY) else {
+        return Ok(Rank { lane: Lane::Legacy, order: observed_legacy.clone(), observed_legacy });
+    };
+    let ext = obj(ext, "order extension")?;
+    let version = ext.get("version").and_then(Value::as_u64).ok_or(Error::Shape("order version"))?;
+    if version != VERSION { return Err(Error::UnsupportedVersion(version)); }
+    let list = ext.get("order").ok_or(Error::Shape("canonical order missing"))?;
+    let order = checked_order(list, true)?;
+    Ok(Rank { lane: Lane::Canonical, order, observed_legacy })
+}
+
+fn slot<'a>(parent: &'a mut Map<String, Value>, key: &'static str)
+    -> Result<&'a mut Map<String, Value>, Error>
+{
+    parent.entry(key.to_owned()).or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut().ok_or(Error::Shape(key))
+}
+fn array(a: &[String]) -> Value {
+    Value::Array(a.iter().cloned().map(Value::String).collect())
+}
+
+pub struct EditPlan {
+    pub base_revision: u64,
+    pub snapshot: Value,
+}
+
+/// Called only by the user-authorized edit transaction, never on load or an
+/// unrelated save. Conflict resolution is deliberately out of scope.
+/// Consumers must compare the same prefs revision at actual enqueue, queue
+/// this entire snapshot, and publish only via the existing accepted writer.
+pub fn plan_edit(snapshot: &Value, expected_schema: u64, base_revision: u64,
+    requested_order: &Value) -> Result<Option<EditPlan>, Error>
+{
+    let root = obj(snapshot, "snapshot")?;
+    if root.get("schema").and_then(Value::as_u64) != Some(expected_schema) {
+        return Err(Error::Shape("snapshot schema"));
+    }
+    let revision = root.get("revision").and_then(Value::as_u64).ok_or(Error::Shape("revision"))?;
+    if revision != base_revision { return Err(Error::Stale); }
+    let prefs = root.get("preferences").ok_or(Error::Shape("preferences"))?;
+    let prior = read(prefs)?;
+    if prior.mirror_conflict() { return Err(Error::LegacyMirrorConflict); }
+    let order = checked_order(requested_order, true)?;
+    if prior.order == order { return Ok(None); }
+    let next_revision = revision.checked_add(1).ok_or(Error::Overflow)?;
+    let projection = project(&order);
+
+    let mut complete = snapshot.clone();
+    let root = complete.as_object_mut().ok_or(Error::Shape("snapshot"))?;
+    let prefs = slot(root, "preferences")?;
+    let ranking = slot(slot(prefs, "search")?, "ranking")?;
+    ranking.insert("type_priority".into(), array(&projection));
+
+    // No automatic schema migration for profiles using only legacy raw kinds.
+    // Existing v1 extension fields are preserved, even fields this version
+    // doesn't understand. Future versions never reach this branch.
+    if prior.lane == Lane::Canonical || order.iter().any(|s| s == APP) {
+        let ext = slot(prefs, KEY)?;
+        ext.insert("version".into(), Value::from(VERSION));
+        ext.insert("order".into(), array(&order));
+    }
+    root.insert("revision".into(), Value::from(next_revision));
+    Ok(Some(EditPlan { base_revision, snapshot: complete }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn old() -> Value {
+        json!({"schema":16,"revision":42,"preferences":{
+            "font":"Fixture Sans","navigation":{"keep":true},"peer_extension":{"x":1},
+            "search":{"ranking":{"type_priority":[],"smart_enabled":true},"usage_generation":9}
+        }})
+    }
+    fn canonical(order: Value) -> Value {
+        plan_edit(&old(),16,42,&order).unwrap().unwrap().snapshot
+    }
+    #[test]
+    fn apps_only_does_not_change_the_legacy_file_order() {
+        let x = canonical(json!([APP]));
+        let prefs = &x["preferences"];
+        assert_eq!(prefs[KEY]["order"], json!([APP]));
+        assert_eq!(prefs["search"]["ranking"]["type_priority"], json!([]));
+        assert_eq!(prefs["search"]["ranking"]["smart_enabled"], json!(true));
+        assert_eq!(prefs["search"]["usage_generation"], 9);
+        assert_eq!(read(prefs).unwrap().projected(), Vec::<String>::new());
+    }
+    #[test]
+    fn old_full_snapshot_rewrite_preserves_the_canonical_value_and_peers() {
+        let mut x = canonical(json!(["folder",APP,"document"]));
+        let before = x["preferences"][KEY].clone();
+        x["preferences"]["font"] = json!("Downgrade Font");
+        x["revision"] = json!(44);
+        let x: Value = serde_json::from_slice(&serde_json::to_vec_pretty(&x).unwrap()).unwrap();
+        assert_eq!(x["preferences"][KEY], before);
+        assert_eq!(x["preferences"]["peer_extension"], json!({"x":1}));
+        assert!(!read(&x["preferences"]).unwrap().mirror_conflict());
+    }
+    #[test]
+    fn old_raw_edit_is_reported_and_neither_order_is_replaced() {
+        let mut x = canonical(json!(["folder",APP,"document"]));
+        x["preferences"]["search"]["ranking"]["type_priority"] = json!(["document","folder"]);
+        x["revision"] = json!(44);
+        let r = read(&x["preferences"]).unwrap();
+        assert!(r.mirror_conflict());
+        assert_eq!(json!(r.order), json!(["folder",APP,"document"]));
+        assert_eq!(json!(r.observed_legacy), json!(["document","folder"]));
+        let before = x.clone();
+        assert!(matches!(plan_edit(&x,16,44,&json!([APP])),Err(Error::LegacyMirrorConflict)));
+        assert_eq!(x,before);
+    }
+    #[test]
+    fn invalid_values_and_future_extensions_cannot_be_overwritten() {
+        let mut x = canonical(json!([APP]));
+        x["preferences"][KEY] = json!({"version":2,"order":[APP],"future":{"a":[1,2]}});
+        let before = x.clone();
+        assert!(matches!(plan_edit(&x,16,43,&json!([])),Err(Error::UnsupportedVersion(2))));
+        assert_eq!(x,before);
+        let x = old();
+        for (v, err) in [(json!([APP,APP]), Error::DuplicateType(APP.into())),
+            (json!(["package_unknown"]), Error::UnknownType("package_unknown".into())),
+            (json!([4]), Error::Shape("type name"))] {
+            assert_eq!(plan_edit(&x,16,42,&v).err(), Some(err));
+        }
+    }
+    #[test]
+    fn only_full_pair_is_staged_input_unchanged_and_stale_edit_refused() {
+        let x = old();
+        let before = x.clone();
+        assert!(matches!(plan_edit(&x,16,41,&json!([APP])),Err(Error::Stale)));
+        let proposal = plan_edit(&x,16,42,&json!([APP,"document"])).unwrap().unwrap();
+        // Simulate rejected queue by not adopting the proposal.
+        assert_eq!(x,before);
+        assert_eq!(proposal.base_revision,42);
+        assert_eq!(proposal.snapshot["revision"],43);
+        assert_eq!(proposal.snapshot["preferences"][KEY]["order"],json!([APP,"document"]));
+        assert_eq!(proposal.snapshot["preferences"]["search"]["ranking"]["type_priority"],json!(["document"]));
+        assert!(matches!(plan_edit(&proposal.snapshot,16,42,&json!([APP])),Err(Error::Stale)));
+    }
+    #[test]
+    fn existing_extension_peer_keys_survive_and_raw_only_legacy_does_not_auto_migrate() {
+        let plan = plan_edit(&old(),16,42,&json!(["folder"])).unwrap().unwrap();
+        assert!(plan.snapshot["preferences"].get(KEY).is_none());
+        let mut x = canonical(json!([APP]));
+        x["preferences"][KEY]["unknown_peer"] = json!({"keep":7});
+        let next = plan_edit(&x,16,43,&json!([])).unwrap().unwrap().snapshot;
+        assert_eq!(next["preferences"][KEY],json!({"version":1,"order":[],"unknown_peer":{"keep":7}}));
+        assert_eq!(next["preferences"]["search"]["ranking"]["type_priority"],json!([]));
+        assert!(plan_edit(&next,16,44,&json!([])).unwrap().is_none());
+    }
+}

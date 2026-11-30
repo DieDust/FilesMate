@@ -1,0 +1,169 @@
+use crate::*;
+use fm_application::{context_menu::Binding,native_shell_menu::{Controller,Phase}};
+use fm_platform_windows::shell_menu::Event as ShellEvent;
+#[path="request_feedback.rs"] mod request_feedback;
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub enum Reservation { Preparing(u64), Ready(u64), Invoking(u64), Finishing(u64) }
+#[derive(Default)]
+pub struct Hub {
+    pub controller: Controller,
+    pub owner: Option<WeakEntity<Browser>>,
+    pub files: Vec<LocatedFile>,
+    pub reservation: Option<Reservation>,
+    pub changed_notified: bool,
+    /// Explicit user popup/extension request, distinct from background capability probes.
+    pub feedback: request_feedback::Feedback,
+}
+impl Hub {
+    fn feedback_key(&self)->Option<(u64,u64,u64)> {
+        let binding=self.controller.binding()?;
+        Some((binding.owner,binding.menu_generation,self.controller.snapshot()?.token))
+    }
+    pub(super) fn requested(&mut self) {
+        if let Some(key)=self.feedback_key(){self.feedback.request(key);}
+    }
+}
+// Called only after the Runtime has dropped its read-pause guard. Effects describe
+// filesystem mutation, not whether a cancelled read query needs to be resumed.
+fn mark_shell_read_resume(resync:&mut bool,revision:&mut u64){*resync=true;*revision=revision.wrapping_add(1);}
+impl OperationHub {
+    fn finish_shell_read_pause(&mut self){
+        self.runtime.operation_finished();
+        mark_shell_read_resume(&mut self.resync_required,&mut self.revision);
+    }
+
+    pub(crate) fn shell_available(&self) -> bool {
+        !self.busy && self.system_pending==0 && !self.recycle.is_busy()
+            && !self.operation_ids_exhausted
+            && !self.history.as_ref().is_some_and(|h|h.outcome_unknown)
+            && !fm_platform_windows::native_drag::is_active()
+    }
+    pub(crate) fn close_shell_owner(&mut self, owner:u64, cx:&mut Context<Self>) {
+        if self.shell.controller.binding().is_some_and(|b|b.owner==owner)
+            && !self.shell.controller.effects().files_may_have_changed {
+            // Menu invalidation must not cancel a verb already authorized by the
+            // shared operation center. The hub owns its terminal receipt now.
+            self.shell.controller.close();cx.notify();
+        }
+    }
+    pub(crate) fn reserve_shell(&mut self, binding:Binding, cx:&mut Context<Self>) -> Result<(),String> {
+        if !self.shell_available() || self.shell.controller.binding()!=Some(binding)
+            || *self.shell.controller.phase()!=Phase::AwaitingAuthorization {
+            return Err(fm_settings::localization::tr("系统菜单的操作上下文已变化或操作中心正忙").into());
+        }
+        let id=next();
+        self.runtime.reserve_external(id,self.shell.files.clone(),self.roots.clone())?;
+        self.shell.reservation=Some(Reservation::Preparing(id));
+        self.busy=true;self.message=fm_settings::localization::tr("正在核验系统菜单操作").into();
+        self.history_ui_revision=self.history_ui_revision.wrapping_add(1);cx.notify();
+        Ok(())
+    }
+    pub(crate) fn shell_prepared(&mut self,id:u64,result:Result<fm_application::external_operation::Prepared,String>,cx:&mut Context<Self>) {
+        if self.shell.reservation!=Some(Reservation::Preparing(id)) {return;}
+        match result {
+            Ok(prepared)=>{
+                let (history,error)=self.runtime.accept_external(prepared);
+                self.undo_depth=history.undo.len();self.history=Some(history);
+                if let Some(error)=error {
+                    self.message=fm_settings::localization::format("系统菜单操作未执行：{error}", &[("error", format!("{}", error))]);
+                    self.shell.controller.close();self.shell.reservation=None;
+                    self.busy=false;self.finish_shell_read_pause();
+                } else {self.shell.reservation=Some(Reservation::Ready(id));}
+            },
+            Err(e)=>{
+                self.message=fm_settings::localization::format("系统菜单操作未执行：{e}", &[("e", format!("{}", e))]);
+                self.shell.controller.close();self.shell.reservation=None;
+                self.busy=false;self.finish_shell_read_pause();
+            }
+        }
+        self.history_ui_revision=self.history_ui_revision.wrapping_add(1);cx.notify();
+    }
+    pub(crate) fn shell_finished(&mut self,id:u64,result:Result<fm_operations::coordinator::history::HistorySnapshot,String>,cx:&mut Context<Self>) {
+        if self.shell.reservation!=Some(Reservation::Finishing(id)) {return;}
+        self.shell.reservation=None;self.busy=false;self.finish_shell_read_pause();
+        match result {
+            Ok(history)=>{
+                self.undo_depth=history.undo.len();
+                self.message=if history.outcome_unknown {fm_settings::localization::tr("系统菜单操作结果不明，后续文件写入已暂停").into()}
+                    else if self.shell.controller.effects().files_may_have_changed {fm_settings::localization::tr("已提交给 Windows；实际文件变更由 Windows 完成，无可用的内部撤销记录").into()}
+                    else {fm_settings::localization::tr("系统菜单已取消，未执行命令").into()};
+                self.history=Some(history);
+            },
+            Err(e)=>{
+                if let Some(h)=&mut self.history {h.outcome_unknown=true;h.can_undo=false;h.can_redo=false;}
+                self.message=fm_settings::localization::format("系统菜单历史记录结果不明，文件写入已暂停：{e}", &[("e", format!("{}", e))]);
+            }
+        }
+        record(serde_json::json!({"event":"shell_external_terminal","id":id,"message":self.message}));
+        self.history_ui_revision=self.history_ui_revision.wrapping_add(1);cx.notify();
+    }
+    pub(crate) fn poll_shell(&mut self,cx:&mut Context<Self>) {
+        let Some(binding)=self.shell.controller.binding() else {return;};
+        if self.shell.owner.as_ref().and_then(WeakEntity::upgrade).is_none() {
+            self.shell.controller.close();
+        }
+        let old=self.shell.controller.phase().clone();
+        for event in self.shell.controller.poll(binding) {
+            if matches!(&event,ShellEvent::Expanded{..}|ShellEvent::ExpansionFailed{..}){cx.notify();}
+            record(serde_json::json!({"event":"native_shell_event","owner":binding.owner,"message":event}));
+            if let ShellEvent::Failed{token,message,..}=event {
+                let effects=self.shell.controller.effects();
+                // A background capability probe belongs to its disabled menu
+                // items. Preserve global feedback for authorized operations and
+                // every changed/unknown outcome, including an absent reservation.
+                let requested=self.shell.feedback.consume((binding.owner,binding.menu_generation,token));
+                let global_notice=requested || self.shell.reservation.is_some()
+                    || effects.files_may_have_changed || effects.outcome_unknown;
+                record(serde_json::json!({"event":"native_shell_failure_feedback",
+                    "global_notice":global_notice,"reserved":self.shell.reservation.is_some(),
+                    "files_may_have_changed":effects.files_may_have_changed,
+                    "outcome_unknown":effects.outcome_unknown}));
+                if global_notice {
+                    // Request was consumed above; a later Closed cannot erase this failure.
+                    self.message=fm_settings::localization::format("系统菜单不可用：{message}", &[("message", format!("{}", message))]);
+                }
+            }
+        }
+        let effects=self.shell.controller.effects();
+        if effects.files_may_have_changed && !self.shell.changed_notified {
+            self.shell.changed_notified=true;
+            self.changed_paths=self.shell.files.iter().flat_map(|f|std::iter::once(f.path.clone()).chain(f.path.parent().map(|p|p.to_path_buf()))).collect();
+            self.resync_required=true;self.revision=self.revision.wrapping_add(1);
+            self.clipboard=None;
+            cx.notify();
+        }
+        if self.shell.controller.is_stopped() {
+            if let Some(Reservation::Ready(id)|Reservation::Invoking(id))=self.shell.reservation {
+                match self.runtime.finish_external(id,effects.files_may_have_changed,effects.outcome_unknown) {
+                    Ok(())=>self.shell.reservation=Some(Reservation::Finishing(id)),
+                    Err(e)=>{
+                        self.shell.reservation=Some(Reservation::Finishing(id));
+                        self.shell_finished(id,Err(e),cx);
+                    }
+                }
+            }
+        }
+        if old!=*self.shell.controller.phase() {
+            if matches!(self.shell.controller.phase(),Phase::Closed|Phase::Submitted|Phase::Failed(_)) {
+                let requested=self.shell.feedback_key().is_some_and(|key|self.shell.feedback.consume(key));
+                if requested && self.shell.reservation.is_none()
+                    && !effects.files_may_have_changed && !effects.outcome_unknown
+                    && *self.shell.controller.phase()==Phase::Closed {
+                    self.message="Windows 菜单已关闭，未执行命令".into();
+                }
+            }
+            cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]mod terminal_resume_tests{
+ use super::*;
+ #[test]fn every_accepted_reservation_terminal_notifies_even_without_effects(){
+  // Preparation denial, preparation failure, cancellation and finish failure use
+  // the same helper; mutation effects are intentionally not an input.
+  for _outcome in ["prepare_denied","prepare_failed","cancelled","finish_failed","submitted"]{let mut resync=false;let mut revision=7;mark_shell_read_resume(&mut resync,&mut revision);assert!(resync);assert_eq!(revision,8);}
+ }
+ #[test]fn terminal_resume_revision_retains_wrapping_semantics(){let mut resync=false;let mut revision=u64::MAX;mark_shell_read_resume(&mut resync,&mut revision);assert!(resync);assert_eq!(revision,0);}
+}

@@ -1,0 +1,212 @@
+//! Body hits use the file view's columns, icons and item geometry. The scoped
+//! worker owns their identities and snippets; a filename actor cannot authorize them.
+use super::*;
+use crate::{body_content::Hit, search_ui::body_ui::ContentView, ListScrollSource};
+
+use crate::search_ui::body_ui::body_scroll::BodyScroll;
+
+#[derive(Clone)]
+pub(crate) enum ResultScrollHandle { Directory(ScrollHandle), Body(BodyScroll) }
+impl ResultScrollHandle {
+    pub(crate) fn bounds(&self)->Bounds<Pixels>{match self {Self::Directory(s)=>s.bounds(),Self::Body(s)=>s.bounds()}}
+    pub(crate) fn offset(&self)->Point<Pixels>{match self {Self::Directory(s)=>s.offset(),Self::Body(s)=>s.offset()}}
+    pub(crate) fn set_offset(&self,p:Point<Pixels>){match self {Self::Directory(s)=>s.set_offset(p),Self::Body(s)=>s.set_offset(p)}}
+    pub(crate) fn content_height(&self,directory_height:f32)->f32 {
+        match self {Self::Directory(_)=>directory_height,Self::Body(s)=>s.total()}
+    }
+}
+fn snippet_height(lines:usize,remaining:usize,compact:bool,line_height:f32)->f32 {
+    if lines==0 {return 0.;}
+    let footer=usize::from(compact && remaining>0);
+    (lines+footer) as f32*line_height + 6.
+}
+
+impl Browser {
+    pub(crate) fn body_results(&self, cx: &App) -> Option<Entity<ContentView>> {
+        let tab = self.tabs.get(self.active)?;
+        tab.search_page.as_ref()?.editor.read(cx).body_view()
+    }
+
+    pub(crate) fn body_geometry(&self, state: &ContentView, cx: &App) -> Geometry {
+        let mut g = self.tabs[self.active].geometry;
+        let viewport = state.scroll.bounds().size.height;
+        if viewport > px(0.) { g = g.with_list_height(f32::from(viewport)); }
+        g
+    }
+
+    pub(crate) fn scroll_source_handle(&self, source: Option<ListScrollSource>, cx: &App) -> ResultScrollHandle {
+        if matches!(source, Some(ListScrollSource::Body { .. })) {
+            if let Some(body) = self.body_results(cx) {
+                return ResultScrollHandle::Body(body.read(cx).scroll.clone());
+            }
+        }
+        ResultScrollHandle::Directory(self.tabs[self.active].scroll.0.borrow().base_handle.clone())
+    }
+
+    pub(crate) fn body_result_key(&mut self, key: &str, ctrl: bool, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(body) = self.body_results(cx) else {return false};
+        let state = body.read(cx);
+        let selected = state.selected_index();
+        if key == "enter" {
+            let Some(hit) = selected.and_then(|i|state.hits().get(i)) else {return false};
+            let cmd = if ctrl {SystemCommand::Reveal} else {SystemCommand::Open};
+            let run = ContentView::row_action(&body, hit, cmd, cx);
+            run(self, cx);
+            return true;
+        }
+        if ctrl {return false;}
+        let g = self.body_geometry(state, cx);
+        let count = state.hits().len();
+        let height=f32::from(state.scroll.bounds().size.height);
+        let selected_band=g.band(selected.unwrap_or(0));
+        let y=state.scroll.top(selected_band);
+        let page_bands=if key=="pageup"{selected_band.saturating_sub(state.scroll.band_at((y-height).max(0.)))}
+            else{state.scroll.band_at(y+height).saturating_sub(selected_band)};
+        let Some(i)=navigation::in_geometry(key,selected,count,g,page_bands.max(1)) else{return false};
+        let hit = state.hits()[i].clone();
+        let ticket = state.ticket();
+        let focus = state.results_focus.clone();
+        let scroll = state.scroll.clone();
+        if !body.update(cx, |s,cx|s.choose_row(ticket,&hit,cx)) {return false;}
+        scroll.reveal(g.band(i));
+        if g.kind == LayoutKind::List {
+            let h = &self.tabs[self.active].horizontal;
+            let x = g.reveal_horizontal(-f32::from(h.offset().x),i,count);
+            h.set_offset(point(px(-x),h.offset().y));
+        }
+        w.focus(&focus);
+        true
+    }
+
+    pub(super) fn render_body_projection(&mut self, body: Entity<ContentView>, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        let state = body.read(cx);
+        let g = self.body_geometry(state,cx);
+        let n = state.hits().len();
+        let ticket = state.ticket();
+        let scroll = state.scroll.clone();
+        let focus = state.results_focus.clone();
+        let frame = frame.clone();
+        let handle = body.downgrade();
+        let t=self.view_presentation_theme(cx);
+        let line_height=(t.details_font_size*1.5).ceil();
+        let compact=g.kind!=LayoutKind::Details && g.item_width<238.;
+        let limit=self.preferences.read(cx).prefs.search.body_line_limit();
+        let mut heights=vec![g.band_height;g.bands(n)];
+        for (i,hit) in state.hits().iter().enumerate() {
+            let shown=hit.visible_line_count(limit);
+            let h=g.band_height+snippet_height(shown,hit.remaining_lines(shown),compact,line_height);
+            let b=g.band(i);heights[b]=heights[b].max(h);
+        }
+        scroll.sync(&heights);
+        let list=list(scroll.list.clone(),cx.processor(move |host,band:usize,_,cx|{
+            let Some(body)=handle.upgrade() else{return div().into_any_element()};
+            if host.body_results(cx).as_ref()!=Some(&body) || body.read(cx).ticket()!=ticket {return div().into_any_element();}
+            let Some(&height)=heights.get(band) else{return div().into_any_element()};
+            let layout=host.view_columns(cx);
+            let row_geometry=host.tabs[host.active].geometry;
+            let columns=g.visible_columns(-f32::from(host.tabs[host.active].horizontal.offset().x),g.viewport_width,n,n.max(1));
+            let mut line=div().w_full().h(px(height)).flex_none().flex().items_start().gap(px(g.gap));
+            if g.kind==LayoutKind::List && columns.start>0 {
+                line=line.child(div().w(px(columns.start as f32*(g.item_width+g.gap)-g.gap)).flex_none());
+            }
+            for i in g.sources_in_band(band,n,columns) {
+                let Some(hit)=body.read(cx).hits().get(i).cloned() else{continue};
+                line=line.child(host.body_file_tile(&body,hit,i,row_geometry,g,limit,&layout,&frame,cx));
+            }
+            line.into_any_element()
+        })).flex_1().min_h_0().w_full();
+        div().id("body-viewport").track_focus(&focus).tab_stop(true).flex().flex_col().child(list)
+          .on_key_down(cx.listener(|host,e:&KeyDownEvent,w,cx|{
+              if e.keystroke.key=="escape" && !e.is_held && !e.keystroke.modifiers.modified() {
+                  if let Some(view)=host.body_results(cx){ContentView::leave(&view,cx);cx.stop_propagation();return;}
+              }
+              if host.body_result_key(&e.keystroke.key,e.keystroke.modifiers.control,w,cx){cx.stop_propagation();}
+          })).flex_1().min_h_0().w_full().into_any_element()
+    }
+
+    fn body_file_tile(&mut self, body:&Entity<ContentView>,hit:Hit,i:usize,base:Geometry,g:Geometry,limit:usize,layout:&columns::Layout,
+        frame:&semantic::Frame,cx:&mut Context<Self>) -> AnyElement {
+        let t=self.view_presentation_theme(cx);
+        let state=body.read(cx);
+        let ticket=state.ticket();
+        let selected=state.selected_index()==Some(i);
+        let focus=state.results_focus.clone();
+        let term=state.term().to_owned();
+        // Presentation IDs are not an actor ticket or authority to mutate a file.
+        let row=DirectoryRow{tree_lines: None,id:RowId(-1-i as i64),entry:hit.entry.clone(),depth:0,expanded:false,selected,available:true,state:LoadState::Complete};
+        let node=self.semantic_row_id(self.tabs[self.active].session.id,row.id);
+        let details=self.view_details_metrics(&t,cx);
+        let leading=presentation::item_leading(base,layout,&t,&details,0);
+        let leading=if base.kind==LayoutKind::Icons{t.gap}else if leading.is_finite(){leading+base.icon_size+details.name_gap}else{t.gap};
+        let width=if g.kind==LayoutKind::Details {layout.content_width.max(g.item_width)}else{g.item_width};
+        let compact=g.kind!=LayoutKind::Details && g.item_width<238.;
+        let regular=self.view_row_content(i,&row,base,layout,frame,node,Default::default(),Default::default(),Default::default(),true,None,Some(&term),false,cx);
+        let open=ContentView::row_action(body,&hit,SystemCommand::Open,cx);
+        let mut actions=div().flex().items_center().flex_none().gap(px(2.));
+        for (id,cmd,icon,label) in [(1u64,SystemCommand::Reveal,Glyph::Folder,"定位"),(2,SystemCommand::CopyPath,Glyph::Copy,"复制路径")] {
+            let run=ContentView::row_action(body,&hit,cmd,cx);
+            let action=run.clone();
+            let keyboard=run.clone();
+            let aid=(1u64<<59) | ((node-semantic::ROW_NODE_BASE)<<2) |id;
+            let control=self.semantic_focus(aid,cx);
+            let el=div().id(("body-row-action",aid)).track_focus(&control).tab_stop(true)
+                .w(px(25.)).h(px(24.)).flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control)).cursor_pointer()
+                .hover(|s|s.bg(rgb(t.hover))).focus(|s|s.border_1().border_color(rgb(t.accent)))
+                .child(ui_style::glyph(icon,15.,t.muted))
+                .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{if matches!(e.keystroke.key.as_str(),"enter"|"space"){keyboard(s,cx);cx.stop_propagation();}}))
+                .on_click(cx.listener(move|s,_,_,cx|{action(s,cx);cx.stop_propagation();}));
+            actions=actions.child(semantic::element(el,aid,node,fm_platform_windows::accessibility::Role::Button,label,
+                Some(semantic::Route::Button{key:"body-result-action",run}),Some(control),frame));
+        }
+        let regular=presentation::row_frame(base,layout).w_full().child(regular);
+        let lines=hit.visible_line_count(limit);
+        let remaining=hit.remaining_lines(lines);
+        let line_height=(t.details_font_size*1.5).ceil();
+        let extra=snippet_height(lines,remaining,compact,line_height);
+        // Keep the action pair in the file header even when the body card has several lines.
+        let mut file_row=div().w_full().min_w_0().h(px(base.band_height)).flex_none().flex().items_center()
+            .child(div().min_w_0().flex_1().overflow_hidden().child(regular));
+        if !compact || selected {
+            if base.kind==LayoutKind::Icons {
+                let y=(base.icon_size+6.+(base.name_height-24.)/2.).clamp(0.,(base.band_height-24.).max(0.));
+                file_row=file_row.child(div().h_full().pt(px(y)).child(actions));
+            } else {
+                file_row=file_row.child(actions);
+            }
+        }
+        let excerpt=if lines>0 {
+            let mut text=div().flex_1().min_w_0().flex().flex_col();
+            for (value,ranges) in hit.display_lines(limit) {
+                let label=crate::ui_elided_label::label(value.to_owned(),t.details_font_size,crate::ui_elided_label::Elide::Tail)
+                    .with_search_matches(ranges.to_vec(),rgb(t.accent).into()).with_inherited_line_height();
+                text=text.child(div().w_full().min_w_0().flex_none().h(px(line_height)).overflow_hidden().whitespace_nowrap()
+                    .child(label));
+            }
+            let more=||div().flex_none().h(px(line_height)).child(fm_settings::localization::format(
+                "另有 {n} 行命中",&[("n",remaining.to_string())]));
+            if compact && remaining>0 {text=text.child(more());}
+            let snippet=crate::ui_elided_label::excerpt_card(&t).flex_1().flex().items_end().gap(px(t.gap*0.6))
+                .text_color(rgb(t.muted)).text_size(px(t.details_font_size)).line_height(px(line_height)).child(text)
+                .when(!compact && remaining>0,|d|d.child(more()));
+            Some(div().w_full().h(px(extra)).flex_none().pt(px(2.)).pb(px(2.))
+                .pl(px(if compact {2.} else {leading.min((width-135.).max(0.))})).pr(px(4.))
+                .flex().items_start().child(snippet))
+        } else {None};
+        let v=body.downgrade();
+        let label=hit.entry.name.clone();
+        let e=div().id(("body-file",node)).relative().w(px(width)).h(px(base.band_height+extra)).min_w_0().flex_none().overflow_hidden().flex().flex_col()
+            .rounded(px(ui_style::Metrics::new(&t).row_radius)).when(selected,|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::FileSelected)))
+            .when(!selected,|d|d.hover(|s|s.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::FileHover))))
+            .child(file_row).children(excerpt)
+            .on_click(cx.listener(move|host,e:&ClickEvent,w,cx|{
+                if let Some(view)=v.upgrade(){
+                    if host.body_results(cx).as_ref()==Some(&view) && view.update(cx,|s,cx|s.choose_row(ticket,&hit,cx)){
+                        w.focus(&focus);if e.click_count()>=2{open(host,cx);}
+                    }
+                }
+                cx.stop_propagation();
+            }));
+        semantic::element(e,node,55000,fm_platform_windows::accessibility::Role::ListBoxOption,label,None,None,frame)
+            .selected(selected).into_any_element()
+    }
+}

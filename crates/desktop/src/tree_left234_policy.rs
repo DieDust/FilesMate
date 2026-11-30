@@ -1,0 +1,30 @@
+//! A bounded keyboard intent, never a cached filesystem identity authorization.
+use fm_contracts::{DirectoryRow, FileId, LoadState, LocatedFile, RowId, Ticket, ViewSummary};
+use std::time::{Duration,Instant};
+#[derive(Clone,Debug)]
+pub(crate)struct Pending{pub ticket:Ticket,pub query:u64,pub row:RowId,pub expected:LocatedFile,pub selection:u64,pub began:Instant,cache_epoch:u64,root:RowId,root_file:Option<LocatedFile>}
+#[derive(Debug,PartialEq,Eq)]pub(crate)enum Decision{Wait,Drop,Replay}
+fn usable(row:&DirectoryRow)->bool{row.available&&row.expanded&&row.entry.is_dir&&!row.entry.is_link&&row.entry.file.id.volume!=0&&row.entry.file.id.object!=0}
+impl Pending{
+ pub fn capture(view:&ViewSummary,row:&DirectoryRow,now:Instant)->Option<Self>{usable(row).then(||Self{ticket:view.ticket,query:view.query_generation,row:row.id,expected:row.entry.file.clone(),selection:view.selection_revision,began:now,cache_epoch:view.cache_epoch,root:view.root,root_file:view.root_file.clone()})}
+ pub fn inspect(&self,session:u64,view:&ViewSummary,current:bool,row_at_primary:Option<&DirectoryRow>,now:Instant)->Decision{
+  if !current||session!=self.ticket.session||view.ticket!=self.ticket||view.query_generation!=self.query||view.cache_epoch!=self.cache_epoch||view.root!=self.root||view.root_file!=self.root_file||now.duration_since(self.began)>=Duration::from_secs(2)||matches!(view.state,LoadState::Cancelled|LoadState::Failed(_)){return Decision::Drop;}
+  if view.selection_revision<=self.selection{return Decision::Wait;}
+  let primary=view.primary.as_ref().is_some_and(|(id,e)|*id==self.row&&e.file==self.expected);
+  if primary&&row_at_primary.is_some_and(|r|usable(r)&&r.id==self.row&&r.entry.file==self.expected){Decision::Replay}else{Decision::Drop}
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;use fm_contracts::*;
+ fn row()->DirectoryRow{DirectoryRow{tree_lines: None,id:RowId(9),entry:Entry{file:LocatedFile{id:FileId{volume:1,object:19},path:"E:/owned/target".into()},name:"target".into(),is_dir:true,is_link:false,size:0,modified_ms:2,details:EntryDetails{verification:EntryVerification::DirectorySnapshot,created_ms:Some(1),accessed_ms:None,attributes:Some(16)}},depth:3,expanded:true,selected:false,available:true,state:LoadState::Loading}}
+ fn view()->ViewSummary{ViewSummary{ticket:Ticket{session:4,lane:Lane::Directory,generation:2},cache_epoch:1,selection_revision:0,memory_revision:5,revision:10,query_generation:1,root:RowId(1),root_file:None,rows:100,total:100,selected:0,state:LoadState::Loading,issues:0,unknown:0,anchor_index:0,preview_changed:false,primary:None,primary_index:None,cached_rows:vec![],metadata:Default::default(),selection_size:Default::default()}}
+ fn ack(v:&mut ViewSummary,r:&DirectoryRow){v.selection_revision+=1;v.primary=Some((r.id,r.entry.clone()));v.primary_index=Some(17);}
+ #[test]fn unrelated_projection_is_not_a_selection_ack(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();v.revision+=6;v.rows+=1000;assert_eq!(p.inspect(4,&v,true,None,now),Decision::Wait);ack(&mut v,&r);assert_eq!(p.inspect(4,&v,true,Some(&r),now),Decision::Replay);}
+ #[test]fn row_rank_may_change_but_target_identity_must_match(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);v.primary_index=Some(777);assert_eq!(p.inspect(4,&v,true,Some(&r),now),Decision::Replay);let mut wrong=r.clone();wrong.id=RowId(10);assert_eq!(p.inspect(4,&v,true,Some(&wrong),now),Decision::Drop);}
+ #[test]fn replaced_renamed_and_missing_targets_never_replay(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);for change in 0..3{let mut x=r.clone();if change==0{x.entry.file.id.object+=1;}else if change==1{x.entry.file.path="E:/owned/renamed".into();}else{x.id=RowId(333);}assert_eq!(p.inspect(4,&v,true,Some(&x),now),Decision::Drop);}assert_eq!(p.inspect(4,&v,true,None,now),Decision::Drop);}
+ #[test]fn generation_query_and_active_panel_are_bound(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);assert_eq!(p.inspect(8,&v,true,Some(&r),now),Decision::Drop);for mode in 0..3{let mut x=v.clone();match mode{0=>x.ticket.generation+=1,1=>x.query_generation+=1,_=>x.ticket.session+=1};assert_eq!(p.inspect(4,&x,true,Some(&r),now),Decision::Drop);}assert_eq!(p.inspect(4,&v,false,Some(&r),now),Decision::Drop);}
+ #[test]fn new_selection_wins_and_does_not_fold_old_target(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);v.primary.as_mut().unwrap().0=RowId(88);assert_eq!(p.inspect(4,&v,true,Some(&r),now),Decision::Drop);}
+ #[test]fn cache_epoch_root_row_and_root_identity_replacement_drop(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);for mode in 0..3{let mut x=v.clone();match mode{0=>x.cache_epoch+=1,1=>x.root=RowId(55),_=>x.root_file=Some(r.entry.file.clone())};assert_eq!(p.inspect(4,&x,true,Some(&r),now),Decision::Drop);}}
+ #[test]fn folded_unavailable_file_link_and_unknown_identity_are_rejected(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);for mode in 0..6{let mut x=r.clone();match mode{0=>x.expanded=false,1=>x.available=false,2=>x.entry.is_dir=false,3=>x.entry.is_link=true,4=>x.entry.file.id.volume=0,_=>x.entry.file.id.object=0};assert!(Pending::capture(&v,&x,now).is_none());assert_eq!(p.inspect(4,&v,true,Some(&x),now),Decision::Drop);}}
+ #[test]fn cancellation_failure_and_expiry_drop_the_intent(){let now=Instant::now();let r=row();let mut v=view();let p=Pending::capture(&v,&r,now).unwrap();ack(&mut v,&r);for state in [LoadState::Cancelled,LoadState::Failed("owned failure".into())]{v.state=state;assert_eq!(p.inspect(4,&v,true,Some(&r),now),Decision::Drop);}v.state=LoadState::Complete;assert_eq!(p.inspect(4,&v,true,Some(&r),now+Duration::from_secs(2)),Decision::Drop);}
+}

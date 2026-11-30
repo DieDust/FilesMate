@@ -1,0 +1,131 @@
+//! Shared file-icon presenter. One completion pump refreshes every open view.
+#[path = "system_icon_broker.rs"]
+mod broker;
+use broker::{Broker, Lookup};
+use fm_platform_windows::system_icons::{IconKey, extract_isolated_cancellable};
+use gpui::{prelude::*, *};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+static USE_SYSTEM: AtomicBool = AtomicBool::new(false);
+static BROKER: OnceLock<Arc<Broker>> = OnceLock::new();
+struct Installed;
+impl Global for Installed {}
+
+fn refresh_windows(cx: &mut App) {
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+    }
+}
+fn install(cx: &mut App) {
+    if cx.has_global::<Installed>() {
+        return;
+    }
+    cx.set_global(Installed);
+    let service = BROKER
+        .get_or_init(|| {
+            Broker::new(Arc::new(|key,cancel| {
+                let pixels = extract_isolated_cancellable(key,cancel).ok()?;
+                // The helper protocol retains zero RGB in transparent pixels.
+                // Add sampling guard colors only to this local renderer frame.
+                let (width,height,bgra) = super::frame::prepare(&pixels.bgra,
+                    pixels.edge as usize,pixels.edge as usize,pixels.edge as usize)?;
+                let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
+                Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+            }))
+        })
+        .clone();
+    cx.spawn(async move |cx| {
+        let mut revision = 0;
+        loop {
+            revision = service.changed(revision).await;
+            if cx.update(refresh_windows).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+pub(crate) fn configure(enabled: bool, cx: &mut App) {
+    install(cx);
+    if USE_SYSTEM.swap(enabled, Ordering::AcqRel) != enabled {
+        BROKER.get().unwrap().invalidate();
+        cx.defer(refresh_windows);
+    }
+}
+pub(crate) fn enabled() -> bool {USE_SYSTEM.load(Ordering::Acquire)}
+pub(crate) fn available()->bool {BROKER.get().is_some_and(|b|b.available())}
+pub(crate) fn begin_shutdown(){if let Some(b)=BROKER.get(){b.begin_shutdown();}}
+pub(crate) fn resume_after_shutdown_cancel(){if let Some(b)=BROKER.get(){b.resume();}}
+pub(crate) fn release_idle_cache(){if let Some(b)=BROKER.get(){b.invalidate();}}
+pub(crate) fn stop(){if let Some(b)=BROKER.get(){b.stop();}}
+pub(crate) fn snapshot()->serde_json::Value {BROKER.get().map_or(serde_json::Value::Null,|b|b.snapshot())}
+/// Called after GPUI returns: native extraction/worker waits never block its event loop.
+pub(crate) fn finish_background(){
+    stop();let stopped=BROKER.get().is_none_or(|b|b.wait_stopped(std::time::Duration::from_secs(3)));
+    crate::record(serde_json::json!({"event":"system_icon_shutdown","confirmed":stopped,"status":snapshot()}));
+}
+
+/// The closure does only a bounded cache/queue lookup on the UI thread.
+/// Shell, child supervision and BGRA frame construction stay in the broker.
+pub(crate) fn icon(name: &str, directory: bool, side: f32, fallback: SharedString) -> Img {
+    let name = name.to_owned();
+    icon_source(side,fallback,move |w|Some(IconKey::for_name(&name,directory,side,w.scale_factor())))
+}
+pub(crate) fn executable(file:fm_contracts::LocatedFile,stamp:Option<(u64,u64)>,side:f32,
+    fallback:SharedString)->Img {
+    icon_source(side,fallback,move |w|IconKey::for_executable(file.path.clone(),file.id,stamp,side,w.scale_factor()))
+}
+
+pub(crate) fn application_shortcut(entry: &fm_contracts::Entry, side: f32) -> Img {
+    let file = entry.file.clone();
+    let stamp = (entry.size, entry.modified_ms);
+    let name = entry.name.clone();
+    icon_source_with_fallback(side, move || super::file_icon(&name, false, side).into_any_element(),
+        move |w| IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, w.scale_factor()))
+}
+
+/// The quick list lays out all result rows. Defer native icon demand until the
+/// icon actually intersects the scroll viewport in prepaint.
+pub(crate) fn visible_icon(icon: Img, side: f32) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+                return None;
+            }
+            let mut icon = icon.into_any_element();
+            icon.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+            Some(icon)
+        },
+        |_, icon, window, cx| {
+            if let Some(mut icon) = icon {
+                icon.paint(window, cx);
+            }
+        },
+    ).size(px(side)).flex_shrink_0()
+}
+
+fn icon_source(side:f32,fallback:SharedString,key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
+    icon_source_with_fallback(side, move || super::bundled::icon(fallback.clone(), side).into_any_element(), key)
+}
+
+fn icon_source_with_fallback(side:f32,fallback:impl Fn()->AnyElement+Clone+'static,
+    key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
+    img(move |window: &mut Window, _: &mut App| {
+        match key(window).and_then(|key|BROKER.get().map(|service|service.lookup(key))) {
+            Some(Lookup::Ready(image)) => Some(Ok(image)),
+            // Custom sources are evaluated again on completion refresh. Return
+            // the fallback immediately: anonymous Img nodes have no loading state.
+            Some(Lookup::Pending) => Some(Err(ImageCacheError::Asset("system-icon-loading".into()))),
+            _ => Some(Err(ImageCacheError::Asset("system-icon-unavailable".into()))),
+        }
+    })
+    .size(px(side))
+    .flex_shrink_0()
+    .object_fit(ObjectFit::Contain)
+    .with_loading(fallback.clone())
+    .with_fallback(fallback)
+}

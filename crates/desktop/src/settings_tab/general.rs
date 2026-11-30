@@ -1,0 +1,189 @@
+//! General page: presentation only; settings commands retain their existing owner.
+mod controls;
+mod scene;
+mod runtime;
+mod home_components;
+use super::appearance::{SettingsActionState, SettingsUi};
+use crate::{Browser, ui_catalog::Glyph, ui_style};
+use fm_platform_windows::accessibility::Role;
+use fm_settings::workspace_policy::{StartupTarget, WorkspaceCommand};
+use gpui::{prelude::*, *};
+
+impl Browser {
+    pub(super) fn settings_language_picker(&self, id: u64, page: Entity<SettingsUi>, cx: &mut Context<Self>) -> AnyElement {
+        use fm_settings::localization::{Language, tr};
+        let selected = self.preferences.read(cx).prefs.language;
+        let options = std::iter::once(None).chain(Language::ALL.map(Some)).enumerate()
+            .map(|(index, language)| super::components::SettingsPickerOption {
+                id: id + 16 + index as u64,
+                title: Language::choice_label(language).into(),
+                selected: selected == language,
+                enabled: true,
+                run: std::rc::Rc::new(move |host, cx| {
+                    host.preferences.update(cx, |state, cx| state.change(|p| p.language = language, cx));
+                }),
+            }).collect();
+        self.settings_picker(id, tr("界面语言"), Language::choice_label(selected), options, page, cx)
+    }
+
+    pub(super) fn general_line(&self, cx: &App) -> Div {
+        self.settings_divider(cx)
+    }
+    pub(super) fn general_row(&self, title: &str, detail: &str, width: f32, action_width: f32, action: AnyElement, cx: &App) -> Div {
+        self.settings_content_row(title,detail,width,action_width,action,cx)
+    }
+
+    fn general_card(&self, id: &'static str, title: &str, icon: Glyph, width: f32, body: impl IntoElement, cx: &App) -> Stateful<Div> {
+        self.settings_card_with_icon(id, title, Some(icon), width, body, cx)
+            .relative().when(crate::TRACE.get().is_some(), |card| card.child(
+                canvas(move|bounds,_,_|general_layout_trace(id,vec![bounds]),|_,_,_,_|{}).absolute().size_full()))
+    }
+
+    fn general_compact_hint(&self, title: &str, detail: &str, width: f32, action: AnyElement, cx: &App) -> Div {
+        self.general_row(title,detail,width,self.settings_design(cx).toggle_width,action,cx)
+    }
+
+    fn general_unavailable(&self, id: u64, title: &str, detail: &str, value: &str, width: f32, dropdown: bool, window: &Window, cx: &mut Context<Self>) -> Div {
+        let t = self.theme.read(cx).clone();
+        let d = self.settings_design(cx);
+        let body = div().min_w_0().h(px(d.control_height)).px(px(8.)).rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+            .border_1().border_color(rgb(t.border)).bg(ui_style::surface(&t, t.raised))
+            .flex().items_center().gap(px(8.)).text_size(px(d.field)).text_color(rgb(t.disabled))
+            .child(div().flex_1().min_w_0().truncate().child(value.to_owned()))
+            .when(dropdown, |d| d.child(ui_style::glyph(Glyph::ChevronDown, 10., t.disabled)));
+        let control = self.settings_visual_action(id, title, Role::Button, SettingsActionState::Checked(false), false, body, |_, _| {}, cx);
+        self.general_row(title, detail, width, if dropdown { d.control_height * (200. / 38.) } else { (self.settings_text_width(value, d.field, FontWeight::NORMAL, window, cx) + 18.).max(d.field * 4. + d.card_padding * 2.) }, control, cx)
+    }
+    pub(crate) fn render_settings_general(&self, width: f32, page: Entity<SettingsUi>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.read(cx).clone();
+        let d = self.settings_design(cx);
+        let scale = d.text_scale;
+        let inner = (width - d.card_padding * 2. - 2.).max(0.);
+        let prefs = self.preferences.read(cx).prefs.clone();
+        let selected = match &prefs.workspace.startup {
+            Some(StartupTarget::Home) => Some(0), Some(StartupTarget::Restore) => Some(1), Some(StartupTarget::Directory(_)) => Some(2),
+            None if prefs.navigation.restore && prefs.navigation.initialized && !prefs.navigation.tabs.is_empty() => Some(1), None => None,
+        };
+        let picking = page.read(cx).startup_picker.is_some();
+        let startup_labels = ["主页", "恢复上次会话", "指定文件夹"]
+            .map(fm_settings::localization::tr);
+        let startup_width = self.settings_choice_row_width(&startup_labels, window, cx);
+        let group = ui_style::ChoiceGroup::new("settings-startup-target", selected.map(|i| 53400 + i), &t);
+        let startup_inline = !d.content_row(inner, startup_width).stacked;
+        let mut choices = div().w_full().min_w_0().flex().gap(px(d.card_gap / 2.))
+            .when(startup_inline, |row| row.justify_end())
+            .when(!startup_inline, |row| row.flex_wrap());
+        for (index, label) in startup_labels.into_iter().enumerate() {
+            let active = selected == Some(index as u64);
+            let enabled = !(index == 2 && picking);
+            let state = page.clone();
+            choices = choices.child(group.item(53400 + index as u64, self.settings_available_radio_choice(
+                53400 + index as u64, label, active, enabled,
+                move |host, cx| {
+                    state.update(cx, |ui, _| { ui.dismiss_picker(false); if index != 2 { ui.startup_picker = None; } });
+                    match index {
+                        0 => host.settings_workspace_command(WorkspaceCommand::SetStartup(StartupTarget::Home), cx),
+                        1 => host.settings_workspace_command(WorkspaceCommand::SetStartup(StartupTarget::Restore), cx),
+                        _ => host.settings_pick_startup_directory(state.clone(), cx),
+                    }
+                }, cx)));
+        }
+        let actions = self.settings_keyboard_choices(vec![53400, 53401, 53402], group.finish(choices), cx);
+        let mut startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+            .child(self.general_row(fm_settings::localization::tr("启动时打开"), "",
+                inner, startup_width, actions.into_any_element(), cx));
+        if let Some(StartupTarget::Directory(path)) = &prefs.workspace.startup {
+            startup = startup.child(div().w_full().min_w_0().text_size(px(d.description)).text_color(rgb(t.muted))
+                .truncate().child(fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))])));
+        }
+        // HOME_COMPONENT_CONTROLS_ATTACH_POINT: one adapter, real Home keys and writer.
+        let startup = startup.child(self.general_line(cx))
+            .child(self.settings_subtitle(fm_settings::localization::tr("主页"), cx))
+            .child(self.settings_home_switches(inner, &prefs, window, cx))
+            .child(self.general_line(cx))
+            .child(self.settings_default_pin_switches(inner, &prefs, &page, window, cx));
+        let (background,tray_action) = self.general_runtime_controls(inner,inner,page.clone(),window,cx);
+        let tray = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
+            .child(background).child(self.general_line(cx)).child(tray_action);
+        let window_controls = self.general_navigation_rows(inner,page.clone(),cx)
+            .w(px(inner)).min_w_0().flex_none();
+        let notify_page = page.clone();
+        let notify = self.settings_toggle(53410, fm_settings::localization::tr("任务完成提醒"), prefs.operations.notify, move |host, cx| {
+            notify_page.update(cx, |ui, _| ui.dismiss_picker(false));
+            host.preferences.update(cx, |state, cx| state.change(|p| p.operations.notify = !p.operations.notify, cx));
+            if !host.preferences.read(cx).prefs.operations.notify {
+                host.operations.update(cx, |hub, cx| { hub.take_operation_notification(); cx.notify(); });
+            }
+        }, cx);
+        let notes_page=page.clone();
+        let release_notes=self.settings_button(53512,fm_settings::localization::tr("查看"),true,move|_,cx|{
+            notes_page.update(cx,|ui,cx|{ui.release_notes_open=true;cx.notify();});
+        },cx);
+        let setup_page=page.clone();
+        let setup=self.settings_button(53514,fm_settings::localization::tr("打开"),true,move|host,cx|
+            host.begin_quick_setup(setup_page.clone(),cx),cx);
+        let language_control = self.settings_language_picker(53411, page.clone(), cx);
+        let hints = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+            .child(self.general_row(fm_settings::localization::tr("界面语言"), "", inner, 200. * scale, language_control, cx))
+            .child(self.general_line(cx))
+            .child(self.general_compact_hint(fm_settings::localization::tr("任务完成提醒"), "", inner, notify, cx))
+            .child(self.general_line(cx))
+            .child(self.general_row(fm_settings::localization::tr("新版功能介绍"), "", inner, d.control_height * 2.2, release_notes, cx))
+            .child(self.general_line(cx))
+            .child(self.general_row(fm_settings::localization::tr("快速设置"), "", inner, d.control_height * 2.2, setup, cx));
+        let reset_page = page.clone();
+        let reset = self.settings_button(53412, fm_settings::localization::tr("恢复本页默认设置"), true, move |host, cx| {
+            reset_page.update(cx, |ui, _| { ui.startup_picker = None; ui.dismiss_picker(false); });
+            host.settings_workspace_command(WorkspaceCommand::Reset, cx);
+            host.preferences.update(cx, |state, cx| state.change(|p| {p.operations.notify = fm_contracts::operation_preferences::OperationPreferences::default().notify;p.runtime=Default::default();}, cx));
+        }, cx);
+        use fm_settings::localization::tr;
+        let gpu = window.graphics_rendering_status();
+        let rendering = if prefs.runtime.hardware_rendering != gpui::hardware_rendering_enabled() {
+            tr("重启后切换").to_owned()
+        } else {
+            match gpu {
+                Some(status) if status.kind == gpui::GraphicsRenderingKind::Hardware => status.adapter_name.unwrap_or_default(),
+                Some(_) => tr("settings.graphics.software").into(),
+                None => String::new(),
+            }
+        };
+        let hardware=self.settings_toggle_available(53513,tr("硬件渲染"),prefs.runtime.hardware_rendering,
+            self.preferences.read(cx).sidebar_writable(),|host,cx|{
+                host.preferences.update(cx,|state,cx|
+                    state.change(|p|p.runtime.hardware_rendering=!p.runtime.hardware_rendering,cx));
+            },cx);
+        let system = div().w_full().min_w_0().flex().flex_col()
+            .child(self.render_system_toggles(inner,cx))
+            .child(self.settings_content_row(tr("硬件渲染"),&rendering,inner,d.toggle_width,hardware,cx));
+        let dismiss_page = page.clone();
+        self.settings_stack(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
+                |bounds, _, _| general_layout_trace("body", bounds)))
+            .id("settings-general-body")
+            .child(self.general_card("settings-startup", fm_settings::localization::tr("启动与主页"), Glyph::Open, width, startup, cx))
+            .child(self.settings_stack(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
+                    |bounds, _, _| general_layout_trace("middle-cards", bounds)))
+                .child(self.general_card("settings-window", fm_settings::localization::tr("窗口与标签页"), Glyph::View, width, window_controls, cx))
+                .child(self.general_card("settings-tray", fm_settings::localization::tr("托盘与后台"), Glyph::Pin, width, tray, cx)))
+            .child(self.render_update_settings(width, cx))
+            .child(self.general_card("settings-system-toggles",tr("系统"), Glyph::Settings, width,system,cx))
+            .child(self.general_card("settings-language", fm_settings::localization::tr("提醒与语言"), Glyph::Info, width, hints, cx))
+            .child(div().when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
+                    |bounds, _, _| general_layout_trace("footer", bounds)))
+                .w_full().min_w_0().flex_none().flex().justify_end().child(reset))
+            .on_click(cx.listener(move |_, _, _, cx| dismiss_page.update(cx, |ui, cx| { ui.dismiss_picker(false); cx.notify(); })))
+            .on_key_down(cx.listener(move |host, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && host.close_general_picker(cx) {
+                    cx.stop_propagation();
+                }
+            })).into_any_element()
+    }
+}
+
+// Read-only layout evidence for the central native capture. No trace callbacks
+// are attached during normal application use.
+fn general_layout_trace(target: &'static str, bounds: Vec<Bounds<Pixels>>) {
+    crate::record(serde_json::json!({"event":"settings_general_layout","target":target,
+        "children":bounds.into_iter().map(|b| [f32::from(b.left()),f32::from(b.top()),
+            f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>() }));
+}

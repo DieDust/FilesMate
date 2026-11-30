@@ -1,0 +1,37 @@
+[package]
+name = "filesmate-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+rusqlite.workspace = true
+sha2 = "=0.10.9"
+fm-recycle-bin.workspace = true
+fm-contracts.workspace = true
+fm-preview.workspace = true
+fm-query.workspace = true
+fm-application.workspace = true
+fm-index.workspace = true
+fm-operations.workspace = true
+fm-settings.workspace = true
+fm-platform-windows.workspace = true
+gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "png"] }
+raw-window-handle = "=0.6.2"
+windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"] }
+
+[features]
+internal-diagnostics = ["fm-contracts/internal-diagnostics"]
+lertaro-runtime = ["fm-application/lertaro-runtime", "experimental-compact-index"]
+lertaro-qa = ["internal-diagnostics", "lertaro-runtime", "fm-application/lertaro-qa"]
+experimental-native-filename-index = ["lertaro-runtime", "fm-application/experimental-native-filename-index"]
+native-search-default = ["experimental-native-filename-index"]
+m14-replay = ["internal-diagnostics"]
+c-folder-cover-v4 = []
+
+# Explicit process-local adapter only; main remains on its legacy startup path.
+experimental-compact-index = ["fm-application/experimental-compact-index"]
+experimental-compact-hot-display = ["experimental-compact-index", "fm-application/experimental-compact-hot-display"]
+experimental-compact-test-hooks = ["experimental-compact-index", "fm-application/experimental-compact-test-hooks"]

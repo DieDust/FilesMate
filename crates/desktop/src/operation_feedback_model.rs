@@ -1,0 +1,198 @@
+//! Compact feedback policy only. The shared hub retains execution, reports and history.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Kind {Idle,Active,Completion,Prepared,Notice}
+pub(crate) struct Feedback {pub kind:Kind,pub label:String,pub details:Option<String>}
+pub(crate) fn feedback(message:&str,terminal:Option<&str>,active:bool,show_progress:bool,recent:&str)->Feedback {
+    let kind=if active {Kind::Active} else if message.is_empty()||fm_settings::localization::has_prefix("专用样本", message)||fm_settings::localization::has_prefix("已就绪", message)||fm_settings::localization::has_prefix("隔离测试", message) {Kind::Idle}
+        else if is_clipboard_prepared(message) || fm_settings::localization::is_text("正在核对选择，尚未移到回收站", message) {Kind::Prepared}
+        else if terminal==Some(message) {Kind::Completion} else {Kind::Notice};
+    let label=match kind {
+        Kind::Idle|Kind::Completion=>recent.to_owned(),
+        Kind::Active if !show_progress || is_clipboard_prepared(message)=>fm_settings::localization::tr("操作进行中").into(),
+        Kind::Active|Kind::Prepared|Kind::Notice=>message.split_whitespace().collect::<Vec<_>>().join(" "),
+    };
+    Feedback {kind,label,details:(kind==Kind::Notice).then(||message.to_owned())}
+}
+#[cfg(test)] mod tests {
+    use super::*;
+    #[test] fn completion_uses_one_recent_summary_and_keeps_statistics_in_existing_history() {
+        let terminal="完成 2 / 2 · 跳过 0 · 取消 0 · 可撤销 1";
+        let result=feedback(terminal,Some(terminal),false,true,"最近操作：复制 2 项 · 已完成");
+        assert_eq!(result.kind,Kind::Completion);assert_eq!(result.label,"最近操作：复制 2 项 · 已完成");
+        assert!(result.details.is_none());assert!(!result.label.contains("跳过 0"));
+    }
+    #[test] fn new_failure_after_completion_keeps_exact_full_details() {
+        let error=r"目标身份已变化
+E:\目标\报告.txt";
+        let result=feedback(error,Some("完成 2 / 2"),false,true,"旧记录");
+        assert_eq!(result.kind,Kind::Notice);assert_eq!(result.details.as_deref(),Some(error));
+        assert!(!result.label.contains('\n'));assert!(result.label.contains("目标身份已变化"));
+    }
+    #[test] fn activity_overrides_old_terminal_and_honors_hidden_progress_preference() {
+        let result=feedback("128 / 512 B",Some("128 / 512 B"),true,true,"旧记录");
+        assert_eq!(result.kind,Kind::Active);assert_eq!(result.label,"128 / 512 B");
+        assert_eq!(feedback("128 / 512 B",None,true,false,"旧记录").label,"操作进行中");
+    }
+    #[test] fn default_notice_does_not_reserve_an_extra_feedback_surface() {
+        let result=feedback("专用样本 · 搜索、预览、文件操作与撤销",None,false,true,"最近操作");
+        assert_eq!(result.kind,Kind::Idle);assert_eq!(result.label,"最近操作");assert!(result.details.is_none());
+    }
+    #[test] fn successful_navigation_leaves_no_operation_notice_or_red_detail() {
+        let result=feedback("",None,false,true,"最近操作");
+        assert_eq!(result.kind,Kind::Idle);
+        assert!(result.details.is_none());
+        assert_eq!(result.label,"最近操作");
+    }
+    #[test] fn real_access_failure_remains_visible_after_navigation_diagnostics_are_removed() {
+        let denied="打开 · Access is denied. (os error 5)";
+        let result=feedback(denied,None,false,true,"最近操作");
+        assert_eq!(result.kind,Kind::Notice);
+        assert_eq!(result.details.as_deref(),Some(denied));
+    }
+    #[test] fn ready_modes_are_idle_and_archival_notice_keeps_full_details() {
+        for ready in ["已就绪 · 操作仅针对您选择并确认的文件和目标", "隔离测试 · 仅允许显式样本根内操作"] {
+            assert_eq!(feedback(ready,None,false,true,"最近操作").kind,Kind::Idle);
+        }
+        let message="较早的撤销/重做记录已归档；原文件、回收站对象和备份未删除。";
+        let result=feedback(message,None,false,false,"最近操作：复制 · 已完成");
+        assert_eq!(result.kind,Kind::Notice);assert_eq!(result.details.as_deref(),Some(message));
+    }
+}
+
+// Clipboard publication acknowledges readiness only; Paste starts the transfer.
+pub(crate) fn clipboard_prepared(count:usize,cut:bool)->String {
+    let template=if cut {"已准备剪切 {count} 项 · 粘贴后移动"} else {"已准备复制 {count} 项 · 粘贴后传输"};
+    fm_settings::localization::format(template,&[("count",count.to_string())])
+}
+fn is_clipboard_prepared(message:&str)->bool {
+    [false,true].into_iter().any(|cut| {
+        let template=clipboard_prepared(0,cut);
+        let Some((prefix,suffix))=template.split_once('0') else{return false;};
+        message.strip_prefix(prefix).and_then(|rest|rest.strip_suffix(suffix))
+            .is_some_and(|count|!count.is_empty()&&count.bytes().all(|b|b.is_ascii_digit())&&count.parse::<usize>().is_ok_and(|n|n>0))
+    })
+}
+#[cfg(test)] mod clipboard_tests {
+    use super::*;
+    #[test] fn clipboard_preparation_is_visible_but_not_a_file_receipt_or_error() {
+        for cut in [false,true] {
+            let message=clipboard_prepared(23,cut);
+            let f=feedback(&message,None,false,true,"recent transfer");
+            assert_eq!(f.kind,Kind::Prepared);assert_eq!(f.label,message);assert!(f.details.is_none());
+            let active=feedback(&message,None,true,true,"old");
+            assert_eq!(active.kind,Kind::Active);
+            assert_ne!(active.label,message,"clipboard preparation must not replace active transfer feedback");
+        }
+    }
+    #[test] fn errors_after_preparation_are_never_hidden() {
+        let error=format!("{}: Access denied",clipboard_prepared(1,false));
+        let f=feedback(&error,None,false,true,"recent");
+        assert_eq!(f.kind,Kind::Notice);assert_eq!(f.details.as_deref(),Some(error.as_str()));
+    }
+}
+
+// The backend still rejects named streams before invoking Shell. Match only its
+// exact diagnosed refusal and only proven non-removal; no authorization comes
+// from displayed text. Unknown outcomes stay unknown and are never retried.
+const STREAM_REFUSAL: &str =
+    "alternate data streams require stream-aware copy/undo; original retained";
+
+pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<String> {
+    use fm_contracts::ItemState;
+    let mut details = Vec::new();
+    let mut streams = 0usize;
+    for item in &report.items {
+        let message = match &item.state {
+            ItemState::Failed(error) if !item.source_removed && error == STREAM_REFUSAL => {
+                streams += 1;
+                continue;
+            }
+            ItemState::Failed(error) | ItemState::OutcomeUnknown(error) => error,
+            _ => continue,
+        };
+        if !details.contains(message) && details.len() < 3 {
+            details.push(message.clone());
+        }
+    }
+    if streams > 0 {
+        details.insert(0, fm_settings::localization::format(
+            "{count} 项含 NTFS 附加数据，未移到回收站，原文件已保留",
+            &[("count", streams.to_string())],
+        ));
+    }
+    details.truncate(3);
+    details
+}
+
+/// Only drop the second, raw copy of the exact ADS refusal when every
+/// receipt containing that refusal proves retention; mixed or unknown
+/// outcomes keep their untranslated diagnostic.
+pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, notice:&str)->bool {
+    use fm_contracts::{FileCommand,ItemState};
+    if !matches!(report.command, FileCommand::Recycle) || notice != STREAM_REFUSAL {
+        return false;
+    }
+    let mut has_proven_retained=false;
+    for item in &report.items {
+        match &item.state {
+            ItemState::Failed(error) if error==STREAM_REFUSAL && !item.source_removed => {
+                has_proven_retained=true;
+            }
+            ItemState::Failed(error) | ItemState::OutcomeUnknown(error) if error==STREAM_REFUSAL => {
+                return false;
+            }
+            _=>{}
+        }
+    }
+    has_proven_retained
+}
+
+#[cfg(test)]
+mod recycle_feedback_tests {
+    use super::*;
+    use fm_contracts::{FileCommand, FileReport, ItemReceipt, ItemState};
+    fn item(state:ItemState,source_removed:bool)->ItemReceipt {
+        ItemReceipt { item:0, source:None, destination:None, state, source_removed, undoable:false }
+    }
+    fn report(items:Vec<ItemReceipt>)->FileReport {
+        FileReport { operation:1, command:FileCommand::Recycle, items, undo_depth:0, changed:vec![] }
+    }
+    #[test]
+    fn queued_capture_is_a_prepared_label_not_a_notice_or_receipt() {
+        let message=fm_settings::localization::tr("正在核对选择，尚未移到回收站");
+        let result=feedback(message,None,false,true,"old");
+        assert_eq!(result.kind,Kind::Prepared);
+        assert!(result.details.is_none());
+    }
+    #[test]
+    fn stream_failure_collapses_noisy_native_repetitions() {
+        let value=report((0..3).map(|_|item(ItemState::Failed(STREAM_REFUSAL.into()),false)).collect());
+        let details=recycle_error_details(&value);
+        assert_eq!(details.len(),1);
+        assert!(details[0].contains('3'));
+        assert!(!details[0].contains(STREAM_REFUSAL));
+    }
+    #[test]
+    fn only_proven_duplicate_ads_attention_is_suppressed() {
+        let retained=||item(ItemState::Failed(STREAM_REFUSAL.into()),false);
+        let proven=report(vec![retained(),retained()]);
+        assert!(recycle_attention_is_localized(&proven,STREAM_REFUSAL));
+        assert!(!recycle_attention_is_localized(&proven,"unrelated attention"));
+        let mixed=report(vec![retained(),item(ItemState::OutcomeUnknown(STREAM_REFUSAL.into()),false)]);
+        assert!(!recycle_attention_is_localized(&mixed,STREAM_REFUSAL));
+        let removed=report(vec![retained(),item(ItemState::Failed(STREAM_REFUSAL.into()),true)]);
+        assert!(!recycle_attention_is_localized(&removed,STREAM_REFUSAL));
+        let unknown=report(vec![item(ItemState::OutcomeUnknown(STREAM_REFUSAL.into()),false)]);
+        assert!(!recycle_attention_is_localized(&unknown,STREAM_REFUSAL));
+        assert!(!recycle_attention_is_localized(&report(vec![]),STREAM_REFUSAL));
+    }
+    #[test]
+    fn partial_and_uncertain_outcomes_never_count_as_retained_ads() {
+        let value=report(vec![item(ItemState::Complete,true),
+            item(ItemState::OutcomeUnknown(STREAM_REFUSAL.into()),false),
+            item(ItemState::Failed(STREAM_REFUSAL.into()),true),
+            item(ItemState::Failed("another error".into()),false)]);
+        let details=recycle_error_details(&value);
+        assert_eq!(details,vec![STREAM_REFUSAL.to_owned(),"another error".to_owned()]);
+    }
+}

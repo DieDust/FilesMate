@@ -1,0 +1,59 @@
+use super::*;
+pub(super) fn setup(n:usize)->(Catalog,RowId,RowId){
+ let c=Catalog::open(Path::new(":memory:")).unwrap();c.foreground_retirement.borrow_mut().enabled=true;
+ *c.navigation_roots.borrow_mut()=navigation_cache_policy::Roots::with_limits(0,navigation_cache_policy::MAX_BYTES);
+ let root=c.open_panel_entry(1,&sort_metadata_tests::entry(1,"E:/fg-retire-owned".into(),true)).unwrap();
+ for i in 0..n {let name=format!("file-{i}");let rawname=name.as_bytes();c.db.execute("INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state) VALUES(?,?,?,?,'','',1,?,0,0,1,0,?)",params![root.0,rawname,rawname,name,i as i64+2,state_text(&LoadState::Complete)]).unwrap();}
+ c.set_state(root,LoadState::Complete).unwrap();let other=c.open_panel_entry(2,&sort_metadata_tests::entry(800000,"E:/fg-retire-live".into(),true)).unwrap();(c,root,other)
+}
+fn fk(c:&Catalog){assert!(c.db.is_autocommit());assert_eq!(c.db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);}
+fn drain(c:&Catalog){for _ in 0..100 {if !c.foreground_retirement_pending(){return;}c.pump_foreground_retirement().unwrap();}panic!("retirement failed to drain");}
+#[test]fn fg_retire_close_quarantines_and_batches_without_other_panel_changes(){
+ let(c,root,other)=setup(300);c.close_panel(1).unwrap();assert!(c.foreground_retirement_pending());assert!(c.entry(root).is_ok());assert!(c.root(1).is_err());
+ c.pump_foreground_retirement().unwrap();assert!(c.entry(root).is_ok());assert_eq!(c.root(2).unwrap(),other);fk(&c);drain(&c);assert!(c.entry(root).is_err());assert_eq!(c.root(2).unwrap(),other);fk(&c);
+}
+#[test]fn fg_retire_half_cleaned_reopen_creates_distinct_root(){
+ let(c,root,other)=setup(300);c.close_panel(1).unwrap();c.pump_foreground_retirement().unwrap();
+ let new=c.open_panel_entry(3,&sort_metadata_tests::entry(1,"E:/fg-retire-owned".into(),true)).unwrap();assert_ne!(new,root);assert_eq!(c.db.query_row("SELECT count(*) FROM node WHERE parent=?",[new.0],|r|r.get::<_,i64>(0)).unwrap(),0);
+ drain(&c);assert_eq!(c.root(3).unwrap(),new);assert_eq!(c.root(2).unwrap(),other);fk(&c);
+}
+#[test]fn fg_retire_same_path_new_identity_does_not_bypass_queue(){
+ let(c,root,_)=setup(300);c.close_panel(1).unwrap();let new=c.open_panel_entry(3,&sort_metadata_tests::entry(999,"E:/fg-retire-owned".into(),true)).unwrap();assert!(c.entry(root).is_ok());assert_ne!(new,root);drain(&c);assert!(c.entry(new).is_ok());fk(&c);
+}
+#[test]fn fg_retire_shared_root_waits_for_last_panel(){
+ let(c,root,_)=setup(3);c.open_panel_entry(3,&sort_metadata_tests::entry(1,"E:/fg-retire-owned".into(),true)).unwrap();c.close_panel(1).unwrap();assert!(!c.foreground_retirement_pending());assert_eq!(c.root(3).unwrap(),root);c.close_panel(3).unwrap();assert!(c.foreground_retirement_pending());drain(&c);fk(&c);
+}
+#[test]fn fg_retire_queue_full_falls_back_without_accumulating_roots(){
+ let(c,root,other)=setup(300);c.set_state(other,LoadState::Complete).unwrap();c.close_panel(1).unwrap();c.close_panel(2).unwrap();assert!(c.entry(other).is_err());assert!(c.entry(root).is_ok());assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring",[],|r|r.get::<_,i64>(0)).unwrap(),1);drain(&c);fk(&c);
+}
+#[test]fn fg_retire_rejects_oversized_debt_without_marking(){
+ let(c,root,_)=setup(3);c.db.execute("DELETE FROM panel WHERE id=1",[]).unwrap();assert!(!c.try_defer_retirement(root,foreground_retirement::DEBT_NODES+1,100).unwrap());assert!(!c.try_defer_retirement(root,4,foreground_retirement::DEBT_BYTES+1).unwrap());assert!(!c.foreground_retirement_pending());assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring",[],|r|r.get::<_,i64>(0)).unwrap(),0);fk(&c);
+}
+#[test]fn fg_retire_disabled_preserves_synchronous_close(){
+ let(c,root,_)=setup(300);c.foreground_retirement.borrow_mut().enabled=false;c.close_panel(1).unwrap();assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_err());fk(&c);
+}
+#[test]fn fg_retire_late_metadata_state_and_scan_are_rejected(){
+ let(mut c,root,_)=setup(3);let row=RowId(c.db.query_row("SELECT id FROM node WHERE parent=? LIMIT 1",[root.0],|r|r.get(0)).unwrap());let expected=c.entry(row).unwrap();let root_entry=c.entry(root).unwrap();c.close_panel(1).unwrap();
+ assert!(c.apply_metadata(row,&expected,Ok(expected.clone())).is_err());assert!(c.set_state(row,LoadState::Loading).is_err());
+ let stage=ScanStage{entry:root_entry,file:PathBuf::from("unused-owned-stage"),inline:None,terminal:None,unknown:vec![],unknown_count:0,_lease:None,_pool:None,_keep_file:true};
+ assert!(c.apply_scan(root,stage,&Cancel::default()).is_err());drain(&c);fk(&c);
+}
+#[test]fn fg_retire_failed_batch_keeps_marker_and_stops_retry(){
+ let(c,root,_)=setup(300);c.close_panel(1).unwrap();c.db.execute_batch("CREATE TRIGGER fg_fail BEFORE DELETE ON node WHEN OLD.parent IS NOT NULL BEGIN SELECT RAISE(ABORT,'test retirement error'); END;").unwrap();let before=c.db.query_row("SELECT count(*) FROM node",[],|r|r.get::<_,i64>(0)).unwrap();
+ assert!(c.pump_foreground_retirement().is_err());assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_ok());assert_eq!(c.db.query_row("SELECT count(*) FROM node",[],|r|r.get::<_,i64>(0)).unwrap(),before);
+ assert!(c.pump_foreground_retirement().is_ok());let new=c.open_panel_entry(3,&sort_metadata_tests::entry(1,"E:/fg-retire-owned".into(),true)).unwrap();assert_ne!(new,root);fk(&c);
+}
+
+// Realistic-shape fixture, not a claim of real filesystem equivalence or GUI timing.
+#[test]fn fg_retire_prepared_long_paths_metadata_and_live_visible_survive(){
+ let(c,root,other)=setup(300);
+ let payload=serde_json::json!({"verification":"HandleVerified","attributes":0,"fixture_padding":"x".repeat(800)}).to_string();
+ let tx=c.db.unchecked_transaction().unwrap();
+ tx.execute("UPDATE node SET path=CAST(? AS BLOB),details=? WHERE parent=?",params![format!("E:/owned/{}/file","nested/".repeat(24)),payload,root.0]).unwrap();
+ for i in 0..120 {let name=format!("live-{i}");tx.execute("INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state) VALUES(?,?,?,?,'','',1,?,0,0,1,0,?)",params![other.0,name.as_bytes(),name.as_bytes(),name,900000+i,state_text(&LoadState::Complete)]).unwrap();let id=tx.last_insert_rowid();tx.execute("INSERT INTO visible(panel,seq,node,depth) VALUES(2,?,?,0)",params![i,id]).unwrap();}
+ tx.commit().unwrap();
+ let snapshot=||c.db.prepare("SELECT v.seq,n.id,n.path,n.details FROM visible v JOIN node n ON n.id=v.node WHERE v.panel=2 ORDER BY v.seq").unwrap().query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?))).unwrap().collect::<std::result::Result<Vec<_>,_>>().unwrap();
+ let before=snapshot();assert_eq!(before.len(),120);c.close_panel(1).unwrap();assert!(c.foreground_retirement_pending());
+ for _ in 0..100 {if !c.foreground_retirement_pending(){break;}c.pump_foreground_retirement().unwrap();assert_eq!(snapshot(),before);assert_eq!(c.root(2).unwrap(),other);}
+ assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_err());fk(&c);
+}

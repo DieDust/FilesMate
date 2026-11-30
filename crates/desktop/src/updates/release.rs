@@ -1,0 +1,169 @@
+use serde::Deserialize;
+use fm_settings::localization::{Language, current};
+
+pub(super) const REPOSITORY: &str = "DieDust/FilesMate";
+pub(super) const RELEASES: &str = "https://api.github.com/repos/DieDust/FilesMate/releases?per_page=20";
+pub(super) const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+pub(super) const NOTES_LIMIT: usize = 16 * 1024;
+const EMBEDDED_NOTES: &str = include_str!(concat!(env!("OUT_DIR"), "/release-notes.md"));
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct Version([u32; 3], u32, u32);
+
+pub(super) fn version(tag: &str) -> Option<Version> {
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    let (base, build) = tag.split_once("-test-beta.")?;
+    let (date, polish) = build.split_once(".polish")?;
+    let mut base = base.split('.');
+    let number = |part: &str| {
+        (!part.is_empty() && part.len() <= 9 && part.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok()).flatten()
+    };
+    let fields = [number(base.next()?)?, number(base.next()?)?, number(base.next()?)?];
+    if base.next().is_some() || date.len() != 8 { return None; }
+    let date = number(date)?;
+    if date < 20000101 || !(1..=12).contains(&(date / 100 % 100)) ||
+        !(1..=31).contains(&(date % 100)) { return None; }
+    Some(Version(fields, date, number(polish)?))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Available {
+    pub version: String,
+    pub notes: String,
+    pub asset_url: String,
+    pub bytes: u64,
+    pub sha: String,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    body: Option<String>,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    state: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+fn installer(name: &str, polish: u32) -> bool {
+    if name == format!("FilesMate-Rust-Polish{polish}-Upgrade-x64.exe") {
+        return true;
+    }
+    let prefix = format!("FilesMate-TestBeta-Polish{polish}-SetupR");
+    name.strip_prefix(&prefix).and_then(|name| name.strip_suffix("-x64-Setup.exe"))
+        .is_some_and(|revision| !revision.is_empty() && revision.len() <= 6
+            && revision.bytes().all(|c| c.is_ascii_digit()) && revision != "0")
+}
+
+pub(super) fn update_notes(notes: &str) -> String {
+    notes.chars().filter(|&c| c == '\n' || (c != '\r' && !c.is_control()))
+        .scan(0, |bytes, c| {
+            *bytes += c.len_utf8();
+            (*bytes <= NOTES_LIMIT).then_some(c)
+        }).collect::<String>().trim().to_owned()
+}
+
+pub(super) fn has_current_notes() -> bool {
+    !EMBEDDED_NOTES.trim().is_empty()
+}
+
+pub(crate) fn current_notes() -> String {
+    display_notes(EMBEDDED_NOTES, current())
+}
+
+pub(super) fn display_notes(notes: &str, language: Language) -> String {
+    let preferred = match language {
+        Language::ZhCn => "简体中文",
+        Language::ZhTw => "繁體中文",
+        Language::En => "English",
+        Language::Ja => "日本語",
+    };
+    let lines: Vec<_> = notes.lines().collect();
+    let section = [preferred, "English", "简体中文"].into_iter().find_map(|wanted| {
+        let start = lines.iter().position(|line| line.trim().strip_prefix("## ") == Some(wanted))? + 1;
+        let tail = &lines[start..];
+        let end = tail.iter().position(|line| line.trim().starts_with("## ")).unwrap_or(tail.len());
+        Some(&tail[..end])
+    }).unwrap_or(&lines);
+    section.iter().filter_map(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('|') { return None; }
+        let text = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "))
+            .unwrap_or_else(|| line.trim_start_matches('#').trim());
+        Some(text.replace("**", "").replace('`', ""))
+    }).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &'static str> {
+    let current = version(current).ok_or("此版本未加入 Rust 测试版更新通道")?;
+    let releases: Vec<Release> = serde_json::from_slice(bytes).map_err(|_| "GitHub 发布信息格式有误")?;
+    let selected = releases.into_iter().filter(|r| !r.draft).filter_map(|r| {
+        let version = version(&r.tag_name)?;
+        (version > current && r.assets.iter().any(|a| installer(&a.name, version.2)))
+            .then_some((version, r))
+    }).max_by_key(|(version, _)| *version);
+    let Some((version, release)) = selected else { return Ok(None); };
+    let mut assets = release.assets.into_iter().filter(|a| installer(&a.name, version.2));
+    let asset = assets.next().ok_or("发布缺少 Windows x64 安装包")?;
+    if assets.next().is_some() || asset.state != "uploaded" || !(1024..=MAX_PACKAGE).contains(&asset.size) {
+        return Err("GitHub 上的安装包尚未就绪");
+    }
+    let sha = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("GitHub 未提供安装包的 SHA-256 校验值")?.to_ascii_lowercase();
+    Ok(Some(Available {
+        version: release.tag_name.trim_start_matches('v').to_owned(),
+        notes: update_notes(release.body.as_deref().unwrap_or("")),
+        asset_url: format!("https://github.com/{REPOSITORY}/releases/download/{}/{}", release.tag_name, asset.name),
+        bytes: asset.size, sha,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn release(tag: &str, asset: &str, digest: Option<String>, draft: bool) -> serde_json::Value {
+        json!({"tag_name":tag,"draft":draft,"body":"## 修正\n标签表头", "assets":[{"name":asset,
+            "state":"uploaded","size":120000,"digest":digest}]})
+    }
+    const CURRENT: &str = "0.1.0-test-beta.20261126.polish141";
+    const NEWER: &str = "v0.1.0-test-beta.20261126.polish142";
+    const ASSET: &str = "FilesMate-TestBeta-Polish142-SetupR18-x64-Setup.exe";
+    #[test]
+    fn rejects_legacy_drafts_and_downgrades() {
+        let all = json!([
+            release("v1.1.210-preview.1", "FilesMate-Setup-1.1.210-preview.1-win-x64.exe", None, false),
+            release(NEWER, ASSET, None, true),
+            release(CURRENT, "FilesMate-TestBeta-Polish141-SetupR17-x64-Setup.exe",None,false),
+        ]);
+        assert!(select(&all.to_string().into_bytes(), CURRENT).unwrap().is_none());
+        assert!(version("v0.1.0-test-beta.20261526.polish141").is_none());
+    }
+    #[test]
+    fn requires_git_hub_digest_and_canonical_download_target() {
+        let run = |digest| select(json!([release(NEWER, ASSET, digest, false)]).to_string().as_bytes(), CURRENT);
+        assert!(run(None).is_err());
+        let value = run(Some(format!("sha256:{}", "A".repeat(64)))).unwrap().unwrap();
+        assert_eq!(value.sha, "a".repeat(64));
+        assert_eq!(value.version, &NEWER[1..]);
+        assert_eq!(value.asset_url, format!("https://github.com/DieDust/FilesMate/releases/download/{NEWER}/{ASSET}"));
+        assert_eq!(value.notes, "## 修正\n标签表头");
+    }
+
+    #[test]
+    fn localized_notes_hide_other_languages_and_the_asset_table() {
+        let notes = "# FilesMate\n\n## 简体中文\n- **索引。** 显示数量。\n\n## English\n- Index progress.\n\n## Assets\n| Package |";
+        assert_eq!(display_notes(notes, Language::ZhCn), "索引。 显示数量。");
+        assert_eq!(display_notes(notes, Language::Ja), "Index progress.");
+        assert!(installer("FilesMate-Rust-Polish195-Upgrade-x64.exe", 195));
+        assert!(!installer("FilesMate-Rust-Polish194-Upgrade-x64.exe", 195));
+    }
+}

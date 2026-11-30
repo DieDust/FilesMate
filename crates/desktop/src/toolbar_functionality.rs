@@ -1,0 +1,240 @@
+//! Measured overflow uses the same commands, enabled state and shared settings as the main row.
+use crate::*;
+use fm_settings::{
+    ToolbarAction,
+    toolbar_layout::{ITEM_KEYS, Item},
+};
+#[path="toolbar_editor.rs"]
+mod editor;
+pub(crate) use editor::{EditorBounds, EditorDrag};
+
+fn toolbar_popup_anchor(key: &str, bounds: Bounds<Pixels>) -> Point<Pixels> {
+    match key {
+        "toolbar-new-folder" => point(bounds.left(), bounds.bottom() + px(4.)),
+        "filter-menu" | "folder-size-menu" => bounds.bottom_left(),
+        _ => bounds.bottom_right(),
+    }
+}
+
+impl Browser {
+    pub(super) fn toolbar_item_command(&mut self, key: &'static str, overflow: bool, cx: &mut Context<Self>) {
+        if self.is_primary && overflow && matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace") {
+            // The original trigger may be hidden after reflow. Anchor its native
+            // popup to the currently visible fixed More slot instead.
+            if let Some(bounds)=self.approved_chrome.trigger_bounds.get("menu").copied() {
+                self.approved_chrome.trigger_bounds.insert(key,bounds);
+                self.approved_chrome.anchors.insert(key, toolbar_popup_anchor(key, bounds));
+            }
+        }
+        if key=="folder-size-menu" {
+            if self.chrome_action_enabled(key,cx){
+                self.menu=false;self.close_chrome_menu();self.discard_main_filter_draft();
+                self.measure_folder_size_default(cx);self.accessibility_epoch+=1;cx.notify();
+            }
+            return;
+        }
+        if key=="menu" && !self.is_primary {self.begin_toolbar_edit(cx);return;}
+        if self.is_primary&&self.tabs[self.active].kind==TabKind::Search&&matches!(key,"sort-menu"|"filter-menu"){
+            self.close_chrome_menu();
+            let kind=if key=="sort-menu"{search_ui::Flyout::Sort}else{search_ui::Flyout::Matching};
+            let bounds=self.approved_chrome.trigger_bounds.get(key).copied();
+            self.active_search_panel(cx).update(cx,|panel,cx|panel.toggle_host_popup(kind,bounds,cx));return;
+        }
+        if key=="filter-menu" {if self.chrome_action_enabled(key,cx){self.begin_main_filter(cx);}return;}
+        if key=="split-workspace" {
+            if self.workspace_split_enabled() {self.queue_main_menu(key,cx);}
+            return;
+        }
+        if key=="new-file-window" {
+            if self.workspace_tools_enabled(){workspace_host::open_from_browser(self,false,cx)}
+            return;
+        }
+        if key=="back" || key=="forward" {self.history(key=="forward",cx);return;}
+        if self.is_primary && matches!(key, "toolbar-new-folder" | "sort-menu" | "view-menu" | "folder-size-menu" | "menu") {
+            self.queue_main_menu(key,cx);
+            return;
+        }
+        if let Some(action) = ToolbarAction::ALL.into_iter().find(|a| a.key(false) == key) {
+            self.toolbar_command(action, overflow, cx);
+            return;
+        }
+        let origin = if overflow {
+            CommandOrigin::Menu
+        } else {
+            CommandOrigin::Toolbar
+        };
+        if overflow {
+            self.menu = false;
+        }
+        match key {
+            "toolbar-new-folder" => self.new_item(true, cx),
+            "toolbar-cut" => self.capture_action(CapturedAction::Clipboard(true), cx),
+            "toolbar-copy" => self.capture_action(CapturedAction::Clipboard(false), cx),
+            "toolbar-paste" => self.paste_files(cx),
+            "toolbar-rename" => self.request_item_rename(origin, cx),
+            "toolbar-recycle" => self.selected_command(FileCommand::Recycle, origin, cx),
+            "sort-menu" => self.tree_tools = !self.tree_tools,
+            "view-menu" => {
+                self.toggle_view_menu(cx);
+                return;
+            }
+            "preview-pane" => self.route_preview_trigger(fm_contracts::item_interaction::PreviewTrigger::DetailsButton, cx),
+            "menu" => self.menu = !self.menu,
+            "collection" => self.toggle_collection(cx),
+            "show-hidden-files" => self.toggle_hidden_files(cx),
+            "pin-current" => self.bookmark_current(cx),
+            _ => return,
+        }
+        self.accessibility_epoch += 1;
+        cx.notify();
+    }
+    pub(super) fn effective_toolbar_item(&self,key:&str,cx:&App)->Item {
+        let toolbar=self.preview_toolbar(cx);
+        let mut item=toolbar.item(key);
+        if self.is_primary && fm_settings::toolbar_layout::default_show_text(key)
+            && !toolbar.items.iter().any(|saved|saved.key==key) {item.show_text=true;}
+        item
+    }
+    fn configured_toolbar_button(
+        &self,
+        key: &'static str,
+        overflow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let item = self.effective_toolbar_item(key,cx);
+        // The overflow preserves labels for readability; main-row labels are configured independently.
+        let button = self.command_button(
+            key,
+            "",
+            move |s, cx| s.toolbar_item_command(key, overflow, cx),
+            overflow || item.text_visible(),
+            cx,
+        );
+        if self.is_primary && key=="collection" {
+            return div().id("collection-drop-button").flex().child(button)
+                .on_drop(cx.listener(|s,files:&FileDrag,_,cx|{s.collection_drop_internal(files,cx);cx.stop_propagation();}))
+                .on_drop(cx.listener(|s,paths:&ExternalPaths,_,cx|{s.collection_drop_external(paths,cx);cx.stop_propagation();}))
+                .into_any_element();
+        }
+        if (!self.is_primary && key!="view-menu") || !matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace"|"menu") {
+            return button;
+        }
+        let weak = cx.entity().downgrade();
+        let measured_popup=self.current_chrome_menu().map(|popup|popup.entity_id());
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .child(button)
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let anchor = toolbar_popup_anchor(key, bounds);
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                s.update_main_popup_trigger(key,bounds,anchor,measured_popup,cx);
+                                if s.tabs[s.active].kind==TabKind::Search&&matches!(key,"sort-menu"|"filter-menu"){
+                                    let kind=if key=="sort-menu"{search_ui::Flyout::Sort}else{search_ui::Flyout::Matching};
+                                    s.active_search_panel(cx).update(cx,|panel,_|panel.update_host_popup_anchor(kind,bounds));
+                                }
+                                // The shared updater also retains the measured base anchor.
+                            });
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+    pub(super) fn render_configured_toolbar(
+        &self,
+        _compact: bool,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.functionality.toolbar_inline_edit {
+            return self.render_inline_toolbar_editor(width, window, cx);
+        }
+        let t = self.theme.read(cx).clone();
+        let metrics = crate::chrome_ui::metrics(&t);
+        let mut toolbar = self.preview_toolbar(cx);
+        // This page already owns the right-header query. Suppress the second
+        // search-window launcher in both primary and overflow presentations,
+        // without changing the user's stored toolbar or the global hotkey.
+        if self.tabs[self.active].kind == TabKind::Search {
+            let mut search = toolbar.item("search-window");
+            search.visible = false;
+            toolbar.items.retain(|item|item.key != "search-window");
+            toolbar.items.push(search);
+        }
+        let (keys, plan, more_visible, toolbar) = crate::chrome_ui::toolbar_plan::measured_plan(
+            toolbar, width, &t, window, self.is_primary, self.alphabet_eligible(cx));
+        *self.functionality.toolbar.borrow_mut() = plan.clone();
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for key in plan.primary.iter().filter_map(|key|keys.iter().copied().find(|candidate|candidate==key)) {
+            let button = if key == crate::alphabet_rail::TOOLBAR_KEY { self.render_alphabet_toolbar_button(cx) }
+                else { self.configured_toolbar_button(key,false,cx) };
+            if toolbar.group_for(key)==Some(1){right.push(button);}else{left.push(button);}
+        }
+        let more=more_visible.then(||self.configured_toolbar_button("menu",false,cx));
+        crate::chrome_ui::toolbar_with_overflow(left, right, more, &t).id("configurable-toolbar")
+            .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
+                bar.bg(crate::ui_style::surface(&t, 0xf8f8f8))
+            })
+            // The directory columns can be wider than the viewport. Keep chrome
+            // at the width used by the command overflow plan.
+            .w(px(width.max(0.))).min_w_0().max_w(px(width.max(0.)))
+            .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{s.toolbar_context(e.position,w,cx);cx.stop_propagation();}))
+            .into_any_element()
+    }
+
+    pub(super) fn render_configured_overflow(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toolbar = self.preview_toolbar(cx);
+        let plan = self.functionality.toolbar.borrow();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(
+                plan.overflow
+                    .iter()
+                    .filter_map(|key| ITEM_KEYS.into_iter().find(|candidate| candidate == key))
+                    .filter(|key| toolbar.item(key).visible)
+                    .map(|key| self.configured_toolbar_button(key, true, cx)),
+            )
+            .into_any_element()
+    }
+    pub(super) fn change_toolbar_item(
+        &mut self,
+        key: &'static str,
+        change: impl FnOnce(&mut Item),
+        cx: &mut Context<Self>,
+    ) {
+        let toolbar=self.preview_toolbar(cx);
+        let default_menu_only=self.is_primary && toolbar.item("menu").visible
+            && matches!(key,"copy"|"move"|"search-window"|"theme")
+            && !toolbar.items.iter().any(|item|item.key==key);
+        let mut item = self.effective_toolbar_item(key,cx);
+        change(&mut item);
+        let visibility_changed =
+            item.visible != toolbar.item(key).visible;
+        if let Err(error) = item.validate() {
+            self.operation_error(error, cx);
+            return;
+        }
+        self.edit_toolbar_config(|toolbar| {
+            if default_menu_only && !visibility_changed {
+                if let Some(action)=ToolbarAction::ALL.into_iter().find(|action|action.key(false)==key) {
+                    if !toolbar.hidden.contains(&action){toolbar.hidden.push(action);}
+                }
+            }
+            if visibility_changed {toolbar.hidden.retain(|action|action.key(false)!=key);}
+            toolbar.set_item(item).expect("validated item");
+        },cx);
+    }
+}

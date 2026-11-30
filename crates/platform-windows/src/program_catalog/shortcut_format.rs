@@ -1,0 +1,236 @@
+//! A deliberately narrow extension of the ordinary link byte filter.
+//! Folder translations and an uninterpreted scalar property never establish
+//! launch equivalence. They may only expose current, verified fields EntryOnly.
+use super::*;
+const DOCUMENTS:[u8;16]=[0xd0,0x9a,0xd3,0xfd,0x8f,0x23,0xaf,0x46,0xad,0xb4,0x6c,0x85,0x48,0x03,0x69,0xc7];
+const VOLUME:[u8;16]=[0xb1,0x16,0x6d,0x44,0xad,0x8d,0x70,0x48,0xa7,0x48,0x40,0x2e,0xa4,0x3d,0x78,0x8c];
+const SCALAR:[u8;16]=[0xe2,0x8a,0x58,0x46,0xbc,0x4c,0x38,0x43,0xbb,0xfc,0x13,0x93,0x26,0x98,0x6d,0xce];
+pub(super) struct Parsed<'a> {
+    pub header:(i32,u16,Option<[u8;16]>),
+    pub folder:Option<(&'a [u8],usize)>,
+    pub raw_path:Option<PathBuf>,
+}
+fn u16_at(b:&[u8],at:usize)->Option<u16> {Some(u16::from_le_bytes(b.get(at..at+2)?.try_into().ok()?))}
+fn items(b:&[u8])->Option<Vec<usize>> {
+    let mut at=0usize;let mut result=Vec::new();
+    loop {
+        let size=u16_at(b,at)? as usize;
+        if size==0 {return (at+2==b.len()).then_some(result);}
+        if size<3 {return None;}
+        b.get(at..at.checked_add(size)?)?;result.push(at);at+=size;
+    }
+}
+fn property(b:&[u8])->Option<([u8;16],bool)> {
+    let mut at=8;let mut volume=None;let mut scalar=false;
+    loop {
+        let size=u32_at(b,at)? as usize;
+        if size==0 {return (at+4==b.len()).then_some((volume?,scalar));}
+        let s=b.get(at..at.checked_add(size)?)?;
+        if size<28 || u32_at(s,4)?!=0x53505331 {return None;}
+        if s.get(8..24)?==VOLUME && volume.is_none() {
+            // Reuse the exact, previously supported VolumeId shape validator.
+            let mut block=Vec::from(&[69,0,0,0,9,0,0,160][..]);
+            block.extend_from_slice(s);block.extend_from_slice(&[0;4]);
+            volume=Some(volume_property(&block)?);
+        } else if s.get(8..24)?==SCALAR && !scalar {
+            // This GUID/id is not assigned semantics here. Accept only one
+            // bounded, well-formed VT_LPWSTR value, never an interface/stream.
+            if u32_at(s,24)? as usize!=size-28 || u32_at(s,28)?!=4
+                || s.get(32..37)?!=[0,31,0,0,0] || s.get(size-4..)?!=[0;4] {return None;}
+            let count=u32_at(s,37)? as usize;
+            if count==0 || count>1024 || 41usize.checked_add(count.checked_mul(2)?)?!=size-4 {return None;}
+            let text:Vec<_>=s.get(41..size-4)?.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect();
+            if text.last()!=Some(&0) || text[..text.len()-1].contains(&0)
+                || String::from_utf16(&text[..text.len()-1]).is_err() {return None;}
+            scalar=true;
+        } else {return None;}
+        at+=size;
+    }
+}
+fn local_info(b:&[u8])->Option<PathBuf> {
+    let header=u32_at(b,4)? as usize;
+    if ![28,36].contains(&header) || u32_at(b,8)?!=1 || u32_at(b,20)?!=0 {return None;}
+    let volume=u32_at(b,12)? as usize;let size=u32_at(b,volume)? as usize;
+    if volume<header || size<=16 || volume.checked_add(size)?>b.len() || u32_at(b,volume+4)?!=3 {return None;}
+    let v=b.get(volume..volume+size)?;let label=u32_at(v,12)? as usize;
+    if label==20 {
+        let offset=u32_at(v,16)? as usize;if offset<20 || offset>=size {return None;}
+        let mut units=Vec::new();let mut terminated=false;
+        for p in v.get(offset..)?.chunks_exact(2) {let c=u16::from_le_bytes([p[0],p[1]]);if c==0 {terminated=true;break;}units.push(c);}
+        if !terminated || String::from_utf16(&units).is_err() {return None;}
+    } else if label<16 || label>=size || !v.get(label..)?.contains(&0) {return None;}
+    let path_floor=volume+size;
+    let ansi=|offset:usize|->Option<String> {
+        if offset<path_floor {return None;}
+        let data=b.get(offset..)?;let end=data.iter().position(|c|*c==0)?;
+        data[..end].is_ascii().then(||String::from_utf8(data[..end].to_vec()).ok()).flatten()
+    };
+    let wide=|offset:usize|->Option<String> {
+        if offset<path_floor {return None;}
+        let mut text=Vec::new();
+        for p in b.get(offset..)?.chunks_exact(2) {let c=u16::from_le_bytes([p[0],p[1]]);if c==0 {return String::from_utf16(&text).ok();}text.push(c);}
+        None
+    };
+    let path=if header==36 {
+        if !wide(u32_at(b,32)? as usize)?.is_empty() {return None;}
+        let path=wide(u32_at(b,28)? as usize)?;
+        if ansi(u32_at(b,16)? as usize)?!=path || !ansi(u32_at(b,24)? as usize)?.is_empty() {return None;}
+        path
+    } else {
+        if !ansi(u32_at(b,24)? as usize)?.is_empty() {return None;}
+        ansi(u32_at(b,16)? as usize)?
+    };
+    let path=PathBuf::from(path);
+    (native::local_path(&path) && !path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Extract only the explicit local LinkInfo target for a data-only icon read.
+/// PIDLs, commands, shell properties and custom icon locations are never used.
+pub(super) fn icon_target(bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.len() > MAX_BYTES || u32_at(bytes, 0)? != 76
+        || bytes.get(4..20)? != [1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70]
+    {
+        return None;
+    }
+    let flags = u32_at(bytes, 20)?;
+    if flags & 2 == 0 || flags & (0x100 | 0x200 | 0x1000 | 0x02000000) != 0 {
+        return None; // No explicit LinkInfo target, environment indirection, or installer shortcut.
+    }
+    let offset = if flags & 1 != 0 { 78 + usize::from(u16_at(bytes, 76)?) } else { 76 };
+    let length = u32_at(bytes, offset)? as usize;
+    if length < 28 {
+        return None;
+    }
+    let path = local_info(bytes.get(offset..offset.checked_add(length)?)?)?;
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        .then_some(path)
+}
+
+pub(super) fn parse(bytes:&[u8])->Option<Parsed<'_>> {
+    if bytes.len()<76 || bytes.len()>MAX_BYTES || u32_at(bytes,0)?!=76
+        || bytes.get(4..20)?!=[1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70] {return None;}
+    let flags=u32_at(bytes,20)?;if flags & !0xff!=0 {return None;}
+    let mut at=76usize;let mut idlist=None;let mut boundaries=Vec::new();let mut info=None;
+    if flags&1!=0 {
+        let size=u16_at(bytes,at)? as usize;at+=2;
+        let data=bytes.get(at..at.checked_add(size)?)?;boundaries=items(data)?;idlist=Some(data);at+=size;
+    }
+    if flags&2!=0 {
+        let size=u32_at(bytes,at)? as usize;if size<28 {return None;}
+        info=Some(bytes.get(at..at.checked_add(size)?)?);at+=size;
+    }
+    for bit in [4,8,16,32,64] {
+        if flags&bit!=0 {let size=u16_at(bytes,at)? as usize;at=at.checked_add(2+size*if flags&128!=0 {2}else{1})?;bytes.get(..at)?;}
+    }
+    let mut volume=None;let mut tracker=false;let mut scalar=false;let mut special=None;let mut known=None;
+    loop {
+        let size=u32_at(bytes,at)? as usize;
+        if size==0 {if at+4!=bytes.len() {return None;}break;}
+        let b=bytes.get(at..at.checked_add(size)?)?;
+        match u32_at(b,4)? {
+            0xa0000003 if size==96 && !tracker => tracker=true,
+            0xa0000009 if volume.is_none() => {let (v,s)=property(b)?;volume=Some(v);scalar=s;},
+            0xa0000005 if size==16 && special.is_none() && u32_at(b,8)?==5 => special=Some(u32_at(b,12)? as usize),
+            0xa000000b if size==28 && known.is_none() && b.get(8..24)?==DOCUMENTS => known=Some(u32_at(b,24)? as usize),
+            _=>return None,
+        }
+        at+=size;
+    }
+    if special.is_some() && known.is_some() && special!=known {return None;}
+    let folder=if let Some(offset)=special.or(known) {
+        let data=idlist?;
+        if offset==0 || !boundaries.contains(&offset) {return None;}
+        // Only the built-in root item followed by filesystem items. Shell APIs
+        // must still validate all three path interpretations before Load.
+        if u16_at(data,0)?<20 || data.get(2..4)?!=[0x1f,0x48] || boundaries.iter().skip(1)
+            .any(|v| !matches!(data.get(v+2),Some(0x31|0x32))) {return None;}
+        Some((data,offset))
+    } else {None};
+    // Do not admit the uninterpreted scalar in arbitrary non-folder links.
+    if scalar && folder.is_none() {return None;}
+    let raw_path=if folder.is_some() {Some(local_info(info?)?)} else {None};
+    Some(Parsed {header:(u32_at(bytes,60)? as i32,u16_at(bytes,64)?,volume),folder,raw_path})
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn put(b:&mut [u8],at:usize,v:u32) {b[at..at+4].copy_from_slice(&v.to_le_bytes());}
+    fn volume()->Vec<u8> {
+        let mut b=vec![0;57];put(&mut b,0,57);put(&mut b,4,0x53505331);
+        b[8..24].copy_from_slice(&VOLUME);put(&mut b,24,29);put(&mut b,28,104);b[33]=72;b
+    }
+    fn scalar()->Vec<u8> {
+        let mut b=vec![0;51];put(&mut b,0,51);put(&mut b,4,0x53505331);
+        b[8..24].copy_from_slice(&SCALAR);put(&mut b,24,23);put(&mut b,28,4);b[33]=31;
+        put(&mut b,37,3);b[41]=b'o';b[43]=b'k';b
+    }
+    fn store(storages:&[Vec<u8>])->Vec<u8> {
+        let mut b=vec![0;8];for s in storages {b.extend_from_slice(s);}b.extend_from_slice(&[0;4]);
+        let size=b.len() as u32;put(&mut b,0,size);put(&mut b,4,0xa0000009);b
+    }
+    fn link()->Vec<u8> {
+        let mut b=vec![0;76];put(&mut b,0,76);put(&mut b,20,3);put(&mut b,60,1);
+        b[4..20].copy_from_slice(&[1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70]);
+        let mut pidl=vec![0;28];pidl[0]=22;pidl[2]=0x1f;pidl[3]=0x48;pidl[22]=4;pidl[24]=0x32;
+        b.extend_from_slice(&(pidl.len() as u16).to_le_bytes());b.extend_from_slice(&pidl);
+        let mut info=vec![0;45];put(&mut info,4,28);put(&mut info,8,1);put(&mut info,12,28);put(&mut info,16,45);
+        put(&mut info,28,17);put(&mut info,32,3);put(&mut info,40,16);
+        info.extend_from_slice(b"C:\\Programs\\Tool.exe\0");let suffix=info.len() as u32;info.push(0);
+        let size=info.len() as u32;put(&mut info,0,size);put(&mut info,24,suffix);b.extend_from_slice(&info);
+        let mut special=vec![0;16];put(&mut special,0,16);put(&mut special,4,0xa0000005);put(&mut special,8,5);put(&mut special,12,22);b.extend_from_slice(&special);
+        let mut known=vec![0;28];put(&mut known,0,28);put(&mut known,4,0xa000000b);known[8..24].copy_from_slice(&DOCUMENTS);put(&mut known,24,22);b.extend_from_slice(&known);
+        b.extend_from_slice(&store(&[scalar(),volume()]));b.extend_from_slice(&[0;4]);b
+    }
+    #[test] fn bounded_multi_storage_requires_exact_formats_keys_and_scalar_types() {
+        assert_eq!(property(&store(&[scalar(),volume()])),Some(([0;16],true)));
+        assert_eq!(property(&store(&[volume(),scalar()])),Some(([0;16],true)));
+        for s in [store(&[scalar(),scalar(),volume()]),store(&[volume(),volume()]),store(&[scalar()])] {assert!(property(&s).is_none());}
+        for at in [0,4,8,24,28,32,33,34,37,41,45,47] {
+            let mut s=scalar();s[at]^=if at==41 {0x80}else{1};
+            if at==41 {s[42]=0xd8;} // Unpaired surrogate, not just a changed valid string.
+            assert!(property(&store(&[s,volume()])).is_none(),"offset {at}");
+        }
+        let s=store(&[scalar(),volume()]);for end in 0..s.len() {assert!(property(&s[..end]).is_none());}
+    }
+    #[test] fn documents_references_require_consistent_ids_item_boundaries_and_local_info() {
+        let b=link();let p=parse(&b).unwrap();assert_eq!(p.folder.unwrap().1,22);assert!(p.raw_path.is_some());
+        let special=b.windows(4).position(|v|v==0xa0000005u32.to_le_bytes()).unwrap()-4;
+        let known=special+16;
+        for offset in [0,1,2,21,23,26,27,28,u32::MAX] {
+            let mut altered=b.clone();put(&mut altered,special+12,offset);put(&mut altered,known+24,offset);assert!(parse(&altered).is_none());
+        }
+        for at in [special+8,known+8,known+24,78,80,102,104] {let mut altered=b.clone();altered[at]^=1;assert!(parse(&altered).is_none(),"byte {at}");}
+        let mut network=b.clone();put(&mut network,106+8,3);assert!(parse(&network).is_none());
+        for (at,value) in [(106+28,16),(106+40,u32::MAX),(106+40,15),(106+40,17),(106+16,106)] {
+            let mut bad=b.clone();put(&mut bad,at,value);assert!(parse(&bad).is_none());
+        }
+        // A non-filesystem item before Offset must be rejected before any Shell
+        // conversion, even though the child tail itself remains filesystem-only.
+        let mut prefix=b.clone();prefix.splice(100..100,[4,0,0x2f,0]);prefix[76..78].copy_from_slice(&32u16.to_le_bytes());
+        put(&mut prefix,special+4+12,26);put(&mut prefix,known+4+24,26);assert!(parse(&prefix).is_none());
+        let mut duplicate=b.clone();duplicate.splice(special..special,b[special..special+16].iter().copied());assert!(parse(&duplicate).is_none());
+        let mut unknown=b.clone();put(&mut unknown,known+4,0xa000000c);assert!(parse(&unknown).is_none());
+        for end in 0..b.len() {assert!(parse(&b[..end]).is_none());}
+    }
+
+    #[test]
+    fn icon_target_uses_only_explicit_local_executable() {
+        let mut bytes = link();
+        put(&mut bytes, 20, 3 | 0x4000);
+        let expected = PathBuf::from(r"C:\Programs\Tool.exe");
+        assert_eq!(icon_target(&bytes), Some(expected));
+        assert!(parse(&bytes).is_none(), "icon parsing grants no launch authority");
+        for flag in [0x100, 0x200, 0x1000, 0x02000000] {
+            let mut indirect = bytes.clone();
+            put(&mut indirect, 20, 3 | flag);
+            assert!(icon_target(&indirect).is_none());
+        }
+        let mut network = bytes.clone();
+        put(&mut network, 106 + 8, 3);
+        assert!(icon_target(&network).is_none());
+        let suffix = bytes.windows(4).position(|part| part == b".exe").unwrap();
+        bytes[suffix..suffix + 4].copy_from_slice(b".lnk");
+        assert!(icon_target(&bytes).is_none());
+        assert!(icon_target(&bytes[..110]).is_none());
+    }
+}

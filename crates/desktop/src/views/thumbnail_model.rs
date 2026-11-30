@@ -1,0 +1,698 @@
+//! Bounded presentation leases. No discovery, decode, IO, actor projection or timers.
+use fm_contracts::{Cancel, DIRECTORY_PAGE, DIRECTORY_UI_PAGES, Entry, RowId, Ticket};
+use std::collections::{BTreeMap, BTreeSet};
+use fm_application::view_thumbnails::{FolderFileTypes, FolderOccupancy};
+
+pub const MAX_ROWS: usize = DIRECTORY_PAGE * DIRECTORY_UI_PAGES;
+pub const MAX_IMAGES_PER_FOLDER: usize = 3;
+pub const MAX_RESIDENT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 1_000_000;
+// Original plus at most one presentation crop, including retired leases.
+pub const MAX_RETAINED_IMAGE_BYTES: usize = 2 * MAX_IMAGE_BYTES;
+pub const MAX_PHYSICAL_EDGE: u32 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub ticket: Ticket,
+    pub revision: u64,
+    pub query_generation: u64,
+}
+impl Scope {
+    /// Reordering a projection does not change a file's decoded pixels. Reuse
+    /// still requires the exact current row and version at its visible index.
+    pub fn same_directory(self, other: Self) -> bool {
+        self.ticket == other.ticket && self.query_generation == other.query_generation
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub owner: u64,
+    pub source_epoch: u64,
+    pub sequence: u64,
+    pub scope: Scope,
+    pub index: usize,
+    pub row: RowId,
+    pub physical_edge: u32,
+}
+#[derive(Clone)]
+pub struct Request {
+    pub token: Token,
+    pub entry: Entry,
+    pub cancel: Cancel,
+}
+impl Request {
+    pub fn limit(&self) -> usize {
+        if self.entry.is_dir {
+            MAX_IMAGES_PER_FOLDER
+        } else {
+            1
+        }
+    }
+}
+#[derive(Default)]
+pub struct Demand {
+    pub start: Vec<Request>,
+    pub cancel: Vec<Token>,
+}
+impl Demand {
+    pub fn is_empty(&self) -> bool {
+        self.start.is_empty() && self.cancel.is_empty()
+    }
+}
+/// A cache gap may retain an already-bound lease only within the identical scope.
+pub struct Visible {
+    pub index: usize,
+    pub row: Option<RowId>,
+    pub entry: Option<Entry>,
+    pub physical_edge: u32,
+    /// A compact icon can retain a cover it has already requested.
+    pub allow_start: bool,
+}
+#[derive(Clone)]
+pub enum Slot<I> {
+    Pending,
+    Ready { image: I, bytes: usize },
+    Failed,
+}
+#[derive(Clone)]
+pub struct Snapshot<I> {
+    pub occupancy: FolderOccupancy,
+    pub file_types: FolderFileTypes,
+    pub reserved: usize,
+    pub failed_media: usize,
+    pub folder_poster: Option<I>,
+    pub slots: [Slot<I>; MAX_IMAGES_PER_FOLDER],
+}
+struct Cell<I> {
+    request: Request,
+    manifest: Option<Vec<Entry>>,
+    occupancy: FolderOccupancy,
+    file_types: FolderFileTypes,
+    folder_poster: Option<(I, usize)>,
+    slots: [Slot<I>; MAX_IMAGES_PER_FOLDER],
+}
+pub struct Model<I> {
+    owner: u64,
+    source_epoch: u64,
+    sequence: u64,
+    scope: Option<Scope>,
+    cells: BTreeMap<usize, Cell<I>>,
+    bytes: usize,
+    byte_limit: usize,
+    retired: Vec<(I, usize)>,
+}
+fn same_content(a: &Entry, b: &Entry) -> bool {
+    a.file == b.file
+        && a.size == b.size
+        && a.modified_ms == b.modified_ms
+        && a.is_dir == b.is_dir
+        && a.is_link == b.is_link
+}
+impl<I> Model<I> {
+    pub fn new(owner: u64) -> Self {
+        Self::with_epoch(owner, 0)
+    }
+    pub fn with_epoch(owner: u64, source_epoch: u64) -> Self {
+        Self {
+            owner,
+            source_epoch,
+            sequence: 0,
+            scope: None,
+            cells: BTreeMap::new(),
+            bytes: 0,
+            byte_limit: MAX_RESIDENT_BYTES,
+            retired: vec![],
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn rows(&self) -> usize {
+        self.cells.len()
+    }
+    fn remove(&mut self, index: usize, demand: &mut Demand) {
+        if let Some(cell) = self.cells.remove(&index) {
+            cell.request.cancel.cancel();
+            demand.cancel.push(cell.request.token);
+            if let Some(poster) = cell.folder_poster { self.retired.push(poster); }
+            for slot in cell.slots {
+                if let Slot::Ready { image, bytes } = slot {
+                    self.retired.push((image, bytes));
+                }
+            }
+        }
+    }
+    pub fn suspend(&mut self) -> Demand {
+        let mut demand = Demand::default();
+        for index in self.cells.keys().copied().collect::<Vec<_>>() {
+            self.remove(index, &mut demand);
+        }
+        self.scope = None;
+        demand
+    }
+    /// Retired decoded bytes stay charged until the window can release their atlas entries.
+    pub fn take_retired(&mut self) -> Vec<I> {
+        std::mem::take(&mut self.retired)
+            .into_iter()
+            .map(|(image, bytes)| {
+                self.bytes -= bytes;
+                image
+            })
+            .collect()
+    }
+    pub fn reconcile(&mut self, scope: Scope, mut visible: Vec<Visible>) -> Demand {
+        let revision_changed = self.scope.is_some_and(|old| old != scope);
+        let mut demand = if self.scope.is_some_and(|old| !old.same_directory(scope)) {
+            self.suspend()
+        } else {
+            Demand::default()
+        };
+        self.scope = Some(scope);
+        visible.sort_by_key(|v| v.index);
+        visible.dedup_by_key(|v| v.index);
+        visible.truncate(MAX_ROWS);
+        let indices: BTreeSet<_> = visible.iter().map(|v| v.index).collect();
+        for index in self
+            .cells
+            .keys()
+            .filter(|i| !indices.contains(i))
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            self.remove(index, &mut demand);
+        }
+        for visible in visible {
+            let edge = visible.physical_edge.clamp(1, MAX_PHYSICAL_EDGE);
+            if let Some(old) = self.cells.get(&visible.index) {
+                if (visible.entry.is_none() || old.request.token.physical_edge == edge)
+                    // A cache gap is not evidence that the row survived a
+                    // reprojection. Within one revision the existing lease is
+                    // safe; across revisions require a resolved current row.
+                    && (!revision_changed || visible.entry.is_some())
+                    && visible.entry.as_ref().is_none_or(|e| {
+                        same_content(e, &old.request.entry)
+                            && visible.row == Some(old.request.token.row)
+                    })
+                {
+                    continue;
+                }
+                self.remove(visible.index, &mut demand);
+            }
+            if !visible.allow_start {
+                continue;
+            }
+            let Some((entry, row)) = visible.entry.zip(visible.row) else {
+                continue;
+            };
+            let Some(sequence) = self.sequence.checked_add(1) else {
+                continue;
+            };
+            self.sequence = sequence;
+            let token = Token {
+                owner: self.owner,
+                source_epoch: self.source_epoch,
+                sequence,
+                scope,
+                index: visible.index,
+                row,
+                physical_edge: edge,
+            };
+            let request = Request {
+                token,
+                entry: entry.clone(),
+                cancel: Cancel::default(),
+            };
+            let manifest = if entry.is_dir {
+                None
+            } else {
+                Some(vec![entry])
+            };
+            self.cells.insert(
+                visible.index,
+                Cell {
+                    request: request.clone(),
+                    manifest,
+                    folder_poster: None,
+                    occupancy: FolderOccupancy::Unknown,
+                    file_types: FolderFileTypes::default(),
+                    slots: std::array::from_fn(|_| Slot::Pending),
+                },
+            );
+            demand.start.push(request);
+        }
+        demand
+    }
+    fn cell_mut(&mut self, token: Token) -> Option<&mut Cell<I>> {
+        self.cells
+            .get_mut(&token.index)
+            .filter(|c| c.request.token == token && !c.request.cancel.is_cancelled())
+    }
+    pub fn request_entry(&self, token: Token) -> Option<&Entry> {
+        self.cells.get(&token.index).filter(|c| c.request.token==token && !c.request.cancel.is_cancelled())
+            .map(|c| &c.request.entry)
+    }
+
+    pub fn restrict(&mut self, allowed: impl Fn(&Entry)->bool) -> Demand {
+        let stale: Vec<_> = self.cells.iter().filter_map(|(i,c)| (!allowed(&c.request.entry)).then_some(*i)).collect();
+        let mut demand = Demand::default();
+        for i in stale { self.remove(i,&mut demand); }
+        demand
+    }
+
+    pub fn clear_folder_poster(&mut self, token:Token) -> bool {
+        let Some(cell)=self.cell_mut(token) else { return false };
+        let Some(old)=cell.folder_poster.take() else { return false };
+        self.retired.push(old); true
+    }
+
+    pub fn accept_folder_poster(&mut self, token: Token, image:I, bytes:usize) {
+        if bytes == 0 || bytes > MAX_RETAINED_IMAGE_BYTES || bytes > self.byte_limit.saturating_sub(self.bytes) { return; }
+        let Some(cell)=self.cell_mut(token) else { return };
+        if cell.folder_poster.is_some() || !cell.request.entry.is_dir || cell.manifest.is_none() ||
+            !cell.file_types.entries().any(|(dir,s)| !dir && fm_preview::thumbnails::bundled_file_kind(s)=="video") { return; }
+        cell.folder_poster=Some((image,bytes)); self.bytes+=bytes;
+    }
+
+    pub fn token_current(&self, token: Token) -> bool {
+        self.cells
+            .get(&token.index)
+            .is_some_and(|c| c.request.token == token && !c.request.cancel.is_cancelled())
+    }
+    pub fn token_current_in_scope(&self, token: Token, scope: Scope) -> bool {
+        // Across a projection change, only reconcile's exact row/version check
+        // can carry an existing lease across a temporary host cache gap.
+        self.scope == Some(scope) && self.token_current(token)
+    }
+    pub fn request_matches(&self, token: Token, row: RowId, entry: &Entry) -> bool {
+        self.cells.get(&token.index).is_some_and(|c| {
+            c.request.token == token
+                && token.row == row
+                && !c.request.cancel.is_cancelled()
+                && same_content(&c.request.entry, entry)
+        })
+    }
+    pub fn layout_for(&self, token: Token, candidate: &Entry) -> Option<(bool, usize, usize)> {
+        let cell = self
+            .cells
+            .get(&token.index)
+            .filter(|c| c.request.token == token)?;
+        let manifest = cell.manifest.as_ref()?;
+        let slot = manifest.iter().position(|e| same_content(e, candidate))?;
+        Some((cell.request.entry.is_dir, manifest.len(), slot))
+    }
+    pub fn observed_nonempty(&mut self, token: Token) -> bool {
+        let Some(cell) = self.cell_mut(token) else { return false };
+        if !cell.request.entry.is_dir || cell.manifest.is_some() || cell.occupancy != FolderOccupancy::Unknown {
+            return false;
+        }
+        cell.occupancy = FolderOccupancy::Nonempty;
+        true
+    }
+    pub fn manifest(&mut self, token: Token, candidates: Vec<Entry>) -> bool {
+        self.observed_manifest(token, candidates, FolderOccupancy::Unknown)
+    }
+    pub fn observed_manifest(&mut self, token: Token, candidates: Vec<Entry>, occupancy: FolderOccupancy) -> bool {
+        self.observed_manifest_with_types(token, candidates, occupancy, FolderFileTypes::default())
+    }
+    pub fn observed_manifest_with_types(&mut self, token: Token, mut candidates: Vec<Entry>, occupancy: FolderOccupancy, file_types: FolderFileTypes) -> bool {
+        if file_types.iter().len() > 0 && occupancy != FolderOccupancy::Nonempty { return false; }
+        if (occupancy == FolderOccupancy::Empty && !candidates.is_empty())
+            || candidates.len() > MAX_IMAGES_PER_FOLDER || candidates.iter().any(|e| e.is_dir) {
+            return false;
+        }
+        candidates.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.file.id.volume.cmp(&b.file.id.volume))
+                .then_with(|| a.file.id.object.cmp(&b.file.id.object))
+                .then_with(|| a.file.path.cmp(&b.file.path))
+        });
+        for (i, a) in candidates.iter().enumerate() {
+            if candidates[i + 1..].iter().any(|b| a.file.id == b.file.id) {
+                return false;
+            }
+        }
+        let Some(cell) = self.cell_mut(token) else {
+            return false;
+        };
+        if let Some(old) = &cell.manifest {
+            return cell.file_types == file_types && old.len() == candidates.len()
+                && old.iter().zip(&candidates).all(|(a, b)| same_content(a, b));
+        }
+        if cell.request.entry.is_dir {
+            if occupancy == FolderOccupancy::Empty && cell.occupancy == FolderOccupancy::Nonempty {
+                return false;
+            }
+            if !candidates.is_empty() {
+                cell.occupancy = FolderOccupancy::Nonempty;
+            } else if occupancy != FolderOccupancy::Unknown {
+                cell.occupancy = occupancy;
+            }
+        }
+        cell.file_types = file_types;
+        cell.manifest = Some(candidates);
+        true
+    }
+    pub fn discovery_failed(&mut self, token: Token) -> bool {
+        let Some(entry) = self
+            .cells
+            .get(&token.index)
+            .filter(|c| c.request.token == token)
+            .map(|c| c.request.entry.clone())
+        else {
+            return false;
+        };
+        if entry.is_dir {
+            let Some(cell) = self.cell_mut(token) else { return false };
+            if cell.manifest.is_some() { return false; }
+            cell.occupancy = FolderOccupancy::Unknown;
+            cell.manifest = Some(vec![]);
+            true
+        } else {
+            self.image_for(token, &entry, None)
+        }
+    }
+    /// Candidate watchers invalidate the current lease without rebuilding a directory projection.
+    pub fn invalidate(&mut self, token: Token) -> Demand {
+        let mut demand = Demand::default();
+        if self.token_current(token) {
+            self.remove(token.index, &mut demand);
+        }
+        demand
+    }
+    pub fn image(
+        &mut self,
+        token: Token,
+        slot: usize,
+        candidate: &Entry,
+        image: Option<(I, usize)>,
+    ) -> bool {
+        let budget = self.byte_limit.saturating_sub(self.bytes);
+        let Some(cell) = self.cell_mut(token) else {
+            return false;
+        };
+        if cell
+            .manifest
+            .as_ref()
+            .and_then(|m| m.get(slot))
+            .is_none_or(|e| !same_content(e, candidate))
+            || !matches!(cell.slots.get(slot), Some(Slot::Pending))
+        {
+            return false;
+        }
+        cell.slots[slot] = match image {
+            Some((image, bytes))
+                if bytes > 0 && bytes <= MAX_RETAINED_IMAGE_BYTES && bytes <= budget =>
+            {
+                Slot::Ready { image, bytes }
+            }
+            _ => Slot::Failed,
+        };
+        if let Slot::Ready { bytes, .. } = cell.slots[slot] {
+            self.bytes += bytes;
+        }
+        true
+    }
+    pub fn image_for(
+        &mut self,
+        token: Token,
+        candidate: &Entry,
+        image: Option<(I, usize)>,
+    ) -> bool {
+        let Some(slot) = self
+            .cells
+            .get(&token.index)
+            .filter(|c| c.request.token == token)
+            .and_then(|c| c.manifest.as_ref())
+            .and_then(|m| m.iter().position(|e| same_content(e, candidate)))
+        else {
+            return false;
+        };
+        self.image(token, slot, candidate, image)
+    }
+}
+impl<I: Clone> Model<I> {
+    pub fn snapshot(
+        &self,
+        scope: Scope,
+        index: usize,
+        row: RowId,
+        entry: &Entry,
+        physical_edge: u32,
+    ) -> Option<Snapshot<I>> {
+        let cell = self.cells.get(&index)?;
+        if self.scope != Some(scope)
+            || cell.request.cancel.is_cancelled()
+            || cell.request.token.row != row
+            || cell.request.token.physical_edge != physical_edge.clamp(1, MAX_PHYSICAL_EDGE)
+            || !same_content(&cell.request.entry, entry)
+        {
+            return None;
+        }
+        Some(Snapshot {
+            occupancy: cell.occupancy,
+            file_types: cell.file_types,
+            folder_poster: cell.folder_poster.as_ref().map(|(p,_)|p.clone()),
+            reserved: cell.manifest.as_ref().map_or(0, Vec::len),
+            failed_media: 0,
+            slots: cell.slots.clone(),
+        })
+    }
+}
+impl<I> Drop for Model<I> {
+    fn drop(&mut self) {
+        for cell in self.cells.values() {
+            cell.request.cancel.cancel();
+        }
+    }
+}
+
+/// Reveal one settled photo stack. Occupancy remains independent of whether
+/// the first or last thumbnail is ready, unavailable or undecodable.
+/// Keep the original leases while loading; this only changes presentation.
+pub fn display<I: Clone>(snapshot: Snapshot<I>) -> Snapshot<I> {
+    if snapshot
+        .slots
+        .iter()
+        .take(snapshot.reserved)
+        .any(|s| matches!(s, Slot::Pending))
+    {
+        return Snapshot {
+            occupancy: snapshot.occupancy,
+            file_types: FolderFileTypes::default(),
+            reserved: 0,
+            folder_poster: None,
+            failed_media: 0,
+            slots: std::array::from_fn(|_| Slot::Failed),
+        };
+    }
+    let ready = snapshot
+        .slots
+        .into_iter()
+        .take(snapshot.reserved)
+        .filter(|s| matches!(s, Slot::Ready { .. }))
+        .collect::<Vec<_>>();
+    Snapshot {
+        occupancy: snapshot.occupancy,
+        file_types: snapshot.file_types,
+        folder_poster: snapshot.folder_poster,
+        failed_media: snapshot.reserved.saturating_sub(ready.len()),
+        reserved: ready.len(),
+        slots: std::array::from_fn(|i| ready.get(i).cloned().unwrap_or(Slot::Failed)),
+    }
+}
+
+
+#[cfg(test)]
+mod projection_reuse_tests {
+    use super::*;
+    use fm_contracts::{FileId, Lane, LocatedFile};
+    fn scope(revision:u64)->Scope {
+        Scope { ticket:Ticket{session:71,lane:Lane::Directory,generation:1},revision,query_generation:0 }
+    }
+    fn entry(object:u64)->Entry {
+        Entry { file:LocatedFile { path:format!("C:/owned-thumbnail/{object}.png").into(),id:FileId{volume:1,object} },
+            name:format!("{object}.png"),is_dir:false,is_link:false,size:12,modified_ms:34,details:Default::default() }
+    }
+    fn visible(index:usize, object:u64, edge:u32)->Visible {
+        Visible { index,row:Some(RowId(object as i64)),entry:Some(entry(object)),physical_edge:edge, allow_start: true }
+    }
+    fn folder(m: &mut Model<u32>) -> (Token, Entry) {
+        let mut e = entry(30);
+        e.is_dir = true;
+        let token = m.reconcile(scope(1), vec![Visible {
+            index: 0, row: Some(RowId(30)), entry: Some(e.clone()), physical_edge: 128, allow_start: true,
+        }]).start[0].token;
+        (token, e)
+    }
+    fn shown(m: &Model<u32>, e: &Entry) -> usize {
+        m.snapshot(scope(1), 0, RowId(30), e, 128).map(display).map_or(0, |s| s.reserved)
+    }
+    #[test]
+    fn slow_folder_reveals_only_a_settled_nonempty_stack() {
+        let mut m = Model::<u32>::new(9);
+        let (token, e) = folder(&mut m);
+        assert_eq!(shown(&m, &e), 0); // discovery pending
+        assert!(m.manifest(token, vec![entry(1), entry(2), entry(3)]));
+        assert_eq!(shown(&m, &e), 0);
+        assert!(m.image_for(token, &entry(2), Some((202, 16))));
+        assert_eq!(shown(&m, &e), 0); // no placeholder opening
+        assert!(m.image_for(token, &entry(1), None));
+        assert_eq!(shown(&m, &e), 0);
+        assert!(m.image_for(token, &entry(3), Some((303, 16))));
+        assert_eq!(shown(&m, &e), 2);
+        for _ in 0..10 { assert_eq!(shown(&m, &e), 2); }
+    }
+    #[test]
+    fn missing_and_failed_thumbnails_never_show_a_photo() {
+        for mode in 0..3 {
+            let mut m = Model::<u32>::new(9);
+            let (token, e) = folder(&mut m);
+            match mode {
+                0 => { assert!(m.discovery_failed(token)); },
+                1 => { assert!(m.manifest(token, vec![])); },
+                _ => {
+                    assert!(m.manifest(token, vec![entry(1)]));
+                    assert!(m.image_for(token, &entry(1), None));
+                }
+            }
+            assert_eq!(shown(&m, &e), 0);
+        }
+    }
+    #[test]
+    fn open_without_photos_and_close_only_for_observed_empty() {
+        let mut m = Model::<u32>::new(9);
+        let (token, e) = folder(&mut m);
+        let show = |m: &Model<u32>| display(m.snapshot(scope(1), 0, RowId(30), &e, 128).unwrap());
+        assert_eq!(show(&m).occupancy, FolderOccupancy::Unknown);
+        assert!(m.observed_nonempty(token));
+        assert!(!m.observed_nonempty(token)); // no second event/repaint
+        assert_eq!(show(&m).occupancy, FolderOccupancy::Nonempty);
+        assert_eq!(show(&m).reserved, 0);
+        assert!(m.observed_manifest(token, vec![], FolderOccupancy::Nonempty)); // unsupported-only
+        assert_eq!(show(&m).occupancy, FolderOccupancy::Nonempty);
+
+        for (value, photo) in [(FolderOccupancy::Empty, false), (FolderOccupancy::Unknown, false), (FolderOccupancy::Nonempty, true)] {
+            let mut m = Model::<u32>::new(9);
+            let (token, _) = folder(&mut m);
+            let media = if photo { vec![entry(1)] } else { vec![] };
+            assert!(m.observed_manifest(token, media, value));
+            if photo { assert!(m.image_for(token, &entry(1), None)); }
+            assert_eq!(show(&m).occupancy, value);
+            assert_eq!(show(&m).reserved, 0);
+        }
+    }
+    #[test]
+    fn failed_discovery_and_directory_change_revoke_old_observation() {
+        let mut m = Model::<u32>::new(9);
+        let (old, e) = folder(&mut m);
+        assert!(m.observed_nonempty(old));
+        assert!(m.discovery_failed(old));
+        assert_eq!(m.snapshot(scope(1), 0, RowId(30), &e, 128).unwrap().occupancy, FolderOccupancy::Unknown);
+        assert!(!m.observed_nonempty(old));
+        let mut next = scope(1);
+        next.ticket.generation += 1;
+        m.reconcile(next, vec![Visible{index:0,row:Some(RowId(30)),entry:Some(e.clone()),physical_edge:128, allow_start: true}]);
+        assert!(!m.observed_nonempty(old));
+        assert!(!m.observed_manifest(old, vec![], FolderOccupancy::Empty));
+        assert_eq!(m.snapshot(next, 0, RowId(30), &e, 128).unwrap().occupancy, FolderOccupancy::Unknown);
+    }
+    #[test]
+    fn cancelled_snapshot_cannot_animate_even_before_reconciliation() {
+        let mut m = Model::<u32>::new(9);
+        let (token, e) = folder(&mut m);
+        assert!(m.manifest(token, vec![entry(1)]));
+        assert!(m.image_for(token, &entry(1), Some((101, 16))));
+        assert_eq!(shown(&m, &e), 1);
+        m.cells[&0].request.cancel.cancel();
+        assert_eq!(shown(&m, &e), 0);
+        assert!(!m.image_for(token, &entry(1), Some((102, 16))));
+    }
+    #[test]
+    fn continuous_navigation_and_recycled_rows_reject_late_folder_images() {
+        let mut m = Model::<u32>::new(9);
+        for _ in 0..64 {
+            let (token, e) = folder(&mut m);
+            assert!(m.manifest(token, vec![entry(1)]));
+            let cancel = m.reconcile(scope(1), vec![]);
+            assert_eq!(cancel.cancel, vec![token]);
+            assert!(!m.image_for(token, &entry(1), Some((101, 16))));
+            assert_eq!(shown(&m, &e), 0);
+            assert_eq!(m.rows(), 0);
+            assert_eq!(m.bytes(), 0);
+        }
+        let (old, e) = folder(&mut m);
+        assert!(m.manifest(old, vec![entry(1)]));
+        let mut next = scope(1);
+        next.ticket.generation += 1;
+        m.reconcile(next, vec![Visible { index: 0, row: Some(RowId(30)), entry: Some(e.clone()), physical_edge: 128, allow_start: true }]);
+        assert!(!m.image_for(old, &entry(1), Some((101, 16))));
+        assert_eq!(shown(&m, &e), 0);
+    }
+    #[test]
+    fn ready_pixels_survive_reprojection_only_for_the_exact_current_visible_row() {
+        let mut m=Model::<u32>::new(9);
+        let token=m.reconcile(scope(1),vec![visible(0,3,128)]).start[0].token;
+        assert!(m.image_for(token,&entry(3),Some((123,512))));
+        let next=m.reconcile(scope(2),vec![visible(0,3,128)]);
+        assert!(next.is_empty());assert_eq!(m.bytes(),512);
+        let snapshot=m.snapshot(scope(2),0,RowId(3),&entry(3),128).unwrap();
+        assert!(matches!(snapshot.slots[0],Slot::Ready{image:123,bytes:512}));
+        // A watcher still carries its original content-bound lease token.
+        assert_eq!(m.invalidate(token).cancel,vec![token]);
+        assert!(m.snapshot(scope(2),0,RowId(3),&entry(3),128).is_none());
+        assert_eq!(m.take_retired(),vec![123]);assert_eq!(m.bytes(),0);
+    }
+    #[test]
+    fn pending_pixels_complete_after_unrelated_projection_progress_without_restarting_io() {
+        let mut m=Model::<u32>::new(9);
+        let token=m.reconcile(scope(1),vec![visible(0,3,128)]).start[0].token;
+        assert!(!m.token_current_in_scope(token,scope(2)));
+        assert!(m.reconcile(scope(2),vec![visible(0,3,128)]).is_empty());
+        assert!(m.token_current_in_scope(token,scope(2)));
+        assert!(m.image_for(token,&entry(3),Some((123,512))));
+        assert!(m.snapshot(scope(2),0,RowId(3),&entry(3),128).is_some());
+    }
+    #[test]
+    fn reprojection_cache_gap_is_not_permission_to_reuse_a_row() {
+        let mut m=Model::<u32>::new(9);
+        let token=m.reconcile(scope(1),vec![visible(0,3,128)]).start[0].token;
+        let gap=Visible{index:0,row:None,entry:None,physical_edge:128, allow_start: true};
+        let next=m.reconcile(scope(2),vec![gap]);
+        assert_eq!(next.cancel,vec![token]);assert!(next.start.is_empty());
+        assert!(!m.image_for(token,&entry(3),Some((123,512))));
+        assert_eq!(m.rows(),0);
+    }
+    #[test]
+    fn repeated_metadata_progress_keeps_the_existing_bounded_pixel_reservation() {
+        let mut m=Model::<u32>::new(9);
+        let token=m.reconcile(scope(1),vec![visible(0,3,128)]).start[0].token;
+        assert!(m.image_for(token,&entry(3),Some((123,512))));
+        for revision in 2..128 {
+            assert!(m.reconcile(scope(revision),vec![visible(0,3,128)]).is_empty());
+            assert_eq!(m.rows(),1);assert_eq!(m.bytes(),512);assert!(m.retired.is_empty());
+        }
+    }
+    #[test]
+    fn reordered_replaced_resized_and_new_query_rows_revoke_the_old_pixels() {
+        for case in 0..5 {
+            let mut m=Model::<u32>::new(9);
+            let token=m.reconcile(scope(1),vec![visible(0,3,128)]).start[0].token;
+            assert!(m.image_for(token,&entry(3),Some((123,512))));
+            let mut next_scope=scope(2);let mut v=visible(0,3,128);
+            match case {
+                0=>{v=visible(0,4,128);},
+                1=>{v.entry.as_mut().unwrap().modified_ms+=1;},
+                2=>{v.physical_edge=192;},
+                3=>{next_scope.query_generation=1;},
+                _=>{next_scope.ticket.generation=2;},
+            }
+            let next=m.reconcile(next_scope,vec![v]);
+            assert_eq!(next.cancel,vec![token]);assert_eq!(next.start.len(),1);
+            assert!(!m.image_for(token,&entry(3),Some((456,512))));
+            assert_eq!(m.take_retired(),vec![123]);assert_eq!(m.bytes(),0);
+        }
+    }
+}

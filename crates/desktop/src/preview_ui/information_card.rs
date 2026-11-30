@@ -1,0 +1,102 @@
+//! Popup information uses the common filename header and real captured fields.
+//! Original image geometry comes from the typed preview.image message arguments,
+//! never from a localized displayed string or the downsampled output raster.
+use super::{FileInformation, body_style, markdown_view::colors};
+use fm_contracts::{LocatedFile,ThemeSnapshot,UiText};
+use gpui::{prelude::*,*};
+pub(super) fn image_dimensions(text:&UiText)->Option<(u32,u32)> {
+    match text {
+        UiText::Message{key,args} if *key=="preview.image"=>{
+            let number=|name|args.iter().find(|(key,_)|*key==name).and_then(|(_,value)|
+                if let UiText::Verbatim(value)=value {value.parse::<u32>().ok()}else{None});
+            number("width").zip(number("height")).filter(|(w,h)|*w>0&&*h>0)
+        }
+        UiText::Sequence(values)=>values.iter().find_map(image_dimensions),
+        _=>None,
+    }
+}
+fn rows(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText)->Vec<(&'static str,String)> {
+    let tr=fm_settings::localization::tr;
+    let supplied=information.filter(|info|info.file==*file);
+    let info=supplied.filter(|info|crate::directory_read_status::usable_metadata_fields(&info.verification,info.attributes));
+    let kind=if info.is_some_and(|i|i.is_dir) {tr("文件夹").to_owned()}else{
+        file.path.extension().and_then(|s|s.to_str()).map(|ext|
+            fm_settings::localization::format("{} 文件",&[("0",ext.to_ascii_uppercase())])).unwrap_or_else(||tr("文件").into())
+    };
+    let mut rows=vec![(tr("preview.info.file_type"),kind)];
+    if let Some((w,h))=image_dimensions(preview) {rows.push((tr("preview.info.image_size"),format!("{w} × {h}")));}
+    if let Some(info)=info {
+        if let Some(bytes)=info.size {rows.push((tr("大小"),crate::columns::format_size(bytes)));}
+        rows.push((tr("修改时间"),crate::columns::format_local_timestamp(info.modified_ms)));
+        if let Some(created)=info.created_ms {rows.push((tr("创建时间"),crate::columns::format_local_timestamp(created)));}
+        if let Some(accessed)=info.accessed_ms {rows.push((tr("访问时间"),crate::columns::format_local_timestamp(accessed)));}
+        if let Some(reason)=crate::directory_read_status::notice(&info.verification) {rows.push((tr("preview.info.status"),reason));}
+    }else{rows.push((tr("preview.info.status"),supplied.and_then(|i|crate::directory_read_status::notice(&i.verification)).unwrap_or_else(||tr("详细信息暂不可用").to_owned()).into()));}
+    rows.push((tr("位置"),file.path.display().to_string()));
+    rows
+}
+pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText,theme:&ThemeSnapshot)->Div {
+    let palette = colors::surface(theme, theme.raised);
+    let theme = &palette;
+    let tr=fm_settings::localization::tr;
+    let mut fields=rows(file,information,preview);
+    // rows() always returns type first and the verified object's path last.
+    let (_,kind)=fields.remove(0);
+    let (_,path)=fields.pop().expect("location");
+    let font=theme.details_font_size;
+    let gap=theme.gap;
+    let section=|| body_style::panel(div(), theme, theme.raised).w_full().min_w_0().flex().flex_col()
+        .gap(px(gap * 0.24)).px(px(gap)).py(px(gap * 0.60));
+    let fields_column=|| div().w_full().min_w_0().flex().flex_col();
+    let heading=|label:&'static str| div().font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(font)).line_height(relative(1.25))
+        .text_color(rgb(theme.text)).child(label);
+    let show_pdf_badge = file.path.extension().and_then(|s|s.to_str())
+        .is_some_and(|ext|ext.eq_ignore_ascii_case("pdf"))
+        && !information.is_some_and(|info|info.file==*file && info.is_dir);
+    let row=|label:&'static str,value:String| div().min_w_0().w_full().flex()
+        .items_start().gap(px(gap * 1.15)).line_height(relative(1.25))
+        .py(px(gap * 0.32))
+        .child(div().w(px((font * 5.).clamp(54.,86.))).flex_none().text_color(rgb(theme.muted)).child(label))
+        .child(div().min_w_0().flex_1().whitespace_normal()
+            .when(show_pdf_badge && label==tr("preview.info.file_type"), |d| {
+                d.flex().items_center().gap(px(gap * 0.7))
+                    .child(crate::ui_icons::folder_insert_icon(false, "pdf", (font * 1.8).clamp(20., 30.), 0, true))
+            }).child(value));
+    let summary_group=section().child(heading(tr("常规")));
+    let metadata_group=section().child(heading(tr("详细信息")));
+    let mut summary=fields_column().child(row(tr("preview.info.file_type"),kind));
+    let mut metadata=fields_column();
+    let mut metadata_items=0;
+    for (label,value) in fields {
+        if label==tr("大小") || label==tr("preview.info.image_size") {
+            summary=summary.child(row(label,value));
+        } else {
+            metadata=metadata.child(row(label,value));
+            metadata_items+=1;
+        }
+    }
+    let for_mouse=path.clone();
+    let for_key=path.clone();
+    let copy=div().id("preview-info-copy-path").tab_index(0).cursor_pointer()
+        .rounded(px(crate::ui_style::CornerRadii::new(theme).control)).px(px(gap*0.65)).min_h(px(26.)).flex().items_center()
+        .text_color(rgb(theme.accent))
+        .hover(|d|d.bg(crate::ui_style::command_hover_surface(theme,false)))
+        .focus(|d|d.border_1().border_color(rgb(theme.accent)))
+        .on_click(move|event,_,cx|{if !event.is_keyboard(){cx.write_to_clipboard(ClipboardItem::new_string(for_mouse.clone()));}cx.stop_propagation();})
+        .on_key_down(move|e:&KeyDownEvent,_,cx|{if !e.is_held&&!e.keystroke.modifiers.modified()&&matches!(e.keystroke.key.as_str(),"enter"|"space"){
+            cx.write_to_clipboard(ClipboardItem::new_string(for_key.clone()));cx.stop_propagation();
+        }}).child(tr("复制路径"));
+    let location=section()
+        .child(div().w_full().flex().items_center().justify_between().gap(px(gap))
+            .child(heading(tr("位置")))
+            .child(copy))
+        .child(div().w_full().min_w_0().whitespace_normal().line_height(relative(1.25))
+            .child(path));
+    body_style::workspace(theme).w_full().min_w_0().flex_none().flex().flex_col()
+        .p(px(gap * 0.75)).gap(px(gap * 0.55))
+        .font(crate::ui_style::font(theme)).text_size(px(font)).text_color(rgb(theme.text))
+        .child(summary_group.child(summary))
+        .when(metadata_items>0, |d| d.child(metadata_group.child(metadata)))
+        .child(location)
+}

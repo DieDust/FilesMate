@@ -1,0 +1,293 @@
+//! Shared static-image zoom and APNG/GIF transport presentation.
+//! Owners supply accepted values, localized labels, document-gated actions and
+//! public semantic/focus adapters. This helper never owns a clock or media data.
+use crate::{ui_catalog::Glyph, ui_style};
+use fm_contracts::ThemeSnapshot;
+use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc};
+
+#[path = "image_tools_model.rs"]
+mod model;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Action {
+    ZoomOut,
+    ResetZoom,
+    ZoomIn,
+    TogglePlaying,
+    /// Normalized position in the accepted animation's actual duration.
+    SeekTo(f32),
+    ToggleLoop,
+}
+pub(crate) type OnAction = Rc<dyn Fn(Action, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Metadata,
+    ZoomOut,
+    Zoom,
+    ZoomIn,
+    PlayPause,
+    Elapsed,
+    Timeline,
+    Duration,
+    Loop,
+}
+
+pub(crate) struct ControlState {
+    pub kind: Kind,
+    pub action: Option<Action>,
+    pub label: String,
+    pub enabled: bool,
+    pub selected: bool,
+    /// Timeline: 0..1; zoom: actual percent; time labels: actual seconds.
+    pub value: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageState {
+    pub native_pixels: bool,
+    /// Actual owner zoom ratio, with 1 representing 100 percent.
+    pub zoom: f32,
+    pub enabled: bool,
+    pub can_zoom_out: bool,
+    pub can_zoom_in: bool,
+}
+pub(crate) struct ImageLabels {
+    pub zoom_out: String,
+    pub reset_zoom: String,
+    pub zoom_in: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AnimationState {
+    pub playing: bool,
+    /// Accepted current animation position, not wall-clock uptime.
+    pub elapsed_ms: u64,
+    /// None until duration is known. Zero never creates a seekable range.
+    pub duration_ms: Option<u64>,
+    pub looping: bool,
+    pub enabled: bool,
+}
+pub(crate) struct AnimationLabels {
+    pub play: String,
+    pub pause: String,
+    pub timeline: String,
+    pub loop_playback: String,
+}
+
+#[derive(Default)]
+struct GestureState {
+    bounds: Cell<Bounds<Pixels>>,
+    dragging: Cell<bool>,
+}
+/// The owner retains this explicit pointer lease across timeline redraws.
+/// Call reset before changing document identity, hiding the surface or closing.
+/// Only a left press on the enabled timeline admits a captured drag.
+#[derive(Clone, Default)]
+pub(crate) struct TimelineGesture(Rc<GestureState>);
+impl TimelineGesture {
+    pub fn reset(&self) { self.0.dragging.set(false); }
+    fn fraction(&self, x: Pixels, inset: f32) -> Option<f32> {
+        let bounds = self.0.bounds.get();
+        model::seek_fraction(f32::from(x), f32::from(bounds.left()), f32::from(bounds.size.width), inset)
+    }
+}
+
+fn button(
+    theme: &ThemeSnapshot,
+    state: ControlState,
+    glyph: Option<Glyph>,
+    caption: Option<String>,
+    on_action: &OnAction,
+    decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
+) -> AnyElement {
+    let hint = state.label.clone();
+    let hint_theme = theme.clone();
+    let enabled = state.enabled;
+    let selected = state.selected;
+    let action = state.action;
+    let click = on_action.clone();
+    let wide = caption.is_some();
+    let mut control = div().id(("preview-image-control", state.kind as usize))
+        .font(ui_style::font(theme))
+        .h(px(super::common_header::metrics(theme).action_edge)).min_w_0().flex_shrink_0().flex().items_center().justify_center()
+        .gap(px(4.)).rounded(px(crate::ui_style::CornerRadii::new(theme).control))
+        .text_size(px(theme.details_font_size)).text_color(rgb(if enabled {theme.text} else {theme.muted}))
+        .when(!wide, |d| d.w(px(super::common_header::metrics(theme).action_edge)))
+        .when(wide, |d| d.px(px(6.)).min_w(px(if glyph.is_some() {28.} else {52.})))
+        .when(selected, |d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::FileSelected)))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::ControlHover))))
+        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
+        .when(enabled, |d| d.on_click(move |event, window, cx| {
+            if !event.is_keyboard() { if let Some(action) = action { click(action, window, cx); } }
+            cx.stop_propagation();
+        }));
+    if let Some(icon) = glyph {
+        control = control.child(ui_style::glyph(icon, 14., if enabled {theme.text} else {theme.muted}));
+    }
+    if let Some(caption) = caption {
+        control = control.child(div().min_w_0().truncate().child(caption));
+    }
+    decorate(control, state)
+}
+
+/// Place immediately above a static image. The owner adds keyboard activation
+/// and semantic routes using each ControlState.action, as for PDF controls.
+pub(crate) fn image_toolbar(
+    theme: &ThemeSnapshot,
+    state: ImageState,
+    labels: ImageLabels,
+    details: Option<(String,String)>,
+    on_action: OnAction,
+    decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
+) -> Div {
+    use super::common_header::{tool_group, tool_group_color, tool_row, tool_strip};
+    let zoom_theme = super::markdown_view::colors::surface(theme, tool_group_color(theme));
+    let valid = state.enabled && state.zoom.is_finite() && state.zoom > 0.;
+    let out = button(&zoom_theme, ControlState {kind: Kind::ZoomOut, action: Some(Action::ZoomOut),
+        label: labels.zoom_out, enabled: valid && state.can_zoom_out, selected: false, value: None},
+        Some(Glyph::Minimize), None, &on_action, decorate);
+    let reset_action=model::reset_action(state.native_pixels,fm_settings::localization::current().tag(),&labels.reset_zoom);
+    let zoom = button(&zoom_theme, ControlState {kind: Kind::Zoom, action: Some(Action::ResetZoom),
+        label: model::zoom_accessible(state.zoom,&reset_action), enabled: valid, selected: false,
+        value: valid.then_some(f64::from(state.zoom) * 100.)}, None,
+        Some(model::zoom_label(state.zoom)), &on_action, decorate);
+    let into = button(&zoom_theme, ControlState {kind: Kind::ZoomIn, action: Some(Action::ZoomIn),
+        label: labels.zoom_in, enabled: valid && state.can_zoom_in, selected: false, value: None},
+        Some(Glyph::Add), None, &on_action, decorate);
+    let mut dimensions = div().flex_1().min_w_0().flex().items_center();
+    if let Some((caption,label))=details {
+        let hint = label.clone();
+        let hint_theme = theme.clone();
+        let visual = div().id("preview-image-original-size").min_w_0().truncate()
+            .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(caption)
+            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into());
+        dimensions = dimensions.child(decorate(visual, ControlState {
+            kind:Kind::Metadata, action:None, label, enabled:true, selected:false, value:None,
+        }));
+    }
+    tool_strip(theme).border_b_1().child(tool_row(theme).gap(px(theme.gap)).child(dimensions)
+        .child(tool_group(theme).children([out, zoom, into])))
+}
+
+fn time_control(
+    theme: &ThemeSnapshot, kind: Kind, milliseconds: Option<u64>,
+    decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
+) -> AnyElement {
+    let caption = milliseconds.map_or_else(|| "\u{2014}".into(), model::time_label);
+    let visual = div().id(("preview-image-time", kind as usize)).h(px(28.))
+        .min_w(px(40.)).max_w(px(92.)).flex_shrink_0().flex().items_center().justify_center()
+        .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
+        .child(div().min_w_0().truncate().child(caption.clone()));
+    decorate(visual, ControlState {kind, action: None, label: caption, enabled: true,
+        selected: false, value: milliseconds.map(|ms| ms as f64 / 1000.)})
+}
+
+fn timeline(
+    theme: &ThemeSnapshot, state: AnimationState, label: String, gesture: &TimelineGesture,
+    on_action: &OnAction,
+    decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
+) -> AnyElement {
+    let progress = model::progress(state.elapsed_ms, state.duration_ms);
+    let enabled = state.enabled && progress.is_some();
+    if !enabled { gesture.reset(); }
+    let position = progress.unwrap_or(0.);
+    let inset = (theme.gap * 0.5).clamp(3., 8.);
+    let paint_gesture = gesture.clone();
+    let measure_gesture = gesture.clone();
+    let down_gesture = gesture.clone();
+    let down_action = on_action.clone();
+    let key_action = on_action.clone();
+    let captured_action = on_action.clone();
+    let ink = theme.accent;
+    let rail = theme.border;
+    let control = div().id("preview-animation-timeline").relative().h(px(28.))
+        .min_w(px(40.)).flex_1().min_w_0()
+        .when(enabled, |d| d.cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                if let Some(fraction) = down_gesture.fraction(event.position.x, inset) {
+                    down_gesture.0.dragging.set(true);
+                    down_action(Action::SeekTo(fraction), window, cx);
+                }
+                // The owner decorator's tracked focus handles this same press.
+                // Seeking and focus are complete; prevent the image/body ancestor from taking focus.
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() { return; }
+                let next = match event.keystroke.key.as_str() {
+                    "left" | "down" => (position - super::animation_playback::SEEK_FRACTION_STEP).max(0.),
+                    "right" | "up" => (position + super::animation_playback::SEEK_FRACTION_STEP).min(1.),
+                    "home" => 0., "end" => 1., _ => return,
+                };
+                key_action(Action::SeekTo(next), window, cx);
+                cx.stop_propagation();
+            }))
+        .child(canvas(move |bounds, _, _| { measure_gesture.0.bounds.set(bounds); },
+            move |bounds, _, window, _| {
+                if enabled {
+                    let moving = paint_gesture.clone();
+                    let action = captured_action.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || !moving.0.dragging.get() { return; }
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            if let Some(fraction) = moving.fraction(event.position.x, inset) {
+                                action(Action::SeekTo(fraction), window, cx);
+                            }
+                        } else { moving.reset(); }
+                        cx.stop_propagation();
+                    });
+                    let ending = paint_gesture.clone();
+                    let action = captured_action.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left
+                            || !ending.0.dragging.replace(false) { return; }
+                        if let Some(fraction) = ending.fraction(event.position.x, inset) {
+                            action(Action::SeekTo(fraction), window, cx);
+                        }
+                        cx.stop_propagation();
+                    });
+                }
+                let width = (f32::from(bounds.size.width) - inset * 2.).max(0.);
+                let x = bounds.left() + px(inset);
+                let y = bounds.top() + bounds.size.height / 2.;
+                let track = Bounds::new(point(x, y - px(1.5)), size(px(width), px(3.)));
+                window.paint_quad(fill(track, rgb(rail)).corner_radii(px(1.5)));
+                if progress.is_some() && width > 0. {
+                    window.paint_quad(fill(Bounds::new(track.origin, size(px(width * position), track.size.height)), rgb(ink)).corner_radii(px(1.5)));
+                    window.paint_quad(fill(Bounds::new(point(x + px(width * position) - px(3.), y - px(3.)), size(px(6.), px(6.))), rgb(ink)).corner_radii(px(3.)));
+                }
+            }).absolute().top_0().left_0().size_full());
+    decorate(control, ControlState {kind: Kind::Timeline, action: None, label, enabled,
+        selected: false, value: progress.map(f64::from)})
+}
+
+/// Place below the APNG/GIF image. All captions and progress describe accepted
+/// animation state. Unknown duration remains visibly unknown and cannot seek.
+pub(crate) fn animation_transport(
+    theme: &ThemeSnapshot,
+    state: AnimationState,
+    labels: AnimationLabels,
+    gesture: &TimelineGesture,
+    on_action: OnAction,
+    decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
+) -> Div {
+    use super::common_header::{tool_group, tool_group_color, tool_row, tool_strip};
+    let button_theme = super::markdown_view::colors::surface(theme, tool_group_color(theme));
+    let play = button(&button_theme, ControlState {kind: Kind::PlayPause, action: Some(Action::TogglePlaying),
+        label: if state.playing {labels.pause} else {labels.play}, enabled: state.enabled,
+        selected: false, value: None}, Some(if state.playing {Glyph::Pause} else {Glyph::Play}),
+        None, &on_action, decorate);
+    let elapsed = time_control(theme, Kind::Elapsed, Some(state.elapsed_ms), decorate);
+    let track = timeline(theme, state, labels.timeline, gesture, &on_action, decorate);
+    let duration = time_control(theme, Kind::Duration, state.duration_ms.filter(|ms| *ms > 0), decorate);
+    let loop_control = button(&button_theme, ControlState {kind: Kind::Loop, action: Some(Action::ToggleLoop),
+        label: labels.loop_playback.clone(), enabled: state.enabled, selected: state.looping, value: None},
+        Some(Glyph::Refresh), Some(labels.loop_playback), &on_action, decorate);
+    tool_strip(theme).border_t_1()
+        .child(tool_row(theme).gap(px(theme.gap * 0.5))
+            .child(tool_group(theme).child(play))
+            .children([elapsed, track, duration])
+            .child(tool_group(theme).child(loop_control)))
+}

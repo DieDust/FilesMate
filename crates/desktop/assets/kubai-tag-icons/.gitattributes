@@ -1,0 +1,3 @@
+line.svgpack -text
+line.tsv text eol=lf
+svg/*.svg text eol=lf

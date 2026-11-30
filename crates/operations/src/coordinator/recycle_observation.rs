@@ -1,0 +1,115 @@
+//! The existing Shell mover owns mutation; keep every observed recovery location.
+use super::*;
+
+pub(super) struct Retired {
+    pub saved: Saved,
+    pub failure: Option<String>,
+}
+fn missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+impl Coordinator {
+    pub(super) fn saved(&mut self, file: &LocatedFile, stamp: Vec<Stamp>, cancel: &Cancel) -> io::Result<Retired> {
+        let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
+        let _parent = self.target(&parent)?;
+        if !same_tree(&stamp, &manifest(file, cancel)?, true) {
+            return Err(error("object changed immediately before recycling; no mutation performed"));
+        }
+        self.log_recycle_before(file, &stamp)?;
+        let slot = self.reserve_recovery("recycle", file, &file.path, None, None, &stamp)?;
+        let observation = mutations::recycle_observed(file, cancel);
+        let observation = match observation {
+            Ok(value) => value,
+            Err(error) => {
+                if !manifest(file, &Cancel::default()).is_ok_and(|now|same_tree(&stamp,&now,true)) {
+                    return Err(self.freeze_recovery(slot, error));
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(test)]
+        let observation={
+            let mut observation=observation;
+            if self.shell_failure_after_receipt && observation.completed.is_some() {
+                observation.failure=Some("controlled aggregate failure after real owned item receipt".into());
+            }
+            observation
+        };
+        self.own_observation(slot, observation);
+        self.log_observation(slot)?;
+        let shell = match self.recovery_shell(slot) {
+            Ok(shell) => shell,
+            Err(e) => return Err(self.freeze_recovery(slot, e)),
+        };
+        let recycled_stamp = match manifest(&shell.file, &Cancel::default()) {
+            Ok(tree) => tree,
+            Err(error) => return Err(self.freeze_recovery(slot, error)),
+        };
+        if shell.file.id!=file.id || !missing(&file.path) || !same_tree(&stamp,&recycled_stamp,true) {
+            return Err(self.freeze_recovery(slot, "observed recycle identity/content or original-path state differs"));
+        }
+        self.recovery[slot].view.phase = "recycle identity and tree verified".into();
+        let failure = self.recovery[slot].view.aggregate_failure.clone();
+        self.log_recycled(file, &shell, &recycled_stamp, &failure)
+            .map_err(|e| self.freeze_recovery(slot, e))?;
+        Ok(Retired { saved:Saved {shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
+    }
+    pub(super) fn restore_saved(&mut self, saved:&Saved, cancel:&Cancel) -> io::Result<(LocatedFile,Vec<Stamp>,Option<String>)> {
+        if saved.shell.file.id.volume != saved.parent.id.volume {
+            return Err(error("cross-volume restore disabled; original recycle receipt retained"));
+        }
+        // Shell restores to a unique intermediate name with collision-renaming
+        // enabled. Publication to the original name uses the owned handle and
+        // ReplaceIfExists=false. A vacancy precheck supplies no such guarantee.
+        let mut name = std::ffi::OsString::from(format!(".fm-restore-{}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos(),
+            IDS.fetch_add(1,Ordering::Relaxed)));
+        if let Some(extension) = saved.original.extension() { name.push("."); name.push(extension); }
+        let stage = saved.parent.path.join(name);
+        let slot = self.reserve_recovery("restore", &saved.shell.file, &saved.original, Some(&stage), Some(&saved.shell.parsing), &saved.stamp)?;
+        #[cfg(test)]
+        if let Some(probe)=self.restore_stage_probe.as_mut(){probe(&stage);}
+        let observation = match mutations::restore_recycled_observed(&saved.shell,&stage,cancel) {
+            Ok(value) => value,
+            Err(e) => return Err(self.freeze_recovery(slot, e)),
+        };
+        self.own_observation(slot, observation);
+        self.log_observation(slot)?;
+        let completed = self.recovery_shell(slot).map_err(|e| self.freeze_recovery(slot, e))?;
+        if completed.file.id != saved.shell.file.id || path_key(&completed.file.path) != path_key(&stage) || !missing(&saved.shell.file.path) {
+            return Err(self.freeze_recovery(slot, "restore staging identity or path differs"));
+        }
+        if let Some(failure) = self.recovery[slot].view.aggregate_failure.clone() {
+            return Err(self.freeze_recovery(slot, failure));
+        }
+        let lease = mutations::batch_lease(&completed.file.path).map_err(|e| self.freeze_recovery(slot,e))?;
+        let stage_stamp = manifest_owned(&completed.file,&Cancel::default(),Some(&lease)).map_err(|e|self.freeze_recovery(slot,e))?;
+        if !same_tree(&relocate_manifest(&saved.stamp,&completed.file),&stage_stamp,true) {
+            return Err(self.freeze_recovery(slot,"restore staging tree differs"));
+        }
+        self.log(serde_json::json!({"event":"before_restore_publication","source":completed.file,"destination":saved.original}))
+            .map_err(|e|self.freeze_recovery(slot,e))?;
+        #[cfg(test)]
+        if let Some(probe)=self.restore_publish_probe.as_mut(){probe(&saved.original);}
+        mutations::rename_leased(&lease,&saved.original).map_err(|e|self.freeze_recovery(slot,e))?;
+        let restored=LocatedFile{id:completed.file.id,path:saved.original.clone()};
+        // Own the final location immediately after rename, before verification I/O.
+        self.recovery[slot].view.resolved=Some(restored.clone());
+        self.recovery[slot].view.parsing=None; // the Shell staging parsing name is now stale
+        self.recovery[slot].view.phase="published by no-replace handle rename; verification pending".into();
+        self.record_recovery(slot,2,"restore_publication_observation")?;
+        let stamp=relocate_manifest(&saved.stamp,&restored);
+        let actual=manifest_owned(&restored,&Cancel::default(),Some(&lease)).map_err(|e|self.freeze_recovery(slot,e))?;
+        if !same_tree(&stamp,&actual,true) {return Err(self.freeze_recovery(slot,"published restore tree differs"));}
+        self.recovery[slot].view.phase="restore publication verified".into();
+        Ok((restored,stamp,None))
+    }
+}
+
+pub(super) fn known_retirement(actions:&[Inverse],source:&LocatedFile)->bool {
+    missing(&source.path) && actions.iter().any(|action|match action {
+        Inverse::Restore(saved)=>saved.original==source.path && saved.shell.file.id==source.id,
+        Inverse::MoveBack{file,original,..}=>original==&source.path && file.id==source.id,
+        _=>false,
+    })
+}

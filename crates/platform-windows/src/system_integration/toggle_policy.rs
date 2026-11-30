@@ -1,0 +1,168 @@
+//! Reversible, finite per-user values. Win32 checked writes are NOT atomic CAS.
+//! A persisted before-image precedes every mutation; an incomplete recovery is retained.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub enum Gate {Enabled,Disabled,#[default] Unknown}
+#[derive(Clone,Debug,PartialEq,Eq)] pub struct Raw {pub kind:u32,pub bytes:Vec<u8>}
+impl Raw {pub fn sz(s:&str)->Self{Self{kind:1,bytes:s.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect()}}}
+pub const DIRECTORY:&str=r"Software\Classes\Directory\shell";
+pub const DIRECTORY_OPEN:&str=r"Software\Classes\Directory\shell\open";
+pub const DIRECTORY_OPEN_COMMAND:&str=r"Software\Classes\Directory\shell\open\command";
+pub const FOLDER:&str=r"Software\Classes\Folder\shell";
+pub const RUN:&str=r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const JOURNAL:&str=r"Software\FilesMate\IntegrationV2";
+pub const DEFAULT_VERB:&str="FilesMate.DefaultFolder";
+#[derive(Clone,Debug)] pub struct Entry {pub key:String,pub name:String,pub value:Raw,pub replaceable:bool}
+pub trait Backend {
+ fn read(&mut self,key:&str,name:&str)->Result<Option<Raw>,String>;
+ /// Compare again immediately before mutation and read back. Not an OS atomic CAS.
+ fn checked_write(&mut self,key:&str,name:&str,expected:Option<&Raw>,new:Option<&Raw>)->Result<(),String>;
+ fn startup_gate(&mut self)->Result<Gate,String>;
+ /// Reject unknown handlers/subkeys and a merged machine-level verb contract.
+ fn folder_contract(&mut self)->Result<bool,String>;
+}
+#[derive(Clone,Debug)] pub struct Plan {pub owner:String,pub toggle:Toggle,pub entries:Vec<Entry>}
+impl Plan {
+ pub fn new(exe:&str,toggle:Toggle)->Result<Self,String>{
+  if !std::path::Path::new(exe).is_absolute() || exe.contains(['"','\0','\r','\n','%']) || !exe.to_ascii_lowercase().ends_with(".exe"){return Err("安装路径不可登记".into());}
+  let launch=format!("\"{exe}\" --installed");
+  let mut entries=Vec::new();
+  if toggle==Toggle::Startup {
+   if launch.encode_utf16().count()>260{return Err("启动命令过长".into());}
+   entries.push(Entry{key:RUN.into(),name:"FilesMate".into(),value:Raw::sz(&launch),replaceable:false});
+  }else{
+   let command=Raw::sz(&format!("{launch} --open \"%1\""));
+   for key in [DIRECTORY,FOLDER]{
+    let verb=format!("{key}\\{DEFAULT_VERB}");
+    entries.push(Entry{key:verb.clone(),name:"FilesMate.Owner".into(),value:Raw::sz(exe),replaceable:false});
+    entries.push(Entry{key:verb.clone(),name:String::new(),value:Raw::sz("Open in FilesMate"),replaceable:false});
+    entries.push(Entry{key:format!("{verb}\\command"),name:String::new(),value:command.clone(),replaceable:false});
+   }
+   // Publish selectors after the corresponding commands can be read back.
+   for key in [DIRECTORY,FOLDER]{entries.push(Entry{key:key.into(),name:String::new(),value:Raw::sz(DEFAULT_VERB),replaceable:true});}
+   // The original receipt is a prefix. Apps can request the literal `open`
+   // verb even when they detect a different default verb on Directory.
+   entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command,replaceable:true});
+  }
+  if exe.len()>65536||entries.iter().any(|entry|entry.value.bytes.len()>65536){return Err("登记命令超过可恢复的长度限制".into());}
+  Ok(Self{owner:exe.into(),toggle,entries})
+ }
+ pub fn journal_name(&self)->&'static str {match self.toggle{Toggle::Startup=>"Startup",Toggle::DefaultFolders=>"DefaultFolders"}}
+ fn values(&self,b:&mut impl Backend)->Result<Vec<Option<Raw>>,String>{self.entries.iter().map(|e|b.read(&e.key,&e.name)).collect()}
+ fn journal(&self,b:&mut impl Backend)->Result<Option<(Raw,Vec<Option<Raw>>)>,String>{
+  b.read(JOURNAL,self.journal_name())?.map(|raw|self.decode(&raw).map(|before|(raw,before))).transpose()
+ }
+ pub fn status(&self,b:&mut impl Backend)->Result<State,String>{
+  if self.toggle==Toggle::DefaultFolders&&!b.folder_contract()?{return Ok(State::Conflict);}
+  let current=self.values(b)?;
+  let Some((_,before))=self.journal(b)? else {
+   return Ok(if current.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||v.as_ref()==Some(&e.value))){State::Conflict}else{State::Off});
+  };
+  if current.iter().zip(&self.entries).all(|(v,e)|v.as_ref()==Some(&e.value)) {
+   if before.len()!=self.entries.len(){return Ok(State::Recovery);}
+   return Ok(if self.toggle==Toggle::Startup {match b.startup_gate()?{Gate::Enabled=>State::On,Gate::Disabled=>State::Disabled,Gate::Unknown=>State::WindowsUnknown}}else{State::On});
+  }
+  Ok(if current.iter().zip(&before).all(|(a,z)|a==z){State::Recovery}else{State::Conflict})
+ }
+ pub fn set(&self,b:&mut impl Backend,on:bool)->Result<State,String>{
+  if !on{return self.restore(b);}
+  if self.journal(b)?.is_some(){return match self.status(b)?{s@ (State::On|State::WindowsUnknown|State::Disabled)=>Ok(s),_=>Err("登记未完成或已变化，请先关闭恢复".into())};}
+  if self.status(b)?!=State::Off{return Err("已有其他路径或未认领的登记，未覆盖".into());}
+  if self.toggle==Toggle::Startup && b.startup_gate()?==Gate::Disabled{return Err("Windows 策略已禁用自启".into());}
+  let before=self.values(b)?;
+  if before.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||v.as_ref()==Some(&e.value))){return Err("登记读取期间已变化，未接管".into());}
+  let record=self.encode(&before);
+  b.checked_write(JOURNAL,self.journal_name(),None,Some(&record))?;
+  // The durable record must exist before touching a target, including write-after-error recovery.
+  if b.read(JOURNAL,self.journal_name())?.as_ref()!=Some(&record){return Err("恢复记录回读失败".into());}
+  let operation:Result<State,String>=(||{
+   for (e,old) in self.entries.iter().zip(&before){b.checked_write(&e.key,&e.name,old.as_ref(),Some(&e.value))?;}
+   let state=self.status(b)?;
+   if matches!(state,State::On|State::WindowsUnknown|State::Disabled){Ok(state)}else{Err("写入后状态未确认".into())}
+  })();
+  match operation {
+   Ok(s)=>Ok(s),
+   Err(primary)=>{let recovery=self.restore(b);Err(format!("{primary}；{}",match recovery{Ok(_)=>"本次写入已恢复".into(),Err(e)=>format!("恢复未完成：{e}")}))}
+  }
+ }
+ /// Extend an existing opt-in after an upgrade, keeping the original undo data.
+ pub(super) fn upgrade_default_folders(&self,b:&mut impl Backend)->Result<bool,String>{
+  debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
+  let Some((old_receipt,mut before))=self.journal(b)? else{return Ok(false)};
+  let Some(open)=self.entries.get(before.len()) else{return Ok(false)};
+  let current=self.values(b)?;
+  if !current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)){
+   return Ok(false);
+  }
+  if !b.folder_contract()?{return Err("文件夹打开方式已由其他程序配置".into());}
+  let prior_open=current[before.len()].as_ref();
+  if prior_open==Some(&open.value){return Err("文件夹打开方式缺少归属记录".into());}
+  before.push(prior_open.cloned());
+  let new_receipt=self.encode(&before);
+  b.checked_write(JOURNAL,self.journal_name(),Some(&old_receipt),Some(&new_receipt))?;
+  if let Err(error)=b.checked_write(&open.key,&open.name,prior_open,Some(&open.value)){
+   if b.read(&open.key,&open.name)?.as_ref()==prior_open{
+    b.checked_write(JOURNAL,self.journal_name(),Some(&new_receipt),Some(&old_receipt))?;
+   }
+   return Err(error);
+  }
+  Ok(true)
+ }
+ pub(super) fn restore_owned_folders(&self,b:&mut impl Backend)->Result<(),String>{
+  debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
+  let receipt=self.journal(b);
+  if matches!(&receipt,Ok(Some(_))) {return self.restore(b).map(|_|());}
+  // A different installation may own the user's selection. Only refuse
+  // removal if an exact command still points at this executable.
+  for entry in self.entries.iter().filter(|entry|entry.key.ends_with(r"\command")){
+   if b.read(&entry.key,&entry.name)?.as_ref()==Some(&entry.value){
+    return Err("无法恢复此安装的文件夹打开方式".into());
+   }
+  }
+  Ok(())
+ }
+ fn restore(&self,b:&mut impl Backend)->Result<State,String>{
+  let Some((record,before))=self.journal(b)? else {return if self.status(b)?==State::Off{Ok(State::Off)}else{Err("登记不属于本安装路径".into())};};
+  let entries=&self.entries[..before.len()];let mut errors=Vec::new();
+  for (e,old) in entries.iter().zip(&before).rev(){
+   let result=(||{
+    let now=b.read(&e.key,&e.name)?;
+    if now==*old{return Ok(());}
+    if now.as_ref()!=Some(&e.value){return Err("外部修改已保留".into());}
+    b.checked_write(&e.key,&e.name,Some(&e.value),old.as_ref())
+   })();
+   if let Err(error)=result{errors.push(error);}
+  }
+  if !errors.is_empty(){return Err(errors.join("；"));}
+  for (entry,old) in entries.iter().zip(&before){
+   if b.read(&entry.key,&entry.name)?!=*old{return Err("恢复后回读不一致".into());}
+  }
+  b.checked_write(JOURNAL,self.journal_name(),Some(&record),None)?;
+  Ok(State::Off)
+ }
+ fn encode(&self,before:&[Option<Raw>])->Raw {
+  fn blob(out:&mut Vec<u8>,data:&[u8]){out.extend_from_slice(&(data.len() as u32).to_le_bytes());out.extend_from_slice(data);}
+  let mut bytes=b"FM-TGL02".to_vec();blob(&mut bytes,self.owner.as_bytes());
+  for (e,old) in self.entries.iter().zip(before){
+   blob(&mut bytes,e.key.as_bytes());blob(&mut bytes,e.name.as_bytes());bytes.extend_from_slice(&e.value.kind.to_le_bytes());blob(&mut bytes,&e.value.bytes);
+   bytes.push(u8::from(old.is_some()));if let Some(old)=old{bytes.extend_from_slice(&old.kind.to_le_bytes());blob(&mut bytes,&old.bytes);}
+  }
+  Raw{kind:3,bytes}
+ }
+ fn decode(&self,raw:&Raw)->Result<Vec<Option<Raw>>,String>{
+  fn take<'a>(p:&mut &'a [u8],n:usize)->Result<&'a [u8],String>{if n>p.len(){return Err("恢复记录截断".into());}let (a,b)=p.split_at(n);*p=b;Ok(a)}
+  fn number(p:&mut &[u8])->Result<u32,String>{Ok(u32::from_le_bytes(take(p,4)?.try_into().unwrap()))}
+  fn blob<'a>(p:&mut &'a [u8])->Result<&'a [u8],String>{let n=number(p)? as usize;if n>65536{return Err("恢复记录越界".into());}take(p,n)}
+  if raw.kind!=3||raw.bytes.len()>1048576{return Err("恢复记录类型错误".into());}
+  let mut p=raw.bytes.as_slice();
+  if take(&mut p,8)?!=b"FM-TGL02"||blob(&mut p)?!=self.owner.as_bytes(){return Err("恢复记录属于另一安装路径".into());}
+  let mut before=Vec::new();
+  for e in &self.entries {
+   if p.is_empty()&&e.key==DIRECTORY_OPEN_COMMAND{break;}
+   if blob(&mut p)?!=e.key.as_bytes()||blob(&mut p)?!=e.name.as_bytes()||number(&mut p)?!=e.value.kind||blob(&mut p)?!=e.value.bytes{return Err("恢复记录目标不匹配".into());}
+   before.push(match take(&mut p,1)?[0]{0=>None,1=>Some(Raw{kind:number(&mut p)?,bytes:blob(&mut p)?.to_vec()}),_=>return Err("恢复记录标记错误".into())});
+  }
+  if !p.is_empty(){return Err("恢复记录尾部无效".into());}Ok(before)
+ }
+}
+#[cfg(test)] #[path="toggle_tests.rs"] mod tests;

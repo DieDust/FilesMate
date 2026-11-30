@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="pack" x1="25" y1="19" x2="104" y2="111" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFD978"/>
+      <stop offset="1" stop-color="#F4A525"/>
+    </linearGradient>
+    <linearGradient id="stack-rear" x1="59" y1="25" x2="94" y2="90" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFE7A5"/><stop offset="1" stop-color="#EAB656"/>
+    </linearGradient>
+    <linearGradient id="stack-paper" x1="42" y1="36" x2="78" y2="95" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFCED"/><stop offset="1" stop-color="#FFF1D0"/>
+    </linearGradient>
+  </defs>
+  <rect x="15" y="12" width="98" height="106" rx="25" fill="#B96E13" opacity=".14" transform="translate(0 4)"/>
+  <rect x="15" y="12" width="98" height="106" rx="25" fill="url(#pack)"/>
+  <g id="compact-mark">
+    <rect x="52" y="55" width="46" height="43" rx="10" fill="#FFF4D5" fill-opacity=".8"/>
+    <rect x="34" y="60" width="49" height="45" rx="10" fill="#FFF9E9"/>
+    <path d="M58.5 62v6m0 4v4m0 4v4" stroke="#B66C15" stroke-width="4" stroke-linecap="round"/>
+    <path d="M55 88h7v7h-7z" fill="#E58F11"/>
+  </g>
+  <g id="format-badge" transform="translate(21 18) scale(1.05454545) translate(-56 -84)">
+<rect x="56" y="84" width="55" height="31" rx="14" fill="#C77712"/>
+<g id="badge-label" fill="none" stroke="#FFFFFF" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(63.786 90) scale(1.429)"><path d="M1.3 1.8 H6.7 L1.3 12.4 H6.7"/></g><g transform="translate(77.786 90) scale(1.429)"><path d="M2.2 1.8 H5.8 M4 1.8 V12.4 M2.2 12.4 H5.8"/></g><g transform="translate(91.786 90) scale(1.429)"><path d="M1.4 12.4 V1.8 H5.1 C7 1.8 7.1 7 5.1 7 H1.4"/></g></g></g>
+</svg>

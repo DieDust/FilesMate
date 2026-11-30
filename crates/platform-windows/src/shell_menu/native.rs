@@ -1,0 +1,925 @@
+use super::{
+    Item, Mode, Request, Snapshot, Target,
+    prepare::{Prepared, prepare, wide_path},
+    protocol::{ID_FIRST, ID_LAST},
+};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        System::{
+            Com::IBindCtx,
+            Ole::{OleInitialize, OleUninitialize},
+        },
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{Interface, PCSTR, PCWSTR, PWSTR, w},
+};
+pub(super) const WAKE: u32 = WM_APP + 31;
+pub(super) const CLOSE: u32 = WM_APP + 32;
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+}
+pub(super) struct Apartment {
+    previous_dpi: isize,
+}
+impl Apartment {
+    pub fn new() -> Result<Self, String> {
+        // Match physical screen coordinates supplied by the GPUI window; do this
+        // before creating the hidden owner. Restore only after its window is gone.
+        let previous_dpi = unsafe { SetThreadDpiAwarenessContext(-4) }; // PER_MONITOR_AWARE_V2
+        if previous_dpi == 0 {
+            return Err("Per-monitor DPI context is unavailable for the native menu helper".into());
+        }
+        if let Err(error) = unsafe { OleInitialize(None) } {
+            unsafe { SetThreadDpiAwarenessContext(previous_dpi) };
+            return Err(error.to_string());
+        }
+        Ok(Self { previous_dpi })
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { OleUninitialize() };
+        unsafe { SetThreadDpiAwarenessContext(self.previous_dpi) };
+    }
+}
+struct Pidl(*mut Common::ITEMIDLIST);
+impl Drop for Pidl {
+    fn drop(&mut self) {
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+struct Menu(HMENU);
+impl Drop for Menu {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyMenu(self.0) };
+    }
+}
+struct Window(HWND);
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+struct ForwardState {
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
+    closed: Arc<AtomicBool>,
+}
+thread_local! {static FORWARD:RefCell<Option<Rc<ForwardState>>>=const{RefCell::new(None)};}
+thread_local! {
+    static POPUP_LOOP_ENTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+// A projected top-level Shell submenu is tracked as a popup root by Windows.
+// Preserve its position in the original COM-owned parent for dynamic initialization.
+thread_local! {static PROJECTED_POPUP:std::cell::Cell<Option<(usize,u16)>>=const{std::cell::Cell::new(None)};}
+struct ProjectedPopup(Option<(usize,u16)>);
+impl ProjectedPopup{
+ fn enter(menu:HMENU,index:u32)->Result<Self,String>{
+  let index=u16::try_from(index).map_err(|_|"Projected submenu index exceeds native message range")?;
+  Ok(Self(PROJECTED_POPUP.with(|slot|slot.replace(Some((menu.0 as usize,index))))))
+ }
+}
+impl Drop for ProjectedPopup{fn drop(&mut self){PROJECTED_POPUP.with(|slot|slot.set(self.0));}}
+fn forwarded_popup_position(message:u32,wparam:WPARAM,lparam:LPARAM)->LPARAM{
+ if message!=WM_INITMENUPOPUP{return lparam}
+ PROJECTED_POPUP.with(|slot|match slot.get(){
+  Some((menu,index)) if menu==wparam.0=>LPARAM((lparam.0&!0xffff)|(index as isize)),
+  _=>lparam,
+ })
+}
+
+
+pub(super) fn is_menu_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_INITMENUPOPUP | WM_UNINITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+    )
+}
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // No RefCell borrow or Rust mutable reference survives a reentrant COM call.
+    let result = std::panic::catch_unwind(|| {
+        if message == WM_ENTERMENULOOP {
+            POPUP_LOOP_ENTERED.with(|entered| entered.set(true));
+        }
+        let state = FORWARD.with(|slot| slot.borrow().clone());
+        if message == CLOSE || message == WM_CLOSE {
+            if let Some(state) = state {
+                state.closed.store(true, Ordering::Release);
+            }
+            let _ = unsafe { EndMenu() };
+            unsafe { PostQuitMessage(0) };
+            return Some(LRESULT(0));
+        }
+        if is_menu_message(message) {
+            let lparam=forwarded_popup_position(message,wparam,lparam);
+            if let Some(state) = state {
+                if let Some(cm3) = &state.cm3 {
+                    let mut result = LRESULT(0);
+                    if unsafe { cm3.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)) }
+                        .is_ok()
+                    {
+                        return Some(result);
+                    }
+                }
+                if message != WM_MENUCHAR {
+                    if let Some(cm2) = &state.cm2 {
+                        if unsafe { cm2.HandleMenuMsg(message, wparam, lparam) }.is_ok() {
+                            return Some(LRESULT(
+                                if matches!(message, WM_DRAWITEM | WM_MEASUREITEM) {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    });
+    if let Ok(Some(result)) = result {
+        result
+    } else {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+}
+fn owner_window(request: &Request) -> Result<Window, String> {
+    validate_owner(request)?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        lpszClassName: w!("FilesMateIsolatedShellMenuV1"),
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassW(&class) };
+    if atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
+        return Err(windows::core::Error::from_win32().to_string());
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            class.lpszClassName,
+            w!("FilesMate Shell menu"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            if request.owner == 0 {
+                None
+            } else {
+                Some(HWND(request.owner as *mut _))
+            },
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let window = Window(hwnd);
+    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) }
+        .map_err(|e| e.to_string())?;
+    Ok(window)
+}
+pub(super) fn validate_owner(request: &Request) -> Result<(), String> {
+    if request.mode == Mode::Audit {
+        return Ok(());
+    }
+    let hwnd = HWND(request.owner as *mut _);
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if thread == 0 || pid != request.parent_pid || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("Shell menu owner closed or does not belong to the requesting process".into());
+    }
+    Ok(())
+}
+pub(super) struct NativeMenu {
+    pub request: Request,
+    menu: Menu,
+    context: IContextMenu,
+    prepared: Option<Prepared>,
+    allocated: u32,
+    closed: Arc<AtomicBool>,
+    _pidls: Vec<Pidl>,
+    _folder: IShellFolder,
+    window: Window,
+    projection: RefCell<Option<super::projection::Projection>>,
+    selected_receipt: std::cell::Cell<ProjectedSelectionState>,
+}
+impl Drop for NativeMenu {
+    fn drop(&mut self) {
+        self.close_projection();
+        FORWARD.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+impl NativeMenu {
+    pub fn build(request: Request, closed: Arc<AtomicBool>) -> Result<Self, String> {
+        let prepared = prepare(&request)?;
+        let window = owner_window(&request)?;
+        let mut pidls = Vec::new();
+        for path in &prepared.paths {
+            let name = wide_path(path)?;
+            let mut ptr = std::ptr::null_mut();
+            unsafe {
+                SHParseDisplayName(PCWSTR(name.as_ptr()), None::<&IBindCtx>, &mut ptr, 0, None)
+            }
+            .map_err(|e| e.to_string())?;
+            pidls.push(Pidl(ptr));
+        }
+        let (folder, context) = if request.target == Target::DirectoryBackground {
+            let desktop = unsafe { SHGetDesktopFolder() }.map_err(|e| e.to_string())?;
+            let folder: IShellFolder =
+                unsafe { desktop.BindToObject(pidls[0].0, None::<&IBindCtx>) }
+                    .map_err(|e| e.to_string())?;
+            let context: IContextMenu =
+                unsafe { folder.CreateViewObject(window.0) }.map_err(|e| e.to_string())?;
+            (folder, context)
+        } else {
+            let mut parent = None;
+            let mut children = Vec::new();
+            for pidl in &pidls {
+                let mut child = std::ptr::null_mut();
+                let folder: IShellFolder = unsafe { SHBindToParent(pidl.0, Some(&mut child)) }
+                    .map_err(|e| e.to_string())?;
+                if parent.is_none() {
+                    parent = Some(folder);
+                }
+                children.push(child as *const Common::ITEMIDLIST);
+            }
+            let folder = parent.ok_or("Empty selection")?;
+            let context: IContextMenu = unsafe { folder.GetUIObjectOf(window.0, &children, None) }
+                .map_err(|e| e.to_string())?;
+            (folder, context)
+        };
+        let menu = Menu(unsafe { CreatePopupMenu() }.map_err(|e| e.to_string())?);
+        let mut native = Self {
+            request,
+            context,
+            menu,
+            window,
+            prepared: Some(prepared),
+            allocated: 0,
+            projection: RefCell::new(None),
+            selected_receipt: std::cell::Cell::new(ProjectedSelectionState::Legacy),
+            closed: closed.clone(),
+            _pidls: pidls,
+            _folder: folder,
+        };
+        FORWARD.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(ForwardState {
+                cm2: native.context.cast().ok(),
+                cm3: native.context.cast().ok(),
+                closed,
+            }))
+        });
+        let flags = if native.request.extended {
+            CMF_EXTENDEDVERBS
+        } else {
+            CMF_NORMAL
+        };
+        let result = unsafe {
+            native
+                .context
+                .QueryContextMenu(native.menu.0, 0, ID_FIRST, ID_LAST, flags)
+        };
+        result.ok().map_err(|e| e.to_string())?;
+        native.allocated = result.0 as u32 & 0xffff;
+        if native.allocated > ID_LAST {
+            return Err("Shell handler returned command IDs outside its allocation".into());
+        }
+        Ok(native)
+    }
+    pub fn hwnd(&self) -> HWND {
+        self.window.0
+    }
+    pub fn begin_projection(&self, snapshot:&Snapshot)->Result<(),String>{
+        let p=super::projection::Projection::new(self.menu.0.0 as usize,&snapshot.items,&ProjectionDriver{window:self.window.0,closed:&self.closed})?;
+        *self.projection.borrow_mut()=Some(p);Ok(())
+    }
+    fn close_projection(&self){
+        let previous=self.projection.borrow_mut().take();
+        if let Some(mut p)=previous{p.close(&ProjectionDriver{window:self.window.0,closed:&self.closed});}
+    }
+    pub fn expand_projected(&self,node:u32)->Result<super::projection::Branch,String>{
+        validate_owner(&self.request)?;
+        if self.closed.load(Ordering::Acquire){return Err("Menu closed".into());}
+        // Drop the RefCell guard before a reentrant COM callback.
+        let mut p=self.projection.borrow_mut().take().ok_or("Projection unavailable")?;
+        let driver = ProjectionDriver { window: self.window.0, closed: &self.closed };
+        let result = p.expand(node, ID_FIRST, self.allocated, &driver);
+        *self.projection.borrow_mut()=Some(p);result
+    }
+    pub fn choose_projected(&self, node: u32) -> Result<u32, String> {
+        validate_owner(&self.request)?;
+        if self.request.mode != Mode::Interactive || self.closed.load(Ordering::Acquire)
+            || self.selected_receipt.get() != ProjectedSelectionState::Legacy
+        {
+            return Err("Projected choice is not admitted".into());
+        }
+        let projection = self.projection.borrow_mut().take().ok_or("Projection unavailable")?;
+        let driver = ProjectionDriver { window: self.window.0, closed: &self.closed };
+        let result = projection.select(node, self.allocated, ID_FIRST, &driver);
+        *self.projection.borrow_mut() = Some(projection);
+        let selected = result?;
+        self.selected_receipt.set(ProjectedSelectionState::Selected(ProjectedSelection {
+            token: self.request.token, offset: selected.offset, allocated: self.allocated,
+            live_node: selected.live_node,
+        }));
+        // Regular dynamic commands retain their existing receipt behavior.
+        // For owner-drawn commands keep the initialized menu until the live recheck.
+        if selected.live_node.is_none() {
+            self.close_projection();
+        }
+        Ok(selected.offset)
+    }
+    pub fn snapshot(&self) -> Result<Snapshot, String> {
+        let count = unsafe { GetMenuItemCount(Some(self.menu.0)) };
+        if count < 0 {
+            return Err("Cannot enumerate the constructed native menu".into());
+        }
+        let mut items = Vec::new();
+        for index in 0..(count as u32).min(128) {
+            let mut item = menu_item(self.menu.0, index)?.0;
+            // Query metadata only for allocated leaves, never dynamic submenu IDs.
+            if !item.separator && !item.submenu && item.id >= ID_FIRST
+                && item.id - ID_FIRST < self.allocated {
+                let mut verb = [0u16; 256];
+                if unsafe { self.context.GetCommandString((item.id - ID_FIRST) as usize,
+                    GCS_VERBW, None, windows::core::PSTR(verb.as_mut_ptr().cast()), verb.len() as u32) }.is_ok() {
+                    if let Some(end) = verb.iter().position(|c| *c == 0).filter(|end| *end > 0) {
+                        item.canonical_verb = String::from_utf16(&verb[..end]).ok();
+                    }
+                }
+            }
+            items.push(item);
+        }
+        super::projection::admit_owner_drawn_text(
+            self.menu.0.0 as usize, &mut items, ID_FIRST, self.allocated,
+            &ProjectionDriver { window: self.window.0, closed: &self.closed },
+        );
+        Ok(Snapshot {
+            token: self.request.token,
+            items,
+            total_top_level: count as usize,
+            truncated: count > 128,
+            allocated_commands: self.allocated,
+            context_menu2: self.context.cast::<IContextMenu2>().is_ok(),
+            context_menu3: self.context.cast::<IContextMenu3>().is_ok(),
+            native_required: true,
+        })
+    }
+    /// Never called by Audit. This preserves COM-owned dynamic/owner-drawn submenus.
+    pub fn choose(&self,index:u32,expected:&Item,x:i32,y:i32)->Result<Option<u32>,String>{
+        if self.request.mode!=Mode::Interactive {return Err("Audit cannot choose native entries".into())}
+        validate_owner(&self.request)?;
+        let (current,submenu)=menu_item(self.menu.0,index)?;
+        if self.closed.load(Ordering::Acquire)||current.id!=expected.id||current.label!=expected.label
+            ||current.submenu!=expected.submenu||!current.enabled||current.separator||current.label.trim().is_empty(){
+            return Err("Native menu entry changed or is unavailable".into())
+        }
+        if current.submenu {
+            let _projection=ProjectedPopup::enter(submenu,index)?;
+            self.popup_menu(submenu,x,y)
+        }else{self.validate_id(current.id)?;Ok(Some(current.id-ID_FIRST))}
+    }
+    pub fn popup(&self, x: i32, y: i32) -> Result<Option<u32>, String> {self.close_projection();self.popup_menu(self.menu.0,x,y)}
+    fn popup_menu(&self,menu:HMENU,x:i32,y:i32)->Result<Option<u32>,String>{
+        if self.request.mode != Mode::Interactive {
+            return Err("Audit cannot display or invoke menus".into());
+        }
+        validate_owner(&self.request)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        unsafe {
+            SetWindowPos(
+                self.window.0,
+                None,
+                x,
+                y,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = ShowWindow(self.window.0, SW_SHOWNOACTIVATE);
+            if !SetForegroundWindow(self.window.0).as_bool() {
+                let _ = ShowWindow(self.window.0, SW_HIDE);
+                return Err("Windows did not grant foreground ownership to the menu helper".into());
+            }
+        }
+        let selected = track_popup_command(menu, self.window.0, x, y);
+        unsafe {
+            let _ = PostMessageW(Some(self.window.0), WM_NULL, WPARAM(0), LPARAM(0));
+            let restore = GetForegroundWindow() == self.window.0;
+            let _ = ShowWindow(self.window.0, SW_HIDE);
+            if restore && validate_owner(&self.request).is_ok() {
+                let _ = SetForegroundWindow(HWND(self.request.owner as *mut _));
+            }
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(selected) = selected? else {
+            return Ok(None);
+        };
+        self.validate_id(selected)?;
+        Ok(Some(selected - ID_FIRST))
+    }
+    fn validate_id(&self, id: u32) -> Result<(), String> {
+        if id < ID_FIRST || id >= ID_FIRST + self.allocated {
+            return Err("Selected command is outside this menu instance".into());
+        }
+        validate_leaf(self.menu.0, id)
+    }
+    /// Only the helper's second-phase authorization path calls this. Never tested
+    /// against real verbs. Third-party changes are external, not coordinator receipts.
+    pub fn invoke(&mut self, offset: u32) -> Result<(), String> {
+        if self.request.mode != Mode::Interactive || self.closed.load(Ordering::Acquire) {
+            return Err("Menu invocation is not admitted".into());
+        }
+        validate_owner(&self.request)?;
+        let live_node = admit_projected_selection(&self.selected_receipt,self.request.token,self.allocated,offset,
+            ||self.validate_id(offset.checked_add(ID_FIRST).ok_or("Command overflow")?))?;
+        let checked = prepare(&self.request)?;
+        if self
+            .prepared
+            .as_ref()
+            .is_none_or(|old| old.paths != checked.paths)
+        {
+            return Err("Shell paths changed since construction".into());
+        }
+        if let Some(node) = live_node {
+            let projection = self.projection.borrow();
+            let driver = ProjectionDriver { window: self.window.0, closed: &self.closed };
+            projection.as_ref().ok_or("The selected native menu is no longer open")?
+                .revalidate_live_selection(node, offset, self.allocated, ID_FIRST, &driver)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("The selected native menu closed before invocation".into());
+            }
+        }
+        // Delete/rename verbs require releasing deny-delete leases. Shell is an
+        // external API: it cannot provide our transactional identity/undo guarantee.
+        self.prepared.take();
+        drop(checked);
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: 0x00004000 | 0x00000100, // UNICODE | NOASYNC; no ASYNCOK and no command string.
+            hwnd: self.window.0,
+            lpVerb: PCSTR(offset as usize as *const u8),
+            lpVerbW: PCWSTR(offset as usize as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            self.context
+                .InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast())
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+fn track_popup_command(menu: HMENU, owner: HWND, x: i32, y: i32) -> Result<Option<u32>, String> {
+    POPUP_LOOP_ENTERED.with(|entered| {
+        let previous = entered.replace(false);
+        let (selected, error) = unsafe {
+            SetLastError(ERROR_SUCCESS);
+            let selected = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, owner, None);
+            (selected.0 as u32, GetLastError())
+        };
+        popup_result(selected, error, entered.replace(previous))
+    })
+}
+
+fn popup_result(selected: u32, error: WIN32_ERROR, loop_entered: bool) -> Result<Option<u32>, String> {
+    // Once the menu loop has run, its callbacks may have set the thread's last error.
+    // Report errors before the loop, and keep a dismissal after it as a cancellation.
+    match selected {
+        0 if !loop_entered && error != ERROR_SUCCESS => {
+            Err(format!("Windows could not open the menu (Win32 error {})", error.0))
+        }
+        0 => Ok(None),
+        id => Ok(Some(id)),
+    }
+}
+
+#[cfg(test)]
+mod popup_failure_tests {
+    use super::*;
+
+    #[test]
+    fn popup_open_failure_reports_the_actual_win32_rejection() {
+        // Invalid handles are rejected before any menu or user input is involved.
+        let error = track_popup_command(HMENU::default(), HWND::default(), 0, 0).unwrap_err();
+        assert!(error.contains(&format!("Win32 error {}", ERROR_INVALID_MENU_HANDLE.0)), "{error}");
+        println!("{error}");
+    }
+
+    #[test]
+    fn popup_open_failure_keeps_a_dismissal_without_a_definite_open_error() {
+        assert_eq!(popup_result(0, ERROR_SUCCESS, false), Ok(None));
+        assert_eq!(popup_result(0, ERROR_INVALID_MENU_HANDLE, true), Ok(None));
+    }
+}
+
+fn menu_item(menu: HMENU, index: u32) -> Result<(Item, HMENU), String> {
+    let mut text = [0u16; 1025];
+    let mut info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING,
+        dwTypeData: PWSTR(text.as_mut_ptr()),
+        cch: 1024,
+        ..Default::default()
+    };
+    unsafe { GetMenuItemInfoW(menu, index, true, &mut info) }.map_err(|e| e.to_string())?;
+    let end = text.iter().position(|c| *c == 0).unwrap_or(1024).min(1024);
+    let item = Item {
+        id: info.wID,
+        label: String::from_utf16_lossy(&text[..end]),
+        enabled: info.fState.0 & 3 == 0,
+        checked: info.fState.contains(MFS_CHECKED),
+        separator: info.fType.contains(MFT_SEPARATOR),
+        owner_drawn: info.fType.contains(MFT_OWNERDRAW),
+        owner_drawn_text: false,
+        canonical_verb: None,
+        submenu: !info.hSubMenu.0.is_null(),
+    };
+    Ok((item, info.hSubMenu))
+}
+pub(super) fn validate_leaf(root: HMENU, id: u32) -> Result<(), String> {
+    let mut stack = vec![(root, 0)];
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0;
+    while let Some((menu, depth)) = stack.pop() {
+        if depth > 16 || !seen.insert(menu.0 as usize) {
+            return Err("Native submenu graph exceeds budget or contains a cycle".into());
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        if count < 0 {
+            return Err("Invalid native submenu".into());
+        }
+        for index in 0..count as u32 {
+            total += 1;
+            if total > 4096 {
+                return Err("Native menu validation budget exceeded".into());
+            }
+            let (item, submenu) = menu_item(menu, index)?;
+            if !item.enabled || item.separator {
+                continue;
+            }
+            if item.submenu {
+                stack.push((submenu, depth + 1));
+            } else if item.id == id {
+                return Ok(());
+            }
+        }
+    }
+    Err("Selected command is no longer an enabled menu leaf".into())
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use windows::core::{HRESULT, PSTR, implement};
+    #[implement(IContextMenu3)]
+    struct Probe {
+        calls: Arc<Mutex<Vec<(u8, u32)>>>,
+        positions:Arc<Mutex<Vec<isize>>>,
+    }
+    impl IContextMenu_Impl for Probe_Impl {
+        fn QueryContextMenu(&self, _: HMENU, _: u32, _: u32, _: u32, _: u32) -> HRESULT {
+            HRESULT(0)
+        }
+        fn InvokeCommand(&self, _: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+            self.calls.lock().unwrap().push((9, 0));
+            Err(E_NOTIMPL.into())
+        }
+        fn GetCommandString(
+            &self,
+            _: usize,
+            _: u32,
+            _: *const u32,
+            _: PSTR,
+            _: u32,
+        ) -> windows::core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+    impl IContextMenu2_Impl for Probe_Impl {
+        fn HandleMenuMsg(&self, message: u32, _: WPARAM, lparam: LPARAM) -> windows::core::Result<()> {
+            self.calls.lock().unwrap().push((2, message));
+            if message==WM_INITMENUPOPUP{self.positions.lock().unwrap().push(lparam.0);}
+            Ok(())
+        }
+    }
+    impl IContextMenu3_Impl for Probe_Impl {
+        fn HandleMenuMsg2(
+            &self,
+            message: u32,
+            _: WPARAM,
+            lparam: LPARAM,
+            result: *mut LRESULT,
+        ) -> windows::core::Result<()> {
+            self.calls.lock().unwrap().push((3, message));
+            if message==WM_INITMENUPOPUP{self.positions.lock().unwrap().push(lparam.0);}
+            if message == WM_MEASUREITEM || (message==WM_INITMENUPOPUP && (lparam.0&0xffff)==9) {
+                return Err(E_NOTIMPL.into());
+            }
+            if !result.is_null() {
+                unsafe { *result = LRESULT(0x20001) };
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn projected_popup_nested_guards_restore_outer_and_previous_slots() {
+        assert_eq!(PROJECTED_POPUP.with(|slot|slot.get()),None);
+        let c=HMENU(0x1111usize as *mut _);
+        let a=HMENU(0x2222usize as *mut _);
+        let b=HMENU(0x3333usize as *mut _);
+        {
+            let _previous=ProjectedPopup::enter(c,3).unwrap();
+            {
+                let _outer=ProjectedPopup::enter(a,7).unwrap();
+                {
+                    let _inner=ProjectedPopup::enter(b,11).unwrap();
+                    assert_eq!(PROJECTED_POPUP.with(|slot|slot.get()),Some((0x3333,11)));
+                    assert_eq!(forwarded_popup_position(WM_INITMENUPOPUP,WPARAM(0x3333),LPARAM(0x10000)).0,0x1000b);
+                    assert_eq!(forwarded_popup_position(WM_INITMENUPOPUP,WPARAM(0x2222),LPARAM(5)).0,5);
+                }
+                assert_eq!(PROJECTED_POPUP.with(|slot|slot.get()),Some((0x2222,7)));
+                assert_eq!(forwarded_popup_position(WM_INITMENUPOPUP,WPARAM(0x2222),LPARAM(0x10000)).0,0x10007);
+                assert_eq!(forwarded_popup_position(WM_INITMENUPOPUP,WPARAM(0x3333),LPARAM(5)).0,5);
+            }
+            assert_eq!(PROJECTED_POPUP.with(|slot|slot.get()),Some((0x1111,3)));
+        }
+        assert_eq!(PROJECTED_POPUP.with(|slot|slot.get()),None);
+        assert_eq!(forwarded_popup_position(WM_INITMENUPOPUP,WPARAM(0x1111),LPARAM(5)).0,5);
+    }
+
+    #[test]
+    fn shell_menu_forwards_native_messages_and_preserves_v3_result_with_v2_fallback() {
+        let _apartment = Apartment::new().unwrap();
+        let request = Request {
+            version: crate::shell_menu::VERSION,
+            token: 1,
+            parent_pid: std::process::id(),
+            owner: 0,
+            mode: Mode::Audit,
+            target: Target::Items,
+            files: Vec::new(),
+            roots: Vec::new(),
+            extended: false,
+        };
+        let window = owner_window(&request).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let positions=Arc::new(Mutex::new(Vec::new()));
+        let cm3: IContextMenu3 = Probe {
+            calls: calls.clone(),
+            positions:positions.clone(),
+        }
+        .into();
+        FORWARD.with(|slot| {
+            *slot.borrow_mut() = Some(Rc::new(ForwardState {
+                cm2: cm3.cast().ok(),
+                cm3: Some(cm3),
+                closed: Arc::new(AtomicBool::new(false)),
+            }))
+        });
+        for message in [
+            WM_INITMENUPOPUP,
+            WM_DRAWITEM,
+            WM_MENUCHAR,
+            WM_UNINITMENUPOPUP,
+        ] {
+            assert_eq!(
+                unsafe { SendMessageW(window.0, message, Some(WPARAM(0)), Some(LPARAM(0))) }.0,
+                0x20001
+            );
+        }
+        assert_eq!(
+            unsafe { SendMessageW(window.0, WM_MEASUREITEM, Some(WPARAM(0)), Some(LPARAM(0))) }.0,
+            1
+        );
+        let observed = calls.lock().unwrap().clone();
+        assert_eq!(observed.iter().filter(|(v, _)| *v == 3).count(), 5);
+        assert!(observed.contains(&(2, WM_MEASUREITEM)));
+        assert!(!observed.iter().any(|(v, _)| *v == 9));
+        let projected=HMENU(0x1234usize as *mut _);
+        {
+            let _projection=ProjectedPopup::enter(projected,7).unwrap();
+            unsafe{SendMessageW(window.0,WM_INITMENUPOPUP,Some(WPARAM(0x1234)),Some(LPARAM(0x10000)))};
+            assert_eq!(positions.lock().unwrap().last(),Some(&0x10007));
+            unsafe{SendMessageW(window.0,WM_INITMENUPOPUP,Some(WPARAM(0x5678)),Some(LPARAM(3)))};
+            assert_eq!(positions.lock().unwrap().last(),Some(&3));
+            assert_eq!(forwarded_popup_position(WM_MENUCHAR,WPARAM(0x1234),LPARAM(11)).0,11);
+        }
+        unsafe{SendMessageW(window.0,WM_INITMENUPOPUP,Some(WPARAM(0x1234)),Some(LPARAM(2)))};
+        assert_eq!(positions.lock().unwrap().last(),Some(&2));
+        assert!(ProjectedPopup::enter(projected,u16::MAX as u32+1).is_err());
+        {
+            let _projection=ProjectedPopup::enter(projected,9).unwrap();
+            unsafe{SendMessageW(window.0,WM_INITMENUPOPUP,Some(WPARAM(0x1234)),Some(LPARAM(0)))};
+            assert_eq!(calls.lock().unwrap().last(),Some(&(2,WM_INITMENUPOPUP)));
+            assert_eq!(positions.lock().unwrap().last(),Some(&9));
+        }
+        FORWARD.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+// This exact, single-use receipt stays inside the helper. Ordinary projected
+// commands may outlive UNINIT; an owner-drawn command also needs its live node.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct ProjectedSelection{token:u64,offset:u32,allocated:u32,live_node:Option<u32>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ProjectedSelectionState{Legacy,Selected(ProjectedSelection),Consumed}
+fn admit_projected_selection(receipt:&std::cell::Cell<ProjectedSelectionState>,token:u64,allocated:u32,offset:u32,legacy:impl FnOnce()->Result<(),String>)->Result<Option<u32>,String>{
+    match receipt.replace(ProjectedSelectionState::Consumed){
+      ProjectedSelectionState::Selected(selected)=>{
+        if selected.token!=token||selected.allocated!=allocated||selected.offset!=offset||offset>=allocated{
+            return Err("Projected selection receipt mismatch".into());
+        }
+        Ok(selected.live_node)
+      }
+      ProjectedSelectionState::Legacy=>legacy().map(|()|None),
+      ProjectedSelectionState::Consumed=>Err("Selection receipt already consumed".into()),
+    }
+}
+
+struct ProjectionDriver<'a>{window:HWND,closed:&'a AtomicBool}
+impl super::projection::Driver for ProjectionDriver<'_>{
+ fn read(&self,menu:usize,position:u32)->Result<(Item,usize),String>{
+  let (item,child)=menu_item(HMENU(menu as *mut _),position)?;Ok((item,child.0 as usize))
+ }
+ fn count(&self,menu:usize)->Result<usize,String>{let n=unsafe{GetMenuItemCount(Some(HMENU(menu as *mut _)))};if n<0{Err("Submenu enumeration failed".into())}else{Ok(n as usize)}}
+    fn init(&self, menu: usize, position: u32, command_ids: Range<u32>) -> Result<(), String> {
+        let position = u16::try_from(position)
+            .map_err(|_| "Submenu position exceeds native message range")?;
+        unsafe {
+            SendMessageW(self.window, WM_INITMENUPOPUP, Some(WPARAM(menu)), Some(LPARAM(position as isize)));
+        }
+
+        // Some handlers resolve an initially disabled command by posting to this STA.
+        // Keep this submenu initialized and read only its actual native state.
+        let deadline = Instant::now() + Duration::from_millis(80);
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("Menu closed during initialization".into());
+            }
+            if !self.has_disabled_command(menu, &command_ids)? {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    None, remaining.as_millis().clamp(1, 15) as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT {
+                return Err("Cannot wait for native submenu state".into());
+            }
+            let mut message = MSG::default();
+            while !self.closed.load(Ordering::Acquire)
+                && Instant::now() < deadline
+                && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() }
+            {
+                if message.message == WM_QUIT {
+                    self.closed.store(true, Ordering::Release);
+                    unsafe { PostQuitMessage(message.wParam.0 as i32) };
+                    return Err("Menu closed during initialization".into());
+                }
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+ fn uninit(&self,menu:usize){unsafe{SendMessageW(self.window,WM_UNINITMENUPOPUP,Some(WPARAM(menu)),Some(LPARAM(0)))};}
+}
+
+impl ProjectionDriver<'_> {
+    fn has_disabled_command(&self, menu: usize, command_ids: &Range<u32>) -> Result<bool, String> {
+        use super::projection::{Driver, MAX_ROWS};
+
+        for position in 0..self.count(menu)?.min(MAX_ROWS) {
+            let (item, _) = self.read(menu, position as u32)?;
+            if !item.enabled && !item.separator && !item.submenu && command_ids.contains(&item.id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod p97_lazy_com_tests{
+ use super::*;
+ use super::super::projection::{Driver,Projection};
+ use std::sync::Mutex;
+ use windows::core::{HRESULT,PSTR,implement};
+ #[implement(IContextMenu3)]
+ struct LazyProbe{child:usize,grandchild:usize,log:Arc<Mutex<Vec<(u8,u32,usize,isize)>>>,invoke:Arc<AtomicBool>}
+ impl LazyProbe_Impl{
+  fn populate(&self,message:u32,w:WPARAM,l:LPARAM)->windows::core::Result<()>{
+   if message==WM_UNINITMENUPOPUP{
+    let menu=HMENU(w.0 as *mut _);
+    while unsafe{GetMenuItemCount(Some(menu))}>0{unsafe{DeleteMenu(menu,0,MF_BYPOSITION)?;}}
+    return Ok(());
+   }
+   if message!=WM_INITMENUPOPUP{return Ok(());}
+   let menu=HMENU(w.0 as *mut _);
+   if unsafe{GetMenuItemCount(Some(menu))}!=0{return Ok(());}
+   if w.0==self.child{
+    unsafe{AppendMenuW(menu,MF_STRING,2,w!("static leaf"))?;AppendMenuW(menu,MF_POPUP,self.grandchild,w!("dynamic nested"))?;}
+   }else if w.0==self.grandchild{
+    unsafe{AppendMenuW(menu,MF_STRING,7,w!("dynamic leaf"))?;}
+   }
+   if l.0!=1{return Err(E_NOTIMPL.into());}Ok(())
+  }
+ }
+ impl IContextMenu_Impl for LazyProbe_Impl{
+  fn QueryContextMenu(&self,_:HMENU,_:u32,_:u32,_:u32,_:u32)->HRESULT{HRESULT(0)}
+  fn InvokeCommand(&self,_:*const CMINVOKECOMMANDINFO)->windows::core::Result<()>{self.invoke.store(true,Ordering::Release);Err(E_NOTIMPL.into())}
+  fn GetCommandString(&self,_:usize,_:u32,_:*const u32,_:PSTR,_:u32)->windows::core::Result<()>{Err(E_NOTIMPL.into())}
+ }
+ impl IContextMenu2_Impl for LazyProbe_Impl{
+  fn HandleMenuMsg(&self,m:u32,w:WPARAM,l:LPARAM)->windows::core::Result<()>{self.log.lock().unwrap().push((2,m,w.0,l.0));self.populate(m,w,l)}
+ }
+ impl IContextMenu3_Impl for LazyProbe_Impl{
+  fn HandleMenuMsg2(&self,m:u32,w:WPARAM,l:LPARAM,r:*mut LRESULT)->windows::core::Result<()>{
+   self.log.lock().unwrap().push((3,m,w.0,l.0));
+   if m==WM_INITMENUPOPUP&&w.0==self.grandchild{return Err(E_NOTIMPL.into());}
+   self.populate(m,w,l)?;if !r.is_null(){unsafe{*r=LRESULT(0);}}Ok(())
+  }
+ }
+ #[test]
+ fn p97_lazy_native_driver_projects_dynamic_grandchild_v3_v2_and_releases_without_invoking(){
+  let _apartment=Apartment::new().unwrap();
+  let request=Request{version:crate::shell_menu::VERSION,token:1,parent_pid:std::process::id(),owner:0,mode:Mode::Audit,target:Target::Items,files:Vec::new(),roots:Vec::new(),extended:false};
+  let window=owner_window(&request).unwrap();
+  let root=Menu(unsafe{CreatePopupMenu()}.unwrap());let child=unsafe{CreatePopupMenu()}.unwrap();let grandchild=unsafe{CreatePopupMenu()}.unwrap();
+  unsafe{AppendMenuW(root.0,MF_STRING,1,w!("root leaf")).unwrap();AppendMenuW(root.0,MF_POPUP,child.0 as usize,w!("lazy child")).unwrap();}
+  let log=Arc::new(Mutex::new(Vec::new()));let invoked=Arc::new(AtomicBool::new(false));
+  let cm3:IContextMenu3=LazyProbe{child:child.0 as usize,grandchild:grandchild.0 as usize,log:log.clone(),invoke:invoked.clone()}.into();
+  let closed=Arc::new(AtomicBool::new(false));
+  FORWARD.with(|slot|*slot.borrow_mut()=Some(Rc::new(ForwardState{cm2:cm3.cast().ok(),cm3:Some(cm3),closed:closed.clone()})));
+  struct Reset;impl Drop for Reset{fn drop(&mut self){FORWARD.with(|s|{s.borrow_mut().take();});}}
+  let _reset=Reset;
+  let d=ProjectionDriver{window:window.0,closed:&closed};
+  let roots=(0..2).map(|i|d.read(root.0.0 as usize,i).unwrap().0).collect::<Vec<_>>();
+  let mut projection=Projection::new(root.0.0 as usize,&roots,&d).unwrap();
+  assert_eq!(d.count(child.0 as usize).unwrap(),0);
+  let children=projection.expand(1,ID_FIRST,10,&d).unwrap();assert_eq!(children.items.len(),2);
+  let nested=children.items[1].0;let leaf=projection.expand(nested,ID_FIRST,10,&d).unwrap();assert_eq!(leaf.items.len(),1);
+  assert_eq!(projection.select(leaf.items[0].0,10,1,&d).map(|selected| selected.offset),Ok(6));
+  let receipt=std::cell::Cell::new(ProjectedSelectionState::Selected(ProjectedSelection{token:1,offset:6,allocated:10,live_node:None}));
+  projection.close(&d);assert!(projection.select(leaf.items[0].0,10,1,&d).is_err());
+  assert!(validate_leaf(root.0,7).is_err());
+  // Same production gate used by NativeMenu::invoke: no stale-HMENU prerequisite.
+  assert!(admit_projected_selection(&receipt,1,10,6,||validate_leaf(root.0,7)).is_ok());
+  assert!(admit_projected_selection(&receipt,1,10,6,||validate_leaf(root.0,7)).is_err());
+  let events=log.lock().unwrap();assert!(events.contains(&(3,WM_INITMENUPOPUP,child.0 as usize,1)));
+  assert!(events.contains(&(2,WM_INITMENUPOPUP,grandchild.0 as usize,1)));
+  let uninit=events.iter().filter(|e|e.1==WM_UNINITMENUPOPUP).map(|e|e.2).collect::<Vec<_>>();
+  assert_eq!(uninit,vec![grandchild.0 as usize,child.0 as usize]);assert!(!invoked.load(Ordering::Acquire));
+ }
+}
+
+#[cfg(test)]mod p97_receipt_tests{
+ use super::*;
+ #[test]fn p97_projected_receipt_exact_scope_and_once_only(){
+  for (token,allocation,offset) in [(2,10,6),(1,11,6),(1,10,7),(1,6,6)]{
+   let receipt=std::cell::Cell::new(ProjectedSelectionState::Selected(ProjectedSelection{token:1,offset:6,allocated:10,live_node:None}));
+   assert!(admit_projected_selection(&receipt,token,allocation,offset,||panic!("receipt must not use stale menu")).is_err());
+   assert_eq!(receipt.get(),ProjectedSelectionState::Consumed);
+  }
+  let receipt=std::cell::Cell::new(ProjectedSelectionState::Selected(ProjectedSelection{token:1,offset:6,allocated:10,live_node:None}));
+  assert!(admit_projected_selection(&receipt,1,10,6,||panic!("dynamic menu already removed")).is_ok());
+  assert_eq!(receipt.get(),ProjectedSelectionState::Consumed);
+ }
+}

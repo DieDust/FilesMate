@@ -1,0 +1,447 @@
+//! Metrics and common content rendering derived from the shared theme.
+use crate::ui_catalog::{Glyph, Presentation};
+mod typography;
+mod popup_animation;
+pub use popup_animation::PopupAnimation;
+mod content_metrics;
+use content_metrics::ContentMetrics;
+pub use typography::Typography;
+pub mod control_state;
+use fm_contracts::{ThemeSnapshot, Skin};
+use gpui::{prelude::*, *};
+/// Geometry of FilesMate-owned rectangular surfaces, in logical pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CornerRadii {
+    pub surface: f32,
+    pub control: f32,
+    pub row: f32,
+}
+
+impl CornerRadii {
+    pub fn new(theme: &ThemeSnapshot) -> Self {
+        let control = theme.radius.max(0.);
+        Self {
+            surface: if control > 0. { control + 2. } else { 0. },
+            control,
+            row: control * 0.65,
+        }
+    }
+}
+
+/// The inset stroke or fill shares the center of its outer corner arc.
+pub(crate) fn inset_radius(outer: f32, inset: f32) -> f32 {
+    (outer - inset.max(0.)).max(0.)
+}
+
+/// Radius roles for the independent PDF window and its attached controls.
+#[derive(Clone, Copy)]
+pub(crate) struct PdfChromeRadii { pub frame:f32, pub control:f32 }
+impl PdfChromeRadii {
+    pub fn new(theme:&ThemeSnapshot)->Self {
+        let frame=theme.radius.clamp(0.,8.);
+        Self{frame,control:inset_radius(frame, 2.)}
+    }
+}
+/// Applying an unchanged Windows composition policy is a native window mutation, not paint.
+/// Keep this cache with the rendering window/element rather than in process-global state:
+/// first appearance, a recreated window, and opacity changes still reach the platform.
+pub(crate) fn sync_window_composition(w: &mut Window, cx: &mut App, transparent: bool) {
+    sync_window_material(w, cx, if transparent { WindowBackgroundAppearance::Transparent }
+        else { WindowBackgroundAppearance::Opaque });
+}
+
+pub(crate) fn sync_window_material(w: &mut Window, cx: &mut App, material: WindowBackgroundAppearance) {
+    let applied = w.use_keyed_state("filesmate-native-composition", cx,
+        |_, _| std::cell::Cell::new(None::<WindowBackgroundAppearance>));
+    if applied.read(cx).replace(Some(material)) != Some(material) {
+        w.set_background_appearance(material);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub control_height: f32,
+    pub title_height: f32,
+    pub tab_height: f32,
+    pub toolbar_height: f32,
+    pub input_height: f32,
+    pub quick_query_size: f32,
+    pub quick_query_height: f32,
+    pub quick_result_height: f32,
+    pub quick_name_size: f32,
+    pub quick_details_size: f32,
+    pub quick_icon_size: f32,
+    pub quick_glyph_slot: f32,
+    pub sidebar_width: f32,
+    pub sidebar_compact_width: f32,
+    pub sidebar_item_height: f32,
+    pub control_radius: f32,
+    pub row_radius: f32,
+    pub address_radius: f32,
+    pub card_radius: f32,
+    pub gap: f32,
+    pub menu_height: f32,
+    pub settings_nav_width: f32,
+    pub settings_compact_nav_width: f32,
+    pub settings_content_padding: f32,
+    pub settings_row_padding_x: f32,
+    pub settings_row_padding_y: f32,
+    pub settings_title_size: f32,
+    pub settings_description_size: f32,
+    pub settings_heading_size: f32,
+    pub glyph_slot: f32,
+    pub details_icon_size: f32,
+    pub name_cell_padding: f32,
+    pub command_icon_size: f32,
+    pub badge_radius: f32,
+}
+impl Metrics {
+    pub fn new(t: &ThemeSnapshot) -> Self {
+        let radii = CornerRadii::new(t);
+        let content = ContentMetrics::new(t);
+        let control_height = content.control_height;
+        let quick_query_size = (content.name_size + 5.).max(20.);
+        Self {
+            control_height,
+            title_height: (control_height + 8.).max(48.),
+            tab_height: (control_height + 6.).max(38.),
+            toolbar_height: (control_height + 8.).max(44.),
+            input_height: content.input_height,
+            // Quick gives the editor primacy while keeping the configured font and list sizing.
+            quick_query_size,
+            quick_query_height: content.input_height.max((quick_query_size * 1.3).ceil() + 10.),
+            quick_name_size: content.name_size.max(16.),
+            quick_details_size: content.details_size.max(13.),
+            quick_icon_size: 24.,
+            quick_glyph_slot: 32.,
+            quick_result_height: content.quick_result_height,
+            sidebar_width: 220.,
+            sidebar_compact_width: 52.,
+            sidebar_item_height: (control_height + 2.).max(34.),
+            control_radius: radii.control,
+            row_radius: radii.row,
+            address_radius: radii.control,
+            card_radius: radii.surface,
+            gap: t.gap,
+            menu_height: control_height.max(32.),
+            settings_nav_width: 240.,
+            settings_compact_nav_width: 52.,
+            settings_content_padding: t.gap * 4.,
+            settings_row_padding_x: t.gap * 2.25,
+            settings_row_padding_y: t.gap * 1.75,
+            settings_title_size: Typography::BODY,
+            settings_description_size: Typography::HELP,
+            settings_heading_size: Typography::PAGE,
+            glyph_slot: 24.,
+            details_icon_size: 20.,
+            name_cell_padding: t.gap * 0.5,
+            command_icon_size: 16.,
+            badge_radius: 17.,
+        }
+    }
+}
+pub fn font(t: &ThemeSnapshot) -> Font {
+    Font { family: t.font.clone().into(), features: FontFeatures::default(),
+        fallbacks: Some(FontFallbacks::from_fonts(t.fallbacks.clone())),
+        weight: FontWeight(t.font_weight as f32), style: FontStyle::Normal }
+}
+pub fn glyph(icon: Glyph, size: f32, ink: u32) -> Div {
+    glyph_inherited(icon, size).text_color(rgb(ink))
+}
+/// The parent control supplies its enabled, disabled and hover foreground.
+pub fn glyph_inherited(icon: Glyph, size: f32) -> Div {
+    div()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon.text())
+}
+pub fn command_content(p: &Presentation, show_label: bool, t: &ThemeSnapshot) -> Div {
+    let mut d = div().flex().items_center().gap(px(t.gap * 0.5)).min_w_0();
+    if let Some(icon) = p.spec.icon {
+        d = d.child(glyph(
+            icon,
+            16.,
+            if p.state.enabled { t.text } else { t.disabled },
+        ));
+    }
+    if show_label || p.spec.icon.is_none() {
+        d = d.child(p.spec.label);
+    }
+    d
+}
+pub struct Hint {
+    pub text: String,
+    pub theme: ThemeSnapshot,
+}
+impl Render for Hint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        div()
+            .max_w(px(360.))
+            .p(px(t.gap))
+            .rounded(px(Metrics::new(t).card_radius))
+            .bg(crate::ui_style::surface(&t, t.panel))
+            .border_1()
+            .border_color(rgb(t.border))
+            .font(font(t))
+            .text_size(px(t.details_font_size))
+            .text_color(rgb(t.text))
+            .child(self.text.clone())
+    }
+}
+
+pub fn checkbox(checked: bool, t: &ThemeSnapshot) -> Div {
+    div()
+        .w(px(16.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px((Metrics::new(t).control_radius / 3.).min(4.)))
+        .border_1()
+        .border_color(rgb(if checked { t.accent } else { t.muted }))
+        .bg(rgb(if checked { t.accent } else { t.panel }))
+        .when(checked, |d| d.child(glyph(Glyph::Check, 12., t.on_accent)))
+}
+
+/// Shared presentation surfaces from archived SkinPalette and actual reference samples.
+/// Keep component-specific light/dark fills here; components never own a second palette.
+#[derive(Clone, Copy)]
+pub enum SurfaceRole { SettingsControl, SettingsControlBorder, TypographyPreview,
+    Sidebar, ControlHover, QuickCanvas, QuickResult, QuickSelected, Floating,
+    FileStripe, FileHover, FileSelected, FileSelectedHover, FileHoverBorder }
+pub fn ink(t: &ThemeSnapshot, role: SurfaceRole) -> u32 {
+    use SurfaceRole::*;
+    if t.custom_colors || t.skin == Skin::Light {
+        return match role {
+            Sidebar => t.sidebar,
+            SettingsControl | TypographyPreview | Floating => t.raised,
+            SettingsControlBorder | FileHoverBorder => t.border,
+            QuickCanvas => t.canvas,
+            QuickResult => t.panel,
+            QuickSelected | FileSelected => t.selected,
+            ControlHover | FileHover => t.hover,
+            FileSelectedHover => control_state::selected_hover_rgb(t.text, t.selected),
+            FileStripe => blend(t.muted, t.panel, 0.045),
+        };
+    }
+    match (role, t.skin) {
+        (Sidebar, _) => t.sidebar,
+        (SettingsControl, Skin::Light) => 0xf6f4ee,
+        (SettingsControl, Skin::Dark) => 0x323232,
+        (SettingsControl, Skin::Forest) => t.raised,
+        (SettingsControlBorder, Skin::Light) => 0xdee1df,
+        (SettingsControlBorder, _) => t.border,
+        (TypographyPreview, Skin::Light) => 0xf4f7f6,
+        (TypographyPreview, _) => t.raised,
+        (QuickCanvas | Floating, Skin::Light) => 0xfaf9f5,
+        (QuickCanvas, Skin::Dark) => t.canvas,
+        (Floating, Skin::Dark) => 0x2c2c2c,
+        (QuickCanvas | Floating, Skin::Forest) => t.canvas,
+        (QuickResult, _) => t.panel,
+        (QuickSelected, Skin::Light) => 0xe8ebe6,
+        (QuickSelected, Skin::Dark) => 0x3a3c40,
+        (QuickSelected, Skin::Forest) => t.selected,
+        (FileStripe, _) => blend(t.muted, t.panel, 0.045),
+        (FileHover, _) => blend(t.text,t.panel,if t.skin==Skin::Light {20./255.} else {24./255.}),
+        (FileSelected, _) => blend(t.accent,t.panel,if t.skin==Skin::Light {53./255.} else {61./255.}),
+        (FileSelectedHover, _) => blend(t.accent,t.panel,if t.skin==Skin::Light {67./255.} else {72./255.}),
+        (FileHoverBorder, _) => blend(t.text,t.panel,if t.skin==Skin::Light {59./255.} else {66./255.}),
+        (ControlHover, _) => blend(t.text, t.panel, control_state::CONTROL_HOVER_ALPHA),
+    }
+}
+pub(crate) fn blend(ink: u32, base: u32, alpha: f32) -> u32 {
+    let mut value=0;
+    for shift in [0,8,16] {
+        let a=((ink>>shift)&255) as f32;
+        let b=((base>>shift)&255) as f32;
+        value |= ((a*alpha+b*(1.-alpha)).round() as u32)<<shift;
+    }
+    value
+}
+// Approved main-window type families; retain the established dark palette.
+pub fn type_badge_colors(t:&ThemeSnapshot,name:&str,directory:bool)->(u32,u32) {
+    type_badge_palette(t, name, directory, false)
+}
+pub(crate) fn type_badge_palette(t:&ThemeSnapshot,name:&str,directory:bool,explorer_list:bool)->(u32,u32) {
+    let ext=std::path::Path::new(name).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase();
+    let tone=if directory {3} else {match ext.as_str() {
+        "doc"|"docx"|"odt"|"rtf"=>1,
+        "xls"|"xlsx"|"ods"|"csv"|"exe"|"com"=>2,
+        "zip"|"7z"|"rar"|"tar"|"gz"|"js"|"ts"|"cs"|"cpp"|"py"|"html"|"css"|"json"|"xml"=>3,
+        "png"|"jpg"|"jpeg"|"gif"|"webp"|"heic"|"svg"|"psd"|"mp4"|"mkv"|"mov"|"webm"=>4,
+        "pdf"|"ppt"|"pptx"|"mp3"|"wav"|"flac"|"m4a"|"ogg"=>5,
+        _=>0,
+    }};
+    let colors=if t.skin==Skin::Light {[(0xeff0ee,0x89939d),(0xcde5fd,0x006fff),(0xe2f3eb,0x008566),(0xfdefe2,0xa85d17),(0xe9e5fd,0x7800ff),(0xfde6e7,0xff151b)]}else{[(0x383838,0xcfcfcf),(0x303f4b,0xafcbe2),(0x30453b,0xadd4bd),(0x463f30,0xe4ca93),(0x3e374a,0xd0bfe5),(0x48373a,0xe0b6bc)]};
+    let (fill, ink) = colors[tone];
+    if explorer_list && tone == 0 && t.skin == Skin::Light { (fill, t.muted) } else { (fill, ink) }
+}
+pub fn role_surface(t: &ThemeSnapshot, role: SurfaceRole) -> Hsla { surface(t, ink(t,role)) }
+
+/// Search owners supply verified match spans; every result renderer shares these colors.
+pub fn search_highlight(t: &ThemeSnapshot) -> HighlightStyle {
+    HighlightStyle { color: Some(rgb(t.search_hit_text).into()),
+        background_color: Some(rgb(t.search_hit).into()), ..Default::default() }
+}
+
+/// The selected tab and the L-shaped browser frame are adjacent regions painted
+/// once over the same canvas. Keep the custom sidebar hue, not an opaque white fallback.
+pub(crate) fn browser_frame(t: &ThemeSnapshot) -> Hsla {
+    surface(t, blend(t.sidebar, t.panel, 0.35))
+}
+
+pub fn surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
+    let mut color: Hsla = rgb(ink).into();
+    color.a = t.background_alpha.clamp(0., 1.);
+    color
+}
+
+pub(crate) fn floating_material(t: &ThemeSnapshot) -> Background {
+    let top = blend(t.sidebar, t.raised, 0.16);
+    let bottom = blend(t.panel, t.raised, 0.46);
+    linear_gradient(160., linear_color_stop(surface(t, top), 0.),
+        linear_color_stop(surface(t, bottom), 1.))
+}
+/// Direction-aware menu paint only; the owner keeps its opening ID across native
+/// publications. Reduced motion skips both translation and opacity completely.
+pub fn appear_menu<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>, body: E, t: &ThemeSnapshot, above_anchor: bool,
+) -> AnyElement {
+    if t.reduce_motion || t.animation_ms == 0 { return body.into_any_element(); }
+    body.with_animation(id, Animation::new(std::time::Duration::from_millis(u64::from(t.animation_ms.min(120)))),
+        move |element, progress| {
+            let (alpha, offset)=popup_animation::entry_sample(progress, above_anchor);
+            element.opacity(alpha).top(px(offset))
+        }).into_any_element()
+}
+
+pub fn appear<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    body: E,
+    t: &ThemeSnapshot,
+) -> AnyElement {
+    if t.reduce_motion || t.animation_ms == 0 {
+        return body.into_any_element();
+    }
+    body.with_animation(
+        id,
+        Animation::new(motion_duration(t, MotionRole::Popup)),
+        |element, progress| element.opacity(progress),
+    )
+    .into_any_element()
+}
+
+/// Shared card selection visuals. The caller retains radio/checkbox semantics and routes.
+/// Action menu items use their ordinary command surface instead of this component.
+#[derive(Clone, Copy, Debug)]
+pub struct ChoiceCardState { pub selected: bool, pub enabled: bool }
+/// State overlays tint the existing surface instead of repainting a pale opaque panel.
+pub fn choice_tint(t: &ThemeSnapshot, selected: bool) -> Hsla {
+    if t.custom_colors || t.skin == Skin::Light { return surface(t, if selected { t.selected } else { t.hover }); }
+    let mut color: Hsla = rgb(t.accent).into();
+    color.a = if selected { control_state::selected_alpha(t.skin == Skin::Light, t.background_alpha) }
+        else { control_state::CHOICE_IDLE_HOVER_ALPHA * t.background_alpha.clamp(0., 1.) };
+    color
+}
+/// Group children add only the residual needed to reach the same final tint as a single card.
+fn choice_hover_tint(t: &ThemeSnapshot, selected: bool, grouped: bool) -> Hsla {
+    if t.custom_colors { return surface(t, if selected { blend(t.hover, t.selected, 0.5) } else { t.hover }); }
+    if !selected { return choice_tint(t, false); }
+    let mut tint = choice_tint(t, true);
+    let target = control_state::hovered_selected_alpha(tint.a);
+    tint.a = if grouped { control_state::overlay_alpha(tint.a, target) } else { target };
+    tint
+}
+/// Ordinary commands keep a committed toggle surface while hovering.
+pub fn command_hover_surface(t: &ThemeSnapshot, selected: bool) -> Hsla {
+    if selected { surface(t, t.selected) } else { role_surface(t, SurfaceRole::ControlHover) }
+}
+pub fn sidebar_row<E: Styled>(body: E, t: &ThemeSnapshot) -> E {
+    let m = Metrics::new(t);
+    body.w_full().min_w_0().h(px(m.sidebar_item_height)).px(px(m.gap))
+        .flex().items_center().gap(px(m.gap * 0.5)).rounded(px(m.row_radius))
+        .font(font(t)).text_size(px(t.font_size))
+}
+pub fn sidebar_content(icon: impl IntoElement, label: Option<String>, t: &ThemeSnapshot) -> Div {
+    let m = Metrics::new(t);
+    let compact = label.is_none();
+    div().w_full().min_w_0().flex().items_center().gap(px(m.gap * 0.5))
+        .when(compact, |d| d.justify_center())
+        .child(div().w(px(m.glyph_slot)).flex_shrink_0().flex().items_center().justify_center().child(icon))
+        .when_some(label, |d, label| d.child(div().min_w_0().truncate().child(label)))
+}
+pub fn sidebar_command_content(p: &Presentation, label: &str, show_label: bool, t: &ThemeSnapshot) -> Div {
+    let m = Metrics::new(t);
+    let icon = p.spec.icon.map(|icon| glyph(icon, m.command_icon_size,
+        if p.state.enabled { t.text } else { t.disabled }));
+    sidebar_content(div().children(icon), show_label.then(|| label.to_owned()), t)
+}
+/// Opaque empty outline after content paint; no new layout, hitbox or shadow.
+pub fn paint_control_focus(bounds: Bounds<Pixels>, t: &ThemeSnapshot, input: bool, on_accent: bool, w: &mut Window) {
+    let Some(rect) = control_state::focus_rect([f32::from(bounds.left()), f32::from(bounds.top()),
+        f32::from(bounds.size.width), f32::from(bounds.size.height)]) else { return; };
+    let m = Metrics::new(t);
+    let outer = if input { m.address_radius } else { m.control_radius };
+    let radius = inset_radius(outer, rect[0] - f32::from(bounds.left()));
+    w.paint_quad(outline(Bounds::new(point(px(rect[0]), px(rect[1])), size(px(rect[2]), px(rect[3]))),
+        rgb(if on_accent && !t.custom_colors { t.on_accent } else { t.focus }), BorderStyle::default()).border_widths(px(control_state::FOCUS_WIDTH)).corner_radii(px(radius)));
+}
+/// A preview segment keeps keyboard focus below the capsule, not around selection.
+pub fn paint_segment_focus(bounds: Bounds<Pixels>, t: &ThemeSnapshot, w: &mut Window) {
+    let Some(r)=control_state::segment_focus_rect([f32::from(bounds.left()),f32::from(bounds.top()),
+        f32::from(bounds.size.width),f32::from(bounds.size.height)]) else {return;};
+    w.paint_quad(fill(Bounds::new(point(px(r[0]),px(r[1])),size(px(r[2]),px(r[3]))),rgb(t.focus)).corner_radii(px(0.75)));
+}
+/// Keyboard focus shares the selected choice surface's edge and radius.
+pub fn paint_choice_focus(bounds: Bounds<Pixels>, t: &ThemeSnapshot, w: &mut Window) {
+    let width=(f32::from(bounds.size.width)-1.).max(0.);
+    let height=(f32::from(bounds.size.height)-1.).max(0.);
+    if width<=0. || height<=0. { return; }
+    let rect=Bounds::new(point(bounds.left()+px(0.5),bounds.top()+px(0.5)),size(px(width),px(height)));
+    w.paint_quad(outline(rect,rgb(t.focus),BorderStyle::default())
+        .border_widths(px(1.)).corner_radii(px(inset_radius(CornerRadii::new(t).control, 0.5))));
+}
+/// The compact group-row focus remains visible without crossing its label/icon.
+pub fn paint_sidebar_row_focus(bounds:Bounds<Pixels>,t:&ThemeSnapshot,w:&mut Window) {
+    let Some(rect)=control_state::sidebar_focus_rect([f32::from(bounds.left()),f32::from(bounds.top()),
+        f32::from(bounds.size.width),f32::from(bounds.size.height)]) else {return;};
+    w.paint_quad(outline(Bounds::new(point(px(rect[0]),px(rect[1])),size(px(rect[2]),px(rect[3]))),
+        rgb(t.focus),BorderStyle::default()).border_widths(px(1.5)).corner_radii(px(
+            inset_radius(CornerRadii::new(t).row, rect[0] - f32::from(bounds.left()))
+        )));
+}
+pub fn choice_shadow(t: &ThemeSnapshot) -> BoxShadow {
+    BoxShadow { color: hsla(0.,0.,0.,if t.skin == Skin::Light { 0.06 } else { 0.16 }),
+        offset: point(px(0.),px(1.)), blur_radius:px(4.),spread_radius:px(0.) }
+}
+#[derive(Clone, Copy)]
+pub enum MotionRole { Popup, Selection, Segment }
+pub fn motion_duration(t:&ThemeSnapshot, role:MotionRole)->std::time::Duration {
+    if t.reduce_motion || t.animation_ms == 0 { return std::time::Duration::ZERO; }
+    match role {
+        MotionRole::Popup=>std::time::Duration::from_millis(t.animation_ms as u64),
+        MotionRole::Selection=>std::time::Duration::from_millis((t.animation_ms as u64 + 30).clamp(100,180)),
+        MotionRole::Segment=>choice_motion::segment_duration(t.animation_ms,t.reduce_motion),
+    }
+}
+fn choice_base(t: &ThemeSnapshot, state: ChoiceCardState, grouped: bool) -> Div {
+    let m = Metrics::new(t);
+    div().min_w_0().border_1().rounded(px(m.control_radius))
+        .border_color(if grouped && state.selected { transparent_black() } else { rgb(if state.selected && state.enabled { t.accent } else { t.border }).into() })
+        .bg(if state.selected && !grouped { choice_tint(t,true) } else { transparent_black() })
+        .text_color(rgb(if state.enabled { t.text } else { t.disabled }))
+        .when(state.selected && state.enabled && !grouped, |d| d.shadow(vec![choice_shadow(t)]))
+        .when(state.enabled, |d| d.cursor_pointer()
+            .hover(|d| d.bg(choice_hover_tint(t, state.selected, grouped))))
+}
+pub fn choice_card(t: &ThemeSnapshot, state: ChoiceCardState) -> Div { choice_base(t,state,false) }
+pub fn choice_group_card(t: &ThemeSnapshot, state: ChoiceCardState) -> Div { choice_base(t,state,true) }
+mod choice_motion;
+mod choice;
+pub use choice::ChoiceGroup;

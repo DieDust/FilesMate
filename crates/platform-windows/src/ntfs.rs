@@ -1,0 +1,719 @@
+//! Read-only NTFS metadata adapter. No privilege, journal creation or service APIs.
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
+pub const BUFFER_BYTES: usize = 256 * 1024;
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Volume {
+    pub mount: PathBuf,
+    pub guid: String,
+    pub serial: u64,
+    pub filesystem: String,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Journal {
+    pub id: u64,
+    pub first: i64,
+    pub next: i64,
+    pub lowest_valid: i64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub file: u64,
+    pub parent: u64,
+    pub usn: i64,
+    pub timestamp: i64,
+    pub reason: u32,
+    pub attributes: u32,
+    pub name: OsString,
+}
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub next: u64,
+    pub records: Vec<Record>,
+}
+
+/// The ordinary-user journal returns identities and change reasons with names removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdChange {
+    pub file: u64,
+    pub parent: u64,
+    pub usn: i64,
+    pub reason: u32,
+    pub attributes: u32,
+}
+
+#[derive(Debug)]
+pub struct IdBatch {
+    pub next: i64,
+    pub records: Vec<IdChange>,
+}
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn u16_at(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
+}
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+fn i64_at(b: &[u8], i: usize) -> i64 {
+    u64_at(b, i) as i64
+}
+pub fn parse_batch(bytes: &[u8]) -> io::Result<Batch> {
+    if bytes.len() < 8 || bytes.len() > BUFFER_BYTES {
+        return Err(invalid("NTFS response buffer outside budget"));
+    }
+    let mut offset = 8;
+    let mut records = Vec::new();
+    while offset < bytes.len() {
+        if bytes.len() - offset < 8 {
+            return Err(invalid("truncated USN header"));
+        }
+        let length = u32_at(bytes, offset) as usize;
+        if length < 60 || length % 8 != 0 || length > bytes.len() - offset {
+            return Err(invalid("invalid USN record length"));
+        }
+        let b = &bytes[offset..offset + length];
+        let (file, parent, usn, time, reason, attrs, nlen, noff) = match u16_at(b, 4) {
+            2 => (
+                u64_at(b, 8),
+                u64_at(b, 16),
+                i64_at(b, 24),
+                i64_at(b, 32),
+                u32_at(b, 40),
+                u32_at(b, 52),
+                u16_at(b, 56) as usize,
+                u16_at(b, 58) as usize,
+            ),
+            3 if length >= 76 && u64_at(b, 16) == 0 && u64_at(b, 32) == 0 => (
+                u64_at(b, 8),
+                u64_at(b, 24),
+                i64_at(b, 40),
+                i64_at(b, 48),
+                u32_at(b, 56),
+                u32_at(b, 68),
+                u16_at(b, 72) as usize,
+                u16_at(b, 74) as usize,
+            ),
+            _ => {
+                return Err(invalid(
+                    "unsupported USN major version or 128-bit identity; enumeration required",
+                ));
+            }
+        };
+        let minimum = if u16_at(b, 4) == 2 { 60 } else { 76 };
+        if nlen == 0 || nlen % 2 != 0 || noff < minimum || noff > length || nlen > length - noff {
+            return Err(invalid("invalid USN filename bounds"));
+        }
+        let name = b[noff..noff + nlen]
+            .chunks_exact(2)
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .collect::<Vec<_>>();
+        if name.iter().any(|u| matches!(*u, 0 | 47 | 92 | 58)) {
+            return Err(invalid("USN name is not a path component"));
+        }
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&name)
+        };
+        #[cfg(not(windows))]
+        let name = OsString::from(String::from_utf16_lossy(&name));
+        if records.len() >= 4096 {
+            return Err(invalid("USN batch record count exceeded; no truncation"));
+        }
+        records.push(Record {
+            file,
+            parent,
+            usn,
+            timestamp: time,
+            reason,
+            attributes: attrs,
+            name,
+        });
+        offset += length;
+    }
+    Ok(Batch {
+        next: u64_at(bytes, 0),
+        records,
+    })
+}
+
+fn parse_id_batch(bytes: &[u8]) -> io::Result<IdBatch> {
+    if !(8..=BUFFER_BYTES).contains(&bytes.len()) {
+        return Err(invalid("Invalid NTFS identity journal page length"));
+    }
+    let next = i64_at(bytes, 0);
+    let mut records = Vec::new();
+    let mut remaining = &bytes[8..];
+    while !remaining.is_empty() {
+        if remaining.len() < 8 {
+            return Err(invalid("Truncated NTFS identity journal record"));
+        }
+        let length = u32_at(remaining, 0) as usize;
+        if length < 60 || length % 8 != 0 || length > remaining.len() {
+            return Err(invalid("Invalid NTFS identity record length"));
+        }
+        let row = &remaining[..length];
+        let (file, parent, usn, reason, attributes, name_length) = match u16_at(row, 4) {
+            2 => (8, 16, 24, 40, 52, 56),
+            3 if length >= 76 && u64_at(row, 16) == 0 && u64_at(row, 32) == 0 => {
+                (8, 24, 40, 56, 68, 72)
+            }
+            _ => return Err(invalid("Unsupported NTFS identity journal record")),
+        };
+        if u16_at(row, name_length) != 0 || records.len() >= 4096 {
+            return Err(invalid("Unexpected NTFS identity journal payload"));
+        }
+        records.push(IdChange {
+            file: u64_at(row, file),
+            parent: u64_at(row, parent),
+            usn: i64_at(row, usn),
+            reason: u32_at(row, reason),
+            attributes: u32_at(row, attributes),
+        });
+        remaining = &remaining[length..];
+    }
+    Ok(IdBatch { next, records })
+}
+
+pub fn parse_journal(b: &[u8]) -> io::Result<Journal> {
+    if b.len() < 56 || b.len() > BUFFER_BYTES {
+        return Err(invalid("invalid USN journal response"));
+    }
+    let j = Journal {
+        id: u64_at(b, 0),
+        first: i64_at(b, 8),
+        next: i64_at(b, 16),
+        lowest_valid: i64_at(b, 24),
+    };
+    if j.first < 0 || j.next < j.first || j.lowest_valid < 0 || j.lowest_valid > j.next {
+        return Err(invalid("invalid USN journal range"));
+    }
+    Ok(j)
+}
+#[cfg(windows)]
+#[path = "ntfs_layout.rs"]
+mod file_layout;
+#[cfg(windows)]
+pub use file_layout::LayoutName;
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use std::{
+        fs::{File, OpenOptions},
+        os::windows::{
+            ffi::OsStrExt,
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        path::Component,
+    };
+    use windows::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, HANDLE},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, OpenFileById, VOLUME_NAME_NONE,
+        },
+    };
+
+    const QUERY_USN_JOURNAL: u32 = 0x900f4;
+    const READ_UNPRIVILEGED_USN_JOURNAL: u32 = 0x903ab;
+    const QUERY_FILE_LAYOUT: u32 = 0x90277;
+
+    #[repr(align(8))]
+    struct ReadJournalInput([u8; 48]);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, length: u32) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, length: u32)
+        -> i32;
+        fn GetVolumeInformationW(
+            mount: *const u16,
+            name: *mut u16,
+            name_length: u32,
+            serial: *mut u32,
+            maximum: *mut u32,
+            flags: *mut u32,
+            filesystem: *mut u16,
+            filesystem_length: u32,
+        ) -> i32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn DeviceIoControl(
+            handle: *mut std::ffi::c_void,
+            code: u32,
+            input: *const u8,
+            input_length: u32,
+            output: *mut u8,
+            output_length: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    fn path16(b: &[u16]) -> PathBuf {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(OsString::from_wide(
+            &b[..b.iter().position(|x| *x == 0).unwrap_or(b.len())],
+        ))
+    }
+    pub fn volume(path: &Path) -> io::Result<Volume> {
+        let mut mount = vec![0u16; 32768];
+        let path = wide(path);
+        if unsafe { GetVolumePathNameW(path.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { GetDriveTypeW(mount.as_ptr()) } == 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "network volume uses enumeration",
+            ));
+        }
+        let mut guid = vec![0u16; 128];
+        let mut fs = vec![0u16; 64];
+        let (mut serial, mut maximum, mut flags) = (0, 0, 0);
+        if unsafe {
+            GetVolumeInformationW(
+                mount.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut serial,
+                &mut maximum,
+                &mut flags,
+                fs.as_mut_ptr(),
+                fs.len() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(mount.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Volume {
+            mount: path16(&mount),
+            guid: path16(&guid).to_string_lossy().into_owned(),
+            serial: serial as u64,
+            filesystem: path16(&fs).to_string_lossy().into_owned(),
+        })
+    }
+    pub struct Reader {
+        pub volume: Volume,
+        file: File,
+    }
+    impl Reader {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            let volume = volume(path)?;
+            if volume.filesystem.to_uppercase() != "NTFS" {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "non-NTFS volume uses enumeration",
+                ));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .access_mode(0x80000000)
+                .share_mode(7)
+                .open(volume.guid.trim_end_matches('\\'))?;
+            Ok(Self { volume, file })
+        }
+        fn control(&self, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
+            let mut out = vec![0; BUFFER_BYTES];
+            let size = control(&self.file, code, input, &mut out)?.len();
+            out.truncate(size);
+            Ok(out)
+        }
+        pub fn journal(&self) -> io::Result<Journal> {
+            query_journal(&self.file)
+        }
+        pub fn file_layout(&self, include: impl Fn(u32) -> bool,
+            mut page: impl FnMut() -> io::Result<()>, mut visit: impl FnMut(LayoutName) -> io::Result<()>) -> io::Result<()>
+        {
+            const RESTART: u8 = 1;
+            const INCLUDE_NAMES: u8 = 2;
+            const HANDLE_EOF: i32 = 38;
+            const NO_MORE_FILES: i32 = 18;
+            const MORE_DATA: i32 = 234;
+            // QUERY_FILE_LAYOUT_INPUT with no filters. NTFS advances the cursor
+            // on this handle, and the next pass explicitly restarts it.
+            let mut input = ReadJournalInput([0; 48]);
+            input.0[4] = RESTART | INCLUDE_NAMES;
+            let mut output = vec![0u8; 1024 * 1024];
+            loop {
+                page()?;
+                let mut size = 0;
+                let ok = unsafe { DeviceIoControl(self.file.as_raw_handle(), QUERY_FILE_LAYOUT,
+                    input.0.as_ptr(), 32, output.as_mut_ptr(), output.len() as u32, &mut size, std::ptr::null_mut()) };
+                input.0[4] = INCLUDE_NAMES;
+                let more = if ok == 0 {
+                    let error = io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(HANDLE_EOF | NO_MORE_FILES) => return Ok(()),
+                        Some(MORE_DATA) if size >= 16 => true,
+                        _ => return Err(error),
+                    }
+                } else { false };
+                if size == 0 { return Ok(()); }
+                let bytes = output.get(..size as usize).ok_or_else(|| invalid("NTFS file layout exceeds its buffer"))?;
+                if file_layout::decode_page(bytes, &include, &mut visit)? == 0 {
+                    return if more { Err(invalid("NTFS file layout stopped before end of volume")) } else { Ok(()) };
+                }
+            }
+        }
+        pub fn enumerate(&self, start: u64, high: i64) -> io::Result<Option<Batch>> {
+            let mut input = Vec::with_capacity(24);
+            input.extend(start.to_le_bytes());
+            input.extend(0i64.to_le_bytes());
+            input.extend(high.to_le_bytes());
+            match self.control(0x900b3, &input) {
+                Ok(b) => {
+                    let batch = parse_batch(&b)?;
+                    if !batch.records.is_empty() && batch.next <= start {
+                        return Err(invalid("MFT cursor did not advance"));
+                    }
+                    Ok(Some(batch))
+                }
+                Err(e) if e.raw_os_error() == Some(38) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn changes(&self, start: i64, journal: u64) -> io::Result<Batch> {
+            if start < 0 {
+                return Err(invalid("negative journal cursor"));
+            }
+            let mut input = Vec::with_capacity(40);
+            input.extend(start.to_le_bytes());
+            input.extend(u32::MAX.to_le_bytes());
+            input.extend(0u32.to_le_bytes());
+            input.extend(0u64.to_le_bytes());
+            input.extend(0u64.to_le_bytes());
+            input.extend(journal.to_le_bytes());
+            let batch = parse_batch(&self.control(0x900bb, &input)?)?;
+            if batch.next > i64::MAX as u64 || (batch.next as i64) < start {
+                return Err(invalid("journal cursor rolled back"));
+            }
+            Ok(batch)
+        }
+    }
+
+    /// Read change hints through an ordinary directory handle. The handle never
+    /// opens the block device or requests volume read privileges.
+    pub struct UnprivilegedJournal {
+        pub volume: Volume,
+        pub directory: fm_contracts::FileId,
+        file: File,
+        output: Vec<u8>,
+    }
+
+    impl UnprivilegedJournal {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            let volume = volume(path)?;
+            if !volume.filesystem.eq_ignore_ascii_case("NTFS") {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "NTFS required"));
+            }
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode(7)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(path)?;
+            let directory = crate::identity(&file)?;
+            if !file.metadata()?.is_dir() || directory.volume != volume.serial {
+                return Err(invalid("NTFS journal directory identity changed"));
+            }
+            Ok(Self {
+                volume,
+                directory,
+                file,
+                output: Vec::new(),
+            })
+        }
+
+        pub fn journal(&self) -> io::Result<Journal> {
+            query_journal(&self.file)
+        }
+
+        pub fn journal_with_capacity(&self) -> io::Result<(Journal, u64)> {
+            query_journal_with_capacity(&self.file)
+        }
+
+        pub fn changes(&mut self, start: i64, journal: u64, reason: u32) -> io::Result<IdBatch> {
+            if start < 0 || journal == 0 || reason == 0 {
+                return Err(invalid("Invalid NTFS journal query"));
+            }
+            // READ_USN_JOURNAL_DATA_V1. Request named-record versions so the
+            // journal returns their redacted identities even with range tracking.
+            let mut input = ReadJournalInput([0; 48]);
+            input.0[0..8].copy_from_slice(&start.to_le_bytes());
+            input.0[8..12].copy_from_slice(&reason.to_le_bytes());
+            input.0[32..40].copy_from_slice(&journal.to_le_bytes());
+            input.0[40..42].copy_from_slice(&2u16.to_le_bytes());
+            input.0[42..44].copy_from_slice(&3u16.to_le_bytes());
+            if self.output.is_empty() {
+                self.output.resize(BUFFER_BYTES, 0);
+            }
+            let bytes = control(
+                &self.file,
+                READ_UNPRIVILEGED_USN_JOURNAL,
+                &input.0,
+                &mut self.output,
+            )?;
+            parse_id_batch(bytes)
+        }
+
+        pub fn path_hint(&self, id: u64) -> io::Result<PathBuf> {
+            self.resolve_hint(id, false)
+        }
+
+        /// A redacted journal reports the original parent, but not the name.
+        /// Resolve metadata directly only if the identity has a single path.
+        pub fn single_file_hint(&self, id: u64) -> io::Result<PathBuf> {
+            self.resolve_hint(id, true)
+        }
+
+        fn resolve_hint(&self, id: u64, single_file: bool) -> io::Result<PathBuf> {
+            let mut descriptor = FILE_ID_DESCRIPTOR {
+                dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+                Type: FileIdType,
+                ..Default::default()
+            };
+            descriptor.Anonymous.FileId = id as i64;
+            let open = |access| {
+                unsafe {
+                    OpenFileById(
+                        HANDLE(self.file.as_raw_handle()),
+                        &descriptor,
+                        access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    )
+                }
+                .map_err(|error| {
+                    let error = crate::metadata_windows_error(error);
+                    // NTFS can reject a retired file ID as an invalid parameter.
+                    // This descriptor and volume handle are fixed for the lookup.
+                    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.0 as i32) {
+                        io::Error::new(io::ErrorKind::NotFound, error)
+                    } else {
+                        error
+                    }
+                })
+            };
+            let handle = match open(FILE_READ_ATTRIBUTES.0) {
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open(0)?,
+                result => result?,
+            };
+            let file = unsafe { File::from_raw_handle(handle.0) };
+            let identity = crate::identity(&file)?;
+            if identity.volume != self.volume.serial || identity.object != id {
+                return Err(invalid("NTFS path hint identity changed"));
+            }
+            if single_file {
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                unsafe { GetFileInformationByHandle(handle, &mut info) }
+                    .map_err(crate::metadata_windows_error)?;
+                if info.nNumberOfLinks != 1
+                    || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT).0 != 0
+                {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, "NTFS file hint is ambiguous"));
+                }
+            }
+            let mut path_buf = [0u16; 512];
+            let first =
+                unsafe { GetFinalPathNameByHandleW(handle, &mut path_buf, VOLUME_NAME_NONE) }
+                    as usize;
+            let relative = if first == 0 {
+                return Err(io::Error::last_os_error());
+            } else if first < path_buf.len() {
+                path16(&path_buf[..first])
+            } else {
+                if first >= 32_768 {
+                    return Err(invalid("NTFS path hint exceeds the Windows path limit"));
+                }
+                let mut long = vec![0u16; first + 1];
+                let read = unsafe { GetFinalPathNameByHandleW(handle, &mut long, VOLUME_NAME_NONE) }
+                    as usize;
+                if read == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if read >= long.len() {
+                    return Err(invalid("NTFS path hint changed during resolution"));
+                }
+                path16(&long[..read])
+            };
+            let mut parts = relative.components();
+            if parts.next() != Some(Component::RootDir) {
+                return Err(invalid("NTFS path hint is not volume-relative"));
+            }
+            let mut path = self.volume.mount.clone();
+            for part in parts {
+                let Component::Normal(name) = part else {
+                    return Err(invalid("NTFS path hint contains a non-component"));
+                };
+                path.push(name);
+            }
+            let current = crate::locate(&path)?;
+            if current.id != identity {
+                return Err(invalid("NTFS path changed after resolution"));
+            }
+            Ok(path)
+        }
+    }
+
+    fn query_journal(file: &File) -> io::Result<Journal> {
+        query_journal_with_capacity(file).map(|(journal, _)| journal)
+    }
+
+    fn query_journal_with_capacity(file: &File) -> io::Result<(Journal, u64)> {
+        let mut out = [0u8; 128];
+        let bytes = control(file, QUERY_USN_JOURNAL, &[], &mut out)?;
+        Ok((parse_journal(bytes)?, u64_at(bytes, 40)))
+    }
+
+    fn control<'a>(
+        file: &File,
+        code: u32,
+        input: &[u8],
+        out: &'a mut [u8],
+    ) -> io::Result<&'a [u8]> {
+        let mut size = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                code,
+                input.as_ptr(),
+                input.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        out.get(..size as usize)
+            .ok_or_else(|| invalid("Native NTFS response exceeds its buffer"))
+    }
+}
+#[cfg(windows)]
+pub use native::{Reader, UnprivilegedJournal, volume};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn record(name: &str) -> Vec<u8> {
+        let name = name
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let length = (60 + name.len() + 7) / 8 * 8;
+        let mut b = vec![0u8; length];
+        b[..4].copy_from_slice(&(length as u32).to_le_bytes());
+        b[4..6].copy_from_slice(&2u16.to_le_bytes());
+        b[8..16].copy_from_slice(&99u64.to_le_bytes());
+        b[16..24].copy_from_slice(&5u64.to_le_bytes());
+        b[24..32].copy_from_slice(&100i64.to_le_bytes());
+        b[56..58].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        b[58..60].copy_from_slice(&60u16.to_le_bytes());
+        b[60..60 + name.len()].copy_from_slice(&name);
+        b
+    }
+    #[test]
+    fn bounded_records_preserve_unicode_and_full_identity() {
+        let mut b = 101u64.to_le_bytes().to_vec();
+        b.extend(record("中文😀.txt"));
+        let x = parse_batch(&b).unwrap();
+        assert_eq!(x.next, 101);
+        assert_eq!(x.records[0].file, 99);
+        assert_eq!(x.records[0].parent, 5);
+        assert_eq!(x.records[0].name.to_string_lossy(), "中文😀.txt");
+    }
+    #[test]
+    fn malformed_record_and_path_component_are_rejected_without_partial_batch() {
+        for name in ["a\\b", "a/b", "a:b"] {
+            let mut b = 1u64.to_le_bytes().to_vec();
+            b.extend(record(name));
+            assert!(parse_batch(&b).is_err());
+        }
+        let mut b = 1u64.to_le_bytes().to_vec();
+        b.extend(record("a"));
+        b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_batch(&b).is_err());
+        assert!(parse_batch(&b[..7]).is_err());
+    }
+    #[test]
+    fn unknown_version_requires_enumeration_and_does_not_skip_records() {
+        let mut b = 1u64.to_le_bytes().to_vec();
+        b.extend(record("first"));
+        let mut unknown = record("next");
+        unknown[4..6].copy_from_slice(&4u16.to_le_bytes());
+        b.extend(unknown);
+        assert!(
+            parse_batch(&b)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported")
+        );
+    }
+    #[test]
+    fn journal_ranges_reject_invalid_bounds() {
+        let mut b = vec![0; 56];
+        b[..8].copy_from_slice(&7u64.to_le_bytes());
+        b[8..16].copy_from_slice(&100i64.to_le_bytes());
+        b[16..24].copy_from_slice(&200i64.to_le_bytes());
+        b[24..32].copy_from_slice(&150i64.to_le_bytes());
+        assert_eq!(parse_journal(&b).unwrap().lowest_valid, 150);
+        b[16..24].copy_from_slice(&99i64.to_le_bytes());
+        assert!(parse_journal(&b).is_err());
+    }
+
+    #[test]
+    fn identity_records_have_no_filename_and_keep_both_full_references() {
+        let file = 0x00e1_0000_0012_3456u64;
+        let parent = 0x0032_0000_0000_0005u64;
+        let mut page = vec![0u8; 88];
+        page[..8].copy_from_slice(&200i64.to_le_bytes());
+        let record = &mut page[8..];
+        record[..4].copy_from_slice(&80u32.to_le_bytes());
+        record[4..6].copy_from_slice(&3u16.to_le_bytes());
+        record[8..16].copy_from_slice(&file.to_le_bytes());
+        record[24..32].copy_from_slice(&parent.to_le_bytes());
+        record[40..48].copy_from_slice(&100i64.to_le_bytes());
+        record[56..60].copy_from_slice(&0x2000u32.to_le_bytes());
+        record[68..72].copy_from_slice(&0x10u32.to_le_bytes());
+        record[74..76].copy_from_slice(&76u16.to_le_bytes());
+        let parsed = parse_id_batch(&page).unwrap();
+        assert_eq!(parsed.next, 200);
+        assert_eq!(
+            parsed.records,
+            [IdChange {
+                file,
+                parent,
+                usn: 100,
+                reason: 0x2000,
+                attributes: 0x10
+            }]
+        );
+        assert!(parse_id_batch(&page[..87]).is_err());
+        page[8 + 24 + 8] = 1;
+        assert!(parse_id_batch(&page).is_err());
+        page[8 + 24 + 8] = 0;
+        page[8 + 72] = 2;
+        assert!(parse_id_batch(&page).is_err());
+    }
+}

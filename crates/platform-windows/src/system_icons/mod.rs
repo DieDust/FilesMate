@@ -1,0 +1,9 @@
+//! Type association icons. Native lookup is confined to a killable helper process.
+mod model;
+mod native;
+mod process;
+pub use model::{IconKey, MAX_EDGE, Pixels};
+pub use process::{extract_isolated, extract_isolated_cancellable, run_helper_if_requested};
+
+#[cfg(test)]
+mod tests;

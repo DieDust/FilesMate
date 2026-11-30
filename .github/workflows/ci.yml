@@ -3,34 +3,33 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   build-test:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Build and run non-performance tests
+      - name: Build and test the Rust desktop
         shell: pwsh
-        run: ./scripts/test.ps1 -Configuration Release
-      - name: Verify bounded PDF page layout
-        run: node scripts/test-pdf-window.mjs
-      - name: Verify resource bounds and directory lifecycle
-        shell: pwsh
-        run: ./scripts/run-perf.ps1 -NoBuild -Repetitions 1 -OutputDirectory artifacts/test-results/resources
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: windows-test-results
-          path: artifacts/test-results/**/*.trx
-          if-no-files-found: ignore
-          retention-days: 7
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ tools are required' }
+          $devcmd = Join-Path $installation 'Common7\Tools\VsDevCmd.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'filesmate-tests.cmd'
+          @"
+          @echo off
+          call "$devcmd" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cargo test --locked -p fm-settings --lib localization::
+          if errorlevel 1 exit /b 1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p fm-index --features experimental-native-filename-index --lib native_filename_index::
+          if errorlevel 1 exit /b 1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4 --test bookmark_mixed_order
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          exit $LASTEXITCODE

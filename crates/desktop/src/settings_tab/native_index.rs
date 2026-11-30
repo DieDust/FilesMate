@@ -1,0 +1,402 @@
+use super::*;
+use crate::{native_search_runtime as runtime, search_process_index::Control, settings_tab::management::Action, ui_elided_label, ui_style};
+use fm_index::native_filename_index::{LiveCheck, LiveJournalStage, LivePhase};
+use fm_platform_windows::accessibility::Role;
+use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
+use std::path::Path;
+
+const CONTROL: u64 = (1 << 44) + 77400;
+const STORAGE_TITLE: u64 = CONTROL + 96;
+const STORAGE_PATH: u64 = CONTROL + 97;
+const STORAGE_USAGE: u64 = CONTROL + 98;
+const REQUEST_NOTICE: u64 = CONTROL + 102;
+
+#[derive(Clone, Copy)]
+enum FolderChoice {
+    Storage,
+    Scope,
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    runtime::contains(a, b) && runtime::contains(b, a)
+}
+
+fn display(path: &Path) -> String {
+    crate::ui_elided_label::directory_label::display(&path.to_string_lossy())
+}
+
+#[derive(Clone, Copy)]
+enum TotalUsage {
+    Reading,
+    Unknown,
+    AtLeast(u64),
+    Exact(u64),
+}
+
+impl TotalUsage {
+    fn label(self) -> String {
+        match self {
+            Self::Reading => tr("正在读取索引占用…").into(),
+            Self::Unknown => tr("大小未知").into(),
+            Self::AtLeast(bytes) => localized("至少 {size}", &[("size", crate::columns::format_size(bytes))]),
+            Self::Exact(bytes) => crate::columns::format_size(bytes),
+        }
+    }
+
+    fn visible_logical(self, allocated: &str) -> Option<String> {
+        if matches!(self, Self::Exact(_) | Self::AtLeast(_)) {
+            let label = self.label();
+            return (label != allocated).then_some(label);
+        }
+        None
+    }
+}
+
+fn total_usage(view: &runtime::View, bytes_for: impl Fn(&runtime::Source) -> Option<u64>) -> TotalUsage {
+    if !view.started { return TotalUsage::Reading; }
+    if view.sources.is_empty() && (!view.roots.is_empty() || view.error.is_some()) {
+        return TotalUsage::Unknown;
+    }
+    let mut unreadable = false;
+    let sum = view.sources.iter().try_fold(0u64, |sum, source| {
+        if let Some(bytes) = bytes_for(source) {
+            sum.checked_add(bytes)
+        } else {
+            unreadable = true;
+            Some(sum)
+        }
+    });
+    match sum {
+        Some(0) if unreadable => TotalUsage::Unknown,
+        Some(bytes) if unreadable => TotalUsage::AtLeast(bytes),
+        Some(bytes) => TotalUsage::Exact(bytes),
+        None => TotalUsage::Unknown,
+    }
+}
+
+fn source_usage(source: &runtime::Source, scanning: bool) -> String {
+    let allocated = source.storage_allocated_bytes;
+    let logical = source.storage_bytes;
+    if allocated == Some(0) && logical == Some(0) && !source.ready && !scanning {
+        return tr("未建立").into();
+    }
+    let allocated_size = allocated.map(crate::columns::format_size);
+    let allocation_label = allocated_size.as_ref().map_or_else(
+        || tr("磁盘占用未知").into(),
+        |size| localized("磁盘占用 {size}", &[("size", size.clone())]),
+    );
+    let logical = logical.map_or(TotalUsage::Unknown, TotalUsage::Exact);
+    if let Some(size) = logical.visible_logical(allocated_size.as_deref().unwrap_or_default()) {
+        let logical_label = localized("逻辑大小 {size}", &[("size", size)]);
+        format!("{allocation_label} · {logical_label}")
+    } else {
+        allocation_label
+    }
+}
+
+impl Browser {
+    pub(crate) fn render_native_index_locations(&self, width: f32, frame: &semantic::Frame,
+        window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let view = runtime::status();
+        let d = self.settings_design(cx);
+        let writable = view.started && self.index_management.picker.is_none()
+            && self.preferences.read(cx).sidebar_writable();
+        let change_label = tr("更改位置");
+        let change_width = self.settings_management_button_width(change_label, Action::Secondary, window, cx);
+        let choose_location = self.settings_management_button(CONTROL, change_label, Action::Secondary, writable,
+            |host, cx| host.choose_native_index_folder(FolderChoice::Storage, cx), cx);
+        let open_label = tr("打开索引目录");
+        let open_width = self.settings_management_button_width(open_label, Action::Secondary, window, cx);
+        let open_location = self.settings_management_button(CONTROL + 99, open_label, Action::Secondary,
+            view.started && view.location.is_some(), |host, cx| {
+                if let Some(path) = runtime::status().location { host.open_index_directory(path, cx); }
+            }, cx);
+        let choose_scope = self.settings_button(CONTROL + 1, tr("添加文件夹…"), writable,
+            |host, cx| host.choose_native_index_folder(FolderChoice::Scope, cx), cx);
+        let scope = div().w(px(width)).max_w_full().min_w_0().flex_none()
+            .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
+            .child(self.settings_subtitle(tr("搜索范围"), cx).mr(px(d.card_gap / 2.)).flex_none())
+            .children(view.drives.iter().enumerate().map(|(index, drive)| {
+                let checked = view.roots.iter().any(|path| same_path(path, drive));
+                let path = drive.clone();
+                self.settings_available_choice(CONTROL + 2 + index as u64, &display(drive), checked, writable,
+                    move |host, cx| host.update_native_scope(path.clone(), !checked, cx), cx)
+            }))
+            .child(choose_scope);
+        let notice = render(&self.index_management.notice);
+        let status = if !view.started { tr("正在读取已连接磁盘…") }
+            else if view.roots.is_empty() { tr("请选择要搜索的磁盘或文件夹。") }
+            else { "" };
+
+        let allocation = total_usage(&view, |source| source.storage_allocated_bytes);
+        let allocated = allocation.label();
+        let logical = total_usage(&view, |source| source.storage_bytes);
+        let mut usage = match allocation {
+            TotalUsage::Reading => allocated.clone(),
+            TotalUsage::Unknown => tr("磁盘占用未知").to_owned(),
+            _ => format!("{} {allocated}", tr("当前索引占用")),
+        };
+        if let Some(logical) = logical.visible_logical(&allocated) {
+            usage.push_str(&format!(" · {} {logical}", tr("文件逻辑大小")));
+        }
+        let title = tr("索引保存位置");
+        let address = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(2.))
+            .child(semantic::element(self.settings_subtitle(title, cx).w_full().flex_none(),
+                STORAGE_TITLE, 1, Role::Label, title, None, None, frame))
+            .children(view.location.as_deref().map(|path| {
+                let path = display(path);
+                semantic::element(self.native_index_path("native-index-storage-path", path.clone(), true, cx),
+                    STORAGE_PATH, 1, Role::Label, path, None, None, frame)
+            }));
+        let location = self.settings_management_header(width, address,
+            vec![(open_width, open_location), (change_width, choose_location)], cx);
+        // Usage takes the full width on its own row. Putting it after the title
+        // inside a wrapping flex row can give the text a zero-width measure.
+        let summary_theme = self.theme.read(cx).clone();
+        let usage_row = self.settings_note(&usage, cx).id("native-index-usage")
+            .w_full().min_w_0().flex_none().overflow_hidden()
+            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                text: tr("合计包含当前保存位置所选索引的主库、WAL、SHM 和回滚日志。").to_owned(),
+                theme: summary_theme.clone(),
+            }).into());
+        let usage = semantic::element(usage_row, STORAGE_USAGE, 1, Role::Label, usage, None, None, frame);
+        div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+            .child(location)
+            .child(usage)
+            .child(self.settings_divider(cx))
+            .child(scope)
+            .when(!status.is_empty(), |body| body.child(self.settings_note(status, cx)))
+            .children(view.error.as_ref().map(|error| self.settings_note(lookup(current(), error).unwrap_or(error), cx)))
+            .when(!view.sources.is_empty(), |body| body.child(self.settings_divider(cx))
+                .child(self.settings_subtitle(tr("索引状态"), cx)))
+            .when(!notice.is_empty() && !is_text("读取状态后可管理登记根", &notice),
+                |body| body.child(semantic::element(self.settings_note(&notice, cx),
+                    REQUEST_NOTICE, 1, Role::Label, notice.clone(), None, None, frame)))
+            .children(view.sources.iter().enumerate().map(|(index, source)| {
+                let custom = !view.drives.iter().any(|drive| same_path(drive, &source.root));
+                self.render_native_index_source(index, source, custom, writable, width, frame, window, cx)
+            }))
+            .into_any_element()
+    }
+
+    fn native_index_path(&self, id: impl Into<ElementId>, path: String, muted: bool, cx: &App) -> Stateful<Div> {
+        let t = self.theme.read(cx).clone();
+        let d = self.settings_design(cx);
+        let size = if muted { d.description } else { d.field };
+        div().id(id).w_full().min_w_0().flex_none().overflow_hidden().line_height(relative(1.4))
+            .text_color(rgb(if muted { t.muted } else { t.text }))
+            .font_weight(if muted { FontWeight::NORMAL } else { FontWeight::MEDIUM })
+            .child(ui_elided_label::label(path.clone(), size, ui_elided_label::Elide::Directory).with_inherited_line_height())
+            .when(path.len() > 3, |row| row.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                text: path.clone(), theme: t.clone(),
+            }).into()))
+    }
+
+    fn render_native_index_source(&self, index: usize, source: &runtime::Source, custom: bool,
+        writable: bool, width: f32, frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let d = self.settings_design(cx);
+        let scanning = matches!(source.phase, LivePhase::Enumerating | LivePhase::Finalizing);
+        let incremental = source.check == Some(LiveCheck::Incremental);
+        let layout_recovery = source.check == Some(LiveCheck::VolumeLayout);
+        let gap_recovery = layout_recovery || source.check == Some(LiveCheck::JournalGap);
+        let journal = source.journal_progress.filter(|_| scanning && incremental);
+        let retry = matches!(source.phase, LivePhase::Queued | LivePhase::Retrying);
+        let action = tr(match source.phase {
+            LivePhase::Retrying => "重试",
+            LivePhase::Queued if source.ready => "立即校对",
+            _ if !source.ready => "建立索引",
+            _ => "重新建立",
+        });
+        let remove_label = tr("移除");
+        let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
+        let action_width = button_width(action)
+            + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
+        let layout = d.content_row(width, action_width);
+        let label = if source.memory_ready {
+            tr("可搜索 · 正在保存索引")
+        } else if let Some(progress) = journal {
+            tr(match progress.stage {
+                LiveJournalStage::WaitingForBatch => "等待处理下一批变更",
+                LiveJournalStage::ReadingJournal => "正在读取变更日志",
+                LiveJournalStage::ResolvingPaths => "正在定位变更文件",
+                LiveJournalStage::UpdatingFiles => "正在更新文件记录",
+                LiveJournalStage::CheckingDirectories => "正在核对受影响的目录",
+                LiveJournalStage::SavingIndex => "正在保存增量结果",
+            })
+        } else if !source.can_rebuild { tr("索引暂不可用") } else {
+            tr(match source.phase {
+                LivePhase::Queued if source.ready => "可搜索 · 等待校对",
+                LivePhase::Queued => "等待扫描",
+                LivePhase::Enumerating | LivePhase::Finalizing if incremental => "正在增量更新",
+                LivePhase::Enumerating if layout_recovery => "可搜索 · 正在从 NTFS 主文件表恢复",
+                LivePhase::Enumerating if gap_recovery => "可搜索 · 正在恢复断档后的索引",
+                LivePhase::Enumerating if source.ready => "正在校对文件名索引",
+                LivePhase::Enumerating => "正在建立文件名索引",
+                LivePhase::Finalizing if gap_recovery => "可搜索 · 正在核对并保存恢复结果",
+                LivePhase::Finalizing if source.ready => "正在保存校对结果",
+                LivePhase::Finalizing => "正在整理并写入索引",
+                LivePhase::Ready if source.ready && source.watching => "可搜索 · 实时更新",
+                LivePhase::Ready if source.ready => "可搜索 · 定期检查",
+                LivePhase::Ready => "正在加载索引",
+                LivePhase::Retrying if source.ready && incremental => "可搜索 · 增量更新待重试",
+                LivePhase::Retrying if source.ready => "可搜索 · 校对等待重试",
+                LivePhase::Retrying => "建立失败 · 等待重试",
+            })
+        };
+        let mut details = vec![label.to_owned()];
+        if let Some(percent) = journal.and_then(|progress| progress.percent()) {
+            details.push(localized("变更日志已处理 {percent}%", &[("percent", percent.to_string())]));
+        }
+        if let Some(total) = source.indexed_entries {
+            details.push(localized("索引共 {count} 项", &[("count", total.to_string())]));
+        }
+        let counters = if gap_recovery && source.entries == 0 {
+            None
+        } else if scanning {
+            let examined = if incremental { "本轮已核对 {count} 个目录项" }
+                else if source.ready { "本轮已检查 {count} 项" } else { "本轮已扫描 {count} 项" };
+            Some((examined, "本轮已跳过 {count} 项"))
+        } else if source.phase == LivePhase::Ready && source.check.is_some() {
+            let examined = if incremental { "上次核对 {count} 个目录项" }
+                else if gap_recovery { "上次恢复核对 {count} 项" }
+                else { "上次全量检查 {count} 项" };
+            Some((examined, "上次跳过 {count} 项"))
+        } else {
+            None
+        };
+        if let Some((examined, skipped)) = counters {
+            details.push(localized(examined, &[("count", source.entries.to_string())]));
+            if source.skipped > 0 {
+                details.push(localized(skipped, &[("count", source.skipped.to_string())]));
+            }
+        }
+        let name = display(&source.root);
+        let detail = details.join(" · ");
+        let size_label = source_usage(source, scanning);
+        let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying);
+        let mut accessible_label = format!("{name} · {detail} · {size_label}");
+        if let Some(error) = error_detail {
+            accessible_label.push_str(" · ");
+            accessible_label.push_str(error);
+        }
+        let progress = semantic::element(div().w(px(layout.label)).max_w_full().min_w_0().flex_none().flex().flex_col()
+            .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), false, cx))
+            .child(self.settings_note(&format!("{detail} · {size_label}"), cx))
+            .children(error_detail.map(|error| self.settings_note(error, cx))), CONTROL + 128 + index as u64,
+            1, fm_platform_windows::accessibility::Role::Label, accessible_label, None, None, frame);
+        let root = source.root.clone();
+        let rebuild = self.settings_management_button(CONTROL + 32 + index as u64, action, Action::Secondary,
+            writable && source.can_rebuild && (matches!(source.phase, LivePhase::Ready | LivePhase::Retrying)
+                || source.phase == LivePhase::Queued && source.ready),
+            move |host, cx| {
+                let command = if retry { Control::NativeRetry(root.clone()) } else { Control::NativeRebuild(root.clone()) };
+                host.submit_native_index(command, cx);
+            }, cx);
+        let remove = custom.then(|| {
+            let root = source.root.clone();
+            self.settings_management_button(CONTROL + 64 + index as u64, remove_label, Action::Secondary, writable,
+                move |host, cx| host.update_native_scope(root.clone(), false, cx), cx)
+        });
+        div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+            .when(index > 0, |row| row.child(self.settings_divider(cx)))
+            .child(div().w_full().min_w_0().flex()
+                .gap(px(if layout.stacked { d.card_gap / 2. } else { layout.gap }))
+                .py(px(1.))
+                .when(layout.stacked, |row| row.flex_col())
+                .when(!layout.stacked, |row| row.items_center())
+                .child(progress)
+                .child(div().w(px(layout.action)).min_w_0().max_w_full().flex_none()
+                    .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
+                    .when(!layout.stacked, |actions| actions.justify_end())
+                    .children(remove).child(rebuild)))
+            .into_any_element()
+    }
+
+    fn submit_native_index(&mut self, command: Control, cx: &mut Context<Self>) {
+        self.index_management.notice = UiText::default();
+        if !self.send_index_control(command, cx, |host, _, _| {
+            host.index_management.notice = UiText::message("已提交");
+        }) {
+            self.index_management.notice = UiText::message("索引暂不可用");
+        }
+        cx.notify();
+    }
+
+    fn open_index_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().find(|tab| tab.kind == TabKind::Directory
+            && same_path(&tab.session.directory, &path)).map(|tab| tab.session.id);
+        let session = existing.map(Ok).unwrap_or_else(|| self.add_tab(path, cx)
+            .map(|index| self.tabs[index].session.id));
+        match session {
+            Ok(session) => { self.activate_page_host(session, cx); }
+            Err(error) => self.operation_error(error, cx),
+        }
+    }
+
+    fn choose_native_index_folder(&mut self, choice: FolderChoice, cx: &mut Context<Self>) {
+        if self.index_management.picker.is_some() || self.session_closing.is_some() { return; }
+        let session = self.tabs[self.active].session.id;
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: false, directories: true, multiple: false,
+            prompt: Some(tr(match choice { FolderChoice::Storage => "选择保存索引的文件夹", FolderChoice::Scope => "选择搜索文件夹" }).into()),
+        });
+        self.index_management.picker = Some(cx.spawn(async move |host, cx| {
+            let selected = match response.await {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => paths.into_iter().next(),
+                _ => None,
+            };
+            let _ = host.update(cx, |host, cx| {
+                host.index_management.picker = None;
+                if host.session_closing.is_none() && host.tabs.get(host.active)
+                    .is_some_and(|tab| tab.kind == TabKind::Settings && tab.session.id == session)
+                    && let Some(path) = selected {
+                    match choice {
+                        FolderChoice::Storage => host.submit_native_index(Control::NativeSetLocation(path), cx),
+                        FolderChoice::Scope => host.update_native_scope(path, true, cx),
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn update_native_scope(&mut self, path: PathBuf, include: bool, cx: &mut Context<Self>) {
+        let mut roots = runtime::configured_roots(&self.preferences.read(cx).prefs)
+            .unwrap_or_else(|| runtime::status().roots);
+        if include {
+            if roots.iter().any(|root| runtime::contains(root, &path)) {
+                self.index_management.notice = UiText::message("该文件夹已在搜索范围内");
+                cx.notify();
+                return;
+            }
+            roots.retain(|root| !runtime::contains(&path, root));
+            if roots.len() >= 26 {
+                self.index_management.notice = UiText::message("最多选择 26 个索引位置");
+                cx.notify();
+                return;
+            }
+            roots.push(path);
+        } else {
+            roots.retain(|root| !same_path(root, &path));
+        }
+        self.index_management.notice = UiText::default();
+        self.preferences.update(cx, |state, cx| state.change(|prefs| runtime::save_roots(prefs, &roots), cx));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TotalUsage;
+
+    #[test]
+    fn logical_size_is_shown_only_when_it_adds_another_value() {
+        let mb = 1024 * 1024;
+        let allocated = TotalUsage::Exact(255 * mb).label();
+
+        assert_eq!(TotalUsage::Exact(255 * mb - 4096).visible_logical(&allocated), None);
+        assert_eq!(TotalUsage::Unknown.visible_logical(&allocated), None);
+        assert_eq!(TotalUsage::Exact(254 * mb).visible_logical(&allocated).as_deref(), Some("254 MB"));
+    }
+}

@@ -1,0 +1,93 @@
+//! On-demand native poster adapter, without creating a MediaPlayer.
+use fm_contracts::LocatedFile;
+use std::{io, os::windows::ffi::OsStrExt};
+use windows::{
+    Storage::{
+        FileProperties::{ThumbnailMode, ThumbnailType},
+        StorageFile,
+        Streams::DataReader,
+    },
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    core::HSTRING,
+};
+/// The shared thumbnail actor uses this once; interactive decoder threads are unaffected.
+pub fn lower_background_priority() -> io::Result<()> {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }
+        .map_err(io::Error::other)
+}
+/// Shell may return a generic type icon when it cannot extract image content.
+pub fn require_content(kind: ThumbnailType) -> io::Result<()> {
+    if kind != ThumbnailType::Image {
+        return Err(io::Error::other("Native thumbnail is not image content"));
+    }
+    Ok(())
+}
+pub fn render(file: &LocatedFile) -> io::Result<Vec<u8>> {
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED).map_err(io::Error::other)?;
+    }
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+    let _apartment = Apartment;
+    let lease = crate::source_lease(&file.path, false)?;
+    if crate::identity(&lease)? != file.id {
+        return Err(io::Error::other("Poster identity changed"));
+    }
+    // StorageFile does not accept the Win32 verbatim prefix. Preserve raw UTF-16.
+    let wide = file.path.as_os_str().encode_wide().collect::<Vec<_>>();
+    let drive_prefix = &[92u16, 92, 63, 92];
+    let unc_prefix = &[92u16, 92, 63, 92, 85, 78, 67, 92];
+    let normal = if wide.starts_with(unc_prefix) {
+        [vec![92, 92], wide[unc_prefix.len()..].to_vec()].concat()
+    } else if wide.starts_with(drive_prefix) {
+        wide[drive_prefix.len()..].to_vec()
+    } else {
+        wide
+    };
+    let name = HSTRING::from_wide(&normal);
+    let stored = StorageFile::GetFileFromPathAsync(&name)
+        .map_err(io::Error::other)?
+        .get()
+        .map_err(io::Error::other)?;
+    let thumbnail = stored
+        .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::SingleItem, 500)
+        .map_err(io::Error::other)?
+        .get()
+        .map_err(io::Error::other)?;
+    if let Err(error) = require_content(thumbnail.Type().map_err(io::Error::other)?) {
+        let _ = thumbnail.Close();
+        return Err(error);
+    }
+    let size = thumbnail.Size().map_err(io::Error::other)?;
+    if size == 0 || size > 1_000_000 {
+        return Err(io::Error::other(
+            "Native poster unavailable or exceeds budget",
+        ));
+    }
+    let input = thumbnail.GetInputStreamAt(0).map_err(io::Error::other)?;
+    let reader = DataReader::CreateDataReader(&input).map_err(io::Error::other)?;
+    let loaded = reader
+        .LoadAsync(size as u32)
+        .map_err(io::Error::other)?
+        .get()
+        .map_err(io::Error::other)?;
+    if loaded != size as u32 {
+        return Err(io::Error::other("Incomplete native poster"));
+    }
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes).map_err(io::Error::other)?;
+    let _ = reader.Close();
+    let _ = thumbnail.Close();
+    // A path-based Shell adapter must verify the same identity after native lookup too.
+    crate::verify(file)?;
+    Ok(bytes)
+}

@@ -1,0 +1,3 @@
+pub(super) const SHA256: &str = "2854c07dcff8073434cd0c0582232d3de547ee5890a6a4a620d8c8513b5209c8";
+pub(super) const CONFIG_SHA256: &str = "1693e61b4e78357c57d9530993df27811482026de08a0f3710034a2a4e3bb036";
+pub(super) const TASK_SHA256: &str = "5d604f37fd533e661d3c2385cdd8504331d4f67da5f2429c4522e18dfadac769";

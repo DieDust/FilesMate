@@ -1,0 +1,44 @@
+use super::model::*;
+
+#[test]
+fn fixture_legacy_mask_and_antialias_preserve_transparency_without_white_frame() {
+    // Transparent, opaque white, half-covered colored edge, opaque black.
+    // Native bitmap alpha is deliberately zero: coverage comes from draw results.
+    let black = [0, 0, 0, 0, 255, 255, 255, 0, 32, 64, 128, 0, 0, 0, 0, 0];
+    let white = [255, 255, 255, 0, 255, 255, 255, 0, 159, 191, 255, 0, 0, 0, 0, 0];
+    assert_eq!(
+        recover_alpha(&black, &white).unwrap(),
+        [0, 0, 0, 0, 255, 255, 255, 255, 64, 128, 255, 128, 0, 0, 0, 255]
+    );
+    assert!(recover_alpha(&[255, 0, 0, 0], &[0, 255, 255, 0]).is_err());
+}
+
+#[test]
+fn fixtures_key_by_type_and_physical_size_without_accepting_paths() {
+    assert_eq!(
+        IconKey::for_name("A.PDF", false, 18., 2.),
+        IconKey::for_name("B.pdf", false, 18., 2.)
+    );
+    assert_eq!(IconKey::for_name("A.pdf", false, 18., 2.).pixels, 48);
+    assert_eq!(IconKey::for_name("A.pdf", false, 18., 1.).pixels, 24);
+    assert_eq!(IconKey::for_name("anything.exe", true, 30., 1.).extension, "");
+    assert_eq!(IconKey::for_name("file.foo bar", false, 30., 1.).extension, "");
+    assert_eq!(IconKey::for_name("file.pdf", false, f32::NAN, 1.).pixels, 32);
+    assert_eq!(IconKey::for_name("file.pdf", false, 300., 4.).pixels, MAX_EDGE);
+}
+
+#[test]
+fn fixture_protocol_rejects_wrong_size_extra_bytes_and_transparent_mattes() {
+    let key = IconKey::for_name("fixture.pdf", false, 16., 1.);
+    let mut frame = MAGIC.to_vec();
+    frame.extend_from_slice(&16u16.to_le_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.resize(HEADER + 16 * 16 * 4, 0);
+    assert_eq!(decode(&frame, &key).unwrap().bgra.len(), 16 * 16 * 4);
+    frame[HEADER] = 255;
+    assert!(decode(&frame, &key).is_err());
+    frame[HEADER] = 0;
+    frame.push(0);
+    assert!(decode(&frame, &key).is_err());
+    assert!(decode(&frame[..10], &key).is_err());
+}

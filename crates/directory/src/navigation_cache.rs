@@ -1,0 +1,90 @@
+//! Actor-owned stale-while-refresh membership. Derived sorted views are never shared.
+//! Retained strings/blobs plus conservative row charges are bounded; SQLite's
+//! existing file/page/RSS limits remain separate and are not claimed as24MiB.
+use super::*;
+use super::navigation_cache_policy::NODE_CHARGE;
+
+pub(super) const SCHEMA:&str="CREATE TABLE IF NOT EXISTS navigation_cached_fields(node INTEGER PRIMARY KEY REFERENCES node ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS navigation_refresh(node INTEGER PRIMARY KEY REFERENCES node ON DELETE CASCADE);";
+pub(super) const MEASURE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id LIMIT ?2)
+SELECT (SELECT count(*) FROM scope),
+coalesce((SELECT sum(?3+length(path)+2*length(base)+length(CAST(name AS BLOB))+length(CAST(key AS BLOB))+length(CAST(kind AS BLOB))+length(CAST(details AS BLOB))+length(CAST(state AS BLOB))) FROM node WHERE id IN(SELECT id FROM scope)),0)
++coalesce((SELECT sum(128+coalesce(length(CAST(i.name AS BLOB)),0)+length(CAST(i.message AS BLOB))) FROM issue i JOIN scope s ON s.id=i.parent),0)";
+// Only directories own child membership. Traverse them using the partial
+// node_directory_parent index, then walk their immediate children when a
+// statement also touches files. Flat directories avoid recursive file work.
+pub(super) const MARK_FIELDS:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
+INSERT OR IGNORE INTO navigation_cached_fields SELECT id FROM node WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified'";
+pub(super) const DEMOTE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
+UPDATE node SET details=json_set(details,'$.verification','DirectorySnapshot') WHERE parent IN(SELECT id FROM scope) AND coalesce(json_extract(details,'$.verification'),'HandleVerified')='HandleVerified'";
+pub(super) const MARK_DIRECTORIES:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
+INSERT OR IGNORE INTO navigation_refresh SELECT id FROM node WHERE dir=1 AND id IN(SELECT id FROM scope)";
+pub(super) const INVALIDATE_DIRECTORY_STATE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
+UPDATE node SET state=?2 WHERE dir=1 AND id IN(SELECT id FROM scope)";
+impl Catalog {
+    fn evict_inactive(tx:&rusqlite::Transaction<'_>,root:i64)->Result<()> {
+        tx.execute("DELETE FROM node WHERE id=?1 AND parent IS NULL AND NOT EXISTS(SELECT 1 FROM panel WHERE root=?1)",[root]).map(|_|()).map_err(err)
+    }
+    pub(super) fn retire_navigation_root(&self,root:RowId)->Result<()> {
+        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM panel WHERE root=?)",[root.0],|r|r.get::<_,bool>(0)).map_err(err)? {return Ok(());}
+        let mut next=self.navigation_roots.borrow().clone();
+        let state=self.state(root)?;
+        // An interrupted refresh still owns the last fully observed display
+        // membership. A first-ever incomplete scan has no such baseline.
+        let baseline=self.navigation_refresh_pending(root)?;
+        let eligible=matches!(state,LoadState::Complete|LoadState::Empty|LoadState::Partial(_))
+            || (baseline&&matches!(state,LoadState::Unknown|LoadState::Loading|LoadState::Cancelled));
+        let measure_timer=fm_contracts::directory_timing::enabled().then(std::time::Instant::now);
+        let measurement=if eligible {
+            self.db.query_row(MEASURE,params![root.0,next.measure_nodes()as i64,NODE_CHARGE as i64],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?))).map_err(err)
+        }else{Ok((0,0))};
+        if let Some(t)=measure_timer {fm_contracts::directory_timing::emit("retirement_measure",Path::new(""),serde_json::json!({"root":root.0,"eligible":eligible,"ok":measurement.is_ok(),"measurement":measurement.as_ref().ok(),"limit":next.measure_nodes(),"duration_ms":t.elapsed().as_secs_f64()*1000.}));}
+        let measured=measurement.as_ref().ok().copied();
+        let bytes=match measurement {
+            Ok((count,bytes))if count<next.measure_nodes()&&bytes<=next.bytes_limit()=>bytes,
+            Ok(_)=>0,
+            Err(error)=>{
+                // The panel has already been removed; a cache bookkeeping error
+                // must not restore a ghost panel or hold navigation/exit hostage.
+                let cleanup=self.db.execute("DELETE FROM node WHERE id=?1 AND parent IS NULL AND NOT EXISTS(SELECT 1 FROM panel WHERE root=?1)",[root.0]).map_err(err);
+                return Err(match cleanup{Ok(_)=>error,Err(second)=>format!("{error}; cache cleanup: {second}")});
+            }
+        };
+        let evicted=next.retain(root.0,bytes);
+        // Only defer this exact oversized root, never a batch of older cache victims.
+        if evicted.as_slice()==[root.0] {
+            if let Some((nodes,measured_bytes))=measured {
+                if nodes < next.measure_nodes() && self.try_defer_retirement(root,nodes,measured_bytes).unwrap_or(false) {
+                    *self.navigation_roots.borrow_mut()=next;return Ok(());
+                }
+            }
+        }
+        let tx=self.db.unchecked_transaction().map_err(err)?;
+        for id in evicted {Self::evict_inactive(&tx,id)?;}
+        tx.commit().map_err(err)?;*self.navigation_roots.borrow_mut()=next;Ok(())
+    }
+    pub(super) fn revive_navigation_root(&self,root:RowId)->Result<bool> {
+        let mut next=self.navigation_roots.borrow().clone();if !next.activate(root.0){return Ok(false);}
+        let tx=self.db.unchecked_transaction().map_err(err)?;
+        // Fresh native root identity/path validation occurs before install_panel.
+        // Children from the unwatched interval are display data, never proof.
+        tx.execute(MARK_FIELDS,[root.0]).map_err(err)?;
+        tx.execute(DEMOTE,[root.0]).map_err(err)?;
+        tx.execute(MARK_DIRECTORIES,[root.0]).map_err(err)?;
+        tx.execute(INVALIDATE_DIRECTORY_STATE,params![root.0,state_text(&LoadState::Unknown)]).map_err(err)?;
+        tx.commit().map_err(err)?;*self.navigation_roots.borrow_mut()=next;Ok(true)
+    }
+    pub(crate) fn navigation_refresh_pending(&self,node:RowId)->Result<bool> {
+        self.db.query_row("SELECT EXISTS(SELECT 1 FROM navigation_refresh WHERE node=?)",[node.0],|r|r.get(0)).map_err(err)
+    }
+    pub(crate) fn discard_failed_navigation_refresh(&self,node:RowId)->Result<()> {
+        if !self.navigation_refresh_pending(node)?{return Ok(());}
+        let tx=self.db.unchecked_transaction().map_err(err)?;
+        // A newly denied/failed enumeration must not leave old content presented
+        // as the result of that failed read. Original error reporting is retained.
+        tx.execute("DELETE FROM node WHERE parent=?",[node.0]).map_err(err)?;
+        tx.execute("DELETE FROM navigation_cached_fields WHERE node=?",[node.0]).map_err(err)?;
+        tx.execute("DELETE FROM navigation_refresh WHERE node=?",[node.0]).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+}

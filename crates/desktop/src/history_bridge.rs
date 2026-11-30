@@ -1,0 +1,265 @@
+use crate::*;
+use fm_operations::coordinator::{
+    Coordinator,
+    history::{HistorySnapshot, RecoveryReview, RecoveryStatus},
+};
+use operation_history::HistoryAction;
+fn empty_history() -> HistorySnapshot {
+    HistorySnapshot {
+        checks: Default::default(),
+        next_operation_id: Some(1),
+        undo: vec![],
+        redo: vec![],
+        preserved: vec![],
+        recent: vec![],
+        retained_bytes: 0,
+        can_undo: false,
+        can_redo: false,
+        outcome_unknown: false,
+        completed_move: None, shell_recovery: Vec::new(),
+    }
+}
+impl OperationHub {
+    pub(super) fn history_command(&mut self, command: FileCommand, cx: &mut Context<Self>) {
+        let enabled = self.history.as_ref().is_some_and(|s| match command {
+            FileCommand::Undo => operation_history::undo_target(s, false).is_some(),
+            FileCommand::Redo => operation_history::redo_target(s, false).is_some(),
+            _ => false,
+        });
+        if !self.settings_delete_available() || self.operation_policy.pending_delete().is_some() || !enabled {
+            self.message = "History action is unavailable".into();
+            cx.notify();
+            return;
+        }
+        let owned_history = fm_application::owned_history_directory();
+        let Some(root) = (if self.user_operations { Some(&owned_history) } else { self.roots.first() }) else {
+            return;
+        };
+        match Runtime::capture(
+            next(),
+            CommandOrigin::Menu,
+            OperationKind::Copy,
+            vec![],
+            root,
+        ) {
+            Ok(captured) => self.request(
+                FileRequest {
+                    schema: OPERATION_SCHEMA,
+                    captured,
+                    command,
+                },
+                cx,
+            ),
+            Err(e) => {
+                self.message = e;
+                cx.notify();
+            }
+        }
+    }
+    pub(super) fn history_command_expected(&mut self,command:FileCommand,expected:u64,cx:&mut Context<Self>) {
+        let busy=!self.settings_delete_available() || self.operation_policy.pending_delete().is_some();
+        let target=self.history.as_ref().and_then(|s|match command {
+            FileCommand::Undo=>operation_history::undo_target(s,busy),
+            FileCommand::Redo=>operation_history::redo_target(s,busy),_=>None,
+        });
+        if target!=Some(expected) {self.message=fm_settings::localization::tr("操作记录已变化，请重新选择撤销或重做").into();self.history_ui_revision=self.history_ui_revision.wrapping_add(1);cx.notify();return;}
+        self.history_command(command,cx);
+    }
+    pub(super) fn review_history(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.system_pending>0 || self.recycle.is_busy() || fm_platform_windows::native_drag::is_active() {
+            self.message="Shared operation still running; history command not started".into();cx.notify();return;
+        }
+        let generation = self.history_generation.wrapping_add(1);
+        match self.runtime.review_owned_history(generation) {
+            Ok(()) => {
+                self.history_generation = generation;
+                self.history_pending = Some(generation);
+                self.busy = true;
+                self.progress = None;
+                self.message = "Reviewing owned history journals".into();
+            }
+            Err(e) => self.message = e,
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+    pub(super) fn resume_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.busy || self.system_pending>0 || self.recycle.is_busy() || fm_platform_windows::native_drag::is_active() {
+            self.message="Shared operation still running; history command not started".into();cx.notify();return;
+        }
+        if !self
+            .journals
+            .iter()
+            .any(|j| j.path == path && j.review.status == RecoveryStatus::Ready)
+        {
+            self.message = "Journal requires a successful read-only review".into();
+            cx.notify();
+            return;
+        }
+        let generation = self.history_generation.wrapping_add(1);
+        match self
+            .runtime
+            .resume_owned_history(generation, self.roots.clone(), path.clone())
+        {
+            Ok(()) => {
+                self.history_generation = generation;
+                self.history_pending = Some(generation);
+                self.busy = true;
+                self.progress = None;
+                self.message = "Revalidating selected history journal".into();
+            }
+            Err(e) => self.message = e,
+        }
+        record(
+            serde_json::json!({"event":"history_resume_requested","generation":generation,"path":path}),
+        );
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+    pub(super) fn accept_history_review(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<(PathBuf, RecoveryReview)>, String>,
+    ) {
+        if self.history_pending != Some(generation) {
+            return;
+        }
+        self.history_pending = None;
+        self.busy = false;
+        self.runtime.operation_finished();
+        match result {
+            Ok(reviews) => {
+                self.journals = reviews
+                    .into_iter()
+                    .map(|(path, review)| operation_history::JournalReview { path, review })
+                    .collect();
+                self.message = format!("Reviewed {} owned journals", self.journals.len());
+            }
+            Err(e) => self.message = e,
+        }
+        record(
+            serde_json::json!({"event":"history_review_terminal","generation":generation,"journals":self.journals.len(),"message":self.message}),
+        );
+    }
+    pub(super) fn accept_history_resume(
+        &mut self,
+        generation: u64,
+        result: Result<std::sync::Arc<std::sync::Mutex<Coordinator>>, String>,
+    ) {
+        if self.history_pending != Some(generation) {
+            return;
+        }
+        self.history_pending = None;
+        match result.and_then(|coordinator| self.runtime.install_history(coordinator)) {
+            Ok(snapshot) => {
+                match snapshot.next_operation_id {
+                    Some(n) if n < i64::MAX as u64 => {
+                        IDS.fetch_max(n, Ordering::Relaxed);
+                        self.operation_ids_exhausted = false;
+                    }
+                    _ => self.operation_ids_exhausted = true,
+                }
+                self.undo_depth = snapshot.undo.len();
+                self.history = Some(snapshot);
+                self.message = "History restored; choose Undo or Redo explicitly".into();
+            }
+            Err(e) => {
+                self.runtime.operation_finished();
+                self.message = e;
+            }
+        }
+        self.busy = false;
+        record(
+            serde_json::json!({"event":"history_resume_terminal","generation":generation,"message":self.message}),
+        );
+    }
+}
+impl Browser {
+    pub(super) fn sync_history_panel(&mut self, cx: &mut Context<Self>) {
+        let owner=cx.entity_id().as_u64();let visible=self.show_history;
+        self.operations.update(cx,|hub,_|hub.runtime.set_history_checks_visible(owner,visible));
+        let hub = self.operations.read(cx);
+        let settings_redo = self.preferences.read(cx).settings_history_target(true);
+        if self.seen_history_revision == hub.history_ui_revision && self.history_panel.read(cx).settings_redo == settings_redo {
+            return;
+        }
+        self.seen_history_revision = hub.history_ui_revision;
+        let raw = hub.history.clone().unwrap_or_else(empty_history);
+        let prefs = operation_preferences_host::snapshot(cx);
+        let snapshot = fm_operations::preferences::history_for_display(raw.clone(), &prefs.operations).unwrap_or(raw);
+        let busy = !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some();
+        let expanded=self.show_history;
+        let active_operation=hub.busy;
+        let progress = prefs.operations.show_progress.then(|| hub.progress.clone()).flatten();
+        let journals = hub.journals.clone();
+        let settings_activity = hub.settings_activity.clone();
+        self.history_panel.update(cx, |panel, cx| {
+            panel.settings_activity = settings_activity;
+            panel.settings_redo = settings_redo;
+            panel.configure_popup(expanded,cx);
+            panel.active_operation(active_operation);
+            panel.update(snapshot, busy, progress, journals, cx)
+        });
+    }
+    pub(super) fn history_action(&mut self, action: HistoryAction, cx: &mut Context<Self>) {
+        let locate = matches!(&action, HistoryAction::Locate(_));
+        let copy_path=matches!(&action,HistoryAction::CopyPath(_));
+        match action {
+            HistoryAction::UndoOperation(id)=>self.operations.update(cx,|h,cx|h.history_command_expected(FileCommand::Undo,id,cx)),
+            HistoryAction::RedoOperation(id)=>self.operations.update(cx,|h,cx|h.history_command_expected(FileCommand::Redo,id,cx)),
+            HistoryAction::RedoSettings(edit) => {
+                if self.preferences.read(cx).settings_history_target(true) == Some(edit) {
+                    self.step_preferences(true, cx);
+                }
+            }
+            HistoryAction::Undo => self
+                .operations
+                .update(cx, |h, cx| h.history_command(FileCommand::Undo, cx)),
+            HistoryAction::Redo => self
+                .operations
+                .update(cx, |h, cx| h.history_command(FileCommand::Redo, cx)),
+            HistoryAction::Cancel => {
+                if self.operations.read(cx).recycle.is_busy() {
+                    self.operations.update(cx,|hub,cx| {
+                        hub.recycle.cancel_running();hub.runtime.wake_handle().notify();cx.notify();
+                    });
+                } else { self.cancel_active_operation(cx); }
+            }
+            HistoryAction::ReviewJournal(_) => {
+                self.operations.update(cx, |h, cx| h.review_history(cx))
+            }
+            HistoryAction::ResumeJournal(path) => self
+                .operations
+                .update(cx, |h, cx| h.resume_history(path, cx)),
+            HistoryAction::JournalFolder(path)=>{
+                if self.operations.read(cx).journals.iter().any(|journal|journal.path==path) {
+                    if let Some(parent)=path.parent() {
+                        let parent=parent.to_owned();
+                        record(serde_json::json!({"event":"history_recovery_folder","path":parent}));
+                        self.show_history=false;
+                        self.navigate_at(self.active,parent,cx);
+                    }
+                }
+            }
+            HistoryAction::Open(file) | HistoryAction::Locate(file) | HistoryAction::CopyPath(file) => {
+                let command = if copy_path {SystemCommand::CopyPath} else if locate {
+                    SystemCommand::Reveal
+                } else {
+                    SystemCommand::Open
+                };
+                let request = SystemRequest {
+                    schema: SYSTEM_COMMAND_SCHEMA,
+                    id: next(),
+                    origin: CommandOrigin::Menu,
+                    session: self.tabs[self.active].session.id,
+                    command,
+                    files: vec![file],
+                };
+                let owner = self.native_handle;
+                self.operations
+                    .update(cx, |h, cx| h.system(request, owner, cx));
+            }
+            _ => {}
+        }
+    }
+}

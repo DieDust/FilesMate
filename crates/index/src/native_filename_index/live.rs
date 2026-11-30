@@ -1,0 +1,1216 @@
+//! One bounded writer follows local folders with the account's usual access.
+mod baseline;
+mod directory_listing;
+pub(super) mod io_budget;
+mod journal;
+mod legacy;
+mod pacing;
+mod store;
+#[cfg(test)]
+mod tests;
+mod watch;
+
+use super::*;
+pub use baseline::MemoryBaseline;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Prefix},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+const WATCH_INTERVAL: Duration = Duration::from_millis(80);
+const WRITER_WAIT: Duration = Duration::from_millis(250);
+const WATCH_RETRY: Duration = Duration::from_secs(15);
+const RESCAN_DELAY: Duration = Duration::from_secs(3);
+const DEGRADED_RESCAN_MIN: Duration = Duration::from_secs(60);
+const DEGRADED_RESCAN_MAX: Duration = Duration::from_secs(600);
+const MAX_ROOTS: usize = 26;
+const MAX_WRITERS: usize = 2;
+const MAX_PENDING_PATHS: usize = 512;
+const MAX_PENDING_UNITS: usize = 64 * 1024;
+const MAX_PENDING_DIRECTORIES: usize = 128;
+const POSTING_MERGE_DELAY: Duration = Duration::from_secs(300);
+const POSTING_MERGE_INTERVAL: Duration = Duration::from_secs(15);
+const POSTING_MERGE_PRESSURE_INTERVAL: Duration = Duration::from_secs(3);
+const POSTING_MERGE_START: usize = 1024;
+const POSTING_MERGE_RETAIN: usize = 512;
+const POSTING_MERGE_PRESSURE: usize = 6144;
+
+fn physical_directory(attributes: u32) -> bool {
+    attributes & (DIRECTORY | REPARSE_POINT) == DIRECTORY
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveRoot {
+    pub root: PathBuf,
+    pub storage: PathBuf,
+    pub exclude: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStatus {
+    pub root: PathBuf,
+    pub storage: PathBuf,
+    pub ready: bool,
+    pub memory_ready: bool,
+    pub scanning: bool,
+    pub detail: Option<String>,
+    pub phase: LivePhase,
+    pub entries: u64,
+    pub skipped: u64,
+    pub watching: bool,
+    pub indexed_entries: Option<u64>,
+    pub check: Option<LiveCheck>,
+    pub journal_progress: Option<LiveJournalProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveCheck {
+    Incremental,
+    Full,
+    JournalGap,
+    VolumeLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveJournalProgress {
+    pub stage: LiveJournalStage,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl LiveJournalProgress {
+    pub fn percent(&self) -> Option<u8> {
+        (self.total_bytes != 0).then(|| {
+            (u128::from(self.processed_bytes.min(self.total_bytes)) * 100 / u128::from(self.total_bytes)) as u8
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveJournalStage {
+    WaitingForBatch,
+    ReadingJournal,
+    ResolvingPaths,
+    UpdatingFiles,
+    CheckingDirectories,
+    SavingIndex,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LivePhase {
+    #[default]
+    Queued,
+    Enumerating,
+    Finalizing,
+    Ready,
+    Retrying,
+}
+
+/// Owns the streaming scan and watcher threads of one installed profile.
+pub struct LiveIndex {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl LiveIndex {
+    pub fn start(roots: Vec<LiveRoot>) -> Result<Self> {
+        if roots.len() > MAX_ROOTS {
+            return Err("Too many native index sources".into());
+        }
+        let mut stores = HashSet::new();
+        let mut source_keys = HashSet::new();
+        for root in &roots {
+            validate_path_shape(&root.root)?;
+            validate_path_shape(&root.storage)?;
+            if !source_keys.insert(key(&root.root)) || !stores.insert(key(&root.storage)) {
+                return Err("Each native index source needs its own root and storage".into());
+            }
+        }
+        let scopes = Arc::new(
+            roots
+                .into_iter()
+                .map(|root| Scope::new(root, &stores))
+                .collect::<Result<Vec<_>>>()?,
+        );
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            wake: Condvar::new(),
+            state: Mutex::new(scopes.iter().map(|scope| {
+                let mut mail = Mailbox::new(scope);
+                mail.bootstrap = Bootstrap::Inspecting;
+                mail
+            }).collect()),
+        });
+        let mut live = Self {
+            shared,
+            threads: Vec::new(),
+        };
+        if !scopes.is_empty() {
+            let sources = scopes.clone();
+            let shared = live.shared.clone();
+            live.threads.push(
+                thread::Builder::new()
+                    .name("fm-native-index-watch".into())
+                    .spawn(move || watch_roots(&sources, &shared))?,
+            );
+            let sources = scopes.clone();
+            let shared = live.shared.clone();
+            live.threads.push(
+                thread::Builder::new()
+                    .name("fm-native-index-baseline".into())
+                    .spawn(move || collect_baselines(&sources, &shared))?,
+            );
+            for (worker, indices) in writer_groups(&scopes).into_iter().enumerate() {
+                let shared = live.shared.clone();
+                let scopes = scopes.clone();
+                live.threads.push(
+                    thread::Builder::new()
+                        .name(format!("fm-native-index-write-{worker}"))
+                        .spawn(move || scan_roots(&scopes, &indices, &shared))?,
+                );
+            }
+        }
+        Ok(live)
+    }
+
+    pub fn status(&self) -> Vec<LiveStatus> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|mail| mail.status.clone())
+            .collect()
+    }
+
+    pub fn changes_for(&self, storage: &Path) -> Option<LiveChanges> {
+        let state = self.shared.state.lock().unwrap_or_else(|error| error.into_inner());
+        let index = state.iter().position(|mail| mail.status.storage == storage)?;
+        Some(LiveChanges { shared: self.shared.clone(), index })
+    }
+
+    pub fn rebuild(&self, root: &Path) -> Result<()> {
+        self.request_check(root, true)
+    }
+
+    pub fn retry(&self, root: &Path) -> Result<()> {
+        self.request_check(root, false)
+    }
+
+    fn request_check(&self, root: &Path, force_full: bool) -> Result<()> {
+        let wanted = key(root);
+        self.shared.edit(|mailboxes| {
+            let mailbox = mailboxes
+                .iter_mut()
+                .find(|mail| key(&mail.status.root) == wanted)
+                .ok_or("Unknown native index source")?;
+            mailbox.require_rescan();
+            mailbox.immediate = true;
+            mailbox.force_full |= force_full;
+            mailbox.requested = true;
+            Ok(())
+        })
+    }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.shared.stop.store(true, Ordering::Release);
+        // Holding the mailbox lock orders the notification against going to sleep.
+        self.shared.edit(|_| ());
+        for thread in &self.threads {
+            thread.thread().unpark();
+        }
+        let mut panicked = false;
+        for thread in self.threads.drain(..) {
+            panicked |= thread.join().is_err();
+        }
+        if panicked {
+            return Err("Native index worker stopped unexpectedly".into());
+        }
+        Ok(())
+    }
+}
+
+/// The watcher's source-local view of paths that are waiting to be committed.
+#[derive(Clone)]
+pub struct LiveChanges {
+    shared: Arc<Shared>,
+    index: usize,
+}
+
+pub struct LiveChangeView {
+    pub revision: u64,
+    pub paths: BTreeMap<PathBuf, bool>,
+    pub complete: bool,
+    pub memory: Option<Arc<MemoryBaseline>>,
+}
+
+impl LiveChanges {
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.index == other.index && Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.shared.state.lock().unwrap_or_else(|error| error.into_inner())[self.index].revision
+    }
+
+    pub fn memory_baseline(&self) -> Option<Arc<MemoryBaseline>> {
+        let state = self.shared.state.lock().unwrap_or_else(|error| error.into_inner());
+        state[self.index].bootstrap.memory().cloned()
+    }
+
+    pub fn view(&self) -> LiveChangeView {
+        let state = self.shared.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mail = &state[self.index];
+        let active = match mail.in_flight.as_deref() {
+            Some(Batch::Paths(paths)) => Some(paths),
+            _ => None,
+        };
+        let paths = active.into_iter().flatten().chain(&mail.pending)
+            .filter_map(|(path, change)| change.present.map(|present| (path.clone(), present)))
+            .collect();
+        LiveChangeView {
+            revision: mail.revision,
+            paths,
+            complete: mail.pending_directories.is_none()
+                && !matches!(mail.in_flight.as_deref(), Some(Batch::Directories(_)))
+                && (!mail.status.memory_ready || !mail.rescan && mail.status.watching),
+            memory: mail.bootstrap.memory().cloned(),
+        }
+    }
+}
+
+fn writer_groups(scopes: &[Scope]) -> Vec<Vec<usize>> {
+    let mut by_drive = BTreeMap::<u8, Vec<usize>>::new();
+    for (index, scope) in scopes.iter().enumerate() {
+        // The SQLite database and WAL are written to storage. Separate indexed
+        // volumes often share the same destination disk.
+        let drive = match scope.root.storage.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter.to_ascii_uppercase(),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        by_drive.entry(drive).or_default().push(index);
+    }
+    let workers = by_drive.len().min(MAX_WRITERS);
+    let mut groups = vec![Vec::new(); workers];
+    for (index, indices) in by_drive.into_values().enumerate() {
+        groups[index % workers].extend(indices);
+    }
+    groups
+}
+
+impl Drop for LiveIndex {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+struct Scope {
+    root: LiveRoot,
+    root_key: String,
+    excluded: Vec<String>,
+    sqlite_temp: Option<String>,
+}
+
+impl Scope {
+    fn new(root: LiveRoot, stores: &HashSet<String>) -> Result<Self> {
+        let root_key = key(&root.root);
+        let mut excluded = root
+            .exclude
+            .iter()
+            .map(|path| {
+                validate_path_shape(path)?;
+                Ok(key(path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        excluded.extend(stores.iter().cloned());
+        if excluded.iter().any(|path| contains(path, &root_key)) {
+            return Err("An index store or exclusion contains the entire source root".into());
+        }
+        excluded.retain(|path| contains(&root_key, path));
+        excluded.sort_unstable();
+        excluded.dedup();
+        let temp = key(&std::env::temp_dir());
+        let sqlite_temp = contains(&root_key, &temp).then_some(temp);
+        Ok(Self {
+            root,
+            root_key,
+            excluded,
+            sqlite_temp,
+        })
+    }
+
+    fn excluded(&self, path: &Path) -> bool {
+        let path = key(path);
+        self.excluded.iter().any(|root| contains(root, &path))
+            || self.sqlite_temp.as_ref().is_some_and(|temp| {
+                path.rsplit_once('\\')
+                    .is_some_and(|(parent, name)| parent == temp && name.starts_with("etilqs_"))
+            })
+    }
+
+    fn excludes_below(&self, path: &Path) -> bool {
+        let path = key(path);
+        self.excluded
+            .iter()
+            .any(|excluded| contains(&path, excluded))
+            || self
+                .sqlite_temp
+                .as_ref()
+                .is_some_and(|temp| contains(&path, temp))
+    }
+
+    fn inspect_root(&self) -> Result<FileId> {
+        let resolved = fs::canonicalize(&self.root.root)?;
+        if key(&resolved) != self.root_key {
+            return Err("Native index roots must be physical directories".into());
+        }
+        let entry = fm_platform_windows::inspect(&self.root.root)?;
+        if !entry.is_dir
+            || entry.is_link
+            || entry
+                .details
+                .attributes
+                .is_some_and(|attr| attr & REPARSE_POINT != 0)
+        {
+            return Err("Native index roots must be physical directories".into());
+        }
+        Ok(entry.file.id)
+    }
+}
+
+fn validate_path_shape(path: &Path) -> Result<()> {
+    let mut parts = path.components();
+    let disk = matches!(parts.next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    if !path.is_absolute()
+        || !disk
+        || parts.any(|part| {
+            !matches!(part, Component::RootDir)
+                && !matches!(part, Component::Normal(name) if validate_name(name).is_ok())
+        })
+    {
+        return Err("Native index sources and stores must use absolute local drive paths".into());
+    }
+    Ok(())
+}
+
+fn key(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('/', "\\");
+    fold(
+        value
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&value)
+            .trim_end_matches('\\'),
+    )
+}
+
+fn contains(parent: &str, path: &str) -> bool {
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('\\'))
+}
+
+struct Shared {
+    stop: AtomicBool,
+    state: Mutex<Vec<Mailbox>>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        if self.stopped() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Native index stopped").into());
+        }
+        Ok(())
+    }
+
+    fn edit<T>(&self, f: impl FnOnce(&mut [Mailbox]) -> T) -> T {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let value = f(&mut state);
+        self.wake.notify_all();
+        value
+    }
+}
+
+struct Mailbox {
+    status: LiveStatus,
+    bootstrap: Bootstrap,
+    watching: Option<bool>,
+    rescan: bool,
+    immediate: bool,
+    force_full: bool,
+    requested: bool,
+    wal: pacing::WalSchedule,
+    revision: u64,
+    pending: BTreeMap<PathBuf, Change>,
+    pending_directories: Option<DirtyDirectories>,
+    pending_since: Option<Instant>,
+    units: usize,
+    in_flight: Option<Arc<Batch>>,
+    posting_backlog: usize,
+    posting_merge_at: Option<Instant>,
+}
+
+enum Bootstrap {
+    Inspecting,
+    Collecting,
+    Staged(Arc<MemoryBaseline>),
+    Complete,
+}
+
+impl Bootstrap {
+    fn memory(&self) -> Option<&Arc<MemoryBaseline>> {
+        match self {
+            Self::Staged(memory) => Some(memory),
+            _ => None,
+        }
+    }
+}
+
+impl Mailbox {
+    fn new(scope: &Scope) -> Self {
+        Self {
+            status: LiveStatus {
+                root: scope.root.root.clone(),
+                storage: scope.root.storage.clone(),
+                ready: false,
+                memory_ready: false,
+                scanning: true,
+                detail: None,
+                phase: LivePhase::Queued,
+                entries: 0,
+                skipped: 0,
+                watching: false,
+                indexed_entries: None,
+                check: None,
+                journal_progress: None,
+            },
+            bootstrap: Bootstrap::Complete,
+            watching: None,
+            rescan: true,
+            immediate: true,
+            force_full: false,
+            requested: false,
+            wal: pacing::WalSchedule::default(),
+            revision: 0,
+            pending: BTreeMap::new(),
+            pending_directories: None,
+            pending_since: None,
+            units: 0,
+            in_flight: None,
+            posting_backlog: 0,
+            posting_merge_at: None,
+        }
+    }
+
+    fn wants_reconcile(&self, continuing: bool, schedule: &ReconcileSchedule, now: Instant) -> bool {
+        (self.watching.is_some() || self.status.ready && !self.force_full)
+            && (self.immediate || continuing
+                || (self.rescan || self.watching != Some(true)) && now >= schedule.next)
+    }
+
+    fn require_rescan(&mut self) {
+        self.rescan = true;
+        self.status.scanning = true;
+        if self.status.phase == LivePhase::Ready {
+            self.status.phase = LivePhase::Queued;
+        }
+        self.clear_pending();
+    }
+
+    fn clear_pending(&mut self) {
+        if self.pending_since.is_some() {
+            self.revision += 1;
+        }
+        self.pending.clear();
+        self.pending_directories = None;
+        self.pending_since = None;
+        self.units = 0;
+    }
+
+    fn set_posting_backlog(&mut self, backlog: usize, now: Instant) {
+        let previous = std::mem::replace(&mut self.posting_backlog, backlog);
+        // Pending additions are already searchable. Keep small deltas available
+        // so a file created and removed shortly after never dirties packed pages.
+        if backlog <= POSTING_MERGE_RETAIN {
+            self.posting_merge_at = None;
+        } else if backlog >= POSTING_MERGE_PRESSURE && previous < POSTING_MERGE_PRESSURE {
+            self.posting_merge_at = Some(now + POSTING_MERGE_PRESSURE_INTERVAL);
+        } else if backlog >= POSTING_MERGE_START {
+            self.posting_merge_at.get_or_insert(now + POSTING_MERGE_DELAY);
+        }
+    }
+
+    fn merge_due(&self, now: Instant) -> bool {
+        self.status.ready && !self.rescan && self.wal.allow_merge()
+            && self.posting_merge_at.is_some_and(|at| now >= at)
+            && (self.pending_since.is_none() || self.posting_backlog >= POSTING_MERGE_PRESSURE)
+    }
+
+    fn record(&mut self, paths: Vec<(PathBuf, Change)>) {
+        let tracks_baseline = matches!(self.bootstrap, Bootstrap::Collecting | Bootstrap::Staged(_));
+        if paths.is_empty() || self.rescan && !self.status.ready && !tracks_baseline {
+            return;
+        }
+        self.revision += 1;
+        for (path, change) in paths {
+            if let Some(directories) = &mut self.pending_directories {
+                if !directories.record(&self.status.root, &path, change) {
+                    self.require_rescan();
+                    return;
+                }
+                continue;
+            }
+            if let Some(existing) = self.pending.get_mut(&path) {
+                existing.moved_in |= change.moved_in;
+                existing.metadata |= change.metadata;
+                existing.structural |= change.structural;
+                existing.present = change.present.or(existing.present);
+                continue;
+            }
+            self.units += path.as_os_str().encode_wide().count();
+            if self.pending.len() >= MAX_PENDING_PATHS || self.units > MAX_PENDING_UNITS {
+                let mut directories = DirtyDirectories::default();
+                if !self
+                    .pending
+                    .iter()
+                    .map(|(path, change)| (path, *change))
+                    .chain(std::iter::once((&path, change)))
+                    .all(|(path, change)| directories.record(&self.status.root, path, change))
+                {
+                    self.require_rescan();
+                    return;
+                }
+                self.pending.clear();
+                self.units = 0;
+                self.pending_directories = Some(directories);
+            } else {
+                self.pending.insert(path, change);
+            }
+            self.pending_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn take_batch(&mut self) -> Option<Arc<Batch>> {
+        self.pending_since.take()?;
+        self.units = 0;
+        let batch = Arc::new(match self.pending_directories.take() {
+            Some(directories) => Batch::Directories(directories),
+            None => Batch::Paths(std::mem::take(&mut self.pending)),
+        });
+        self.in_flight = Some(batch.clone());
+        Some(batch)
+    }
+}
+
+#[derive(Default)]
+struct DirtyDirectories {
+    paths: BTreeSet<PathBuf>,
+    units: usize,
+    root_metadata: bool,
+}
+
+impl DirtyDirectories {
+    /// Retain the exact affected subtrees when a busy directory exhausts
+    /// the file-event budget. A kernel gap still has no known scope.
+    fn record(&mut self, root: &Path, path: &Path, change: Change) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if parent == root {
+            // A change to a top-level file's size or timestamps need not
+            // turn a burst in another folder into a whole-drive repair.
+            if change.metadata && !change.structural {
+                self.root_metadata = true;
+                return true;
+            }
+            return false;
+        }
+        if !parent.starts_with(root) {
+            return false;
+        }
+        if self.paths.iter().any(|known| parent.starts_with(known)) {
+            return true;
+        }
+        self.paths.retain(|known| {
+            if known.starts_with(parent) {
+                self.units -= known.as_os_str().encode_wide().count();
+                false
+            } else {
+                true
+            }
+        });
+        let units = parent.as_os_str().encode_wide().count();
+        if self.paths.len() >= MAX_PENDING_DIRECTORIES || self.units + units > MAX_PENDING_UNITS {
+            return false;
+        }
+        self.paths.insert(parent.to_path_buf());
+        self.units += units;
+        true
+    }
+}
+
+fn watch_roots(scopes: &[Scope], shared: &Shared) {
+    let mut watchers = scopes
+        .iter()
+        .map(|_| (None::<(watch::Watch, FileId)>, Instant::now()))
+        .collect::<Vec<_>>();
+    while !shared.stopped() {
+        for (index, (watch, retry_at)) in watchers.iter_mut().enumerate() {
+            let scope = &scopes[index];
+            if let Some((active, directory)) = watch {
+                if Instant::now() >= *retry_at {
+                    *retry_at = Instant::now() + WATCH_RETRY;
+                    if scope.inspect_root().ok() != Some(*directory) {
+                        *watch = None;
+                        shared.edit(|mail| {
+                            mail[index].status.ready = false;
+                            mail[index].watching = Some(false);
+                            mail[index].status.watching = false;
+                            mail[index].require_rescan();
+                        });
+                        continue;
+                    }
+                }
+                match active.poll() {
+                    Ok(watch::Poll::Pending) => {}
+                    Ok(watch::Poll::Rescan) => shared.edit(|mail| mail[index].require_rescan()),
+                    Ok(watch::Poll::Changes(paths)) => {
+                        let paths = paths
+                            .into_iter()
+                            .map(|event| {
+                                (
+                                    scope.root.root.join(event.path),
+                                    Change {
+                                        moved_in: event.moved_in,
+                                        metadata: event.metadata,
+                                        structural: !event.metadata,
+                                        present: event.present,
+                                    },
+                                )
+                            })
+                            .filter(|(path, _)| !scope.excluded(path))
+                            .collect::<Vec<_>>();
+                        if !paths.is_empty() {
+                            shared.edit(|mail| mail[index].record(paths));
+                        }
+                    }
+                    Err(_) => {
+                        *watch = None;
+                        *retry_at = Instant::now() + WATCH_RETRY;
+                        shared.edit(|mail| {
+                            mail[index].watching = Some(false);
+                            mail[index].status.watching = false;
+                            mail[index].require_rescan();
+                        });
+                    }
+                }
+            } else if Instant::now() >= *retry_at {
+                *retry_at = Instant::now() + WATCH_RETRY;
+                *watch = scope.inspect_root().ok().and_then(|directory| {
+                    watch::Watch::open(&scope.root.root)
+                        .ok()
+                        .map(|watch| (watch, directory))
+                });
+                shared.edit(|mail| {
+                    let changed = mail[index].watching != Some(watch.is_some());
+                    mail[index].watching = Some(watch.is_some());
+                    mail[index].status.watching = watch.is_some();
+                    if changed {
+                        mail[index].require_rescan();
+                        // Refresh the uncovered interval when a watch returns,
+                        // even if periodic polling is currently backed off.
+                        mail[index].immediate |= watch.is_some();
+                    }
+                });
+            }
+        }
+        watch::wait_for_change(
+            watchers
+                .iter()
+                .filter_map(|(slot, _)| slot.as_ref().map(|(watch, _)| watch)),
+            WATCH_INTERVAL,
+        );
+    }
+}
+
+enum Job {
+    Full,
+    RecoverJournalGap,
+    Baseline(Arc<MemoryBaseline>),
+    Changes(Arc<Batch>),
+    Journal(journal::Repair),
+}
+
+enum Batch {
+    Paths(BTreeMap<PathBuf, Change>),
+    Directories(DirtyDirectories),
+}
+
+enum Work {
+    Update(Arc<Batch>, bool),
+    Reconcile {
+        mode: journal::Reconcile,
+        watcher_initialized: bool,
+        defer_full: bool,
+    },
+    MergePostings,
+    Checkpoint,
+    SaveBaseline(Arc<MemoryBaseline>),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Change {
+    moved_in: bool,
+    metadata: bool,
+    structural: bool,
+    present: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Current,
+    NoWatcher,
+    GapDuringScan,
+    GapWithJournal,
+    Failed,
+}
+
+struct ReconcileSchedule {
+    next: Instant,
+    backoff: Option<Duration>,
+}
+
+impl ReconcileSchedule {
+    fn new() -> Self {
+        Self {
+            next: Instant::now(),
+            backoff: None,
+        }
+    }
+
+    fn complete(&mut self, coverage: Coverage, elapsed: Duration) {
+        if coverage == Coverage::GapWithJournal {
+            // A notification overflow with a usable checkpoint only needs
+            // another journal pass. Do not inherit an enumeration backoff.
+            self.backoff = None;
+            self.next = Instant::now() + RESCAN_DELAY;
+            return;
+        }
+        let first = match coverage {
+            Coverage::Current => None,
+            Coverage::NoWatcher => Some(DEGRADED_RESCAN_MIN.max(elapsed)),
+            Coverage::GapDuringScan => Some(RESCAN_DELAY),
+            Coverage::GapWithJournal => unreachable!(),
+            Coverage::Failed => Some(WATCH_RETRY.max(elapsed)),
+        };
+        self.backoff = first.map(|first| {
+            self.backoff
+                .map_or(first, |last| {
+                    last.saturating_mul(2).max(DEGRADED_RESCAN_MIN).max(elapsed)
+                })
+                .min(DEGRADED_RESCAN_MAX)
+        });
+        self.next = Instant::now() + self.backoff.unwrap_or(RESCAN_DELAY);
+    }
+}
+
+fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
+    pacing::enter_background();
+    let mut cold = Vec::new();
+    // Read every existing snapshot before beginning any slow filesystem work.
+    for (index, scope) in scopes.iter().enumerate() {
+        if shared.stopped() { return; }
+        if let Ok(Some(saved)) = store::reusable(scope) {
+            let backlog = store::posting_backlog(scope).unwrap_or_default();
+            let has_wal = store::has_wal(scope);
+            shared.edit(|mail| {
+                let mail = &mut mail[index];
+                mail.bootstrap = Bootstrap::Complete;
+                mail.status.ready = true;
+                mail.status.indexed_entries = saved.indexed_entries;
+                let now = Instant::now();
+                mail.set_posting_backlog(backlog, now);
+                if has_wal { mail.wal.inherit(now); }
+            });
+        } else if store::can_capture(scope) {
+            cold.push(index);
+        } else {
+            shared.edit(|mail| mail[index].bootstrap = Bootstrap::Complete);
+        }
+    }
+
+    let budget = baseline::memory_budget();
+    for index in cold {
+        let scope = &scopes[index];
+        let free = {
+            let mut mail = shared.state.lock().unwrap_or_else(|error| error.into_inner());
+            while mail[index].watching.is_none() && !shared.stopped() {
+                mail = shared.wake.wait_timeout(mail, WRITER_WAIT)
+                    .unwrap_or_else(|error| error.into_inner()).0;
+            }
+            if shared.stopped() { return; }
+            let used = mail.iter().filter_map(|slot| slot.bootstrap.memory())
+                .map(|snapshot| snapshot.memory_bytes()).sum::<usize>();
+            let start = &mut mail[index];
+            start.bootstrap = Bootstrap::Collecting;
+            start.rescan = false;
+            start.immediate = false;
+            start.status.phase = LivePhase::Enumerating;
+            start.status.check = Some(LiveCheck::Full);
+            budget.saturating_sub(used)
+        };
+        let captured = baseline::collect(scope, shared, free, |entries, skipped| {
+            shared.edit(|mail| {
+                mail[index].status.entries = entries;
+                mail[index].status.skipped = skipped;
+            });
+        });
+        if shared.stopped() { return; }
+        shared.edit(|mail| {
+            let mail = &mut mail[index];
+            match captured {
+                Ok(snapshot) => {
+                    mail.status.entries = snapshot.len();
+                    mail.status.skipped = snapshot.skipped;
+                    mail.status.indexed_entries = Some(snapshot.len());
+                    mail.status.memory_ready = true;
+                    mail.status.phase = LivePhase::Finalizing;
+                    mail.bootstrap = Bootstrap::Staged(Arc::new(snapshot));
+                    mail.revision += 1;
+                }
+                Err(_) => {
+                    mail.bootstrap = Bootstrap::Complete;
+                    mail.require_rescan();
+                    mail.immediate = true;
+                    mail.status.phase = LivePhase::Queued;
+                }
+            }
+        });
+    }
+}
+
+fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
+    pacing::enter_background();
+    let _io_budget = io_budget::enter(shared.clone());
+    let mut schedules = scopes
+        .iter()
+        .map(|_| ReconcileSchedule::new())
+        .collect::<Vec<_>>();
+    let mut recovery = scopes
+        .iter()
+        .map(|_| journal::Recovery::default())
+        .collect::<Vec<_>>();
+    let mut scan_skips = vec![0u64; scopes.len()];
+    let mut activity = None;
+    let mut storage_available = Instant::now();
+    let mut first_source = 0;
+    'scan: while !shared.stopped() {
+        let mut worked = false;
+        let now = Instant::now();
+        let sample_disk = now >= storage_available && {
+            let state = shared.state.lock().unwrap_or_else(|error| error.into_inner());
+            indices.iter().any(|&index| {
+                let mail = &state[index];
+                mail.status.scanning || mail.pending_since.is_some() || mail.merge_due(now)
+                    || mail.wal.due(now) || mail.status.ready && recovery[index].due(now)
+            })
+        };
+        let disk_busy = sample_disk
+            && activity.get_or_insert_with(|| pacing::DiskActivity::start(now)).busy(now);
+        if !sample_disk && now >= storage_available {
+            activity = None;
+        }
+        let start = first_source;
+        for offset in 0..indices.len() {
+            if Instant::now() < storage_available {
+                break;
+            }
+            let slot = (start + offset) % indices.len();
+            let index = indices[slot];
+            let scope = &scopes[index];
+            if shared.stopped() {
+                break 'scan;
+            }
+            let watcher_batch = {
+                let state = shared.state.lock().unwrap_or_else(|error| error.into_inner());
+                state[index].pending_since.is_some()
+            };
+            let capacity_pressure = (watcher_batch || recovery[index].pending()
+                || disk_busy && recovery[index].due(now))
+                && recovery[index].pressure(scope, now);
+            let job = (|| {
+                let mut mailboxes = shared.state.lock().unwrap_or_else(|error| error.into_inner());
+                let now = Instant::now();
+                let defer_full = !mailboxes[index].requested && indices.iter().copied().any(|peer| {
+                    let other = &mailboxes[peer];
+                    peer != index && other.status.ready && !other.force_full
+                        && !recovery[peer].waiting_for_full()
+                        && other.wants_reconcile(recovery[peer].pending(), &schedules[peer], now)
+                });
+                let mail = &mut mailboxes[index];
+                match &mail.bootstrap {
+                    Bootstrap::Inspecting | Bootstrap::Collecting => return None,
+                    Bootstrap::Staged(_) if defer_full => return None,
+                    Bootstrap::Staged(snapshot) => return Some(Work::SaveBaseline(snapshot.clone())),
+                    Bootstrap::Complete => {}
+                }
+                let watches = mail.watching == Some(true);
+                if !disk_busy && mail.wal.due(now) {
+                    return Some(Work::Checkpoint);
+                }
+                let continuing = recovery[index].pending() && !mail.force_full;
+                let watcher_initialized = mail.watching.is_some();
+                if mail.wants_reconcile(continuing, &schedules[index], now) {
+                    if defer_full && recovery[index].waiting_for_full() {
+                        return None;
+                    }
+                    // A validated journal pass keeps yielding between bounded
+                    // slices. Apply the longer busy-disk policy when starting it.
+                    if !continuing && !pacing::reconcile_due(disk_busy, mail.status.ready,
+                        capacity_pressure || mail.requested, now.saturating_duration_since(schedules[index].next))
+                    {
+                        return None;
+                    }
+                    schedules[index].next = now;
+                    if continuing {
+                        return Some(Work::Reconcile {
+                            mode: journal::Reconcile::Required, watcher_initialized, defer_full,
+                        });
+                    }
+                    mail.immediate = false;
+                    mail.requested = false;
+                    mail.rescan = false;
+                    mail.status.scanning = true;
+                    mail.status.phase = LivePhase::Enumerating;
+                    mail.status.entries = 0;
+                    mail.status.skipped = 0;
+                    mail.status.detail = None;
+                    mail.status.journal_progress = None;
+                    mail.clear_pending();
+                    let mode = if std::mem::take(&mut mail.force_full) {
+                        journal::Reconcile::Forced
+                    } else {
+                        journal::Reconcile::Required
+                    };
+                    return Some(Work::Reconcile { mode, watcher_initialized, defer_full });
+                }
+                if mail.status.ready && watches && !mail.rescan && recovery[index].due(now)
+                    && (!disk_busy || capacity_pressure)
+                {
+                    if let Some(batch) = mail.take_batch() {
+                        return Some(Work::Update(batch, true));
+                    }
+                    return Some(Work::Reconcile {
+                        mode: journal::Reconcile::Periodic, watcher_initialized, defer_full: false,
+                    });
+                }
+                let names = mail.pending_directories.is_some()
+                    || mail.pending.values().any(|change| change.structural);
+                if (!mail.rescan || mail.status.ready && watches)
+                    && mail
+                        .pending_since
+                        .is_some_and(|at| capacity_pressure
+                            || pacing::batch_due(now.duration_since(at), names, disk_busy))
+                {
+                    return mail.take_batch().map(|batch| Work::Update(batch, capacity_pressure));
+                }
+                if !disk_busy && mail.merge_due(now) {
+                    return Some(Work::MergePostings);
+                }
+                None
+            })();
+            let Some(job) = job else {
+                continue;
+            };
+            worked = true;
+            first_source = (slot + 1) % indices.len();
+            let saved_baseline = matches!(&job, Work::SaveBaseline(_));
+            let full = saved_baseline || matches!(&job, Work::Reconcile { .. });
+            let forced = matches!(&job, Work::Reconcile { mode: journal::Reconcile::Forced, .. });
+            let started = Instant::now();
+            let mut replay_pending = false;
+            store::take_wal_pages();
+            let completed = (|| Some(match job {
+                Work::SaveBaseline(snapshot) => {
+                    let checkpoint = snapshot.checkpoint.clone();
+                    let result = store::publish(scope, Job::Baseline(snapshot), index, shared.clone(), checkpoint, true);
+                    if let Ok(publication) = &result {
+                        recovery[index].note_baseline(publication, Duration::ZERO);
+                    }
+                    result.map(|publication| publication.skipped)
+                }
+                Work::Update(batch, true) => recovery[index].update(scope, index, shared, batch),
+                Work::Update(batch, false) => store::update(scope, Job::Changes(batch), index, shared.clone()),
+                Work::Checkpoint => {
+                    let done = store::checkpoint_wal(scope, shared).unwrap_or(false);
+                    shared.edit(|mail| mail[index].wal.complete(done, Instant::now()));
+                    return None;
+                }
+                Work::MergePostings => {
+                    let merged = store::merge_postings(scope, shared);
+                    shared.edit(|mail| {
+                        let mail = &mut mail[index];
+                        if let Ok(remaining) = merged {
+                            mail.posting_backlog = remaining;
+                        }
+                        let interval = if merged.is_err() { POSTING_MERGE_DELAY }
+                            else if mail.posting_backlog >= POSTING_MERGE_PRESSURE {
+                                POSTING_MERGE_PRESSURE_INTERVAL
+                            } else { POSTING_MERGE_INTERVAL };
+                        mail.posting_merge_at = (mail.posting_backlog > POSTING_MERGE_RETAIN)
+                            .then(|| Instant::now() + interval);
+                    });
+                    return None;
+                }
+                Work::Reconcile { mode, watcher_initialized, defer_full } => {
+                    use journal::Outcome;
+                    match recovery[index].run(scope, index, shared, mode, watcher_initialized, defer_full) {
+                        Outcome::Complete(result) => result,
+                        Outcome::Pending => {
+                            replay_pending = true;
+                            return None;
+                        }
+                        Outcome::Idle => return None,
+                        Outcome::DeferredFull => {
+                            shared.edit(|mail| {
+                                let mail = &mut mail[index];
+                                mail.rescan = true;
+                                mail.immediate = true;
+                                mail.status.phase = LivePhase::Queued;
+                                mail.status.check = None;
+                                mail.status.journal_progress = None;
+                                mail.status.entries = 0;
+                                mail.status.skipped = 0;
+                            });
+                            return None;
+                        }
+                        Outcome::Gap => {
+                            shared.edit(|mail| {
+                                mail[index].require_rescan();
+                                mail[index].immediate = true;
+                            });
+                            return None;
+                        }
+                        Outcome::WaitForWatcher => {
+                            schedules[index].next = Instant::now() + WATCH_INTERVAL;
+                            shared.edit(|mail| {
+                                mail[index].status.phase = LivePhase::Queued;
+                                mail[index].status.journal_progress = None;
+                                mail[index].rescan = true;
+                            });
+                            return None;
+                        }
+                    }
+                }
+            }))();
+            let now = Instant::now();
+            let wal_pages = store::take_wal_pages();
+            if wal_pages > 0 {
+                shared.edit(|mail| mail[index].wal.record(wal_pages, now));
+            }
+            // All work on this index storage drive shares the same cooldown.
+            storage_available = now + if replay_pending {
+                pacing::replay_delay(disk_busy)
+            } else {
+                pacing::io_delay(now.duration_since(started), capacity_pressure)
+            };
+            let Some(completed) = completed else { continue; };
+            if shared.stopped() {
+                break 'scan;
+            }
+            let ready = completed.is_ok() || store::reusable(scope).is_ok_and(|state| state.is_some());
+            shared.edit(|mailboxes| {
+                let mail = &mut mailboxes[index];
+                let in_flight = mail.in_flight.take();
+                if matches!(in_flight.as_deref(), Some(Batch::Directories(_)))
+                    || in_flight.is_some() && completed.is_err()
+                {
+                    mail.revision += 1;
+                }
+                mail.status.ready = ready;
+                if saved_baseline {
+                    mail.bootstrap = Bootstrap::Complete;
+                    mail.status.memory_ready = false;
+                    if !ready { mail.status.indexed_entries = None; }
+                    mail.revision += 1;
+                }
+                if !full && completed.is_ok() && mail.rescan && mail.status.phase == LivePhase::Retrying {
+                    // Applying known watcher events does not complete a failed reconciliation.
+                    return;
+                }
+                let watchers_available = mail.watching == Some(true);
+                if full && let Ok(skipped) = &completed {
+                    scan_skips[index] = *skipped;
+                }
+                let failed = completed.is_err();
+                if full || failed && !mail.rescan {
+                    let coverage = if failed {
+                        Coverage::Failed
+                    } else if mail.rescan && !mail.immediate {
+                        if recovery[index].has_checkpoint() {
+                            Coverage::GapWithJournal
+                        } else {
+                            Coverage::GapDuringScan
+                        }
+                    } else if !watchers_available {
+                        Coverage::NoWatcher
+                    } else {
+                        Coverage::Current
+                    };
+                    schedules[index].complete(coverage, started.elapsed());
+                }
+                mail.status.detail = match completed {
+                    Ok(_) if !watchers_available => Some(
+                        "Change notifications are unavailable. The source is checked periodically."
+                            .into(),
+                    ),
+                    Ok(skipped) => (skipped > 0 || scan_skips[index] > 0)
+                        .then(|| "Some inaccessible or changed directories were skipped.".into()),
+                    Err(error) => {
+                        mail.rescan = true;
+                        mail.force_full |= forced;
+                        Some(error.to_string())
+                    }
+                };
+                mail.status.scanning = mail.rescan;
+                mail.status.journal_progress = None;
+                mail.status.phase = if failed {
+                    LivePhase::Retrying
+                } else if mail.rescan {
+                    LivePhase::Queued
+                } else {
+                    LivePhase::Ready
+                };
+            });
+        }
+        if !worked {
+            let state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !shared.stopped() {
+                let _guard = shared.wake.wait_timeout(state, WRITER_WAIT);
+            }
+        }
+    }
+    for &index in indices {
+        // A clean exit preserves any already verified, cursor-only progress.
+        // On a failed save the previous durable cursor is still usable.
+        let _ = recovery[index].save_position(&scopes[index]);
+    }
+}

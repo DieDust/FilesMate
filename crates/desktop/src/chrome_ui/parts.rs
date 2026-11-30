@@ -1,0 +1,769 @@
+use super::{Density, Icon, capacity_fraction, icon_slot};
+use crate::{ui_catalog::Glyph, ui_style};
+use fm_contracts::ThemeSnapshot;
+use gpui::{prelude::*, *};
+#[path="tab_join_geometry.rs"]mod tab_join_geometry;
+#[path="tab_strip_layout.rs"]mod tab_strip_layout;
+pub use tab_strip_layout::{adaptive_tab_plan, adaptive_tab_input_width};
+#[cfg(test)]
+#[path="tab_face_tests.rs"]mod tab_face_tests;
+
+pub struct ShellSlots {
+    pub tabs: AnyElement,
+    pub navigation: AnyElement,
+    pub sidebar: AnyElement,
+    pub bookmarks: AnyElement,
+    pub toolbar: AnyElement,
+    /// Collection belongs above the directory, never in the status bar.
+    pub collection: Option<AnyElement>,
+    pub content: AnyElement,
+    pub preview: Option<AnyElement>,
+    pub status: AnyElement,
+}
+
+pub fn shell(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .font(ui_style::font(t))
+        .text_size(px(t.font_size))
+        .text_color(rgb(t.text))
+        .bg(ui_style::surface(t, t.canvas))
+        .child(slots.tabs)
+        // One continuous paint owner for the navigation row and rail. Regions
+        // touching the active tab must not accumulate an extra layer of alpha.
+        .child(div().flex().flex_col().flex_1().min_h_0().bg(ui_style::browser_frame(t))
+            .child(slots.navigation)
+            .child(div().flex().flex_1().min_h_0().child(slots.sidebar).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .rounded_tl(px(super::metrics(t).card_radius))
+                    .overflow_hidden()
+                    .border_t_1().border_l_1().border_color(rgb(t.border))
+                    .bg(ui_style::surface(t, t.panel))
+                    .child(slots.bookmarks)
+                    .child(slots.toolbar)
+                    .children(slots.collection)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(slots.content)
+                            .children(slots.preview),
+                    ),
+            )))
+        .child(slots.status)
+}
+
+pub fn tab_width(label: &str, t: &ThemeSnapshot, window: &Window) -> f32 {
+    let text: SharedString = label.to_owned().into();
+    let run = TextRun {
+        len: text.len(),
+        font: ui_style::font(t),
+        color: rgb(t.text).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let m = super::metrics(t);
+    (f32::from(
+        window
+            .text_system()
+            .shape_line(text, px(super::ChromeRoles::TAB), &[run], None)
+            .width,
+    ) + m.glyph_slot * 2.
+        + m.gap * 5.)
+        .clamp(121., 192.)
+}
+
+#[derive(Clone, Copy)]
+struct TabJoin {
+    bounds: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+    surface: Hsla,
+}
+
+#[derive(Clone, Default)]
+pub struct TabStripDivider(std::rc::Rc<std::cell::RefCell<Option<TabJoin>>>,std::rc::Rc<std::cell::RefCell<Option<TabJoin>>>);
+
+fn reset_tab_hover(divider:&TabStripDivider){
+    // Neither record may survive a frame in which its tab is removed or clipped.
+    divider.0.borrow_mut().take();divider.1.borrow_mut().take();
+}
+fn record_tab_hover(divider:&TabStripDivider,bounds:Bounds<Pixels>,visible:Bounds<Pixels>,mouse:Point<Pixels>,hover_surface:Hsla){
+    if visible.size.width>px(0.) && visible.contains(&mouse){
+        *divider.1.borrow_mut()=Some(TabJoin{bounds,visible,surface:hover_surface});
+    }
+}
+
+pub(crate) const TAB_HOVER_INSET: f32 = 4.;
+
+fn tab_hover_geometry(face: Bounds<Pixels>, visible: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    let fill = face.inset(px(TAB_HOVER_INSET));
+    let clip = fill.intersect(&visible);
+    (clip.size.width > px(0.) && clip.size.height > px(0.)).then_some((fill, clip))
+}
+
+#[cfg(test)]
+mod hover_record_tests {
+ use super::*;
+ use ::core::prelude::v1::test;
+ fn bounds(left:f32)->Bounds<Pixels>{Bounds::new(point(px(left),px(0.)),size(px(100.),px(32.)))}
+ #[test]fn later_non_hovered_tab_does_not_erase_middle_hover(){
+  let divider=TabStripDivider::default();let first=bounds(100.);let next=bounds(200.);let mouse=point(px(150.),px(10.));let color=rgb(0x334455).into();
+  record_tab_hover(&divider,first,first,mouse,color);record_tab_hover(&divider,next,next,mouse,color);
+  assert_eq!(divider.1.borrow().as_ref().map(|j|j.bounds),Some(first));
+ }
+ #[test]fn a_new_frame_without_hover_has_no_stale_join(){
+  let divider=TabStripDivider::default();let first=bounds(100.);record_tab_hover(&divider,first,first,point(px(150.),px(10.)),rgb(0x334455).into());
+  reset_tab_hover(&divider);assert!(divider.1.borrow().is_none());
+ }
+ #[test]fn a_removed_active_tab_cannot_leave_a_stale_separator_gap(){
+  let divider=TabStripDivider::default();let b=bounds(100.);
+  *divider.0.borrow_mut()=Some(TabJoin{bounds:b,visible:b,surface:rgb(0x334455).into()});
+  reset_tab_hover(&divider);assert!(divider.0.borrow().is_none());
+ }
+ #[test]fn clipped_or_off_surface_pointer_does_not_create_hover(){
+  let divider=TabStripDivider::default();let first=bounds(100.);let clipped=Bounds::new(point(px(150.),px(0.)),size(px(50.),px(32.)));
+  record_tab_hover(&divider,first,clipped,point(px(120.),px(10.)),rgb(0x334455).into());assert!(divider.1.borrow().is_none());
+ }
+ #[test]fn inactive_hover_leaves_space_on_all_four_edges(){
+  let face=bounds(100.);
+  let (fill,clip)=tab_hover_geometry(face,face).unwrap();
+  assert_eq!(fill,Bounds::new(point(px(104.),px(4.)),size(px(92.),px(24.))));
+  assert_eq!(fill,clip);
+ }
+ #[test]fn scrolling_clips_the_rounded_fill_without_moving_it(){
+  let face=bounds(100.);let visible=Bounds::new(point(px(160.),px(0.)),size(px(40.),px(32.)));
+  let (fill,clip)=tab_hover_geometry(face,visible).unwrap();
+  assert_eq!(fill.left(),px(104.));assert_eq!(clip.left(),px(160.));
+  assert_eq!(clip.right(),px(196.));
+  let edge_only=Bounds::new(point(px(198.),px(0.)),size(px(2.),px(32.)));
+  assert!(tab_hover_geometry(face,edge_only).is_none());
+ }
+}
+
+pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, t: &ThemeSnapshot) -> Stateful<Div> {
+    tab_body(id, label, icon, close, active, width, t, None, true, &[], None)
+}
+pub fn tab_in_strip(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, t: &ThemeSnapshot, divider: TabStripDivider) -> Stateful<Div> {
+    tab_body(id, label, icon, close, active, width, t, Some(divider), true, &[], None)
+}
+type SegmentDecorator<'a> = &'a dyn Fn(usize, Stateful<Div>) -> Stateful<Div>;
+fn tab_body(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    close: AnyElement,
+    active: bool,
+    width: f32,
+    t: &ThemeSnapshot,
+    divider: Option<TabStripDivider>,
+    show_separator: bool,
+    group: &[(String, bool)],
+    decorate: Option<SegmentDecorator<'_>>,
+) -> Stateful<Div> {
+    let joined = divider.is_some();
+    let surface = ui_style::browser_frame(t);
+    tab_face(label, icon, close, active, width, t, divider, show_separator, group, decorate)
+        .id(id)
+        .cursor_pointer()
+        .hover(move |d| {
+            if joined { d } else if active { d.bg(surface) } else {
+                let mut hover: Hsla = rgb(t.text).into();
+                hover.a = 0.04 * t.background_alpha.clamp(0., 1.);
+                d.bg(hover)
+            }
+        })
+}
+
+fn tab_face_width(width: f32, active: bool) -> f32 {
+    if active { width } else { (width - 6.75).max(76.) }
+}
+
+// Retain the existing tab width calculation and pointer target when reducing title ink.
+const TAB_TITLE_SIZE: f32 = super::ChromeRoles::TAB - 1.;
+
+// Paint/layout only. Event, focus, cursor and element identity belong to tab_body.
+fn tab_face(
+    label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, t: &ThemeSnapshot,
+    divider: Option<TabStripDivider>, show_separator: bool, group: &[(String, bool)],
+    decorate: Option<SegmentDecorator<'_>>,
+) -> Div {
+    let m = super::metrics(t);
+    let width = tab_face_width(width, active);
+    let joined = active && divider.is_some();
+    let label: SharedString = label.into();
+    let surface = ui_style::browser_frame(t);
+    let hover_divider=divider.clone().filter(|_|!active);
+    let hover_surface=ui_style::surface(t,t.hover);
+    let title = if group.is_empty() {
+        div().min_w_0().flex_1().child(crate::ui_elided_label::label(label, TAB_TITLE_SIZE,
+            crate::ui_elided_label::Elide::Tail))
+    } else {
+        div().min_w_0().flex_1().flex().items_center().gap(px(3.))
+            .children(group.iter().enumerate()
+                .map(|(index, (name, selected))| {
+                let focused = active && *selected;
+                    let segment = div().id(("pane-tab-segment", index as u64)).min_w_0().flex_1().flex().items_center()
+                    .when(*selected, |mut d| { d.style().flex_grow = Some(1.55); d })
+                    .h(px(23.)).px(px(4.)).rounded_md()
+                    .when(focused, |d| d.bg(ui_style::surface(t, t.selected)))
+                    .text_color(rgb(if focused { t.text } else { t.muted }))
+                    .font_weight(if focused { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .child(div().flex_1().min_w_0()
+                        .when(decorate.is_some(), |label| label.group_hover("pane-segment", |label| label.pr(px(16.))))
+                        .child(crate::ui_elided_label::label(name.clone(), TAB_TITLE_SIZE,
+                            crate::ui_elided_label::Elide::Tail)));
+                    match decorate {
+                        Some(decorate) => decorate(index, segment),
+                        None => segment,
+                    }
+            }))
+    };
+    div()
+        .relative()
+        .w(px(width))
+        .h(px(m.tab_height))
+        .min_w(px(76.))
+        .flex_shrink_0()
+        .pl(px(12.)).pr(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(super::ChromeRoles::TAB))
+        .text_color(rgb(if active { t.text } else { t.muted }))
+        .font_weight(FontWeight::NORMAL)
+        .rounded_t(px(m.card_radius))
+        .when(!active, |d| d.rounded(px(m.card_radius.min(m.tab_height * 0.5))))
+        .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
+        .border_color(rgb(t.border))
+        .when(active && !joined, |d| d.bg(surface))
+        .when(!active, |d| d.bg(transparent_black()))
+        .when(!active && show_separator, |d| d.child(
+            div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
+                .w(px(1.3)).rounded_full().bg(rgb(t.border))))
+        .child(icon)
+        .child(title)
+        .child(close)
+        .when_some(hover_divider,|d,divider|d.child(canvas(move|bounds,window,_|{
+            let visible=bounds.intersect(&window.content_mask().bounds);
+            record_tab_hover(&divider,bounds,visible,window.mouse_position(),hover_surface);
+        },|_,_,_,_|{}).absolute().top_0().left_0().size_full()))
+        .when_some(divider.filter(|_| active), |d, divider| d.child(canvas(
+            move |bounds, window, _| {
+                let visible = bounds.intersect(&window.content_mask().bounds);
+                *divider.0.borrow_mut() = (visible.size.width > px(0.)).then_some(TabJoin { bounds, visible, surface });
+            }, |_, _, _, _| {},
+        ).absolute().top(px(0.)).left(px(0.)).size_full()))
+}
+
+// Paint the joined outline below the tab contents, outside the tabs' horizontal
+// scroll mask. The lower arcs are part of the tab surface, rather than squares
+// covering an already painted border; this also keeps translucent skins uniform.
+fn tab_join_path(bounds: Bounds<Pixels>, top_radius: Pixels, foot_radius: Pixels,
+    stroke: Option<Pixels>) -> Option<Path<Pixels>> {
+    let mut path = match stroke { Some(w) => PathBuilder::stroke(w), None => PathBuilder::fill() };
+    let k = 0.552_284_8;
+    let top_radius = top_radius.min(bounds.size.height * 0.5).min(bounds.size.width * 0.5).max(px(0.));
+    let foot_radius = foot_radius.min(bounds.size.height * 0.5).max(px(0.));
+    let (left, right, top, bottom) = (bounds.left(), bounds.right(), bounds.top(), bounds.bottom());
+    path.move_to(point(left - foot_radius, bottom));
+    path.cubic_bezier_to(point(left, bottom - foot_radius),
+        point(left - foot_radius + foot_radius * k, bottom),
+        point(left, bottom - foot_radius + foot_radius * k));
+    path.line_to(point(left, top + top_radius));
+    path.cubic_bezier_to(point(left + top_radius, top),
+        point(left, top + top_radius - top_radius * k),
+        point(left + top_radius - top_radius * k, top));
+    path.line_to(point(right - top_radius, top));
+    path.cubic_bezier_to(point(right, top + top_radius),
+        point(right - top_radius + top_radius * k, top),
+        point(right, top + top_radius - top_radius * k));
+    path.line_to(point(right, bottom - foot_radius));
+    path.cubic_bezier_to(point(right + foot_radius, bottom),
+        point(right, bottom - foot_radius + foot_radius * k),
+        point(right + foot_radius - foot_radius * k, bottom));
+    if stroke.is_none() { path.close(); }
+    path.build().ok()
+}
+
+/// The close glyph/geometry is shared; only the live host adds identity and input.
+pub fn tab_close_face(t: &ThemeSnapshot) -> Div {
+    div().size(px(super::ChromeRoles::TAB_CLOSE_SLOT)).flex_shrink_0().rounded(px(super::metrics(t).control_radius))
+        .flex().items_center().justify_center()
+        .child(ui_style::glyph(Glyph::Close, 10., t.muted))
+}
+
+/// A floating version of the strip's hover face.
+/// GPUI already positions this root at mouse - source pick offset. Do not pad,
+/// recenter or DPI-scale it; doing so would move the held point on the tab.
+pub fn tab_drag_preview(label: impl Into<SharedString>, icon: AnyElement,
+    active: bool, width: f32, t: &ThemeSnapshot, _show_separator: bool) -> Div {
+    let m = super::metrics(t);
+    let width = tab_face_width(width, active);
+    div().relative().w(px(width)).h(px(m.tab_height)).font(ui_style::font(t))
+        .child(div().absolute().top(px(TAB_HOVER_INSET)).bottom(px(TAB_HOVER_INSET))
+            .left(px(TAB_HOVER_INSET)).right(px(TAB_HOVER_INSET))
+            .rounded(px(m.control_radius)).bg(ui_style::surface(t, t.hover)))
+        .child(tab_face(label, icon, tab_close_face(t).into_any_element(), true, width,
+            t, None, false, &[], None).border_0().bg(transparent_black()))
+}
+
+fn paint_tab_shape(join: TabJoin, top_radius: Pixels, border: u32, window: &mut Window) {
+    let foot_radius = top_radius.min(px(8.)).max(px(0.));
+    if let Some(path) = tab_join_path(join.bounds, top_radius, foot_radius, None) {
+        window.paint_path(path, join.surface);
+    }
+    // One device pixel, with tangent endpoints meeting the straight separator.
+    // Adding half the stroke to the foot compensates the inset of the outline.
+    let hair = px(1. / window.scale_factor().max(1.));
+    let half = hair * 0.5;
+    let outline = Bounds::new(join.bounds.origin + point(half, half),
+        size(join.bounds.size.width - hair, join.bounds.size.height - hair));
+    if let Some(path) = tab_join_path(outline, (top_radius - half).max(px(0.)), foot_radius + half, Some(hair)) {
+        window.paint_path(path, rgb(border));
+    }
+}
+
+fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pixels,
+    border: u32, window: &mut Window) {
+    let hair = px(1. / window.scale_factor().max(1.));
+    let Some(join) = join else {
+        window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
+            size(bounds.size.width, hair)), rgb(border)));
+        return;
+    };
+    let foot_radius = top_radius.min(px(8.)).max(px(0.));
+    let Some((left,right))=tab_join_geometry::span((f32::from(bounds.left()),f32::from(bounds.right())),
+        (f32::from(join.bounds.left()),f32::from(join.bounds.right())),
+        (f32::from(join.visible.left()),f32::from(join.visible.right())),f32::from(foot_radius)) else{
+        // A clipped/removed active tab leaves an ordinary continuous separator.
+        window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
+            size(bounds.size.width, hair)), rgb(border)));
+        return;
+    };
+    let (left,right)=(px(left),px(right));
+    let mask = ContentMask { bounds: Bounds::new(point(left, bounds.top()), size(right - left, bounds.size.height)) };
+    window.with_content_mask(Some(mask), |window| {
+        paint_tab_shape(join, top_radius, border, window);
+    });
+    if left > bounds.left() {
+        window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
+            size(left - bounds.left(), hair)), rgb(border)));
+    }
+    if right < bounds.right() {
+        window.paint_quad(fill(Bounds::new(point(right, bounds.bottom() - hair),
+            size(bounds.right() - right, hair)), rgb(border)));
+    }
+}
+
+pub fn tab_strip(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
+    t: &ThemeSnapshot) -> Stateful<Div> {
+    tab_strip_body(leading, tabs, new_tab, controls, t, None, None, None)
+}
+pub fn tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
+    t: &ThemeSnapshot, divider: TabStripDivider) -> Stateful<Div> {
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), None, None)
+}
+pub fn adaptive_tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement,
+    controls: AnyElement, t: &ThemeSnapshot, divider: TabStripDivider,
+    caption_reserve: AnyElement, scroll: &ScrollHandle) -> Stateful<Div> {
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), Some(caption_reserve), Some(scroll))
+}
+fn tab_strip_body(
+    leading: AnyElement,
+    tabs: Vec<AnyElement>,
+    new_tab: AnyElement,
+    controls: AnyElement,
+    t: &ThemeSnapshot,
+    divider: Option<TabStripDivider>,
+    caption_reserve: Option<AnyElement>,
+    scroll: Option<&ScrollHandle>,
+) -> Stateful<Div> {
+    let m = super::metrics(t);
+    let border = t.border;
+    let top_radius = px(m.card_radius);
+    let hover_radius = px(m.control_radius);
+    div()
+        .id("approved-titlebar").relative().w_full().min_w_0()
+        .h(px(m.title_height))
+        .flex_shrink_0()
+        .flex()
+        .items_end()
+        // The shell already owns the canvas behind this strip.
+        .when(divider.is_none(), |d| d.border_b_1().border_color(rgb(t.border)))
+        .when_some(divider, |d, divider| {let prepaint_divider=divider.clone();d.child(canvas(
+            move |bounds, _, _| {reset_tab_hover(&prepaint_divider);bounds},
+            move |bounds, _, window, _| {
+                if let Some(hover) = *divider.1.borrow()
+                    && let Some((fill_bounds, clip)) = tab_hover_geometry(hover.bounds, hover.visible.intersect(&bounds)) {
+                    let radius = hover_radius.min(fill_bounds.size.height * 0.5).min(fill_bounds.size.width * 0.5);
+                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        window.paint_quad(fill(fill_bounds, hover.surface).corner_radii(radius));
+                    });
+                }
+                paint_tab_join(bounds, *divider.0.borrow(), top_radius, border, window);
+            },
+        ).absolute().top(px(0.)).left(px(0.)).size_full())})
+        .child(
+            div()
+                .w(px(40.5))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(leading),
+        )
+        .child(
+            div()
+                .id("approved-tabs-scroll")
+                .when_some(scroll, |d, handle| d.track_scroll(handle))
+                .min_w_0()
+                // Intrinsic tab width when space allows: + follows the last tab.
+                // Shrink/scroll still applies when the adaptive minimum is reached.
+                .flex_initial()
+                .overflow_x_scroll()
+                .flex()
+                .items_end()
+                .gap(px(0.))
+                .children(tabs)
+                .when(scroll.is_some(), |d| d.child(div().w(px(tab_strip_layout::ACTIVE_TAB_FOOT)).flex_none())),
+        )
+        // Keep + reachable even when the tab viewport scrolls.
+        .child(div().w(px(m.control_height + m.gap)).flex_shrink_0()
+            .h(px(m.tab_height)).flex().items_center().px(px(m.gap * 0.5)).child(new_tab))
+        .when_some(caption_reserve, |d, reserve| d.child(
+            div().min_w(px(tab_strip_layout::CAPTION_DRAG_WIDTH)).h_full().flex_1().child(reserve)))
+        .child(div().h_full().flex_shrink_0().child(controls))
+}
+
+// Four navigation buttons keep a compact gap independent of the sidebar width.
+pub fn navigation_content_left(_sidebar_width: f32, t: &ThemeSnapshot) -> f32 {
+    let m = super::metrics(t);
+    let button_width = m.control_height.max(super::ChromeRoles::TOOLBAR_ICON_SLOT + m.gap * 1.5);
+    button_width * 4. + m.gap * 0.5 * 3. + m.gap * 2.
+}
+
+pub fn navigation(
+    controls: Vec<AnyElement>,
+    path: AnyElement,
+    scope: AnyElement,
+    query: AnyElement,
+    submit: Option<AnyElement>,
+    width: f32,
+    t: &ThemeSnapshot,
+) -> Div {
+    navigation_with_sidebar(controls, path, scope, query, submit, width,
+        super::sidebar_width(width, Density::for_width(width)), t)
+}
+
+pub fn navigation_with_sidebar(
+    controls: Vec<AnyElement>, path: AnyElement, scope: AnyElement,
+    query: AnyElement, submit: Option<AnyElement>, width: f32,
+    sidebar_width: f32, t: &ThemeSnapshot,
+) -> Div {
+    let m = super::metrics(t);
+    let search =
+            div()
+                  .w(px((width * 0.27).clamp(224., 360.)))
+                  .min_w(px(224.))
+                  .flex_shrink_0()
+                .h(px(m.input_height))
+                .flex()
+                .items_center()
+                .gap(px(m.gap * 0.5))
+                 .pr(px(m.gap * 0.5))
+                .border_1()
+                .border_color(rgb(t.border))
+                .rounded(px(m.address_radius))
+                .bg(ui_style::surface(t, t.panel))
+                  .child(div().flex_shrink_0().child(scope))
+                .child(
+                    div()
+                        .w(px(1.))
+                          .flex_shrink_0()
+                        .h(px(m.input_height * 0.5))
+                        .bg(rgb(t.border)),
+                )
+                  .child(div().flex_1().min_w_0().h(px(m.input_height - 2.)).child(query))
+                  .children(submit.map(|button|div().flex_shrink_0().child(button)))
+                  .into_any_element();
+    navigation_row(controls, path, Some(search), sidebar_width, t)
+}
+
+/// Local advanced editing keeps the current location without a second query editor.
+pub fn location_navigation_with_sidebar(
+    controls: Vec<AnyElement>, path: AnyElement, sidebar_width: f32, t: &ThemeSnapshot,
+) -> Div {
+    navigation_row(controls, path, None, sidebar_width, t)
+}
+
+fn navigation_row(
+    controls: Vec<AnyElement>, path: AnyElement, search: Option<AnyElement>,
+    sidebar_width: f32, t: &ThemeSnapshot,
+) -> Div {
+    let m = super::metrics(t);
+    let controls_width = navigation_content_left(sidebar_width, t) - m.gap * 2.;
+    let has_controls = !controls.is_empty();
+    div()
+        .h(px(super::navigation_height(t)))
+        .flex_shrink_0()
+        // Transparent to the continuous navigation + sidebar frame.
+        .flex()
+        .items_center()
+        .text_size(px(super::ChromeRoles::NAVIGATION))
+        .gap(px(m.gap))
+        .pl(px(m.gap))
+        .pr(px(m.gap * 1.25))
+        .when(has_controls, |row| row.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .min_w(px(controls_width))
+                .gap(px(m.gap * 0.5))
+                .children(controls),
+        ))
+        .child(navigation_path_slot().child(path))
+        .children(search)
+}
+
+pub fn bookmark(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    bookmark_with_icon(id,label,icon_slot(Icon::File { name:"",directory:true },t).into_any_element(),t)
+}
+pub fn bookmark_with_icon(id:impl Into<ElementId>,label:impl Into<SharedString>,icon:AnyElement,t:&ThemeSnapshot)->Stateful<Div> {
+    let m = super::metrics(t);
+    div()
+        .id(id)
+        .h(px(m.control_height))
+        .flex_shrink_0()
+        .text_size(px(super::ChromeRoles::LABEL))
+        .px(px(m.gap))
+        .rounded(px(m.control_radius))
+        .flex()
+        .items_center()
+        .gap(px(m.gap))
+        .border_1()
+        .border_color(transparent_black())
+        .focus(|d| d.border_color(rgb(t.accent)).bg(ui_style::role_surface(t, ui_style::SurfaceRole::FileSelected)))
+        .cursor_pointer()
+        .hover(|d| {
+            d.bg(ui_style::role_surface(
+                t,
+                ui_style::SurfaceRole::ControlHover,
+            ))
+        })
+        .child(icon)
+        .child(div().min_w_0().truncate().child(label.into()))
+}
+
+/// Compact pinned rows with longer labels elided instead of pushing the overflow out.
+pub(crate) fn bookmark_chip_width(label:&str)->f32 {
+    let text: f32=label.chars().map(|ch|if ch.is_ascii(){7.}else{13.}).sum();
+    (text+38.).clamp(60.,144.)
+}
+pub fn bookmarks(items: Vec<AnyElement>, overflow: AnyElement, t: &ThemeSnapshot) -> Div {
+    let m = super::metrics(t);
+    div().h(px(super::bookmarks_height(t))).flex_shrink_0()
+        .flex().items_center().px(px(m.gap))
+        .child(div().w_full().min_w_0().h(px(m.control_height)).flex().items_center()
+            .child(div().id("approved-bookmarks-scroll").flex_1().min_w_0()
+                .overflow_hidden().flex().gap(px(super::ChromeRoles::BOOKMARK_GAP)).children(items))
+            .child(div().flex_none().child(overflow)))
+}
+
+/// The host supplies visible controls in approved order. Right-side labels and
+/// visibility are host preferences; compact layout never mutates those values.
+pub fn toolbar(left: Vec<AnyElement>, right: Vec<AnyElement>, t: &ThemeSnapshot) -> Div {
+    toolbar_with_overflow(left,right,None,t)
+}
+/// More owns a nonshrinking slot outside both primary scrolling groups.
+pub fn toolbar_with_overflow(left: Vec<AnyElement>, right: Vec<AnyElement>, more: Option<AnyElement>, t: &ThemeSnapshot) -> Div {
+    let m=super::metrics(t);
+    let has_left=!left.is_empty();let has_right=!right.is_empty();
+    div()
+        .h(px(m.toolbar_height))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(m.gap))
+        .px(px(m.gap))
+        .when(has_left,|row|row.child(
+            div().id("approved-toolbar-left").flex_1().min_w_0()
+                .overflow_x_scroll().flex().items_center()
+                .gap(px(super::ChromeRoles::TOOL_GAP)).children(left)))
+        .when(has_right,|row|row.child(
+            div().id("approved-toolbar-right").max_w(relative(0.56)).min_w_0().flex_shrink_0()
+                .overflow_x_scroll().flex().items_center()
+                .gap(px(super::ChromeRoles::TOOL_GAP)).children(right)))
+        .when_some(more,|row,more|row.child(
+            div().id("approved-toolbar-more").flex_none().flex().items_center().child(more)))
+}
+
+pub fn sidebar(groups: Vec<AnyElement>, density: Density, t: &ThemeSnapshot) -> Stateful<Div> {
+    sidebar_layout(groups,density,t,None)
+}
+
+pub fn sidebar_with_tools(mut groups: Vec<AnyElement>, density: Density, t: &ThemeSnapshot) -> Stateful<Div> {
+    let tools=groups.pop();
+    sidebar_layout(groups,density,t,tools)
+}
+
+fn sidebar_layout(groups: Vec<AnyElement>, density: Density, t: &ThemeSnapshot, tools:Option<AnyElement>) -> Stateful<Div> {
+    crate::sidebar::presentation::layout(groups,density,t,tools)
+}
+
+pub fn sidebar_group(
+    header: AnyElement,
+    items: Vec<AnyElement>,
+    first: bool,
+    t: &ThemeSnapshot,
+) -> Div {
+    crate::sidebar::presentation::group(header,items,first,t)
+}
+
+pub fn group_heading(
+    label: impl Into<SharedString>, icon: Icon, trailing: Option<AnyElement>,
+    density: Density, t: &ThemeSnapshot,
+) -> Div {
+    crate::sidebar::presentation::heading(label,icon,trailing,density,t)
+}
+
+/// Keep group titles and item rhythm shared across pinned, drives, tags, cloud and tools.
+/// Reference main07 uses a compact non-interactive drive heading and footer rows.
+pub fn compact_group_heading(label: impl Into<SharedString>, icon: Icon,
+    density: Density, t: &ThemeSnapshot) -> Div {
+    let height = super::metrics(t).control_height;
+    group_heading(label, icon, None, density, t).h(px(height)).line_height(px(height))
+}
+pub fn sidebar_tool_height(t: &ThemeSnapshot) -> f32 { crate::sidebar::presentation::metrics(t).row }
+pub fn sidebar_tool_icon_size(t: &ThemeSnapshot) -> f32 { crate::sidebar::presentation::metrics(t).icon }
+
+pub fn sidebar_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    selected: bool,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    crate::sidebar::presentation::item(id,label,icon,selected,density,t)
+}
+
+pub fn drive(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    capacity_label: impl Into<SharedString>,
+    used: u64,
+    total: u64,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    drive_with_letter(id, label, capacity_label, used, total, density, t, None)
+}
+
+/// The host supplies identity from the filesystem root before capturing navigation.
+pub fn drive_with_letter(
+    id: impl Into<ElementId>, label: impl Into<SharedString>, capacity_label: impl Into<SharedString>,
+    used: u64, total: u64, density: Density, t: &ThemeSnapshot, letter: Option<char>,
+) -> Stateful<Div> {
+    crate::sidebar::presentation::drive(id,label,capacity_label,used,total,density,t,letter,false)
+}
+
+/// Home shares the approved drive icon, capacity bar, theme and interaction style.
+/// Capacity labels keep their meaning at narrow widths and grow naturally.
+pub fn drive_card(
+    id: impl Into<ElementId>, label: impl Into<SharedString>, capacity_label: impl Into<SharedString>,
+    used: u64, total: u64, t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    drive_with_letter(id, label, capacity_label, used, total, Density::Full, t, None)
+}
+
+pub fn status_height(t: &ThemeSnapshot) -> f32 {
+    (super::metrics(t).gap * 3.5).max(25.)
+}
+
+pub fn status(count: impl Into<SharedString>, recent: AnyElement, t: &ThemeSnapshot) -> Div {
+    status_with_content(div().min_w_0().truncate().child(count.into()).into_any_element(), recent, t)
+}
+pub fn status_with_content(count: AnyElement, recent: AnyElement, t: &ThemeSnapshot) -> Div {
+    div()
+        .h(px(status_height(t)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(t.gap))
+        .px(px(t.gap * 2.))
+        .border_t_1()
+        .border_color(rgb(t.border))
+        .text_size(px(super::ChromeRoles::STATUS))
+        .child(div().flex_1().min_w_0().child(count))
+        .child(recent)
+}
+
+pub fn sidebar_groups(home: AnyElement, pins: AnyElement, drives: AnyElement, tools: AnyElement) -> Vec<AnyElement> { vec![home, pins, drives, tools] }
+
+/// The active tab joins its page's semantic surface without changing other tabs or theme state.
+pub fn tab_on_surface(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, theme: &ThemeSnapshot, surface: u32) -> Stateful<Div> {
+    let mut presentation = theme.clone(); presentation.panel = surface;
+    tab(id, label, icon, close, active, width, &presentation)
+}
+
+pub fn tab_on_surface_in_strip(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, theme: &ThemeSnapshot, surface: u32, divider: TabStripDivider,
+    show_separator: bool, group: &[(String, bool)]) -> Stateful<Div> {
+    tab_on_surface_with_segments(id, label, icon, close, active, width, theme, surface, divider, show_separator, group, None)
+}
+
+pub fn tab_on_surface_with_segments(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: AnyElement, close: AnyElement,
+    active: bool, width: f32, theme: &ThemeSnapshot, surface: u32, divider: TabStripDivider,
+    show_separator: bool, group: &[(String, bool)], decorate: Option<SegmentDecorator<'_>>) -> Stateful<Div> {
+    let mut presentation = theme.clone(); presentation.panel = surface;
+    tab_body(id, label, icon, close, active, width, &presentation, Some(divider), show_separator, group, decorate)
+}
+
+pub use tab_strip_layout::tab_reveal_is_current;
+
+/// The navigation row assigns this slot its remaining width. Use flex layout
+/// for its percentage-width path child: the default Block slot was observed
+/// with a zero-width child in Host. Flex-column establishes a cross-axis width
+/// contract; the upstream percentage-layout mechanism is not yet proven.
+/// No fixed minimum may steal search/control space.
+fn navigation_path_slot() -> Div {
+    div().flex_1().min_w_0().flex().flex_col()
+}
+
+#[cfg(test)]
+mod address_slot_tests {
+    use ::core::prelude::v1::test;
+    use super::*;
+    #[test]
+    fn navigation_path_slot_is_a_growing_flex_column() {
+        let mut slot = navigation_path_slot();
+        let style = slot.style();
+        assert_eq!(style.display, Some(Display::Flex));
+        assert_eq!(style.flex_direction, Some(FlexDirection::Column));
+        assert_eq!(style.flex_grow, Some(1.));
+        assert_eq!(style.flex_shrink, Some(1.));
+    }
+}

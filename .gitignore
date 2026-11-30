@@ -1,5 +1,5 @@
 ## Build
-[Bb]in/
+components/**/[Bb]in/
 [Oo]bj/
 [Ll]og/
 [Ll]ogs/
@@ -77,3 +77,11 @@ update-signing.key
 *.cer
 *.crt
 *.capture.json
+
+## Rust and release build output
+/target/
+/out/
+__pycache__/
+*.pyc
+.filesmate-portable
+FilesMateData/

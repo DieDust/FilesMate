@@ -1,0 +1,234 @@
+//! A short-lived surface for the current recycle action, separate from the durable history.
+use crate::*;
+use fm_settings::localization::{current, Language};
+use fm_platform_windows::accessibility::Role;
+use std::time::{Duration,Instant};
+
+fn label(zh:&'static str,tw:&'static str,en:&'static str,ja:&'static str)->&'static str {
+    match current(){Language::ZhCn=>zh,Language::ZhTw=>tw,Language::En=>en,Language::Ja=>ja}
+}
+fn running()->&'static str {fm_settings::localization::tr("正在移到回收站")}
+fn unsuccessful()->&'static str {label("未移到回收站","未移到資源回收筒","Not moved to the Recycle Bin","ごみ箱に移動できませんでした")}
+fn successful()->&'static str {label("已移到回收站","已移到資源回收筒","Moved to the Recycle Bin","ごみ箱に移動しました")}
+fn busy_hint()->&'static str {label("文件或文件夹被占用。请关闭正在使用它的程序后重试。","檔案或資料夾正在使用中。請先關閉使用它的程式再重試。","File or folder in use. Close the program using it, then try again.","ファイルまたはフォルダーは使用中です。使用中のアプリを閉じて再試行してください。")}
+fn access_hint()->&'static str {label("访问被拒绝，请检查权限。","存取遭拒，請檢查權限。","Access denied. Check permissions.","アクセスが拒否されました。アクセス権を確認してください。")}
+fn unknown_hint()->&'static str {label("结果未确认，请先检查原位置和回收站。","結果未確認，請先檢查原位置及資源回收筒。","Outcome unconfirmed. Check the original location and Recycle Bin first.","結果は未確認です。元の場所とごみ箱を先に確認してください。")}
+fn lock(error:&str)->bool {
+    let e=error.trim_end().to_ascii_lowercase();
+    ["(os error 32)","(os error 33)","(0x80070020)","(0x80070021)"].iter().any(|suffix|e.ends_with(suffix))
+}
+fn denied(error:&str)->bool{
+    let e=error.trim_end().to_ascii_lowercase();
+    e.ends_with("(os error 5)")||e.ends_with("(0x80070005)")
+}
+fn target(file:&LocatedFile)->String {file.path.display().to_string()}
+fn lines(s:String)->String {s.chars().map(|c|if c.is_control() && c!='\n'{' '}else{c}).take(1024).collect()}
+#[derive(Clone)]
+struct Notice {
+    revision: u64,
+    id: u64,
+    title: String,
+    details: String,
+    path: Option<String>,
+    error: bool,
+    expires: Option<Instant>,
+    retry: bool,
+}
+
+fn active_items(progress: &FileOperationProgress, total: u64) -> u64 {
+    let items = &progress.items;
+    items.completed.saturating_add(items.skipped).saturating_add(items.failed)
+        .saturating_add(items.cancelled).saturating_add(items.outcome_unknown).min(total)
+}
+pub(super) fn active_transfer(progress: Option<&FileOperationProgress>) -> Option<&FileOperationProgress> {
+    progress.filter(|progress| !progress.status.terminal()
+        && matches!(progress.kind, FileOperationKind::Copy | FileOperationKind::Move))
+}
+#[derive(Default)]
+pub(super) struct State {
+    revision: u64,
+    card: Option<Notice>,
+    active: Option<FileRequest>,
+    retry: Option<FileRequest>,
+    dismissed_transfer: Option<u64>,
+}
+impl State {
+    fn put(&mut self,id:u64,title:String,details:String,error:bool,seconds:Option<u64>,retry:bool){
+        self.revision=self.revision.wrapping_add(1);
+        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,error,expires:seconds.map(|n|Instant::now()+Duration::from_secs(n)),retry});
+        if !retry {self.retry=None}
+    }
+    pub(super) fn started(&mut self,r:FileRequest){
+        let id=r.captured.id;
+        self.active = Some(r);
+        self.put(id, running().into(), String::new(), false, None, false);
+    }
+    pub(super) fn running_id(&self)->Option<u64>{self.active.as_ref().map(|r|r.captured.id)}
+    pub(super) fn preflight(&mut self,id:u64){self.put(id,fm_settings::localization::tr("正在核对选择，尚未移到回收站").into(),String::new(),false,Some(15),false)}
+    pub(super) fn hide_preflight(&mut self,id:u64){if self.card.as_ref().is_some_and(|c|c.id==id){self.card=None;self.retry=None}}
+    pub(super) fn error(&mut self,id:u64,detail:String){self.put(id,unsuccessful().into(),detail,true,Some(14),false)}
+    pub(super) fn settings_result(&mut self, title: String, details: String, error: bool) {
+        if self.active.is_none() {
+            self.put(crate::next(),title,details,error,Some(if error { 8 } else { 4 }), false);
+        }
+    }
+    pub(super) fn expire(&mut self)->bool {if self.card.as_ref().and_then(|n|n.expires).is_some_and(|t|Instant::now()>=t){self.card=None;self.retry=None;true}else{false}}
+    fn dismiss(&mut self,rev:u64){if self.card.as_ref().is_some_and(|n|n.revision==rev){self.card=None;self.retry=None;}}
+    pub(super) fn finish(&mut self,r:&FileReport){
+        if !matches!(r.command,FileCommand::Recycle)||self.running_id()!=Some(r.operation){return}
+        let request=self.active.take().unwrap();
+        let total=request.captured.sources.len();
+        let done=r.items.iter().filter(|item|matches!(item.state,ItemState::Complete)&&item.source_removed).count();
+        let complete=total>0 && done==total && r.items.len()==total &&
+            r.items.iter().enumerate().all(|(i,item)|item.item==i && item.source.as_ref()==request.captured.sources.get(i));
+        if complete {
+            let detail = if total == 1 { String::new() }
+                else { fm_settings::localization::format("{} 项", &[("0", total.to_string())]) };
+            self.put(r.operation, successful().into(), detail, false, Some(4), false);
+            if total == 1 && let Some(card) = &mut self.card {
+                card.path = request.captured.sources.first().map(target);
+            }
+            return;
+        }
+        let uncertain=r.items.is_empty() || r.items.len()!=total || r.items.iter().any(|i|matches!(i.state,ItemState::OutcomeUnknown(_)) || (matches!(i.state,ItemState::Complete)!=i.source_removed));
+        let title=if done>0 {format!("{} {done}/{total}",successful())}else if uncertain {label("移到回收站的结果未确认","移到資源回收筒的結果未確認","Recycle outcome unconfirmed","ごみ箱への移動結果は未確認です").into()}else{unsuccessful().into()};
+        let bad=r.items.iter().find(|i|matches!(i.state,ItemState::OutcomeUnknown(_)))
+            .or_else(||r.items.iter().find(|i|!matches!(i.state,ItemState::Complete)||!i.source_removed));
+        let mut retry=false;let mut details=String::new();
+        let path = bad.and_then(|item| item.source.as_ref()).map(target);
+        if let Some(i)=bad {
+            if !i.source_removed && matches!(&i.state, ItemState::Failed(e) if lock(e)) {
+                details.push_str(busy_hint()); details.push('\n');
+            }
+            match &i.state {
+                ItemState::Failed(e)=>{
+                    if i.source_removed{details.push_str(unknown_hint());details.push('\n');}
+                    else if lock(e) {
+                        retry=total==1&&r.items.len()==1&&i.item==0&&i.source.is_some()&&i.source.as_ref()==request.captured.sources.first() && i.source.as_ref().is_some_and(|f|f.id.volume!=0&&f.id.object!=0);
+                    } else if denied(e) {details.push_str(access_hint());details.push('\n');}
+                    let friendly=crate::operation_feedback_model::recycle_error_details(r);
+                    details.push_str(if friendly.len()==1{friendly[0].as_str()}else{e.as_str()});
+                }
+                ItemState::OutcomeUnknown(e)=>{details.push_str(unknown_hint());details.push('\n');details.push_str(e);}
+                ItemState::Cancelled=>details.push_str(label("已取消","已取消","Cancelled","キャンセルされました")),
+                ItemState::Skipped=>details.push_str(label("已跳过","已略過","Skipped","スキップしました")),
+                ItemState::Complete=>details.push_str(unknown_hint()),
+            }
+        } else {details.push_str(unknown_hint());}
+        self.put(r.operation,title,details,true,Some(14),retry);
+        if let Some(card) = &mut self.card { card.path = path; }
+        if retry {self.retry=Some(request);}
+    }
+}
+impl Browser {
+    pub(crate) fn render_delete_feedback(&self,frame:&semantic::Frame,window:&Window,cx:&mut Context<Self>)->Div {
+        let hub = self.operations.read(cx);
+        if self.show_history || hub.conflict.is_some() { return div(); }
+        let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
+        let transfer = active_transfer(hub.file_progress.as_ref()).filter(|_| hub.busy).filter(|p|
+            show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation));
+        let n = if let Some(progress) = transfer {
+            let title = if progress.kind == FileOperationKind::Copy {
+                label("正在复制", "正在複製", "Copying files", "コピー中")
+            } else { label("正在移动", "正在移動", "Moving files", "移動中") };
+            Notice { revision: progress.operation, id: progress.operation, title: title.into(),
+                details: String::new(), path: progress.source.as_ref().map(target), error: false,
+                expires: None, retry: false }
+        } else if let Some(notice) = hub.delete_feedback.card.clone() {
+            notice
+        } else { return div(); };
+        let running = hub.delete_feedback.active.as_ref().filter(|request| request.captured.id == n.id);
+        let live = hub.file_progress.as_ref().filter(|progress| progress.operation == n.id);
+        let total = running.map(|request| request.captured.sources.len() as u64)
+            .or_else(|| transfer.map(|progress| progress.source_count));
+        let progress = total.filter(|_| show_progress).map(|total| {
+            let done = live.map_or(0, |p| active_items(p, total));
+            let item_ratio = if total == 0 { 0. } else { done as f32 / total as f32 };
+            let fraction = transfer.map_or(0., |p| {
+                if let Some(percent) = p.percentage.filter(|percent| percent.basis == ProgressBasis::Bytes) {
+                    return f32::from(percent.value) / 100.;
+                }
+                p.current_bytes.and_then(|counter| counter.total.filter(|total| *total > 0)
+                    .map(|total| counter.completed.min(total) as f32 / total as f32))
+                    .filter(|_| total > 0 && done < total)
+                    .map_or(item_ratio, |current| (done as f32 + current) / total as f32)
+            });
+            (done, total, item_ratio.max(fraction).clamp(0., 1.))
+        });
+        let path = running.and_then(|request| live.and_then(|progress| progress.source.as_ref())
+            .or_else(|| request.captured.sources.first())).map(target).or(n.path);
+        let active = transfer.map(|progress| progress.kind).or(running.map(|_| FileOperationKind::Recycle));
+        let transferred = transfer.is_some();
+        let identity = (if transferred { "transfer-notice-entry" } else { "delete-notice-entry" }, n.revision);
+        let theme = self.theme.read(cx).clone();
+        let rev = n.revision;
+        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
+        let accent = if n.error { theme.danger } else { theme.accent };
+        let close = self.management_action(897623, fm_settings::localization::tr("关闭"),
+            ui_catalog::Glyph::Close, true, move |host, cx| {
+                host.operations.update(cx, |hub, cx| {
+                    if transferred { hub.delete_feedback.dismissed_transfer = Some(rev); }
+                    else { hub.delete_feedback.dismiss(rev); }
+                    cx.notify();
+                });
+            }, cx);
+        let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
+            .child(n.title.clone()),897621,1,Role::Label,n.title,None,None,frame);
+        let mut body = crate::notification_card::surface(&theme, "delete-feedback", width)
+            .gap(px(theme.gap * 0.8)).p(px(theme.gap * 1.3))
+            .child(div().flex().items_center().gap(px(theme.gap))
+                .child(div().size(px(29.)).flex_none().rounded_full().flex().items_center().justify_center()
+                    .bg(rgba((accent << 8) | 0x21))
+                    .child(ui_style::glyph(if n.error { ui_catalog::Glyph::Info } else {
+                        match active {
+                            Some(FileOperationKind::Copy) => ui_catalog::Glyph::Copy,
+                            Some(FileOperationKind::Move) => ui_catalog::Glyph::Folder,
+                            Some(FileOperationKind::Recycle) => ui_catalog::Glyph::Recycle,
+                            _ => ui_catalog::Glyph::Check,
+                        }
+                    }, 15., accent)))
+                .child(title).child(close));
+        if let Some((done, total, ratio)) = progress {
+            let count = label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
+                "{done}/{total} items processed", "{done}/{total} 件処理済み")
+                .replace("{done}", &done.to_string()).replace("{total}", &total.to_string());
+            let meter = div().id("recycle-progress").w_full().h(px(5.)).rounded_full().overflow_hidden()
+                .bg(rgb(theme.border)).child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(accent)));
+            body = body.child(div().w_full().min_w_0().flex().flex_col().gap(px(5.))
+                .child(semantic::element(div().font_weight(FontWeight::MEDIUM).child(count.clone()),
+                    897625, 1, Role::Label, count, None, None, frame))
+                .child(meter));
+        }
+        if let Some(path) = path {
+            let hint = path.clone();
+            let hint_theme = theme.clone();
+            let path_text = div().id("recycle-current-path").w_full().min_w_0().overflow_hidden()
+                .text_color(rgb(theme.muted))
+                .child(crate::ui_elided_label::label(path.clone(), theme.details_font_size,
+                    crate::ui_elided_label::Elide::Middle))
+                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into());
+            body = body.child(semantic::element(path_text, 897626, 1, Role::Label, path, None, None, frame));
+        }
+        if !n.details.is_empty() {
+            let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
+            body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(29. + theme.gap))
+                .max_h(px(82.)).overflow_y_scroll().child(
+                    semantic::element(detail,897622,1,Role::Label,n.details,None,None,frame)));
+        }
+        let mut actions = div().flex().items_center().justify_end().gap(px(theme.gap));
+        if n.retry{
+            let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
+            actions=actions.child(self.settings_button(897624,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
+                host.operations.update(cx,|h,cx|{
+                    if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() || !h.delete_feedback.card.as_ref().is_some_and(|n|n.revision==rev&&n.retry){return}
+                    if let Some(mut r)=h.delete_feedback.retry.take(){
+                        h.delete_feedback.dismiss(rev);r.captured.id=next();h.request(r,cx);
+                    }
+                });
+            },cx));
+        }
+        if n.retry { body = body.child(actions); }
+        div().child(Self::anchor_operation_panel(window,
+            ui_style::appear_menu(identity, body, &theme, true), 90))
+    }
+}

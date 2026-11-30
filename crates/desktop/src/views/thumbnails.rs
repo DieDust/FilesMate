@@ -1,0 +1,549 @@
+//! View-local presenter and transport seam. The host supplies the shared service adapter.
+#[path = "thumbnail_policy.rs"]
+mod policy;
+use super::thumbnail_model::{Demand, Model, Scope, Snapshot, Token, Visible};
+use super::{folder_cover::Candidate, thumbnail_picture::Picture};
+use crate::{Browser, TabKind};
+use fm_contracts::{DIRECTORY_PANELS, DirectoryRow, Entry};
+use gpui::*;
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+
+pub type DemandSink = Rc<dyn Fn(Demand, &mut App)>;
+struct Owner {
+    entity: EntityId,
+    model: Model<Picture>,
+    sink: DemandSink,
+    layout: Candidate,
+    preferences: Option<fm_settings::view_preferences::ThumbnailPreferences>,
+}
+#[derive(Default)]
+struct Registry {
+    owners: BTreeMap<u64, Owner>,
+    retired: BTreeMap<u64, Vec<Picture>>,
+    next_epoch: u64,
+}
+impl Global for Registry {}
+
+fn dispatch(owner: u64, demand: Demand, cx: &mut App) {
+    if demand.is_empty() {
+        return;
+    }
+    let sink = cx
+        .try_global::<Registry>()
+        .and_then(|g| g.owners.get(&owner))
+        .map(|o| o.sink.clone());
+    if let Some(sink) = sink {
+        // Leave the Browser lease before invoking an adapter; immediate fixture
+        // responses may safely call the identity-checking Browser receiver.
+        cx.defer(move |cx| {
+            let mut demand = demand;
+            demand.start.retain(|r| !r.cancel.is_cancelled());
+            if !demand.is_empty() {
+                sink(demand, cx);
+            }
+        });
+    }
+}
+fn detach(owner: u64, cx: &mut App) -> Option<EntityId> {
+    let old = cx
+        .try_global::<Registry>()
+        .and_then(|g| g.owners.get(&owner))
+        .is_some();
+    if old {
+        let mut old = cx.global_mut::<Registry>().owners.remove(&owner).unwrap();
+        let demand = old.model.suspend();
+        let retired = old.model.take_retired();
+        cx.global_mut::<Registry>()
+            .retired
+            .entry(owner)
+            .or_default()
+            .extend(retired);
+        (old.sink)(demand, cx);
+        return Some(old.entity);
+    }
+    None
+}
+pub fn disconnect(owner: u64, cx: &mut App) {
+    if let Some(entity) = detach(owner, cx) {
+        cx.notify(entity);
+    }
+}
+fn close(owner: u64, window: Option<AnyWindowHandle>, cx: &mut App) {
+    detach(owner, cx);
+    let retired = cx.try_global::<Registry>().map(|_| ())
+        .map(|_| cx.global_mut::<Registry>().retired.remove(&owner).unwrap_or_default())
+        .unwrap_or_default();
+    if let Some(window) = window {
+        // A merged/closed panel can release while its native host stays alive.
+        // Defer until the host/window lease has left the release callback.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| {
+                for image in retired { image.retire(window); }
+            });
+        });
+    }
+    // An already-destroyed native window releases its own atlas.
+}
+fn reconcile(owner: u64, scope: Scope, visible: Vec<Visible>, cx: &mut App) {
+    let demand = cx
+        .try_global::<Registry>()
+        .and_then(|g| g.owners.get(&owner))
+        .map(|_| ())
+        .map(|_| {
+            cx.global_mut::<Registry>()
+                .owners
+                .get_mut(&owner)
+                .unwrap()
+                .model
+                .reconcile(scope, visible)
+        });
+    if let Some(demand) = demand {
+        dispatch(owner, demand, cx);
+    }
+}
+fn update_folder_model(token: Token, update: impl FnOnce(&mut Model<Picture>) -> bool, cx: &mut App) -> bool {
+    let Some(registry) = cx.try_global::<Registry>() else {
+        return false;
+    };
+    let Some(owner) = registry.owners.get(&token.owner) else {
+        return false;
+    };
+    let entity = owner.entity;
+    let accepted = update(&mut cx
+        .global_mut::<Registry>()
+        .owners
+        .get_mut(&token.owner)
+        .unwrap()
+        .model);
+    if accepted {
+        cx.notify(entity);
+    }
+    accepted
+}
+fn accept_image(
+    token: Token,
+    candidate: &Entry,
+    image: Option<Arc<RenderImage>>,
+    _dip_edge: f32,
+    cx: &mut App,
+) -> bool {
+    let Some(registry) = cx.try_global::<Registry>() else {
+        return false;
+    };
+    let Some(owner) = registry.owners.get(&token.owner) else {
+        return false;
+    };
+    let entity = owner.entity;
+    let Some((is_dir, _, _)) = owner.model.layout_for(token, candidate) else {
+        return false;
+    };
+    let image = image.and_then(|image| {
+        if image.frame_count() != 1 {
+            return None;
+        }
+        let dimensions = image.size(0);
+        if dimensions.width.0 <= 0
+            || dimensions.height.0 <= 0
+            || dimensions.width.0 > super::thumbnail_model::MAX_PHYSICAL_EDGE as i32
+            || dimensions.height.0 > super::thumbnail_model::MAX_PHYSICAL_EDGE as i32
+        {
+            return None;
+        }
+        let bytes = image.as_bytes(0)?;
+        if bytes.len() > super::thumbnail_model::MAX_IMAGE_BYTES {
+            return None;
+        }
+        let cost = bytes.len() * if is_dir { 2 } else { 1 };
+        Some((Picture::new(image), cost))
+    });
+    let accepted = cx
+        .global_mut::<Registry>()
+        .owners
+        .get_mut(&token.owner)
+        .unwrap()
+        .model
+        .image_for(token, candidate, image);
+    if accepted {
+        cx.notify(entity);
+    }
+    accepted
+}
+pub fn stats(owner: u64, cx: &App) -> (usize, usize) {
+    cx.try_global::<Registry>()
+        .and_then(|g| g.owners.get(&owner))
+        .map_or((0, 0), |o| (o.model.rows(), o.model.bytes()))
+}
+// Keep thumbnail pixel sources independent of the layout. Crops and scaling
+// are calculated separately when the same decoded picture is drawn.
+const PHOTO_SOURCE_EDGE: u32 = 256;
+
+fn decode_edge(entry: &Entry) -> u32 {
+    if fm_application::view_thumbnails::is_video(&entry.file.path) {
+        super::thumbnail_model::MAX_PHYSICAL_EDGE
+    } else {
+        PHOTO_SOURCE_EDGE
+    }
+}
+
+pub(super) fn snapshot(
+    owner: u64,
+    scope: Option<Scope>,
+    index: usize,
+    row: &DirectoryRow,
+    edge: f32,
+    cx: &App,
+) -> Option<Snapshot<Picture>> {
+    if !row.available || row.entry.is_link || edge < 32. || (row.entry.is_dir && edge < 48.) {
+        return None;
+    }
+    let registry = cx.try_global::<Registry>()?;
+    registry
+        .owners
+        .get(&owner)?
+        .model
+        .snapshot(
+            scope?,
+            index,
+            row.id,
+            &row.entry,
+            decode_edge(&row.entry),
+        )
+        .map(super::thumbnail_model::display)
+}
+impl Browser {
+    fn view_thumbnail_allowed(&self, entry: &Entry, cx: &App) -> bool {
+        policy::allowed(&self.preferences.read(cx).prefs.view.thumbnails, &entry.file.path, entry.is_dir)
+    }
+    fn view_thumbnail_scope(&self) -> Option<Scope> {
+        let tab = &self.tabs[self.active];
+        if !self.is_primary || tab.kind != TabKind::Directory || tab.sleeping || tab.unavailable {
+            return None;
+        }
+        let view = tab.view.as_ref()?;
+        if view.query_generation != tab.query_generation || !tab.session.accepts(view.ticket) {
+            return None;
+        }
+        Some(Scope {
+            ticket: view.ticket,
+            revision: view.revision,
+            query_generation: view.query_generation,
+        })
+    }
+    fn view_thumbnail_reply_current(&self, token: Token, cx: &Context<Self>) -> bool {
+        if token.owner != cx.entity_id().as_u64()
+            || !self.preferences.read(cx).prefs.view.thumbnails.any_enabled()
+            || self.view_thumbnail_scope().is_none_or(|scope| !scope.same_directory(token.scope))
+        {
+            return false;
+        }
+        let geometry = super::geometry_for_view(
+            &self.active_folder_view(cx),
+            self.theme.read(cx),
+            self.tabs[self.active].geometry.viewport_width,
+        );
+        if geometry.icon_size < 32. { return false; }
+        let Some(registry) = cx.try_global::<Registry>() else {
+            return false;
+        };
+        let Some(owner) = registry.owners.get(&token.owner) else {
+            return false;
+        };
+        if owner.model.request_entry(token).is_none_or(|entry|
+            !self.view_thumbnail_allowed(entry, cx) || token.physical_edge != decode_edge(entry)) {
+            return false;
+        }
+        if let Some(row) = self.tabs[self.active].cache.get(&token.index) {
+            return row.available
+                && self.view_thumbnail_allowed(&row.entry, cx)
+                && !row.entry.is_link
+                && owner.model.request_matches(token, row.id, &row.entry);
+        }
+        self.view_thumbnail_scope().is_some_and(|scope| owner.model.token_current_in_scope(token,scope))
+    }
+    pub(crate) fn accept_view_thumbnail_manifest(
+        &mut self,
+        token: Token,
+        candidates: Vec<Entry>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.view_thumbnail_reply_current(token, cx)
+            && update_folder_model(token, |model| model.manifest(token, candidates), cx)
+    }
+    pub(crate) fn accept_view_thumbnail_observed_manifest(
+        &mut self,
+        token: Token,
+        candidates: Vec<Entry>,
+        occupancy: fm_application::view_thumbnails::FolderOccupancy,
+        file_types: fm_application::view_thumbnails::FolderFileTypes,
+        folder_poster: Option<Arc<fm_preview::Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.view_thumbnail_reply_current(token, cx)
+            && update_folder_model(token, |model| {
+                if !model.observed_manifest_with_types(token,candidates,occupancy,file_types) { return false; }
+                if let Some(p)=folder_poster {
+                    let bytes=p.bgra.len();
+                    model.accept_folder_poster(token,Picture::new(crate::preview_window::render_image((*p).clone())),bytes);
+                }
+                true
+            }, cx)
+    }
+    pub(crate) fn refresh_folder_poster(&mut self, token:Token, pixels:Option<Arc<fm_preview::Pixels>>, cx:&mut Context<Self>) {
+        if !self.view_thumbnail_reply_current(token,cx) { return; }
+        update_folder_model(token,|model| {
+            if let Some(p)=pixels {
+                let size=p.bgra.len();
+                model.accept_folder_poster(token,Picture::new(crate::preview_window::render_image((*p).clone())),size);
+                true
+            } else { model.clear_folder_poster(token) }
+        },cx);
+    }
+    pub(crate) fn accept_view_thumbnail_nonempty(
+        &mut self,
+        token: Token,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.view_thumbnail_reply_current(token, cx)
+            && update_folder_model(token, |model| model.observed_nonempty(token), cx)
+    }
+    pub(crate) fn accept_view_thumbnail_image(
+        &mut self,
+        token: Token,
+        candidate: &Entry,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.view_thumbnail_reply_current(token, cx) {
+            return false;
+        }
+        let geometry = super::geometry_for_view(
+            &self.active_folder_view(cx),
+            self.theme.read(cx),
+            self.tabs[self.active].geometry.viewport_width,
+        );
+        accept_image(token, candidate, image, geometry.icon_size, cx)
+    }
+    pub(crate) fn fail_view_thumbnail_discovery(
+        &mut self,
+        token: Token,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.view_thumbnail_reply_current(token, cx) {
+            return false;
+        }
+        let accepted = cx
+            .global_mut::<Registry>()
+            .owners
+            .get_mut(&token.owner)
+            .unwrap()
+            .model
+            .discovery_failed(token);
+        if accepted {
+            cx.notify();
+        }
+        accepted
+    }
+    pub(crate) fn invalidate_view_thumbnail(
+        &mut self,
+        token: Token,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.view_thumbnail_reply_current(token, cx) {
+            return false;
+        }
+        let demand = cx
+            .global_mut::<Registry>()
+            .owners
+            .get_mut(&token.owner)
+            .unwrap()
+            .model
+            .invalidate(token);
+        dispatch(token.owner, demand, cx);
+        cx.notify();
+        true
+    }
+    /// Host adapter installation. The sink must hold a WeakEntity, not the owning Browser.
+    pub(crate) fn configure_view_thumbnail_source(
+        &mut self,
+        sink: DemandSink,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let entity = cx.entity_id();
+        let owner = entity.as_u64();
+        disconnect(owner, cx);
+        let registry = cx.default_global::<Registry>();
+        if registry.owners.len() >= DIRECTORY_PANELS {
+            return false;
+        }
+        let Some(epoch) = registry.next_epoch.checked_add(1) else {
+            return false;
+        };
+        registry.next_epoch = epoch;
+        registry.owners.insert(
+            owner,
+            Owner {
+                entity,
+                model: Model::with_epoch(owner, epoch),
+                sink,
+                layout: Candidate::Partition,
+                preferences: None,
+            },
+        );
+        cx.on_release(move |browser, cx| close(owner, browser.session_window, cx)).detach();
+        cx.notify();
+        true
+    }
+    /// Main host calls this when settings/Quick hide the directory viewport.
+    pub(crate) fn suspend_view_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let owner = cx.entity_id().as_u64();
+        let demand = cx
+            .try_global::<Registry>()
+            .and_then(|g| g.owners.get(&owner))
+            .map(|_| ())
+            .map(|_| {
+                cx.global_mut::<Registry>()
+                    .owners
+                    .get_mut(&owner)
+                    .unwrap()
+                    .model
+                    .suspend()
+            });
+        if let Some(demand) = demand {
+            dispatch(owner, demand, cx);
+        }
+    }
+    pub(crate) fn flush_view_thumbnail_atlas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_global::<Registry>() {
+            return;
+        }
+        let owner = cx.entity_id().as_u64();
+        let registry = cx.global_mut::<Registry>();
+        let mut images = registry.retired.remove(&owner).unwrap_or_default();
+        if let Some(state) = registry.owners.get_mut(&owner) {
+            images.extend(state.model.take_retired());
+        }
+        for image in images {
+            image.retire(window);
+        }
+    }
+    pub(super) fn submit_thumbnail_viewport(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_view_thumbnail_atlas(window, cx);
+        let preferences = self.preferences.read(cx).prefs.view.thumbnails;
+        let Some(owner) = cx
+            .try_global::<Registry>()
+            .and_then(|g| g.owners.get(&cx.entity_id().as_u64()))
+        else {
+            return;
+        };
+        if owner.preferences != Some(preferences) {
+            let owner_id = cx.entity_id().as_u64();
+            let state = cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap();
+            state.preferences = Some(preferences);
+            let demand = state.model.restrict(|entry| policy::allowed(&preferences,&entry.file.path,entry.is_dir));
+            dispatch(owner_id,demand,cx);
+            self.flush_view_thumbnail_atlas(window, cx);
+        }
+        let tab = &self.tabs[self.active];
+        let Some(scope) = self.view_thumbnail_scope() else {
+            self.suspend_view_thumbnails(cx);
+            self.flush_view_thumbnail_atlas(window, cx);
+            return;
+        };
+        let view = tab.view.as_ref().unwrap();
+        let g = tab.geometry;
+        if !self.is_primary || g.icon_size < 32.
+            || !self.preferences.read(cx).prefs.view.thumbnails.any_enabled()
+        {
+            self.suspend_view_thumbnails(cx);
+            self.flush_view_thumbnail_atlas(window, cx);
+            return;
+        }
+        let base = tab.scroll.0.borrow().base_handle.clone();
+        let indices = super::thumbnail_visibility::sources(
+            g,
+            -f32::from(tab.horizontal.offset().x),
+            -f32::from(base.offset().y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            view.rows,
+        );
+        let mut visible = vec![];
+        for index in indices {
+            let row = tab.cache.get(&index);
+            if row.is_some_and(|r| {
+                !r.available || r.entry.is_link
+                    || !self.view_thumbnail_allowed(&r.entry, cx)
+            }) {
+                continue;
+            }
+            visible.push(Visible {
+                index,
+                row: row.map(|r| r.id),
+                entry: row.map(|r| r.entry.clone()),
+                physical_edge: row.map_or(PHOTO_SOURCE_EDGE, |r| decode_edge(&r.entry)),
+                allow_start: row.is_some_and(|r| !r.entry.is_dir || g.icon_size >= 48.),
+            });
+        }
+        reconcile(cx.entity_id().as_u64(), scope, visible, cx);
+        self.flush_view_thumbnail_atlas(window, cx);
+    }
+    pub(super) fn view_thumbnail_icon(
+        &self,
+        index: usize,
+        row: &DirectoryRow,
+        edge: f32,
+        theme: &fm_contracts::ThemeSnapshot,
+        cx: &Context<Self>,
+    ) -> super::thumbnail_renderer::ThumbnailIcon {
+        super::thumbnail_renderer::ThumbnailIcon::new(
+            cx.entity_id().as_u64(),
+            self.view_thumbnail_scope().filter(|_| self.view_thumbnail_allowed(&row.entry, cx)),
+            index,
+            row.clone(),
+            edge,
+            theme.clone(),
+            if self.tabs[self.active].geometry.kind==super::LayoutKind::Icons {
+                self.preferences.read(cx).prefs.view.thumbnail_fit
+            } else {fm_settings::view_preferences::ThumbnailFit::Contain},
+        )
+    }
+}
+
+pub(super) fn candidate(owner: u64, cx: &App) -> Candidate {
+    cx.try_global::<Registry>()
+        .and_then(|r| r.owners.get(&owner))
+        .map_or(Candidate::Partition, |o| o.layout)
+}
+impl Browser {
+    /// Optional view-only comparison switch; existing service methods and tokens are unchanged.
+    pub(crate) fn set_view_thumbnail_layout(
+        &mut self,
+        layout: Candidate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = cx.entity_id().as_u64();
+        let Some(owner) = cx.try_global::<Registry>().and_then(|r| r.owners.get(&id)) else {
+            return false;
+        };
+        if owner.layout == layout {
+            return true;
+        }
+        cx.global_mut::<Registry>()
+            .owners
+            .get_mut(&id)
+            .unwrap()
+            .layout = layout;
+        self.suspend_view_thumbnails(cx);
+        cx.notify();
+        true
+    }
+}

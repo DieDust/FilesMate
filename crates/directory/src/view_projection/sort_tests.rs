@@ -1,0 +1,53 @@
+use super::*;
+
+#[test]
+fn directory_sort_ids_cover_all_fields() {
+    let ids: Vec<_> = SortKey::ALL.into_iter().map(SortKey::id).collect();
+    assert_eq!(
+        ids,
+        [
+            "name",
+            "modified",
+            "type",
+            "size",
+            "created",
+            "tags",
+            "extension",
+            "attributes",
+            "accessed",
+            "location",
+            "path",
+            "name_length",
+            "read_only",
+            "compressed",
+        ]
+    );
+    for key in SortKey::ALL {
+        assert_eq!(SortKey::from_id(key.id()), Some(key));
+    }
+    assert_eq!(SortKey::from_id("priority"), None);
+    for key in SortKey::ALL {
+        let encoded = serde_json::to_string(&key).unwrap();
+        assert_eq!(serde_json::from_str::<SortKey>(&encoded).unwrap(), key);
+    }
+    assert_eq!(
+        serde_json::to_string(&SortKey::Modified).unwrap(),
+        "\"Modified\""
+    );
+}
+
+#[test]
+fn directory_sort_grouping_and_unknown_direction_are_independent() {
+    for key in SortKey::ALL {
+        let ascending = order_clause(key, false, EntryGrouping::FoldersFirst);
+        let descending = order_clause(key, true, EntryGrouping::FoldersFirst);
+        assert!(ascending.contains("dir DESC,"));
+        assert!(descending.contains("dir DESC,"));
+        assert!(ascending.ends_with("key COLLATE FM_NATURAL,id"));
+        assert!(descending.ends_with("key COLLATE FM_NATURAL,id"));
+        if key.requires_exact_metadata() {
+            assert!(ascending.starts_with("CASE WHEN"));
+            assert!(descending.starts_with("CASE WHEN"));
+        }
+    }
+}

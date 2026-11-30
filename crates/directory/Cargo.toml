@@ -1,0 +1,15 @@
+[package]
+name = "fm-directory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+fm-contracts.workspace = true
+fm-platform-windows.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+notify.workspace = true
+
+[features]
+experimental-compact-index = []
+experimental-compact-test-hooks = ["experimental-compact-index"]

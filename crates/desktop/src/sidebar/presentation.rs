@@ -1,0 +1,298 @@
+//! Approved C sidebar: common ink/label columns and dense, integrated drive rows.
+use crate::{
+    chrome_ui::{self as chrome, Density, Icon},
+    ui_elided_label, ui_style,
+};
+use fm_contracts::ThemeSnapshot;
+use gpui::{prelude::*, *};
+#[derive(Clone, Copy)]
+pub(crate) struct Metrics {
+    pub label: f32,
+    pub secondary: f32,
+    pub row: f32,
+    pub heading: f32,
+    pub icon: f32,
+    pub slot: f32,
+    pub gap: f32,
+    pub padding: f32,
+    pub radius: f32,
+    pub drive: f32,
+}
+pub(crate) fn metrics(t: &ThemeSnapshot) -> Metrics {
+    let details=crate::views::presentation::DetailsMetrics::main(t);
+    Metrics {
+        label: t.font_size,
+        secondary: t.details_font_size,
+        row: (t.font_size * 1.5 + 10.).ceil().max(30.),
+        heading: (t.details_font_size * 1.5 + 8.).ceil(),
+        icon: 18.,
+        slot: details.icon_slot,
+        gap: details.name_gap,
+        padding: 12.,
+        radius: ui_style::Metrics::new(t).row_radius,
+        drive: (t.font_size * 1.5 + 20.).ceil().max(40.),
+    }
+}
+fn selected(d: Stateful<Div>, value: bool, t: &ThemeSnapshot) -> Stateful<Div> {
+    d.relative()
+        .rounded(px(metrics(t).radius))
+        .text_color(rgb(if value { t.accent } else { t.text }))
+        .when(value, |d| {
+            d.bg(ui_style::role_surface(
+                t,
+                ui_style::SurfaceRole::FileSelected,
+            ))
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(relative(0.3))
+                    .h(relative(0.4))
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(rgb(t.accent)),
+            )
+        })
+        .hover(|d| {
+            d.bg(ui_style::role_surface(
+                t,
+                if value {
+                    ui_style::SurfaceRole::FileSelectedHover
+                } else {
+                    ui_style::SurfaceRole::FileHover
+                },
+            ))
+        })
+}
+pub(crate) fn item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    is_selected: bool,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    selected(item_body(id, label, icon, density, t), is_selected, t)
+}
+pub(crate) fn item_body(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: AnyElement,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Stateful<Div> {
+    let m = metrics(t);
+    let label = label.into();
+    let hint = label.to_string();
+    let theme = t.clone();
+    div()
+            .id(id)
+            .w_full().h(px(m.row))
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(if density.sidebar_labels() {
+                m.padding
+            } else {
+                4.
+            }))
+            .gap(px(if density.sidebar_labels() { m.gap } else { 0. }))
+            .font(ui_style::font(t))
+            .text_size(px(m.label))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(m.slot))
+                    .h(px(m.row))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon),
+            )
+            .when(density.sidebar_labels(), |d| {
+                d.child(div().flex_1().min_w_0().child(ui_elided_label::label(
+                    label,
+                    m.label,
+                    ui_elided_label::Elide::Tail,
+                )))
+            })
+            .tooltip(move |_, cx| {
+                cx.new(|_| ui_style::Hint {
+                    text: hint.clone(),
+                    theme: theme.clone(),
+                })
+                .into()
+            })
+}
+pub(crate) fn layout(
+    groups: Vec<AnyElement>,
+    density: Density,
+    t: &ThemeSnapshot,
+    footer: Option<AnyElement>,
+) -> Stateful<Div> {
+    div()
+        .id("approved-sidebar")
+        .w(px(if density.sidebar_labels() {
+            chrome::metrics(t).sidebar_width
+        } else {
+            52.
+        }))
+        .h_full()
+        .min_h_0()
+        .flex_none()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .px(px(if density.sidebar_labels() { 8. } else { 4. }))
+        .pt(px(10.))
+        .pb(px(6.))
+        // The shell paints the frame. The neighboring content panel owns the
+        // single separator and its curved corner; don't paint a T junction.
+        .child(
+            div()
+                .id("approved-sidebar-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .pb(px(10.))
+                .children(groups),
+        )
+        .children(footer)
+}
+pub(crate) fn group(
+    header: AnyElement,
+    items: Vec<AnyElement>,
+    first: bool,
+    t: &ThemeSnapshot,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(2.))
+        .when(!first, |d| {
+            d.mt(px(12.)).child(
+                div()
+                    .mx(px(metrics(t).padding))
+                    .h(px(1.))
+                    .flex_none()
+                    .bg(rgb(t.border)),
+            )
+        })
+        .child(header)
+        .children(items)
+}
+pub(crate) fn heading(
+    label: impl Into<SharedString>,
+    icon: Icon,
+    trailing: Option<AnyElement>,
+    density: Density,
+    t: &ThemeSnapshot,
+) -> Div {
+    let m = metrics(t);
+    let label = label.into();
+    div()
+        .h(px(m.heading))
+        .line_height(px(m.heading))
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(px(if density.sidebar_labels() {
+            m.padding
+        } else {
+            4.
+        }))
+        .text_size(px(m.secondary))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.muted))
+        .when(density.sidebar_labels(), |d| {
+            d.child(div().flex_1().min_w_0().truncate().child(label))
+                .children(trailing)
+        })
+        .when(!density.sidebar_labels(), |d| {
+            d.child(icon.render(t, m.icon, t.muted))
+        })
+}
+pub(crate) fn drive(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    capacity: impl Into<SharedString>,
+    used: u64,
+    total: u64,
+    density: Density,
+    t: &ThemeSnapshot,
+    letter: Option<char>,
+    is_selected: bool,
+) -> Stateful<Div> {
+    let m = metrics(t);
+    let label = label.into();
+    let capacity = capacity.into();
+    let hint = format!("{label}\n{capacity}");
+    let capacity: SharedString =
+        super::capacity_text::compact(&capacity, fm_settings::localization::tr(" · 已用")).into();
+    let theme = t.clone();
+    let bar = chrome::capacity_fraction(used, total);
+    let icon =
+        Icon::SidebarDrive(letter).render(t, m.icon, if is_selected { t.accent } else { t.text });
+    // One information component serves both the sidebar and Home. Keep capacity
+    // on one measured line; middle elision preserves its unit and the tooltip retains the full reading.
+    let row = div()
+        .id(id).w_full()
+        .h_auto().min_h(px(if density.sidebar_labels() {m.drive}else{m.row}))
+        .min_w_0()
+        .flex_none()
+        .flex()
+        .flex_col().justify_center()
+        .px(px(if density.sidebar_labels() {
+            m.padding
+        } else {
+            4.
+        }))
+        .gap(px(4.))
+        .cursor_pointer()
+        .child(
+            div()
+                .w_full().min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(if letter.is_some() { m.gap * 0.5 } else { m.gap }))
+                .child(div().w(px(m.icon)).flex_none().flex().items_center().justify_center().child(icon))
+                .when(density.sidebar_labels(), |d| d
+                    .child(div().w(px(m.label * if letter.is_some() {1.1} else {4.}))
+                        .max_w(relative(0.32)).min_w_0().flex_shrink_0().child(ui_elided_label::label(
+                        label, m.label, ui_elided_label::Elide::Tail)))
+                    .child(div().flex_1().min_w_0().text_color(rgb(t.muted))
+                        .child(ui_elided_label::label(capacity, m.secondary, ui_elided_label::Elide::Middle).align_right())))
+                .when(!density.sidebar_labels(), |d| d.justify_center()),
+        )
+        .when(density.sidebar_labels(), |d| {
+            d.children(bar.map(|fraction| {
+                        div()
+                            .h(px(4.))
+                            .flex_none()
+                            .w_full()
+                            .rounded_full()
+                            .bg(ui_style::surface(t, t.border))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .rounded_full()
+                                    .bg(rgb(t.accent)),
+                            )
+                    }))
+        })
+        .tooltip(move |_, cx| {
+            cx.new(|_| ui_style::Hint {
+                text: hint.clone(),
+                theme: theme.clone(),
+            })
+            .into()
+        });
+    selected(row, is_selected, t)
+}

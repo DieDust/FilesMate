@@ -1,0 +1,546 @@
+//! The active Browser supplies one right-side Inspector to the outer tab shell.
+//! Directory actors, media controls and file commands retain their original owners.
+use super::{inspector_geometry, tab_panes};
+use crate::*;
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Settings {
+    pub open: bool,
+    pub width: f32,
+    pub mode: preview_window::PaneMode,
+    pub wrap: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            open: false,
+            width: 280.,
+            wrap: true,
+            mode: preview_window::PaneMode::Preview,
+        }
+    }
+}
+pub(crate) type Shared = Rc<Cell<Settings>>;
+fn settings(s: &Browser) -> Shared {
+    tab_panes::embedded(s).map_or_else(|| s.tabs[s.active].panes.inspector.clone(), |b| b.inspector)
+}
+pub(super) fn active(s: &Browser) -> bool {
+    tab_panes::embedded(s).map_or(s.tabs[s.active].panes.model.active_index() == 0, |b| {
+        b.is_active.get()
+    })
+}
+pub(crate) fn show(s: &Browser) -> bool {
+    settings(s).get().open && active(s)
+}
+pub(crate) fn toggle(s: &mut Browser, cx: &mut Context<Browser>) {
+    let _ = cancel_resize(s, cx);
+    let state = settings(s);
+    let mut value = state.get();
+    value.open = !value.open;
+    state.set(value);
+    if !value.open {
+        s.selected_file.borrow_mut().inspector_images.clear(cx);
+        for tab in &mut s.tabs { suspend(tab, cx); }
+    }
+    s.preview_sidebar = value.open;
+    s.preview_resize = None;
+    s.accessibility_epoch += 1;
+    cx.notify();
+}
+pub(crate) fn mode(s: &Browser, mode: preview_window::PaneMode) {
+    let state = settings(s);
+    let mut value = state.get();
+    value.mode = mode;
+    state.set(value);
+}
+fn set_width(s: &mut Browser, width: f32) -> bool {
+    let state = settings(s);
+    let mut value = state.get();
+    let width = width.clamp(inspector_geometry::MIN_WIDTH, inspector_geometry::MAX_WIDTH);
+    if value.width == width {
+        return false;
+    }
+    value.width = width;
+    state.set(value);
+    s.preview_width = width;
+    true
+}
+pub(crate) fn cancel_resize(s: &mut Browser, cx: &mut Context<Browser>) -> bool {
+    if let Some((_, width)) = s.preview_resize.take() { set_width(s, width); cx.notify(); true } else { false }
+}
+pub(crate) fn resize(s: &mut Browser, e: &MouseMoveEvent, cx: &mut Context<Browser>) -> bool {
+    let Some((origin, width)) = s.preview_resize else {
+        return false;
+    };
+    if e.pressed_button != Some(MouseButton::Left) {
+        // The native preview can receive a release over its child window.
+        // Keep the last width in that case. Escape handles explicit cancellation.
+        s.preview_resize = None;
+        cx.notify();
+        return false;
+    }
+    if set_width(s, width + f32::from(origin - e.position.x)) {
+        cx.notify();
+    }
+    cx.stop_propagation();
+    true
+}
+pub(crate) fn width(s: &Browser, w: &Window, cx: &App) -> f32 {
+    let state = settings(s).get();
+    if !state.open {
+        return 0.;
+    }
+    let whole = tab_panes::chrome_width(s, w);
+    let sidebar = s.main_sidebar_width(whole, chrome_ui::Density::for_width(whole), cx);
+    inspector_geometry::width(
+        state.width,
+        (whole - sidebar - s.theme.read(cx).gap).max(0.),
+    )
+}
+pub(crate) fn footprint(s: &Browser, w: &Window, cx: &App) -> f32 {
+    if !settings(s).get().open {
+        return 0.;
+    }
+    width(s, w, cx) + inspector_geometry::HIT_WIDTH + s.theme.read(cx).gap
+}
+pub(crate) fn suspend(tab: &mut Tab, cx: &mut App) {
+    super::inspector_pdf::suspend(tab, cx);
+    if let Some(media) = &tab.media { media.update(cx, |media, cx| media.deactivate(cx)); }
+}
+pub(crate) fn accepts(tab: &mut Tab, ticket: Ticket) -> bool {
+    if !tab
+        .panes
+        .inspector_entry
+        .as_ref()
+        .is_some_and(|entry| tab.panes.inspector_request.matches(entry))
+    {
+        return false;
+    }
+    tab.panes.inspector_request.complete(
+        ticket,
+        tab.primary.as_ref().map(|(_, file)| file),
+        !tab.sleeping && tab.session.accepts(ticket),
+    )
+}
+/// Refresh only a changed selected file. Selection and captured metadata originate in
+/// the directory actor; layout/resize/mode switches never enumerate directories.
+pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
+    if active(s) { super::selected_file::sync_active(s, cx); }
+    let value = settings(s).get();
+    s.preview_sidebar = value.open; s.preview_width = value.width;
+    let is_active = active(s);
+    let live = value.open && is_active && value.mode == preview_window::PaneMode::Preview;
+    if !value.open || !is_active { s.preview_resize = None; }
+    for (index, tab) in s.tabs.iter_mut().enumerate() {
+        if index != s.active || !live || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
+            suspend(tab, cx);
+        }
+    }
+    let tab = &mut s.tabs[s.active];
+    tab.preview_mode = value.mode;
+    if !live || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
+        s.selected_file.borrow_mut().inspector_images.clear(cx);
+        return;
+    }
+    let entry = tab.panes.inspector_entry.clone().filter(|entry| {
+        tab.primary.as_ref().is_some_and(|(_, file)| entry.file == *file)
+    });
+    let Some(entry) = entry else {
+        suspend(tab, cx); tab.panes.inspector_request.clear();
+        media_controls::MediaView::attach(&mut tab.media, None, &s.theme, cx);
+        return;
+    };
+    if crate::folder_preview_policy::directory_information_only(entry.is_dir,entry.is_link) {
+        suspend(tab, cx); tab.panes.inspector_request.clear();
+        media_controls::MediaView::attach(&mut tab.media, None, &s.theme, cx);
+        return;
+    }
+    let current = super::inspector_pdf::waiting_geometry(tab) && tab.panes.inspector_request.same_entry(&entry)
+        || tab.panes.inspector_request.matches(&entry)
+            && super::inspector_pdf::owner_matches(tab, &s.selected_file)
+            && tab.panes.inspector_request.ticket().is_some_and(|ticket| tab.session.accepts(ticket));
+    let office_entry = (!entry.is_dir && crate::office_native::eligible(&entry.file.path)).then(|| entry.clone());
+    if !current {
+        media_controls::MediaView::attach(&mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
+        super::inspector_pdf::request(s, entry, cx);
+    }
+    crate::office_native::NativeOffice::attach(&mut s.tabs[s.active].inspector_pdf.office,
+        office_entry.as_ref().map(|entry| (&entry.file, (entry.size, entry.modified_ms))), cx);
+}
+pub(crate) fn render(
+    s: &mut Browser,
+    w: &mut Window,
+    frame: &semantic::Frame,
+    cx: &mut Context<Browser>,
+) -> Option<AnyElement> {
+    s.selected_file.borrow().markdown_navigation.reader.borrow_mut().active=false;
+    if !show(s) {
+        s.selected_file.borrow().markdown_navigation.stop_find();
+        return None;
+    }
+    let t = s.theme.read(cx).clone();
+    let metrics = chrome_ui::metrics(&t);
+    let preview_width = width(s, w, cx);
+    let preview_body_height = s.preview_body_height.get().max(metrics.control_height * 4.);
+    let preview_height_cell = s.preview_body_height.clone();
+    let preview_height_owner = cx.entity().downgrade();
+    let preview_resize_focus = s.semantic_focus(54019, cx);
+    let width_session=s.tabs[s.active].session.id;
+    let width_max=maximum_width(s,w,cx);
+    let preview_resize_mouse_focus = preview_resize_focus.clone();
+    let pdf_controls = if s.tabs[s.active].preview_mode == preview_window::PaneMode::Preview {
+        super::inspector_pdf::controls(s, w, frame, cx)
+    } else { None };
+    let pdf_body = super::inspector_pdf::body(s,(preview_width-t.gap*3.).max(0.),frame,cx);
+    let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,frame,cx));
+    let overlay = s.menu || s.view_menu.open || s.approved_chrome.has_popup() || s.file_context.menu.is_some()
+        || s.naming.is_some() || s.batch_rename.is_some() || s.lock_owners.is_some() || s.tag_selection_visible();
+    let office_summary = s.tabs[s.active].inspector_pdf.office_summary;
+    let office = &s.tabs[s.active].inspector_pdf.office;
+    if let Some(office) = office {
+        crate::office_native::NativeOffice::suspend(office, overlay || office_summary, cx);
+    }
+    let office_anchor = office.as_ref().and_then(|view| crate::office_native::NativeOffice::standalone_anchor(view, cx));
+    let office_notice = office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx));
+    let office_showing = office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::showing(view, cx));
+    let office_switch = office_anchor.as_ref().map(|_| s.view_available_control(54026,
+        fm_settings::localization::tr(if office_summary { "查看原版式" } else { "查看内容摘要" }),
+        true, |host, cx| {
+            let state = &mut host.tabs[host.active].inspector_pdf;
+            state.office_summary = !state.office_summary;
+            cx.notify();
+        }, cx));
+    let folder_footer=super::inspector_folder::footer(s,frame,cx);
+    let tab = &s.tabs[s.active];
+    let archive_catalog=if tab.preview_mode==preview_window::PaneMode::Preview && tab.inspector_pdf.admitted {
+        tab.inspector_pdf.catalog.as_ref().filter(|c|c.archive)
+    } else {None};
+    let archive_status=archive_catalog.map(|catalog|{
+        let mut status=fm_settings::localization::format(if catalog.truncated{"preview.catalog.archive_partial"}else{"preview.catalog.total"},
+            &[("shown",catalog.entries.len().to_string()),("total",catalog.total.to_string())]);
+        if let Some(bytes)=catalog.source_bytes{status.push_str(&format!(" · 压缩包 {}",crate::columns::format_size(bytes)));}
+        status
+    });
+    let archive_label=archive_catalog.map(|catalog|format!("{}\n{}",archive_status.as_deref().unwrap_or(""),catalog.entries.iter().map(|e|e.name.as_str()).collect::<Vec<_>>().join("\n")));
+    let preview_session = tab.session.id;
+    let pdf_viewport = tab.inspector_pdf.viewport;
+    let pdf_reading = tab.inspector_pdf.size.is_some() && !tab.unavailable && tab.navigation_frame.is_none()
+        && tab.preview_mode == preview_window::PaneMode::Preview
+        && tab.primary.as_ref().is_some_and(|(_, file)| tab.panes.inspector_request.entry.as_ref().is_some_and(|entry| entry.file == *file));
+    let preview_mode = tab.preview_mode;
+    let preview_information = tab
+        .panes
+        .inspector_entry
+        .as_ref()
+        .filter(|entry| {
+            tab.primary
+                .as_ref()
+                .is_some_and(|(_, file)| entry.file == *file)
+        })
+        .map(preview_window::FileInformation::from_entry);
+    let folder = tab
+        .panes
+        .inspector_entry
+        .as_ref()
+        .is_some_and(|entry| entry.is_dir);
+    let preview_information_view =
+        if preview_mode == preview_window::PaneMode::Information || folder {
+            tab.primary.as_ref().map(|(_, file)| {
+                if preview_mode == preview_window::PaneMode::Information {
+                    preview_window::information_card_view(file, preview_information.as_ref(), &tab.preview, &t)
+                } else { preview_window::information_view(file, preview_information.as_ref(), &t) }
+            })
+        } else {
+            None
+        };
+    let preview = if preview_mode == preview_window::PaneMode::Information || folder {
+        if let Some((_, file)) = &tab.primary {
+            preview_window::information_text(file, preview_information.as_ref())
+        } else {
+            String::new()
+        }
+    } else {
+        crate::directory_read_status::preview_text(&tab.preview)
+    };
+    let sidebar_command_renderer = host_chrome::preview_command_renderer(s.theme.clone());
+    let preview_image = if preview_mode == preview_window::PaneMode::Preview && tab.media.is_none() && !pdf_reading
+    {
+        tab.image.clone()
+    } else {
+        None
+    };
+    let media = if preview_mode == preview_window::PaneMode::Preview {
+        tab.media.clone()
+    } else {
+        None
+    };
+    let content_only = tab.primary.as_ref().is_some_and(|(_, file)| preview_window::is_epub(&file.path) || crate::office_native::eligible(&file.path));
+    let document_mode = if content_only { fm_application::preview_model::markdown::Mode::Rendered } else { s.selected_file.borrow().document_mode() };
+    let wrap=settings(s).get().wrap;
+    let document = if !office_showing && preview_mode == preview_window::PaneMode::Preview && tab.inspector_pdf.admitted {
+        s.selected_file.borrow().current().and_then(|selected| {
+            let matches = tab.primary.as_ref().is_some_and(|(_, file)|
+                file.id.volume == selected.selection.file.volume && file.id.object == selected.selection.file.object
+                && file.path == selected.selection.file.path);
+            if !matches { return None; }
+            match &selected.preview { fm_application::preview_model::Field::Ready(fm_application::preview_model::Preview::Markdown(document)) => Some(document.clone()), _ => None }
+        })
+    } else { None };
+    let markdown_images = {
+        let mut selected = s.selected_file.borrow_mut();
+        selected.markdown_navigation.sync(document.as_ref());
+        selected.inspector_images.sync(
+            if document_mode == fm_application::preview_model::markdown::Mode::Rendered { document.as_ref() } else { None }, cx,
+        );
+        selected.inspector_images.images.clone()
+    };
+    let document_scroll = if pdf_reading { tab.inspector_pdf.scroll.clone() }
+        else { s.selected_file.borrow().markdown_navigation.scroll(document_mode).clone() };
+    let show_preview_text = media.is_none() && preview_image.is_none() && !pdf_reading;
+    let preview_has_visual = media.is_some() || preview_image.is_some();
+    let single_code_block=document.as_ref().is_some_and(|d|matches!(d.blocks.as_slice(),[fm_application::preview_model::markdown::Block{kind:fm_application::preview_model::markdown::BlockKind::Code{..},..}]));
+    let is_code=tab.primary.as_ref().is_some_and(|(_,file)|
+        preview_window::text_reader::is_standalone_code(&file.path,single_code_block));
+    let binary_sample=preview_window::binary_model::is_binary(document.as_deref(),&tab.preview);
+    let binary_reading=binary_sample&&document_mode==fm_application::preview_model::markdown::Mode::Source;
+    let binary_hex=if binary_reading{preview_window::binary_model::hex_text(document.as_deref()).map(str::to_owned)}else{None};
+    let binary_status=fm_settings::localization::render(&preview_window::binary_model::sample_status(&tab.preview));
+    let text_reading=preview_mode==preview_window::PaneMode::Preview && !preview_has_visual && !pdf_reading
+        && (binary_reading || tab.primary.as_ref().is_some_and(|(_,f)|preview_window::text_reader::supported(&f.path)))
+        && (document.is_none()||is_code||document_mode==fm_application::preview_model::markdown::Mode::Source);
+    let reader=s.selected_file.borrow().markdown_navigation.reader.clone();
+    let reader_route_file=tab.primary.as_ref().map(|(_,f)|f.clone());
+    let markdown_reading = document.is_some() && !is_code && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
+    let find_available = text_reading || markdown_reading && !office_showing;
+    let find_reader = if markdown_reading { s.selected_file.borrow().markdown_navigation.rendered_reader.clone() } else { reader.clone() };
+    let reader_find = find_reader.clone();
+    let reader_cancel = find_reader.clone();
+    let reader_navigation = find_reader.clone();
+
+    let markdown_width = (preview_width - t.gap * 3.).max(0.);
+    let document_toolbar = preview_window::markdown_view::layout::toolbar(preview_window::text_reader::find_model::toolbar_budget(markdown_width,t.gap,false), preview_window::common_header::metrics(&t).mode_font, t.gap);
+    let header_name = tab.primary.as_ref().map(|(_,file)|file.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .unwrap_or_else(||fm_settings::localization::tr("预览").to_owned());
+    let header_hint = tab.primary.as_ref().map(|(_,file)|file.path.display().to_string()).unwrap_or_default();
+    let header_theme=t.clone();
+    let document_choices = crate::ui_style::ChoiceGroup::new(("inspector-document-mode", preview_session),
+        Some(if document_mode==fm_application::preview_model::markdown::Mode::Rendered {54021} else {54022}), &t)
+        .transparent_segments(preview_window::common_header::metrics(&t).mode_height*0.5);
+    Some(
+        div().flex().h_full().flex_shrink_0().child(semantic::element(
+            crate::sidebar::splitter::hit(s,54019,true,s.preview_resize.is_some(),false,&t,cx)
+                .id("preview-width-divider").w(px(inspector_geometry::HIT_WIDTH)).h_full()
+                .flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
+                .track_focus(&preview_resize_focus)
+
+                .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    s.preview_resize = Some((e.position.x, preview_width));
+                    w.focus(&preview_resize_mouse_focus);
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    let delta = match e.keystroke.key.as_str() { "left" => 20., "right" => -20., _ => return };
+                    let displayed = width(s, w, cx);
+                    set_width(s, displayed + delta);
+                    cx.notify();cx.stop_propagation();
+                })),
+            54019,1,fm_platform_windows::accessibility::Role::Slider,
+            fm_settings::localization::tr("调整预览宽度"),Some(semantic::Route::InspectorWidth{session:width_session}),Some(preview_resize_focus),&frame,
+        ).focus_outline(false) // Compact splitter ink supplies keyboard focus; no full-height outline.
+            .numeric(preview_width as f64,inspector_geometry::MIN_WIDTH.min(width_max)as f64,width_max as f64)).child(
+            div()
+                .id("preview")
+                // A real scoped action wins before Browser's global Ctrl+F.
+                // Keep the Inspector's buttons out of the TextInput context.
+                .when(find_available,|d|d.key_context("PreviewTextReader"))
+                .on_action(move|_:&FindPreviewText,w,cx|{
+                    if find_available && preview_window::text_reader::find_ui::native(&reader_find,
+                        preview_window::text_reader::find_ui::Kind::Open,
+                        fm_platform_windows::accessibility::Action::Click,None,w,cx) {cx.stop_propagation();}
+                })
+                .on_action(move|_:&CancelTask,w,cx|{
+                    if find_available && preview_window::text_reader::find_ui::native(&reader_cancel,
+                        preview_window::text_reader::find_ui::Kind::Close,
+                        fm_platform_windows::accessibility::Action::Click,None,w,cx) {cx.stop_propagation();}
+                })
+                .on_key_down(move |event, w, cx| {
+                    if find_available && event.keystroke.key == "f3" {
+                        preview_window::text_reader::find_ui::host_key(&reader_navigation, event, w, cx);
+                    }
+                })
+                .w(px(preview_width))
+                .h_full()
+                .flex_shrink_0()
+                .min_w_0()
+                .min_h_0()
+                .p(px(t.gap * 1.5))
+                .mr(px(t.gap))
+                .mb(px(t.gap))
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).surface))
+                .border_1()
+                .border_color(rgb(t.border))
+                .bg(crate::ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
+                .flex()
+                .flex_col()
+                .gap(px(t.gap))
+                .child(div().id("inspector-filename-header").w_full().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
+                    .border_b_1().border_color(preview_window::common_header::divider_color(&t))
+                    .child(semantic::element(div().id("inspector-filename").flex_1().min_w_0().overflow_hidden()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:header_hint.clone(),theme:header_theme.clone()}).into())
+                        .child(crate::ui_elided_label::label(header_name.clone(),t.details_font_size,crate::ui_elided_label::Elide::Middle)),
+                        54029,1,fm_platform_windows::accessibility::Role::Label,header_name,None,None,&frame))
+                .child(preview_window::pane_tabs(
+                    preview_mode,
+                    &t,
+                    [54015, 54016, 54018],
+                    &frame,
+                    [
+                        semantic::Route::Button {
+                            key: "preview-content",
+                            run: std::rc::Rc::new(|s, cx| {
+                                s.change_preview_mode(preview_window::PaneMode::Preview, cx)
+                            }),
+                        },
+                        semantic::Route::Button {
+                            key: "preview-information",
+                            run: std::rc::Rc::new(|s, cx| {
+                                s.change_preview_mode(
+                                    preview_window::PaneMode::Information,
+                                    cx,
+                                )
+                            }),
+                        },
+                    ],
+                    s.preview_mode_focus.clone(),
+                    Browser::change_preview_mode,
+                    Some(&sidebar_command_renderer),
+                    cx,
+                ))
+                    .when(!s.menu, |d| d.child(s.icon_button_with_glyph(
+                        "system-open", fm_settings::localization::tr("打开"), ui_catalog::Glyph::Open,
+                        |s, cx| s.system_command(SystemCommand::Open, CommandOrigin::Toolbar, None, cx), cx,
+                    )))
+                    .child(s.icon_button("preview", fm_settings::localization::tr("预览 · Space"),
+                        |s, cx| s.preview_popup(cx), cx))
+                )
+                .when(!content_only && (document.is_some() || text_reading),|d|d.child(div().id("inspector-document-toolbar").w_full().min_w_0().flex().items_center().gap(px(t.gap*0.5))
+                    // Both modes keep exactly the same measured choice geometry.
+                    // Appearance of the left reader tools must not snap selection motion.
+                    .h(px(preview_window::common_header::metrics(&t).toolbar_height))
+                    .min_h(px(preview_window::common_header::metrics(&t).toolbar_height)).flex_shrink_0()
+                    .when(text_reading,|d|d.child(s.view_document_wrap(54023,fm_settings::localization::tr(if wrap{"preview.code.wrap_on"}else{"preview.code.wrap_off"}),wrap,document_toolbar.font,
+                        |s,cx|{let state=settings(s);let mut value=state.get();value.wrap=!value.wrap;state.set(value);s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();},cx)))
+                    .when(find_available,|d|d.child(preview_window::text_reader::open_button(find_reader.clone(),preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63},&t,cx)))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(rgb(t.muted))
+                        .when(text_reading && (document.is_none()||is_code||binary_reading),|d|d.child(if binary_reading {fm_settings::localization::tr("十六进制")}else{preview_window::text_reader::type_label(&reader_route_file.as_ref().unwrap().path,document_mode==fm_application::preview_model::markdown::Mode::Source)})))
+                    .when(document.is_some()&&!is_code,|d|d.child(document_choices.finish(div().flex().items_center().flex_shrink_0()
+                        .child(document_choices.item(54021,s.view_document_mode_choice(54021,fm_settings::localization::tr("\u{6e32}\u{67d3}"),document_mode==fm_application::preview_model::markdown::Mode::Rendered,document_toolbar.font,
+                            |s,cx|super::selected_file::set_document_mode(s,fm_application::preview_model::markdown::Mode::Rendered,cx),cx)))
+                        .child(document_choices.item(54022,s.view_document_mode_choice(54022,fm_settings::localization::tr("\u{6e90}\u{7801}"),document_mode==fm_application::preview_model::markdown::Mode::Source,document_toolbar.font,
+                            |s,cx|super::selected_file::set_document_mode(s,fm_application::preview_model::markdown::Mode::Source,cx),cx))))))
+                ))
+                .children(find_available.then(|| preview_window::text_reader::find_bar(&find_reader, &t)).flatten())
+                .children(pdf_controls)
+                .children(office_notice.map(|text|crate::office_native::notice(&t,text)))
+                .children(office_switch)
+                .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col()
+                  .child(pdf_body.or(image_body).unwrap_or_else(||
+                    div()
+                        .id("preview-body-scroll")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .overflow_scroll()
+                        .when(markdown_reading||text_reading, |d| d.overflow_hidden())
+                        .when(!markdown_reading&&!text_reading, |d| d.track_scroll(&document_scroll))
+                        .child(canvas(
+                            move |b, w, cx| {
+                                let height = f32::from(b.size.height);
+                                let viewport = fm_application::preview_model::pdf::Viewport::new(
+                                    f32::from(b.size.width), height, w.scale_factor());
+                                if !office_showing && (pdf_viewport != Some(viewport) || (height - preview_height_cell.get()).abs() > 0.5) {
+                                    preview_height_cell.set(height);
+                                    cx.defer(move |cx| { let _ = preview_height_owner.update(cx, |s, cx| {
+                                        super::inspector_pdf::measured(s, preview_session, viewport, cx);
+                                    }); });
+                                }
+                            }, |_, _, _, _| {},
+                        ).absolute().size_full())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .min_w_0()
+                                .when(markdown_reading||text_reading, |d| d.h_full().min_h_0())
+                                .gap(px(t.gap))
+                                .when_some(media, |d, media| {
+                                    d.child(media_controls::MediaView::element_in_viewport(
+                                        &media, &frame, Some(preview_body_height), cx,
+                                    ))
+                                })
+                                .when_some(preview_image, |d, image| {
+                                    d.child(
+                                        img(image)
+                                            .w_full()
+                                            .h(px(preview_body_height))
+                                            .flex_shrink_0()
+                                            .rounded(px(t.radius))
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                })
+                                .when(!office_showing && show_preview_text, |d| d.child(semantic::element(
+                                    preview_information_view.unwrap_or_else(|| {
+                                        if let Some(catalog)=archive_catalog {
+                                            let tr=fm_settings::localization::tr;
+                                            let rows=catalog.entries.iter().map(|entry|preview_window::catalog_body::CatalogRow{
+                                                name:entry.name.clone(),is_dir:entry.is_dir,size:entry.size,
+                                                type_label:match entry.kind.as_str(){"Directory"=>tr("文件夹"),"Symbolic link"=>tr("preview.catalog.link"),_=>tr("文件")}.into(),
+                                            }).collect::<Vec<_>>();
+                                            preview_window::catalog_body::render_archive_in_width(&rows,preview_width,&t)
+                                        } else if let Some(hex)=&binary_hex {
+                                            div().size_full().min_h_0().min_w_0().flex().flex_col().gap(px(t.gap))
+                                                .child(semantic::element(div().w_full().min_w_0().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(binary_status.clone()),
+                                                    54024,63,fm_platform_windows::accessibility::Role::Label,binary_status.clone(),None,None,&frame))
+                                                .child(semantic::element(preview_window::text_reader::render(preview_window::binary_model::display_hex(hex),&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63}),
+                                                    134,63,fm_platform_windows::accessibility::Role::Label,hex.clone(),None,None,&frame))
+                                        } else if let Some(document) = &document { preview_window::markdown_view::render_with_options(document,document_mode,&t,&markdown_images,&s.selected_file.borrow().markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,63,preview_session,reader_route_file.as_ref().unwrap()) }
+                                        else if text_reading {preview_window::text_reader::render(&preview,&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63})}
+                                        else { preview_window::preview_text(&preview, preview_has_visual, &t) }
+                                    }),
+                                    63,
+                                    1,
+                                    fm_platform_windows::accessibility::Role::Label,
+                                    archive_label.clone().unwrap_or_else(||preview_window::preview_label(
+                                        &preview,
+                                        preview_has_visual,
+                                    )),
+                                    None,
+                                    None,
+                                    &frame,
+                                ))),
+                        ).into_any_element()
+                  )).children(office_anchor))
+                .when_some(folder_footer,|d,footer|d.child(footer))
+                .when_some(archive_status,|d,status|d.child(semantic::element(
+                    preview_window::catalog_body::status_bar(&status,&t),54025,63,
+                    fm_platform_windows::accessibility::Role::Label,status,None,None,&frame)))
+                .when(text_reading&&!wrap,|d|{
+                    let generation=reader.borrow().generation;let owner=cx.entity().downgrade();let id=preview_window::text_reader::NODE_BASE+generation;
+                    let focus=s.semantic_focus(id,cx);
+                    d.child(preview_window::text_reader::rail(reader.clone(),id,semantic::Route::TextScroll{session:preview_session,file:reader_route_file.clone().unwrap(),generation,state:reader.clone()},focus,&frame,&t,
+                        Rc::new(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());})))
+                }),
+        ).into_any_element())
+}
+
+fn maximum_width(s:&Browser,w:&Window,cx:&App)->f32{
+ let whole=tab_panes::chrome_width(s,w);let sidebar=s.main_sidebar_width(whole,chrome_ui::Density::for_width(whole),cx);inspector_geometry::width(inspector_geometry::MAX_WIDTH,(whole-sidebar-s.theme.read(cx).gap).max(0.))
+}
+pub(crate)fn set_accessible_width(s:&mut Browser,session:u64,value:f64,w:&Window,cx:&mut Context<Browser>){
+ if !show(s)||s.tabs[s.active].session.id!=session||!value.is_finite(){return;}let max=maximum_width(s,w,cx);set_width(s,(value as f32).clamp(inspector_geometry::MIN_WIDTH.min(max),max));s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();
+}

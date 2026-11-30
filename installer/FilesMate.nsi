@@ -1,0 +1,174 @@
+Unicode True
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+SetCompressorDictSize 32
+ShowInstDetails nevershow
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+Name "FilesMate"
+Caption "$(FM_Caption)"
+OutFile "${OUTPUT}"
+BrandingText "FilesMate ${RELEASE_NAME}"
+VIProductVersion "${FILE_VERSION}"
+VIAddVersionKey /LANG=2052 "ProductName" "FilesMate"
+VIAddVersionKey /LANG=2052 "FileDescription" "FilesMate 安装程序"
+VIAddVersionKey /LANG=2052 "FileVersion" "${RELEASE_NAME}"
+VIAddVersionKey /LANG=2052 "LegalCopyright" "FilesMate"
+
+Var Worker
+Var Result
+Var ExitCode
+Var UpdateArgs
+Var DirectoryNote
+Var Upgrade
+
+!define MUI_ICON "${APP_ICON}"
+!define MUI_ABORTWARNING
+!define MUI_DIRECTORYPAGE_TEXT_TOP "$DirectoryNote"
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE InspectDirectory
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
+!define MUI_FINISHPAGE_RUN_TEXT "$(FM_Launch)"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchInstalled
+!define MUI_FINISHPAGE_TEXT "$(FM_Finished)"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "TradChinese"
+!insertmacro MUI_LANGUAGE "Japanese"
+
+!include "Languages.nsh"
+
+Function .onInit
+  SetShellVarContext current
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=FilesMate.Setup.Worker.exe "${WORKER}"
+  StrCpy $Worker "$PLUGINSDIR\FilesMate.Setup.Worker.exe"
+  StrCpy $Result "$PLUGINSDIR\status.ini"
+
+  ${GetParameters} $0
+  StrCpy $1 $0 18
+  StrCmp $1 "--filesmate-update" 0 manual
+  StrCpy $UpdateArgs $0
+  SetSilent silent
+  Return
+
+  manual:
+    Call InspectInstallations
+FunctionEnd
+
+Function InspectInstallations
+  Delete "$Result"
+  ClearErrors
+  ExecWait '"$Worker" discover' $ExitCode
+  IfErrors failed
+  StrCmp $ExitCode 0 0 failed
+  StrCmp $INSTDIR "" 0 keep_path
+  ReadINIStr $INSTDIR "$Result" "result" "path"
+  keep_path:
+    ReadINIStr $0 "$Result" "result" "count"
+    StrCpy $DirectoryNote "$(FM_ChooseFolder)"
+    StrCmp $0 0 done
+    StrCpy $DirectoryNote "$(FM_UpdateFolder)"
+    StrCmp $0 1 done
+    ReadINIStr $1 "$Result" "result" "choices"
+    StrCpy $DirectoryNote "$(FM_ChooseInstallation)$\r$\n$1"
+  done:
+    Return
+  failed:
+    Call ReportFailure
+    SetErrorLevel 1
+    Abort
+FunctionEnd
+
+Function InspectDirectory
+  Delete "$Result"
+  ClearErrors
+  ExecWait '"$Worker" inspect "$INSTDIR\."' $ExitCode
+  IfErrors failed
+  StrCmp $ExitCode 0 0 failed
+  ReadINIStr $INSTDIR "$Result" "result" "path"
+  ReadINIStr $Upgrade "$Result" "result" "upgrade"
+  Return
+  failed:
+    Call ReportFailure
+    IfSilent 0 +2
+    SetErrorLevel 1
+    Abort
+FunctionEnd
+
+Section "FilesMate"
+  StrCmp $UpdateArgs "" 0 extract
+  Call InspectDirectory
+  StrCmp $Upgrade "1" 0 extract
+  SetDetailsPrint textonly
+  DetailPrint "$(FM_ClosingFilesMate)"
+  SetDetailsPrint none
+  Delete "$Result"
+  ClearErrors
+  ExecWait '"$Worker" prepare "$INSTDIR\."' $ExitCode
+  IfErrors failed
+  StrCmp $ExitCode 0 0 failed
+  extract:
+    SetDetailsPrint textonly
+    DetailPrint "$(FM_Extracting)"
+    SetDetailsPrint none
+    ClearErrors
+    SetOutPath "$PLUGINSDIR\payload"
+    SetOverwrite on
+    File /r "${PAYLOAD}\*"
+    IfErrors failed
+    SetOutPath "$PLUGINSDIR"
+    Delete "$Result"
+    SetDetailsPrint textonly
+    DetailPrint "$(FM_Installing)"
+    SetDetailsPrint none
+    ClearErrors
+    StrCmp $UpdateArgs "" 0 updater
+    ExecWait '"$Worker" install "$INSTDIR\."' $ExitCode
+    Goto checked
+  updater:
+    ExecWait '"$Worker" in-app "$EXEPATH" $UpdateArgs' $ExitCode
+  checked:
+    IfErrors failed
+    StrCmp $ExitCode 0 done
+    StrCmp $ExitCode 2 cancelled
+  failed:
+    SetDetailsPrint textonly
+    Call ReportFailure
+    SetErrorLevel 1
+    Abort
+  cancelled:
+    SetErrorLevel 2
+    Abort
+  done:
+    SetErrorLevel 0
+SectionEnd
+
+Function LaunchInstalled
+  SetOutPath "$PLUGINSDIR"
+  Delete "$Result"
+  ClearErrors
+  ExecWait '"$Worker" launch "$INSTDIR\."' $ExitCode
+  IfErrors failed
+  StrCmp $ExitCode 0 done
+  failed:
+    Call ReportFailure
+  done:
+FunctionEnd
+
+Function ReportFailure
+  ReadINIStr $0 "$Result" "result" "message"
+  StrCmp $0 "" 0 display
+  StrCpy $0 "$(FM_Failed)"
+  display:
+    DetailPrint "$0"
+    IfSilent +2
+    MessageBox MB_OK|MB_ICONSTOP "$0"
+FunctionEnd

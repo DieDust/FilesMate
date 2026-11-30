@@ -1,0 +1,102 @@
+//! Recent records own a fixed viewport; switching modes never resizes its header or list.
+use super::*;
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Default)]
+pub(super) struct State {
+    handles: [ScrollHandle; 3],
+    hover: [Rc<Cell<bool>>; 3],
+    pub(super) grab: Rc<Cell<Option<(usize, f32)>>>,
+}
+
+pub(super) fn section(host: &Browser, width: f32, title: &str, empty: &str,
+    items: Vec<AnyElement>, tools: Option<AnyElement>, slot: usize,
+    t: &ThemeSnapshot, cx: &mut Context<Browser>) -> AnyElement {
+    let m = ui_style::Metrics::new(t);
+    // Use a definite header width: percentage/intrinsic sizing let nonempty rows move the tools.
+    let header = div().w(px(width)).min_w_0().h(px(m.control_height + 4.)).flex_none()
+        .flex().items_center().gap(px(t.gap))
+        .child(div().flex_1().min_w_0().flex().items_center().gap(px(t.gap)).overflow_hidden()
+            .child((if slot==2 {crate::chrome_ui::Icon::Bookmark} else {ui_catalog::Glyph::History.into()}).render(t, t.font_size.max(18.), t.accent))
+            .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                .text_size(px(t.font_size * 1.15)).font_weight(FontWeight::MEDIUM)
+                .child(fm_settings::localization::placeholder(title).to_owned())))
+        .children(tools.map(|tool| div().flex_none().flex().items_center().child(tool)));
+    let scroll = host.workspace_policy.home.recent_scroll.handles[slot].clone();
+    let hover = host.workspace_policy.home.recent_scroll.hover[slot].clone();
+    let grab = host.workspace_policy.home.recent_scroll.grab.clone();
+    let height = super::sections::layout::recent_viewport_height(width,
+        t.font_size, t.details_font_size, t.gap);
+    let is_empty = items.is_empty();
+    let list = div().w_full().min_w_0().flex().flex_col().flex_none().gap(px(t.gap * 0.5)).children(items);
+    let list = if is_empty {
+        div().w_full().min_w_0().pr(px(super::sections::layout::RECENT_RAIL_WIDTH))
+            .text_color(rgb(t.muted)).child(fm_settings::localization::placeholder(empty).to_owned())
+    } else { list };
+    let painted_scroll = scroll.clone(); let painted_hover = hover.clone(); let painted_grab = grab.clone();
+    let ink = t.muted;
+    let reduce_motion=t.reduce_motion;
+    let paint = canvas(|bounds, _, _| bounds, move |_, _, window, cx| {
+        // Register for the complete drag, even while the pointer leaves the narrow rail.
+        let moving_scroll = painted_scroll.clone(); let moving_grab = painted_grab.clone();
+        let view = window.current_view();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture {return;}
+            let Some((owner, fraction)) = moving_grab.get() else {return;};
+            if owner != slot {return;}
+            if !event.dragging() {moving_grab.set(None); cx.notify(view); return;}
+            let bounds = moving_scroll.bounds();
+            let overflow = f32::from(moving_scroll.max_offset().height);
+            let y = f32::from(event.position.y - bounds.top());
+            let offset = crate::scroll_drag::offset(f32::from(bounds.size.height),
+                f32::from(bounds.size.height) + overflow, y, fraction);
+            moving_scroll.set_offset(point(px(0.), px(-offset)));
+            cx.notify(view); cx.stop_propagation();
+        });
+        let release = painted_grab.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                && release.get().is_some_and(|(owner, _)| owner == slot) {
+                release.set(None); cx.notify(view);
+            }
+        });
+        let bounds = painted_scroll.bounds();
+        let overflow = f32::from(painted_scroll.max_offset().height);
+        if overflow <= 0. {return;}
+        let geometry = crate::scrollbar::Geometry::new(f32::from(bounds.size.height),
+            f32::from(bounds.size.height) + overflow);
+        let top = geometry.thumb_top(-f32::from(painted_scroll.offset().y));
+        let width = crate::scrollbar::thumb_width(painted_hover.get(),
+            painted_grab.get().is_some_and(|(owner, _)| owner == slot));
+        let rail_bounds=Bounds::new(point(bounds.right()-px(super::sections::layout::RECENT_RAIL_WIDTH),bounds.top()),
+            size(px(super::sections::layout::RECENT_RAIL_WIDTH),bounds.size.height));
+        let alpha=crate::scrollbar::opacity(("home-recent-fade",slot),rail_bounds,f32::from(painted_scroll.offset().y),overflow,
+            painted_grab.get().is_some_and(|(owner,_)|owner==slot),reduce_motion,window,cx);
+        window.paint_quad(fill(Bounds::new(point(bounds.right() - px(width), bounds.top() + px(top)),
+            size(px(width), px(geometry.thumb))), crate::scrollbar::ink(ink,alpha)).corner_radii(px(width / 2.)));
+    }).absolute().top_0().left_0().size_full();
+    let down_scroll = scroll.clone(); let down_grab = grab.clone();
+    let viewport = div().id(("home-recent-viewport",slot)).w(px(width)).min_w_0().h(px(height)).flex_none().relative()
+        .child(div().id(("home-recent-records", slot)).size_full().overflow_y_scroll().track_scroll(&scroll)
+            .child(list))
+        .child(paint)
+        .child(div().id(("home-recent-rail", slot)).absolute().right_0().top_0().bottom_0()
+            .w(px(super::sections::layout::RECENT_RAIL_WIDTH))
+            .on_hover(cx.listener(move |_, over: &bool, _, cx| {hover.set(*over); cx.notify();}))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                let bounds = down_scroll.bounds(); let overflow = f32::from(down_scroll.max_offset().height);
+                if overflow <= 0. {return;}
+                let height = f32::from(bounds.size.height);
+                let geometry = crate::scrollbar::Geometry::new(height, height + overflow);
+                let y = f32::from(event.position.y - bounds.top());
+                let fraction = crate::scroll_drag::grab_fraction(geometry, -f32::from(down_scroll.offset().y), y);
+                down_grab.set(Some((slot, fraction)));
+                down_scroll.set_offset(point(px(0.), px(-crate::scroll_drag::offset(height, height + overflow, y, fraction))));
+                cx.notify(); cx.stop_propagation();
+            })))
+        // The inner viewport consumes the wheel before its parent; prevent page scroll chaining.
+        .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+    div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(t.gap))
+        .border_t_1().border_color(rgb(t.border)).pt(px(t.gap * 2.))
+        .child(header).child(viewport).into_any_element()
+}

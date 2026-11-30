@@ -1,0 +1,623 @@
+//! A warm read-only snapshot owned by the launcher. The manager uses its broker.
+use super::{Cancel, Config, wire};
+use fm_contracts::{Entry, LocatedFile, ViewOptions};
+use fm_index::{native_entry_order, native_entry_plan, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
+use fm_query::{categories::{Builtin, Category}, conditions::{Conditions, SearchQuery}, syntax::Flags};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+    ffi::OsStr, fs,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, atomic::{AtomicUsize, Ordering as AtomicOrdering}},
+    thread,
+    time::{Duration, Instant},
+};
+
+const INSPECTION_BATCH: usize = 128;
+const EARLY_INSPECTIONS: usize = 8;
+const INSPECTION_LANE_MIN: usize = 32;
+const EXTRA_INSPECTION_LANES: usize = 3;
+static INSPECTION_LANES: AtomicUsize = AtomicUsize::new(EXTRA_INSPECTION_LANES);
+
+pub(super) struct Source {
+    snapshot: Mutex<Option<Snapshot>>,
+    root: LocatedFile,
+    storage: PathBuf,
+    changes: Option<LiveChanges>,
+}
+
+enum ReadView<'a> {
+    Memory(&'a MemoryBaseline),
+    Durable(&'a Snapshot),
+}
+
+impl ReadView<'_> {
+    fn revision(&self) -> Result<u64, String> {
+        match self {
+            Self::Memory(_) => Ok(0),
+            Self::Durable(snapshot) => snapshot.revision().map_err(|error| error.to_string()),
+        }
+    }
+
+    fn visit<T>(
+        &self, needle: &str, deadline: Instant,
+        select: impl FnMut(&OsStr, bool) -> Option<T>,
+        visit: impl FnMut(Match, T) -> bool,
+        cancelled: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(u64, bool), String> {
+        match self {
+            Self::Memory(snapshot) => snapshot.visit_filtered_until_selected(needle, deadline, select, visit, cancelled),
+            Self::Durable(snapshot) => snapshot.visit_filtered_until_selected(needle, deadline, select, visit, cancelled),
+        }.map_err(|error| error.to_string())
+    }
+}
+
+impl Source {
+    pub(super) fn open(
+        storage: &Path, quick_limit: u32, changes: Option<LiveChanges>,
+    ) -> Result<(Config, Self), String> {
+        if !(1..=1000).contains(&quick_limit) { return Err("Native launcher limit is out of bounds".into()); }
+        let (root, snapshot) = if let Some(seed) = changes.as_ref().and_then(LiveChanges::memory_baseline) {
+            let root = directory(seed.root())?;
+            if root.id != seed.directory() {
+                return Err("Native snapshot root identity changed".into());
+            }
+            (root, None)
+        } else {
+            let (root, snapshot) = open_durable(storage)?;
+            (root, Some(snapshot))
+        };
+        let config = Config {
+            compound_client: false,
+            endpoint: String::new(),
+            server_pid: std::process::id(),
+            root: root.clone(),
+        };
+        Ok((config, Self { snapshot: Mutex::new(snapshot), root, storage: storage.to_owned(), changes }))
+    }
+
+    pub(super) fn storage(&self) -> &Path { &self.storage }
+
+    pub(super) fn same_changes(&self, changes: Option<&LiveChanges>) -> bool {
+        match (self.changes.as_ref(), changes) {
+            (Some(old), Some(new)) => old.same_source(new),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn revision(&self) -> Result<u64, String> {
+        let pending = self.changes.as_ref().map_or(0, LiveChanges::revision);
+        if self.changes.as_ref().and_then(LiveChanges::memory_baseline).is_some() {
+            return Ok(pending);
+        }
+        let mut snapshot = self.snapshot.lock().map_err(|_| "Native index read lock poisoned")?;
+        ReadView::Durable(self.durable(&mut snapshot)?).revision().map(|revision| revision + pending)
+    }
+
+    fn durable<'a>(&self, slot: &'a mut Option<Snapshot>) -> Result<&'a Snapshot, String> {
+        if slot.is_none() {
+            let (root, snapshot) = open_durable(&self.storage)?;
+            if root != self.root { return Err("Native snapshot root identity changed".into()); }
+            *slot = Some(snapshot);
+        }
+        Ok(slot.as_ref().expect("opened durable snapshot"))
+    }
+
+    pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
+        -> Result<(u64, Vec<wire::Hit>, Option<usize>), String>
+    {
+        let _timing = fm_contracts::directory_timing::Span::new("native_filename_query", &self.root.path);
+        let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
+        let search = options.search.as_ref().ok_or("Native search filters are absent")?;
+        search.validate()?;
+        if !(1..=1000).contains(&query.limit)
+            || options.filter.encode_utf16().count() > 2048 || options.filter.contains('\0')
+        {
+            return Err("Unsupported native search order or query budget".into());
+        }
+        let category = Category {
+            id: search.category.id.clone(), name: search.category.name.clone(),
+            builtin: search.category.builtin.as_deref()
+                .map(|id| Builtin::from_id(id).ok_or("Unknown native search category")).transpose()?,
+            extensions: search.category.extensions.clone(), visible: search.category.visible,
+        };
+        category.validate()?;
+        if !category.visible { return Err("Hidden search category cannot be submitted".into()); }
+        // Take the in-memory view before opening the SQLite read transaction,
+        // so a concurrent commit can at most present the same path twice.
+        let pending = self.changes.as_ref().map(LiveChanges::view);
+        let mut durable = self.snapshot.lock().map_err(|_| "Native index read lock poisoned")?;
+        let snapshot = if let Some(seed) = pending.as_ref().and_then(|view| view.memory.as_deref()) {
+            ReadView::Memory(seed)
+        } else {
+            ReadView::Durable(self.durable(&mut durable)?)
+        };
+        let pending_revision = pending.as_ref().map_or(0, |view| view.revision);
+        let revision = snapshot.revision()? + pending_revision;
+        if let Some(scope) = &query.directory {
+            if scope.source_revision > revision || scope.directory.id.volume != self.root.id.volume
+                || !scope.directory.path.starts_with(&self.root.path)
+                || directory(&scope.directory.path)? != scope.directory
+            {
+                return Err("索引目录或版本已变化，请重新选择搜索范围".into());
+            }
+        }
+        // Apps is populated by the launcher's existing registered application catalog.
+        if category.builtin == Some(Builtin::Applications) { return Ok((revision, Vec::new(), Some(0))); }
+        let prepared = search_query(query, options)?;
+        let (needle, predicate) = native_entry_plan(&prepared, &category)?;
+        let order = native_entry_order(options, &prepared)?;
+        let filter = options.filter.to_lowercase();
+        let hidden: HashSet<_> = search.hidden.iter().copied().collect();
+        let limit = query.limit as usize;
+        let mut hits = BinaryHeap::with_capacity(limit);
+        let budget = if query.limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
+        let deadline = Instant::now() + budget;
+        let mut matched = 0usize;
+        let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
+        let mut candidates = Vec::with_capacity(INSPECTION_BATCH);
+        let mut inline_remaining = EARLY_INSPECTIONS;
+        let within_budget = || !cancel.is_cancelled() && !lease.is_cancelled() && Instant::now() < deadline;
+        let in_scope = |path: &Path| path.is_absolute() && path.to_str().is_some()
+            && path.starts_with(&self.root.path)
+            && scope.is_none_or(|root| path != root && path.starts_with(root));
+        let visible = |entry: &Entry| entry.file.id.volume == self.root.id.volume
+            && (options.show_hidden || entry.details.attributes.is_none_or(|a| a & 2 == 0))
+            && !hidden.contains(&entry.file.id);
+        let name_matches = |name: &str, is_dir| {
+            (filter.is_empty() || name.to_lowercase().contains(&filter))
+                && (search.include_executables || !executable(Path::new(name), is_dir))
+        };
+        let inspect = |pending: &PendingCandidate| {
+            let candidate = &pending.candidate;
+            let entry = fm_platform_windows::inspect(&candidate.path).ok()?;
+            if candidate.identity.is_some_and(|id| id != entry.file.id)
+                || candidate.is_dir != entry.is_dir
+                || !visible(&entry)
+                || (pending.needs_metadata && !predicate.matches(&entry))
+            {
+                return None;
+            }
+            Some(entry)
+        };
+        let mut offer = |entry| {
+            let ranked = Ranked { entry, order: &order };
+            matched += 1;
+            if hits.len() < limit {
+                hits.push(ranked);
+            } else if hits.peek().is_some_and(|worst| ranked < *worst) {
+                *hits.peek_mut().expect("full result window") = ranked;
+            }
+        };
+        let stop = cancel.clone();
+        let retired = lease.clone();
+        let mut inspected_all = true;
+        let mut offered = HashSet::new();
+        let mut removed = HashSet::new();
+        if let Some(view) = &pending {
+            let mut readable = HashMap::new();
+            for (path, present) in &view.paths {
+                if !present {
+                    removed.insert(path.as_path());
+                    continue;
+                }
+                if !within_budget() {
+                    inspected_all = false;
+                    break;
+                }
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
+                if !in_scope(path)
+                    || !name_matches(name, true)
+                    || [false, true].into_iter().all(|is_dir| {
+                        predicate.candidate(name, Some(path), is_dir) == Some(false)
+                    })
+                {
+                    continue;
+                }
+                let Some(parent) = path.parent() else { continue; };
+                if !*readable.entry(parent).or_insert_with(|| readable_parent(parent, &self.root.path)) {
+                    continue;
+                }
+                if let Ok(entry) = fm_platform_windows::inspect(path)
+                    && visible(&entry) && name_matches(name, entry.is_dir) && predicate.matches(&entry)
+                {
+                    offered.insert(path.as_path());
+                    offer(entry);
+                }
+            }
+        }
+        let (revision, complete) = snapshot.visit(
+            &needle,
+            deadline,
+            |name, is_dir| {
+                let name = name.to_str()?;
+                if !name_matches(name, is_dir) {
+                    return None;
+                }
+                match predicate.candidate(name, None, is_dir) {
+                    Some(false) => None,
+                    result => Some(result == Some(true)),
+                }
+            },
+            |candidate, name_match_known| {
+                if !within_budget() {
+                    inspected_all = false;
+                    return false;
+                }
+                if !in_scope(&candidate.path)
+                    || offered.contains(candidate.path.as_path())
+                    || (!removed.is_empty() && candidate.path.ancestors().any(|path| removed.contains(path)))
+                    || candidate.identity.is_some_and(|id| hidden.contains(&id))
+                {
+                    return true;
+                }
+                let needs_metadata = if name_match_known {
+                    false
+                } else {
+                    let Some(name) = candidate.name.to_str() else { return true; };
+                    match predicate.candidate(name, Some(&candidate.path), candidate.is_dir) {
+                        Some(false) => return true,
+                        Some(true) => false,
+                        None => true,
+                    }
+                };
+                let pending = PendingCandidate { candidate, needs_metadata };
+                // Keep small queries direct and retain useful partial results
+                // if a later SQLite scan consumes the remaining deadline.
+                if inline_remaining != 0 {
+                    inline_remaining -= 1;
+                    if let Some(entry) = inspect(&pending) {
+                        offer(entry);
+                    }
+                    return true;
+                }
+                candidates.push(pending);
+                if candidates.len() == INSPECTION_BATCH {
+                    inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
+                    candidates.clear();
+                }
+                inspected_all
+            },
+            move || stop.is_cancelled() || retired.is_cancelled(),
+        )?;
+        if inspected_all && !candidates.is_empty() {
+            inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
+        }
+        if cancel.is_cancelled() || lease.is_cancelled() {
+            return Err("Query cancelled".into());
+        }
+        Ok((revision + pending_revision,
+            hits.into_sorted_vec().into_iter().map(|hit| from_entry(hit.entry)).collect(),
+            (complete && inspected_all && pending.as_ref().is_none_or(|view| view.complete)).then_some(matched)))
+    }
+}
+
+fn open_durable(storage: &Path) -> Result<(LocatedFile, Snapshot), String> {
+    let snapshot = Snapshot::open(storage).map_err(|error| error.to_string())?;
+    let root = snapshot.source_root().map_err(|error| error.to_string())?;
+    let root = directory(&root)?;
+    if snapshot.source_identity().map_err(|error| error.to_string())?.is_some_and(|id| id != root.id) {
+        return Err("Native snapshot root identity changed".into());
+    }
+    snapshot.revision().map_err(|error| error.to_string())?;
+    Ok((root, snapshot))
+}
+
+fn readable_parent(parent: &Path, root: &Path) -> bool {
+    parent.ancestors().take_while(|path| path.starts_with(root)).all(|path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.file_attributes() & 0x400 == 0
+        })
+    }) && fs::read_dir(parent).is_ok()
+}
+
+struct PendingCandidate {
+    candidate: Match,
+    needs_metadata: bool,
+}
+
+struct InspectionLanes(usize);
+
+impl InspectionLanes {
+    fn acquire(candidates: usize) -> Self {
+        let desired = (candidates / INSPECTION_LANE_MIN).saturating_sub(1);
+        if desired == 0 {
+            return Self(0);
+        }
+        let previous = INSPECTION_LANES.fetch_update(
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+            |available| Some(available.saturating_sub(desired)),
+        ).expect("always returns an updated number of verification lanes");
+        Self(previous.min(desired))
+    }
+}
+
+impl Drop for InspectionLanes {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            INSPECTION_LANES.fetch_add(self.0, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+fn inspect_chunk(
+    candidates: &[PendingCandidate],
+    within_budget: &impl Fn() -> bool,
+    inspect: &impl Fn(&PendingCandidate) -> Option<Entry>,
+    mut offer: impl FnMut(Entry),
+) -> bool {
+    for candidate in candidates {
+        if !within_budget() {
+            return false;
+        }
+        if let Some(entry) = inspect(candidate) {
+            offer(entry);
+        }
+    }
+    true
+}
+
+fn inspect_batch(
+    candidates: &[PendingCandidate],
+    within_budget: &(impl Fn() -> bool + Sync),
+    inspect: &(impl Fn(&PendingCandidate) -> Option<Entry> + Sync),
+    mut offer: impl FnMut(Entry),
+) -> bool {
+    let extra = InspectionLanes::acquire(candidates.len());
+    if extra.0 == 0 {
+        return inspect_chunk(candidates, within_budget, inspect, offer);
+    }
+    thread::scope(|scope| {
+        let mut chunks = candidates.chunks(candidates.len().div_ceil(extra.0 + 1));
+        let first = chunks.next().expect("a parallel inspection has work");
+        let helpers: Vec<_> = chunks.map(|chunk| {
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let mut checked = Vec::with_capacity(chunk.len());
+                let complete = inspect_chunk(chunk, within_budget, inspect, |entry| checked.push(entry));
+                (checked, complete)
+            }).map_err(|_| chunk)
+        }).collect();
+        // Preserve visitation order for equal ranks and keep unfinished work
+        // out of exact totals when a budget or authority lease expires.
+        let mut complete = inspect_chunk(first, within_budget, inspect, &mut offer);
+        for worker in helpers {
+            match worker {
+                Ok(handle) => {
+                    let (entries, continued) = handle.join().expect("verification worker panicked");
+                    entries.into_iter().for_each(&mut offer);
+                    complete &= continued;
+                }
+                Err(chunk) => complete &= inspect_chunk(chunk, within_budget, inspect, &mut offer),
+            }
+        }
+        complete
+    })
+}
+
+fn search_query(query: &wire::Query, options: &ViewOptions) -> Result<SearchQuery, String> {
+    let search = options.search.as_ref().ok_or("Native search filters are absent")?;
+    Ok(SearchQuery {
+        text: query.text.clone(),
+        flags: Flags { match_case: options.query_case, match_path: options.query_path,
+            regex: options.query_regex, extended: options.query_extended },
+        conditions: Conditions { folder: search.conditions.folder.clone(),
+            extensions: search.conditions.extensions.clone(), size: search.conditions.size.clone(),
+            modified: search.conditions.modified.clone() },
+    })
+}
+
+fn from_entry(entry: Entry) -> wire::Hit {
+    wire::Hit {
+        name: entry.name.clone(), path: entry.file.path.to_string_lossy().into_owned(),
+        is_dir: entry.is_dir, size: entry.size.min(i64::MAX as u64) as i64,
+        drive: String::new(), rank: 0, created: 0, modified: 0, accessed: 0, attributes: 0,
+        native_entry: Some(entry),
+    }
+}
+
+struct Ranked<'a> { entry: Entry, order: &'a dyn Fn(&Entry, &Entry) -> Ordering }
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering { (self.order)(&self.entry, &other.entry) }
+}
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other) == Ordering::Equal }
+}
+impl Eq for Ranked<'_> {}
+
+pub(super) fn merge(query: &wire::Query, groups: Vec<Vec<wire::Hit>>) -> Result<Vec<wire::Hit>, String> {
+    let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
+    let order = native_entry_order(options, &search_query(query, options)?)?;
+    let mut entries = groups.into_iter().flatten()
+        .map(|hit| hit.native_entry.ok_or("Native result is missing file metadata"))
+        .collect::<Result<Vec<_>,_>>()?;
+    entries.sort_unstable_by(order);
+    let mut unique = std::collections::HashSet::new();
+    let hits = entries.into_iter().filter(|entry| unique.insert((entry.file.id, entry.file.path.clone())))
+        .take(query.limit as usize).map(from_entry).collect();
+    Ok(hits)
+}
+
+pub(super) fn directory(path: &Path) -> Result<LocatedFile, String> {
+    let entry = fm_index::read_scope::ReadScope::ordinary().inspect(path).map_err(|error| error.to_string())?;
+    if !entry.is_dir || entry.is_link { return Err("Native search requires a physical directory".into()); }
+    Ok(entry.file)
+}
+
+fn executable(path: &Path, is_dir: bool) -> bool {
+    !is_dir && path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"))
+}
+
+#[cfg(test)]
+#[test]
+fn native_candidates_are_filtered_before_the_cap_and_keep_the_verified_scope() {
+    use fm_contracts::{IndexDirectoryScope, SearchSnapshot, ViewOptions};
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+    let fixture = std::env::temp_dir().join(format!("fm-native-launcher-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = fixture.join("source");
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join("plan-top.txt"), [0; 32]).unwrap();
+    fs::write(nested.join("plan-small.txt"), [0; 8]).unwrap();
+    fs::write(nested.join("规划 PLAN-large.txt"), [0; 2048]).unwrap();
+    let storage = fixture.join("store");
+    fm_index::native_filename_index::build_directory(&root, &storage).unwrap();
+    let (config, source) = Source::open(&storage, 51, None).unwrap();
+    let active = Cancel::default();
+    let mut search = SearchSnapshot::default();
+    search.conditions.extensions = "txt".into();
+    search.conditions.size = ">1kb".into();
+    let mut query = wire::Query::filename("plan".into(), 1, None);
+    query.native_options = Some(ViewOptions { search: Some(search), ..ViewOptions::default() });
+    let (revision, hits, matched) = source.query(&query, &active, &active).unwrap();
+    assert_eq!(matched, Some(1));
+    assert_eq!(hits.len(), 1);
+    let entry = hits[0].native_entry.as_ref().unwrap();
+    assert_eq!(entry.name, "规划 PLAN-large.txt");
+    assert_eq!(entry.size, 2048);
+    assert_eq!(entry.file, fm_platform_windows::locate(&entry.file.path).unwrap());
+
+    query.text.clear();
+    query.directory = Some(IndexDirectoryScope { directory: directory(&config.root.path.join("nested")).unwrap(),
+        authority_epoch: 8, source_key: "fixture".into(), source_revision: revision });
+    let (_, filtered, _) = source.query(&query, &active, &active).unwrap();
+    assert_eq!(filtered, hits);
+    query.directory.as_mut().unwrap().source_revision += 1;
+    assert!(source.query(&query, &active, &active).is_err());
+    query.directory = None;
+    let cancelled = Cancel::default();
+    cancelled.cancel();
+    assert!(source.query(&query, &cancelled, &active).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_batches_keep_live_metadata_ranking_and_exact_counts() {
+    use fm_contracts::{IndexDirectoryScope, SearchSnapshot};
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    let fixture = temp.join(format!("fm-native-batch-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let root = fixture.join("source");
+    let folder = root.join("reports");
+    fs::create_dir_all(&folder).unwrap();
+    let path = |index| folder.join(format!("Report-{index:03}.TXT"));
+    for index in 0..160 {
+        fs::write(path(index), b"small").unwrap();
+    }
+    for index in 0..40 {
+        fs::write(folder.join(format!("Report-{index:03}.bin")), [0; 4096]).unwrap();
+    }
+    fs::write(root.join("Report-outside.txt"), [0; 4096]).unwrap();
+    fs::create_dir(folder.join("Report-folder.txt")).unwrap();
+    let storage = fixture.join("store");
+    fm_index::native_filename_index::build_directory(&root, &storage).unwrap();
+    for index in 96..160 {
+        fs::write(path(index), vec![0; 2048 + index]).unwrap();
+    }
+    fs::remove_file(path(158)).unwrap();
+    fs::remove_file(path(157)).unwrap();
+    fs::create_dir(path(157)).unwrap();
+
+    let (config, source) = Source::open(&storage, 51, None).unwrap();
+    let mut search = SearchSnapshot::default();
+    search.conditions.extensions = "txt".into();
+    search.conditions.size = ">1kb".into();
+    search.sort = "size".into();
+    search.descending = true;
+    search.hidden.push(fm_platform_windows::locate(&path(159)).unwrap().id);
+    let mut query = wire::Query::filename("REPORT".into(), 52, Some(IndexDirectoryScope {
+        directory: directory(&config.root.path.join("reports")).unwrap(),
+        authority_epoch: 1,
+        source_key: "owned-fixture".into(),
+        source_revision: source.revision().unwrap(),
+    }));
+    query.native_options = Some(ViewOptions { search: Some(search), ..ViewOptions::default() });
+    let active = Cancel::default();
+    let (revision, hits, matched) = source.query(&query, &active, &active).unwrap();
+    assert_eq!(revision, query.directory.unwrap().source_revision);
+    assert_eq!(matched, Some(61));
+    assert_eq!(hits.len(), 52);
+    for (hit, index) in hits.iter().zip((105..=156).rev()) {
+        let entry = hit.native_entry.as_ref().unwrap();
+        assert_eq!(entry.name, format!("Report-{index:03}.TXT"));
+        assert_eq!(entry.size, (2048 + index) as u64);
+        assert_eq!(entry.file, fm_platform_windows::locate(&entry.file.path).unwrap());
+        assert!(entry.details.verification.verified());
+    }
+    drop(source);
+    let owned = fixture.canonicalize().unwrap();
+    assert_eq!(owned.parent(), Some(temp.as_path()));
+    assert_eq!(owned.file_name(), fixture.file_name());
+    fs::remove_dir_all(owned).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "owns the process-wide native query actor; run this test alone"]
+fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
+    use super::*;
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+
+    let fixture = std::env::temp_dir().join(format!("fm-native-catalog-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let a = fixture.join("root-a");
+    let b = fixture.join("root-b");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    for (root, name, size) in [(&a, "native-match-small.txt", 1), (&a, "native-match-largest.txt", 32),
+        (&a, "native-match-large.txt", 16), (&b, "native-match-medium.txt", 8)] {
+        fs::write(root.join(name), vec![0; size]).unwrap();
+    }
+    let search = |generation, text: &str, column: &str, descending| {
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let ticket = Ticket { session: 740, lane: Lane::Query, generation };
+        let options = ViewOptions { query: Some(text.into()),
+            search: Some(SearchSnapshot { sort: column.into(), descending, ..Default::default() }),
+            ..Default::default() };
+        assert!(route(Command::Search { ticket, path: a.clone(), expected: None, scope: fm_index::Scope::Global,
+            options, query_generation: generation, cancel: Cancel::default(), reply: sender }).unwrap().is_none());
+        receiver
+    };
+    fn view(receiver: &mpsc::Receiver<DirectoryUpdate>) -> ViewSummary {
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(6)).unwrap() {
+                DirectoryUpdate::View(view) => return view,
+                DirectoryUpdate::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+    publish_native_snapshots(&[], 2).unwrap();
+    assert!(configured() && !source_ready());
+    let waiting = search(1, "native-match", "size", true);
+    assert!(matches!(view(&waiting).state, LoadState::Loading));
+
+    let sa = fixture.join("store-a");
+    let sb = fixture.join("store-b");
+    fm_index::native_filename_index::build_directory(&a, &sa).unwrap();
+    fm_index::native_filename_index::build_directory(&b, &sb).unwrap();
+    let stores = [sa, sb];
+    publish_native_snapshots(&stores, 2).unwrap();
+    set_native_coverage_complete(true);
+    let ready = loop { let update = view(&waiting); if update.total > 0 { break update; } };
+    let names: Vec<_> = ready.cached_rows.iter().map(|(_, row)| row.entry.name.as_str()).collect();
+    assert_eq!(names, ["native-match-largest.txt", "native-match-large.txt"]);
+    let authority = endpoint_set().authority;
+    publish_native_snapshots(&stores, 2).unwrap();
+    assert_eq!(endpoint_set().authority, authority);
+    assert!(matches!(view(&search(2, "absent", "name", false)).state, LoadState::Empty));
+    publish_native_snapshots(&stores[1..], 2).unwrap();
+    let remaining = view(&search(3, "native-match", "name", false));
+    assert_eq!(remaining.cached_rows[0].1.entry.name, "native-match-medium.txt");
+    shutdown_qa().unwrap();
+}

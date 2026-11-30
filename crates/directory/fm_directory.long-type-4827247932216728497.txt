@@ -1,0 +1,2 @@
+Arc<for<'a> fn(&'a std::path::Path) -> std::result::Result<fm_contracts::Entry, std::io::Error> {fm_platform_windows::inspect}>
+Arc<(dyn for<'a> Fn(&'a std::path::Path) -> std::result::Result<fm_contracts::Entry, std::io::Error> + Send + Sync + 'static)>

@@ -1,0 +1,22 @@
+using System.Text.Json;
+using Lertaro.Core.IndexV2.Persistence;
+// Data-only SourceRecord v1, compatible with the Rust record. No process or scan authority.
+sealed record SourceBinding(string SourceId,string Generation,string Root,string Guid,uint Serial,UInt128 RootId,string SnapshotPath,string Hash,ulong Journal,long Cursor){
+static void Keys(JsonElement x,params string[] allowed){if(x.ValueKind!=JsonValueKind.Object)throw new InvalidDataException("source_record_invalid");var seen=new HashSet<string>();foreach(var p in x.EnumerateObject())if(!allowed.Contains(p.Name)||!seen.Add(p.Name))throw new InvalidDataException("source_record_invalid");}
+static string Str(JsonElement x,string key)=>x.GetProperty(key).GetString()??throw new InvalidDataException("source_record_invalid");
+static bool Hex(string x,int n)=>x.Length==n&&x.All(Uri.IsHexDigit);
+static void GenerationValid(JsonElement g){Keys(g,"generation","snapshot_path","snapshot_sha256","journal_id","applied_usn");if(!Hex(Str(g,"generation"),32)||!Path.IsPathFullyQualified(Str(g,"snapshot_path"))||!Hex(Str(g,"snapshot_sha256"),64)||g.GetProperty("applied_usn").GetInt64()<0)throw new InvalidDataException("source_record_invalid");_ = g.GetProperty("journal_id").GetUInt64();}
+internal static SourceBinding Load(string path){using var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);if(f.Length>16384)throw new InvalidDataException("source_record_large");using var d=JsonDocument.Parse(f,new JsonDocumentOptions{MaxDepth=8});var r=d.RootElement;Keys(r,"schema","source_id","identity","current","previous");var i=r.GetProperty("identity");Keys(i,"root_path","volume_guid","volume_serial","root_file_id");var g=r.GetProperty("current");GenerationValid(g);var id=UInt128.Parse(i.GetProperty("root_file_id").GetRawText(),System.Globalization.CultureInfo.InvariantCulture);var guid=Str(i,"volume_guid");if(r.GetProperty("schema").GetInt32()!=1||!Hex(Str(r,"source_id"),32)||!Path.IsPathFullyQualified(Str(i,"root_path"))||id==0||!guid.StartsWith(@"\\?\Volume{")||!guid.EndsWith(@"}\")||!System.Guid.TryParseExact(guid[11..^2],"D",out _))throw new InvalidDataException("source_record_invalid");
+if(r.TryGetProperty("previous",out var old)&&old.ValueKind!=JsonValueKind.Null){GenerationValid(old);if(Str(old,"generation")==Str(g,"generation")||StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(Str(old,"snapshot_path")),Path.GetFullPath(Str(g,"snapshot_path"))))throw new InvalidDataException("source_record_invalid");}
+return new(Str(r,"source_id"),Str(g,"generation"),Path.GetFullPath(Str(i,"root_path")),guid,i.GetProperty("volume_serial").GetUInt32(),id,Path.GetFullPath(Str(g,"snapshot_path")),Str(g,"snapshot_sha256"),g.GetProperty("journal_id").GetUInt64(),g.GetProperty("applied_usn").GetInt64());}
+internal void CheckFresh(){var x=Native.SourceIdentity(Root);if(!StringComparer.OrdinalIgnoreCase.Equals(x.Guid,Guid)||x.Serial!=Serial||x.Id!=RootId)throw new InvalidDataException("source_identity_changed");}
+internal void CheckSnapshot(Snapshot s){if(s.VolumeSerialNumber!=Serial||s.RootId!=RootId||s.JournalId!=Journal||s.NextUsn!=Cursor||!StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(s.SourceRoot),Root))throw new InvalidDataException("snapshot_header_mismatch");CheckFresh();}
+internal static void SelfTest(){
+var dir=Path.Combine(Path.GetTempPath(),"FilesMate-SourceRecord-"+System.Guid.NewGuid().ToString("N"));Directory.CreateDirectory(dir);
+var value=new {schema=1,source_id=new string('1',32),identity=new {root_path=@"C:\",volume_guid=@"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",volume_serial=9u,root_file_id=UInt128.Parse("18446744073709551617")},current=new {generation=new string('2',32),snapshot_path=Path.Combine(dir,"synthetic.idx"),snapshot_sha256=new string('a',64),journal_id=7u,applied_usn=100},previous=(object?)null};
+var json=JsonSerializer.Serialize(value);var good=Path.Combine(dir,"good.json");File.WriteAllText(good,json);if(Load(good).RootId!=UInt128.Parse("18446744073709551617"))throw new Exception("root128_lost");
+var cases=new[]{json.Insert(1,"\"command\":\"anything\","),json.Replace("01234567-89ab","invalidx-89ab"),json.Insert(1,"\"schema\":1,"),new string(' ',16385)};
+for(int n=0;n<cases.Length;n++){var f=Path.Combine(dir,"bad"+n+".json");File.WriteAllText(f,cases[n]);bool rejected=false;try{Load(f);}catch{rejected=true;}if(!rejected)throw new Exception("bad_record_accepted");}
+Console.WriteLine("{\"record_contract_cases\":5,\"passed\":true,\"native_volume_opened\":false}");
+}
+}

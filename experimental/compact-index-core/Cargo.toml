@@ -1,0 +1,13 @@
+[package]
+name = "filesmate-compact-index-slice"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[features]
+fault-injection = []
+guarded = ["dep:fm-guarded-sql"]
+
+[dependencies]
+fm-guarded-sql = { path = "../../crates/guarded-sql", optional = true }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "fallible_uint", "functions", "collation", "hooks"] }

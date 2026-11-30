@@ -1,0 +1,456 @@
+//! Versioned, bounded, read-only native decoder protocol over inherited private pipes.
+use fm_contracts::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Cursor, Read, Write},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+const REQUEST_BYTES: u64 = 128 * 1024;
+const FRAME_BYTES: u64 = 1_004_104;
+const PDF_FRAME_BYTES: u64 = 8_100_000;
+const PDF_HEADER_BYTES: usize = 4096;
+const MAGIC: &[u8; 8] = b"FMPRV001";
+static CHILDREN: AtomicUsize = AtomicUsize::new(0);
+static THUMBNAIL_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+pub(crate) struct Permit(bool);
+pub(crate) fn acquire(cancel: &Cancel) -> io::Result<Permit> {
+    acquire_kind(cancel, false)
+}
+fn acquire_kind(cancel: &Cancel, thumbnail: bool) -> io::Result<Permit> {
+    let children = if thumbnail {
+        &THUMBNAIL_CHILDREN
+    } else {
+        &CHILDREN
+    };
+    let limit = if thumbnail { 1 } else { 2 };
+    let started = Instant::now();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::Error::other("preview cancelled"));
+        }
+        if children
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .is_ok()
+        {
+            return Ok(Permit(thumbnail));
+        }
+        if started.elapsed() >= Duration::from_millis(250) {
+            return Err(io::Error::other("原生解码预算暂满（最多两个任务）"));
+        }
+        thread::park_timeout(Duration::from_millis(10));
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let children = if self.0 {
+            &THUMBNAIL_CHILDREN
+        } else {
+            &CHILDREN
+        };
+        children.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Request {
+    schema: u32,
+    nonce: u64,
+    file: LocatedFile,
+    page: u32,
+    #[serde(default)]
+    poster: bool,
+    #[serde(default)]
+    office: bool,
+    #[serde(default)]
+    thumbnail_edge: Option<u32>,
+    #[serde(default)]
+    pdf_edge: Option<u32>,
+}
+#[derive(Serialize, Deserialize)]
+struct Header {
+    schema: u32,
+    nonce: u64,
+    pages: u32,
+    page: u32,
+    length: usize,
+    error: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    pdf_edge: Option<u32>,
+    #[serde(default)]
+    page_size: Option<(f32, f32)>,
+}
+#[derive(Clone, Copy)]
+enum DecodeKind { Pdf(u32), Poster, Office, Thumbnail }
+impl DecodeKind {
+    fn limits(self) -> (u64, usize, usize) {
+        match self {
+            Self::Pdf(_) => (PDF_FRAME_BYTES, PDF_HEADER_BYTES, fm_platform_windows::pdf_preview::MAX_PNG_BYTES),
+            _ => (FRAME_BYTES, 450_000, 1_000_000),
+        }
+    }
+}
+fn request_kind(request: &Request) -> io::Result<DecodeKind> {
+    match (request.poster, request.office, request.thumbnail_edge, request.pdf_edge) {
+        (false, false, None, edge) => {
+            let edge = edge.unwrap_or(fm_platform_windows::pdf_preview::DEFAULT_EDGE);
+            fm_platform_windows::pdf_preview::validate_edge(edge)?;
+            Ok(DecodeKind::Pdf(edge))
+        }
+        (true, false, None, None) => Ok(DecodeKind::Poster),
+        (false, true, None, None) => Ok(DecodeKind::Office),
+        (false, false, Some(edge), None) if (1..=crate::DISPLAY_EDGE).contains(&edge) => Ok(DecodeKind::Thumbnail),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid or conflicting preview kind")),
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Metrics {
+    pub pid: u32,
+    pub kind: &'static str,
+    pub elapsed_ms: u64,
+    pub cpu_ms: u64,
+    pub observed_private_max: u64,
+    pub observed_working_set_max: u64,
+    pub memory_samples: usize,
+    pub exit: Option<i32>,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    pub close_acknowledged: bool,
+    pub forced_termination: bool,
+    pub shutdown_ms: u64,
+    /// Process/transport outcome only; unknown exits never imply OOM or a corrupt file.
+    pub failure: Option<&'static str>,
+}
+impl Metrics {
+    /// Required acceptance predicate; cancellation or exit=1 alone cannot establish graceful close.
+    pub fn graceful_media_shutdown(&self) -> bool {
+        self.kind == "Windows.Media.Playback"
+            && self.close_acknowledged
+            && self.exit == Some(0)
+            && !self.forced_termination
+    }
+}
+#[derive(Debug)]
+pub struct Frame {
+    pub png: Vec<u8>,
+    pub pages: u32,
+    pub page: u32,
+    pub text: Option<String>,
+    /// Original PDF page size in DIPs, before any display rotation or resizing.
+    pub page_size: Option<(f32, f32)>,
+}
+pub fn render(
+    file: &LocatedFile,
+    page: u32,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<Frame> {
+    render_sized(file, page, fm_platform_windows::pdf_preview::DEFAULT_EDGE, cancel, observe)
+}
+/// Final PDF raster edge is in physical pixels; the worker returns original DIP geometry.
+pub fn render_sized(
+    file: &LocatedFile,
+    page: u32,
+    edge: u32,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<Frame> {
+    fm_platform_windows::pdf_preview::validate_edge(edge)?;
+    render_kind(file, page, false, false, None, Some(edge), cancel, observe)
+}
+pub fn poster(
+    file: &LocatedFile,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<Frame> {
+    render_kind(file, 0, true, false, None, None, cancel, observe)
+}
+pub fn office(
+    file: &LocatedFile,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<Frame> {
+    render_kind(file, 0, false, true, None, None, cancel, observe)
+}
+/// Shares the hardened process protocol, but never takes an interactive preview permit.
+pub fn thumbnail(file: &LocatedFile, edge: u32, cancel: &Cancel) -> io::Result<Frame> {
+    thumbnail_observed(file,edge,cancel,&mut |_| {})
+}
+/// Observe the same bounded child used by the thumbnail client.
+pub fn thumbnail_observed(file:&LocatedFile,edge:u32,cancel:&Cancel,observe:&mut impl FnMut(Metrics))->io::Result<Frame> {
+    if !(1..=crate::DISPLAY_EDGE).contains(&edge) {
+        return Err(io::Error::other("thumbnail edge exceeds budget"));
+    }
+    render_kind(file, 0, false, false, Some(edge), None, cancel, observe)
+}
+fn render_kind(
+    file: &LocatedFile,
+    page: u32,
+    poster: bool,
+    office: bool,
+    thumbnail_edge: Option<u32>,
+    pdf_edge: Option<u32>,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<Frame> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let request = Request {
+        schema: 1,
+        nonce,
+        file: file.clone(),
+        page,
+        poster,
+        office,
+        thumbnail_edge,
+        pdf_edge,
+    };
+    let kind = request_kind(&request)?;
+    let frame_limit = kind.limits().0;
+    let request_bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
+    if request_bytes.len() as u64 > REQUEST_BYTES {
+        return Err(io::Error::other("预览请求超过消息上限"));
+    }
+    let (bytes, successful_exit) = exchange(request_bytes, frame_limit, thumbnail_edge.is_some(),
+        if thumbnail_edge.is_some() { "View thumbnail" } else if office { "Office bounded content" }
+        else if poster { "Windows thumbnail" } else { "PDFium 157.0.8100.0" }, cancel, observe)?;
+    decode_response(&bytes, &request, successful_exit)
+}
+/// Shared child boundary for image schema 1 and bounded PDF metadata schema 2.
+pub(crate) fn exchange(request_bytes: Vec<u8>, frame_limit: u64, thumbnail: bool,
+    label: &'static str, cancel: &Cancel, observe: &mut impl FnMut(Metrics)) -> io::Result<(Vec<u8>,bool)> {
+    let _permit = acquire_kind(cancel, thumbnail)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--preview-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    use std::os::windows::io::AsRawHandle;
+    let handle = windows_handle(child.as_raw_handle());
+    let _job = match fm_platform_windows::pdf_preview::DecoderJob::limit(handle) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let write = thread::spawn(move || stdin.write_all(&request_bytes));
+    let stdout = child.stdout.take().unwrap();
+    let read = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .take(frame_limit + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let mut metrics = Metrics {
+        pid: child.id(),
+        kind: label,
+        elapsed_ms: 0,
+        cpu_ms: 0,
+        observed_private_max: 0,
+        observed_working_set_max: 0,
+        memory_samples: 0,
+        exit: None,
+        cancelled: false,
+        timed_out: false,
+        close_acknowledged: false,
+        forced_termination: false,
+        shutdown_ms: 0,
+        failure: None,
+    };
+    let status = loop {
+        let (cpu, private, working, available) = fm_platform_windows::pdf_preview::counters(handle);
+        metrics.cpu_ms = metrics.cpu_ms.max(cpu);
+        if available {
+            metrics.memory_samples += 1;
+            metrics.observed_private_max = metrics.observed_private_max.max(private);
+            metrics.observed_working_set_max = metrics.observed_working_set_max.max(working);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.is_cancelled() || started.elapsed() > Duration::from_secs(3) {
+            metrics.cancelled = cancel.is_cancelled();
+            metrics.timed_out = !metrics.cancelled;
+            metrics.forced_termination = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        thread::park_timeout(Duration::from_millis(20));
+    };
+    metrics.exit = status.code();
+    metrics.elapsed_ms = started.elapsed().as_millis() as u64;
+    metrics.cpu_ms = metrics
+        .cpu_ms
+        .max(fm_platform_windows::pdf_preview::counters(handle).0);
+    let _ = write.join();
+    let read = read.join().map_err(|_| io::Error::other("预览处理进程响应读取线程异常")).and_then(|result| result);
+    let outcome = crate::decoder_failure::Outcome { pid: metrics.pid, exit: metrics.exit,
+        success: status.success(), cancelled: metrics.cancelled || cancel.is_cancelled(), timed_out: metrics.timed_out };
+    metrics.failure = outcome.failure_class(&read);
+    observe(metrics.clone());
+    let bytes = outcome.resolve(read)?;
+    Ok((bytes, true))
+}
+fn decode_response(bytes: &[u8], request: &Request, successful_exit: bool) -> io::Result<Frame> {
+    if !successful_exit { return Err(crate::decoder_failure::process_exit(None, None)); }
+    let kind = request_kind(request)?;
+    let (frame_limit, header_limit, png_limit) = kind.limits();
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    if bytes.len() as u64 > frame_limit { return Err(invalid("decoder frame exceeds message budget")); }
+    let mut input = Cursor::new(bytes);
+    let mut magic = [0; 8];
+    crate::decoder_failure::read_exact(&mut input, &mut magic, "消息标识")?;
+    if &magic != MAGIC { return Err(invalid("invalid decoder frame version")); }
+    let mut length = [0; 4];
+    crate::decoder_failure::read_exact(&mut input, &mut length, "消息头长度")?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > header_limit { return Err(invalid("decoder header exceeds budget")); }
+    let mut header = vec![0; length];
+    crate::decoder_failure::read_exact(&mut input, &mut header, "消息头")?;
+    let h: Header = serde_json::from_slice(&header).map_err(|_| invalid("invalid decoder header"))?;
+    if request.schema != 1 || h.schema != 1 || h.nonce != request.nonce || h.page != request.page
+        || h.pdf_edge != request.pdf_edge
+        || h.text.as_ref().is_some_and(|s| s.len() > 70_000)
+        || (!request.office && h.text.is_some())
+        || (request.office && (h.length != 0 || h.text.is_none()) && h.error.is_none()) {
+        return Err(invalid("obsolete or incompatible decoder response"));
+    }
+    if h.length > png_limit { return Err(invalid("decoder image exceeds budget")); }
+    if h.error.is_some() {
+        if h.length != 0 || h.pages != 0 || h.text.is_some() || h.page_size.is_some()
+            || input.position() != bytes.len() as u64 {
+            return Err(invalid("invalid decoder error response"));
+        }
+        return Err(io::Error::other(h.error.unwrap()));
+    }
+    match kind {
+        DecodeKind::Pdf(_) => {
+            let (width, height) = h.page_size.ok_or_else(|| invalid("PDF page dimensions are missing"))?;
+            fm_platform_windows::pdf_preview::validate_page_size(width, height)?;
+            if h.pages == 0 || h.page >= h.pages { return Err(invalid("PDF response page is out of range")); }
+        }
+        _ if h.page_size.is_some() || h.pages != 0 => return Err(invalid("non-PDF response contains PDF metadata")),
+        _ => {}
+    }
+    let mut png = vec![0; h.length];
+    crate::decoder_failure::read_exact(&mut input, &mut png, "图像内容")?;
+    if input.position() != bytes.len() as u64 { return Err(invalid("invalid decoder frame tail")); }
+    if let DecodeKind::Pdf(edge) = kind { fm_platform_windows::pdf_preview::validate_png(&png, edge)?; }
+    Ok(Frame { png, pages: h.pages, page: h.page, text: h.text, page_size: h.page_size })
+
+}
+fn windows_handle(
+    raw: std::os::windows::io::RawHandle,
+) -> fm_platform_windows::pdf_preview::ProcessHandle {
+    fm_platform_windows::pdf_preview::process_handle(raw)
+}
+pub fn worker() -> i32 {
+    let mut input = Vec::new();
+    if std::io::stdin().take(REQUEST_BYTES + 1).read_to_end(&mut input).is_err()
+        || input.len() as u64 > REQUEST_BYTES { return 2; }
+    #[derive(Deserialize)] struct Version { schema: u32 }
+    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==2) {
+        return crate::pdf_content::worker(&input);
+    }
+    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==4) {return crate::image_region::worker(&input);}
+    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==3) {
+        return crate::image_decode::worker(&input);
+    }
+    let request: Request = match serde_json::from_slice(&input) { Ok(request) => request, Err(_) => return 2 };
+    if request.schema != 1 { return 2; }
+    let kind = match request_kind(&request) { Ok(kind) => kind, Err(_) => return 2 };
+    let mut pdf_source_io=None;
+    let result: io::Result<(Vec<u8>, u32, Option<String>, Option<(f32, f32)>)> = match kind {
+        DecodeKind::Thumbnail => crate::thumbnails::worker_png(&request.file, request.thumbnail_edge.unwrap())
+            .map(|bytes| (bytes, 0, None, None)),
+        DecodeKind::Office => (|| {
+            let mut source = fm_platform_windows::source_lease(&request.file.path, false)?;
+            if fm_platform_windows::identity(&source)? != request.file.id {
+                return Err(io::Error::other("Office identity changed"));
+            }
+            let extension = request.file.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let cancel = Cancel::default();
+            let text = if crate::office::content::supported(&extension) {
+                crate::office::content::worker(&mut source, &extension, &cancel)?
+            } else {
+                crate::office::read_package(&mut source, &extension, &cancel)?
+            };
+            Ok((vec![], 0, Some(text), None))
+        })(),
+        DecodeKind::Poster => fm_platform_windows::thumbnail_preview::render(&request.file)
+            .map(|bytes| (bytes, 0, None, None)),
+        DecodeKind::Pdf(edge) => (|| {
+            use image::ImageEncoder;
+            let doc=crate::pdf_engine::Document::open(&request.file)?;
+            let mut frame=doc.raster(request.page,edge)?;
+            let stats=doc.io_stats();pdf_source_io=Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
+            for pixel in frame.bgra.chunks_exact_mut(4) {pixel.swap(0,2);}
+            let mut png=Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png).write_image(&frame.bgra,frame.width,frame.height,image::ExtendedColorType::Rgba8).map_err(io::Error::other)?;
+            Ok((png,frame.pages,None,Some((frame.width_dip,frame.height_dip))))
+        })(),
+    };
+    let (png, pages, text, page_size, error) = match result {
+        Ok((png, pages, text, page_size)) => (png, pages, text, page_size, None),
+        Err(error) => (vec![], 0, None, None, Some(error.to_string().chars().take(512).collect::<String>())),
+    };
+    let header = Header {
+        schema: 1, nonce: request.nonce, page: request.page, pages, length: png.len(), error, text,
+        pdf_edge: request.pdf_edge, page_size,
+    };
+    let mut wire=match serde_json::to_value(&header){Ok(value)=>value,Err(_)=>return 3};
+    if let Some(stats)=pdf_source_io{wire.as_object_mut().unwrap().insert("pdf_source_io".into(),stats);}
+    let bytes = match serde_json::to_vec(&wire) { Ok(bytes) => bytes, Err(_) => return 3 };
+    let (frame_limit, header_limit, png_limit) = kind.limits();
+    if bytes.len() > header_limit || png.len() > png_limit
+        || (MAGIC.len() + 4 + bytes.len() + png.len()) as u64 > frame_limit { return 3; }
+    let mut output = std::io::stdout();
+    if output.write_all(MAGIC)
+        .and_then(|_| output.write_all(&(bytes.len() as u32).to_le_bytes()))
+        .and_then(|_| output.write_all(&bytes))
+        .and_then(|_| output.write_all(&png))
+        .and_then(|_| output.flush()).is_err() { return 4; }
+    0
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+    #[test]
+    fn thumbnail_permit_is_independent_of_both_interactive_permits() {
+        let cancel = Cancel::default();
+        let interactive_a = acquire(&cancel).unwrap();
+        let interactive_b = acquire(&cancel).unwrap();
+        let thumbnail = acquire_kind(&cancel, true).unwrap();
+        assert_eq!(CHILDREN.load(Ordering::Acquire), 2);
+        assert_eq!(THUMBNAIL_CHILDREN.load(Ordering::Acquire), 1);
+        drop(thumbnail);
+        assert_eq!(CHILDREN.load(Ordering::Acquire), 2);
+        assert_eq!(THUMBNAIL_CHILDREN.load(Ordering::Acquire), 0);
+        drop((interactive_a, interactive_b));
+        assert_eq!(CHILDREN.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+#[path = "pdf_decoder_protocol_tests.rs"]
+mod pdf_protocol_tests;

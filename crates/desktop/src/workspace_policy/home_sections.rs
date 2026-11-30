@@ -1,0 +1,213 @@
+//! Approved Home panels project real references; no file enumeration or sample data.
+use super::*;
+#[path = "home_layout.rs"]
+pub(super) mod layout;
+pub(super) use layout::tile_width;
+use layout::LowerLayout;
+use interactions::HOME_ACTION_BASE;
+
+const LOCATION_NODE: u64 = (1 << 43) + 64000;
+
+pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, items: Vec<AnyElement>,
+    empty: &str, tools: Option<AnyElement>, t: &ThemeSnapshot) -> Div {
+    let is_empty = items.is_empty();
+    div().w_full().flex().flex_col().flex_shrink_0().gap(px(t.gap * 1.5))
+        .border_t_1().border_color(rgb(t.border)).pt(px(t.gap * 2.))
+        .child(div().w_full().min_w_0().h(px(ui_style::Metrics::new(t).control_height)).flex_none()
+            .flex().items_center().justify_between().gap(px(t.gap))
+            .child(div().flex_none().flex().items_center().gap(px(t.gap))
+                .child(icon.render(t, t.font_size.max(18.), t.accent))
+                .child(div().flex_none().whitespace_nowrap().text_size(px(t.font_size * 1.15))
+                    .font_weight(FontWeight::MEDIUM).child(fm_settings::localization::placeholder(title).to_owned())))
+            .children(tools.map(|tool|div().flex_none().flex().items_center().child(tool))))
+        .child(div().w_full().min_w_0().flex_none().flex().flex_wrap().items_start()
+            .gap(px(t.gap * 2.)).children(items))
+        .when(is_empty && !empty.is_empty(), |d| d.child(div().text_color(rgb(t.muted))
+            .child(fm_settings::localization::placeholder(empty).to_owned())))
+}
+
+struct Location {
+    node: u64, width: f32, name: String, detail: String, date: Option<String>,
+    directory: bool, enabled: bool, card: bool, mouse_activate_once: bool, folder_press: bool, row_layout_width: Option<f32>, icon: Option<AnyElement>, trailing: Option<crate::chrome_ui::Icon>,
+}
+impl Location {
+    fn card(node: u64, width: f32, name: String, detail: String, directory: bool) -> Self {
+        Self {node, width, name, detail, date: None, directory, enabled: true, card: true, mouse_activate_once: false, folder_press: false, row_layout_width: None, icon: None, trailing: None}
+    }
+}
+impl Browser {
+    fn home_location(&self, item: Location, run: semantic::Command,
+        frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.read(cx).clone();
+        let m = ui_style::Metrics::new(&t);
+        let focus = self.semantic_focus(item.node, cx).tab_stop(true);
+        let key_focus = focus.clone(); let click_focus = focus.clone();
+        let enabled = item.enabled;
+        let mouse_activate_once = item.mouse_activate_once;
+        let run: semantic::Command = std::rc::Rc::new(move |s, cx| {if enabled {run(s, cx);}});
+        let mouse = run.clone(); let keyboard = run.clone();
+        let accessible = format!("{}\n{}{}", item.name, item.detail,
+            item.date.as_ref().map(|d| format!("\n{d}")).unwrap_or_default());
+        let hint = accessible.clone(); let hint_theme = t.clone();
+        let icon_size = if item.card { 34. } else { 20. };
+        let mut content = div().w_full().min_w_0().flex().items_center().gap(px(t.gap * 1.5))
+            .child(div().size(px(icon_size)).flex_shrink_0().flex().items_center().justify_center()
+                .child(item.icon.unwrap_or_else(||ui_icons::file_icon(&item.name, item.directory, icon_size).into_any_element())));
+        if item.card {
+            content = content.child(div().flex_1().min_w_0().flex().flex_col().gap(px(t.gap * 0.5))
+                .child(div().font_weight(FontWeight::MEDIUM).child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail)))
+                .child(div().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle))))
+                .children(item.trailing.map(|icon| icon.render(&t, m.command_icon_size, t.muted)));
+        } else {
+            let wide = layout::recent_wide(item.row_layout_width.unwrap_or(item.width), t.font_size.max(t.details_font_size));
+            if wide {
+                content = content.child(div().w(relative(0.32)).min_w_0().child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail)))
+                    .child(div().flex_1().min_w_0().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle)))
+                    .children(item.date.map(|date| div().w(px(t.details_font_size * 9.5)).min_w_0().text_color(rgb(t.muted))
+                        .child(ui_elided_label::label(date, t.details_font_size, ui_elided_label::Elide::Tail))));
+            } else {
+                content = content.child(div().flex_1().min_w_0().flex().flex_col().gap(px(t.gap * 0.25))
+                    .child(ui_elided_label::label(item.name, t.font_size, ui_elided_label::Elide::Tail))
+                    .child(div().text_color(rgb(t.muted)).child(ui_elided_label::label(item.detail, t.details_font_size, ui_elided_label::Elide::Middle))));
+            }
+        }
+        let row_height = if item.card {(t.font_size.max(t.details_font_size) * 3.).ceil() + t.gap * 3.}
+            else {layout::recent_row_height(item.row_layout_width.unwrap_or(item.width), t.font_size, t.details_font_size, t.gap)};
+        let row = ui_style::choice_card(&t, ui_style::ChoiceCardState {selected: false, enabled})
+            .id(("home-location", item.node)).w(px(item.width)).min_w_0().overflow_hidden().flex_shrink_0()
+            .min_h(px(row_height)).when(!item.card, |d| d.h(px(row_height)))
+            .px(px(if item.card {t.gap * 2.} else {t.gap})).py(px(if item.card {t.gap} else {layout::recent_row_padding(t.gap)}))
+            .when(item.card, |d| d.border_1().border_color(rgb(t.border)).rounded(px(m.control_radius)))
+            .when(!item.card, |d| d.rounded(px(m.control_radius)).border_1().border_color(rgb(t.border)))
+            .track_focus(&focus).flex().items_center().child(content)
+            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into());
+        let row = if enabled && item.folder_press {
+            navigation::folder_navigation_button(row, mouse, Some(click_focus), cx)
+        } else {
+            row.on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                if enabled && !e.is_keyboard() && (!mouse_activate_once || e.click_count() == 1) {
+                    w.focus(&click_focus);
+                    mouse(s, cx);
+                }
+                cx.stop_propagation();
+            }))
+        };
+        let row = row
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                if key_focus.is_focused(w) && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    if !e.is_held {keyboard(s, cx);} cx.stop_propagation();
+                }
+            }));
+        semantic::element(row, item.node, 1, fm_platform_windows::accessibility::Role::Button, accessible,
+            Some(semantic::Route::Button {key: "home-location", run}), Some(focus), frame).disabled(!enabled).into_any_element()
+    }
+
+    pub(super) fn render_home_sections(&self, available: f32, tile_width: f32, owner: u64, generation: u64,
+        frame: &semantic::Frame, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+        let t = self.theme.read(cx).clone();
+        let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
+        let quick = if prefs.show_quick_access {
+            let mut items = Vec::new();
+            for (index, pin) in self.preferences.read(cx).prefs.navigation.pins.clone().into_iter().enumerate() {
+                let mut item = Location::card(LOCATION_NODE + index as u64, tile_width, crate::known_folder_labels::pin_caption(&pin).to_owned(),
+                    pin.unavailable.clone().map(|e| format!("{} · {e}", pin.directory.path.display()))
+                        .unwrap_or_else(|| pin.directory.path.display().to_string()), true);
+                item.enabled = pin.unavailable.is_none(); item.trailing = Some(ui_catalog::Glyph::Pin.into());
+                item.mouse_activate_once = true;
+                item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
+                let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+                    if s.home_current(owner, generation) && pin.unavailable.is_none()
+                        && s.preferences.read(cx).prefs.navigation.pins.iter().any(|current| current == &pin) {s.open_pin(pin.id, cx);}
+                });
+                items.push(self.home_location(item, run, frame, cx));
+            }
+            Some(section("快速访问", ui_catalog::Glyph::Folder.into(), items,
+                "尚未固定位置，可从已有侧栏添加。", None, &t).into_any_element())
+        } else {None};
+        let slots = LowerLayout::new(available, t.font_size.max(t.details_font_size), t.gap * 2., prefs.show_recent_used, prefs.show_bookmarks);
+        let mut panels = Vec::new();
+        if let Some(width) = slots.recent {
+            let mut items = Vec::new();
+            for (index, recent) in prefs.recent_used.iter().take(fm_settings::workspace_policy::home::RECENT_LIMIT).cloned().enumerate() {
+                let name = recent.file.path.file_name().unwrap_or(recent.file.path.as_os_str()).to_string_lossy().into_owned();
+                let detail = recent.file.path.parent().unwrap_or(&recent.file.path).display().to_string();
+                let mut item = Location::card(LOCATION_NODE + 1000 + index as u64, (width - layout::RECENT_RAIL_WIDTH).max(1.), name, detail, recent.directory);
+                item.card = false; item.date = Some(columns::format_local_timestamp(recent.opened_at_ms));
+                item.folder_press = recent.directory;
+                let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+                    if !s.home_current(owner, generation) || !s.preferences.read(cx).prefs.workspace.home.recent_used.contains(&recent) {return;}
+                    let request = SystemRequest {schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Sidebar,
+                        session: owner, command: SystemCommand::Open, files: vec![recent.file.clone()]};
+                    s.operations.update(cx, |hub, cx| hub.system(request, s.native_handle, cx));
+                });
+                items.push(self.home_location(item, run, frame, cx));
+            }
+            let history = self.home_text_action(HOME_ACTION_BASE + 10, "查看历史记录", true, false,
+                std::rc::Rc::new(move |host, cx| {
+                    if host.home_current(owner, generation) {
+                        host.open_settings_category(crate::settings_tab::category::Category::History.index(), cx);
+                    }
+                }), frame, cx);
+            panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
+                .child(recent::section(self, width, "最近使用", "暂无记录", items, Some(history), 0, &t, cx))
+                .into_any_element());
+        }
+        if let Some(width) = slots.bookmarks {
+            let inset = if slots.side_by_side {t.gap * 2. + 1.} else {0.};
+            let mut items = Vec::new();
+            let row_layout_width = slots.recent.map(|width|(width-layout::RECENT_RAIL_WIDTH).max(1.));
+            if let Some(state) = &self.profile_compat.state {
+                let revision = state.revision; let origin = state.origin.clone();
+                let mut roots = state.bookmarks.iter().filter(|b| b.parent.is_none()).collect::<Vec<_>>();
+                roots.sort_by_key(|b| b.ordinal);
+                for (index, bookmark) in roots.into_iter().take(3).cloned().enumerate() {
+                    let detail = if bookmark.is_group() {"书签分组".into()}
+                        else if bookmark.needs_confirmation() {"位置未确认".into()}
+                        else {bookmark.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()};
+                    let mut item = Location::card(LOCATION_NODE + 2000 + index as u64, (width - inset - layout::RECENT_RAIL_WIDTH).max(1.), bookmark.label.clone(), detail,
+                        bookmark.is_group() || bookmark.is_directory);
+                    item.card=false; item.row_layout_width=row_layout_width;
+                    item.enabled=!bookmark.needs_confirmation();
+                    item.trailing = Some(ui_catalog::Glyph::ChevronRight.into());
+                    let expected_origin = origin.clone();
+                    let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+                        if !s.home_current(owner, generation) || !s.profile_compat.state.as_ref().is_some_and(|state|
+                            state.revision == revision && state.origin == expected_origin && state.bookmarks.iter().any(|b| b.legacy_id == bookmark.legacy_id)) {return;}
+                        if bookmark.is_group() { s.queue_main_menu("bookmark-menu", cx); }
+                        else if !bookmark.needs_confirmation() { s.compat_bookmark_action(bookmark.legacy_id.clone(), cx); }
+                    });
+                    items.push(self.home_location(item, run, frame, cx));
+                }
+            }
+            // Only the independent Bar projection belongs to Home's bookmarks.
+            let legacy_paths=self.profile_compat.state.as_ref().map(|state|state.bookmarks.iter()
+                .filter_map(|b|b.path.clone()).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+            for (index,pin) in self.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).to_vec().into_iter()
+                .filter(|pin|!legacy_paths.contains(&pin.directory.path)).take(3usize.saturating_sub(items.len())).enumerate() {
+                let detail=pin.unavailable.clone().unwrap_or_else(||pin.directory.path.display().to_string());
+                let mut item=Location::card(LOCATION_NODE+2100+index as u64,(width-inset-layout::RECENT_RAIL_WIDTH).max(1.),crate::known_folder_labels::pin_caption(&pin).to_owned(),detail,true);
+                item.card=false; item.row_layout_width=row_layout_width; item.icon=Some(self.reference_icon(&pin,cx));
+                item.enabled=pin.unavailable.is_none();item.trailing=Some(ui_catalog::Glyph::ChevronRight.into());
+                item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
+                let run:semantic::Command=std::rc::Rc::new(move|s,cx|{
+                    if s.home_current(owner,generation) && s.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).iter().any(|p|p==&pin) {
+                        s.open_reference(fm_settings::bookmarks::Surface::Bar,pin.id,cx);
+                    }
+                });
+                items.push(self.home_location(item,run,frame,cx));
+            }
+            let tools = self.home_text_action(HOME_ACTION_BASE + 12, "全部书签", true, false,
+                std::rc::Rc::new(move |s, cx| {
+                    if s.home_current(owner, generation) { s.open_bookmark_management(cx); }
+                }), frame, cx);
+            let empty = "暂无书签，可在文件或文件夹菜单中添加。";
+            panels.push(div().w(px(width)).min_w_0().flex_shrink_0()
+                .when(slots.side_by_side, |d| d.border_l_1().border_color(rgb(t.border)).pl(px(t.gap * 2.)))
+                .child(recent::section(self, (width-inset).max(1.), "书签", empty, items, Some(tools), 2, &t, cx)).into_any_element());
+        }
+        let lower = (!panels.is_empty()).then(|| div().w_full().min_w_0().flex_none().flex().items_start()
+            .when(!slots.side_by_side, |row|row.flex_col())
+            .gap(px(t.gap * 2.)).children(panels).into_any_element());
+        (quick, lower)
+    }
+}

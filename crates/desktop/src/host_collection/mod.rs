@@ -1,0 +1,236 @@
+//! Collection host adapters. Storage and file mutations stay in the existing shared owners.
+pub mod bridge;
+pub(super) mod drag;
+mod render;
+mod menu;
+mod policy;
+mod scroll;
+use crate::*;
+use std::{collections::BTreeMap,rc::Rc,cell::{RefCell,Cell}};
+use fm_application::collection::{Collection,Controller,Key,Marquee};
+use fm_settings::collection::Command;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Target {
+    ticket:Ticket,
+    revision:u64,
+    file:LocatedFile,
+}
+pub struct State {
+    pub controller:Controller,
+    pub open:bool,
+    pub focus:FocusHandle,
+    pub focus_pending:bool,
+    pub scroll:UniformListScrollHandle,
+    pub gesture:Option<(Marquee,Point<Pixels>)>,
+    pub bounds:Option<Bounds<Pixels>>,
+    pub epoch:u64,
+    pub pending:Option<u64>,
+    visual:BTreeMap<u64,menu::Visual>,visual_revision:Option<u64>,visual_pending:Option<(u64,Cancel)>,
+    menu_request:Option<menu::Request>,menu_bounds:Rc<RefCell<BTreeMap<u64,Bounds<Pixels>>>>,
+    rail_bounds:Rc<Cell<Bounds<Pixels>>>,rail_grab:Rc<Cell<Option<f32>>>,
+    menu_nonce:Option<u64>,menu_target:Option<u64>,menu_popup:Option<EntityId>,
+    drop_pending:bool,
+    session:Option<u64>,
+}
+impl Drop for State {fn drop(&mut self){if let Some((_,cancel))=&self.visual_pending{cancel.cancel();}}}
+impl State {
+    pub fn new(focus:FocusHandle)->Self {
+        Self {controller:Controller::new(Collection::default()).expect("valid empty collection"),open:false,
+            focus,focus_pending:false,scroll:Default::default(),gesture:None,bounds:None,epoch:1,pending:None,drop_pending:false,session:None,visual:BTreeMap::new(),visual_revision:None,visual_pending:None,menu_request:None,menu_bounds:Default::default(),menu_nonce:None,menu_target:None,menu_popup:None,rail_bounds:Default::default(),rail_grab:Default::default()}
+    }
+    pub fn order(&self)->Vec<u64>{self.controller.persisted().items.iter().map(|i|i.id).collect()}
+    fn invalidate(&mut self){self.rail_grab.set(None);if let Some((_,cancel))=&self.visual_pending{cancel.cancel();}self.menu_nonce=None;self.menu_request=None;self.gesture=None;self.epoch=self.epoch.checked_add(1).expect("Collection host epoch exhausted");}
+}
+pub fn reconcile_receipts(changes:&[fm_application::LocationChange],cx:&mut App) {
+    if changes.is_empty(){return;}
+    let preferences=settings::entity(cx);
+    let original=preferences.read(cx).prefs.collection.clone();
+    if original.items.is_empty(){return;}
+    match bridge::reconcile(&original,changes) {
+        Ok(next) if next!=original=>{let _=preferences.update(cx,|s,cx|s.replace_collection(original.revision,next,cx));}
+        Err(error)=>preferences.update(cx,|s,cx|{s.notice=format!("Collection receipt reconciliation failed: {error}");cx.notify();}),
+        _=>{}
+    }
+}
+impl Browser {
+    pub(super) fn sync_collection(&mut self,cx:&App) {
+        let latest=self.preferences.read(cx).prefs.collection.clone();
+        if self.collection.controller.persisted()!=&latest {
+            self.collection_dismiss_menu();self.collection.visual_revision=None;self.collection.visual.clear();
+            self.collection.invalidate();
+            if self.collection.controller.synchronize(&latest).is_err() {
+                if let Ok(controller)=Controller::new(latest.clone()){self.collection.controller=controller;}
+            }
+        }
+        let session=Some(self.tabs[self.active].session.id);
+        if self.collection.session!=session {
+            self.collection_dismiss_menu();
+            self.collection.invalidate();self.collection.session=session;
+        }
+        if self.tabs[self.active].kind!=TabKind::Directory {self.collection_dismiss_menu();self.collection.open=false;self.collection.gesture=None;}
+    }
+    pub(super) fn toggle_collection(&mut self,cx:&mut Context<Self>) {
+        self.sync_collection(cx);self.collection_dismiss_menu();self.collection.invalidate();self.collection.open=!self.collection.open;
+        self.collection.focus_pending=self.collection.open;cx.notify();
+    }
+    fn collection_target(&self)->Option<Target> {
+        let tab=&self.tabs[self.active];let view=tab.view.as_ref()?;
+        if tab.kind!=TabKind::Directory || tab.unavailable || tab.sleeping || tab.relocating
+            || tab.directory_ticket!=Some(view.ticket) || !tab.session.accepts(view.ticket) {return None;}
+        Some(Target{ticket:view.ticket,revision:view.revision,file:view.root_file.clone()?})
+    }
+    pub(super) fn collection_busy(&self,cx:&App)->bool {
+        let hub=self.operations.read(cx);
+        self.collection.pending.is_some() || hub.busy || hub.system_pending>0 || hub.recycle.is_busy()
+            || hub.operation_ids_exhausted || hub.history.as_ref().is_some_and(|h|h.outcome_unknown)
+            || fm_platform_windows::native_drag::is_active()
+    }
+    pub(super) fn collection_action_state(&self,key:&str,cx:&App)->ui_catalog::CommandState {
+        let ready=self.collection_target().is_some();
+        let selected=!self.collection.controller.selection().selected.is_empty();
+        let idle=self.collection.pending.is_none();
+        let enabled=match key {
+            "collection"=>self.is_primary && self.tabs[self.active].kind==TabKind::Directory,
+            "collection-add"=>ready && idle && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected>0 && v.selected<=fm_settings::collection::ITEM_LIMIT),
+            "collection-remove"=>idle && selected,
+            "collection-clear"=>idle && !self.collection.controller.persisted().items.is_empty(),
+            "collection-copy"|"collection-move"=>ready && selected && !self.collection_busy(cx),
+            "collection-refresh"=>idle,
+            "collection-close"=>true,
+            "collection-more"=>self.collection.open && idle,
+            _=>false,
+        };
+        ui_catalog::CommandState::enabled(enabled)
+    }
+    fn collection_commit(&mut self,expected:u64,next:Collection,cx:&mut Context<Self>)->bool {
+        match self.preferences.update(cx,|s,cx|s.replace_collection(expected,next,cx)) {
+            Ok(())=>{self.sync_collection(cx);cx.notify();true}
+            Err(error)=>{self.operation_error(error,cx);false}
+        }
+    }
+    pub(super) fn collect_selected(&mut self,cx:&mut Context<Self>) {
+        if !self.chrome_action_enabled("collection-add",cx){return;}
+        let Some(target)=self.collection_target() else{return;};
+        let revision=self.preferences.read(cx).prefs.collection.revision;
+        self.capture_action(CapturedAction::Collection{ticket:target.ticket,view_revision:target.revision,revision},cx);
+    }
+    pub(super) fn finish_collect(&mut self,ticket:Ticket,view_revision:u64,revision:u64,files:Vec<LocatedFile>,cx:&mut Context<Self>) {
+        if !self.collection_target().is_some_and(|t|t.ticket==ticket && t.revision==view_revision) {
+            self.operation_error(fm_settings::localization::tr("目录选择已变化，未加入收纳").into(),cx);return;
+        }
+        let mut next=self.preferences.read(cx).prefs.collection.clone();
+        match next.command(revision,Command::Add(files)) {
+            Ok(_)=>{if self.collection_commit(revision,next,cx){self.collection.open=true;self.collection.focus_pending=true;}}
+            Err(error)=>self.operation_error(error,cx),
+        }
+    }
+    fn remove_collection_references(&mut self,revision:u64,cx:&mut Context<Self>) {
+        let ids=self.collection.controller.selection().selected.iter().copied().collect();
+        self.apply_collection_reference_command(revision,Command::Remove(ids),cx);
+    }
+    fn apply_collection_reference_command(&mut self,revision:u64,command:Command,cx:&mut Context<Self>) {
+        if self.collection.pending.is_some(){return;}
+        let mut next=self.preferences.read(cx).prefs.collection.clone();
+        match next.command(revision,command) {
+            Ok(_)=>{self.collection_commit(revision,next,cx);}
+            Err(error)=>self.operation_error(error,cx),
+        }
+    }
+    fn clear_collection_selection(&mut self,cx:&mut Context<Self>) {
+        if !self.collection.controller.selection().selected.is_empty() {
+            self.collection_key(Key::Escape,Modifiers::default(),cx);
+        }
+    }
+    pub(super) fn collection_click(&mut self,revision:u64,id:u64,modifiers:Modifiers,cx:&mut Context<Self>) {
+        self.sync_collection(cx);
+        let order=self.collection.order();
+        let result=self.collection.controller.click(revision,&order,id,
+            fm_application::collection::Modifiers{control:modifiers.control,shift:modifiers.shift});
+        if let Err(error)=result {self.operation_error(error,cx);}
+        self.collection.gesture=None;cx.notify();
+    }
+    fn collection_key(&mut self,key:Key,modifiers:Modifiers,cx:&mut Context<Self>) {
+        self.sync_collection(cx);
+        let order=self.collection.order();let revision=self.collection.controller.persisted().revision;
+        if let Err(error)=self.collection.controller.key(revision,&order,key,
+            fm_application::collection::Modifiers{control:modifiers.control,shift:modifiers.shift}) {
+            self.operation_error(error,cx);
+        }
+        self.collection.gesture=None;
+        if let Some(id)=self.collection.controller.selection().primary {
+            if let Some(index)=order.iter().position(|value|*value==id) {
+                let base=self.collection.scroll.0.borrow().base_handle.clone();
+                let top=-f32::from(base.offset().y);let viewport=f32::from(base.bounds().size.height);
+                let row=render::row_height(self.theme.read(cx));
+                if index as f32*row<top {self.collection.scroll.scroll_to_item(index,ScrollStrategy::Top);}
+                else if (index+1) as f32*row>top+viewport {self.collection.scroll.scroll_to_item(index,ScrollStrategy::Bottom);}
+            }
+        }
+        cx.notify();
+    }
+    fn collection_start(&mut self,kind:OperationKind,clipboard:bool,origin:CommandOrigin,cx:&mut Context<Self>) {
+        self.sync_collection(cx);
+        if self.collection_busy(cx){self.operation_error(fm_settings::localization::tr("共享操作仍在运行，收纳操作未执行").into(),cx);return;}
+        let Some(target)=self.collection_target() else{return;};
+        let original=self.preferences.read(cx).prefs.collection.clone();
+        let captured=match self.collection.controller.capture(original.revision) {
+            Ok(value)=>value,Err(error)=>{self.operation_error(error,cx);return;}
+        };
+        let id=next();let epoch=self.collection.epoch;
+        self.collection.pending=Some(id);
+        let copy=original.clone();let capture=captured.clone();let destination=target.file.clone();
+        let task=cx.background_executor().spawn(async move {
+            if clipboard {Controller::new(copy)?.verify_capture(&capture)?;Ok(None)}
+            else {bridge::prepare_transfer(&copy,&capture,&destination,kind,id,origin).map(Some)}
+        });
+        cx.spawn(async move |owner,cx| {
+            let result:Result<Option<FileRequest>,String>=task.await;
+            let _=owner.update(cx,|s,cx| {
+                if s.collection.pending!=Some(id){return;}
+                s.collection.pending=None;s.sync_collection(cx);
+                if s.collection.epoch!=epoch || s.collection_target()!=Some(target)
+                    || s.preferences.read(cx).prefs.collection!=original
+                    || !bridge::unchanged_capture(&original,&captured) {
+                    s.operation_error(fm_settings::localization::tr("收纳或目标视图已变化，操作未执行").into(),cx);return;
+                }
+                match result {
+                    Err(error)=>s.operation_error(error,cx),
+                    Ok(_) if s.collection_busy(cx)=>s.operation_error(fm_settings::localization::tr("共享操作仍在运行，收纳操作未执行").into(),cx),
+                    Ok(Some(request))=>s.operations.update(cx,|hub,cx|hub.request(request,cx)),
+                    Ok(None)=>s.write_captured_clipboard(captured.files,kind==OperationKind::Move,cx),
+                }
+                cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    fn refresh_collection(&mut self,cx:&mut Context<Self>) {
+        self.collection.visual_revision=None;self.collection.visual.clear();if let Some((_,cancel))=&self.collection.visual_pending{cancel.cancel();}
+        if self.collection.pending.is_some(){return;}
+        let original=self.preferences.read(cx).prefs.collection.clone();
+        let id=next();let copy=original.clone();self.collection.pending=Some(id);
+        let task=cx.background_executor().spawn(async move {bridge::reconcile(&copy,&[])});
+        cx.spawn(async move|owner,cx| {
+            let result=task.await;
+            let _=owner.update(cx,|s,cx| {
+                if s.collection.pending!=Some(id){return;}s.collection.pending=None;
+                if s.preferences.read(cx).prefs.collection!=original {cx.notify();return;}
+                match result {
+                    Ok(next) if next!=original=>{s.collection_commit(original.revision,next,cx);}
+                    Ok(_)=>cx.notify(),Err(error)=>s.operation_error(error,cx),
+                }
+            });
+        }).detach();cx.notify();
+    }
+    pub(super) fn write_captured_clipboard(&mut self,files:Vec<LocatedFile>,cut:bool,cx:&mut Context<Self>) {
+        match fm_platform_windows::file_clipboard::write(self.native_handle,&files,cut) {
+            Ok(seq)=>self.operations.update(cx,|hub,cx| {
+                let count=files.len();
+                hub.clipboard=Some((seq,files,cut));
+                hub.message=crate::operation_feedback_model::clipboard_prepared(count,cut);cx.notify();
+            }),
+            Err(error)=>self.operation_error(error.to_string(),cx),
+        }
+    }
+}
+
+pub(crate) mod inbound_move;

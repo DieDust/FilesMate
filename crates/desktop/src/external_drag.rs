@@ -1,0 +1,276 @@
+//! Clear the GPUI gesture before crossing into native OLE; foreign execution is never retried.
+use crate::*;
+#[derive(Clone)]
+pub(crate) struct BoundPress { owner:u64,ticket:Ticket,press:crate::item_interaction::DragPress }
+impl BoundPress {
+    fn press_for(&self,owner:u64,ticket:Ticket,state:&crate::item_interaction::State)->Option<crate::item_interaction::DragPress>{
+        (self.owner==owner&&self.ticket==ticket&&state.accepts_drag_press(&self.press)).then(||self.press.clone())
+    }
+}
+
+fn source_tuple_matches(expected:(Ticket,u64,u64,u64),actual:Option<(Ticket,u64,u64,u64)>,current:bool,pending:bool)->bool {
+    current&&!pending&&actual==Some(expected)
+}
+
+/// One pending handoff from the existing Browser press and actor generation.
+/// It grants no filesystem authority; the actor and platform still verify files.
+pub(crate) struct CaptureBinding {
+    pub ticket: Ticket,
+    revision: u64,
+    query_generation: u64,
+    selection_revision: u64,
+    expected_count: usize,
+    preview: Option<std::sync::Arc<fm_platform_windows::native_drag::preview::Preview>>,
+    pub press: crate::item_interaction::DragPress,
+    source_cancel: Cancel,
+    source_claim:host_collection::bridge::DropClaim,
+}
+impl CaptureBinding {
+    fn accepts(&self, owner: &Browser, reply: Ticket) -> bool {
+        if reply != self.ticket || self.source_cancel.is_cancelled() || !self.source_claim.valid()
+            || !owner.item_interaction.accepts_drag_press(&self.press) {return false;}
+        let Some(tab)=owner.tabs.iter().find(|tab|tab.session.id==self.ticket.session)else{return false;};
+        source_tuple_matches((self.ticket,self.revision,self.query_generation,self.selection_revision),
+            tab.view.as_ref().map(|v|(v.ticket,v.revision,v.query_generation,v.selection_revision)),
+            tab.directory_projection_current(),tab.click_intent.is_some()||tab.sibling_restore.is_some()||tab.sibling_restore_ack.is_some()||tab.sibling_restore_wait_view)
+
+    }
+}
+impl Browser {
+    pub(crate) fn bind_native_drag_press(&self,source:&FileDrag,owner:u64){
+        source.native_press.borrow_mut().take();
+        let FileDragSource::Directory{ticket,revision,selection_revision,one,..}=&source.source else{return;};
+        let tab=&self.tabs[self.active];
+        if !source.claim.valid()||self.selection_intent_pending()||!tab.directory_projection_current()
+            ||!tab.view.as_ref().is_some_and(|v|v.ticket==*ticket&&v.revision==*revision&&v.selection_revision==*selection_revision){return;}
+        self.capture_drag_hint(source, *one);
+        if let Some(press)=self.item_interaction.drag_press(){
+            *source.native_press.borrow_mut()=Some(BoundPress{owner,ticket:*ticket,press});
+        }
+    }
+
+    pub(crate) fn drop_directory_internal(&mut self, source: &FileDrag, target: PathBuf,
+        expected: Option<FileId>, modifiers: Modifiers, origin: CommandOrigin, cx: &mut Context<Self>) {
+        match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
+            Ok(intent) => self.receive_internal_drop(source,
+                host_collection::drag::DropDestination::Directory {file:intent.target,origin},modifiers,cx),
+            Err(error) => self.operation_error(error,cx),
+        }
+    }
+
+    pub(crate) fn drop_directory_external(&mut self, paths: &ExternalPaths, target: PathBuf,
+        expected: Option<FileId>, origin: CommandOrigin, cx: &mut Context<Self>) {
+        match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
+            Ok(intent) => self.receive_external_drop(paths,
+                host_collection::drag::DropDestination::Directory {file:intent.target,origin},Modifiers::default(),cx),
+            Err(error) => self.operation_error(error,cx),
+        }
+    }
+
+    pub(crate) fn drop_bookmark_internal(&mut self, source: &FileDrag, before: Option<u64>, cx: &mut Context<Self>) {
+        self.drop_reference_internal(fm_settings::bookmarks::Surface::Bar,source,before,cx);
+    }
+
+    pub(crate) fn drop_bookmark_external(&mut self, paths: &ExternalPaths, before: Option<u64>, cx: &mut Context<Self>) {
+        self.drop_reference_external(fm_settings::bookmarks::Surface::Bar,paths,before,cx);
+    }
+    pub(crate) fn drop_reference_internal(&mut self, surface:fm_settings::bookmarks::Surface, source:&FileDrag, before:Option<u64>, cx:&mut Context<Self>) {
+        self.receive_internal_drop(source,host_collection::drag::DropDestination::References {surface,before,folder:None},Modifiers::default(),cx);
+    }
+    pub(crate) fn drop_reference_external(&mut self, surface:fm_settings::bookmarks::Surface, paths:&ExternalPaths, before:Option<u64>, cx:&mut Context<Self>) {
+        self.receive_external_drop(paths,host_collection::drag::DropDestination::References {surface,before,folder:None},Modifiers::default(),cx);
+    }
+
+    pub(super) fn external_drag_move(
+        &mut self,
+        event: &DragMoveEvent<FileDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.bounds.contains(&event.event.position)
+            || event.event.pressed_button != Some(MouseButton::Left)
+            || !fm_platform_windows::native_drag::left_button_down()
+        {
+            return;
+        }
+        if self.session_closing.is_some()
+            || self.native_drag.is_some()
+            || self
+                .pending_operations
+                .values()
+                .any(|a| matches!(a, CapturedAction::NativeDrag(_)))
+        {
+            return;
+        }
+        if self.pending_operations.len() >= 4 || !self.operations.read(cx).shell_available() {
+            return;
+        }
+        let source = event.drag(cx).clone();
+        if source.count == 0 {return;}
+        let FileDragSource::Directory{client,ticket,revision,selection_revision,one}=&source.source else {
+            // Foreign OLE targets cannot join our conflict/history coordinator.
+            // Never allow a reference drag to bypass its cancellation and undo contract.
+            if cx.stop_active_drag(window) {
+                self.operation_error(fm_settings::localization::tr("收纳引用请拖到 FilesMate 中的目录、标签页或书签；外部目标暂不支持").into(),cx);
+            }
+            return;
+        };
+        let Some(press)=source.native_press.borrow().as_ref().and_then(|b|b.press_for(cx.entity_id().as_u64(),*ticket,&self.item_interaction))else{return;};
+        let Some(tab)=self.tabs.iter().find(|t|t.session.id==ticket.session)else{return;};
+        let Some(view) = tab.view.as_ref().filter(|view| view.ticket == *ticket && view.revision == *revision && view.selection_revision == *selection_revision) else { return; };
+        let binding = CaptureBinding { ticket: *ticket, revision: *revision,
+            query_generation: view.query_generation, selection_revision: *selection_revision,
+            expected_count: source.count, preview:source.preview.borrow().upgrade(), press, source_cancel: tab.task.clone(), source_claim:source.claim.clone() };
+        if !binding.accepts(self, *ticket) || !source.claim.take() { return; }
+        // Stop only the GPUI visual now. Retain our OS capture while identity
+        // resolution is pending so an outside release revokes this exact press.
+        if !cx.stop_active_drag(window)
+            || !fm_platform_windows::native_drag::owns_capture(self.native_handle) { return; }
+        let request = next();
+        match client.send(DirectoryCommand::CaptureSelection {
+            ticket:*ticket,
+            revision:*revision,
+            expected_selection_revision:*selection_revision,
+            request,
+            one:*one,
+            reply: self.directories.reply.clone(),
+        }) {
+            Ok(()) => {
+                self.pending_operations
+                    .insert(request, CapturedAction::NativeDrag(binding));
+                record(
+                    serde_json::json!({"event":"native_drag_capture","request":request,"ticket":ticket,"revision":revision,"hwnd":self.native_handle}),
+                );
+            }
+            Err(e) => self.operation_error(e, cx),
+        }
+    }
+    pub(super) fn cancel_native_drag_capture(&mut self) {
+        self.item_interaction.cancel_drag_press();
+        self.pending_operations.retain(|_, action| !matches!(action, CapturedAction::NativeDrag(_)));
+    }
+    pub(super) fn begin_native_drag(&mut self, reply: Ticket, binding: CaptureBinding, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        if !binding.accepts(self, reply) || files.len() != binding.expected_count {
+            binding.press.cancel.cancel();
+            record(serde_json::json!({"event":"native_drag_capture_discarded","ticket":reply,"reason":"press_owner_or_selection_changed"}));
+            return;
+        }
+        if self.session_closing.is_some() {
+            return;
+        }
+        let h = self.operations.read(cx);
+        if !h.shell_available() {
+            self.operation_error(fm_settings::localization::tr("文件操作或待核验结果阻止了原生拖出").into(), cx);
+            return;
+        }
+        let roots = h.roots.clone();
+        let count = files.len();
+        let handoff = if h.user_operations {
+            fm_platform_windows::native_drag::start_captured_guarded_with_preview(self.native_handle, files, binding.press.cancel, binding.source_cancel, binding.preview)
+        } else {
+            fm_platform_windows::native_drag::start_guarded_with_preview(self.native_handle, files, roots, binding.press.cancel, binding.source_cancel, binding.preview)
+        };
+        match handoff {
+            Ok(task) => {
+                self.native_drag = Some(task);
+                record(
+                    serde_json::json!({"event":"native_drag_started","hwnd":self.native_handle,"count":count,"allowed":7,
+                        "source_cleanup_supported":false,"move_mode":"target_owned_only"}),
+                );
+            }
+            Err(e) => {
+                record(
+                    serde_json::json!({"event":"native_drag_rejected","hwnd":self.native_handle,"error":e}),
+                );
+                self.operation_error(e, cx);
+            }
+        }
+    }
+    pub(super) fn poll_native_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let waiting = self.native_drag.as_ref().is_some_and(|d| d.take_waiting_notice());
+        if waiting {
+            self.operations.update(cx, |h, cx| {
+                h.message = fm_settings::localization::tr("外部目标仍在处理；正在等待完成确认").into();
+                h.revision = h.revision.saturating_add(1);
+                cx.notify();
+            });
+        }
+        let result = match self.native_drag.as_ref().map(|d| d.rx.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                Err(fm_settings::localization::tr("原生拖出工作线程异常退出；结果需核验").into())
+            }
+            _ => return waiting,
+        };
+        self.native_drag = None;
+        let assessment=result.as_ref().ok().map(|outcome|outcome.assessment());
+        record(
+            serde_json::json!({"event":"native_drag_terminal","hwnd":self.native_handle,"result":result,
+                "completion_scope":"local_handoff","assessment":assessment}),
+        );
+        self.operations.update(cx, |h, cx| {
+            match result {
+                Ok(outcome) => {
+                    let assessment=outcome.assessment();
+                    h.message = if let Some(effect) = assessment.confirmed_effect {
+                        fm_settings::localization::format("已交给外部目标 · {} · 外部操作无法在此撤销", &[("0", format!("{}", match effect {
+                                1 => fm_settings::localization::tr("复制"),
+                                2 => fm_settings::localization::tr("移动"),
+                                4 => fm_settings::localization::tr("链接"),
+                                _ => fm_settings::localization::tr("效果需核验"),
+                            }))])
+                    } else if assessment.status==fm_platform_windows::native_drag::TransferStatus::CancelledUnchanged {
+                        fm_settings::localization::tr("外部拖放已取消").into()
+                    } else {
+                        fm_settings::localization::tr(assessment.message().unwrap_or(
+                            "外部拖放结果待核验；请检查来源和目标")).into()
+                    };
+                    h.changed_paths = outcome
+                        .sources
+                        .iter()
+                        .map(|(f, _)| f.path.clone())
+                        .collect();
+                }
+                Err(error) => h.message = error,
+            }
+            // No synthetic FileOperation/Undo receipt. The ordinary root refresh revalidates identity.
+            h.resync_required = true;
+            h.revision = h.revision.saturating_add(1);
+            cx.notify();
+        });
+        true
+    }
+}
+
+#[cfg(test)]mod source_binding_tests {
+ use super::*;
+ #[test]fn source_view_is_required_not_target_view(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let source=(t,4,5,6);assert!(source_tuple_matches(source,Some(source),true,false));let target=(Ticket{session:8,lane:Lane::Directory,generation:3},4,5,6);assert!(!source_tuple_matches(source,Some(target),true,false));assert!(!source_tuple_matches(source,None,true,false));}
+ #[test]fn stale_query_selection_navigation_or_pending_source_is_rejected(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let e=(t,4,5,6);for a in [(t,9,5,6),(t,4,9,6),(t,4,5,9)]{assert!(!source_tuple_matches(e,Some(a),true,false));}assert!(!source_tuple_matches(e,Some(e),false,false));assert!(!source_tuple_matches(e,Some(e),true,true));}
+ #[test]fn original_press_survives_context_change_but_not_next_press_or_release(){let mut s=crate::item_interaction::State::default();s.pointer_down();let p=s.drag_press().unwrap();s.cancel_context();assert!(s.accepts_drag_press(&p));s.pointer_down();assert!(!s.accepts_drag_press(&p));let p=s.drag_press().unwrap();s.pointer_up();assert!(!s.accepts_drag_press(&p));}
+}
+
+#[cfg(test)]mod handoff_sequence_tests {
+ use super::*;
+ fn ticket(session:u64)->Ticket{Ticket{session,lane:Lane::Directory,generation:3}}
+ #[test]fn bound_original_press_rejects_target_owner_ticket_and_new_press(){
+    let mut state=crate::item_interaction::State::default();state.pointer_down();
+    let bound=BoundPress{owner:11,ticket:ticket(7),press:state.drag_press().unwrap()};
+    let session=Cancel::default();let intent=Cancel::default();
+    let claim=host_collection::bridge::DropClaim::bound(session,intent);
+    state.cancel_context(); // actual interaction context retirement used by navigation; not a new press
+    assert!(bound.press_for(11,ticket(7),&state).is_some());
+    assert!(bound.press_for(11,ticket(8),&state).is_none());
+    assert!(bound.press_for(12,ticket(7),&state).is_none());assert!(claim.available());
+    state.pointer_down();assert!(bound.press_for(11,ticket(7),&state).is_none());
+    assert!(claim.available(),"rejected press must not consume the separate drop claim");
+ }
+ #[test]fn release_and_source_cancellation_remain_independent_gates(){
+    let mut state=crate::item_interaction::State::default();state.pointer_down();
+    let bound=BoundPress{owner:11,ticket:ticket(7),press:state.drag_press().unwrap()};
+    let session=Cancel::default();let intent=Cancel::default();let claim=host_collection::bridge::DropClaim::bound(session.clone(),intent.clone());
+    assert!(bound.press_for(11,ticket(7),&state).is_some()&&claim.available());
+    intent.cancel();assert!(!claim.available());assert!(bound.press_for(11,ticket(7),&state).is_some());
+    let claim=host_collection::bridge::DropClaim::bound(session.clone(),Cancel::default());session.cancel();assert!(!claim.available());
+    state.pointer_up();assert!(bound.press_for(11,ticket(7),&state).is_none());
+ }
+}

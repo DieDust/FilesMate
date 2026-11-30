@@ -1,0 +1,105 @@
+//! Current normal Browser regression; only small owned folders, no index registration.
+use super::*;
+use std::{cell::RefCell,rc::Rc};
+use ::core::prelude::v1::test;
+use fm_application::folder_sizes::{Binding,Status};
+fn value(s:&Browser,b:Binding,f:&LocatedFile,bytes:u64)->Result<(),String>{
+ let (m,_stale)=s.functionality.sizes.display_measurement(b,f).ok_or("measured value disappeared")?;
+ if m.bytes!=bytes||!matches!(m.status,Status::Complete|Status::Partial){return Err(format!("unexpected measurement bytes={} status={:?}",m.bytes,m.status))}
+ let row=s.tabs[s.active].cache.values().find(|r|&r.entry.file==f).ok_or("visible row missing")?;
+ if s.folder_size_label(&row.entry).is_none(){return Err("visible size label missing".into())}Ok(())
+}
+fn begin(s:&mut Browser,b:Binding,f:&LocatedFile,cx:&mut Context<Browser>)->Result<(),String>{
+ let row=s.tabs[s.active].cache.values().find(|r|&r.entry.file==f).cloned().ok_or("owned row unavailable")?;
+ s.measure_folder_size_cell(b,row.id,&row.entry,cx);
+ if !s.functionality.sizes.busy(b){return Err("manual request not admitted".into())}Ok(())
+}
+#[test]#[ignore="explicit new FM_FOLDER_SIZE_GPUI_ROOT, ordinary owned fixture only"]
+fn normal_manual_hidden_toolbar_refresh_cancel_keeps_unrelated_value(){
+ let base=PathBuf::from(std::env::var_os("FM_FOLDER_SIZE_GPUI_ROOT").expect("new owned QA root"));
+ assert!(base.starts_with(r"C:\FilesMate-QA\development\Lertaro-upstream-feasibility")&&base.is_dir());
+ for n in ["sample","target","settings","data"]{std::fs::create_dir(base.join(n)).unwrap();}
+ let sample=base.join("sample");let mut files=Vec::new();
+ for (name,data,attrs) in [("normal",b"abc".as_slice(),0x10u32),("hidden",b"1234567".as_slice(),0x12u32)]{
+  let p=sample.join(name);std::fs::create_dir(&p).unwrap();std::fs::create_dir(p.join("child")).unwrap();
+  std::fs::write(p.join("child/owned.txt"),data).unwrap();
+  use std::os::windows::ffi::OsStrExt;
+  #[link(name="kernel32")]unsafe extern "system"{fn SetFileAttributesW(p:*const u16,a:u32)->i32;}
+  let wide:Vec<u16>=p.as_os_str().encode_wide().chain(Some(0)).collect();
+  assert_ne!(unsafe{SetFileAttributesW(wide.as_ptr(),attrs)},0);
+  files.push(fm_platform_windows::locate(&p).unwrap());
+ }
+ fm_application::configure_index_read_scope(fm_application::ReadScope::ordinary()).unwrap();
+ fm_application::configure_data_directory(&base.join("data")).unwrap();
+ let owner=fm_application::compact_product_owner::Client::start_external_search_only().unwrap();
+ fm_application::configure_product_index(owner.clone()).unwrap();
+ let directories=DirectoryRuntime::new().unwrap();let initial=fm_platform_windows::locate(&sample).unwrap();
+ let(store,mut loaded)=fm_settings::Store::open(base.join("settings"),None).unwrap();
+ loaded.snapshot.preferences.navigation.initialized=true;loaded.snapshot.preferences.navigation.restore=false;
+ loaded.snapshot.preferences.use_system_file_icons=false;loaded.snapshot.preferences.view.default_recursive=false;
+ loaded.snapshot.preferences.view.show_hidden=true;loaded.snapshot.preferences.sidebar.retracted=true;
+ loaded.snapshot.preferences.runtime.background_after_close=false;
+ let outcome:Rc<RefCell<Option<Result<(),String>>>>=Default::default();let done=outcome.clone();
+ Application::new().with_assets(ui_icons::Assets).run(move|cx|{
+  let theme=cx.new(|_|loaded.snapshot.preferences.theme(loaded.snapshot.revision));
+  let prefs=cx.new(|_|settings::State::new(store,loaded,theme.clone()));cx.set_global(settings::Shared(prefs));
+  let ops=cx.new(|cx|OperationHub::new(vec![sample.clone()],false,cx));
+  let host=cx.new(|cx|Browser::for_tab_gpui_fixture(sample.clone(),base.clone(),base.join("target"),theme,ops,None,true,None,Some(directories),Some(initial),cx));
+  let whost=host.clone();
+  let window=cx.open_window(WindowOptions{focus:false,show:false,kind:WindowKind::Normal,window_bounds:Some(WindowBounds::Windowed(Bounds::new(point(px(40.),px(40.)),size(px(1100.),px(760.))))),..Default::default()},move|_,_|whost).unwrap();
+  window.update(cx,|s,w,_|{s.native_handle=host_search::native_window_handle(w);s.session_window=Some(w.window_handle());}).unwrap();
+  cx.spawn(async move|cx|{
+   let mut phase=0;let mut at=Instant::now();let mut stable:Option<(Binding,Instant)>=None;let mut pre_refresh=None;
+   let result:Result<(),String>=loop{
+    Timer::after(Duration::from_millis(20)).await;
+    let step=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+     cx.update(|cx|AnyWindowHandle::from(window).update(cx,|_,w,cx|{w.draw(cx).clear();})).map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+     host.update(cx,|s,cx|->Result<bool,String>{
+      s.drain(cx);if at.elapsed()>Duration::from_secs(20){return Err(format!("folder size phase {phase} timeout"))}
+      let session=s.tabs[s.active].session.id;
+      let Some(b)=s.size_binding(session)else{return Ok(false)};
+      if !s.tabs[s.active].view.as_ref().is_some_and(|v|v.state==LoadState::Complete){return Ok(false)}
+      if stable.is_none_or(|(old,_)|old!=b){stable=Some((b,Instant::now()));}
+      match phase{
+       0 if stable.is_some_and(|(_,t)|t.elapsed()>Duration::from_millis(600))=>{
+        if s.functionality.auto_sizes{return Err("unexpected auto mode".into())}
+        begin(s,b,&files[0],cx)?;phase=1;at=Instant::now();
+       },
+       1 if !s.functionality.sizes.busy(b)=>{
+        value(s,b,&files[0],3).map_err(|e|format!("normal: {e}"))?;begin(s,b,&files[1],cx)?;phase=2;at=Instant::now();
+       },
+       2=>{
+        value(s,b,&files[0],3).map_err(|e|format!("normal: {e}"))?;
+        if !s.functionality.sizes.busy(b){value(s,b,&files[1],7).map_err(|e|format!("hidden: {e}"))?;eprintln!("REFRESH_STAGE before_toolbar phase=2 both_measurements_verified");pre_refresh=Some(b.ticket);s.refresh_active(cx);phase=3;at=Instant::now();stable=None;}
+       },
+       3 if Some(b.ticket)!=pre_refresh&&stable.is_some_and(|(_,t)|t.elapsed()>Duration::from_millis(600))=>{
+        eprintln!("REFRESH_STAGE after_toolbar phase=3 new_ticket_complete");
+        value(s,b,&files[0],3).map_err(|e|format!("normal: {e}"))?;value(s,b,&files[1],7).map_err(|e|format!("hidden: {e}"))?;
+        begin(s,b,&files[0],cx)?;phase=4;at=Instant::now();
+       },
+       4 if !s.functionality.sizes.busy(b)=>{
+        value(s,b,&files[0],3).map_err(|e|format!("normal: {e}"))?;
+        begin(s,b,&files[1],cx)?;s.cancel_folder_sizes(cx);phase=5;at=Instant::now();
+       },
+       5=>{
+        value(s,b,&files[0],3).map_err(|e|format!("normal: {e}"))?;
+        if !s.functionality.sizes.busy(b){
+         if !s.functionality.sizes.measurement(b,&files[1]).is_some_and(|m|matches!(m.status,Status::Cancelled)){return Err("cancel lacked real terminal".into())}
+         eprintln!("owned normal+hidden first manual / refresh new ticket / unrelated value / cancel terminal passed");return Ok(true)
+        }
+       },
+       _=>{}
+      }Ok(false)
+     }).map_err(|e|e.to_string())?
+    }));
+    match step{Ok(Ok(false))=>{},Ok(Ok(true))=>break Ok(()),Ok(Err(e))=>break Err(format!("phase={phase}: {e}")),Err(_)=>break Err(format!("folder size panic phase {phase}"))}
+   };
+   eprintln!("FOLDER_SIZE_NORMAL_REFRESH {result:?}");
+   *done.borrow_mut()=Some(result);
+   let _=cx.update(|cx|{let _=AnyWindowHandle::from(window).update(cx,|_,w,cx|{w.remove_window();});cx.quit();});
+  }).detach();
+ });
+ fm_application::shutdown_index_background();let closed=owner.shutdown(Duration::from_secs(30));
+ let result=outcome.borrow_mut().take().expect("terminal");
+ eprintln!("FOLDER_SIZE_OWNER_CLOSE {closed:?}");assert!(closed.is_ok());result.unwrap();
+}

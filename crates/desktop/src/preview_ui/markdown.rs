@@ -1,0 +1,446 @@
+//! Native, read-only Markdown presentation shared by the card and Inspector.
+//! Only bounded worker-produced BGRA buffers become images. Links open on an explicit
+//! click; rendering never constructs an HTML interpreter or a path/URI image loader.
+use fm_application::preview_model::markdown::{BlockKind, CodeToken, Document, LinkTarget, Mode, Span, SpanKind, TableAlignment};
+use fm_contracts::ThemeSnapshot;
+use gpui::{prelude::*, *};
+use std::{cell::{Cell, OnceCell}, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
+#[path = "markdown_layout.rs"] pub(crate) mod layout;
+#[path = "markdown_theme.rs"] pub(crate) mod colors;
+#[path = "markdown_outline.rs"] pub(crate) mod outline;
+#[path = "markdown_outline_state.rs"] pub(crate) mod outline_state;
+#[path = "markdown_outline_ui.rs"] mod outline_ui;
+#[path = "markdown_outline_a11y.rs"] pub(crate) mod outline_a11y;
+#[path = "markdown_find.rs"] mod find;
+
+#[derive(Default)]
+pub(crate) struct Navigation {
+    pub(super) worksheet:bool,
+    document: std::sync::Weak<Document>,
+    last_mode:std::cell::Cell<Option<Mode>>,
+    forward_block:std::cell::Cell<Option<usize>>,
+    rendered: ScrollHandle,
+    source: ScrollHandle,
+    pub(crate) reader: super::text_reader::Shared,
+    pub(crate) rendered_reader: super::text_reader::Shared,
+    find_projection: OnceCell<find::Projection>,
+    anchors: BTreeMap<usize, ScrollAnchor>,
+    horizontal_scrolls:std::cell::RefCell<BTreeMap<usize,ScrollHandle>>,
+    table_grabs:std::cell::RefCell<BTreeMap<usize,Rc<Cell<Option<f32>>>>>,
+    pub(crate) outline: outline_ui::Controller,
+}
+impl Navigation {
+    pub(crate) fn sync(&mut self, document: Option<&Arc<Document>>) {
+        if document.is_some_and(|next| self.document.upgrade().is_some_and(|current| Arc::ptr_eq(&current, next))) { return; }
+        if document.is_none() && self.document.upgrade().is_none() && self.anchors.is_empty()
+            && self.outline.empty() && !self.outline.complete() { return; }
+        self.document = document.map_or_else(std::sync::Weak::new, Arc::downgrade);
+        self.last_mode.set(None);self.forward_block.set(None);
+        self.outline.replace(document.map_or_else(outline::Outline::default, |document| outline::Outline::from_document(document)));
+        self.reader.borrow_mut().reset();
+        self.rendered_reader.borrow_mut().reset();
+        self.find_projection.take();
+        self.anchors.clear();self.horizontal_scrolls.get_mut().clear();self.table_grabs.get_mut().clear();self.rendered.set_offset(point(px(0.), px(0.))); self.source.set_offset(point(px(0.), px(0.)));
+        if let Some(document) = document {
+            for (index, block) in document.blocks.iter().enumerate() {
+                if block.anchor.is_some() { self.anchors.insert(index, ScrollAnchor::for_handle(self.rendered.clone())); }
+            }
+        }
+    }
+    pub(crate) fn stop_find(&self) {
+        self.reader.borrow_mut().stop_find();
+        self.rendered_reader.borrow_mut().stop_find();
+    }
+    fn mode_anchor(&self,document:&Document,mode:Mode,w:&mut Window,cx:&mut App)->Option<usize>{
+        let previous=self.last_mode.replace(Some(mode));
+        if previous==Some(Mode::Rendered)&&mode==Mode::Source{
+            let block=self.outline.active_block239();self.forward_block.set(block);
+            return block.and_then(|block|document.blocks.get(block)).map(|b|b.range.start);
+        }
+        if previous==Some(Mode::Source)&&mode==Mode::Rendered{
+            let block=self.reader.borrow().markdown_heading239(document.source.as_ref(),self.forward_block.get());
+            if block.is_some()&&block!=self.forward_block.get(){if let Some(anchor)=block.and_then(|block|self.anchors.get(&block)){anchor.scroll_to(w,cx);}}
+        }
+        None
+    }
+    pub(crate) fn scroll(&self, mode: Mode) -> &ScrollHandle { if mode == Mode::Rendered { &self.rendered } else { &self.source } }
+    pub(super) fn worksheet_rail(&self,doc:&Document,t:&ThemeSnapshot,width:f32)->Option<gpui::Stateful<Div>> {
+        if !self.worksheet{return None}
+        let (start,columns)=doc.blocks.iter().enumerate().find_map(|(i,b)|match &b.kind{
+            BlockKind::TableRow{cells,..}=>Some((i,cells.len())), _=>None
+        })?;
+        let (scroll,grab)=self.table_scroll(start);
+        let available=(width-t.gap*3.-12.).max(1.);
+        if scroll.max_offset().width<=px(0.) && columns as f32*100.<=available{return None}
+        Some(table_scrollbar(start,scroll,grab,t))
+    }
+    fn table_scroll(&self,start:usize)->(ScrollHandle,Rc<Cell<Option<f32>>>) {
+        let scroll=self.horizontal_scroll(start);
+        let grab=self.table_grabs.borrow_mut().entry(start).or_insert_with(||Rc::new(Cell::new(None))).clone();(scroll,grab)
+    }
+    fn horizontal_scroll(&self, index: usize) -> ScrollHandle {
+        self.horizontal_scrolls.borrow_mut().entry(index).or_default().clone()
+    }
+}
+
+/// Each preview host owns its textures; repainting the same Arc<Document> reuses
+/// the same RenderImage IDs. Retirement explicitly drops the atlas textures.
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    document: std::sync::Weak<Document>,
+    pub(crate) images: Vec<Arc<RenderImage>>,
+}
+impl ImageCache {
+    pub(crate) fn clear(&mut self, cx: &mut App) {
+        self.document = std::sync::Weak::new();
+        let images = std::mem::take(&mut self.images);
+        if images.is_empty() { return; }
+        crate::record(serde_json::json!({"event":"markdown_images_retired","count":images.len()}));
+        App::defer(cx, move |cx| { for image in images { cx.drop_image(image, None); } });
+    }
+    pub(crate) fn sync(&mut self, document: Option<&Arc<Document>>, cx: &mut App) {
+        if document.is_some_and(|next| self.document.upgrade().is_some_and(|current| Arc::ptr_eq(&current, next))) { return; }
+        self.clear(cx);
+        let Some(document) = document else { return; };
+        self.document = Arc::downgrade(document);
+        self.images = document.images.iter().map(|image| super::render_image(fm_application::PreviewPixels {
+            width: image.width, height: image.height, bgra: image.bgra.to_vec(),
+        })).collect();
+        if !self.images.is_empty() {
+            crate::record(serde_json::json!({"event":"markdown_images_created","count":self.images.len(),
+                "ids":self.images.iter().map(|image| image.id.0).collect::<Vec<_>>()}));
+        }
+    }
+}
+
+struct LinkBinding {
+    range: Range<usize>, destination: Option<String>, anchor: Option<ScrollAnchor>,
+}
+fn link_binding(document: &Document, span: &Span, range: Range<usize>, navigation: &Navigation) -> Option<LinkBinding> {
+    let SpanKind::Link { target, destination } = &span.kind else { return None; };
+    let anchor = if *target == LinkTarget::Anchor {
+        document.anchor_index(destination).and_then(|index| navigation.anchors.get(&index).cloned())
+    } else { None };
+    (*target == LinkTarget::External || anchor.is_some()).then(|| LinkBinding {
+        range, destination: (*target == LinkTarget::External).then(|| destination.to_string()), anchor,
+    })
+}
+// Mouse activation and the isolated application verifier share this dispatcher.
+// The URL opener is supplied at the effect boundary; the product uses App::open_url.
+fn activate_link(links: &[LinkBinding], index: usize, window: &mut Window, cx: &mut App,
+    open_url: impl FnOnce(&str, &mut App)) -> bool {
+    let Some(link) = links.get(index) else { return false; };
+    if let Some(anchor) = &link.anchor {
+        anchor.scroll_to(window, cx); crate::record(serde_json::json!({"event":"markdown_anchor_requested"}));
+    } else if let Some(destination) = &link.destination { open_url(destination, cx); }
+    else { return false; }
+    true
+}
+
+fn inline(document: &Document, spans: &[Span], id: usize, theme: &ThemeSnapshot, navigation: &Navigation, weight: FontWeight,
+    search: &mut find::Paint<'_>, unit: find::Unit, horizontal: Option<&ScrollHandle>) -> InteractiveText {
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    let mut links = Vec::new();
+    for span in spans {
+        if find::embedded_image(document, span).is_some() { continue; }
+        let start = text.len(); text.push_str(&span.text); if start == text.len() { continue; }
+        let mut font = if span.style.code { gpui::font("Consolas") } else { crate::ui_style::font(theme) };
+        font.weight = if span.style.strong { FontWeight::BOLD } else { weight };
+        if span.style.emphasis { font.style = FontStyle::Italic; }
+        let background = if span.style.code { theme.canvas } else { theme.panel };
+        let mut color = colors::readable(theme.text, background, 4.5); let mut underline = None;
+        if let SpanKind::Link { target, .. } = &span.kind {
+            if let Some(link) = link_binding(document, span, start..text.len(), navigation) { links.push(link); }
+            color = colors::readable(if *target == LinkTarget::Blocked { theme.muted } else { theme.accent }, background, 4.5);
+            underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
+        } else if matches!(span.kind, SpanKind::ImageAlt { .. }) { color = theme.muted; }
+        runs.push(TextRun { len: text.len() - start, font, color: rgb(color).into(),
+            background_color: span.style.code.then(|| rgb(theme.canvas).into()), underline,
+            strikethrough: span.style.strike.then_some(StrikethroughStyle { thickness: px(1.), color: None }) });
+    }
+    let ranges = links.iter().map(|link| link.range.clone()).collect();
+    let text = StyledText::new(text).with_runs(search.runs(unit, runs, theme));
+    InteractiveText::new(("markdown-inline", id), search.track(unit, text, horizontal))
+        .on_click(ranges, move |index, window, cx| {
+            activate_link(&links, index, window, cx, |url, cx| cx.open_url(url));
+        })
+}
+
+fn images(document: &Document, handles: &[Arc<RenderImage>], spans: &[Span], mut body: Div, theme: &ThemeSnapshot,
+    search: &mut find::Paint<'_>, horizontal: Option<&ScrollHandle>) -> Div {
+    for span in spans {
+        let Some(index) = find::embedded_image(document, span) else { continue; };
+        let image = &document.images[index];
+        let Some(source) = handles.get(index).cloned() else { continue; };
+        body = body.child(div().min_w_0().w_full().flex().flex_col().gap(px(theme.gap * 0.5))
+            .child(img(source).w(px(image.width as f32)).max_w_full().h(px(image.height as f32))
+                .object_fit(ObjectFit::Contain).rounded(px(theme.radius)).flex_shrink_0())
+            .when(!span.text.is_empty(), |d| d.child(
+                div().text_size(px((theme.details_font_size - 1.).max(11.))).text_color(rgb(theme.muted))
+                    .child({
+                        let unit = find::Unit::Caption(span.range.start);
+                        let text = StyledText::new(span.text.to_string()).with_highlights(search.highlights(unit, theme));
+                        search.track(unit, text, horizontal)
+                    }))));
+    }
+    body
+}
+
+fn code_block(source: &str, language: &str, tokens: &[CodeToken], index: usize, theme: &ThemeSnapshot, wrap: bool,
+    horizontal: &ScrollHandle, search: &mut find::Paint<'_>) -> Div {
+    let source = source.trim_end_matches(['\r', '\n']).to_owned();
+    let longest = source.lines().map(|line| line.chars().count()).max().unwrap_or(0).min(65_536);
+    let size = theme.details_font_size;
+    let language = language.to_owned();
+    let palette = colors::surface(theme, theme.canvas); let theme = &palette;
+    let dark = colors::dark_surface(theme.canvas);
+    let text_len = source.len();
+    let highlights = tokens.iter().filter(|token| token.range.end <= text_len).map(|token| (token.range.clone(), HighlightStyle {
+        color: Some(rgb(colors::readable(if dark { token.dark } else { token.light }, theme.canvas, 4.5)).into()),
+        font_weight: (if dark { token.dark_bold } else { token.bold }).then_some(FontWeight::BOLD),
+        font_style: (if dark { token.dark_italic } else { token.italic }).then_some(FontStyle::Italic), ..Default::default()
+    }));
+    let unit = find::Unit::Block(index);
+    let text = StyledText::new(source).with_highlights(combine_highlights(highlights, search.highlights(unit, theme)));
+    let text = search.track(unit, text, Some(horizontal));
+    div().min_w_0().w_full().border_1().border_color(rgb(theme.border)).rounded(px(theme.radius))
+        .bg(rgb(theme.canvas)).text_color(rgb(theme.text)).overflow_hidden().flex().flex_col()
+        .when(!language.is_empty(), |d| d.child(div().px(px(theme.gap * 1.5)).py(px(theme.gap * 0.5))
+            .border_b_1().border_color(rgb(theme.border)).text_size(px((size - 1.).max(11.)))
+            .text_color(rgb(theme.muted)).child(language)))
+        .child(div().id(("markdown-code", index)).min_w_0().w_full().overflow_x_scroll().track_scroll(horizontal)
+            .child(div().min_w_full().when(!wrap,|d|d.w(px(longest as f32 * size * 0.64 + theme.gap * 3.))).when(wrap,|d|d.w_full())
+                .font_family("Consolas").text_size(px(size)).font_weight(FontWeight::NORMAL)
+                .line_height(px(size * 1.6)).when(!wrap,|d|d.whitespace_nowrap()).when(wrap,|d|d.whitespace_normal())
+                .px(px(theme.gap * 1.5)).py(px(theme.gap))
+                .child(div().min_w_0().child(text))))
+}
+
+fn table_scrollbar(start:usize,handle:ScrollHandle,grab:Rc<Cell<Option<f32>>>,theme:&ThemeSnapshot)->gpui::Stateful<Div>{
+    let measured=Rc::new(Cell::new(Bounds::<Pixels>::default()));let paint_bounds=measured.clone();let press_bounds=measured.clone();
+    let paint_handle=handle.clone();let press_handle=handle.clone();let paint_grab=grab.clone();let press_grab=grab.clone();let theme=theme.clone();
+    div().id(("markdown-table-horizontal-rail",start)).w_full().min_w_0().h(px(12.)).flex_none().cursor_pointer()
+        .child(canvas(move|bounds,_,_|paint_bounds.set(bounds),move|bounds,_,window,cx|{
+            let max=f32::from(paint_handle.max_offset().width).max(0.);let width=f32::from(bounds.size.width);if max<=0.{return;}
+            let geometry=crate::scrollbar::Geometry::new(width,width+max);let left=geometry.thumb_top(-f32::from(paint_handle.offset().x));
+            let height=crate::scrollbar::thumb_width(bounds.contains(&window.mouse_position()),paint_grab.get().is_some());
+            window.paint_quad(fill(bounds,rgb(theme.raised)));
+            window.paint_quad(fill(Bounds::new(point(bounds.left()+px(left),bounds.top()+(bounds.size.height-px(height))/2.),size(px(geometry.thumb),px(height))),rgb(theme.muted)).corner_radii(px(height/2.)));
+            let drag=paint_grab.clone();let scroll=paint_handle.clone();window.on_mouse_event(move|event:&MouseMoveEvent,phase,_,cx|{
+                if phase!=DispatchPhase::Capture{return;}let Some(offset)=drag.get()else{return;};if event.pressed_button!=Some(MouseButton::Left){drag.set(None);return;}
+                let maximum=f32::from(scroll.max_offset().width).max(0.);let geometry=crate::scrollbar::Geometry::new(width,width+maximum);
+                let x=geometry.scroll_at(f32::from(event.position.x-bounds.left())-offset);scroll.set_offset(point(px(-x),scroll.offset().y));cx.refresh_windows();cx.stop_propagation();
+            });
+            let drag=paint_grab.clone();window.on_mouse_event(move|_:&MouseUpEvent,phase,_,_|{if phase==DispatchPhase::Capture{drag.set(None);}});
+        }).size_full())
+        .on_mouse_down(MouseButton::Left,move|event,window,cx|{
+            let bounds=press_bounds.get();let max=f32::from(press_handle.max_offset().width).max(0.);if max<=0.{return;}
+            let width=f32::from(bounds.size.width);let geometry=crate::scrollbar::Geometry::new(width,width+max);let position=f32::from(event.position.x-bounds.left());
+            let left=geometry.thumb_top(-f32::from(press_handle.offset().x));let offset=if position>=left&&position<=left+geometry.thumb{position-left}else{geometry.thumb/2.};
+            press_grab.set(Some(offset));let x=geometry.scroll_at(position-offset);press_handle.set_offset(point(px(-x),press_handle.offset().y));window.refresh();cx.refresh_windows();cx.stop_propagation();
+        })
+}
+fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: usize, theme: &ThemeSnapshot, navigation: &Navigation,
+    search: &mut find::Paint<'_>) -> Div {
+    let (horizontal,grab)=navigation.table_scroll(start);let horizontal_wheel=horizontal.clone();let vertical=navigation.rendered.clone();
+    let probe_v=vertical.clone();let probe_h=horizontal.clone();
+    let line = crate::ui_style::blend(theme.border, theme.panel, 0.60);
+    let header_fill = crate::ui_style::blend(theme.accent, theme.panel, 0.11);
+    let stripe = crate::ui_style::blend(theme.sidebar, theme.panel, 0.32);
+    let mut rows = div().min_w_full().flex().flex_col();
+    for (index, block) in document.blocks[start..end].iter().enumerate() {
+        let BlockKind::TableRow { header, cells, alignments } = &block.kind else { continue; };
+        let fill = if *header { header_fill }
+            else if index % 2 == 0 { stripe } else { theme.panel };
+        let mut inline_theme = colors::surface(theme, fill);
+        inline_theme.panel = fill;
+        let mut row = div().min_w_full().flex().bg(rgb(fill))
+            .when(*header, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(start + index + 1 < end, |d| d.border_b_1().border_color(rgb(line)));
+        for (column, cell) in cells.iter().enumerate() {
+            let mut body = div().w(px(156.)).min_w(px(100.)).flex_1().flex_shrink_0()
+                .px(px(theme.gap * 1.25)).py(px(theme.gap * 0.7))
+                .when(alignments.get(column) == Some(&TableAlignment::Center), |d| d.text_center())
+                .when(alignments.get(column) == Some(&TableAlignment::Right), |d| d.text_right())
+                .child(inline(document, &cell.spans, cell.range.start, &inline_theme, navigation,
+                    if *header { FontWeight::SEMIBOLD } else { FontWeight(theme.font_weight as f32) },
+                    search, find::Unit::Cell(start + index, column), Some(&horizontal)));
+            body = images(document, handles, &cell.spans, body, theme, search, Some(&horizontal));
+            row = row.child(body);
+        }
+        rows = rows.child(row);
+    }
+    let columns = match &document.blocks[start].kind { BlockKind::TableRow { cells, .. } => cells.len(), _ => 1 };
+    div().min_w_0().w_full().rounded(px(crate::ui_style::CornerRadii::new(theme).control))
+        .border_1().border_color(rgb(line)).overflow_hidden()
+        .child(div().id(("markdown-table", start)).min_w_0().w_full().overflow_hidden().track_scroll(&horizontal)
+            .on_scroll_wheel(move|event,_,cx|{
+                wheel_probe("callback_before",start,&vertical,&horizontal_wheel,Some(event));
+                let mods=event.modifiers;if mods.control||mods.alt||mods.platform{return;}
+                let delta=event.delta.pixel_delta(px(40.));
+                match super::text_reader::policy::wheel_axis(f32::from(delta.x),f32::from(delta.y),mods.shift){
+                    // Match the source reader: choose one dominant axis, including trackpad noise.
+                    Some(super::text_reader::policy::WheelAxis::Vertical)=>{
+                        let y=(-f32::from(vertical.offset().y)-f32::from(delta.y)).clamp(0.,f32::from(vertical.max_offset().height).max(0.));
+                        vertical.set_offset(point(px(0.),px(-y)));wheel_probe("vertical_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                    }
+                    Some(super::text_reader::policy::WheelAxis::Horizontal) if mods.shift&&delta.x==px(0.)=>{
+                        let x=(-f32::from(horizontal_wheel.offset().x)-f32::from(delta.y)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
+                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                    }
+                    Some(super::text_reader::policy::WheelAxis::Horizontal) if delta.x!=px(0.)=>{
+                        let x=(-f32::from(horizontal_wheel.offset().x)-f32::from(delta.x)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
+                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                    }
+                    _=>{}
+                }
+            }).child(rows.min_w(px(columns as f32 * 100.)))
+            .when(wheel_probe_enabled(),|d|d.child(canvas(|bounds,_,_|bounds,move|_,bounds,w,_|{
+                wheel_probe("paint",start,&probe_v,&probe_h,None);
+                let v=probe_v.clone();let h=probe_h.clone();
+                w.on_mouse_event(move|event:&ScrollWheelEvent,phase,_,_|{
+                    if phase==DispatchPhase::Capture&&bounds.contains(&event.position){
+                        wheel_probe("capture",start,&v,&h,Some(event));
+                    }
+                });
+            }).absolute().size_full())))
+        .when(!navigation.worksheet,|d|d.child(table_scrollbar(start,horizontal,grab,theme)))
+}
+
+/// The outer host retains its existing independently scrollable preview viewport.
+pub(crate) fn render(document: &Document, mode: Mode, theme: &ThemeSnapshot, handles: &[Arc<RenderImage>], navigation: &Navigation, w: &mut Window, cx: &mut App, frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> Div {
+    let width = f32::from(w.viewport_size().width);
+    render_with_options(document,mode,theme,handles,navigation,true,false,width,w,cx,frame,parent,session,file)
+}
+pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &ThemeSnapshot, handles: &[Arc<RenderImage>], navigation: &Navigation, wrap: bool, standalone: bool, width: f32, w: &mut Window, cx: &mut App, frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> Div {
+    let source_anchor=if !standalone{navigation.mode_anchor(document,mode,w,cx)}else{None};
+    navigation.outline.set_rendered(mode == Mode::Rendered && !standalone);
+    let palette = colors::surface(theme, theme.panel); let theme = &palette;
+    if mode == Mode::Source || standalone {
+        navigation.rendered_reader.borrow_mut().deactivate();
+        let (text,tokens)=if mode != Mode::Source {
+            match document.blocks.as_slice() { [block]=>match &block.kind {BlockKind::Code{text,tokens,..}=>(text.as_ref(),tokens.as_slice()),_=>(document.source.as_ref(),&[][..])},_=>(document.source.as_ref(),&[][..]) }
+        }else{(document.source.as_ref(),&[][..])};
+        let binding=super::text_reader::Binding{session,file:file.clone(),frame:frame.clone(),parent};
+        if mode==Mode::Source&&!standalone{
+            let targets=document.blocks.iter().enumerate().filter(|(_,b)|matches!(b.kind,BlockKind::Heading(_))).map(|(i,b)|(i,b.range.start)).collect::<Vec<_>>();
+            let body=super::text_reader::render_markdown239(text,tokens,theme,wrap,&navigation.reader,w,cx,binding,&targets);
+            if let Some(byte)=source_anchor{navigation.reader.borrow().scroll_to_byte239(text,byte,w,cx);}
+            return body;
+        }
+        return super::text_reader::render(text,tokens,theme,wrap,&navigation.reader,w,cx,binding);
+    }
+    navigation.reader.borrow_mut().deactivate();
+    let binding = super::text_reader::Binding { session, file: file.clone(), frame: frame.clone(), parent };
+    let projection = navigation.rendered_reader.borrow().find_is_open()
+        .then(|| navigation.find_projection.get_or_init(|| find::Projection::new(document)));
+    let (matches, focus) = super::text_reader::bind_rendered_find(
+        &navigation.rendered_reader, binding, projection.map(|text| &text.source), theme, cx,
+    );
+    let mut search = find::Paint { projection, matches, jump: None };
+    let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
+    let reading_width = (theme.details_font_size * 55.).clamp(620., 860.);
+    let page_inset = (width * 0.032).clamp(theme.gap * 1.5, theme.gap * 3.);
+    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().when(!navigation.worksheet,|v|v.max_w(px(reading_width))).flex().flex_col().gap(px(theme.gap * 1.25))
+        .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
+        .font_weight(FontWeight(theme.font_weight as f32))
+        .line_height(px((theme.details_font_size * 1.6).max(18.)))
+        .text_color(rgb(theme.text)).px(px(page_inset)).py(px(page_inset)).child(measurement.root());
+    let mut index = 0;
+    while index < document.blocks.len() {
+        let block = &document.blocks[index];
+        if matches!(block.kind, BlockKind::TableRow { .. }) {
+            let mut end = index + 1;
+            while end < document.blocks.len() && matches!(document.blocks[end].kind, BlockKind::TableRow { header: false, .. }) { end += 1; }
+            body = body.child(table(document, handles, index, end, theme, navigation, &mut search)); index = end; continue;
+        }
+        let unit = find::Unit::Block(index);
+        let mut row = div().min_w_0().w_full().flex_shrink_0();
+        row = match &block.kind {
+            BlockKind::Heading(level) => {
+                let scale = [1.9, 1.48, 1.25, 1.1, 1.04, 1.0][level.saturating_sub(1).min(5) as usize];
+                let weight = if *level == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+                row.text_size(px(theme.details_font_size * scale)).line_height(relative(1.25))
+                    .font_weight(weight).pt(px(if index == 0 { 0. } else if *level <= 2 { theme.gap * 1.25 } else { theme.gap * 0.5 }))
+                    .when(*level == 1 && index == 0, |d| d.pb(px(theme.gap)).border_b_1()
+                        .border_color(rgb(crate::ui_style::blend(theme.border, theme.panel, 0.65))))
+                    .child(inline(document, &block.spans, block.range.start, theme, navigation, weight, &mut search, unit, None))
+            }
+            BlockKind::Code { language, text, tokens } => code_block(text, language, tokens, index, theme, wrap,
+                &navigation.horizontal_scroll(index), &mut search),
+            BlockKind::Rule => row.h(px(1.)).my(px(theme.gap)).bg(rgb(theme.border)),
+            BlockKind::Quote { .. } => {
+                let mut quote_theme = theme.clone(); quote_theme.text = theme.muted;
+                row.text_color(rgb(theme.muted)).child(inline(document, &block.spans, block.range.start, &quote_theme,
+                    navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None))
+            },
+            BlockKind::ListItem { ordered, checked, depth } => {
+                let marker = if let Some(checked) = checked {
+                    div().size(px(theme.details_font_size + 2.)).mt(px(3.)).flex_shrink_0().border_1()
+                        .border_color(rgb(if *checked { theme.accent } else { theme.muted })).rounded(px(3.))
+                        .when(*checked, |d| d.bg(rgb(theme.accent))).flex().items_center().justify_center()
+                        .text_color(rgb(colors::readable(theme.on_accent, theme.accent, 4.5))).text_size(px(theme.details_font_size - 1.)).line_height(relative(1.))
+                        .child(if *checked { "✓" } else { "" })
+                } else {
+                    div().min_w(px(theme.details_font_size * 1.4)).text_right()
+                        .child(ordered.map_or_else(|| "•".to_owned(), |number| format!("{number}.")))
+                };
+                row.pl(px(theme.gap * 2.5 * *depth as f32)).flex().items_start().gap(px(theme.gap))
+                    .child(marker).child(div().min_w_0().flex_1().child(inline(document, &block.spans, block.range.start,
+                        theme, navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None)))
+            }
+            BlockKind::Paragraph => row.pl(px(theme.gap * 2.5 * block.indent as f32))
+                .child(inline(document, &block.spans, block.range.start, theme,
+                    navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None)),
+            BlockKind::TableRow { .. } => unreachable!(),
+        };
+        row = images(document, handles, &block.spans, row, theme, &mut search, None);
+        if block.quote_depth > 0 {
+            row = div().min_w_0().w_full().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
+                .border_l(px(2.)).border_color(rgb(theme.accent)).pl(px(theme.gap * 1.5)).child(row);
+        }
+        if matches!(block.kind, BlockKind::Heading(_)) { row = row.relative().child(measurement.heading(index)); }
+        body = body.child(row.id(("markdown-block", index)).anchor_scroll(navigation.anchors.get(&index).cloned())); index += 1;
+    }
+    if let Some(tail) = find::truncated_tail(document) {
+        let unit = find::Unit::Tail;
+        let text = StyledText::new(tail.to_owned()).with_highlights(search.highlights(unit, theme));
+        body = body.child(search.track(unit, text, None));
+    }
+    search.scroll_to_match(&navigation.rendered, w, cx);
+    let decorate = native_decorator(frame,parent,session,file);
+    let reader = navigation.rendered_reader.clone();
+    div().size_full().min_h_0().min_w_0()
+        .child(div().id("markdown-rendered-find-body").size_full().track_focus(&focus)
+            .on_key_down(move |e, w, cx| { super::text_reader::find_ui::host_key(&reader, e, w, cx); })
+            .child(outline_ui::surface(body, &navigation.outline, &navigation.rendered, theme, width, cx, &decorate)))
+}
+
+fn native_decorator(frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> outline_a11y::Decorate {
+    let frame=frame.clone(); let file=file.clone();
+    std::rc::Rc::new(move |inner:AnyElement,node:outline_a11y::Control,run:Option<outline_a11y::Run>,focus:Option<FocusHandle>| {
+        let route=run.map(|run|crate::semantic::Route::Markdown{session,file:file.clone(),kind:node.kind,run});
+        crate::semantic::element(inner,node.id,node.parent.unwrap_or(parent),node.role,node.name.clone(),route,focus,&frame)
+            .fallback_parent(node.fallback).with_node(|native|node.configure(native)).into_any_element()
+    })
+}
+
+
+// Diagnostic revision only: opt-in, bounded numeric scroll telemetry, no path or body.
+fn wheel_probe_enabled()->bool{
+ static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+ *ON.get_or_init(||fm_contracts::diagnostic_env("FM_PREVIEW_WHEEL_DIAGNOSTICS").is_some_and(|v|v=="1"))
+}
+fn wheel_probe(stage:&str,table:usize,vertical:&ScrollHandle,horizontal:&ScrollHandle,event:Option<&ScrollWheelEvent>){
+ if !wheel_probe_enabled(){return;}
+ static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+ if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)>=512{return;}
+ let v=vertical.offset();let h=horizontal.offset();let vm=vertical.max_offset();let hm=horizontal.max_offset();
+ crate::record(serde_json::json!({"event":"preview_wheel_probe","stage":stage,"table":table,
+ "vertical":[f32::from(v.x),f32::from(v.y)],"vertical_max":[f32::from(vm.width),f32::from(vm.height)],
+ "horizontal":[f32::from(h.x),f32::from(h.y)],"horizontal_max":[f32::from(hm.width),f32::from(hm.height)],
+ "input":event.map(|e|{let d=e.delta.pixel_delta(px(40.));serde_json::json!({
+ "delta":[f32::from(d.x),f32::from(d.y)],"position":[f32::from(e.position.x),f32::from(e.position.y)],
+ "shift":e.modifiers.shift,"control":e.modifiers.control,"alt":e.modifiers.alt,"platform":e.modifiers.platform})})}));
+}

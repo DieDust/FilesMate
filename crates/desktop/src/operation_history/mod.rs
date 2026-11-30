@@ -1,0 +1,805 @@
+//! Passive history surface; all writes remain in the shared OperationHub.
+use fm_contracts::{
+    FileCommand, ItemState, LocatedFile, OperationKind, OperationProgress, ThemeSnapshot,
+};
+use fm_operations::coordinator::history::{
+    HistoryDirection, HistoryEntry, HistorySnapshot, RecoveryReview, RecoveryStatus,
+};
+use gpui::{prelude::*, *};
+use std::path::PathBuf;
+#[path="popup_policy.rs"] mod popup_policy;
+mod card_summary;
+mod compact_row;
+pub(crate) mod middle_ellipsis;
+mod popup_scroll;
+mod selection;
+pub(crate) mod scroll_rail;
+mod observed_time;
+mod recovery;
+pub(crate) use popup_policy::{undo_target,redo_target};
+
+actions!(operation_history, [UndoHistory, RedoHistory, CancelHistory]);
+#[derive(Clone, Debug)]
+pub enum HistoryAction {
+    Undo,
+    AskHide(selection::Key,u64),
+    ConfirmHide(selection::Key,u64),
+    CancelHide,
+    RestoreHidden,
+    ToggleRecoveryTools,
+    Redo,
+    UndoOperation(u64),
+    RedoOperation(u64),
+    RedoSettings(u64),
+    Cancel,
+    Open(LocatedFile),
+    Locate(LocatedFile),
+    SelectOperation(u64),
+    SelectReceipt(selection::Key,u64),
+    PickRecord(selection::Pick, u64),
+    ClearPickedRecords,
+    HidePickedRecords,
+    ReceiptPage(selection::Key,u64,bool),
+    ToggleGroup(usize),
+    CopyPath(LocatedFile),
+    FilesPage(bool),
+    ReviewJournal(PathBuf),
+    ResumeJournal(PathBuf),
+    JournalFolder(PathBuf),
+}
+#[derive(Clone)]
+pub struct JournalReview {
+    pub path: PathBuf,
+    pub review: RecoveryReview,
+}
+#[derive(Clone)]
+pub(crate) struct SettingsActivity {
+    edit: u64,
+    redo: bool,
+    at: u64,
+}
+impl SettingsActivity {
+    pub(crate) fn new(edit: u64, redo: bool) -> Self {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        Self { edit, redo, at }
+    }
+}
+
+pub struct HistoryPanel {
+    pub(crate) settings_activity: std::collections::VecDeque<SettingsActivity>,
+    pub(crate) settings_redo: Option<u64>,
+    theme: Entity<ThemeSnapshot>,
+    snapshot: Option<HistorySnapshot>,
+    busy: bool,
+    progress: Option<OperationProgress>,
+    journals: Vec<JournalReview>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    scroll_grab:std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    selected: Option<u64>,
+    hidden_records: std::collections::BTreeMap<selection::Pick, Vec<u8>>,
+    pending_hide: Option<(selection::Key,u64)>,
+    receipt_selection:selection::Selection,
+    picked_records: std::collections::BTreeMap<selection::Pick, Vec<u8>>,
+    groups:[bool;3],
+    scroll_focus:FocusHandle,
+    file_page: usize,
+    feedback: Option<String>,
+    compact: bool,
+    popup_rows: usize,
+    active_operation:bool,
+    recovery_tools:bool,
+    popup_open:bool,
+    time_generation:u64,
+    observed_times:observed_time::ObservedTimes,
+    pub(crate) semantic_frame: Option<crate::semantic::Frame>,
+}
+impl EventEmitter<HistoryAction> for HistoryPanel {}
+impl Focusable for HistoryPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl HistoryPanel {
+    pub fn new(theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&theme, |_, _, cx| cx.notify()).detach();
+        Self {
+            settings_activity: Default::default(),
+            settings_redo: None,
+            theme,
+            snapshot: None,
+            busy: false,
+            progress: None,
+            journals: vec![],
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            scroll_grab:Default::default(),
+            selected: None,
+            hidden_records: Default::default(),
+            pending_hide: None,
+            receipt_selection:Default::default(),
+            picked_records: Default::default(),
+            groups:[true;3],
+            scroll_focus:cx.focus_handle(),
+            file_page: 0,
+            feedback: None,
+            compact: true,
+            popup_rows: 1,
+            active_operation:false,
+            recovery_tools:false,
+            popup_open:false,
+            time_generation:0,
+            observed_times:Default::default(),
+            semantic_frame: None,
+        }
+    }
+    pub(crate) fn popup_scroll(&self) -> ScrollHandle { self.scroll.clone() }
+    pub(crate) fn configure_popup(&mut self,expanded:bool,cx:&mut Context<Self>) {
+        let changed=self.popup_open!=expanded;
+        let reset_scroll=popup_scroll::should_reset_on_open(self.popup_open,expanded);
+        self.popup_open=expanded;self.compact=true;self.popup_rows=if expanded{128}else{1};
+        if changed{
+            self.scroll_grab.set(None);
+            self.time_generation=self.time_generation.wrapping_add(1);
+            if reset_scroll{self.scroll.set_offset(point(px(0.),px(0.)));}
+            if !expanded { self.recovery_tools = false; self.picked_records.clear(); }
+            if expanded{self.refresh_popup_time(self.time_generation,cx);}
+            cx.notify();
+        }
+    }
+    fn refresh_popup_time(&self,generation:u64,cx:&mut Context<Self>){
+        cx.spawn(async move|panel,cx|{
+            Timer::after(std::time::Duration::from_secs(60)).await;
+            let _=panel.update(cx,|panel,cx|{
+                if panel.popup_open&&panel.time_generation==generation{
+                    cx.notify();panel.refresh_popup_time(generation,cx);
+                }
+            });
+        }).detach();
+    }
+    pub(crate) fn feedback(&mut self,feedback:Option<String>,cx:&mut Context<Self>) {
+        self.feedback=feedback;cx.notify();
+    }
+    /// Snapshots come from the one central coordinator worker, never UI filesystem I/O.
+    pub fn update(
+        &mut self,
+        snapshot: HistorySnapshot,
+        busy: bool,
+        progress: Option<OperationProgress>,
+        journals: Vec<JournalReview>,
+        cx: &mut Context<Self>,
+    ) {
+        let before=self.receipt_selection.key;
+        self.receipt_selection.reconcile(&snapshot.recent);
+        for records in [&mut self.hidden_records, &mut self.picked_records] {
+            records.retain(|pick, content| selection::picked_content(&snapshot.recent, *pick)
+                .as_deref() == Some(content.as_slice()));
+        }
+        if before!=self.receipt_selection.key {self.pending_hide=None;}
+        self.selected=self.receipt_selection.key.map(|k|k.0);
+        if before!=self.receipt_selection.key{self.file_page=0;}
+        self.observed_times.observe(snapshot.recent.iter().map(compact_row::key),compact_row::now());
+        self.snapshot = Some(snapshot);
+        self.busy = busy;
+        self.progress = progress;
+        self.journals = journals.into_iter().take(32).collect();
+        cx.notify();
+    }
+    fn dispatch(&mut self, action: HistoryAction, cx: &mut Context<Self>) {
+        match action {
+            HistoryAction::AskHide(key,revision)=>{
+                if self.receipt_selection.page_allowed(key,revision){self.pending_hide=Some((key,revision));cx.notify();}return;
+            }
+            HistoryAction::ConfirmHide(key, revision) => {
+                if self.pending_hide == Some((key, revision)) && self.receipt_selection.page_allowed(key, revision) {
+                    self.hide_records(vec![(key, None)]);
+                }
+                self.pending_hide = None;
+                cx.notify();
+                return;
+            }
+            HistoryAction::CancelHide => { self.pending_hide = None; cx.notify(); return; }
+            HistoryAction::RestoreHidden => { self.hidden_records.clear(); cx.notify(); return; }
+            HistoryAction::ToggleRecoveryTools => { self.recovery_tools = !self.recovery_tools; cx.notify(); return; }
+            HistoryAction::SelectReceipt(key, revision) => {
+                if !self.snapshot.as_ref().is_some_and(|s| self.receipt_selection.toggle_at(&s.recent, key, revision)) {
+                    self.feedback = Some("记录已变化，请重新选择。".into());
+                }
+                self.selected = self.receipt_selection.key.map(|key| key.0);
+                self.file_page = 0;
+                cx.notify();
+                return;
+            }
+            HistoryAction::PickRecord(pick, revision) => {
+                if self.receipt_selection.snapshot_revision != revision { return; }
+                if self.picked_records.remove(&pick).is_none() {
+                    if let Some(content) = self.snapshot.as_ref()
+                        .and_then(|snapshot| selection::picked_content(&snapshot.recent, pick))
+                    {
+                        if pick.1.is_none() { self.picked_records.retain(|(key, _), _| *key != pick.0); }
+                        let size = self.picked_records.values().map(Vec::len).sum::<usize>();
+                        if size.saturating_add(content.len()) <= 1024 * 1024 {
+                            self.picked_records.insert(pick, content);
+                        } else { self.feedback = Some("已选记录过多，请分批隐藏。".into()); }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            HistoryAction::ClearPickedRecords => { self.picked_records.clear(); cx.notify(); return; }
+            HistoryAction::HidePickedRecords => {
+                self.hide_records(self.picked_records.keys().copied().collect());
+                cx.notify();
+                return;
+            }
+            HistoryAction::ReceiptPage(key,revision,forward)=>{
+                if self.receipt_selection.page_allowed(key,revision){
+                    self.file_page=if forward{self.file_page.saturating_add(1)}else{self.file_page.saturating_sub(1)};cx.notify();
+                }return;
+            }
+            HistoryAction::ToggleGroup(group)=>{
+                if let Some(open)=self.groups.get_mut(group){*open=!*open;cx.notify();}return;
+            }
+
+            HistoryAction::SelectOperation(id) => {
+                self.selected = Some(id);
+                self.file_page = 0;
+                cx.notify();
+                return;
+            }
+            HistoryAction::FilesPage(forward) => {
+                self.file_page = if forward {
+                    self.file_page.saturating_add(1)
+                } else {
+                    self.file_page.saturating_sub(1)
+                };
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        let enabled = match &action {
+            HistoryAction::Undo => self.snapshot.as_ref().and_then(|s|undo_target(s,self.busy)).is_some(),
+            HistoryAction::UndoOperation(id) => self.snapshot.as_ref().and_then(|s|undo_target(s,self.busy))==Some(*id),
+            HistoryAction::RedoOperation(id) => self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy))==Some(*id),
+            HistoryAction::RedoSettings(edit) => self.settings_redo == Some(*edit),
+            HistoryAction::Redo => self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy)).is_some(),
+            HistoryAction::Cancel => self.busy,
+            HistoryAction::ResumeJournal(path) => {
+                !self.busy
+                    && self
+                        .journals
+                        .iter()
+                        .any(|j| &j.path == path && j.review.status == RecoveryStatus::Ready)
+            }
+            _ => true,
+        };
+        if enabled {
+            cx.emit(action);
+        }
+    }
+    fn button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        action: HistoryAction,
+        enabled: bool,
+        t: &ThemeSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let click_action = action.clone();
+        div()
+            .id(id)
+            .px(px(t.gap))
+            .py(px(t.gap * 0.5))
+            .rounded(px(crate::ui_style::Metrics::new(t).control_radius))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(crate::ui_style::surface(&t, t.raised))
+            .text_color(rgb(if enabled { t.text } else { t.muted }))
+            .child(label.to_owned())
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .tab_index(0)
+                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {if !event.is_keyboard(){
+                        let action=click_action.clone();
+                        s.dispatch(action,cx);
+                    }}))
+                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                        match e.keystroke.key.as_str() {
+                            "enter" | "space" => {if !e.is_held {s.dispatch(action.clone(), cx);}},
+                            "tab" => {
+                                if e.keystroke.modifiers.shift {
+                                    window.focus_prev();
+                                } else {
+                                    window.focus_next();
+                                }
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+            })
+    }
+    fn hide_records(&mut self, picks: Vec<selection::Pick>) {
+        let Some(snapshot) = &self.snapshot else { return; };
+        let mut hidden = self.hidden_records.clone();
+        for pick in &picks {
+            let Some(content) = selection::picked_content(&snapshot.recent, *pick) else { return; };
+            if pick.1.is_none() { hidden.retain(|(key, _), _| *key != pick.0); }
+            hidden.insert(*pick, content);
+        }
+        if hidden.len() > 1024 || hidden.values().map(Vec::len).sum::<usize>() > 1024 * 1024 {
+            self.feedback = Some("已隐藏的记录过多，请先恢复部分记录。".into());
+            return;
+        }
+        self.hidden_records = hidden;
+        for pick in picks { self.picked_records.remove(&pick); }
+        if self.receipt_selection.key.and_then(|key| selection::unique(&snapshot.recent, key))
+            .is_some_and(|entry| self.record_hidden(entry))
+        {
+            self.receipt_selection.clear();
+            self.selected = None;
+        }
+    }
+    fn record_hidden(&self, entry: &HistoryEntry) -> bool {
+        let key = selection::key(entry);
+        self.hidden_records.contains_key(&(key, None))
+            || !entry.report.items.is_empty() && (0..entry.report.items.len())
+                .all(|index| self.hidden_records.contains_key(&(key, Some(index))))
+    }
+    fn row_action(&self,node:u64,label:&str,action:HistoryAction,enabled:bool,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement {
+        let body=self.button(("history-action",node),label,action.clone(),enabled,t,cx)
+            .when(self.compact,|d|d.h(px(22.)).py(px(0.)).px(px(6.))
+                .border_0().bg(rgba(0)).text_color(rgb(t.accent))
+                .text_size(px(t.details_font_size)).flex().items_center().justify_center()
+                .hover(|d|d.bg(crate::ui_style::surface(t,t.hover))))
+            .when(matches!(&action,HistoryAction::UndoOperation(_)),|d|d.border_1().border_color(rgb(t.danger)).text_color(rgb(t.danger)));
+        if let Some(frame)=&self.semantic_frame {
+            let target=cx.entity().downgrade();
+            let run:crate::semantic::Command=std::rc::Rc::new(move|_,cx|{let _=target.update(cx,|panel,cx|panel.dispatch(action.clone(),cx));});
+            crate::semantic::element(body,node,1,fm_platform_windows::accessibility::Role::Button,label.to_owned(),Some(crate::semantic::Route::Button{key:"history-card-action",run}),None,frame).disabled(!enabled).into_any_element()
+        }else{body.into_any_element()}
+    }
+    fn row(
+        &self,
+        index: usize,
+        entry: &HistoryEntry,
+        t: &ThemeSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.compact{return self.render_compact_row(index,entry,t,cx);}
+        let (label, danger) = state_label(entry);
+        let id=entry.report.operation;
+        let can_undo=self.snapshot.as_ref().and_then(|s|undo_target(s,self.busy))==Some(id);
+        let can_redo=self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy))==Some(id);
+        let dependent=self.snapshot.as_ref().is_some_and(|s|popup_policy::dependent(s,id));
+        let complete = entry
+            .report
+            .items
+            .iter()
+            .filter(|i| matches!(i.state, ItemState::Complete))
+            .count();
+        let path = entry
+            .report
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| i.destination.as_ref().or(i.source.as_ref()))
+            .cloned();
+        let details = entry
+            .report
+            .items
+            .iter()
+            .filter_map(|i| match &i.state {
+                ItemState::Failed(e) | ItemState::OutcomeUnknown(e) => Some(e.as_str()),
+                _ => None,
+            })
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let availability=if can_undo {fm_settings::localization::tr("history.availability.undo")}
+            else if can_redo {fm_settings::localization::tr("history.availability.redo")}
+            else if dependent {fm_settings::localization::tr("需先撤销后续操作")}
+            else if self.busy {fm_settings::localization::tr("history.availability.busy")}
+            else {fm_settings::localization::tr("history.availability.none")};
+        let undo_reason=self.snapshot.as_ref().and_then(|s|popup_policy::undo_reason(s,id,self.busy));
+        let summary=card_summary::for_entry(entry);
+        let accessible=format!("#{} · {} · {} · {} · {}",id,summary.name,summary.destination,label,availability);
+        let hint=summary.tooltip.clone();let theme=t.clone();
+        let card=div().id(("history-card",index)).w_full().min_w_0().flex().flex_col()
+            .gap(px(t.gap*0.5)).p(px(t.gap)).rounded(px(crate::ui_style::Metrics::new(t).card_radius)).border_1().border_color(rgb(t.border))
+            .bg(crate::ui_style::surface(t,t.raised))
+            .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:hint.clone(),theme:theme.clone()}).into())
+            .child(div().min_w_0().flex().items_center().gap(px(t.gap))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(summary.name))
+                .child(div().text_color(rgb(if danger {t.danger}else{t.muted})).child(label))
+                .child(self.row_action(9_200_400+index as u64,fm_settings::localization::tr("history.card.undo"),HistoryAction::UndoOperation(id),can_undo,t,cx))
+                .when(can_redo,|d|d.child(self.row_action(9_200_500+index as u64,fm_settings::localization::tr("history.card.redo"),HistoryAction::RedoOperation(id),true,t,cx)))
+                .when_some(path.clone(),|d,file|d.child(self.row_action(9_200_200+index as u64,
+                    fm_settings::localization::tr("history.card.locate"),HistoryAction::Locate(file),true,t,cx))))
+            .child(div().min_w_0().flex().items_center().gap(px(t.gap))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(summary.destination))
+                .child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(fm_settings::localization::format("history.card.count",&[("complete",complete.to_string()),("total",entry.report.items.len().to_string())]))))
+            .when(!self.compact,|d|d.child(self.row_action(9_200_300+index as u64,
+                fm_settings::localization::tr("history.card.inspect"),HistoryAction::SelectOperation(id),self.selected!=Some(id),t,cx)))
+            .when_some(undo_reason,|d,key|d.child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(fm_settings::localization::tr(key))))
+            .when(!details.is_empty(),|d|d.child(div().text_color(rgb(t.danger)).text_size(px(t.details_font_size)).child(details)));
+
+        if let Some(frame)=&self.semantic_frame {
+            crate::semantic::element(card,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,
+                accessible,None,None,frame).description(Some(summary.tooltip)).into_any_element()
+        } else {card.into_any_element()}
+    }
+
+}
+pub(crate) fn compact_summary(entry:&HistoryEntry)->String {
+    let (state,_)=state_label(entry);
+    fm_settings::localization::format("最近操作：{} {} 项 · {}", &[("0", format!("{}", title(entry))), ("1", format!("{}", entry.report.items.len())), ("2", format!("{}", state))])
+}
+fn command_label(command: &FileCommand) -> &'static str {
+    match command {
+        FileCommand::Transfer(OperationKind::Copy) => fm_settings::localization::tr("复制"),
+        FileCommand::Transfer(OperationKind::Move) => fm_settings::localization::tr("移动"),
+        FileCommand::Rename { .. } => fm_settings::localization::tr("重命名"),
+        FileCommand::BatchRename { .. } => fm_settings::localization::tr("批量重命名"),
+        FileCommand::Create {
+            directory: true, ..
+        } => fm_settings::localization::tr("新建文件夹"),
+        FileCommand::Create { .. } => fm_settings::localization::tr("新建文件"),
+        FileCommand::CreateFromTemplate { format, .. } => fm_settings::localization::tr(format.label()),
+        FileCommand::Recycle => fm_settings::localization::tr("移到回收站"),
+        FileCommand::Undo => fm_settings::localization::tr("撤销"),
+        FileCommand::Redo => fm_settings::localization::tr("重做"),
+    }
+}
+fn title(entry: &HistoryEntry) -> &'static str {
+    match entry.direction {
+        Some(HistoryDirection::Undo) => fm_settings::localization::tr("撤销"),
+        Some(HistoryDirection::Redo) => fm_settings::localization::tr("重做"),
+        None => command_label(&entry.report.command),
+    }
+}
+fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
+    let items = &entry.report.items;
+    if items
+        .iter()
+        .any(|i| matches!(i.state, ItemState::OutcomeUnknown(_)))
+    {
+        return (fm_settings::localization::tr("结果不明 · 已暂停"), true);
+    }
+    if items.iter().any(|i| matches!(i.state, ItemState::Complete))
+        && items
+            .iter()
+            .any(|i| !matches!(i.state, ItemState::Complete))
+    {
+        return (fm_settings::localization::tr("部分完成"), true);
+    }
+    if items
+        .iter()
+        .any(|i| matches!(i.state, ItemState::Failed(_)))
+    {
+        return (fm_settings::localization::tr("未执行 / 失败"), true);
+    }
+    if items
+        .iter()
+        .any(|i| matches!(i.state, ItemState::Cancelled))
+    {
+        return (fm_settings::localization::tr("已取消"), false);
+    }
+    if !items.is_empty() && items.iter().all(|i| matches!(i.state, ItemState::Skipped)) {
+        return (fm_settings::localization::tr("已跳过"), false);
+    }
+    (fm_settings::localization::tr("已完成"), false)
+}
+impl HistoryPanel {
+    pub(crate) fn open_review_tools(&mut self, cx: &mut Context<Self>) {
+        self.recovery_tools = true;
+        cx.notify();
+    }
+
+    fn render_compact(&self,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement {
+        let rows=self.render_groups(t,cx);
+        let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.)).track_focus(&self.focus)
+            .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
+            .when(self.active_operation,|d|d.child(div().flex().items_center().gap(px(t.gap))
+                .child(div().flex_1().text_color(rgb(t.muted)).child(fm_settings::localization::tr("操作进行中…")))
+                .child(self.row_action(9_200_050,fm_settings::localization::tr("取消操作"),HistoryAction::Cancel,true,t,cx))))
+            .when(!self.picked_records.is_empty(), |panel| panel.child(div().flex().items_center().gap(px(6.))
+                .child(div().flex_1().child(format!("已选 {} 项", self.picked_records.len())))
+                .child(self.row_action(9_720_011, "取消选择", HistoryAction::ClearPickedRecords, true, t, cx))
+                .child(self.row_action(9_720_012, "隐藏所选记录", HistoryAction::HidePickedRecords, true, t, cx))))
+            .child(rows);
+        if !self.hidden_records.is_empty(){root=root.child(self.row_action(9_720_010,"显示隐藏记录",HistoryAction::RestoreHidden,true,t,cx));}
+        let interrupted = self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown)
+            || self.journals.iter().any(|j| j.review.snapshot.as_ref()
+                .is_some_and(|s| s.outcome_unknown || !s.shell_recovery.is_empty()));
+        if interrupted || self.recovery_tools {
+            root = root.child(div().border_t_1().border_color(rgb(t.border)).pt(px(t.gap))
+                .child(self.row_action(9_720_001,
+                    if self.recovery_tools { "收起核对工具" } else { "核对中断的操作…" },
+                    HistoryAction::ToggleRecoveryTools, true, t, cx)));
+        }
+        if self.recovery_tools {
+            root = root.child(self.row_action(9_720_000, "查找以前的操作记录",
+                HistoryAction::ReviewJournal(PathBuf::new()), !self.busy, t, cx));
+            for (index, journal) in self.journals.iter().enumerate() {
+                let ready = journal.review.status == RecoveryStatus::Ready;
+                let recent = journal.review.snapshot.as_ref().map_or(0, |snapshot| snapshot.recent.len());
+                let date = journal.path.file_stem().and_then(|s| s.to_str())
+                    .and_then(|s| s.rsplit('-').next()).and_then(|value| value.parse::<u128>().ok())
+                    .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+                    .map(crate::columns::format_local_timestamp).filter(|date| !date.is_empty());
+                let label = date.map_or_else(|| format!("历史操作记录 · {recent} 条"), |date| format!("{date} · {recent} 条"));
+                root = root.child(div().w_full().min_w_0().flex().flex_col().gap(px(t.gap * 0.5))
+                    .p(px(t.gap)).border_1().border_color(rgb(t.border))
+                    .rounded(px(crate::ui_style::Metrics::new(t).card_radius))
+                    .child(div().text_color(rgb(t.muted)).child(label))
+                    .when(ready, |card| card.child(self.row_action(9_730_000 + index as u64,
+                        "载入操作记录", HistoryAction::ResumeJournal(journal.path.clone()), !self.busy, t, cx)))
+                    .when(!ready, |card| card.child(self.row_action(9_710_000 + index as u64,
+                        "打开日志目录", HistoryAction::JournalFolder(journal.path.clone()), !self.busy, t, cx))));
+                if let Some(snapshot) = journal.review.snapshot.as_ref().filter(|snapshot| !snapshot.shell_recovery.is_empty()) {
+                    root = root.child(self.recovery_info(index + 1, snapshot, 1, t, cx));
+                }
+            }
+        }
+        if let Some(feedback)=&self.feedback {root=root.child(div().id("history-popup-feedback").max_h(px(96.)).overflow_y_scroll().text_color(rgb(t.danger)).child(feedback.clone()));}
+        root.into_any_element()
+    }
+}
+impl Render for HistoryPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.read(cx).clone();
+        if self.compact {return self.render_compact(&t,cx);}
+        let mut face = font(t.font.clone());
+        face.fallbacks = Some(FontFallbacks::from_fonts(t.fallbacks.clone()));
+        face.weight = FontWeight(t.font_weight as f32);
+        let view = self.snapshot.clone();
+        let mut content = div()
+            .id("operation-history-content")
+            .w_full()
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(t.gap));
+        content=content.child(self.row_action(9_720_000,"核对恢复记录",HistoryAction::ReviewJournal(PathBuf::new()),!self.busy,&t,cx));
+        let featured=self.journals.iter().enumerate().find(|(_,j)|j.review.status!=RecoveryStatus::Ready&&j.review.snapshot.as_ref().is_some_and(|v|!v.shell_recovery.is_empty()));
+        if let Some((index,journal))=featured {
+            content=content.child(self.row_action(9_710_000+index as u64,"打开日志目录",HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
+            if let Some(snapshot)=&journal.review.snapshot {content=content.child(self.recovery_info(index+1,snapshot,1,&t,cx));}
+        }
+        if let Some(feedback)=&self.feedback {
+            content=content.child(div().w_full().min_w_0().child(feedback.clone()));
+        }
+        if let Some(view) = &view {
+            content=content.child(self.recovery_info(0,view,4,&t,cx));
+            if view.outcome_unknown {
+                content = content.child(
+                    div()
+                        .text_color(rgb(t.danger))
+                        .child(fm_settings::localization::tr("操作结果不明，已暂停写入。请核对日志和文件；禁止自动重放。")),
+                );
+            }
+            content = content.child(
+                div()
+                    .text_color(rgb(t.muted))
+                    .text_size(px(t.details_font_size))
+                    .child(fm_settings::localization::format("可撤销 {} · 可重做 {} · 历史涉及 {:.1} MiB", &[("0", format!("{}", view.undo.len())), ("1", format!("{}", view.redo.len())), ("2:.1", format!("{:.1}", view.retained_bytes as f64 / 1048576.0))])),
+            );
+            for (name, tx) in [
+                (fm_settings::localization::tr("下一项撤销"), view.undo.last()),
+                (fm_settings::localization::tr("下一项重做"), view.redo.last()),
+            ] {
+                if let Some(tx) = tx {
+                    content = content.child(div().child(format!(
+                        "{name}：{} · #{}{}",
+                        command_label(&tx.command),
+                        tx.operation,
+                        if tx.completed_actions > 0 {
+                            fm_settings::localization::tr(" · 继续未完成操作")
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+            }
+            if !view.preserved.is_empty() {
+                content = content.child(
+                    div()
+                        .text_color(rgb(t.muted))
+                        .child(fm_settings::localization::tr("新操作已关闭旧重做分支；回收副本仍保留，可定位检查。")),
+                );
+                for (index, tx) in view.preserved.iter().enumerate() {
+                    for (location, file) in tx.locations.iter().take(4).enumerate() {
+                        content = content.child(self.button(
+                            ("history-preserved", index * 4 + location),
+                            &fm_settings::localization::format("检查保留位置 · #{}", &[("0", format!("{}", tx.operation))]),
+                            HistoryAction::Locate(file.clone()),
+                            true,
+                            &t,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            if view.recent.is_empty() {
+                content = content.child(div().text_color(rgb(t.muted)).child(fm_settings::localization::tr("暂无操作记录")));
+            }
+            for (index, entry) in view.recent.iter().rev().enumerate() {
+                content = content.child(self.row(index, entry, &t, cx));
+            }
+            if let Some(entry) = view
+                .recent
+                .iter()
+                .find(|e| Some(e.report.operation) == self.selected)
+            {
+                let files = entry
+                    .report
+                    .items
+                    .iter()
+                    .filter_map(|i| i.destination.as_ref().or(i.source.as_ref()))
+                    .collect::<Vec<_>>();
+                let pages = files.len().div_ceil(16).max(1);
+                let page = self.file_page.min(pages - 1);
+                content = content
+                    .child(div().child(fm_settings::localization::format("#{} · 文件 {} 项 · 第 {} / {} 页", &[("0", format!("{}", entry.report.operation)), ("1", format!("{}", files.len())), ("2", format!("{}", page + 1)), ("3", format!("{}", pages))])))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(t.gap))
+                            .child(self.button(
+                                "history-files-prev",
+                                fm_settings::localization::tr("上一页"),
+                                HistoryAction::FilesPage(false),
+                                page > 0,
+                                &t,
+                                cx,
+                            ))
+                            .child(self.button(
+                                "history-files-next",
+                                fm_settings::localization::tr("下一页"),
+                                HistoryAction::FilesPage(true),
+                                page + 1 < pages,
+                                &t,
+                                cx,
+                            )),
+                    );
+                for (index, file) in files.into_iter().skip(page * 16).take(16).enumerate() {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(t.gap))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .child(file.path.to_string_lossy().into_owned()),
+                            )
+                            .child(self.button(
+                                ("history-file-open", index),
+                                fm_settings::localization::tr("打开"),
+                                HistoryAction::Open(file.clone()),
+                                true,
+                                &t,
+                                cx,
+                            ))
+                            .child(self.button(
+                                ("history-file-locate", index),
+                                fm_settings::localization::tr("定位"),
+                                HistoryAction::Locate(file.clone()),
+                                true,
+                                &t,
+                                cx,
+                            )),
+                    );
+                }
+            }
+        } else {
+            content = content.child(div().text_color(rgb(t.muted)).child(fm_settings::localization::tr("暂无操作记录")));
+        }
+        for (index, journal) in self.journals.iter().enumerate() {
+            let ready = journal.review.status == RecoveryStatus::Ready;
+            let mut card=div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.gap * 0.5))
+                    .p(px(t.gap))
+                    .rounded(px(crate::ui_style::Metrics::new(&t).card_radius))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .child(
+                        div()
+                            .text_color(rgb(if ready { t.muted } else { t.danger }))
+                            .child(if ready {
+                                fm_settings::localization::tr("日志已确认，可显式载入；载入不执行文件操作")
+                            } else {
+                                fm_settings::localization::tr("日志需要检查；恢复已禁用，文件与回收副本保留")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_ellipsis()
+                            .child(journal.path.to_string_lossy().into_owned()),
+                    )
+                    .child(self.button(
+                        ("history-review", index),
+                        fm_settings::localization::tr("核对日志"),
+                        HistoryAction::ReviewJournal(journal.path.clone()),
+                        true,
+                        &t,
+                        cx,
+                    ))
+                    .child(self.button(
+                        ("history-resume", index),
+                        fm_settings::localization::tr("载入已确认日志"),
+                        HistoryAction::ResumeJournal(journal.path.clone()),
+                        ready && !self.busy,
+                        &t,
+                        cx,
+                    ));
+            if featured.is_none_or(|(featured,_)|featured!=index) {
+                if let Some(snapshot)=&journal.review.snapshot {card=card.child(self.recovery_info(index+1,snapshot,4,&t,cx));}
+                card=card.child(self.row_action(9_710_000+index as u64,"打开日志目录",HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
+            }
+            content=content.child(card);
+        }
+        div()
+            .id("operation-history")
+            .key_context("OperationHistory")
+            .track_focus(&self.focus)
+            .tab_group()
+            .w_full()
+            .flex_none()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(t.gap))
+            .p(px(t.gap))
+            .bg(crate::ui_style::surface(&t, t.panel))
+            .text_color(rgb(t.text))
+            .font(face)
+            .text_size(px(crate::ui_style::Typography::BODY))
+            .on_action(cx.listener(|s, _: &UndoHistory, _, cx| s.dispatch(HistoryAction::Undo, cx)))
+            .on_action(cx.listener(|s, _: &RedoHistory, _, cx| s.dispatch(HistoryAction::Redo, cx)))
+            .on_action(
+                cx.listener(|s, _: &CancelHistory, _, cx| s.dispatch(HistoryAction::Cancel, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(t.gap))
+                    .child(div().flex_1().child(fm_settings::localization::tr("操作历史")))
+                    .when(self.busy,|d|d.child(self.button(
+                        "history-cancel",
+                        fm_settings::localization::tr("取消"),
+                        HistoryAction::Cancel,
+                        self.busy,
+                        &t,
+                        cx,
+                    ))),
+            )
+            .when_some(self.progress.clone(), |d, p| {
+                d.child(div().text_color(rgb(t.muted)).child(format!(
+                    "{} · {} / {} B",
+                    p.phase, p.completed_bytes, p.total_bytes
+                )))
+            })
+            .child(
+                div()
+                    .text_color(rgb(t.muted))
+                    .text_size(px(t.details_font_size))
+                    .child(
+                        fm_settings::localization::tr("按顺序撤销或重做。身份、内容或目标变化时拒绝操作；活动历史最多 32 笔，已归档记录只供核对，不删除保留对象。"),
+                    ),
+            )
+            .child(content).into_any_element()
+    }
+}

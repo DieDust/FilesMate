@@ -1,0 +1,382 @@
+//! Private helper-only Win32 extraction. No actual user path is accepted.
+use super::model::{IconKey, Pixels, recover_alpha};
+use std::{ffi::c_void, io, mem::size_of, ptr};
+type Handle = *mut c_void;
+
+#[repr(C)]
+struct FileInfo {
+    icon: Handle,
+    index: i32,
+    attributes: u32,
+    display: [u16; 260],
+    kind: [u16; 80],
+}
+#[repr(C)]
+struct BitmapHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bits: u16,
+    compression: u32,
+    image_size: u32,
+    x_pixels: i32,
+    y_pixels: i32,
+    used: u32,
+    important: u32,
+}
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapHeader,
+    colors: [u32; 1],
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetFileInfoW(path: *const u16, attributes: u32, info: *mut FileInfo, bytes: u32, flags: u32) -> usize;
+    fn SHGetImageList(kind: i32, iid: *const windows_core::GUID, list: *mut Handle) -> i32;
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn DrawIconEx(
+        dc: Handle,
+        x: i32,
+        y: i32,
+        icon: Handle,
+        width: i32,
+        height: i32,
+        step: u32,
+        brush: Handle,
+        flags: u32,
+    ) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
+}
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateCompatibleDC(dc: Handle) -> Handle;
+    fn CreateDIBSection(
+        dc: Handle,
+        info: *const BitmapInfo,
+        usage: u32,
+        bits: *mut Handle,
+        section: Handle,
+        offset: u32,
+    ) -> Handle;
+    fn SelectObject(dc: Handle, object: Handle) -> Handle;
+    fn DeleteObject(object: Handle) -> i32;
+    fn DeleteDC(dc: Handle) -> i32;
+    fn GdiFlush() -> i32;
+}
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoInitializeEx(reserved: Handle, flags: u32) -> i32;
+    fn CoUninitialize();
+}
+
+struct Icon(Handle);
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyIcon(self.0);
+        }
+    }
+}
+// IImageList is used only in this disposable helper apartment. The existing
+// broker, cancellation, frame protocol and cache budgets remain unchanged.
+#[repr(C)]
+struct ImageListVTable {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(Handle) -> u32,
+    before_get_icon: [usize; 7],
+    get_icon: unsafe extern "system" fn(Handle, i32, u32, *mut Handle) -> i32,
+    before_get_size: [usize; 5],
+    get_icon_size: unsafe extern "system" fn(Handle, *mut i32, *mut i32) -> i32,
+}
+struct ImageList(Handle);
+impl ImageList {
+    fn table(&self) -> &ImageListVTable { unsafe { &**(self.0 as *const *const ImageListVTable) } }
+}
+impl Drop for ImageList {
+    fn drop(&mut self) { unsafe { (self.table().release)(self.0); } }
+}
+fn system_list_icon(index: i32, requested: u16) -> Option<(Icon, u16)> {
+    const IID: windows_core::GUID = windows_core::GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+    // Extra-large is normally 48 px; jumbo supplies native 256 px artwork.
+    // Never enlarge the ordinary SHGetFileInfo icon when a larger list is available.
+    let choices: &[i32] = if requested <= 48 { &[2, 4] } else { &[4] };
+    for &kind in choices {
+        let mut pointer = ptr::null_mut();
+        if unsafe { SHGetImageList(kind, &IID, &mut pointer) } < 0 || pointer.is_null() { continue; }
+        let list = ImageList(pointer);
+        let (mut width, mut height) = (0, 0);
+        if unsafe { (list.table().get_icon_size)(list.0, &mut width, &mut height) } < 0
+            || width < requested as i32 || height < requested as i32 { continue; }
+        let mut icon = ptr::null_mut();
+        let result = unsafe { (list.table().get_icon)(list.0, index, 1, &mut icon) };
+        if !icon.is_null() {
+            let icon = Icon(icon);
+            if result >= 0 { return Some((icon, width.min(height).min(u16::MAX as i32) as u16)); }
+        }
+    }
+    None
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+struct Surface {
+    dc: Handle,
+    bitmap: Handle,
+    previous: Handle,
+    bits: Handle,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+impl Surface {
+    fn new(edge: u16) -> io::Result<Self> {
+        let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+        if dc.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let info = BitmapInfo {
+            header: BitmapHeader {
+                size: size_of::<BitmapHeader>() as u32,
+                width: edge as i32,
+                height: -(edge as i32),
+                planes: 1,
+                bits: 32,
+                compression: 0,
+                image_size: 0,
+                x_pixels: 0,
+                y_pixels: 0,
+                used: 0,
+                important: 0,
+            },
+            colors: [0],
+        };
+        let mut bits = ptr::null_mut();
+        let bitmap = unsafe { CreateDIBSection(dc, &info, 0, &mut bits, ptr::null_mut(), 0) };
+        if bitmap.is_null() || bits.is_null() {
+            unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let previous = unsafe { SelectObject(dc, bitmap) };
+        if previous.is_null() || previous as isize == -1 {
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            previous,
+            bits,
+        })
+    }
+    fn draw(&mut self, icon: &Icon, edge: u16, matte: u8) -> io::Result<Vec<u8>> {
+        let length = edge as usize * edge as usize * 4;
+        // Top-down 32-bpp DIB: each row is already DWORD aligned.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, length) };
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[matte, matte, matte, 0]);
+        }
+        if unsafe { DrawIconEx(self.dc, 0, 0, icon.0, edge as i32, edge as i32, 0, ptr::null_mut(), 3) } == 0
+            || unsafe { GdiFlush() } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.bits as *const u8, length) }.to_vec())
+    }
+}
+
+pub(super) fn extract(key: &IconKey) -> io::Result<Pixels> {
+    key.validate()?;
+    if let Some(file)=&key.file {
+        return if key.extension=="lnk" { shortcut_frame(file,key.pixels) }
+            else {
+                let _lease = open_identified_file(file)?;
+                executable_frame(&file.path,key.pixels)
+            };
+    }
+    extract_frame(key).map(|(pixels, _)| pixels)
+}
+
+fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
+    key.validate()?;
+    if unsafe { CoInitializeEx(ptr::null_mut(), 0) } < 0 {
+        return Err(io::Error::other("Icon helper COM initialization failed"));
+    }
+    let _apartment = Apartment;
+    // USEFILEATTRIBUTES consults the association for a synthetic name. No user
+    // file, shortcut target or desktop.ini is passed to Shell.
+    let synthetic = if key.directory {
+        "fm-folder".into()
+    } else if key.extension.is_empty() {
+        "fm-file".into()
+    } else {
+        format!("fm-file.{}", key.extension)
+    };
+    let wide: Vec<u16> = synthetic.encode_utf16().chain([0]).collect();
+    let mut info: FileInfo = unsafe { std::mem::zeroed() };
+    let flags = 0x100 | 0x4000 | 0x10 | if key.pixels <= 20 { 1 } else { 0 }; // ICON | SYSICONINDEX | USEFILEATTRIBUTES | SMALLICON
+    if unsafe {
+        SHGetFileInfoW(
+            wide.as_ptr(),
+            if key.directory { 0x10 } else { 0x80 },
+            &mut info,
+            size_of::<FileInfo>() as u32,
+            flags,
+        )
+    } == 0
+        || info.icon.is_null()
+    {
+        return Err(io::Error::other("System association icon unavailable"));
+    }
+    let fallback = Icon(info.icon);
+    let (icon, native_edge) = if key.pixels > 32 {
+        system_list_icon(info.index, key.pixels).unwrap_or((fallback, 32))
+    } else { (fallback, if key.pixels <= 20 { 16 } else { 32 }) };
+    let mut surface = Surface::new(key.pixels)?;
+    let black = surface.draw(&icon, key.pixels, 0)?;
+    let white = surface.draw(&icon, key.pixels, 255)?;
+    Ok((Pixels {
+        edge: key.pixels,
+        bgra: recover_alpha(&black, &white)?,
+    }, native_edge))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_large_folder_uses_real_jumbo_source_with_transparent_edges() {
+        for edge in [64, 128, 192] {
+            let key = IconKey::for_name("", true, f32::from(edge), 1.);
+            let (pixels, native) = extract_frame(&key).unwrap();
+            assert!(native >= edge, "{native}px source was enlarged to {edge}px");
+            assert_eq!(pixels.bgra.len(), edge as usize * edge as usize * 4);
+            assert!(pixels.bgra.chunks_exact(4).any(|p| p[3] == 0));
+            assert!(pixels.bgra.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(pixels.bgra.chunks_exact(4).filter(|p| p[3] == 0).all(|p| p[..3] == [0, 0, 0]));
+            println!("generic folder native={native}px rendered={edge}px; alpha transparent and opaque pixels preserved");
+        }
+    }
+}
+
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(path:*const u16,file:*mut std::ffi::c_void,flags:u32)->*mut std::ffi::c_void;
+    fn FreeLibrary(module:*mut std::ffi::c_void)->i32;
+    fn GetDriveTypeW(root:*const u16)->u32;
+    fn EnumResourceNamesW(module:*mut std::ffi::c_void,kind:*const u16,
+        callback:Option<unsafe extern "system" fn(*mut std::ffi::c_void,*const u16,*const u16,isize)->i32>,
+        parameter:isize)->i32;
+}
+#[link(name="user32")]
+unsafe extern "system" {
+    fn LoadImageW(module:*mut std::ffi::c_void,name:*const u16,kind:u32,width:i32,height:i32,flags:u32)
+        ->*mut std::ffi::c_void;
+}
+
+fn open_regular_file(path: &std::path::Path) -> io::Result<(std::fs::File,std::fs::Metadata)> {
+    use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+    for path in path.ancestors() {
+        if std::fs::symlink_metadata(path)?.file_attributes() & (0x400|0x1000|0x40000|0x400000)!=0 {
+            return Err(io::Error::other("Icon source is not a regular local path"));
+        }
+    }
+    let file=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(path)?;
+    let metadata=file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & (0x400|0x1000|0x40000|0x400000)!=0 {
+        return Err(io::Error::other("Icon source is not a regular local file"));
+    }
+    Ok((file,metadata))
+}
+
+fn open_identified_file(request: &super::model::IconFile) -> io::Result<std::fs::File> {
+    let (file,metadata)=open_regular_file(&request.path)?;
+    let modified=metadata.modified()?.duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_millis() as u64;
+    if crate::identity(&file)?!=request.id || request.stamp.is_some_and(|stamp|stamp!=(metadata.len(),modified)) {
+        return Err(io::Error::other("File changed before icon lookup"));
+    }
+    Ok(file)
+}
+
+fn fixed_path(path: &std::path::Path) -> bool {
+    use std::path::{Component,Prefix};
+    let mut parts=path.components();
+    let Some(Component::Prefix(prefix))=parts.next() else {return false;};
+    let Prefix::Disk(letter)=prefix.kind() else {return false;};
+    if parts.next()!=Some(Component::RootDir) || !parts.all(|part|
+        matches!(part,Component::Normal(text) if text.to_str().is_some_and(|text|
+            !text.chars().any(|c| c.is_control() || c==':')))) {
+        return false;
+    }
+    let root=[u16::from(letter),58,92,0];
+    unsafe { GetDriveTypeW(root.as_ptr())==3 }
+}
+
+fn shortcut_frame(shortcut: &super::model::IconFile,edge:u16) -> io::Result<Pixels> {
+    use std::io::Read;
+    use super::model::MAX_REQUEST;
+    if !fixed_path(&shortcut.path) || !crate::program_catalog::application_shortcut_path(&shortcut.path) {
+        return Err(io::Error::other("Shortcut is outside local application locations"));
+    }
+    let link=open_identified_file(shortcut)?;
+    let mut bytes=Vec::new();
+    (&link).take(MAX_REQUEST as u64+1).read_to_end(&mut bytes)?;
+    let target=crate::program_catalog::icon_target(&bytes).filter(|path|fixed_path(path))
+        .ok_or_else(||io::Error::other("Shortcut has no supported local executable target"))?;
+    let (_lease,_metadata)=open_regular_file(&target)?;
+    executable_frame(&target,edge)
+}
+
+fn executable_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
+    use std::os::windows::ffi::OsStrExt;
+    struct Module(*mut std::ffi::c_void);
+    impl Drop for Module {
+        fn drop(&mut self) {unsafe{FreeLibrary(self.0);}}
+    }
+    struct Selection {edge:i32,icon:*mut std::ffi::c_void}
+    unsafe extern "system" fn load_first(module:*mut std::ffi::c_void,_:*const u16,
+        resource:*const u16,value:isize)->i32 {
+        let selection=unsafe{&mut(*(value as *mut Selection))};
+        selection.icon=unsafe{LoadImageW(module,resource,1,selection.edge,selection.edge,0)};
+        i32::from(selection.icon.is_null())
+    }
+    let path:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+    // Data-file and image-resource mappings never run the target's entry point.
+    let module=unsafe{LoadLibraryExW(path.as_ptr(),ptr::null_mut(),0x40|0x20)};
+    if module.is_null(){return Err(io::Error::last_os_error());}
+    let module=Module(module);
+    let mut selection=Selection{edge:i32::from(edge),icon:ptr::null_mut()};
+    unsafe{EnumResourceNamesW(module.0,14usize as *const u16,Some(load_first),&mut selection as *mut _ as isize);}
+    if selection.icon.is_null(){return Err(io::Error::other("Executable contains no usable embedded icon"));}
+    let icon=Icon(selection.icon);
+    let mut surface=Surface::new(edge)?;
+    let black=surface.draw(&icon,edge,0)?;
+    let white=surface.draw(&icon,edge,255)?;
+    let bgra=recover_alpha(&black,&white)?;
+    if !bgra.chunks_exact(4).any(|px|px[3]!=0){return Err(io::Error::other("Executable icon is transparent"));}
+    Ok(Pixels {edge,bgra})
+}

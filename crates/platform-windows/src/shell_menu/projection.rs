@@ -1,0 +1,150 @@
+//! Helper-STA-only lazy identities. Handles never cross IPC.
+use super::Item;
+use std::{collections::{BTreeMap,BTreeSet}, ops::Range};
+pub const MAX_DEPTH:usize=16;
+pub const MAX_NODES:usize=4096;
+pub const MAX_ROWS:usize=128;
+pub trait Driver{
+ fn read(&self,menu:usize,position:u32)->Result<(Item,usize),String>;
+ fn count(&self,menu:usize)->Result<usize,String>;
+ fn init(&self,menu:usize,parent_position:u32,command_ids:Range<u32>)->Result<(),String>;
+ fn uninit(&self,menu:usize);
+}
+#[derive(Clone)]struct Node{parent:Option<u32>,menu:usize,position:u32,child:usize,item:Item,depth:usize}
+#[derive(Clone,Debug)]pub struct Branch{pub items:Vec<(u32,Item)>,pub truncated:bool}
+pub struct Projection{root:usize,nodes:BTreeMap<u32,Node>,branches:BTreeMap<u32,Branch>,initialized:Vec<usize>,next:u32,closed:bool}
+fn same(a:&Item,b:&Item)->bool{a.id==b.id&&a.label==b.label&&a.submenu==b.submenu&&a.enabled==b.enabled&&a.separator==b.separator&&a.owner_drawn==b.owner_drawn}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub offset: u32,
+    pub live_node: Option<u32>,
+}
+
+fn offset(item: &Item, first: u32, allocated: u32) -> Option<u32> {
+    item.id.checked_sub(first).filter(|offset| *offset < allocated)
+}
+
+fn owner_drawn_candidate(item: &Item, first: u32, allocated: u32) -> bool {
+    item.owner_drawn && item.enabled && !item.submenu && !item.separator
+        && item.has_owner_drawn_caption() && offset(item, first, allocated).is_some()
+}
+
+// Inspect the currently constructed tree without initializing unopened branches.
+// Ambiguous IDs (including disabled duplicates) cannot become projected commands.
+fn command_inventory(root: usize, driver: &impl Driver) -> Result<BTreeMap<u32, Option<Item>>, String> {
+    let mut pending = vec![(root, 1)];
+    let mut visited = BTreeSet::new();
+    let mut seen_rows = 0;
+    let mut commands = BTreeMap::new();
+    while let Some((menu, depth)) = pending.pop() {
+        if depth > MAX_DEPTH || !visited.insert(menu) {
+            return Err("Native submenu graph is ambiguous".into());
+        }
+        let count = driver.count(menu)?;
+        if count > MAX_NODES - seen_rows {
+            return Err("Native menu exceeds the identity check budget".into());
+        }
+        seen_rows += count;
+        for position in 0..count {
+            let (item, child) = driver.read(menu, position as u32)?;
+            if child != 0 {
+                pending.push((child, depth + 1));
+            } else if !item.separator {
+                commands.entry(item.id).and_modify(|entry| *entry = None).or_insert(Some(item));
+            }
+        }
+    }
+    Ok(commands)
+}
+
+fn matches_unique_command(commands: &BTreeMap<u32, Option<Item>>, item: &Item) -> bool {
+    commands.get(&item.id).and_then(Option::as_ref).is_some_and(|current| same(item, current))
+}
+
+pub fn admit_owner_drawn_text<'a>(
+    root: usize,
+    items: impl IntoIterator<Item = &'a mut Item>,
+    first: u32,
+    allocated: u32,
+    driver: &impl Driver,
+) {
+    let mut candidates = Vec::new();
+    for item in items {
+        item.owner_drawn_text = false;
+        if owner_drawn_candidate(item, first, allocated) {
+            candidates.push(item);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    if let Ok(commands) = command_inventory(root, driver) {
+        for item in candidates {
+            item.owner_drawn_text = matches_unique_command(&commands, item);
+        }
+    }
+}
+impl Projection{
+ pub fn new(root:usize,items:&[Item],d:&impl Driver)->Result<Self,String>{
+  if items.len()>MAX_ROWS{return Err("Root row budget exceeded".into());}
+  let mut s=Self{root,nodes:BTreeMap::new(),branches:BTreeMap::new(),initialized:Vec::new(),next:MAX_ROWS as u32,closed:false};
+  for(i,expected)in items.iter().enumerate(){let(mut item,child)=d.read(root,i as u32)?;if !same(expected,&item){return Err("Root changed during capture".into());}
+    item.owner_drawn_text = expected.owner_drawn_text;
+   s.nodes.insert(i as u32,Node{parent:None,menu:root,position:i as u32,child,item,depth:1});}
+  Ok(s)
+ }
+ fn current(&self,id:u32,d:&impl Driver)->Result<Node,String>{
+  if self.closed{return Err("Projection closed".into());}let n=self.nodes.get(&id).ok_or("Unknown projected entry")?.clone();
+  let mut cursor=Some(id);let mut visited=BTreeSet::new();
+  while let Some(key)=cursor{if !visited.insert(key)||visited.len()>MAX_DEPTH{return Err("Invalid ancestry".into());}
+   let n=self.nodes.get(&key).ok_or("Missing projected parent")?;let(item,child)=d.read(n.menu,n.position)?;
+   if !same(&n.item,&item)||child!=n.child||!item.enabled||item.separator{return Err("Menu changed or unavailable".into());}cursor=n.parent;}
+  Ok(n)
+ }
+ pub fn expand(&mut self,id:u32,first:u32,allocated:u32,d:&impl Driver)->Result<Branch,String>{
+  let n=self.current(id,d)?;if !n.item.submenu||n.child==0{return Err("Not a submenu".into());}
+  if let Some(b)=self.branches.get(&id){return Ok(b.clone());}
+  if n.depth>=MAX_DEPTH||self.nodes.len()>=MAX_NODES{return Err("Projection budget reached; use complete Windows menu".into());}
+  if self.initialized.contains(&n.child)||self.nodes.values().any(|p|p.menu==n.child){return Err("Cyclic or aliased submenu; use complete Windows menu".into());}
+  if let Err(e)=d.init(n.child,n.position,first..first+allocated){d.uninit(n.child);return Err(e);}
+  let captured=(||{self.current(id,d)?;let total=d.count(n.child)?;let take=total.min(MAX_ROWS).min(MAX_NODES-self.nodes.len());let mut rows=Vec::with_capacity(take);let mut text_bytes=0usize;
+   for position in 0..take{let(item,child)=d.read(n.child,position as u32)?;text_bytes+=item.label.len();if item.label.len()>8192||text_bytes>128*1024{break;}let key=self.next.checked_add(position as u32).ok_or("IDs exhausted")?;
+    rows.push((key,Node{parent:Some(id),menu:n.child,position:position as u32,child,item,depth:n.depth+1}));}
+   self.current(id,d)?;Ok::<_,String>((total,rows))})();
+  let(total,mut rows)=match captured{Ok(v)=>v,Err(e)=>{d.uninit(n.child);return Err(e)}};
+  admit_owner_drawn_text(self.root, rows.iter_mut().map(|(_, node)| &mut node.item), first, allocated, d);
+  let branch=Branch{truncated:total>rows.len(),items:rows.iter().map(|(i,n)|(*i,n.item.clone())).collect()};
+  self.next+=rows.len()as u32;self.nodes.extend(rows);self.initialized.push(n.child);self.branches.insert(id,branch.clone());Ok(branch)
+ }
+ pub fn select(&self, id: u32, allocated: u32, first: u32, driver: &impl Driver) -> Result<Selection, String> {
+    let node = self.current(id, driver)?;
+    if node.item.submenu || node.item.label.trim().is_empty() {
+        return Err("Entry requires complete Windows menu".into());
+    }
+    let offset = offset(&node.item, first, allocated).ok_or("Command outside allocation")?;
+    let live_node = if node.item.owner_drawn {
+        if !node.item.owner_drawn_text || !owner_drawn_candidate(&node.item, first, allocated)
+            || !matches_unique_command(&command_inventory(self.root, driver)?, &node.item)
+        {
+            return Err("Entry requires complete Windows menu".into());
+        }
+        self.current(id, driver)?;
+        Some(id)
+    } else {
+        None
+    };
+    Ok(Selection { offset, live_node })
+ }
+
+ pub fn revalidate_live_selection(
+    &self, node: u32, offset: u32, allocated: u32, first: u32, driver: &impl Driver,
+ ) -> Result<(), String> {
+    let selection = self.select(node, allocated, first, driver)?;
+    if selection.live_node != Some(node) || selection.offset != offset {
+        return Err("The selected owner-drawn command changed".into());
+    }
+    Ok(())
+ }
+ pub fn close(&mut self,d:&impl Driver){if self.closed{return;}self.closed=true;for h in self.initialized.drain(..).rev(){d.uninit(h);}self.nodes.clear();self.branches.clear();}
+}

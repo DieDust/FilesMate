@@ -1,0 +1,660 @@
+//! Inspector-owned single-page PDF reading and admitted static preview payloads.
+//! The ordinary Session, selected-file controller and shared retention budget own
+//! request admission. View geometry is logical DIP; pdf::Painting applies DPI once.
+use crate::*;
+use fm_application::preview_model::{self as model, pdf, pdf_reader as reader};
+use preview_window::{pdf_reader as reader_ui, pdf_reader_host as reader_host};
+
+pub(crate) struct State {
+    pub(super) office:Option<Entity<crate::office_native::NativeOffice>>,
+    pub(super) office_summary: bool,
+    pub(super) image: super::inspector_image::State,
+    pub(super) animation:super::inspector_animation::State,
+    pub(super) folder_size: crate::folder_size_preview::State,
+    pub catalog: Option<fm_application::PreviewCatalog>,
+    pub pdf: pdf::State,
+    pub size: Option<pdf::Size>,
+    pub painting: Option<pdf::Painting>,
+    pub viewport: Option<pdf::Viewport>,
+    pub scroll: ScrollHandle,
+    pub pending: Option<(Ticket, pdf::RenderKey)>,
+    pub decoded: Option<(u32, pdf::Rotation, u32)>,
+    attempted: Option<(u32, pdf::Rotation, u32)>,
+    request_edge: u32,
+    pub loading: bool,
+    pub admitted: bool,
+    pub input_error: Option<UiText>,
+    pub read_error: Option<UiText>,
+    retention: Option<preview_window::retention::CardRetention>,
+    owner: Option<super::selected_file::Shared>,
+    resize_task: Option<Task<()>>,
+    resize_key: Option<pdf::RenderKey>,
+    pub reader: reader_host::Controller,
+    pub text: preview_window::pdf_text_host::Controller,
+    query:Option<Entity<input::Input>>,
+    text_focus:Option<FocusHandle>,
+    base_bytes: usize,
+    epoch: u64,
+    more_pending: bool,
+    more_anchor: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
+}
+impl Default for State {
+    fn default() -> Self {
+        let mut pdf=pdf::State::default();pdf.apply(pdf::Action::FitWidth);
+        Self { office:None, office_summary:false, image: Default::default(),animation:Default::default(), folder_size: Default::default(), catalog: None, pdf, size: None, painting: None, viewport: None,
+            scroll: ScrollHandle::new(), pending: None, decoded: None, attempted: None, request_edge: 1400, loading: false,
+            admitted: false, input_error: None, read_error: None,
+            retention: None, owner: None, resize_task: None, resize_key: None,
+            reader: reader_host::Controller::new(crate::next()),text:preview_window::pdf_text_host::Controller::new(crate::next()),query:None,text_focus:None, base_bytes: 0, epoch: crate::next(), more_pending: false,
+            more_anchor: std::rc::Rc::new(std::cell::Cell::new(point(px(0.),px(0.)))) }
+    }
+}
+impl State {
+    fn query_bytes(&self,cx:&App)->usize{self.query.as_ref().map_or(0,|q|q.read(cx).buffer.text.capacity())}
+    fn keep_error(&mut self, error: UiText) {
+        let bytes = self.retention.as_ref().map_or(0, |retention| retention.bytes())
+            .saturating_add(preview_window::retention::text_bytes(&error));
+        self.read_error = Some(if self.retention.as_mut().is_some_and(|retention| retention.retain(false, bytes)) {
+            error
+        } else { UiText::message("preview.retention_budget") });
+    }
+}
+
+pub(crate) fn suspend(tab: &mut Tab, cx: &mut App) {
+    if let (Some(owner), Some(ticket)) = (&tab.inspector_pdf.owner, tab.panes.inspector_request.ticket()) {
+        owner.borrow_mut().suspend(ticket);
+    }
+    if tab.panes.inspector_request.invalidate() { tab.session.cancel(Lane::Preview); }
+    let state = &mut tab.inspector_pdf;
+    crate::office_native::NativeOffice::clear(&mut state.office,cx);
+    state.image.clear(cx);
+    state.animation.clear();
+    state.catalog = None;
+    state.folder_size.clear();
+    state.pending = None; state.resize_task = None; state.resize_key = None;
+    state.loading = false; state.decoded = None; state.attempted = None; state.admitted = false;
+    state.read_error = None; state.input_error = None;
+    state.reader.reset(|_| true, cx);
+    state.text.reset(cx);
+    state.base_bytes = 0; state.more_pending = false;
+    state.retention = None; state.owner = None;
+    tab.preview.clear();
+    crate::preview_images::replace(&mut tab.image, None, cx);
+}
+fn reset_document(tab: &mut Tab, cx: &mut Context<Browser>) {
+    suspend(tab, cx);
+    let viewport = tab.inspector_pdf.viewport;
+    tab.inspector_pdf = State::default();
+    tab.inspector_pdf.viewport = viewport;
+}
+fn update_geometry(tab: &mut Tab, preserve: bool) {
+    let state = &mut tab.inspector_pdf;
+    let (Some(page), Some(viewport)) = (state.reader.reader.page_size(state.pdf.page()).or(state.size), state.viewport) else { return; };
+    let old = state.painting;
+    let offset = state.scroll.offset();
+    state.painting = state.pdf.painting(page, viewport);
+    if preserve {
+        if let (Some(old), Some(new)) = (old, state.painting) {
+            let position = new.preserve_center(&old, pdf::Point::new(-f32::from(offset.x), -f32::from(offset.y)));
+            state.scroll.set_offset(point(px(-position.x), px(-position.y)));
+        }
+    }
+}
+fn needs_resolution(state: &State) -> bool {
+    let Some(painting) = state.painting else { return false; };
+    !state.decoded.is_some_and(|(page, rotation, edge)| page == state.pdf.page()
+        && rotation == state.pdf.rotation() && edge >= painting.render_edge)
+        && !state.attempted.is_some_and(|(page, rotation, edge)| page == state.pdf.page()
+            && rotation == state.pdf.rotation() && edge >= painting.render_edge)
+}
+fn sync_input(input: &Entity<input::Input>, page: u32, cx: &mut Context<Browser>) {
+    let text = page.max(1).to_string();
+    input.update(cx, |input, cx| {
+        let end = text.len(); input.buffer = TextBuffer { text, selection: end..end, anchor: end, ..Default::default() };
+        cx.notify();
+    });
+}
+fn live(s: &Browser) -> bool {
+    let tab = &s.tabs[s.active];
+    super::shared_inspector::show(s) && tab.preview_mode == preview_window::PaneMode::Preview
+        && !tab.sleeping && !tab.unavailable && tab.navigation_frame.is_none()
+}
+
+/// One request for the accepted entry/version. Explicit page/rotation actions
+/// call this immediately; resize detail upgrades use the stable 120 ms debounce.
+pub(crate) fn request(s: &mut Browser, entry: Entry, cx: &mut Context<Browser>) {
+    let tab = &mut s.tabs[s.active];
+    let same = tab.panes.inspector_request.same_entry(&entry);
+    let owner_changed = tab.inspector_pdf.owner.as_ref()
+        .is_some_and(|owner| !std::rc::Rc::ptr_eq(owner, &s.selected_file));
+    if !same || owner_changed {
+        reset_document(tab, cx);
+        sync_input(&s.inspector_pdf_page, 1, cx);
+    }
+    if let Some(old) = tab.panes.inspector_request.ticket() { s.selected_file.borrow_mut().suspend(old); }
+    tab.session.cancel(Lane::Preview);
+    if tab.inspector_pdf.retention.is_none() {
+        tab.inspector_pdf.owner = Some(s.selected_file.clone());
+        tab.inspector_pdf.retention = Some(preview_window::native_retention(&s.selected_file, tab.session.id));
+    }
+    let state = &mut tab.inspector_pdf;
+    state.resize_task = None; state.resize_key = None; state.read_error = None;
+    state.reader.cancel();
+    state.text.bind(&entry.file,state.epoch,cx);
+    let base=state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.text.retention_bytes()); let retention=&mut state.retention;
+    state.reader.bind(&entry.file,1,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
+    let (ticket, cancel) = tab.session.begin(Lane::Preview);
+    tab.panes.inspector_request.begin(entry.clone(), ticket);
+    if !s.selected_file.borrow_mut().begin(ticket, cancel.clone(), model::DataLane::Preview) {
+        tab.panes.inspector_request.complete(ticket, tab.primary.as_ref().map(|(_, f)| f), true);
+        tab.session.cancel(Lane::Preview);
+        state.loading = false;
+        tab.preview = UiText::message("preview.retention_budget");
+        return;
+    }
+    state.loading = true;
+    state.pending = state.painting.map(|painting| (ticket, state.pdf.render_key(&painting)));
+    let options = fm_application::PdfPreviewOptions {
+        edge: state.painting.map_or(1400, |painting| painting.render_edge),
+        rotation: state.pdf.rotation().degrees(),
+    };
+    state.request_edge = options.edge;
+    record(serde_json::json!({"event":"inspector_preview_request","ticket":ticket,"page":state.pdf.page(),"edge":options.edge,"rotation":options.rotation,"file":entry.file}));
+    if tab.image.is_none() { tab.preview = UiText::message("正在加载预览…"); }
+    if let Err(error) = s.runtime.preview_at_with_options(entry.file, ticket, cancel, state.pdf.page(), options) {
+        s.selected_file.borrow_mut().suspend(ticket);
+        tab.panes.inspector_request.complete(ticket, tab.primary.as_ref().map(|(_, f)| f), true);
+        state.pending = None; state.loading = false;
+        if state.size.is_some() {
+            state.keep_error(error.into());
+        } else {
+            let text: UiText = error.into();
+            let bytes = preview_window::retention::text_bytes(&text)
+                .saturating_add(tab.panes.inspector_request.entry.as_ref().map_or(0, |entry|
+                    entry.file.path.as_os_str().len().saturating_mul(2).saturating_add(entry.name.capacity())));
+            tab.preview = if state.retention.as_mut().is_some_and(|retention| retention.retain(false, bytes)) {
+                text
+            } else { UiText::message("preview.retention_budget") };
+        }
+    }
+}
+
+fn schedule_resolution(s: &mut Browser, cx: &mut Context<Browser>) {
+    if !live(s) { return; }
+    let tab = &mut s.tabs[s.active];
+    let state = &mut tab.inspector_pdf;
+    if state.reader.reader.pages()>0 { return; }
+    if state.size.is_none() || state.read_error.is_some() || !needs_resolution(state) { return; }
+    let key = state.pdf.render_key(&state.painting.unwrap());
+    if state.pending.is_some_and(|(_, pending)| pending == key) || state.resize_key == Some(key) { return; }
+    if let Some(ticket) = tab.panes.inspector_request.ticket() {
+        s.selected_file.borrow_mut().suspend(ticket);
+        tab.session.cancel(Lane::Preview);
+        tab.panes.inspector_request.invalidate();
+    }
+    state.pending = None; state.loading = true; state.resize_key = Some(key);
+    let session = tab.session.id;
+    state.resize_task = Some(cx.spawn(async move |owner, cx| {
+        Timer::after(Duration::from_millis(120)).await;
+        let _ = owner.update(cx, |s, cx| {
+            if !live(s) || s.tabs[s.active].session.id != session { return; }
+            let tab = &mut s.tabs[s.active];
+            if tab.inspector_pdf.resize_key != Some(key) { return; }
+            tab.inspector_pdf.resize_key = None; tab.inspector_pdf.resize_task = None;
+            if let Some(entry) = tab.panes.inspector_entry.clone() { request(s, entry, cx); }
+            cx.notify();
+        });
+    }));
+}
+pub(crate) fn waiting_geometry(tab: &Tab) -> bool { tab.inspector_pdf.resize_key.is_some() }
+pub(crate) fn owner_matches(tab: &Tab, selected: &super::selected_file::Shared) -> bool {
+    tab.inspector_pdf.owner.as_ref().is_some_and(|owner| std::rc::Rc::ptr_eq(owner, selected))
+}
+pub(crate) fn measured(s: &mut Browser, session: u64, viewport: pdf::Viewport, cx: &mut Context<Browser>) {
+    if s.tabs[s.active].session.id != session { return; }
+    let tab = &mut s.tabs[s.active];
+    if tab.inspector_pdf.viewport == Some(viewport) { return; }
+    tab.inspector_pdf.viewport = Some(viewport);
+    update_geometry(tab, true);
+    schedule_resolution(s, cx);
+    cx.notify();
+}
+
+/// This function is the sole host path from decoded bytes to a painted image.
+/// Both request/session admission and selected-file model admission precede paint.
+pub(crate) fn result(tab: &mut Tab, selected: &super::selected_file::Shared,
+    page_input: &Entity<input::Input>, ticket: Ticket,
+    text: UiText, pixels: Option<fm_application::PreviewPixels>,
+    document: Option<std::sync::Arc<model::markdown::Document>>, pages: Option<u32>, page: u32,
+    pdf_page_size: Option<(f32, f32)>, animation:Option<fm_application::PreviewAnimation>, image_source:Option<fm_application::image_preview::Source>, catalog: Option<fm_application::PreviewCatalog>, cx: &mut Context<Browser>) -> bool {
+    if !super::shared_inspector::accepts(tab, ticket) { return false; }
+    if image_source.as_ref().is_some_and(|source|tab.panes.inspector_request.entry.as_ref().is_none_or(|e|e.file!=source.file)) {selected.borrow_mut().suspend(ticket);return true;}
+    if tab.inspector_pdf.pending.is_some_and(|(pending, key)| pending == ticket && !tab.inspector_pdf.pdf.accepts(&key)) {
+        tab.panes.inspector_request.invalidate(); tab.inspector_pdf.pending = None;
+        tab.inspector_pdf.loading = false; selected.borrow_mut().suspend(ticket);
+        return true;
+    }
+    let state = &mut tab.inspector_pdf;
+    let old_bytes=state.retention.as_ref().map_or(0,|r|r.bytes());
+    let base=preview_window::retention::text_bytes(&text)
+        .saturating_add(document.as_ref().map_or(0,|d|d.retained_bytes()))
+        .saturating_add(catalog.as_ref().map_or(0,|c|c.entries.capacity()*c.entries.first().map_or(0,|e|std::mem::size_of_val(e))
+            +c.entries.iter().map(|e|e.name.capacity()+e.kind.capacity()).sum::<usize>()
+            +c.diagnostics.capacity()*std::mem::size_of::<String>()+c.diagnostics.iter().map(String::capacity).sum::<usize>()))
+        .saturating_add(tab.panes.inspector_request.entry.as_ref().map_or(0,|e|e.file.path.as_os_str().len().saturating_mul(2).saturating_add(e.name.capacity())));
+    let is_pdf=pdf_page_size.is_some() && pages.is_some();
+    let failed_pdf=state.size.is_some() && !is_pdf && pixels.is_none();
+    let animation_bytes=animation.as_ref().map_or(0,|a|a.iter().fold(0usize,|sum,f|sum.saturating_add(f.buffer().as_raw().capacity())));
+    let cost=state.reader.surface.images.bytes().saturating_add(if is_pdf{0}else{pixels.as_ref().map_or(0,|p|p.bgra.capacity())}).saturating_add(animation_bytes);
+    if animation.as_ref().is_some_and(|a|a.len()>240||animation_bytes>20*1024*1024||a.is_empty()){selected.borrow_mut().suspend(ticket);state.pending=None;state.loading=false;state.read_error=Some(UiText::message("preview.retention_budget"));return true;}
+    if !state.retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(cost).saturating_add(state.text.retention_bytes()))) {
+        selected.borrow_mut().suspend(ticket);state.pending=None;state.loading=false;
+        state.read_error=Some(UiText::message("preview.retention_budget"));return true;
+    }
+    if !super::selected_file::result(selected,ticket,&text,document,pixels.as_ref().map(|p|(p.width,p.height)),pages,page) {
+        if let Some(r)=&mut state.retention {let _=r.retain(false,old_bytes);}
+        selected.borrow_mut().suspend(ticket);state.pending=None;state.loading=false;
+        state.read_error=Some(UiText::message("当前选择已不可用"));return true;
+    }
+    state.pending=None;state.loading=false;
+    if failed_pdf {
+        if let Some(r)=&mut state.retention {let _=r.retain(false,old_bytes);}
+        let error_bytes=preview_window::retention::text_bytes(&text);
+        state.keep_error(text);state.base_bytes=state.base_bytes.saturating_add(error_bytes);return true;
+    }
+    state.base_bytes=base;
+    state.catalog=catalog.filter(|c|c.archive);
+    state.admitted=true;state.read_error=None;
+    if let (Some((width,height)),Some(pages),Some(pixels))=(pdf_page_size,pages,pixels.as_ref()) {
+        let previous=state.pdf.page_number();state.pdf.set_pages(pages);state.pdf.apply(pdf::Action::Jump(page.saturating_add(1)));
+        if previous!=state.pdf.page_number(){sync_input(page_input,state.pdf.page_number(),cx);}
+        state.size=Some(pdf::Size::new(width,height));
+        state.decoded=Some((page,state.pdf.rotation(),pixels.width.max(pixels.height)));
+        state.attempted=Some((page,state.pdf.rotation(),state.request_edge));
+    }
+    tab.preview=text;
+    if is_pdf {
+        crate::preview_images::replace(&mut tab.image,None,cx);
+        if let Some(pixels)=pixels {
+            let key=reader::Key{page,rotation:state.pdf.rotation().degrees(),edge:state.request_edge,kind:reader::Kind::Full};
+            let retention=&mut state.retention;
+            let base=base.saturating_add(state.text.retention_bytes());
+            let accepted=state.reader.admit_foreground(key,pixels,pages.unwrap_or(0),page,pdf_page_size,
+                |bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
+            if !accepted.accepted {state.decoded=None;state.read_error=Some(UiText::message("preview.retention_budget"));}
+        }
+    } else {
+        let playback=animation.as_ref().filter(|a|a.len()>1).map(|a|preview_window::animation_playback::Playback::with_plays(a.iter().map(|f|{let(n,d)=f.delay().numer_denom_ms();if d==0{100}else{((u64::from(n)+u64::from(d)/2)/u64::from(d)).max(1)}}),a.1));
+        super::inspector_animation::bind(tab,playback);
+        crate::preview_images::replace(&mut tab.image,animation.map(|a|std::sync::Arc::new(RenderImage::new(a.0))).or_else(||pixels.map(preview_window::render_image)),cx);
+        if let Some(media)=&tab.media {media.update(cx,|media,cx|media.poster(tab.image.clone(),cx));}
+    }
+    super::inspector_image::bind(tab,image_source,ticket,cost,cx);
+    super::inspector_folder::bind(tab,ticket,cx);
+    update_geometry(tab, true);
+    true
+}
+
+pub(crate) fn action(s: &mut Browser, action: pdf::Action, cx: &mut Context<Browser>) {
+    if !live(s) || s.tabs[s.active].inspector_pdf.size.is_none() { return; }
+    let tab = &mut s.tabs[s.active];
+    update_geometry(tab, true);
+    let old_page = tab.inspector_pdf.pdf.page();
+    let old_rotation = tab.inspector_pdf.pdf.rotation();
+    if !tab.inspector_pdf.pdf.apply(action) {
+        if matches!(action,pdf::Action::Jump(_)) {let state=&mut tab.inspector_pdf;state.reader.jump(state.pdf.page(),&state.pdf);cx.notify();}
+        return;
+    }
+    tab.inspector_pdf.input_error = None;
+    let same_page=old_page==tab.inspector_pdf.pdf.page();
+    let state=&mut tab.inspector_pdf;
+    state.reader.cancel();
+    state.reader.jump(state.pdf.page(),&state.pdf);
+    state.read_error=None;
+    if !same_page {sync_input(&s.inspector_pdf_page,state.pdf.page_number(),cx);}
+    let _=old_rotation;
+    update_geometry(tab,same_page);
+    cx.notify();
+}
+pub(crate) fn submit(s: &mut Browser, cx: &mut Context<Browser>) {
+    if !live(s) || s.tabs[s.active].inspector_pdf.size.is_none() { return; }
+    let pages = s.tabs[s.active].inspector_pdf.pdf.pages();
+    let value = s.inspector_pdf_page.read(cx).buffer.text.trim().parse::<u32>().ok();
+    if let Some(value) = value.filter(|value| *value > 0 && *value <= pages) {
+        s.tabs[s.active].inspector_pdf.input_error = None;
+        if value == s.tabs[s.active].inspector_pdf.pdf.page_number()
+            && s.tabs[s.active].inspector_pdf.read_error.is_some() {
+            if let Some(entry) = s.tabs[s.active].panes.inspector_entry.clone() { request(s, entry, cx); }
+        } else { action(s, pdf::Action::Jump(value), cx); }
+        sync_input(&s.inspector_pdf_page, s.tabs[s.active].inspector_pdf.pdf.page_number(), cx);
+        cx.notify();
+    } else {
+        s.tabs[s.active].inspector_pdf.input_error = Some(UiText::format(
+            "preview.pdf.page_invalid", &[("pages", pages.to_string())]));
+        cx.notify();
+    }
+}
+
+fn button(s: &Browser, id: u64, face: impl IntoElement, label: &'static str, command: Option<pdf::Action>,
+    enabled: bool, selected: bool, frame: &semantic::Frame, cx: &mut Context<Browser>) -> AnyElement {
+    let t = s.theme.read(cx).clone();
+    let focus = s.semantic_focus(id, cx); let key_focus = focus.clone();
+    let label = fm_settings::localization::tr(label).to_owned();
+    let hint = label.clone(); let hint_theme = t.clone(); let session = s.tabs[s.active].session.id;
+    let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
+        if s.tabs[s.active].session.id != session || !enabled { return; }
+        if let Some(command) = command { action(s, command, cx); } else { submit(s, cx); }
+    });
+    let click = run.clone(); let keyboard = run.clone();
+    semantic::element(div().id(("inspector-pdf-button", id))
+        .h(px(28.)).min_w(px(28.)).px(px(5.)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded(px(crate::ui_style::CornerRadii::new(&t).control)).text_size(px(t.details_font_size)).text_color(rgb(if enabled { t.text } else { t.muted }))
+        .when(selected, |d| d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::FileSelected)))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover))))
+        .track_focus(&focus).tab_stop(enabled).child(face)
+        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())
+        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| { if !e.is_keyboard() { click(s, cx); } cx.stop_propagation(); }))
+        .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+            if key_focus.is_focused(w) && !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                keyboard(s, cx); cx.stop_propagation();
+            }
+        })), id, 1, fm_platform_windows::accessibility::Role::Button, label,
+        Some(semantic::Route::Button { key: "inspector-pdf", run }), Some(focus), frame)
+        .disabled(!enabled)
+        .when(matches!(command, Some(pdf::Action::FitPage | pdf::Action::FitWidth)), |button| button.checked(selected))
+        .into_any_element()
+}
+fn owner_live(s:&Browser,session:u64,file:&LocatedFile)->bool {
+    live(s) && s.tabs[s.active].session.id==session
+        && s.tabs[s.active].panes.inspector_request.entry.as_ref().is_some_and(|e|e.file==*file)
+        && s.tabs[s.active].panes.inspector_entry.as_ref().is_some_and(|e|e.file==*file)
+}
+fn mode(s:&mut Browser,cx:&mut Context<Browser>) {
+    let state=&mut s.tabs[s.active].inspector_pdf;
+    let mode=if state.reader.mode()==reader::Mode::Single {reader::Mode::Continuous}else{reader::Mode::Single};
+    state.reader.set_mode(mode);state.reader.jump(state.pdf.page(),&state.pdf);cx.notify();
+}
+fn thumbnails(s:&mut Browser,cx:&mut Context<Browser>){let state=&mut s.tabs[s.active].inspector_pdf;state.text.navigation.toggle_mode(preview_window::pdf_navigation::Mode::Thumbnails);state.reader.set_thumbnails(state.text.navigation.thumbnails());cx.notify();}
+fn extra(s:&Browser,id:u64,symbol:&'static str,label:&'static str,run:semantic::Command,frame:&semantic::Frame,cx:&mut Context<Browser>)->AnyElement {
+    let t=s.theme.read(cx).clone();let focus=s.semantic_focus(id,cx);let key=focus.clone();let click=run.clone();let keyboard=run.clone();
+    let anchor=s.tabs[s.active].inspector_pdf.more_anchor.clone();
+    semantic::element(div().id(("inspector-reader-control",id)).relative().h(px(28.)).min_w(px(28.)).px(px(5.)).flex_shrink_0()
+        .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control)).cursor_pointer().text_color(rgb(t.text))
+        .hover(|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::ControlHover)))
+        .track_focus(&focus).tab_stop(true).child(symbol)
+        .child(canvas(move|b,_,_|{if id==54044 {anchor.set(point(b.left(),b.bottom()));}},|_,_,_,_|{}).absolute().size_full())
+        .on_click(cx.listener(move|s,e:&ClickEvent,_,cx|{if !e.is_keyboard(){click(s,cx);}cx.stop_propagation();}))
+        .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if key.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){keyboard(s,cx);cx.stop_propagation();}})),
+        id,1,fm_platform_windows::accessibility::Role::Button,fm_settings::localization::tr(label),Some(semantic::Route::Button{key:"inspector-reader",run}),Some(focus),frame).into_any_element()
+}
+fn open_more(s:&mut Browser,w:&mut Window,cx:&mut Context<Browser>) {
+    use crate::chrome_ui::model::Item;
+    use std::{collections::BTreeMap,rc::Rc};
+    let tab=&s.tabs[s.active];let state=&tab.inspector_pdf;
+    let Some(file)=tab.panes.inspector_request.entry.as_ref().map(|e|e.file.clone())else{return;};
+    let session=tab.session.id;let anchor=state.more_anchor.get();
+    let mut menu=preview_window::pdf_controls::overflow_model(preview_window::pdf_controls::Overflow{
+        fit:vec![Item::command(54036,fm_settings::localization::tr("preview.pdf.fit_page")).selected(state.pdf.mode()==pdf::Mode::FitPage).radio(54036),
+            Item::command(54037,fm_settings::localization::tr("preview.pdf.fit_width")).selected(state.pdf.mode()==pdf::Mode::FitWidth).radio(54036)],
+        rotate:Item::command(54038,fm_settings::localization::tr("preview.pdf.rotate_clockwise")),
+        reading_mode:Some(Item::command(54042,fm_settings::localization::tr("preview.pdf.continuous")).selected(state.reader.mode()==reader::Mode::Continuous)),
+        thumbnails:Some(Item::command(54043,fm_settings::localization::tr("preview.pdf.thumbnails")).selected(state.reader.thumbnails_enabled())),jump:Some(Item::command(54033,fm_settings::localization::tr("preview.pdf.jump")))});
+    menu.items.extend([Item::separator(),
+        Item::command(54034,fm_settings::localization::tr("preview.pdf.zoom_out")).enabled(state.pdf.effective_percent()>f32::from(pdf::MIN_PERCENT)),
+        Item::command(54035,fm_settings::localization::tr("preview.pdf.zoom_in")).enabled(state.pdf.effective_percent()<f32::from(pdf::MAX_PERCENT))]);
+    let mut commands:BTreeMap<u64,semantic::Command>=BTreeMap::new();
+    for (id,command) in [(54033,None),(54034,Some(pdf::Action::ZoomOut)),(54035,Some(pdf::Action::ZoomIn)),(54036,Some(pdf::Action::FitPage)),(54037,Some(pdf::Action::FitWidth)),(54038,Some(pdf::Action::RotateClockwise)),(54042,None),(54043,None)] {
+        let file=file.clone();commands.insert(id,Rc::new(move|s,cx|{if !owner_live(s,session,&file){return;}if let Some(a)=command{action(s,a,cx);}else if id==54033{submit(s,cx);}else if id==54042{mode(s,cx);}else{thumbnails(s,cx);}}));
+    }
+    s.open_chrome_menu(menu,BTreeMap::new(),commands,anchor,w,cx);
+}
+pub(crate) fn controls(s:&mut Browser,w:&mut Window,frame:&semantic::Frame,cx:&mut Context<Browser>)->Option<AnyElement> {
+    if !live(s)||s.tabs[s.active].inspector_pdf.size.is_none(){return None;}
+    if s.tabs[s.active].inspector_pdf.more_pending {s.tabs[s.active].inspector_pdf.more_pending=false;open_more(s,w,cx);}
+    update_geometry(&mut s.tabs[s.active],true);
+    let t=s.theme.read(cx).clone();let state=&s.tabs[s.active].inspector_pdf;
+    let focus=s.inspector_pdf_page.read(cx).focus.clone();
+    let input=semantic::element(s.inspector_pdf_page.clone(),54032,1,fm_platform_windows::accessibility::Role::TextInput,fm_settings::localization::tr("preview.pdf.jump_accessible"),Some(semantic::Route::InputEntity(s.inspector_pdf_page.clone())),Some(focus),frame).value(s.inspector_pdf_page.read(cx).buffer.text.clone());
+    let session=s.tabs[s.active].session.id;
+    let file=s.tabs[s.active].panes.inspector_request.entry.as_ref()?.file.clone();
+    let more:semantic::Command=std::rc::Rc::new(move|s,cx|{if owner_live(s,session,&file){s.tabs[s.active].inspector_pdf.more_pending=true;cx.notify();}});
+    let bar=preview_window::pdf_controls::toolbar(&t,preview_window::pdf_controls::Groups{compact:true,
+        navigation:navigation_button(s,preview_window::pdf_navigation_ui::Kind::Toggle,&t,frame,cx),
+        pagination:[button(s,54030,ui_style::glyph_inherited(ui_catalog::Glyph::PreviousFile, 16.),"上一页",Some(pdf::Action::Prev),state.pdf.can_prev(),false,frame,cx),
+            div().w(px(56.)).flex_shrink_0().child(input).into_any_element(),
+            div().text_color(rgb(t.muted)).child(format!("/ {}",state.pdf.pages())).into_any_element(),
+            button(s,54033,ui_style::glyph_inherited(ui_catalog::Glyph::PageJump, 16.),"preview.pdf.jump",None,true,false,frame,cx),
+            button(s,54031,ui_style::glyph_inherited(ui_catalog::Glyph::NextFile, 16.),"下一页",Some(pdf::Action::Next),state.pdf.can_next(),false,frame,cx)],
+        zoom:[button(s,54034,"−","preview.pdf.zoom_out",Some(pdf::Action::ZoomOut),state.pdf.effective_percent()>f32::from(pdf::MIN_PERCENT),false,frame,cx),
+            div().text_size(px(t.details_font_size)).child(format!("{:.0}%",state.pdf.effective_percent())).into_any_element(),
+            button(s,54035,"+","preview.pdf.zoom_in",Some(pdf::Action::ZoomIn),state.pdf.effective_percent()<f32::from(pdf::MAX_PERCENT),false,frame,cx)],
+        secondary:Vec::new(),overflow:extra(s,54044,"...","preview.pdf.more_options",more,frame,cx)});
+    let mut bar=bar.relative();
+    if let Some(error)=&state.input_error {
+        let text=fm_settings::localization::render(error);
+        bar=bar.child(semantic::element(div().absolute().right_0().top_0().text_color(rgb(t.muted)).child("!"),54040,1,fm_platform_windows::accessibility::Role::Label,text,None,None,frame));
+    }
+    Some(semantic::element(bar,54039,1,fm_platform_windows::accessibility::Role::Label,status(state),None,None,frame).into_any_element())
+}
+fn status(state:&State)->String {
+    let mut text=fm_settings::localization::format("preview.pdf.status",&[("page",state.pdf.page_number().to_string()),("pages",state.pdf.pages().to_string()),("percent",format!("{:.0}",state.pdf.effective_percent())),("degrees",state.pdf.rotation().degrees().to_string())]);
+    if state.loading||state.reader.busy(){text.push_str(" · ");text.push_str(&fm_settings::localization::format("preview.pdf.loading_page",&[("page",state.pdf.page_number().to_string())]));}
+    if let Some(error)=&state.read_error{text.push('\n');text.push_str(&fm_settings::localization::render(error));}
+    text
+}
+pub(crate) fn reader_matches(tab:&Tab,ticket:Ticket)->bool{tab.inspector_pdf.reader.matches(ticket)}
+pub(crate) fn reader_result(tab:&mut Tab,ticket:Ticket,pixels:Option<fm_application::PreviewPixels>,pages:Option<u32>,page:u32,native:Option<(f32,f32)>,cx:&mut Context<Browser>)->bool {
+    if !tab.inspector_pdf.reader.matches(ticket){return false;}
+    if tab.sleeping||tab.unavailable||tab.navigation_frame.is_some()||!tab.primary.as_ref().is_some_and(|(_,f)|tab.panes.inspector_request.entry.as_ref().is_some_and(|e|e.file==*f)&&tab.panes.inspector_entry.as_ref().is_some_and(|e|e.file==*f)) {tab.inspector_pdf.reader.cancel();return true;}
+    let state=&mut tab.inspector_pdf;let base=state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.text.retention_bytes());let retention=&mut state.retention;
+    let result=state.reader.accept(ticket,pixels,pages,page,native,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
+    record(serde_json::json!({"event":"inspector_pdf_cache_result","ticket":ticket,"page":page,"accepted":result.accepted,"reason":format!("{:?}",result.reason),"bytes":state.reader.surface.images.bytes(),"entries":state.reader.surface.images.len()}));
+    if !result.accepted {state.read_error=Some(UiText::message(if result.reason==Some(reader::Reason::Budget){"preview.retention_budget"}else{"preview.pdf.page_unavailable"}));}
+    true
+}
+fn measure_callback(s:&Browser,kind:reader::Kind,cx:&Context<Browser>)->reader_ui::OnMeasure {
+    let epoch=s.tabs[s.active].inspector_pdf.epoch;
+    let owner=cx.entity().downgrade();let session=s.tabs[s.active].session.id;
+    let file=s.tabs[s.active].panes.inspector_request.entry.as_ref().map(|e|e.file.clone());
+    std::rc::Rc::new(move|measurement,cx|{let _=owner.update(cx,|s,cx|{
+        if s.tabs[s.active].inspector_pdf.epoch!=epoch || !file.as_ref().is_some_and(|file|owner_live(s,session,file)){return;}
+        let state=&mut s.tabs[s.active].inspector_pdf;
+        if state.reader.set_measurement(kind,measurement){
+            if kind==reader::Kind::Full {state.viewport=Some(measurement.viewport);
+                if let Some(plan)=state.reader.plan(&state.pdf){let page=plan.body.current_page;if page!=state.pdf.page(){state.pdf.apply(pdf::Action::Jump(page+1));sync_input(&s.inspector_pdf_page,page+1,cx);}}}
+            cx.notify();
+        }
+    });})
+}
+pub(crate) fn body(s:&mut Browser,width:f32,frame:&semantic::Frame,cx:&mut Context<Browser>)->Option<AnyElement> {
+    if !live(s)||s.tabs[s.active].inspector_pdf.size.is_none(){return None;}
+    if s.tabs[s.active].inspector_pdf.query.is_none(){
+        let query=cx.new(|cx|input::Input::preview_find("preview.pdf.search.placeholder",s.theme.clone(),cx));
+        cx.subscribe(&query,|s,_,_:&input::Submitted,cx|text_action(s,preview_window::pdf_text_host::Action::Find,cx)).detach();
+        s.tabs[s.active].inspector_pdf.query=Some(query);s.tabs[s.active].inspector_pdf.text_focus=Some(cx.focus_handle());
+    }
+    let text_epoch=s.tabs[s.active].inspector_pdf.epoch;let text_session=s.tabs[s.active].session.id;
+    let text_file=s.tabs[s.active].panes.inspector_request.entry.as_ref()?.file.clone();
+    let owner=cx.entity().downgrade();
+    let text_run:preview_window::pdf_text_host::OnAction=std::rc::Rc::new(move|a,w,cx|{let _=owner.update(cx,|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==text_epoch&&owner_live(s,text_session,&text_file){if matches!(a,preview_window::pdf_text_host::Action::Start{..}){if let Some(focus)=&s.tabs[s.active].inspector_pdf.text_focus{w.focus(focus);}}text_action(s,a,cx);}});});
+    {
+        let state=&mut s.tabs[s.active].inspector_pdf;
+        if !state.loading{let _=state.text.schedule(&s.runtime,state.pdf.page());}
+    }
+    let t=s.theme.read(cx).clone();
+    let (navigation_layout,resized)=s.tabs[s.active].inspector_pdf.text.navigation.layout(width,t.details_font_size,t.gap);
+    if resized {s.tabs[s.active].inspector_pdf.reader.preserve_navigation_anchor();}
+    {let state=&mut s.tabs[s.active].inspector_pdf;state.reader.set_thumbnails(state.text.navigation.thumbnails());}
+    let navigation_content=text_outline_panel(s,frame,cx);
+    let t=s.theme.read(cx).clone();let body_measure=measure_callback(s,reader::Kind::Full,cx);let thumb_measure=measure_callback(s,reader::Kind::Thumbnail,cx);
+    let zoom_owner=cx.entity().downgrade();let zoom_file=s.tabs[s.active].panes.inspector_request.entry.as_ref()?.file.clone();
+    let zoom:reader_ui::OnZoom=std::rc::Rc::new(move|inward,cx|zoom_owner.update(cx,|s,cx|{
+        if s.tabs[s.active].inspector_pdf.epoch!=text_epoch||!owner_live(s,text_session,&zoom_file)||!live(s){return false;}
+        action(s,if inward{pdf::Action::ZoomIn}else{pdf::Action::ZoomOut},cx);true
+    }).unwrap_or(false));
+    let accessibility_focus=&s.accessibility_focus;
+    let tab=&mut s.tabs[s.active];let state=&mut tab.inspector_pdf;
+    let entry=tab.panes.inspector_request.entry.as_ref()?;let name=entry.name.clone();let file=entry.file.clone();let session=tab.session.id;
+    let plan=state.reader.plan(&state.pdf);let pages=state.pdf.pages();let selected=state.pdf.page();
+    if !state.loading {if let reader_host::Schedule::Started{ticket,key}=state.reader.schedule(&s.runtime,&file){record(serde_json::json!({"event":"inspector_pdf_cache_request","ticket":ticket,"file":file,"page":key.page,"edge":key.edge,"kind":format!("{:?}",key.kind)}));}}
+    if !state.loading{let _=state.text.schedule(&s.runtime,state.pdf.page());}
+    let text_controller=&state.text;let rotation=state.pdf.rotation().degrees();let overlay_run=text_run.clone();
+    let label=|page:u32|fm_settings::localization::format("preview.pdf.page_label",&[("page",(page+1).to_string())]);
+    let content=if let Some(plan)=&plan {
+        state.reader.surface.pages(&plan.body,&t,label,|info,element|{
+            let element=text_controller.overlay(info.page,rotation,element,overlay_run.clone());
+            if let Some(edge)=info.actual_edge {
+                let text=format!("{name} · {}",fm_settings::localization::format("preview.pdf.rendered_page",&[("page",(info.page+1).to_string()),("pages",pages.to_string()),("edge",edge.to_string())]));
+                semantic::element(element,if info.page==selected{54041}else{800000+u64::from(info.page)},1,fm_platform_windows::accessibility::Role::Image,text,None,None,frame).into_any_element()
+            }else{element}
+        })
+    }else{div().min_h(px(1.)).into_any_element()};
+    let body=state.reader.surface.viewport_zoom(reader::Kind::Full,"inspector-pdf-pages".into(),content,body_measure,Some(zoom));
+    let navigation_content=if state.reader.thumbnails_enabled(){
+        let owner=cx.entity().downgrade();let select:reader_ui::OnSelect=std::rc::Rc::new(move|page,_,cx|{let _=owner.update(cx,|s,cx|{if owner_live(s,session,&file){action(s,pdf::Action::Jump(page+1),cx);}});});
+        let thumbnails=if let Some(layout)=plan.as_ref().and_then(|p|p.thumbnails.as_ref()) {
+            state.reader.surface.thumbnails(layout,selected,&t,label,select,|info,_selected,element|{
+                let page=info.page;
+                let text=fm_settings::localization::format("preview.pdf.thumbnail_page",&[("page",(page+1).to_string())]);
+                let element=if let Some(edge)=info.actual_edge {
+                    let label=format!("{name} · {}",fm_settings::localization::format("preview.pdf.rendered_page",&[("page",(page+1).to_string()),("pages",pages.to_string()),("edge",edge.to_string())]));
+                    semantic::element(element,1200000+u64::from(page),1,fm_platform_windows::accessibility::Role::Image,label,None,None,frame).into_any_element()
+                }else{element};
+                let file=entry.file.clone();let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if owner_live(s,session,&file){action(s,pdf::Action::Jump(page+1),cx);}});
+                let id=1000000+u64::from(page);
+                let focus=accessibility_focus.borrow_mut().entry(id).or_insert_with(||cx.focus_handle()).clone();
+                let key=focus.clone();let keyboard=run.clone();
+                semantic::element(div().id(("inspector-thumb-focus",page)).size_full().track_focus(&focus).tab_stop(true).child(element)
+                    .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if key.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){keyboard(s,cx);cx.stop_propagation();}})),id,1,fm_platform_windows::accessibility::Role::Button,text,Some(semantic::Route::Button{key:"inspector-pdf-thumbnail",run}),Some(focus),frame).checked(_selected).into_any_element()
+            })
+        }else{div().into_any_element()};
+        state.reader.surface.viewport(reader::Kind::Thumbnail,"inspector-pdf-thumbnails".into(),thumbnails,thumb_measure)
+    }else{navigation_content};
+
+    let text_focus=state.text_focus.as_ref().unwrap().clone();let keyboard=text_focus.clone();let panel_open=state.text.text_enabled();
+    let body=if panel_open{text_body_panel(s,&t,frame,text_run,cx)}else{body.into_any_element()};
+    let row=preview_window::pdf_navigation_ui::compose(body,navigation_content,navigation_layout,&t,|kind|navigation_button(s,kind,&t,frame,cx));
+    let bar=text_toolbar(s,frame,cx);
+    Some(div().flex().flex_col().flex_1().min_h_0().min_w_0()
+        .when(!panel_open,|d|d.track_focus(&text_focus))
+        .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if !panel_open&&keyboard.is_focused(w)&&(e.keystroke.modifiers.control||e.keystroke.modifiers.platform){let a=match e.keystroke.key.as_str(){"c"=>preview_window::pdf_text_host::Action::CopySelection,"a"=>preview_window::pdf_text_host::Action::SelectAll,_=>return};text_action(s,a,cx);cx.stop_propagation();}})).child(bar).child(row).into_any_element())
+}
+
+pub(crate) fn text_result(s:&mut Browser,ticket:Ticket,result:Result<fm_application::PdfContent,String>,cx:&mut Context<Browser>)->bool{
+    let Some(index)=s.tabs.iter().position(|t|t.inspector_pdf.text.matches(ticket))else{return false;};
+    let is_search=matches!(&result,Ok(fm_application::PdfContent::Search(_)));
+    if is_search&&(index!=s.active||!live(s)){s.tabs[index].inspector_pdf.text.cancel_search();return true;}
+    let tab=&mut s.tabs[index];
+    if tab.sleeping||tab.unavailable||tab.navigation_frame.is_some()||!tab.primary.as_ref().is_some_and(|(_,f)|tab.panes.inspector_request.entry.as_ref().is_some_and(|e|e.file==*f)&&tab.panes.inspector_entry.as_ref().is_some_and(|e|e.file==*f)){tab.inspector_pdf.text.cancel();return true;}
+    let state=&mut tab.inspector_pdf;
+    let operation=if is_search{Some("Find".to_owned())}else{state.text.pending().map(|(_,op)|format!("{:?}",op))};
+    let base=state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.reader.surface.images.bytes());let retention=&mut state.retention;
+    let admitted=state.text.accept(ticket,result,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
+    let jump=state.text.take_pending_jump();
+    record(serde_json::json!({"event":"pdf_metadata_result","host":"inspector","ticket":ticket,"file":tab.panes.inspector_request.entry.as_ref().map(|e|e.file.clone()),"operation":operation,"metadata_page":state.text.page().map(|p|p.page),"active_page":state.pdf.page(),"accepted":admitted.accepted,"bytes":state.text.retention_bytes(),"characters":state.text.page().map(|p|p.text.chars().count()),"outline_nodes":state.text.outline().map(|o|o.nodes.len()),"full_doc":is_search,"query":state.text.search_query(),"hits":state.text.search_hit_count(),"status":format!("{:?}",state.text.search_status()),"scanned_pages":state.text.search_result().map(|r|r.scanned_pages),"search_pages":state.text.search_result().map(|r|r.pages),"complete":state.text.search_result().map(|r|r.complete),"limited":state.text.search_result().map(|r|r.limited),"source_complete":state.text.search_result().map(|r|r.source_complete),"hit_pages":state.text.search_result().map(|r|r.hits.iter().map(|h|h.page).collect::<Vec<_>>()),"jump":jump}));
+    if let Some(page)=jump {action(s,pdf::Action::Jump(page+1),cx);}
+    admitted.matched
+}
+fn text_action(s:&mut Browser,a:preview_window::pdf_text_host::Action,cx:&mut Context<Browser>){
+    if !live(s){return;}
+    let state=&mut s.tabs[s.active].inspector_pdf;
+    let query=state.query.as_ref().map_or(String::new(),|q|q.read(cx).buffer.text.clone());
+    let base=state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.reader.surface.images.bytes());let retention=&mut state.retention;
+    let jump=state.text.dispatch_app(a,&query,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
+    record(serde_json::json!({"event":"pdf_text_action","host":"inspector","action":format!("{:?}",a),"hits":state.text.search_hit_count(),"jump":jump,"query":state.text.search_query(),"active_hit":state.text.active_hit_index(),"active_page":state.pdf.page(),"status":format!("{:?}",state.text.search_status())}));
+    if let Some(page)=jump{action(s,pdf::Action::Jump(page+1),cx);}
+    cx.notify();
+}
+fn navigation_button(s:&Browser,kind:preview_window::pdf_navigation_ui::Kind,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Browser>)->AnyElement {
+    let state=&s.tabs[s.active].inspector_pdf;let epoch=state.epoch;let session=s.tabs[s.active].session.id;
+    let file=s.tabs[s.active].panes.inspector_request.entry.as_ref().unwrap().file.clone();let event_file=file.clone();let owner=cx.entity().downgrade();
+    let physical:preview_window::pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&event_file){text_action(s,a,cx);}});});
+    preview_window::pdf_navigation_ui::control(t,kind,&state.text.navigation,&physical,|visual,c|{
+        let id=54913+c.kind as u64;let focus=s.semantic_focus(id,cx);let keyboard=focus.clone();let pointer=focus.clone();let file=file.clone();let a=c.action;
+        let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&file){text_action(s,a,cx);}});let key=run.clone();
+        let visual=visual.track_focus(&focus).tab_stop(true).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if keyboard.is_focused(w)&&!e.is_held&&!e.keystroke.modifiers.modified()&&matches!(e.keystroke.key.as_str(),"enter"|"space"){key(s,cx);cx.stop_propagation();}}));
+        semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,Some(semantic::Route::Button{key:"pdf-navigation",run}),Some(focus),frame).checked(c.selected).when_some(c.expanded,|e,open|e.expanded(open)).into_any_element()
+    })
+}
+fn text_outline_panel(s:&Browser,frame:&semantic::Frame,cx:&mut Context<Browser>)->AnyElement{
+    let state=&s.tabs[s.active].inspector_pdf;let epoch=state.epoch;let session=s.tabs[s.active].session.id;
+    let file=s.tabs[s.active].panes.inspector_request.entry.as_ref().unwrap().file.clone();
+    let owner=cx.entity().downgrade();let event_file=file.clone();
+    let physical:preview_window::pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&event_file){text_action(s,a,cx);}});});
+    let t=s.theme.read(cx).clone();
+    state.text.outline_view_with(&t,physical,|node,title,a,enabled,visual|{
+        let id=2500000+u64::from(node);let focus=s.semantic_focus(id,cx);let keyboard=focus.clone();let file=file.clone();
+        let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&file){text_action(s,a,cx);}});let key_run=run.clone();
+        let visual=div().id(("inspector-pdf-outline",node)).track_focus(&focus).tab_stop(enabled).child(visual)
+            .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if enabled&&keyboard.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){key_run(s,cx);cx.stop_propagation();}}));
+        semantic::element(visual,id,54909,fm_platform_windows::accessibility::Role::Button,title.to_owned(),enabled.then_some(semantic::Route::Button{key:"pdf-outline",run}),Some(focus),frame).disabled(!enabled).into_any_element()
+    })
+}
+fn text_toolbar(s:&Browser,frame:&semantic::Frame,cx:&mut Context<Browser>)->AnyElement{
+    use preview_window::pdf_text_controls::{self as controls,Kind,State};
+    let t=s.theme.read(cx).clone();let state=&s.tabs[s.active].inspector_pdf;
+    let query=state.query.as_ref().unwrap().clone();let focus=query.read(cx).focus.clone();
+    let input=semantic::element(query.clone(),54900,1,fm_platform_windows::accessibility::Role::TextInput,fm_settings::localization::tr("preview.pdf.search.placeholder"),Some(semantic::Route::InputEntity(query.clone())),Some(focus),frame).focus_outline(false).value(query.read(cx).buffer.text.clone()).into_any_element();
+    let session=s.tabs[s.active].session.id;let file=s.tabs[s.active].panes.inspector_request.entry.as_ref().unwrap().file.clone();let epoch=state.epoch;
+    let owner=cx.entity().downgrade();let pointer_file=file.clone();
+    let run:preview_window::pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&pointer_file){text_action(s,a,cx);}});});
+    let props=State{text_enabled:state.text.text_enabled(),outline_enabled:state.text.outline_enabled(),search_expanded:state.text.search_expanded(),hit_count:state.text.search_hit_count(),current_hit:state.text.active_hit_index(),pending:state.text.search_busy(),status:state.text.search_status(),progress:state.text.search_progress()};
+    controls::toolbar(&t,props,input,run,|visual,c|{
+        let id=match c.kind {Kind::Page=>54911,Kind::Text=>54901,Kind::Outline=>54905,Kind::Find=>54902,Kind::Previous=>54903,Kind::Next=>54904,Kind::SearchToggle=>54912};
+        let focus=s.semantic_focus(id,cx);let keyboard_focus=focus.clone();let file=file.clone();let enabled=c.enabled;let a=c.action.unwrap();
+        let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&file){text_action(s,a,cx);}});let key_run=run.clone();
+        let pointer_focus=focus.clone();
+        let visual=visual.track_focus(&focus).tab_stop(enabled).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer_focus)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if enabled&&keyboard_focus.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){key_run(s,cx);cx.stop_propagation();}}));
+        semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,enabled.then_some(semantic::Route::Button{key:"pdf-text",run}),Some(focus),frame).segment_focus(matches!(c.kind,Kind::Page|Kind::Text|Kind::Outline|Kind::SearchToggle)).checked(c.selected).disabled(!enabled).into_any_element()
+    },|visual,label|{
+        let label=if label.is_empty(){fm_settings::localization::tr("preview.pdf.search.find_document").to_owned()}else{label};
+        semantic::element(visual,54908,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame).into_any_element()
+    })
+}
+fn text_body_panel(s:&Browser,t:&ThemeSnapshot,frame:&semantic::Frame,run:preview_window::pdf_text_host::OnAction,cx:&mut Context<Browser>)->AnyElement{
+    let state=&s.tabs[s.active].inspector_pdf;let session=s.tabs[s.active].session.id;let epoch=state.epoch;let file=s.tabs[s.active].panes.inspector_request.entry.as_ref().unwrap().file.clone();
+    state.text.body_with(t,state.text_focus.as_ref().unwrap(),run,|a,label,visual|{
+        let id=if matches!(a,preview_window::pdf_text_host::Action::SelectAll){54906}else{54907};let focus=s.semantic_focus(id,cx);let keyboard=focus.clone();let file=file.clone();
+        let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if s.tabs[s.active].inspector_pdf.epoch==epoch&&owner_live(s,session,&file){text_action(s,a,cx);}});let key_run=run.clone();
+        let visual=div().id(("inspector-pdf-text-body-action",id)).track_focus(&focus).tab_stop(true).child(visual).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if keyboard.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){key_run(s,cx);cx.stop_propagation();}}));
+        semantic::element(visual,id,54909,fm_platform_windows::accessibility::Role::Button,label.to_owned(),Some(semantic::Route::Button{key:"pdf-text-body",run}),Some(focus),frame).into_any_element()
+    })
+}
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn native_rounding_does_not_repeat_a_completed_resolution_but_new_page_does() {
+        let mut state = State::default();
+        state.pdf.set_pages(2);
+        state.painting = state.pdf.painting(pdf::Size::new(816., 1056.), pdf::Viewport::new(400., 480., 1.75));
+        let edge = state.painting.unwrap().render_edge;
+        state.decoded = Some((0, pdf::Rotation::R0, edge - 1));
+        assert!(needs_resolution(&state));
+        state.attempted = Some((0, pdf::Rotation::R0, edge));
+        assert!(!needs_resolution(&state));
+        assert_eq!(state.decoded.unwrap().2, edge - 1, "actual raster size stays truthful");
+        assert!(state.pdf.apply(pdf::Action::Next));
+        assert!(needs_resolution(&state), "a completed prior page cannot cover the new page");
+    }
+    #[::core::prelude::v1::test]
+    fn a_completed_lower_resolution_cannot_satisfy_a_new_rotation_or_larger_request() {
+        let mut state = State::default();
+        state.pdf.set_pages(2);
+        state.painting = state.pdf.painting(pdf::Size::new(816., 1056.), pdf::Viewport::new(400., 480., 1.));
+        let edge = state.painting.unwrap().render_edge;
+        state.attempted = Some((0, pdf::Rotation::R0, edge - 1));
+        assert!(needs_resolution(&state));
+        state.decoded = Some((0, pdf::Rotation::R0, edge));
+        assert!(!needs_resolution(&state));
+        assert!(state.pdf.apply(pdf::Action::RotateClockwise));
+        assert!(needs_resolution(&state));
+    }
+}
+
+pub(super)fn retain_image_region(tab:&mut Tab,bytes:usize)->bool{
+ let state=&mut tab.inspector_pdf;let total=state.base_bytes.saturating_add(state.image.base_bytes).saturating_add(bytes).saturating_add(state.text.retention_bytes());state.retention.as_mut().is_some_and(|r|r.retain(false,total))
+}
+pub(super)fn reload_image(s:&mut Browser,cx:&mut Context<Browser>){
+ let entry=s.tabs[s.active].panes.inspector_entry.clone();reset_document(&mut s.tabs[s.active],cx);if let Some(entry)=entry{request(s,entry,cx);}cx.notify();
+}

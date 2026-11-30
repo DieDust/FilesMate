@@ -1,0 +1,83 @@
+//! Real preference controls, using the shared settings row and toggle components.
+use super::{appearance::SettingsUi, components::SettingsPickerOption, folder_presenter::FolderThumbnailPresenter};
+use crate::Browser;
+use fm_settings::{localization::tr, view_preferences::{ThumbnailFit, ThumbnailKind}};
+use gpui::{prelude::*, *};
+
+impl Browser {
+    pub(super) fn render_thumbnail_preferences(
+        &self, width: f32, page: Entity<SettingsUi>, window: &Window, cx: &mut Context<Self>,
+    ) -> Div {
+        let preferences = self.preferences.read(cx).prefs.view.thumbnails;
+        let d = self.settings_design(cx);
+        let gap = d.card_gap / 2.;
+        let theme = self.theme.read(cx).clone();
+        let mut sources = div().w(px(width)).min_w_0().max_w_full().flex_none()
+            .flex().flex_row().flex_wrap().items_center()
+            .gap_x(px(d.column_gap)).gap_y(px(gap));
+        for (id, kind, label) in [
+            (53980, ThumbnailKind::Folder, tr("文件夹")),
+            (53981, ThumbnailKind::Image, tr("图片")),
+            (53982, ThumbnailKind::Video, tr("视频")),
+        ] {
+            let checked = preferences.enabled(kind);
+            let control = self.settings_toggle(id, label, checked, move |host, cx| {
+                host.preferences.update(cx, |state, cx| state.change(|p| {
+                    let current = p.view.thumbnails.enabled(kind);
+                    p.view.thumbnails.set_enabled(kind, !current);
+                }, cx));
+            }, cx);
+            let label_width = self.settings_text_width(label, d.field, FontWeight::MEDIUM, window, cx);
+            let edge = d.control_height + gap;
+            let option_width = label_width + d.toggle_width + gap;
+            let show_cover = kind == ThumbnailKind::Folder && width >= option_width + edge + gap;
+            let cover_width = if show_cover { edge + gap } else { 0. };
+            let mut option = div().w(px((option_width + cover_width).min(width)))
+                .min_w_0().max_w_full().min_h(px(d.control_height)).flex_none()
+                .flex().flex_row().items_center().gap(px(gap));
+            if show_cover {
+                let photos = if checked {
+                    ["filesmate/pia00407.jpg", "filesmate/pia18033.jpg", "filesmate/pia00405.jpg"]
+                        .into_iter().enumerate().map(|(index, asset)| {
+                            FolderThumbnailPresenter::example_photo(edge, 3, index, asset, &theme).into_any_element()
+                        }).collect()
+                } else { Vec::new() };
+                option = option.child(FolderThumbnailPresenter::render_still(edge, &theme, photos));
+            }
+            sources = sources.child(option
+                .child(self.settings_subtitle(label, cx).flex_1().truncate())
+                .child(div().w(px(d.toggle_width)).flex_none().child(control)));
+        }
+        let persist_label = tr("thumbnail.cache.persist");
+        let persist = self.settings_toggle(53986, persist_label, preferences.persist, |host, cx| {
+            let enabled = host.preferences.update(cx, |state, cx| {
+                state.change(|p| p.view.thumbnails.persist = !p.view.thumbnails.persist, cx);
+                state.prefs.view.thumbnails.persist
+            });
+            fm_application::view_thumbnails::persist_thumbnails(enabled);
+        }, cx);
+        let selected = self.preferences.read(cx).prefs.view.thumbnail_fit;
+        let fits = [
+            (53983, ThumbnailFit::Contain, tr("thumbnail.fit.contain")),
+            (53984, ThumbnailFit::Cover, tr("thumbnail.fit.cover")),
+        ];
+        let current = if selected == ThumbnailFit::Contain { fits[0].2 } else { fits[1].2 };
+        let options = fits.into_iter().map(|(id, fit, title)| SettingsPickerOption {
+            id,
+            title: title.into(),
+            selected: fit == selected,
+            enabled: true,
+            run: std::rc::Rc::new(move |host, cx| host.preferences.update(cx, |state, cx| {
+                state.change(|p| p.view.thumbnail_fit = fit, cx);
+            })),
+        }).collect();
+        let fit_label = tr("thumbnail.fit.label");
+        let fit = self.settings_picker(53987, fit_label, current, options, page, cx);
+        div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(gap))
+            .child(sources)
+            .child(self.settings_divider(cx))
+            .child(self.settings_content_row(fit_label, "", width, 172., fit, cx))
+            .child(self.settings_divider(cx))
+            .child(self.settings_content_row(persist_label, "", width, d.toggle_width, persist, cx))
+    }
+}

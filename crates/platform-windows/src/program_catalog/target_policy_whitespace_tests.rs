@@ -1,0 +1,7 @@
+//! Baseline-compatible parser tests, intended RED before candidate and GREEN after.
+use super::*;
+fn literal(text:&str)->Result<Target,Failure>{let data:Vec<_>=text.encode_utf16().collect();decode(0,1,(data.len()*2)as u32,&data,|_|panic!("REG_SZ must not expand"))}
+#[test]fn outer_ascii_whitespace_around_complete_quotes_is_not_part_of_the_path(){for text in ["\"C:\\Synthetic\\app.exe\" \t"," \t\"C:\\Synthetic\\app.exe\" \r\n"]{assert_eq!(literal(text),Ok(Target::Path(r"C:\Synthetic\app.exe".into())));}}
+#[test]fn whitespace_compatibility_does_not_strip_arguments_or_inner_quotes(){for text in ["\"C:\\Synthetic\\app.exe\" --flag","\"C:\\Synthetic\\app.exe\" \"argument\"","C:\\Syn\"thetic\\app.exe","\"C:\\Synthetic\\app.exe","C:\\Synthetic\\app.exe\"","\"C:\\Synthetic\\app.exe\"\u{00a0}"]{assert!(literal(text).is_err());}}
+#[test]fn unquoted_and_quoted_inner_spelling_remains_exact(){for (text,path) in [(" C:\\Synthetic\\app.exe "," C:\\Synthetic\\app.exe "),("\" C:\\Synthetic\\app.exe \" \t"," C:\\Synthetic\\app.exe ")]{assert_eq!(literal(text),Ok(Target::Path(path.into())));}}
+#[test]fn expanded_outer_whitespace_is_validated_after_exactly_one_expansion(){let text=" \"%SYNTHETIC%\\app.exe\" \t";let data:Vec<_>=text.encode_utf16().collect();let calls=std::cell::Cell::new(0);let result=decode(0,2,(data.len()*2)as u32,&data,|value|{assert_eq!(value,text);calls.set(calls.get()+1);Ok(" \"C:\\Synthetic\\app.exe\" \t".into())});assert_eq!(result,Ok(Target::Path(r"C:\Synthetic\app.exe".into())));assert_eq!(calls.get(),1);}
