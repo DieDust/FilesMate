@@ -14,7 +14,7 @@ mod waveform;
 mod waveform_mf;
 #[path = "audio_preview_ui.rs"]
 mod audio_ui;
-pub(crate) use audio_ui::audio_card_height;
+pub(crate) use audio_ui::{audio_default_size, is_audio_file};
 pub fn waveform_worker() -> i32 { waveform::worker() }
 pub struct MediaView {
     file: LocatedFile,
@@ -25,6 +25,9 @@ pub struct MediaView {
     session: Session,
     handle: Option<fm_application::MediaHandle>,
     status: Option<MediaStatus>,
+    video_details: Option<MediaStatus>,
+    probing: bool,
+    probe_attempted: bool,
     image: Option<Arc<RenderImage>>,
     volume: f64,
     muted: bool,
@@ -35,6 +38,7 @@ pub struct MediaView {
     command_renderer: Option<crate::preview_window::CommandRenderer>,
     bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
     draft_seek: Option<u64>,
+    pending_seek: Option<PendingSeek>,
     viewport_height: Option<f32>,
     transport_height: Option<f32>,
     compact_transport: bool,
@@ -53,6 +57,19 @@ pub struct MediaView {
     source_poll_generation: u64,
     source_poll_needs_reload: bool,
 }
+
+#[derive(Clone, Copy)]
+struct PendingSeek {
+    sequence: u64,
+    position_ms: u64,
+}
+
+impl PendingSeek {
+    fn acknowledged(self, status: &MediaStatus) -> bool {
+        status.phase == MediaPhase::Failed || status.command_sequence >= self.sequence
+    }
+}
+
 impl MediaView {
     pub fn new(file: LocatedFile, theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) -> Self {
         cx.on_release(|s, cx| {
@@ -86,6 +103,9 @@ impl MediaView {
             event_task: Some(event_task),
             handle: None,
             status: None,
+            video_details: None,
+            probing: false,
+            probe_attempted: false,
             image: None,
             volume: 0.5,
             muted: false,
@@ -96,6 +116,7 @@ impl MediaView {
             command_renderer: None,
             bounds: Default::default(),
             draft_seek: None,
+            pending_seek: None,
             viewport_height: None,
             transport_height: None,
             compact_transport: false,
@@ -129,6 +150,24 @@ impl MediaView {
                 {
                     continue;
                 }
+                if status.width > 0 && status.height > 0 &&
+                    !matches!(status.phase, MediaPhase::Opening | MediaPhase::Failed)
+                    && self.video_details.as_ref().is_none_or(|old|
+                        old.width != status.width || old.height != status.height
+                        || old.duration_ms != status.duration_ms || old.has_audio != status.has_audio
+                        || (old.encoding.is_none() && status.encoding.is_some()))
+                {
+                    self.video_details = Some(status.clone());
+                }
+                if self.probing {
+                    if status.phase != MediaPhase::Opening {
+                        self.session.cancel(Lane::Preview);
+                        self.handle = None;
+                        self.probing = false;
+                        dirty = true;
+                    }
+                    continue;
+                }
                 if let Some(pixels) = pixels {
                     if let Some(old) = self.image.take() {
                         cx.drop_image(old, None);
@@ -148,6 +187,9 @@ impl MediaView {
                 self.volume = status.volume;
                 self.muted = status.muted;
                 self.message = status.error.clone().unwrap_or_default();
+                if self.pending_seek.is_some_and(|seek| seek.acknowledged(&status)) {
+                    self.pending_seek = None;
+                }
                 let restart = self.active && self.looping && status.phase == MediaPhase::Ended
                     && self.status.as_ref().is_none_or(|old| old.phase != MediaPhase::Ended);
                 self.status = Some(status);
@@ -168,7 +210,9 @@ impl MediaView {
             self.session.cancel(Lane::Preview);
             self.handle = None;
             self.status = None;
+            self.probing = false;
             self.draft_seek = None;
+            self.pending_seek = None;
             self.message = fm_settings::localization::tr("播放已停止").into();
             dirty = true;
         }
@@ -181,15 +225,15 @@ impl MediaView {
         file: Option<&LocatedFile>,
         theme: &Entity<ThemeSnapshot>,
         cx: &mut Context<T>,
-    ) {
+    ) -> bool {
         let Some(file) = file.filter(|f| fm_application::is_media(&f.path)) else {
             if let Some(old) = slot.take() {
                 old.update(cx, |m, cx| m.deactivate(cx));
             }
-            return;
+            return false;
         };
         if slot.as_ref().is_some_and(|v| v.read(cx).file == *file) {
-            return;
+            return false;
         }
         if let Some(old) = slot.take() {
             old.update(cx, |m, cx| m.deactivate(cx));
@@ -199,6 +243,7 @@ impl MediaView {
         let entity = cx.new(|cx| Self::new(file, theme, cx));
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         *slot = Some(entity);
+        true
     }
     pub fn set_command_renderer(
         &mut self,
@@ -218,6 +263,8 @@ impl MediaView {
             self.source_version=Some(version);return;
         }
         if self.source_version.is_some_and(|old|old!=version) {
+            self.video_details = None;
+            self.probe_attempted = false;
             self.cancel_waveform();
             self.waveform=None;
             self.stop(cx);
@@ -228,6 +275,7 @@ impl MediaView {
     }
     pub fn pause_for_information(&mut self, cx: &mut Context<Self>) {
         self.active = false;
+        self.draft_seek = None;
         self.cancel_source_poll();
         self.cancel_waveform();
         self.waveform = None;
@@ -238,6 +286,19 @@ impl MediaView {
         {
             self.stop(cx);
         }
+        if !self.audio_only() && self.video_details.is_none() && self.handle.is_none() && !self.probe_attempted {
+            self.probe_attempted = true;
+            self.probing = self.start_media(false).is_ok();
+            cx.notify();
+        }
+    }
+    pub(crate) fn video_information(&self) -> (Option<&MediaStatus>, bool) {
+        (self.video_details.as_ref(), self.probing)
+    }
+    fn start_media(&mut self, play: bool) -> Result<(), String> {
+        let (ticket, cancel) = self.session.begin(Lane::Preview);
+        self.runtime.media(self.file.clone(), ticket, cancel, self.volume, self.muted, play)
+            .map(|handle| self.handle = Some(handle))
     }
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
         self.active = false;
@@ -260,8 +321,10 @@ impl MediaView {
         self.active = false;
         self.session.cancel(Lane::Preview);
         self.draft_seek = None;
+        self.pending_seek = None;
         self.handle = None;
         self.status = None;
+        self.probing = false;
         self.message = fm_settings::localization::tr("播放已停止").into();
         self.events.notify();
         record(
@@ -276,18 +339,24 @@ impl MediaView {
             cx.notify();
             return;
         }
-        if which == 0 { self.active = true; }
+        if which == 0 {
+            if self.probing { self.stop(cx); }
+            self.active = true;
+        }
         if which == 6 {
-            self.draft_seek = None;
             self.stop(cx);
             return;
         }
-        if (which == 1 || which == 2) && self.seek_disabled_reason().is_some() {
-            self.message = self
-                .seek_disabled_reason()
-                .unwrap_or(fm_settings::localization::tr("媒体尚未准备好跳转"))
-                .into();
-            cx.notify();
+        if matches!(which, 1 | 2) {
+            if let Some(reason) = self.seek_disabled_reason() {
+                self.message = reason.into();
+                cx.notify();
+            } else if let Some(status) = &self.status {
+                let position = self.seek_position_override().unwrap_or(status.position_ms);
+                let ms = if which == 1 { position.saturating_sub(5000) }
+                    else { position.saturating_add(5000).min(status.duration_ms) };
+                self.seek_ms(ms, cx);
+            }
             return;
         }
         let command = match which {
@@ -302,18 +371,6 @@ impl MediaView {
                     MediaCommand::Play
                 }
             }
-            1 => MediaCommand::Seek(
-                self.status
-                    .as_ref()
-                    .map(|s| s.position_ms.saturating_sub(5000))
-                    .unwrap_or(0),
-            ),
-            2 => MediaCommand::Seek(
-                self.status
-                    .as_ref()
-                    .map(|s| s.position_ms.saturating_add(5000).min(s.duration_ms))
-                    .unwrap_or(0),
-            ),
             3 => MediaCommand::Volume((self.volume - 0.1).max(0.0)),
             4 => MediaCommand::Volume((self.volume + 0.1).min(1.0)),
             5 => MediaCommand::Mute(!self.muted),
@@ -326,18 +383,16 @@ impl MediaView {
         {
             self.handle = None;
             self.status = None;
+            self.pending_seek = None;
         }
         let result = if let Some(handle) = &self.handle {
             handle.command(command.clone())
         } else {
             match command {
                 MediaCommand::Play => {
-                    let (ticket, cancel) = self.session.begin(Lane::Preview);
                     self.frames = 0;
                     self.message = fm_settings::localization::tr("正在打开媒体…").into();
-                    self.runtime
-                        .media(self.file.clone(), ticket, cancel, self.volume, self.muted)
-                        .map(|handle| self.handle = Some(handle))
+                    self.start_media(true)
                 }
                 MediaCommand::Mute(v) => {
                     self.muted = v;
@@ -411,14 +466,31 @@ impl MediaView {
             return;
         }
         if let Some(handle) = &self.handle {
-            if let Err(e) = handle.command(MediaCommand::Seek(ms)) {
-                self.message = e;
+            match handle.seek(ms) {
+                Ok(sequence) => self.pending_seek = Some(PendingSeek { sequence, position_ms: ms }),
+                Err(error) => self.message = error,
             }
         } else {
             self.message = fm_settings::localization::tr("请先播放媒体").into();
         }
         record(serde_json::json!({"event":"media_seek","file":self.file,"milliseconds":ms}));
         cx.notify();
+    }
+    fn seek_position_override(&self) -> Option<u64> {
+        // Keep the released position visible while older playback events drain.
+        self.draft_seek.or_else(|| self.pending_seek.map(|seek| seek.position_ms))
+    }
+
+    fn finish_seek(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.draft_seek.take().is_none() {
+            return;
+        }
+        if let Some(ms) = self.position_at(x) {
+            self.seek_ms(ms, cx);
+        } else {
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
     fn position_at(&self, x: Pixels) -> Option<u64> {
         if self.seek_disabled_reason().is_some() {
@@ -444,7 +516,7 @@ impl MediaView {
         let (position, duration) = self
             .status
             .as_ref()
-            .map(|s| (self.draft_seek.unwrap_or(s.position_ms), s.duration_ms))
+            .map(|s| (self.seek_position_override().unwrap_or(s.position_ms), s.duration_ms))
             .unwrap_or((0, 0));
         let ratio = if duration > 0 {
             position as f32 / duration as f32
@@ -452,7 +524,7 @@ impl MediaView {
             0.0
         };
         let compact=self.compact_transport;
-        let timeline_height=if compact {crate::preview_window::common_header::metrics(&t).action_edge}else{t.row_height};
+        let timeline_height = if compact { transport_button_edge(&t) } else { t.row_height };
         let bounds = self.bounds.clone();
         let focus = self.focus[7].clone();
         let thumb_focus = focus.clone();
@@ -483,14 +555,14 @@ impl MediaView {
                         move |b, _, w, _| {
                             // Keep the full row as the hit target, but paint a transport
                             // rail rather than a progress-bar-sized filled rectangle.
-                            let rail_height = px(if compact {2.}else{4.});
+                            let rail_height = px(if compact { 5. } else { 4. });
                             let rail = Bounds::new(
                                 point(b.left(), b.top() + (b.size.height - rail_height) / 2.),
                                 size(b.size.width, rail_height),
                             );
                             w.paint_quad(
                                 fill(rail, crate::ui_style::surface(&t, t.border))
-                                    .corner_radii(px(2.)),
+                                    .corner_radii(rail_height / 2.),
                             );
                             let played = Bounds::new(
                                 rail.origin,
@@ -498,10 +570,10 @@ impl MediaView {
                             );
                             w.paint_quad(
                                 fill(played, rgb(if enabled { t.accent } else { t.muted }))
-                                    .corner_radii(px(2.)),
+                                    .corner_radii(rail_height / 2.),
                             );
                             if enabled {
-                                let thumb = px(if compact {6.}else{12.});
+                                let thumb = px(12.);
                                 let x = (b.size.width * ratio.clamp(0., 1.) - thumb / 2.)
                                     .max(px(0.))
                                     .min((b.size.width - thumb).max(px(0.)));
@@ -553,27 +625,13 @@ impl MediaView {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseUpEvent, _, cx| {
-                            if s.draft_seek.is_some() {
-                                let position = s.position_at(e.position.x);
-                                s.draft_seek = None;
-                                if let Some(ms) = position {
-                                    s.seek_ms(ms, cx);
-                                }
-                                cx.stop_propagation();
-                            }
+                            s.finish_seek(e.position.x, cx);
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|s, e: &MouseUpEvent, _, cx| {
-                            if s.draft_seek.is_some() {
-                                let position = s.position_at(e.position.x);
-                                s.draft_seek = None;
-                                if let Some(ms) = position {
-                                    s.seek_ms(ms, cx);
-                                }
-                                cx.stop_propagation();
-                            }
+                            s.finish_seek(e.position.x, cx);
                         }),
                     )
                     .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
@@ -658,7 +716,7 @@ impl MediaView {
             5 => self.muted,
             _ => false,
         };
-        use crate::ui_catalog::{self, CommandId, CommandState};
+        use crate::ui_catalog::{self, CommandId, CommandState, Glyph};
         let identity = match which {
             0 => {
                 if checked {
@@ -682,17 +740,24 @@ impl MediaView {
         };
         let presentation =
             ui_catalog::resolve(identity, CommandState::enabled(enabled).checked(checked));
-        let body = if matches!(which, 1..=4) {
-            // Text variants retain direction until the shared catalog supplies
-            // distinct seek/volume glyphs; never reuse the same volume icon twice.
+        let primary = self.compact_transport && which == 0;
+        let ink = if !enabled { t.muted } else if primary { t.on_accent } else { t.text };
+        let icon_size = t.details_font_size.max(15.);
+        let body = if self.compact_transport {
+            let body = div().flex().items_center().justify_center().gap(px(t.gap * 0.4));
+            match which {
+                0 => body.child(playback_icon(checked, ink)),
+                1 | 2 => body.child(seek_icon(which == 2, ink))
+                    .child(div().text_size(px(t.details_font_size)).child("5")),
+                3 => body.child(div().text_size(px(icon_size)).child("−")),
+                4 => body.child(crate::ui_style::glyph(Glyph::Add, icon_size, ink)),
+                _ => match presentation.spec.icon {
+                    Some(icon) => body.child(crate::ui_style::glyph(icon, icon_size, ink)),
+                    None => body.child(presentation.spec.label),
+                },
+            }
+        } else if matches!(which, 1..=4) {
             div().child(label.to_owned())
-        } else if self.compact_transport {
-            let mut body=div().flex().items_center().justify_center();
-            if let Some(icon)=presentation.spec.icon {
-                body=body.child(crate::ui_style::glyph(icon,t.details_font_size,
-                    if !enabled {t.muted}else if which==0 {t.accent}else{t.text}));
-            } else {body=body.child(presentation.spec.label);}
-            body
         } else {
             crate::ui_style::command_content(&presentation, false, &t)
         };
@@ -703,7 +768,7 @@ impl MediaView {
         let hint = semantic_label.clone();
         let hint_theme = t.clone();
         let metrics = crate::ui_style::Metrics::new(&t);
-        let edge=if self.compact_transport {crate::preview_window::common_header::metrics(&t).action_edge}else{metrics.control_height};
+        let edge = if self.compact_transport { transport_button_edge(&t) } else { metrics.control_height };
         semantic::element(
             div()
                 .id(("media-button", id))
@@ -720,10 +785,11 @@ impl MediaView {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .when(primary, |d| d.bg(crate::ui_style::surface(&t, t.accent)))
                 .when(which == 5 && checked, |d| {
                     d.bg(crate::ui_style::surface(&t, t.selected))
                 })
-                .text_color(rgb(if enabled { t.text } else { t.muted }))
+                .text_color(rgb(ink))
                 .child(body)
                 .tooltip(move |_, cx| {
                     cx.new(|_| crate::ui_style::Hint {
@@ -733,7 +799,9 @@ impl MediaView {
                     .into()
                 })
                 .when(enabled, |d| {
-                    d.hover(|s| s.bg(crate::ui_style::command_hover_surface(&t, checked)))
+                    d.hover(|s| s.bg(if primary {
+                        crate::ui_style::surface(&t, crate::ui_style::blend(t.on_accent, t.accent, 0.12))
+                    } else { crate::ui_style::command_hover_surface(&t, checked) }))
                         .cursor_pointer()
                         .track_focus(&focus)
                         .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
@@ -775,9 +843,51 @@ impl Drop for MediaView {
         self.handle = None;
     }
 }
-fn clock(ms: u64) -> String {
+pub(crate) fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, (ms / 1000) % 60)
 }
+
+pub(crate) fn transport_button_edge(theme: &ThemeSnapshot) -> f32 {
+    crate::preview_window::common_header::metrics(theme).action_edge.max(30.)
+}
+
+fn seek_icon(forward: bool, ink: u32) -> impl IntoElement {
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let x = |value: f32| if forward { value } else { 16. - value };
+        let mut path = PathBuilder::fill();
+        for start in [1., 8.] {
+            path.move_to(bounds.origin + point(px(x(start)), px(3.)));
+            path.line_to(bounds.origin + point(px(x(start + 7.)), px(8.)));
+            path.line_to(bounds.origin + point(px(x(start)), px(13.)));
+            path.close();
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, rgb(ink));
+        }
+    }).size(px(16.))
+}
+
+pub(crate) fn playback_icon(playing: bool, ink: u32) -> impl IntoElement {
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let origin = bounds.origin;
+        if playing {
+            for x in [3., 10.] {
+                window.paint_quad(fill(Bounds::new(origin + point(px(x), px(2.)), size(px(3.), px(12.))), rgb(ink))
+                    .corner_radii(px(1.)));
+            }
+        } else {
+            let mut path = PathBuilder::fill();
+            path.move_to(origin + point(px(4.), px(2.)));
+            path.line_to(origin + point(px(14.), px(8.)));
+            path.line_to(origin + point(px(4.), px(14.)));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(ink));
+            }
+        }
+    }).size(px(16.))
+}
+
 impl Render for MediaView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.seek_disabled_reason().is_some() {
@@ -806,7 +916,7 @@ impl Render for MediaView {
             .map(|s| {
                 format!(
                     "{} / {} · {}",
-                    clock(s.position_ms),
+                    clock(self.seek_position_override().unwrap_or(s.position_ms)),
                     clock(s.duration_ms),
                     match s.phase {
                         MediaPhase::Opening => fm_settings::localization::tr("正在打开"),
@@ -818,7 +928,8 @@ impl Render for MediaView {
                 )
             })
             .unwrap_or_else(|| fm_settings::localization::tr("点击播放以加载媒体").into());
-        let volume = fm_settings::localization::format("音量 {}%", &[("0", format!("{}", (self.volume * 100.0).round() as u32))]);
+        let volume_percent = (self.volume * 100.0).round() as u32;
+        let volume = fm_settings::localization::format("音量 {}%", &[("0", volume_percent.to_string())]);
         let status_label = if self
             .status
             .as_ref()
@@ -835,25 +946,18 @@ impl Render for MediaView {
             .as_ref()
             .is_some_and(|s| s.phase == MediaPhase::Failed);
         let audio_only = self.audio_only();
-        let compact_metrics=crate::preview_window::common_header::metrics(&t);
         let transport_inset = t.gap * 0.25;
-        let transport_frame = if self.compact_transport { 2. + transport_inset * 2. } else { 0. };
-        let show_status=!self.compact_transport || failed || !self.message.is_empty()
-            || self.status.as_ref().is_none_or(|s|s.phase==MediaPhase::Opening);
-        // Compact audio and video consume the measured content viewport alike.
-        // A fixed audio block left the removed status row below the footer.
-        let picture_height = if audio_only && !self.compact_transport {88.} else { self
+        let compact_notice = if failed { Some(status_label.clone()) }
+            else if !self.message.is_empty() && !fm_settings::localization::is_text("媒体已停止", &self.message) {
+                Some(self.message.clone())
+            } else { None };
+        let picture_height = if audio_only {88.} else { self
             .viewport_height
             .map(|height| {
-                let transport_height = self.transport_height.unwrap_or_else(|| {
-                    if self.compact_transport {
-                        compact_metrics.action_edge*2.+t.gap*0.5+
-                            if show_status {t.details_font_size*1.35+t.gap*0.5}else{0.}
-                    } else {crate::ui_style::Metrics::new(&t).control_height * 2.
-                        + t.row_height + t.details_font_size * 2. + t.gap * 2.}
-                });
-                presentation::picture_height(height, transport_height + transport_frame, t.gap,
-                    if self.compact_transport { compact_metrics.footer_height } else { 0. })
+                let transport_height = self.transport_height.unwrap_or(
+                    crate::ui_style::Metrics::new(&t).control_height * 2.
+                        + t.row_height + t.details_font_size * 2. + t.gap * 2.);
+                presentation::picture_height(height, transport_height, t.gap)
             })
             // Reserve the same visual area before/after the first video frame.
             .unwrap_or(if audio_only {88.} else {t.row_height * 6.}) };
@@ -864,9 +968,6 @@ impl Render for MediaView {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let media_metadata = presentation::metadata(
-            self.file.path.extension().and_then(|s| s.to_str()).unwrap_or(""),
-            audio_only, self.status.as_ref());
         let measure = cx.entity().downgrade();
         let measured_transport = self.transport_height;
         let transport = div()
@@ -877,7 +978,7 @@ impl Render for MediaView {
             .flex()
             .flex_col()
             .gap(px(t.gap * 0.5))
-            .child(
+            .when(!self.compact_transport, |d| d.child(
                 canvas(
                     move |bounds, _, cx| {
                         let height = f32::from(bounds.size.height);
@@ -903,31 +1004,40 @@ impl Render for MediaView {
                 )
                 .absolute()
                 .size_full(),
-            )
-;
+            ));
         let transport=if self.compact_transport {
-            let (position,duration)=presentation::clocks(self.status.as_ref(),self.draft_seek);
+            let (position,duration)=presentation::clocks(self.status.as_ref(),self.seek_position_override());
             let clock_label=|id,value:String|semantic::element(div().flex_shrink_0()
                 .font(crate::ui_style::font(&t)).text_size(px(t.details_font_size)).text_color(rgb(t.muted))
                 .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
-            transport.child(div().w_full().min_w_0().flex().items_center().gap(px(t.gap*0.5))
-                .child(self.button(80,if playing {fm_settings::localization::tr("\u{6682}\u{505c}")}else{fm_settings::localization::tr("\u{64ad}\u{653e}")},0,&frame,cx))
+            let timeline = div().min_w_0().flex().items_center().gap(px(t.gap * 0.6))
                 .child(clock_label(180,position))
                 .child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
-                .child(clock_label(181,duration)))
-            .child(div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(t.gap*0.5))
-                .child(div().flex().items_center().gap(px(t.gap*0.25))
+                .child(clock_label(181,duration));
+            let playback = div().flex().flex_none().items_center().gap(px(t.gap * 0.25))
+                    .child(self.button(80,if playing {fm_settings::localization::tr("\u{6682}\u{505c}")}else{fm_settings::localization::tr("\u{64ad}\u{653e}")},0,&frame,cx))
                     .child(self.button(81,fm_settings::localization::tr("\u{2212}5 \u{79d2}"),1,&frame,cx))
                     .child(self.button(82,fm_settings::localization::tr("+5 \u{79d2}"),2,&frame,cx))
-                    .child(self.button(86,fm_settings::localization::tr("\u{505c}\u{6b62}"),6,&frame,cx)))
-                .child(div().flex().items_center().gap(px(t.gap*0.25))
+                    .child(self.button(86,fm_settings::localization::tr("\u{505c}\u{6b62}"),6,&frame,cx));
+            let volume_controls = div().flex().flex_none().items_center().gap(px(t.gap*0.25)).px(px(t.gap*0.25))
+                    .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                    .bg(crate::ui_style::surface(&t, t.canvas))
                     .child(self.button(85,if self.muted {fm_settings::localization::tr("\u{53d6}\u{6d88}\u{9759}\u{97f3}")}else{fm_settings::localization::tr("\u{9759}\u{97f3}")},5,&frame,cx))
                     .child(self.button(83,"\u{2212}",3,&frame,cx))
-                    .child(div().text_color(rgb(t.muted)).child(volume.clone()))
-                    .child(self.button(84,"+",4,&frame,cx))))
-            .when(show_status,|d|d.child(semantic::element(div().w_full().min_w_0()
-                .text_color(rgb(if failed {t.danger}else{t.muted})).child(status_label.clone()),
-                87,1,fm_platform_windows::accessibility::Role::Label,status_label.clone(),None,None,&frame)))
+                    .child(semantic::element(div().min_w(px(34.)).text_center()
+                        .text_color(rgb(t.muted)).child(format!("{volume_percent}%")), 188, 1,
+                        fm_platform_windows::accessibility::Role::Label, volume.clone(), None, None, &frame))
+                    .child(self.button(84,"+",4,&frame,cx));
+            let minimum = (t.details_font_size * 10. + transport_button_edge(&t) * 7. + 108.).max(470.);
+            let commands = div().w_full().min_w_0().flex().items_center().justify_between().gap(px(t.gap));
+            let transport = if f32::from(w.viewport_size().width) >= minimum {
+                transport.child(commands.child(playback).child(timeline.flex_1()).child(volume_controls))
+            } else {
+                transport.child(timeline.w_full()).child(commands.child(playback).child(volume_controls))
+            };
+            transport.when_some(compact_notice, |d, notice| d.child(semantic::element(div().w_full().min_w_0()
+                .text_color(rgb(if failed {t.danger}else{t.muted})).child(notice.clone()),
+                87,1,fm_platform_windows::accessibility::Role::Label,notice,None,None,&frame)))
         } else { transport
             .child(self.timeline(&frame, cx))
             .child(
@@ -993,14 +1103,15 @@ impl Render for MediaView {
         } else {
             transport
         };
-        let content = (if self.compact_transport {
+        (if self.compact_transport {
             crate::preview_window::body_style::workspace(&t)
         } else {
             div()
         })
             .w_full()
             .min_w_0()
-            .flex_shrink_0()
+            .when(self.compact_transport, |d| d.flex_1().min_h_0())
+            .when(!self.compact_transport, |d| d.flex_shrink_0())
             .px(px(t.gap))
             .py(px(t.gap * 0.5))
             .flex()
@@ -1013,10 +1124,10 @@ impl Render for MediaView {
             .child(
                 div()
                     .w_full()
-                    .h(px(picture_height))
-                    .flex_shrink_0()
+                    .when(!self.compact_transport, |d| d.h(px(picture_height)).flex_shrink_0())
                     .when(self.compact_transport, |d| {
-                        crate::preview_window::body_style::panel(d, &t, t.raised)
+                        crate::preview_window::body_style::panel(d.flex_1().min_h_0(), &t,
+                            crate::ui_style::blend(t.canvas, t.text, 0.08))
                     })
                     .overflow_hidden()
                     .flex()
@@ -1038,23 +1149,7 @@ impl Render for MediaView {
                             ))
                     }),
             )
-            .child(transport);
-        if self.compact_transport {
-            div().w_full().min_w_0().flex_shrink_0().flex().flex_col()
-                .child(content)
-                .child(semantic::element(div().w_full().min_w_0()
-                    .h(px(compact_metrics.footer_height)).flex_shrink_0()
-                    .flex().items_center().px(px(t.gap * 1.25))
-                    .border_t_1().border_color(crate::preview_window::common_header::divider_color(&t))
-                    .bg(rgb(t.raised)).overflow_hidden()
-                    .font(crate::ui_style::font(&t)).text_size(px(t.details_font_size))
-                    .text_color(rgb(t.muted)).child(crate::ui_elided_label::label(
-                        media_metadata.clone(), t.details_font_size, crate::ui_elided_label::Elide::Middle)),
-                    183, 1, fm_platform_windows::accessibility::Role::Label,
-                    media_metadata, None, None, &frame))
-                .into_any_element()
-        } else {
-            content.into_any_element()
-        }
+            .child(transport)
+            .into_any_element()
     }
 }

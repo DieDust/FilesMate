@@ -3,6 +3,7 @@ mod model;
 mod native;
 mod process;
 pub use model::{IconKey, MAX_EDGE, Pixels};
+pub(crate) use native::registered_menu_icon;
 pub use process::{extract_isolated, extract_isolated_cancellable, run_helper_if_requested};
 
 #[cfg(test)]

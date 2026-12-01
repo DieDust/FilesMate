@@ -21,20 +21,39 @@ impl Visibility {
             return Sample { alpha: 0., wake_at: None, animating: false };
         }
         let value=(offset,maximum);
-        if held || self.held!=held || self.previous!=Some(value) {self.activity=Some(now);}
+        if held || self.held != held || self.previous != Some(value) {
+            self.activity = Some(now);
+        }
         self.previous=Some(value);self.held=held;
         if held {return Sample {alpha:1.,wake_at:None,animating:false};}
-        let deadline=self.activity.unwrap_or(now)+IDLE;
-        if now<deadline {return Sample {alpha:1.,wake_at:Some(deadline),animating:false};}
-        let elapsed=now.saturating_duration_since(deadline);
-        let alpha=if reduce_motion {0.} else {(1.-elapsed.as_secs_f32()/FADE.as_secs_f32()).clamp(0.,1.)};
-        Sample {alpha,wake_at:None,animating:alpha>0.}
+        after_activity(self.activity, reduce_motion, now)
     }
+}
+
+pub(crate) fn after_activity(activity: Option<Instant>, reduce_motion: bool, now: Instant) -> Sample {
+    let Some(activity) = activity else {
+        return Sample { alpha: 0., wake_at: None, animating: false };
+    };
+    let deadline = activity + IDLE;
+    if now < deadline { return Sample { alpha: 1., wake_at: Some(deadline), animating: false }; }
+    let elapsed = now.saturating_duration_since(deadline);
+    let alpha = if reduce_motion { 0. } else { (1. - elapsed.as_secs_f32() / FADE.as_secs_f32()).clamp(0., 1.) };
+    Sample { alpha, wake_at: None, animating: alpha > 0. }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn menu_rail_is_quiet_until_pointer_scroll() {
+        let now = Instant::now();
+        let hidden = after_activity(None, false, now);
+        assert_eq!(hidden.alpha, 0.);
+        assert_eq!(hidden.wake_at, None);
+        assert_eq!(after_activity(Some(now), false, now).alpha, 1.);
+        assert_eq!(after_activity(Some(now), false, now + IDLE + FADE).alpha, 0.);
+    }
+
     #[test]
     fn inactivity_fades_to_zero_and_stops_all_scheduling() {
         let t=Instant::now();let mut v=Visibility::default();

@@ -25,6 +25,15 @@ pub(super) fn same_selection(captured: Binding, current: Binding) -> bool {
     captured == comparable && current.revision >= captured.revision
 }
 
+pub(super) fn capture_projection_changed(error: &str) -> bool {
+    matches!(error,
+        "captured source session/revision changed; no partial operation"
+        | "captured search session/revision expired; no mutation"
+        | "Captured search session/revision expired; no mutation"
+        | "搜索快照已过期；执行前需重新捕获"
+        | "请求已过期或结果正在更新；当前结果保持不变")
+}
+
 pub(super) fn can_use_capture(selected:usize,captured:usize,pending:bool,same_identity:bool)->bool {
     selected>0 && selected==captured && !pending && same_identity
 }
@@ -47,6 +56,15 @@ mod tests {
             assert!(!same_selection(before,after));
         }
     }
+    #[test]
+    fn native_and_compact_search_revisions_can_retry_without_granting_authority() {
+        assert!(capture_projection_changed("captured search session/revision expired; no mutation"));
+        assert!(capture_projection_changed("Captured search session/revision expired; no mutation"));
+        assert!(capture_projection_changed("搜索快照已过期；执行前需重新捕获"));
+        assert!(!capture_projection_changed("captured search selection changed; no mutation"));
+        assert!(!capture_projection_changed("Access denied"));
+    }
+
     #[test]
     fn background_loading_needs_a_completed_capture_of_this_exact_selection() {
         assert!(can_use_capture(2,2,false,true));

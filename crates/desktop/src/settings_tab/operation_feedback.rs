@@ -132,8 +132,7 @@ impl Browser {
                 .child(files).child(div().flex().flex_wrap().gap_2().child(cancel).child(confirm)));
         }
         // Running transfers and recycle requests use the floating progress card.
-        let standalone=matches!(self.tabs[self.active].kind,TabKind::Settings)
-            || (!self.is_primary && !matches!(self.tabs[self.active].kind,TabKind::Home|TabKind::Recycle));
+        let standalone = !self.is_primary && !matches!(self.tabs[self.active].kind, TabKind::Home | TabKind::Recycle);
         if standalone && self.file_history_visible(cx) {
             let recent = self.render_main_recent(frame, cx);
             result = result.child(crate::chrome_ui::status("", recent, &t)

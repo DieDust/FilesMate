@@ -32,21 +32,6 @@ fn root_end(path: &str) -> usize {
     0
 }
 
-/// The launcher keeps the volume or share and the two nearest folders visible.
-pub(crate) fn launcher(path: &str) -> String {
-    let path = display(path);
-    let root_len = root_end(&path);
-    if root_len == 0 {
-        return path;
-    }
-    let (root, rest) = path.split_at(root_len);
-    let mut levels = rest.trim_end_matches('\\').rsplitn(3, '\\');
-    match (levels.next(), levels.next(), levels.next()) {
-        (Some(leaf), Some(parent), Some(_)) => format!("{root}…\\{parent}\\{leaf}"),
-        _ => path,
-    }
-}
-
 // Choose the most surrounding text that fits, without separating UTF-8 bytes.
 pub(crate) fn middle<F: FnMut(&str) -> bool>(prefix: &str, value: &str, mut fits: F) -> String {
     let chars: Vec<_> = value.chars().collect();
@@ -100,11 +85,10 @@ mod tests {
         shortened(&path, |s| s.chars().count() <= width)
     }
     #[test]
-    fn launcher_abbreviates_deep_paths_and_preserves_rooted_paths() {
-        assert_eq!(launcher(r"\\?\D:\工作\报告\素材"), r"D:\…\报告\素材");
-        assert_eq!(launcher(r"\\?\UNC\资料机\团队\项目\报告\素材"), r"\\资料机\团队\…\报告\素材");
-        assert_eq!(launcher(r"D:\报告\素材"), r"D:\报告\素材");
-        assert_eq!(launcher(r"\\资料机\团队"), r"\\资料机\团队");
+    fn a_wide_result_keeps_all_folders_visible() {
+        assert_eq!(at(r"\\?\D:\Project A\docs\api", 80), r"D:\Project A\docs\api");
+        assert_eq!(at(r"\\?\D:\Project B\docs\api", 80), r"D:\Project B\docs\api");
+        assert_eq!(at(r"\\?\D:\Project A\docs\api", 19), r"D:\…\docs\api");
     }
     #[test]
     fn drive_unc_and_directories_keep_their_display_identity() {

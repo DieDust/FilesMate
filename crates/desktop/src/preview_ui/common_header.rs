@@ -91,7 +91,7 @@ pub(super) fn file_details(file: &LocatedFile, information: Option<&super::FileI
         (Glyph::Folder, tr("文件夹").to_owned())
     } else {
         let glyph = match extension.as_str() {
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tiff" | "tif" | "heic" | "ico" | "avif" => Glyph::Picture,
+            "png" | "apng" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tiff" | "tif" | "heic" | "ico" | "avif" => Glyph::Picture,
             "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "wmv" | "wav" | "mp3" | "m4a" | "flac" | "aac" | "ogg" | "wma" => Glyph::Media,
             "zip" | "7z" | "tar" | "gz" | "rar" => Glyph::Files,
             "exe" | "msi" | "lnk" => Glyph::Application,

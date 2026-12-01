@@ -7,6 +7,10 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 mod registry;
+#[cfg(windows)]
+mod attribution;
+#[cfg(windows)]
+pub(crate) use attribution::command_sources;
 
 const MAX_RECORDS: usize = 1024;
 const MAX_CHILDREN: usize = 256;

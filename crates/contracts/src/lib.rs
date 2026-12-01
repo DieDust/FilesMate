@@ -511,6 +511,11 @@ pub enum MediaPhase {
     Failed,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoEncoding {
+    pub codec: String,
+    pub frame_rate: Option<(u32, u32)>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediaStatus {
     pub phase: MediaPhase,
     pub command_sequence: u64,
@@ -519,6 +524,8 @@ pub struct MediaStatus {
     pub width: u32,
     pub height: u32,
     pub has_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<VideoEncoding>,
     pub can_seek: bool,
     pub volume: f64,
     pub muted: bool,

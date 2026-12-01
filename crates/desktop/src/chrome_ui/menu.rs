@@ -319,11 +319,33 @@ impl MenuView {
     /// Keep keyboard identity and scroll handles, but do not append late extensions
     /// after Properties or retain removed/filtered commands as grey duplicates.
     pub fn replace_context_commands(&mut self, model:Model, icons:BTreeMap<u64,Icon>, cx:&mut Context<Self>) {
-        self.navigation=refresh::retain_navigation(&self.model,&model,&self.navigation);
-        self.model=model;self.icons=icons;
-        self.rows.borrow_mut().clear();
+        if self.model.items != model.items || self.model.quick != model.quick {
+            self.navigation = refresh::retain_navigation(&self.model, &model, &self.navigation);
+            self.model = model;
+            self.rows.borrow_mut().clear();
+        }
+        self.icons = icons;
         cx.notify();
     }
+    pub(crate) fn suspend_context_commands(&mut self, reason: &str, cx: &mut Context<Self>) {
+        fn disable(items: &mut [Item], reason: &str) {
+            for item in items {
+                if item.enabled {
+                    item.enabled = false;
+                    item.disabled_reason = Some(reason.into());
+                }
+                if let Kind::Submenu(children) = &mut item.kind {
+                    disable(children, reason);
+                }
+            }
+        }
+        disable(&mut self.model.items, reason);
+        if let Some(quick) = &mut self.model.quick { disable(quick, reason); }
+        self.lazy_commands.clear();
+        self.keyboard_focus_pending = true;
+        cx.notify();
+    }
+
     fn plain_pointer_enabled(&self)->bool {
         static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
         cfg!(windows) && *ON.get_or_init(||!std::env::var_os("FILESMATE_MENU_POINTER").is_some_and(|v|v=="0"))
@@ -564,7 +586,7 @@ impl MenuView {
             widths.store.entry(key).or_default().insert(value.to_owned(),measured);widths.count+=1;
             measured
         };
-        let has_icons = items.iter().any(|item| self.icons.contains_key(&item.id));
+        let has_icons = self.row_icon.is_some() || items.iter().any(|item| self.icons.contains_key(&item.id));
         let width = items
             .iter()
             .filter(|i| !matches!(i.kind, Kind::Separator))
@@ -705,7 +727,7 @@ impl MenuView {
         };
         let root = path.is_empty();
         let items = self.model.at(&path);
-        let has_icons = items.iter().any(|item| self.icons.contains_key(&item.id));
+        let has_icons = self.row_icon.is_some() || items.iter().any(|item| self.icons.contains_key(&item.id));
         let panel_index = path.len();
         let owners:Vec<_>=path.iter().enumerate().filter_map(|(depth,index)|self.model.at(&path[..depth]).get(*index).map(|item|item.id)).collect();
         let radio_groups:Vec<_>=selection::groups(items).into_iter().map(|group|{
@@ -1038,7 +1060,8 @@ impl MenuView {
             let top = geometry.thumb_top(-f32::from(scroll.offset().y));
             let left = bounds.right() - px(3.);
             let rail_bounds=Bounds::new(point(left,bounds.top()),size(px(3.),bounds.size.height));
-            let alpha=crate::scrollbar::opacity(("menu-rail-fade",panel_index),rail_bounds,f32::from(scroll.offset().y),overflow,false,reduce_motion,window,cx);
+            let alpha = crate::scrollbar::quiet_opacity(("menu-rail-fade", panel_index),
+                bounds, reduce_motion, window, cx);
             window.paint_quad(fill(rail_bounds, crate::scrollbar::ink(track_color,alpha)));
             window.paint_quad(fill(Bounds::new(point(left, bounds.top() + px(top)), size(px(3.), px(geometry.thumb))), crate::scrollbar::ink(thumb_color,alpha)));
         }).absolute().size_full();

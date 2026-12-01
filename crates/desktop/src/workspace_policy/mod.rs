@@ -1,6 +1,7 @@
 //! Policy adapters only. Existing actors, session snapshots and window hosts do the work.
 pub(crate) mod cloud;
 pub(crate) mod home;
+pub(crate) mod recent_files;
 use crate::*;
 use fm_settings::workspace_policy::{
     ActivationHistory, OpenTarget, StartupConsumer, StartupPlan, WorkspaceCommand,

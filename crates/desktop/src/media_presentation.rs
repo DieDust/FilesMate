@@ -19,18 +19,6 @@ pub(super) fn clocks(status: Option<&MediaStatus>, draft_seek: Option<u64>) -> (
     (elapsed, total)
 }
 
-pub(super) fn metadata(extension: &str, audio_only: bool, status: Option<&MediaStatus>) -> String {
-    let mut fields = Vec::new();
-    if !extension.is_empty() { fields.push(extension.to_uppercase()); }
-    if let Some(status) = loaded(status) {
-        if !audio_only && status.width > 0 && status.height > 0 {
-            fields.push(format!("{} \u{d7} {}", status.width, status.height));
-        }
-        if status.duration_ms > 0 { fields.push(time::time_label(status.duration_ms)); }
-    }
-    fields.join(" \u{b7} ")
-}
-
-pub(super) fn picture_height(viewport: f32, transport: f32, gap: f32, footer: f32) -> f32 {
-    (viewport - transport - gap * 1.5 - footer).max(0.)
+pub(super) fn picture_height(viewport: f32, transport: f32, gap: f32) -> f32 {
+    (viewport - transport - gap * 1.5).max(0.)
 }

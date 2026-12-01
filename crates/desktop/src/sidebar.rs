@@ -12,6 +12,7 @@ use std::{cell::RefCell,rc::Rc,collections::BTreeMap};
 
 #[derive(Default)]
 pub(crate) struct State {
+    rendered_session: std::cell::Cell<Option<u64>>,
     bounds:Rc<RefCell<BTreeMap<Group,Bounds<Pixels>>>>,
     reorder:Option<Reorder>,
     feedback:RefCell<BTreeMap<u64,Rc<std::cell::Cell<feedback::Feedback>>>>,
@@ -31,22 +32,32 @@ impl Render for GroupDrag {
 }
 
 impl Browser {
+    pub(crate) fn main_sidebar_retracted(&self, cx: &App) -> bool {
+        let tab = &self.tabs[self.active];
+        if tab.kind == TabKind::Settings {
+            return !tab.panes.settings_sidebar_open;
+        }
+        self.preferences.read(cx).prefs.sidebar.retracted
+    }
+
     pub(crate) fn main_sidebar_expanded_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
         let sidebar=&self.preferences.read(cx).prefs.sidebar;
         let normal=sidebar.width.map(f32::from).unwrap_or_else(||chrome::sidebar_width(width,density));
         workspace_host::sidebar_width(self,normal,width)
     }
     pub(crate) fn main_sidebar_width(&self,width:f32,density:chrome::Density,cx:&App)->f32 {
-        let target=if self.preferences.read(cx).prefs.sidebar.retracted {motion::COLLAPSED}
+        let target=if self.main_sidebar_retracted(cx) {motion::COLLAPSED}
             else {self.main_sidebar_expanded_width(width,density,cx)};
         workspace_host::sidebar_motion(self).borrow().value(target)
     }
     pub(crate) fn tick_sidebar_motion(&self,w:&mut Window,cx:&mut Context<Self>) {
         let width=workspace_host::pane_chrome_width(self,w);
         let expanded=self.main_sidebar_expanded_width(width,chrome::Density::for_width(width),cx);
-        let retracted=self.preferences.read(cx).prefs.sidebar.retracted;
-        let theme=self.theme.read(cx);
-        let immediate=theme.reduce_motion||theme.animation_ms==0||workspace_host::sidebar_resizing(self);
+        let retracted = self.main_sidebar_retracted(cx);
+        let theme = self.theme.read(cx);
+        let session = Some(self.tabs[self.active].session.id);
+        let changed_tab = self.sidebar_state.rendered_session.replace(session) != session;
+        let immediate = changed_tab || theme.reduce_motion || theme.animation_ms == 0 || workspace_host::sidebar_resizing(self);
         let active=workspace_host::sidebar_motion(self).borrow_mut().advance(expanded,retracted,immediate,Instant::now());
         if active {w.request_animation_frame();cx.notify();}
     }
@@ -91,16 +102,26 @@ impl Browser {
             Err(error)=>self.operation_error(error,cx),
         }
     }
-    fn toggle_main_sidebar(&mut self,cx:&mut Context<Self>) {
-        let mut next=self.preferences.read(cx).prefs.sidebar.clone();next.retracted=!next.retracted;
-        match self.preferences.update(cx,|prefs,cx|prefs.replace_sidebar(next,cx)) {
-            Ok(())=>{record(serde_json::json!({"event":"sidebar_retracted","value":self.preferences.read(cx).prefs.sidebar.retracted}));
-                self.accessibility_epoch+=1;cx.notify();}
-            Err(error)=>self.operation_error(error,cx),
+    fn toggle_main_sidebar(&mut self, cx: &mut Context<Self>) {
+        let is_settings = self.tabs[self.active].kind == TabKind::Settings;
+        let retracted = !self.main_sidebar_retracted(cx);
+        if is_settings {
+            self.tabs[self.active].panes.settings_sidebar_open = !retracted;
+        } else {
+            let mut next = self.preferences.read(cx).prefs.sidebar.clone();
+            next.retracted = retracted;
+            if let Err(error) = self.preferences.update(cx, |prefs, cx| prefs.replace_sidebar(next, cx)) {
+                self.operation_error(error, cx);
+                return;
+            }
         }
+        workspace_host::sidebar_motion(self).borrow_mut().request_toggle();
+        record(serde_json::json!({"event":"sidebar_retracted","value":retracted,"settings":is_settings}));
+        self.accessibility_epoch += 1;
+        cx.notify();
     }
     pub(crate) fn sidebar_retract_button(&self, node: u64, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
-        let t=self.theme.read(cx).clone();let retracted=self.preferences.read(cx).prefs.sidebar.retracted;
+        let t=self.theme.read(cx).clone();let retracted=self.main_sidebar_retracted(cx);
         let focus = self.semantic_focus(node, cx); let key_focus = focus.clone();
         let label=if retracted {fm_settings::localization::tr("展开侧栏")} else {fm_settings::localization::tr("收起侧栏")};
         let hint_theme = t.clone();

@@ -1200,9 +1200,8 @@ impl SearchPanel {
             let label_key = format!("quick-app-label-{i}");
             let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
             let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let parent_label = crate::ui_elided_label::directory_label::launcher(&parent);
             let location = self.result_location(
-                &format!("quick-app-location-{i}"), parent_label, parent, false, m, cx);
+                &format!("quick-app-location-{i}"), parent, false, m, cx);
             let name = div().min_w_0().truncate().line_height(px((roles.quick_name_size * 1.25).ceil()))
                 .text_size(px(roles.quick_name_size)).child(crate::ui_elided_label::label(
                     label.clone(), roles.quick_name_size, crate::ui_elided_label::Elide::Middle)
@@ -1628,6 +1627,10 @@ impl SearchPanel {
     fn typed_quick_path(&self, cx: &App) -> bool {
         self.surface == Surface::Quick
             && crate::typed_navigation::quick_path(&self.query.read(cx).buffer.text).is_some()
+    }
+    pub(crate) fn history_clear_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.notice = fm_settings::localization::format("尚未保存：{e}", &[("e", error)]);
+        cx.notify();
     }
     pub(crate) fn path_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.notice = error;
@@ -2238,12 +2241,8 @@ impl SearchPanel {
         } else { label.clone() };
         let tooltip = command.as_ref().map(|p| p.tooltip()).unwrap_or_else(|| accessible_label.clone());
         let tooltip_theme = t.clone();
-        let quick_action_fill = (self.surface == Surface::Quick && kind == Kind::Icon
-            && !disabled && (quick_icon_action(key) || matches!(key, "search-submit" | "search-trigger-matching"))).then(|| {
-            let base = quick_selected_ink(&t);
-            (rgb(ui_style::blend(t.accent, base, 0.28)),
-                rgb(ui_style::blend(t.accent, base, 0.45)), rgb(t.accent))
-        });
+        let quick_feedback = self.surface == Surface::Quick && kind == Kind::Icon
+            && !disabled && (quick_icon_action(key) || matches!(key, "search-submit" | "search-trigger-matching"));
         let focus = self.focus_handle(key, disabled, w, cx);
         let disclosure = if matches!(action, Action::QuickFilterAdvanced) {
             Some(self.quick_filter_advanced)
@@ -2436,11 +2435,8 @@ impl SearchPanel {
                 ui_catalog::Glyph::ChevronDown
             } else { ui_catalog::Glyph::ChevronRight }, 10., t.muted));
         }
-        if let Some((hover, press, edge)) = quick_action_fill {
-            button = button.border_1().border_color(transparent_black())
-                .hover(|d| d.bg(hover).border_color(edge))
-                .focus(|d| d.bg(hover).border_color(edge))
-                .active(|d| d.bg(press).border_color(edge));
+        if quick_feedback {
+            button = row_action_feedback(button, &t);
         }
         if key.starts_with("quick-filter-clear-") {
             button = button.child(ui_style::glyph(ui_catalog::Glyph::Close, 12., t.muted));
@@ -2465,7 +2461,7 @@ impl SearchPanel {
         if !disabled {
             button = button
                 .cursor_pointer()
-                .when(!is_choice && quick_action_fill.is_none(), |d| {
+                .when(!is_choice && !quick_feedback, |d| {
                     d.hover(move |s| {
                         s.bg(ui_style::role_surface(
                             &t,
@@ -3408,7 +3404,8 @@ impl SearchPanel {
                     cx.stop_propagation();
                 }
             }))
-            .when(quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size), |d|
+            .when(context_visibility::show_row_hint(self.host_menu_requested)
+                && quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size), |d|
                 d.tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:tooltip.clone(),theme:hint_theme.clone()}).into()));
         if let Some(label)=label {
             if !clear && width.is_none() {
@@ -3462,9 +3459,7 @@ impl SearchPanel {
             .w(px(m.control * 2. + m.gap / 2.));
         if show {
             let t = self.theme.read(cx).clone();
-            let mut controls = div().flex().items_center().gap(px(m.gap / 2.))
-                .rounded(px(ui_style::Metrics::new(&t).control_radius))
-                .bg(ui_style::surface(&t, quick_query_well(&t)));
+            let mut controls = row_action_capsule(&t, m.gap / 2.);
             for (key, label, command) in [
                 (reveal_key, "打开所在位置", reveal),
                 (copy_key, "复制完整路径", copy),
@@ -3483,7 +3478,7 @@ impl SearchPanel {
         actions
     }
 
-    fn result_location(&self, key: &str, label: String, full: String, selected: bool,
+    fn result_location(&self, key: &str, full: String, selected: bool,
         m: Metrics, cx: &App) -> AnyElement {
         let theme = self.theme.read(cx).clone();
         let size = ui_style::Metrics::new(&theme).quick_details_size;
@@ -3493,7 +3488,8 @@ impl SearchPanel {
             .flex().items_center().truncate().text_size(px(size))
             .line_height(px((size * 1.25).ceil()))
             .text_color(rgb(quick_detail_ink(&theme, selected)))
-            .child(crate::ui_elided_label::label(label, size, crate::ui_elided_label::Elide::Directory)
+            .child(crate::ui_elided_label::label(crate::ui_elided_label::directory_label::display(&full),
+                size, crate::ui_elided_label::Elide::Directory)
                 .with_inherited_line_height())
             .when(!full.is_empty() && context_visibility::show_row_hint(self.host_menu_requested)
                 && quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size),
@@ -3558,13 +3554,13 @@ impl SearchPanel {
             crate::ui_elided_label::label(row.title.clone(),roles.quick_name_size,
                 crate::ui_elided_label::Elide::Middle).with_inherited_line_height()
                 .with_search_matches(row.title_matches,rgb(t.accent).into()).with_name_hit(name_hit.clone(),row.title.len()));
-        let folder_label=crate::ui_elided_label::directory_label::launcher(&row.location);
         let narrow=row.narrow.clone().filter(|_|row.open.is_some() && self.host.is_some());
         let parent=if let Some(run)=narrow {
+            let folder_label = crate::ui_elided_label::directory_label::display(&row.location);
             self.quick_path_control(&format!("quick-narrow-folder-{index}"),Some(folder_label),
                 row.location.clone(),run,None,false,row.selected,m,w,cx)
         } else {
-            self.result_location(&format!("quick-path-{index}"), folder_label, row.location.clone(), row.selected, m, cx)
+            self.result_location(&format!("quick-path-{index}"), row.location.clone(), row.selected, m, cx)
         };
         let selected = row.selected;
         let actions = self.quick_row_actions(&row.key, &format!("quick-result-{index}"),
@@ -4029,7 +4025,24 @@ fn quick_shell_fill(t: &ThemeSnapshot) -> Background {
 fn quick_hairline(t: &ThemeSnapshot) -> Hsla {
     rgba((quick_mix(t.border, t.text, 1, 6) << 8) | 0x73).into()
 }
-fn quick_enter<E: IntoElement + Styled + 'static>(
+pub(crate) fn row_action_capsule(theme: &ThemeSnapshot, gap: f32) -> Div {
+    div().flex_none().flex().items_center().gap(px(gap))
+        .rounded(px(ui_style::Metrics::new(theme).control_radius))
+        .bg(ui_style::surface(theme, quick_query_well(theme)))
+}
+
+pub(crate) fn row_action_feedback(button: Stateful<Div>, theme: &ThemeSnapshot) -> Stateful<Div> {
+    let base = quick_selected_ink(theme);
+    let edge = rgb(theme.accent);
+    let hover = rgb(ui_style::blend(theme.accent, base, 0.28));
+    let press = rgb(ui_style::blend(theme.accent, base, 0.45));
+    button.border_1().border_color(transparent_black())
+        .hover(|d| d.bg(hover).border_color(edge))
+        .focus(|d| d.bg(hover).border_color(edge))
+        .active(|d| d.bg(press).border_color(edge))
+}
+
+pub(crate) fn quick_enter<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,
     element: E,
     theme: &ThemeSnapshot,

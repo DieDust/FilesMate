@@ -37,25 +37,3 @@ pub(super) fn extensions(direct:bool,rows:Vec<Item>,label:&str,status:&str)->Vec
  }
  #[test] fn explicit_direct_mode_retains_vendor_order(){let rows=vec![Item::command(9,"A"),Item::command(4,"B")];assert_eq!(extensions(true,rows.clone(),"Windows","Loading"),rows);}
 }
-
-// Replace status-only placeholders, not commands. Otherwise reconciliation keeps
-// an obsolete Loading heading above the authenticated extension snapshot.
-pub(super) fn clear_status(items:&mut Vec<Item>,direct_ready:bool){
- if direct_ready {items.retain(|item|item.id!=EXTENSIONS);}
- use crate::chrome_ui::model::Kind;
- for item in items {if item.id==EXTENSIONS {if let Kind::Submenu(rows)=&mut item.kind {rows.retain(|row|!matches!(row.kind,Kind::Heading));}}}
-}
-#[cfg(test)] mod placeholder_tests{
- use super::*; use crate::chrome_ui::model::Kind;
- #[test]fn clearing_status_preserves_real_disabled_command(){
- let mut rows=extensions(false,vec![Item::heading("Loading"),Item::command(42,"Disabled").enabled(false)],"Windows","");clear_status(&mut rows,false);
- let Kind::Submenu(children)=&rows[0].kind else{panic!()};assert_eq!(children.len(),1);assert_eq!(children[0].id,42);assert!(!children[0].enabled);
- }
-}
-
-#[cfg(test)]mod direct_transition_tests{
- use super::*;
- #[test]fn explicit_direct_transition_drops_only_placeholder_wrapper(){
- let mut old=extensions(true,vec![],"Windows","Loading");old.push(Item::command(12,"Properties"));clear_status(&mut old,true);assert_eq!(old.len(),1);assert_eq!(old[0].id,12);
- }
-}

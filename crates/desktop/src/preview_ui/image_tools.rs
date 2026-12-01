@@ -109,21 +109,32 @@ fn button(
     let action = state.action;
     let click = on_action.clone();
     let wide = caption.is_some();
+    let primary = state.kind == Kind::PlayPause;
+    let edge = if matches!(state.kind, Kind::PlayPause | Kind::Loop) {
+        crate::media_controls::transport_button_edge(theme)
+    } else {
+        super::common_header::metrics(theme).action_edge
+    };
     let mut control = div().id(("preview-image-control", state.kind as usize))
         .font(ui_style::font(theme))
-        .h(px(super::common_header::metrics(theme).action_edge)).min_w_0().flex_shrink_0().flex().items_center().justify_center()
+        .h(px(edge)).min_w_0().flex_shrink_0().flex().items_center().justify_center()
         .gap(px(4.)).rounded(px(crate::ui_style::CornerRadii::new(theme).control))
         .text_size(px(theme.details_font_size)).text_color(rgb(if enabled {theme.text} else {theme.muted}))
-        .when(!wide, |d| d.w(px(super::common_header::metrics(theme).action_edge)))
+        .when(!wide, |d| d.w(px(edge)))
         .when(wide, |d| d.px(px(6.)).min_w(px(if glyph.is_some() {28.} else {52.})))
-        .when(selected, |d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::FileSelected)))
-        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::ControlHover))))
+        .when(primary, |d| d.bg(ui_style::surface(theme, if enabled {theme.accent} else {theme.selected})))
+        .when(selected && !primary, |d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::FileSelected)))
+        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(if primary {
+            ui_style::surface(theme, ui_style::blend(theme.on_accent, theme.accent, 0.12))
+        } else { ui_style::role_surface(theme, ui_style::SurfaceRole::ControlHover) })))
         .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
         .when(enabled, |d| d.on_click(move |event, window, cx| {
             if !event.is_keyboard() { if let Some(action) = action { click(action, window, cx); } }
             cx.stop_propagation();
         }));
-    if let Some(icon) = glyph {
+    if primary {
+        control = control.child(crate::media_controls::playback_icon(selected, if enabled {theme.on_accent} else {theme.muted}));
+    } else if let Some(icon) = glyph {
         control = control.child(ui_style::glyph(icon, 14., if enabled {theme.text} else {theme.muted}));
     }
     if let Some(caption) = caption {
@@ -193,7 +204,7 @@ fn timeline(
     let enabled = state.enabled && progress.is_some();
     if !enabled { gesture.reset(); }
     let position = progress.unwrap_or(0.);
-    let inset = (theme.gap * 0.5).clamp(3., 8.);
+    let inset = (theme.gap * 0.5).clamp(6., 8.);
     let paint_gesture = gesture.clone();
     let measure_gesture = gesture.clone();
     let down_gesture = gesture.clone();
@@ -252,11 +263,14 @@ fn timeline(
                 let width = (f32::from(bounds.size.width) - inset * 2.).max(0.);
                 let x = bounds.left() + px(inset);
                 let y = bounds.top() + bounds.size.height / 2.;
-                let track = Bounds::new(point(x, y - px(1.5)), size(px(width), px(3.)));
-                window.paint_quad(fill(track, rgb(rail)).corner_radii(px(1.5)));
+                let track = Bounds::new(point(x, y - px(2.5)), size(px(width), px(5.)));
+                window.paint_quad(fill(track, rgb(rail)).corner_radii(px(2.5)));
                 if progress.is_some() && width > 0. {
-                    window.paint_quad(fill(Bounds::new(track.origin, size(px(width * position), track.size.height)), rgb(ink)).corner_radii(px(1.5)));
-                    window.paint_quad(fill(Bounds::new(point(x + px(width * position) - px(3.), y - px(3.)), size(px(6.), px(6.))), rgb(ink)).corner_radii(px(3.)));
+                    let x = x + px(width * position);
+                    window.paint_quad(fill(Bounds::new(track.origin, size(px(width * position), track.size.height)), rgb(ink)).corner_radii(px(2.5)));
+                    if enabled {
+                        window.paint_quad(fill(Bounds::new(point(x - px(6.), y - px(6.)), size(px(12.), px(12.))), rgb(ink)).corner_radii(px(6.)));
+                    }
                 }
             }).absolute().top_0().left_0().size_full());
     decorate(control, ControlState {kind: Kind::Timeline, action: None, label, enabled,
@@ -273,21 +287,17 @@ pub(crate) fn animation_transport(
     on_action: OnAction,
     decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
 ) -> Div {
-    use super::common_header::{tool_group, tool_group_color, tool_row, tool_strip};
-    let button_theme = super::markdown_view::colors::surface(theme, tool_group_color(theme));
-    let play = button(&button_theme, ControlState {kind: Kind::PlayPause, action: Some(Action::TogglePlaying),
+    let play = button(theme, ControlState {kind: Kind::PlayPause, action: Some(Action::TogglePlaying),
         label: if state.playing {labels.pause} else {labels.play}, enabled: state.enabled,
-        selected: false, value: None}, Some(if state.playing {Glyph::Pause} else {Glyph::Play}),
-        None, &on_action, decorate);
+        selected: state.playing, value: None}, None, None, &on_action, decorate);
     let elapsed = time_control(theme, Kind::Elapsed, Some(state.elapsed_ms), decorate);
     let track = timeline(theme, state, labels.timeline, gesture, &on_action, decorate);
     let duration = time_control(theme, Kind::Duration, state.duration_ms.filter(|ms| *ms > 0), decorate);
-    let loop_control = button(&button_theme, ControlState {kind: Kind::Loop, action: Some(Action::ToggleLoop),
-        label: labels.loop_playback.clone(), enabled: state.enabled, selected: state.looping, value: None},
-        Some(Glyph::Refresh), Some(labels.loop_playback), &on_action, decorate);
-    tool_strip(theme).border_t_1()
-        .child(tool_row(theme).gap(px(theme.gap * 0.5))
-            .child(tool_group(theme).child(play))
-            .children([elapsed, track, duration])
-            .child(tool_group(theme).child(loop_control)))
+    let loop_control = button(theme, ControlState {kind: Kind::Loop, action: Some(Action::ToggleLoop),
+        label: labels.loop_playback, enabled: state.enabled, selected: state.looping, value: None},
+        Some(Glyph::Refresh), None, &on_action, decorate);
+    super::body_style::panel(div(), theme, theme.raised)
+        .w_full().min_w_0().flex_none().flex().items_center()
+        .gap(px(theme.gap * 0.5)).px(px(theme.gap * 0.5)).py(px(3.))
+        .children([play, elapsed, track, duration, loop_control])
 }

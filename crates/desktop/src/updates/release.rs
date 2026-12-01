@@ -53,7 +53,9 @@ struct Asset {
 }
 
 fn installer(name: &str, polish: u32) -> bool {
-    if name == format!("FilesMate-Rust-Polish{polish}-Upgrade-x64.exe") {
+    if name == format!("FilesMate-Polish{polish}-Setup-x64.exe")
+        || name == format!("FilesMate-Rust-Polish{polish}-Upgrade-x64.exe")
+    {
         return true;
     }
     let prefix = format!("FilesMate-TestBeta-Polish{polish}-SetupR");
@@ -156,6 +158,18 @@ mod tests {
         assert_eq!(value.version, &NEWER[1..]);
         assert_eq!(value.asset_url, format!("https://github.com/DieDust/FilesMate/releases/download/{NEWER}/{ASSET}"));
         assert_eq!(value.notes, "## 修正\n标签表头");
+    }
+
+    #[test]
+    fn discovers_both_github_installer_names_without_selecting_portable() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for name in ["FilesMate-Polish142-Setup-x64.exe", "FilesMate-Rust-Polish142-Upgrade-x64.exe"] {
+            let result = select(json!([release(NEWER, name, Some(digest.clone()), false)])
+                .to_string().as_bytes(), CURRENT).unwrap().unwrap();
+            assert!(result.asset_url.ends_with(name));
+        }
+        let portable = release(NEWER, "FilesMate-Polish142-Portable-x64.zip", Some(digest), false);
+        assert!(select(json!([portable]).to_string().as_bytes(), CURRENT).unwrap().is_none());
     }
 
     #[test]

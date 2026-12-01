@@ -336,6 +336,34 @@ fn fixed_path(path: &std::path::Path) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr())==3 }
 }
 
+/// Decode only the image referenced by an installed classic verb.
+pub(crate) fn registered_menu_icon(location: &str) -> Option<Pixels> {
+    use windows::{Win32::UI::{Shell::ExtractIconExW, WindowsAndMessaging::HICON}, core::PCWSTR};
+    let (path, index) = location.rsplit_once(',')
+        .and_then(|(path, index)| Some((path.trim(), index.trim().parse::<i32>().ok()?)))
+        .unwrap_or((location.trim(), 0));
+    let path = path.trim_matches('"');
+    let file = std::path::Path::new(path);
+    if !fixed_path(file) || !file.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+        matches!(ext.to_ascii_lowercase().as_str(), "exe" | "dll" | "ico" | "icl"))
+    {
+        return None;
+    }
+    let (_lease, _) = open_regular_file(file).ok()?;
+    let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let mut raw = HICON::default();
+    let count = unsafe { ExtractIconExW(PCWSTR(path.as_ptr()), index, Some(&mut raw), None, 1) };
+    if raw.0.is_null() { return None; }
+    let icon = Icon(raw.0);
+    if count != 1 { return None; }
+    let edge = 32;
+    let mut surface = Surface::new(edge).ok()?;
+    let black = surface.draw(&icon, edge, 0).ok()?;
+    let white = surface.draw(&icon, edge, 255).ok()?;
+    let bgra = recover_alpha(&black, &white).ok()?;
+    bgra.chunks_exact(4).any(|pixel| pixel[3] != 0).then_some(Pixels { edge, bgra })
+}
+
 fn shortcut_frame(shortcut: &super::model::IconFile,edge:u16) -> io::Result<Pixels> {
     use std::io::Read;
     use super::model::MAX_REQUEST;

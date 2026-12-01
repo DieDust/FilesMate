@@ -97,6 +97,22 @@ impl QuickFolderState {
     }
 }
 impl Browser {
+    pub(super) fn clear_query_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = search_process::clear_query_history(cx) {
+            let panel = self.search_panel.clone();
+            cx.spawn(async move |_, cx| {
+                if let Err(error) = task.await {
+                    let _ = panel.update(cx, |panel, cx| panel.history_clear_failed(error, cx));
+                }
+            }).detach();
+            return;
+        }
+        let result = self.preferences.update(cx, |state, cx| state.clear_query_history(cx));
+        if let Err(error) = result {
+            self.search_panel.update(cx, |panel, cx| panel.history_clear_failed(error, cx));
+        }
+    }
+
     pub(super) fn open_quick_result(&mut self, row: RowId, file: LocatedFile, cx: &mut Context<Self>) {
         if self.is_primary || !self.quick_projection_current() { return; }
         let tab = &self.tabs[self.active];

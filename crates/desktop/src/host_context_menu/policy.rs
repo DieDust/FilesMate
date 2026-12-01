@@ -65,13 +65,3 @@ pub fn reason_key(reason: fm_application::context_menu::Disabled) -> &'static st
         ShellUnavailable(_)=>"context.reason.windows_unavailable",
     }
 }
-
-/// Quick uses a Directory-shaped query host. Window role, not its backing tab alone,
-/// determines the default menu presentation. Saved customization still takes priority.
-pub fn indexed_scene(is_primary:bool,is_directory:bool)->bool { !is_primary || !is_directory }
-#[cfg(test)]mod scene_tests {
- use super::indexed_scene;
- #[test]fn quick_directory_shaped_host_is_always_indexed(){assert!(indexed_scene(false,true));assert!(indexed_scene(false,false));}
- #[test]fn ordinary_main_directory_stays_full(){assert!(!indexed_scene(true,true));}
- #[test]fn main_search_tab_stays_indexed(){assert!(indexed_scene(true,false));}
-}

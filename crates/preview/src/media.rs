@@ -1,11 +1,11 @@
-//! Bounded, versioned, persistent read-only media child. Only a Play command starts it.
+//! Bounded, versioned read-only media child for playback or media information.
 use fm_contracts::*;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
@@ -24,6 +24,7 @@ struct Open {
     file: LocatedFile,
     volume: f64,
     muted: bool,
+    play_on_open: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct CommandPacket {
@@ -50,24 +51,47 @@ pub struct Update {
     pub stopped: bool,
 }
 pub struct Handle {
-    tx: SyncSender<MediaCommand>,
+    queue: Mutex<CommandQueue>,
     pub cancel: Cancel,
 }
+struct CommandQueue {
+    sent: u64,
+    tx: SyncSender<QueuedCommand>,
+}
+struct QueuedCommand {
+    sequence: u64,
+    command: MediaCommand,
+}
+pub struct Commands(Receiver<QueuedCommand>);
+
 impl Handle {
     pub fn command(&self, command: MediaCommand) -> Result<(), String> {
         if matches!(command, MediaCommand::Stop) {
             self.cancel.cancel();
             return Ok(());
         }
+        self.submit(command).map(|_| ())
+    }
+
+    /// The returned sequence is acknowledged by the worker after the seek.
+    pub fn seek(&self, position_ms: u64) -> Result<u64, String> {
+        self.submit(MediaCommand::Seek(position_ms))
+    }
+
+    fn submit(&self, command: MediaCommand) -> Result<u64, String> {
         if self.cancel.is_cancelled() {
             return Err("媒体会话已结束，请重新播放".into());
         }
         if !command.valid() {
             return Err("媒体命令参数无效".into());
         }
-        self.tx
-            .try_send(command)
-            .map_err(|_| "媒体命令队列暂满".into())
+        let mut queue = self.queue.lock().map_err(|_| "媒体命令队列不可用".to_owned())?;
+        let sequence = queue.sent.checked_add(1).filter(|&n| n != u64::MAX)
+            .ok_or_else(|| "媒体命令序号已用尽".to_owned())?;
+        queue.tx.try_send(QueuedCommand { sequence, command })
+            .map_err(|_| "媒体命令队列暂满".to_owned())?;
+        queue.sent = sequence;
+        Ok(sequence)
     }
 }
 impl Drop for Handle {
@@ -75,9 +99,9 @@ impl Drop for Handle {
         self.cancel.cancel();
     }
 }
-pub fn channel(cancel: Cancel) -> (Handle, Receiver<MediaCommand>) {
+pub fn channel(cancel: Cancel) -> (Handle, Commands) {
     let (tx, rx) = mpsc::sync_channel(8);
-    (Handle { tx, cancel }, rx)
+    (Handle { queue: Mutex::new(CommandQueue { sent: 0, tx }), cancel }, Commands(rx))
 }
 fn write_json(out: &mut impl Write, value: &impl Serialize, limit: usize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
@@ -179,7 +203,8 @@ pub fn run(
     file: LocatedFile,
     volume: f64,
     muted: bool,
-    commands: Receiver<MediaCommand>,
+    play_on_open: bool,
+    commands: Commands,
     cancel: &Cancel,
     mut update: impl FnMut(Update) -> bool,
     mut observe: impl FnMut(crate::decoder::Metrics),
@@ -201,6 +226,7 @@ pub fn run(
         file,
         volume,
         muted,
+        play_on_open,
     };
     if serde_json::to_vec(&request)
         .map_err(io::Error::other)?
@@ -287,7 +313,6 @@ pub fn run(
         shutdown_ms: 0,
         failure: None,
     };
-    let mut sequence = 0;
     let mut opened = false;
     let mut pending = None;
     let outcome = (|| -> io::Result<()> {
@@ -309,9 +334,8 @@ pub fn run(
                 return Err(io::Error::other("原生媒体打开超过 3 秒期限"));
             }
             if pending.is_none() {
-                match commands.try_recv() {
-                    Ok(command) => {
-                        sequence += 1;
+                match commands.0.try_recv() {
+                    Ok(QueuedCommand { sequence, command }) => {
                         pending = Some(CommandPacket {
                             schema: SCHEMA,
                             nonce,
@@ -414,6 +438,7 @@ fn initial(volume: f64, muted: bool) -> MediaStatus {
         width: 0,
         height: 0,
         has_audio: false,
+        encoding: None,
         can_seek: false,
         volume,
         muted,
@@ -494,8 +519,7 @@ pub fn worker() -> i32 {
             return 3;
         }
     };
-    // Play was explicitly requested by the UI; no player exists before this process.
-    if player.play().is_err() {
+    if request.play_on_open && player.play().is_err() {
         return 3;
     }
     let (tx, rx) = mpsc::sync_channel(8);
@@ -580,7 +604,7 @@ pub fn worker() -> i32 {
         } else {
             MediaPhase::Paused
         };
-        let frame = match player.frame() {
+        let frame = match if request.play_on_open { player.frame() } else { Ok(None) } {
             Ok(f) => f,
             Err(e) => {
                 let mut s = initial(state.volume, state.muted);
@@ -600,6 +624,7 @@ pub fn worker() -> i32 {
                 width: state.width,
                 height: state.height,
                 has_audio: state.has_audio,
+                encoding: state.encoding,
                 can_seek: state.can_seek,
                 volume: state.volume,
                 muted: state.muted,
@@ -620,6 +645,24 @@ pub fn worker() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeks_acknowledge_their_accepted_queue_position() {
+        let (handle, commands) = channel(Cancel::default());
+        handle.command(MediaCommand::Pause).unwrap();
+        assert_eq!(handle.seek(2000).unwrap(), 2);
+        for position in 3..=8 {
+            assert_eq!(handle.seek(position * 1000).unwrap(), position);
+        }
+        assert!(handle.seek(9000).is_err());
+        assert_eq!(commands.0.try_recv().unwrap().sequence, 1);
+        assert_eq!(handle.seek(10000).unwrap(), 9);
+        for expected in 2..=9 {
+            let command = commands.0.try_recv().unwrap();
+            assert_eq!(command.sequence, expected);
+            assert!(matches!(command.command, MediaCommand::Seek(_)));
+        }
+    }
     fn bytes(nonce: u64, length: usize) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
         write_json(

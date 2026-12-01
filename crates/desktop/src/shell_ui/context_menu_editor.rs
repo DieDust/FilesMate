@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "context_menu_editing.rs"]
 pub(crate) mod editing;
 use editing::{caption, Edit, Target};
+#[path = "menu_library_icons.rs"]
+pub(crate) mod library_icons;
 #[path = "menu_library_sources.rs"]
-mod library_sources;
+pub(crate) mod library_sources;
 use library_sources::Source;
 use fm_settings::localization::{format as localized, tr};
 #[derive(Clone)]struct Drag {owner:EntityId,node:u64,label:String,original:ContextMenuPreferences,theme:Entity<ThemeSnapshot>}
@@ -59,6 +61,15 @@ fn label(n:&Node)->String{match &n.kind{
   if let Some(s)=key.strip_prefix("shell:"){return s.replace('&',"");}
   match key.as_str(){"system-reveal"=>tr("在文件夹中定位").into(),"system-preview"=>tr("预览").into(),NATIVE_ESCAPE=>tr("显示完整 Windows 菜单").into(),_=>MENU_COMMANDS.iter().find(|s|s.key==key).map(|s|fm_settings::localization::tr(s.label).into()).unwrap_or_else(||key.clone())}
  }}}
+fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink: u32) -> AnyElement {
+    if let Kind::Command(key) = &node.kind {
+        if let Some(icon) = library_icons::render(preferences, key, side) {
+            return icon;
+        }
+    }
+    ui_style::glyph(glyph(node), side, ink).into_any_element()
+}
+
 fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,_=>Glyph::More},Kind::Separator=>Glyph::More}}
 fn locked(n:&Node)->bool{matches!(&n.kind,Kind::Command(k)if k==NATIVE_ESCAPE)}
 fn menu_edit_error(error:Error)->&'static str{tr(match error{
@@ -250,7 +261,7 @@ impl Browser {
   let row=div().id(("menu-tree-node",id)).h(px(row_height)).flex_shrink_0().w_full().min_w_0().px(px(crate::chrome_ui::popup_row_padding(&t))).flex().items_center().gap(px(m.gap)).rounded(px(m.row_radius)).text_size(px(crate::chrome_ui::MenuRoles::LABEL)).text_color(rgb(t.text))
    .bg(if is_selected{ui_style::role_surface(&t,ui_style::SurfaceRole::ControlHover)}else{transparent_black().into()})
    .hover(|d|d.bg(ui_style::role_surface(&t,ui_style::SurfaceRole::ControlHover)))
-   .when(!separator,|d|d.child(ui_style::glyph(glyph(node),m.command_icon_size,t.muted)).child(div().flex_1().min_w_0().child(crate::ui_elided_label::label(caption,crate::chrome_ui::MenuRoles::LABEL,crate::ui_elided_label::Elide::Tail))))
+   .when(!separator,|d|d.child(menu_icon(node, &self.preferences.read(cx).prefs, m.command_icon_size, t.muted)).child(div().flex_1().min_w_0().child(crate::ui_elided_label::label(caption,crate::chrome_ui::MenuRoles::LABEL,crate::ui_elided_label::Elide::Tail))))
    .when(separator,|d|d.child(div().w_full().h(px(1.)).bg(rgb(t.border))))
    .when(group,|d|d.child(ui_style::glyph(Glyph::ChevronRight,m.command_icon_size*0.7,t.muted)))
    .when(!locked(node), |d| {
@@ -485,16 +496,12 @@ impl Browser {
             Some(semantic::Route::InputEntity(input.clone())), Some(input.read(cx).focus.clone()), frame).value(text);
         let area = MenuScrollArea::Library;
         let mut groups = BTreeMap::<Source, Vec<(&Node, String)>>::new();
-        let source_title = |source| match source {
-            Source::FilesMate => "FilesMate",
-            Source::Application(name) => name,
-            Source::UnknownExtension => tr("来源未标明的 Windows 扩展"),
-        };
         for node in tree.nodes.iter().filter(|node| !locked(node)) {
             let Kind::Command(key) = &node.kind else { continue; };
-            let source = Source::of(key);
+            let registered = key.strip_prefix("shell:").and_then(|label| library_sources::recorded(preferences, label));
+            let source = Source::of(key, registered);
             let title = caption(node, preferences);
-            if library_sources::matches(&query, &title, &label(node), key, source_title(source)) {
+            if library_sources::matches(&query, &title, &label(node), key, source.title()) {
                 groups.entry(source).or_default().push((node, title));
             }
         }
@@ -520,7 +527,7 @@ impl Browser {
                     .w(px(command_width)).h(px(29. * design.text_scale)).px_2()
                     .flex_none().min_w_0().flex().items_center().gap_2().rounded(px(radius.row)).cursor_pointer()
                     .hover(|style| style.bg(ui_style::role_surface(&theme, ui_style::SurfaceRole::ControlHover)))
-                    .child(ui_style::glyph(glyph(node), 15. * design.text_scale, theme.muted))
+                    .child(menu_icon(node, preferences, 15. * design.text_scale, theme.muted))
                     .child(div().min_w_0().truncate().child(title))
                     .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())
                     .on_drag(drag, move |drag: &Drag, offset, window, cx| {
@@ -538,7 +545,7 @@ impl Browser {
                     })));
             }
             sections = sections.child(div().w_full().min_w_0().flex().flex_col().gap(px(gap))
-                .child(self.settings_note(source_title(source), cx).px_2().font_weight(FontWeight::SEMIBOLD))
+                .child(self.settings_note(source.title(), cx).px_2().font_weight(FontWeight::SEMIBOLD))
                 .child(commands));
         }
         let cards = div().id("menu-command-list").w_full().min_w_0().max_h(px(172. * design.text_scale))

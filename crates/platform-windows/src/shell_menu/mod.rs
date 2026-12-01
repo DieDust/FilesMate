@@ -6,13 +6,15 @@ mod capture;
 pub use capture::capture_roots_scoped;
 mod protocol;
 mod projection;
-pub use protocol::{Event, Item, Mode, Request, Snapshot, Target, VERSION};
+pub use protocol::{Event, Item, MenuIcon, Mode, Request, Snapshot, Target, VERSION};
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
 mod helper;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod menu_icon;
 #[cfg(windows)]
 mod prepare;
 #[cfg(windows)]

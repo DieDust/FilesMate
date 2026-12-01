@@ -9,8 +9,12 @@ pub(crate) struct Motion {
     target: f32,
     started: Option<Instant>,
     retracted: Option<bool>,
+    toggle_requested: bool,
 }
 impl Motion {
+    pub fn request_toggle(&mut self) {
+        self.toggle_requested = true;
+    }
     pub fn value(&self, fallback: f32) -> f32 {
         self.value.unwrap_or(fallback)
     }
@@ -31,7 +35,8 @@ impl Motion {
         }
         let target = if retracted { COLLAPSED } else { expanded };
         let changed = self.retracted.is_some_and(|old| old != retracted);
-        if self.value.is_none() || immediate || (!changed && self.started.is_none()) {
+        let animate = std::mem::take(&mut self.toggle_requested);
+        if self.value.is_none() || immediate || (changed && !animate) || (!changed && self.started.is_none()) {
             self.value = Some(target);
             self.target = target;
             self.started = None;

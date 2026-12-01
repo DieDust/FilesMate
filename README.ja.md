@@ -49,7 +49,10 @@ FilesMate は Windows 11 x64 向けのオープンソースファイルマネー
 
 対応環境は **Windows 11 x64** です。
 
-[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート（英語・簡体字中国語）](https://github.com/DieDust/FilesMate/releases/tag/v0.1.0-test-beta.20261130.polish236)
+- **インストーラー版** · リリースに添付された Windows x64 の `.exe` を実行します。
+- **ポータブル版** · `*-Portable-x64.zip` を書き込み可能なフォルダーに展開し、`filesmate-rust.exe` を開きます。設定と検索インデックスは、同じ場所にある `FilesMateData` フォルダーに保存されます。
+
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート（英語・簡体字中国語）](release-notes/0.1.0-test-beta.20261201.polish246.md)
 
 ## 謝辞
 

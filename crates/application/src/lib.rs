@@ -1213,6 +1213,7 @@ impl Runtime {
         cancel: Cancel,
         volume: f64,
         muted: bool,
+        play_on_open: bool,
     ) -> Result<fm_preview::media::Handle, String> {
         let permit = self.permit().ok_or("后台媒体任务繁忙")?;
         let read = file_reads().enter(&file.path, false, &cancel)?;
@@ -1230,6 +1231,7 @@ impl Runtime {
                     file,
                     volume,
                     muted,
+                    play_on_open,
                     commands,
                     &cancel,
                     |update| {
@@ -1267,6 +1269,7 @@ impl Runtime {
                         width: 0,
                         height: 0,
                         has_audio: false,
+                        encoding: None,
                         can_seek: false,
                         volume,
                         muted,

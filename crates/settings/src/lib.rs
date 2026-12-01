@@ -153,6 +153,8 @@ pub struct Preferences {
     pub search_scope: SearchScope,
     pub recursive_depth: u16,
     pub recursive_click: recursive_preferences::RecursiveClick,
+    /// Start audio and video when they open in the standalone Quick Preview.
+    pub preview_media_autoplay: bool,
     pub columns: Vec<Column>,
     pub view: view_preferences::ViewPreferences,
     #[serde(default, deserialize_with = "search_preferences::read")]
@@ -194,6 +196,7 @@ impl Default for Preferences {
             search_scope: SearchScope::Subtree,
             recursive_depth: 1,
             recursive_click: Default::default(),
+            preview_media_autoplay: true,
             columns: vec![
                 Column::Name,
                 Column::Location,

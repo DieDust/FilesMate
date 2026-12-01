@@ -410,7 +410,7 @@ pub struct PreviewWindow {
     image_decoded_edge: u32,
     image_resize_task: Option<Task<()>>,
     auto_size_pending: bool,
-    audio_restore_size: Option<Size<Pixels>>,
+    preview_size_pending: bool,
     information_restore_size: Option<Size<Pixels>>,
     information_needs_fit: bool,
     media: Option<Entity<crate::media_controls::MediaView>>,
@@ -803,6 +803,7 @@ impl PreviewWindow {
         selection: Entity<Selection>,
         theme: Entity<ThemeSnapshot>,
         ops: Entity<OperationHub>,
+        remembered_size: Option<size_memory::Record>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|s, cx| {
@@ -897,7 +898,7 @@ impl PreviewWindow {
             event_task: Some(event_task),
             native_visibility_trace: None,
             size_observer: None,
-            user_size_record: size_preferences::read(&crate::shared_preferences::entity(cx).read(cx).prefs),
+            user_size_record: remembered_size,
             loading_task: None,
             loading: false,
             loading_hint: false,
@@ -929,7 +930,7 @@ impl PreviewWindow {
             image_decoded_edge: 0,
             image_resize_task: None,
             auto_size_pending: false,
-            audio_restore_size: None,
+            preview_size_pending: false,
             information_restore_size: None,
             information_needs_fit: false,
             media: None, office:None, office_summary_only:false, office_find:false, office_find_focus:false, office_pages:Default::default(), workbook_tabs:Default::default(), office_view_focus:cx.focus_handle(),
@@ -1084,8 +1085,12 @@ impl PreviewWindow {
         crate::ui_scale::resize_content(w,extent);
     }
     fn information_body(&self, theme: &ThemeSnapshot, cx: &Context<Self>) -> Div {
-        let body = information_card::render(&self.file, self.information.as_ref(), &self.text, theme);
-        if !self.information_needs_fit || self.loading { return body; }
+        let video = self.media.as_ref().map(|media| media.read(cx))
+            .filter(|media| !media.audio_only()).map(|media| media.video_information());
+        let body = information_card::render(&self.file, self.information.as_ref(), &self.text, video, theme);
+        if !self.information_needs_fit || self.loading || video.is_some_and(|(_, loading)| loading) {
+            return body;
+        }
         let owner = cx.entity().downgrade();
         let revision = self.content_revision;
         let file = self.file.clone();
@@ -1122,15 +1127,12 @@ impl PreviewWindow {
     }
     fn drain_size_memory(&mut self,cx:&mut App)->bool{
         let Some(preferred)=self.size_observer.as_ref().and_then(|observer|observer.take())else{return false;};
-        if self.audio_restore_size.is_some() && self.mode == PaneMode::Preview {
-            // The compact player can be resized in place. Preserve the saved reader size.
-            return true;
-        }
+        self.preview_size_pending = false;
         self.user_size_record=Some(preferred);self.auto_size_pending=false;
         self.information_needs_fit=false;
         if self.mode==PaneMode::Information{self.information_restore_size=Some(size(px(preferred.size.width),px(preferred.size.height)));}
         let settings=crate::shared_preferences::entity(cx);
-        if let Err(error)=settings.update(cx,|settings,cx|settings.remember_preview_window_size(preferred,cx)){
+        if let Err(error)=settings.update(cx,|settings,cx|settings.remember_preview_window_size(&self.file,preferred,cx)){
             record(serde_json::json!({"event":"preview_size_save_pending","hwnd":self.hwnd,"error":error}));
         }
         true
@@ -1463,11 +1465,11 @@ impl PreviewWindow {
         sample: Vec<LocatedFile>,
         cx: &mut Context<Self>,
     ) {
+        self.drain_size_memory(cx);
         self.invalidate(String::new(), cx);
         if let Some(file) = primary {
             self.file = file;
         }
-        self.drain_size_memory(cx);
         if let Some(observer)=&self.size_observer{observer.allow(false);}
         self.aggregate = true;
         let names = sample
@@ -1578,6 +1580,17 @@ impl PreviewWindow {
         cx.notify();
     }
     pub fn capture(&mut self, file: LocatedFile, cx: &mut Context<Self>) {
+        if self.file != file || self.aggregate {
+            // Commit an already finished native gesture to the outgoing file.
+            self.drain_size_memory(cx);
+            let settings = crate::shared_preferences::entity(cx);
+            self.user_size_record = size_preferences::read(&settings.read(cx).prefs, &file);
+            self.preview_size_pending = true;
+            self.information_restore_size = None;
+            if let Some(observer) = &self.size_observer {
+                observer.select_file(self.user_size_record);
+            }
+        }
         self.pdf_read_error = None;
         let binding = self.pdf_file_binding(&file, cx);
         if self.pdf_binding.as_ref() != Some(&binding) {
@@ -1617,11 +1630,23 @@ impl PreviewWindow {
             .is_some_and(|(shown, page)| *shown == file && (*page == self.page || self.pdf_page_size.is_some()));
         self.begin_loading(preserve, cx);
         if self.pdf_page_size.is_some() { self.loading_hint = true; }
-        crate::media_controls::MediaView::attach(&mut self.media, Some(&file), &self.theme, cx);
+        let new_media = crate::media_controls::MediaView::attach(&mut self.media, Some(&file), &self.theme, cx);
         if let (Some(renderer), Some(media)) = (&self.command_renderer, &self.media) {
             media.update(cx, |media, cx| {
                 media.set_command_renderer(renderer.clone(), cx)
             });
+        }
+        if new_media && self.mode == PaneMode::Preview
+            && crate::shared_preferences::entity(cx).read(cx).prefs.preview_media_autoplay
+        {
+            if let Some(media) = &self.media {
+                media.update(cx, |media, cx| media.command(0, cx));
+            }
+        }
+        if new_media && self.mode == PaneMode::Information {
+            if let Some(media) = &self.media {
+                media.update(cx, |media, cx| media.pause_for_information(cx));
+            }
         }
         self.epoch += 1;
         let (ticket, cancel) = self.session.begin(Lane::Preview);
@@ -2593,6 +2618,33 @@ impl Render for PreviewWindow {
         let is_code=text_reader::is_standalone_code(&self.file.path,code_lines.is_some());
         if let Some(observer)=&self.size_observer{observer.allow(self.mode==PaneMode::Preview&&!self.aggregate);}
         self.drain_size_memory(cx);
+        let audio_only = !self.aggregate && crate::media_controls::is_audio_file(&self.file.path)
+            && !self.information.as_ref().is_some_and(|info| info.is_dir);
+        let audio_preview = self.mode == PaneMode::Preview && audio_only;
+        let video = !self.aggregate && self.media.as_ref().is_some_and(|media| !media.read(cx).audio_only());
+        let media_preview = self.mode == PaneMode::Preview && (audio_only || video);
+        if self.preview_size_pending && self.mode == PaneMode::Preview && !self.aggregate
+            && !self.size_observer.as_ref().is_some_and(|observer| observer.sizing())
+        {
+            self.preview_size_pending = false;
+            self.information_restore_size = None;
+            self.content_height = None;
+            let remembered = self.user_size_record;
+            let preferred = initial_preview_size(remembered, audio_only, &t, w.content_scale());
+            let (file, hwnd) = (self.file.clone(), self.hwnd);
+            let window = w.window_handle();
+            // WM_SIZE must run after GPUI releases the window and render context.
+            cx.spawn(async move |preview, cx| {
+                let current = preview.update(cx, |view, _| {
+                    view.file == file && view.hwnd == hwnd && view.mode == PaneMode::Preview
+                        && !view.aggregate && view.user_size_record == remembered
+                        && !view.size_observer.as_ref().is_some_and(|observer| observer.sizing())
+                });
+                if matches!(current, Ok(true)) && display_target::resize_existing_window(hwnd, preferred).is_err() {
+                    let _ = window.update(cx, |_, w, _| w.resize(size(px(preferred.width), px(preferred.height))));
+                }
+            }).detach();
+        }
         if self.auto_size_pending && !self.loading {
             if self.mode==PaneMode::Information && !self.aggregate {
                 self.information_restore_size.get_or_insert_with(|| {
@@ -2607,30 +2659,8 @@ impl Render for PreviewWindow {
                 }
             }
         }
-        let audio_only = self.media.as_ref().is_some_and(|media| media.read(cx).audio_only());
-        if !self.loading && self.mode == PaneMode::Preview
-            && !self.size_observer.as_ref().is_some_and(|observer| observer.sizing())
-        {
-            if audio_only {
-                if self.audio_restore_size.is_none() {
-                    let viewport = w.viewport_size();
-                    let zoom = w.content_scale();
-                    self.audio_restore_size = Some(size(viewport.width * zoom, viewport.height * zoom));
-                    let work = w.display(cx).map_or(viewport, |display| display.bounds().size.map(|v| v / zoom));
-                    let title = common_header::metrics(&t).title_height;
-                    let width = if self.user_size_record.is_some() { viewport.width } else {
-                        px((title / 0.062).max(480.).min(f32::from(work.width) * 0.8))
-                    };
-                    let height = (title + crate::media_controls::audio_card_height(&t) + 2.)
-                        .min(f32::from(work.height) * 0.8);
-                    self.resize_content_programmatic(w, size(width, px(height)));
-                    self.content_height = None;
-                }
-                self.auto_size_pending = false;
-            } else if let Some(size) = self.audio_restore_size.take() {
-                self.resize_programmatic(w, size);
-                self.content_height = None;
-            }
+        if audio_preview {
+            self.auto_size_pending = false;
         }
         if self.auto_size_pending&&!self.loading&&self.mode==PaneMode::Preview&&self.user_size_locked(){self.auto_size_pending=false;}
         if self.auto_size_pending && !self.loading && self.mode == PaneMode::Preview
@@ -2760,7 +2790,8 @@ impl Render for PreviewWindow {
         let display_name = if self.aggregate { tr("多选预览").to_owned() } else { name.clone() };
         let title_hint = if self.aggregate { display_name.clone() }
             else { format!("{}\n{metadata}", self.file.path.display()) };
-        let title = semantic::element(common_header::identity(&t, display_name.clone(), &metadata, type_icon, title_hint.clone()),
+        let title = semantic::element(common_header::identity(&t, display_name.clone(),
+            if video { "" } else { &metadata }, type_icon, title_hint.clone()),
             98, 1, fm_platform_windows::accessibility::Role::Label, display_name, None, None, &frame)
             .description(Some(title_hint));
         let pdf_corners = self.pdf_chrome(&t);
@@ -2922,8 +2953,9 @@ impl Render for PreviewWindow {
             .min_w_0()
             .w_full()
             .overflow_scroll()
-            .when(image_metadata || markdown_reading || text_reading,|d|d.overflow_hidden())
-            .when(!image_metadata && !markdown_reading && !text_reading,|d|d.track_scroll(&content_scroll))
+            .when(image_metadata || markdown_reading || text_reading || media_preview,|d|d.overflow_hidden())
+            .when(media_preview, |d| d.flex().flex_col())
+            .when(!image_metadata && !markdown_reading && !text_reading && !media_preview,|d|d.track_scroll(&content_scroll))
             .when(self.catalog.is_some() && self.mode == PaneMode::Preview, |d| d.bg(rgb(t.canvas)))
             .when(!text_reading,|d|d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, _| w.focus(&s.focus))))
             .child(
@@ -2962,6 +2994,7 @@ impl Render for PreviewWindow {
                     .gap(px(t.gap * 0.5))
                     .min_w_0()
                     .when(image_metadata || markdown_reading || text_reading,|d|d.h_full().min_h_0())
+                    .when(media_preview, |d| d.flex_1().min_h_0())
                     .when_some(
                         if self.mode == PaneMode::Preview {
                             self.media.clone()
@@ -3184,7 +3217,7 @@ impl Render for PreviewWindow {
                     || crate::ui_style::CornerRadii::new(&t).surface.min(8.),
                     |corners| corners.frame,
                 )))
-                .border_1().border_color(rgb(t.border))
+                .border_1().border_color(if audio_preview { common_header::divider_color(&t) } else { rgb(t.border) })
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -3257,7 +3290,8 @@ impl Render for PreviewWindow {
                     |d| d.child(page_toolbar),
                 )
                 .child(content)
-                .children(animation_transport)
+                .children(animation_transport.map(|transport| div().w_full().flex_none()
+                    .px(px(body_style::inset(&t))).pb(px(t.gap * 0.7)).child(transport)))
                 .children(sheet_rail)
                 .children(workbook_footer)
                 .when_some(folder_footer,|d,footer|d.child(footer))
@@ -3313,6 +3347,17 @@ pub(crate) fn is_epub(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("epub"))
 }
 
+fn initial_preview_size(remembered: Option<size_memory::Record>, audio: bool, theme: &ThemeSnapshot, zoom: f32) -> size_memory::Size {
+    if let Some(record) = remembered {
+        record.size
+    } else if audio {
+        let extent = crate::media_controls::audio_default_size(theme).map(|axis| axis * zoom);
+        size_memory::Size { width: f32::from(extent.width).max(360.), height: f32::from(extent.height).max(180.) }
+    } else {
+        size_memory::Size { width: 600., height: 500. }
+    }
+}
+
 pub fn open_on_display(
     file: LocatedFile,
     selection: Entity<Selection>,
@@ -3322,6 +3367,16 @@ pub fn open_on_display(
     cx: &mut App,
 ) -> Option<WindowHandle<PreviewWindow>> {
     let display = display_target::current(cx, display);
+    let preferences = crate::shared_preferences::entity(cx);
+    let prefs = &preferences.read(cx).prefs;
+    let selection_state = selection.read(cx);
+    let remembered = (selection_state.count <= 1).then(|| size_preferences::read(prefs, &file)).flatten();
+    let initial_audio = selection_state.count <= 1
+        && !selection_state.information.as_ref().is_some_and(|info| info.file == file && info.is_dir)
+        && crate::media_controls::is_audio_file(&file.path);
+    let initial = initial_preview_size(remembered, initial_audio, theme.read(cx), f32::from(prefs.ui_scale_percent) / 100.);
+    let preferred = (remembered.is_some() || initial_audio).then_some(initial);
+    let initial_size = size(px(initial.width), px(initial.height));
     let result = cx
         .open_window(
             WindowOptions {
@@ -3330,7 +3385,7 @@ pub fn open_on_display(
                 display_id: display,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     display,
-                    size(px(600.), px(500.)),
+                    initial_size,
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -3344,7 +3399,7 @@ pub fn open_on_display(
                 window_min_size: Some(size(px(360.), px(180.))),
                 ..Default::default()
             },
-            move |w, cx| { crate::ui_scale::observe(w, cx); cx.new(|cx| PreviewWindow::new(file, selection, theme, ops, cx)) },
+            move |w, cx| { crate::ui_scale::observe(w, cx); cx.new(|cx| PreviewWindow::new(file, selection, theme, ops, remembered, cx)) },
         )
         .ok()?;
     result
@@ -3353,7 +3408,7 @@ pub fn open_on_display(
                 if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                     s.hwnd = h.hwnd.get();
                     let wake=s.events.wake_handle();
-                    match size_native::attach(s.hwnd,s.session.id,Arc::new(move||wake.notify())){
+                    match size_native::attach(s.hwnd,s.session.id,s.user_size_record,Arc::new(move||wake.notify())){
                         Ok(observer)=>s.size_observer=Some(observer),
                         Err(error)=>record(serde_json::json!({"event":"preview_size_observer_unavailable","hwnd":s.hwnd,"error":error.to_string()})),
                     }
@@ -3376,13 +3431,15 @@ pub fn open_on_display(
                     s.bridge = Some(std::rc::Rc::new(std::cell::RefCell::new(bridge)));
                 }
             }
-            match display_target::place_new_window(s.hwnd, display, s.user_size_record.map(|record|record.size)) {
+            match display_target::place_and_show_new_window(s.hwnd, display, preferred) {
                 Ok(placement) => record(serde_json::json!({"event":"preview_work_area_placement","hwnd":s.hwnd,
                     "before":placement.before.array(),"work":placement.work.array(),"requested":placement.requested.array(),
                     "actual":placement.actual.array(),"contained":placement.contained})),
-                Err(error) => record(serde_json::json!({"event":"preview_work_area_placement","hwnd":s.hwnd,"error":error.to_string()})),
+                Err(error) => {
+                    record(serde_json::json!({"event":"preview_work_area_placement","hwnd":s.hwnd,"error":error.to_string()}));
+                    fm_platform_windows::show_without_activation(s.hwnd);
+                }
             }
-            fm_platform_windows::show_without_activation(s.hwnd);
             w.activate_window();
             w.focus(&s.focus);
         })

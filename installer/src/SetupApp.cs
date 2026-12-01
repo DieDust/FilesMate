@@ -776,6 +776,61 @@ namespace FilesMate.Setup
                 expectedInstalledTable="9ef67b6d482b28d9cbabdf2bf6cdd1f4f304eaadf26341e5e35693185fedc280";
                 hasTrayExit = true;
             }
+            else if(owner.Version=="0.1.0-test-beta.20261130.polish236") {
+                expectedTable="45656073009c6dd43f2fc68bd60f370ce6bbaf19b024ac125b75228f2df9e5bb";
+                expectedInstalledTable="47ed504d3bd2437ab382bd7712f890e4fdd63c5b21d4e2cfe30a99862ea905aa";
+                // GitHub Actions and the earlier local test build have distinct payloads.
+                additionalTables = new[] {
+                    "6a124dde08a66585289569a5896d97d099429ee77ef0c1aa913c074d7d4f60d4",
+                    "622fbabcd1d1a3efed2ae0c18f96dc44913d11958d11e900ad4d0b1f0b53ea53"
+                };
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish237") {
+                expectedTable="0336fc72ca5296c1064c4413b1b693aa2226e17a13f484ac4c6a7e40458d28f0";
+                expectedInstalledTable="5bc5fc9a9b19a587c24641684bf6112c8174cd2216e3705b992ae9666e2a4117";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish238") {
+                expectedTable="a28b1fd50a16f8c70dc43d95603752bce4236abea815c69a456de5551ae4464b";
+                expectedInstalledTable="79d79cd0d2764caa270e4b57016cd520015c82ba39d81fde3f52a60cbffcc32f";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish239") {
+                expectedTable="fa53e7f8a67ba338e636f41d96df07691f4fac1235b1c8d65fdd8637168e90a7";
+                expectedInstalledTable="efce6722cab7acb2310f8327b0574c6893d45d37349695088f27fd9bfe8115a2";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish240") {
+                expectedTable="aff05fe911de3588a7083599ddb0ff79e6f928c5174f75e590e21036fde7239b";
+                expectedInstalledTable="57194f1fb28e94cc9ae54e7519b7cf64a1703660b5d478ee51a7c2430c9af33b";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish241") {
+                expectedTable="4f5150fc850465d8e11bbdf42882925c1df7cb5f03e6fa142efbb00aa4216743";
+                expectedInstalledTable="3239ebf7cc06315d6dae6edebd5e985f33a4ab422c73fd1e13f9eaddb84030ff";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish242") {
+                expectedTable="7ea2f01260ba2380ea41f0fbe71e80c77935a1e516346b504aac766426eb897f";
+                expectedInstalledTable="5219ff8191dcf83c54910c5b549030b7d664a3ed4e95ba171f8b88b39505ed13";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish243") {
+                expectedTable="adb8b0514fa1a82893984f3d55a8d86670d5f8a8c77e7b90d26b76358feb64c9";
+                expectedInstalledTable="34d16049109d9ae12bd5016431e5174d54898125ff545a75797b593c8280507a";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish244") {
+                expectedTable="c5ed9d79ad8bafedeca060236b78f8f0b866c8e29304f114dac1ee1c0a1df12d";
+                expectedInstalledTable="5083e043113d50f87e74d5d32e1ad23f5c2986eb5c233f14d5f25a09ee081a1f";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish245") {
+                expectedTable="b777239e5c992d68bcf58898eaa93e9c062c188a191c39d927b397c37ad230d6";
+                expectedInstalledTable="cd646517e3bd0c7b1619eaeafdfca2bbdf92ea408c5c4aa0d536d887d714a301";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

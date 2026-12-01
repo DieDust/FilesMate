@@ -54,7 +54,7 @@ pub(super) fn snapshot_row(index:usize,entry:&fm_platform_windows::shell_menu::I
 #[cfg(test)]mod checked_projection_tests{
  use super::*;
  #[test]fn native_checked_state_preserves_captured_command_index_and_disabled_state(){
-  let mut e=fm_platform_windows::shell_menu::Item{id:27,label:"Native toggle".into(),enabled:true,checked:true,separator:false,owner_drawn:false,owner_drawn_text:false,canonical_verb:None,submenu:false};
+  let mut e=fm_platform_windows::shell_menu::Item{id:27,label:"Native toggle".into(),enabled:true,checked:true,separator:false,owner_drawn:false,owner_drawn_text:false,canonical_verb:None,icon:None,submenu:false};
   let row=snapshot_row(6,&e,true);assert_eq!(row.id,73006);assert!(row.selected&&row.choice&&row.enabled);
   assert!(!snapshot_row(6,&e,false).enabled);e.enabled=false;assert!(!snapshot_row(6,&e,true).enabled);
   e.checked=false;let row=snapshot_row(6,&e,true);assert!(!row.selected&&!row.choice);assert_eq!(row.id,73006);
@@ -65,6 +65,10 @@ pub(super) fn snapshot_row(index:usize,entry:&fm_platform_windows::shell_menu::I
 
 const NATIVE_FALLBACK_FIRST: u64 = 7_980_000;
 const PROJECTED_NODE_LIMIT: u64 = 4224;
+
+pub(super) fn native_node(id: u64) -> Option<u32> {
+    id.checked_sub(7_970_000).filter(|&node| node < PROJECTED_NODE_LIMIT).map(|node| node as u32)
+}
 
 pub(super) fn is_native_menu_fallback(id: u64) -> bool {
     (NATIVE_FALLBACK_FIRST..NATIVE_FALLBACK_FIRST + PROJECTED_NODE_LIMIT).contains(&id)
@@ -87,7 +91,7 @@ pub(super) fn projected_rows<'a>(
     parent: Option<u32>,
     available: bool,
     branches: &std::collections::BTreeMap<u32, fm_application::native_shell_menu::ProjectedBranch>,
-    lazy: &mut BTreeSet<u64>,
+    full_menu_actions: &mut BTreeSet<u64>,
 ) -> Vec<crate::chrome_ui::model::Item> {
     use crate::chrome_ui::model::Item;
     let mut rows = Vec::new();
@@ -97,12 +101,14 @@ pub(super) fn projected_rows<'a>(
         if entry.separator {
             rows.push(Item::separator());
         } else if !entry.label.replace('&', "").trim().is_empty() {
-            rows.push(projected_row(id, entry, available, branches, lazy));
+            rows.push(projected_row(id, entry, available, branches, full_menu_actions));
         }
     }
     if needs_native_menu && let Some(parent) = parent {
+        let id = NATIVE_FALLBACK_FIRST + u64::from(parent);
+        full_menu_actions.insert(id);
         rows.push(Item::command(
-            NATIVE_FALLBACK_FIRST + u64::from(parent),
+            id,
             fm_settings::localization::tr("显示完整 Windows 菜单"),
         ).enabled(available));
     }
@@ -112,18 +118,23 @@ pub(super) fn projected_rows<'a>(
 /// IDs are helper-session projection identities, not allocated Shell command IDs.
 /// Only a selected leaf crosses fresh binding/history admission for invocation.
 pub(super) fn projected_row(node:u32,entry:&fm_platform_windows::shell_menu::Item,available:bool,
-    branches:&std::collections::BTreeMap<u32,fm_application::native_shell_menu::ProjectedBranch>,lazy:&mut BTreeSet<u64>)->crate::chrome_ui::model::Item{
+    branches:&std::collections::BTreeMap<u32,fm_application::native_shell_menu::ProjectedBranch>,
+    full_menu_actions:&mut BTreeSet<u64>)->crate::chrome_ui::model::Item{
  use crate::chrome_ui::model::Item;
  let id=7_970_000+node as u64;
  let label=entry.label.replace('&',"");
  let mut row=if entry.submenu{
     let children=if let Some(branch)=branches.get(&node){
         let mut children = projected_rows(
-            branch.items.iter().map(|(id, entry)| (*id, entry)), Some(node), available, branches, lazy,
+            branch.items.iter().map(|(id, entry)| (*id, entry)), Some(node), available, branches, full_menu_actions,
         );
-        if branch.truncated||branch.error{children.push(Item::heading("请使用完整 Windows 菜单查看其余操作"));}
+        if branch.error {
+            children.push(Item::heading(fm_settings::localization::tr("context.compact.extension_failed")));
+        } else if branch.truncated {
+            children.push(Item::heading("请使用完整 Windows 菜单查看其余操作"));
+        }
         if children.is_empty(){children.push(Item::heading("没有可用操作"));}children
-    }else{lazy.insert(id);vec![Item::heading("正在读取 Windows 扩展…")]};
+    }else{vec![super::pinned::loading_heading()]};
     Item::submenu(id,label,children)
  }else{Item::command(id,label)};
  let enabled = if entry.submenu { entry.enabled && !entry.owner_drawn }
@@ -135,15 +146,46 @@ pub(super) fn projected_row(node:u32,entry:&fm_platform_windows::shell_menu::Ite
  if entry.checked{row=row.selected(true);}row
 }
 
-// Existing reconciliation deliberately retains disappeared real commands disabled.
-// A loading-only placeholder is not a command and must not remain above real rows.
-pub(super) fn clear_loading(items:&mut [crate::chrome_ui::model::Item],branches:&std::collections::BTreeMap<u32,fm_application::native_shell_menu::ProjectedBranch>){
- use crate::chrome_ui::model::Kind;
- for item in items{
-    if let Kind::Submenu(children)=&mut item.kind{
-        if item.id.checked_sub(7_970_000).and_then(|n|u32::try_from(n).ok()).is_some_and(|n|branches.contains_key(&n))
-            &&children.len()==1&&children[0].kind==Kind::Heading&&children[0].label=="正在读取 Windows 扩展…"{children.clear();}
-        clear_loading(children,branches);
+pub(super) fn shell_row_icons(
+    snapshot: Option<&fm_platform_windows::shell_menu::Snapshot>,
+    branches: &std::collections::BTreeMap<u32, fm_application::native_shell_menu::ProjectedBranch>,
+    rows: &[crate::chrome_ui::model::Item],
+    pinned: &super::pinned::Pinned,
+    native_keys: &std::collections::BTreeMap<u64, String>,
+    preferences: &fm_settings::Preferences,
+) -> Option<crate::chrome_ui::menu::RowIcon> {
+    use crate::chrome_ui::model::Kind;
+    use gpui::{ObjectFit, img, prelude::*};
+    use std::{collections::BTreeMap, rc::Rc};
+    let roots = snapshot.into_iter().flat_map(|snapshot| snapshot.items.iter().enumerate())
+        .map(|(node, entry)| (node as u32, entry));
+    let descendants = branches.values().flat_map(|branch| branch.items.iter().map(|(node, entry)| (*node, entry)));
+    let mut images = BTreeMap::new();
+    for (node, item) in roots.chain(descendants) {
+        let Some(icon) = item.icon.as_ref().filter(|icon| icon.valid()) else { continue; };
+        let pixels = fm_application::PreviewPixels {
+            width: icon.width, height: icon.height, bgra: icon.bgra.clone(),
+        };
+        images.insert(7_970_000 + u64::from(node), crate::preview_window::render_image(pixels));
     }
- }
+    for row in rows {
+        let source = match pinned.routes.get(&row.id) {
+            Some(super::pinned::Route::Command(target) | super::pinned::Route::Expand(target)) => Some(*target),
+            _ => match &row.kind {
+                Kind::Submenu(children) if row.id >= 8_080_000 =>
+                    children.iter().find(|child| images.contains_key(&child.id)).map(|child| child.id),
+                _ => None,
+            }
+        };
+        let image = source.and_then(|id| images.get(&id)).cloned().or_else(|| {
+            let key = native_keys.get(&row.id)?;
+            crate::shell_ui::context_menu::editor::library_icons::image(preferences, key)
+        });
+        if let Some(image) = image {
+            images.insert(row.id, image);
+        }
+    }
+    if images.is_empty() { return None; }
+    Some(Rc::new(move |id, side| images.get(&id).map(|image|
+        img(image.clone()).size(gpui::px(side)).object_fit(ObjectFit::Contain).into_any_element())))
 }

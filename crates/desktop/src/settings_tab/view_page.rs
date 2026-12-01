@@ -94,6 +94,14 @@ impl Browser {
             .child(self.settings_inline_row_sized(tree_guide_label, "", inner, d.toggle_width, tree_guides, cx));
         let thumbnails = self.render_thumbnail_preferences(inner, page.clone(), window, cx);
         let file_list = self.render_view_preferences_inner(width, Some(page), cx);
+        let autoplay_label = tr("preview.media.autoplay");
+        let autoplay = self.settings_toggle(53989, autoplay_label, p.preview_media_autoplay, |host, cx| {
+            host.preferences.update(cx, |state, cx| {
+                state.change(|prefs| prefs.preview_media_autoplay = !prefs.preview_media_autoplay, cx);
+            });
+        }, cx);
+        let quick_preview = self.settings_inline_row_sized(autoplay_label, tr("preview.media.autoplay.description"),
+            inner, d.toggle_width, autoplay, cx);
         let reset_enabled = p.view.default_recursive != defaults.view.default_recursive
             || p.view.tree_guides != defaults.view.tree_guides
             || p.view.mode != defaults.view.mode
@@ -109,6 +117,7 @@ impl Browser {
             || p.columns != defaults.columns
             || p.recursive_depth != defaults.recursive_depth
             || p.recursive_click != defaults.recursive_click
+            || p.preview_media_autoplay != defaults.preview_media_autoplay
             || self.pref_depth.read(cx).buffer.text.trim() != p.recursive_depth.to_string()
             || self.modified_depth_input(cx).read(cx).buffer.text.trim() != p.recursive_click.depth.to_string();
         let reset = self.settings_button(
@@ -135,6 +144,7 @@ impl Browser {
                             p.columns = defaults.columns;
                             p.recursive_depth = defaults.recursive_depth;
                             p.recursive_click = defaults.recursive_click;
+                            p.preview_media_autoplay = defaults.preview_media_autoplay;
                         },
                         cx,
                     )
@@ -180,6 +190,8 @@ impl Browser {
                     )),
             )
             .child(self.settings_card("settings-other-view", fm_settings::localization::tr("其他显示方式"), width, other_view, cx)
+                .mt(px(d.card_gap)))
+            .child(self.settings_card("settings-quick-preview", tr("快速预览"), width, quick_preview, cx)
                 .mt(px(d.card_gap)))
             .child(div().w(px(width)).min_w_0().mt(px(d.card_gap)).child(file_list))
             // The footer must retain its natural control height in the

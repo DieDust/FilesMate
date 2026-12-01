@@ -79,17 +79,23 @@ def result_names(hwnd):
         return set()
 
 
-def verify(executable, scratch):
+def verify(executable, scratch, *, portable=False):
     executable = executable.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="preview-smoke-", dir=scratch) as name:
         fixture = Path(name).resolve(strict=True)
-        data, settings = fixture / "data", fixture / "settings"
+        if portable:
+            data = executable.parent / "FilesMateData"
+            settings = data / "settings-v1"
+            profile_args = []  # Exercise the ZIP's marker with no profile overrides.
+        else:
+            data, settings = fixture / "data", fixture / "settings"
+            profile_args = ["--settings-dir", settings, "--data-dir", data]
         roots = [fixture / "east", fixture / "west"]
         samples = {"fm-packaging-east.txt", "fm-packaging-west.txt"}
         for root in roots:
             root.mkdir()
             (root / f"fm-packaging-{root.name}.txt").write_text("FilesMate packaging fixture\n", encoding="utf-8")
-        settings.mkdir()
+        settings.mkdir(parents=portable)
         (settings / "settings.json").write_text(json.dumps({"schema": 17, "revision": 1, "preferences": {
             "language": "en-US",
             "runtime": {"background_after_close": True, "hardware_rendering": False},
@@ -104,9 +110,9 @@ def verify(executable, scratch):
             path.mkdir()
             env[variable] = str(path)
         env["TMP"] = env["TEMP"]
-        log = scratch / "desktop-smoke.log"
+        log = scratch / ("portable-smoke.log" if portable else "desktop-smoke.log")
         with log.open("wb") as output:
-            process = subprocess.Popen([executable, "--settings-dir", settings, "--data-dir", data, "--open", roots[0]],
+            process = subprocess.Popen([executable, *profile_args, "--open", roots[0]],
                                        cwd=executable.parent, env=env, stdout=output, stderr=subprocess.STDOUT)
 
         def ready():
@@ -147,6 +153,11 @@ def verify(executable, scratch):
             for _, child, receipt in active.values():
                 child.wait(timeout=25)
                 wait_for(lambda: load(receipt).get("phase") == "exited", "Missing normal shutdown receipt", 15)
+            if portable:
+                installed_profile = fixture / "local" / "FilesMate" / "profiles" / "native-default"
+                if installed_profile.exists():
+                    raise RuntimeError("The portable package created an installed profile")
+                print("Verified portable profile alongside the extracted application", flush=True)
             print("Verified desktop, launcher, two-root filename search, and normal exit", flush=True)
         finally:
             for _, child, _ in roles(executable, data).values():

@@ -584,12 +584,19 @@ impl Browser {
         self.replace_tag_input(definition_buffer(tag.name), cx);
         cx.notify();
     }
+    fn can_start_settings_tag_form(&self) -> bool {
+        self.tag_settings_active() && self.tags.error.is_empty() && self.tags.mutation.is_none()
+    }
+
     fn new_tag_definition(&mut self, cx: &mut Context<Self>) {
-        if !self.tags.ready() || !self.tag_capture_current(cx) || matches!(self.tags.mode, Mode::Closed | Mode::Results(_)) { return; }
+        if !self.tag_capture_current(cx) || matches!(self.tags.mode, Mode::Closed | Mode::Results(_)) { return; }
         self.new_tag_for_type(None, cx);
     }
+
     fn new_tag_for_type(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        if !self.tags.ready() { return; }
+        // The Settings form can open during a catalog refresh. Saving still
+        // waits for the controller's accepted catalog and current context.
+        if !self.tags.ready() && !(id.is_none() && self.can_start_settings_tag_form()) { return; }
         self.tags.type_editor = None;
         self.tags.batch = None;
         self.tags.definition_type = id;

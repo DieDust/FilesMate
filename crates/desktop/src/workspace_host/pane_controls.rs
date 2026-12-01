@@ -96,7 +96,7 @@ pub(crate) fn tick(s: &mut Browser, cx: &mut Context<Browser>) {
     use super::pane_state::{resize_decision,ResizeDecision};
     let current=current_scope(s,cx);
     let header_visible = has_resize_header(s);
-    let sidebar_visible=!s.preferences.read(cx).prefs.sidebar.retracted;
+    let sidebar_visible=!s.main_sidebar_retracted(cx);
     let dragging=cx.has_active_drag();
     let mut finished = Vec::new();
     let mut sidebar = None;
@@ -147,7 +147,7 @@ fn resize_to(s:&mut Browser,drag:&WidthDrag,pointer:f32,cx:&mut Context<Browser>
     if drag.owner.entity_id()!=cx.entity_id(){return;}
     let captured=super::pane_state::ResizeScope {session:drag.session,layout:drag.layout};
     let visible=if drag.column.is_some() {has_resize_header(s)}
-        else {!s.preferences.read(cx).prefs.sidebar.retracted};
+        else {!s.main_sidebar_retracted(cx)};
     if current_scope(s,cx).filter(|_|visible)!=Some(captured) {
         cancel_resize(s,cx);return;
     }
@@ -396,7 +396,7 @@ pub(crate) fn sidebar(
     frame: &semantic::Frame,
     cx: &mut Context<Browser>,
 ) -> AnyElement {
-    if s.preferences.read(cx).prefs.sidebar.retracted {
+    if s.main_sidebar_retracted(cx) {
         return sidebar;
     }
     let session = s.tabs[s.active].session.id;

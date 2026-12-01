@@ -36,6 +36,10 @@ impl Session {
  pub(crate) fn proposed(&mut self,gesture:Gesture,size:Size)->bool{let Some(p)=self.pending.as_mut()else{return false;};if self.closed||p.gesture!=gesture||!(Record{schema:1,size}.valid()){return false;}p.proposed=Some(size);true}
  /// Programmatic/DPI/minimize/maximize changes invalidate an in-flight user gesture.
  pub(crate) fn programmatic_or_dpi_change(&mut self){self.pending=None;}
+ pub(crate) fn select_file(&mut self, loaded: Option<Record>) {
+  self.programmatic_or_dpi_change();
+  self.user_sized = loaded.is_some_and(Record::valid);
+ }
  pub(crate) fn end(&mut self,gesture:Gesture,actual:Size,dpi:f32,preview:bool,normal:bool,memory:&mut Memory)->Option<Update>{
   if self.closed||self.pending.as_ref().is_none_or(|p|p.gesture!=gesture){return None;}
   let p=self.pending.take()?;let proposed=p.proposed?;

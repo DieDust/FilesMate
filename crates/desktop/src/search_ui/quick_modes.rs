@@ -246,7 +246,6 @@ impl SearchPanel {
             let filename=hit.entry.name.clone();
             let icon=crate::ui_icons::file_icon(&filename,hit.entry.is_dir,roles.quick_icon_size).into_any_element();
             let parent=hit.file.path.parent().map(|p|p.display().to_string()).unwrap_or_default();
-            let location=crate::ui_elided_label::directory_label::launcher(&parent);
             let rendered=excerpt(&hit,&t,self.content_projection.line_limit);
             let lines=rendered.as_ref().map_or(0,|(_,n)|*n);
             let name=div().min_w_0().overflow_hidden().whitespace_nowrap()
@@ -254,7 +253,7 @@ impl SearchPanel {
                 .child(crate::ui_elided_label::label(filename.clone(),roles.quick_name_size,crate::ui_elided_label::Elide::Middle)
                     .with_inherited_line_height());
             let row_height=style.row+excerpt_height(&t,lines);
-            let location_cell=self.result_location(&format!("quick-body-path-{i}"),location,parent,false,m,cx);
+            let location_cell=self.result_location(&format!("quick-body-path-{i}"),parent,false,m,cx);
             let columns=result_columns(style,Some(icon),name,location_cell,rendered.map(|(card,_)|card),actions);
             let hovered=self.hovered_result.as_deref()==Some(&key);
             let row=div().id(("quick-body-row",i)).min_w_0().h(px(row_height)).relative()

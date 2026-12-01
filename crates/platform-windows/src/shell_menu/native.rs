@@ -1,7 +1,7 @@
 use super::{
     Item, Mode, Request, Snapshot, Target,
     prepare::{Prepared, prepare, wide_path},
-    protocol::{ID_FIRST, ID_LAST},
+    protocol::{ID_FIRST, ID_LAST, MENU_ICON_BYTES},
 };
 use std::{
     cell::RefCell,
@@ -344,12 +344,25 @@ impl NativeMenu {
             token: self.request.token, offset: selected.offset, allocated: self.allocated,
             live_node: selected.live_node,
         }));
-        // Regular dynamic commands retain their existing receipt behavior.
-        // For owner-drawn commands keep the initialized menu until the live recheck.
+        // Submenu and owner-drawn commands are rechecked while their native menu is live.
         if selected.live_node.is_none() {
             self.close_projection();
         }
         Ok(selected.offset)
+    }
+    pub fn popup_snapshot(&self) -> Snapshot {
+        Snapshot {
+            token: self.request.token,
+            items: Vec::new(),
+            application_names: Default::default(),
+            registered_verbs: Default::default(),
+            total_top_level: 0,
+            truncated: false,
+            allocated_commands: self.allocated,
+            context_menu2: false,
+            context_menu3: false,
+            native_required: true,
+        }
     }
     pub fn snapshot(&self) -> Result<Snapshot, String> {
         let count = unsafe { GetMenuItemCount(Some(self.menu.0)) };
@@ -376,9 +389,48 @@ impl NativeMenu {
             self.menu.0.0 as usize, &mut items, ID_FIRST, self.allocated,
             &ProjectionDriver { window: self.window.0, closed: &self.closed },
         );
+        let target = match self.request.target {
+            Target::DirectoryBackground => crate::shell_inventory::Target::DirectoryBackground,
+            Target::Items if self.prepared.as_ref().is_some_and(|prepared| prepared.paths.iter().all(|path|
+                prepared.leases.get(path).and_then(|file| file.metadata().ok()).is_some_and(|metadata| metadata.is_dir())
+            )) => crate::shell_inventory::Target::Directory,
+            Target::Items => crate::shell_inventory::Target::Files {
+                extensions: self.request.files.iter()
+                    .filter_map(|file| file.path.extension()?.to_str())
+                    .filter(|extension| extension.len() < 63 && extension.chars().all(char::is_alphanumeric))
+                    .map(|extension| format!(".{extension}")).collect::<std::collections::BTreeSet<_>>()
+                    .into_iter().take(16).collect(),
+            },
+        };
+        let sources = crate::shell_inventory::command_sources(&target, items.iter()
+            .filter(|item| !item.separator)
+            .map(|item| (item.label.clone(), item.canonical_verb.clone())));
+        let mut bytes_left = MENU_ICON_BYTES;
+        let mut registry_icons = std::collections::BTreeMap::new();
+        for (position, item) in items.iter_mut().enumerate().filter(|(_, item)| !item.separator) {
+            if bytes_left < 256 { break; }
+            let icon = super::menu_icon::bitmap(self.window.0, self.menu.0, position as u32)
+                .or_else(|| {
+                    let location = sources.get(&item.label)?.icon.as_ref()?;
+                    registry_icons.entry(location).or_insert_with(|| {
+                        let icon = crate::system_icons::registered_menu_icon(location)?;
+                        Some(super::menu_icon::compact(super::MenuIcon {
+                            width: u32::from(icon.edge), height: u32::from(icon.edge), bgra: icon.bgra,
+                        }))
+                    }).clone()
+                });
+            if let Some(icon) = icon.filter(|icon| icon.bgra.len() <= bytes_left) {
+                bytes_left -= icon.bgra.len();
+                item.icon = Some(icon);
+            }
+        }
+        let application_names = sources.iter().map(|(label, source)| (label.clone(), source.name.clone())).collect();
+        let registered_verbs = sources.into_iter().map(|(label, source)| (label, source.verb)).collect();
         Ok(Snapshot {
             token: self.request.token,
             items,
+            application_names,
+            registered_verbs,
             total_top_level: count as usize,
             truncated: count > 128,
             allocated_commands: self.allocated,
@@ -403,7 +455,7 @@ impl NativeMenu {
     }
     pub fn popup(&self, x: i32, y: i32) -> Result<Option<u32>, String> {self.close_projection();self.popup_menu(self.menu.0,x,y)}
     fn popup_menu(&self,menu:HMENU,x:i32,y:i32)->Result<Option<u32>,String>{
-        if self.request.mode != Mode::Interactive {
+        if self.request.mode == Mode::Audit {
             return Err("Audit cannot display or invoke menus".into());
         }
         validate_owner(&self.request)?;
@@ -454,7 +506,7 @@ impl NativeMenu {
     /// Only the helper's second-phase authorization path calls this. Never tested
     /// against real verbs. Third-party changes are external, not coordinator receipts.
     pub fn invoke(&mut self, offset: u32) -> Result<(), String> {
-        if self.request.mode != Mode::Interactive || self.closed.load(Ordering::Acquire) {
+        if self.request.mode == Mode::Audit || self.closed.load(Ordering::Acquire) {
             return Err("Menu invocation is not admitted".into());
         }
         validate_owner(&self.request)?;
@@ -560,6 +612,7 @@ fn menu_item(menu: HMENU, index: u32) -> Result<(Item, HMENU), String> {
         owner_drawn: info.fType.contains(MFT_OWNERDRAW),
         owner_drawn_text: false,
         canonical_verb: None,
+        icon: None,
         submenu: !info.hSubMenu.0.is_null(),
     };
     Ok((item, info.hSubMenu))
@@ -769,6 +822,9 @@ fn admit_projected_selection(receipt:&std::cell::Cell<ProjectedSelectionState>,t
 
 struct ProjectionDriver<'a>{window:HWND,closed:&'a AtomicBool}
 impl super::projection::Driver for ProjectionDriver<'_>{
+ fn icon(&self, menu: usize, position: u32) -> Option<super::MenuIcon> {
+  super::menu_icon::bitmap(self.window, HMENU(menu as *mut _), position)
+ }
  fn read(&self,menu:usize,position:u32)->Result<(Item,usize),String>{
   let (item,child)=menu_item(HMENU(menu as *mut _),position)?;Ok((item,child.0 as usize))
  }
@@ -896,13 +952,17 @@ mod p97_lazy_com_tests{
   assert_eq!(d.count(child.0 as usize).unwrap(),0);
   let children=projection.expand(1,ID_FIRST,10,&d).unwrap();assert_eq!(children.items.len(),2);
   let nested=children.items[1].0;let leaf=projection.expand(nested,ID_FIRST,10,&d).unwrap();assert_eq!(leaf.items.len(),1);
-  assert_eq!(projection.select(leaf.items[0].0,10,1,&d).map(|selected| selected.offset),Ok(6));
-  let receipt=std::cell::Cell::new(ProjectedSelectionState::Selected(ProjectedSelection{token:1,offset:6,allocated:10,live_node:None}));
-  projection.close(&d);assert!(projection.select(leaf.items[0].0,10,1,&d).is_err());
-  assert!(validate_leaf(root.0,7).is_err());
-  // Same production gate used by NativeMenu::invoke: no stale-HMENU prerequisite.
-  assert!(admit_projected_selection(&receipt,1,10,6,||validate_leaf(root.0,7)).is_ok());
+  let leaf = leaf.items[0].0;
+  let selection = projection.select(leaf, 10, 1, &d).unwrap();
+  assert_eq!((selection.offset, selection.live_node), (6, Some(leaf)));
+  let receipt=std::cell::Cell::new(ProjectedSelectionState::Selected(ProjectedSelection{token:1,offset:6,allocated:10,live_node:Some(leaf)}));
+  let selected = admit_projected_selection(&receipt,1,10,6,||validate_leaf(root.0,7)).unwrap();
+  assert_eq!(selected, Some(leaf));
+  assert!(projection.revalidate_live_selection(leaf, 6, 10, 1, &d).is_ok());
   assert!(admit_projected_selection(&receipt,1,10,6,||validate_leaf(root.0,7)).is_err());
+  projection.close(&d);
+  assert!(projection.revalidate_live_selection(leaf, 6, 10, 1, &d).is_err());
+  assert!(validate_leaf(root.0,7).is_err());
   let events=log.lock().unwrap();assert!(events.contains(&(3,WM_INITMENUPOPUP,child.0 as usize,1)));
   assert!(events.contains(&(2,WM_INITMENUPOPUP,grandchild.0 as usize,1)));
   let uninit=events.iter().filter(|e|e.1==WM_UNINITMENUPOPUP).map(|e|e.2).collect::<Vec<_>>();

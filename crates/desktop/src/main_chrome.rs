@@ -10,6 +10,7 @@ const PAGE_GLOBAL_SEARCH_NODE: u64 = (1 << 43) + 62502;
 pub(crate) struct PageSearch {
     home: Option<PageSearchInput>,
     recycle: Option<PageSearchInput>,
+    settings: Option<PageSearchInput>,
 }
 
 struct PageSearchInput {
@@ -80,7 +81,8 @@ impl Browser {
         let slot = match tab.kind {
             TabKind::Home => &mut self.workspace_policy.page_search.home,
             TabKind::Recycle => &mut self.workspace_policy.page_search.recycle,
-            _ => unreachable!("global page navigation requires Home or Recycle"),
+            TabKind::Settings => &mut self.workspace_policy.page_search.settings,
+            _ => unreachable!("global page navigation requires a tool page"),
         };
         let title = tr("全局搜索");
         let search = slot.get_or_insert_with(|| {
@@ -131,6 +133,7 @@ impl Browser {
         let search = match tab.kind {
             TabKind::Home => self.workspace_policy.page_search.home.as_ref(),
             TabKind::Recycle => self.workspace_policy.page_search.recycle.as_ref(),
+            TabKind::Settings => self.workspace_policy.page_search.settings.as_ref(),
             _ => None,
         }?;
         (tab.session.id == search.owner).then_some(&search.editor)
@@ -413,7 +416,7 @@ impl Browser {
         let compact=!density.sidebar_labels();
         let toggle=self.sidebar_retract_button(62410,frame,cx);
         let displayed=self.main_sidebar_width(viewport_width,density,cx);
-        if self.preferences.read(cx).prefs.sidebar.retracted && displayed<=crate::sidebar::motion::COLLAPSED+0.5 {
+        if self.main_sidebar_retracted(cx) && displayed<=crate::sidebar::motion::COLLAPSED+0.5 {
             return chrome::sidebar(vec![toggle],Density::Rail,&theme).w(px(28.)).into_any_element();
         }
         let home=self.main_sidebar_link(62000,fm_settings::localization::tr("主页"),chrome::Icon::Home,self.tabs[self.active].kind==TabKind::Home,compact,false,

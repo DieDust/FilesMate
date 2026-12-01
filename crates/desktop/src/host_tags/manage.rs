@@ -49,7 +49,7 @@ impl Browser {
         let refresh = tr("刷新");
         let controls = self.settings_management_flow(width, [
             (self.settings_management_button_width(new_tag, creating, window, cx),
-                self.settings_management_button(71202, new_tag, creating, ready, |host, cx| {
+                self.settings_management_button(71202, new_tag, creating, self.can_start_settings_tag_form(), |host, cx| {
                 host.tags.batch = None;
                 host.new_tag_definition(cx);
             }, cx)),

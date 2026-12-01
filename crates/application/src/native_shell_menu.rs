@@ -59,6 +59,7 @@ impl Controller {
         self.snapshot.as_ref()
     }
     pub fn branches(&self)->&std::collections::BTreeMap<u32,ProjectedBranch>{&self.branches}
+    pub fn expansion_pending(&self) -> bool { !self.expanding.is_empty() }
     pub fn projected_item(&self,node:u32)->Option<&shell_menu::Item>{
         if node<128{return self.snapshot.as_ref()?.items.get(node as usize);}
         self.branches.values().flat_map(|b|b.items.iter()).find(|(id,_)|*id==node).map(|(_,item)|item)
@@ -294,6 +295,8 @@ mod tests {
     }
     fn ready() -> Event {
         Event::Ready(Snapshot {
+            application_names: Default::default(),
+            registered_verbs: Default::default(),
             token: 11,
             items: Vec::new(),
             total_top_level: 0,

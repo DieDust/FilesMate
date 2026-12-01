@@ -547,7 +547,7 @@ enum TabKind {
 }
 impl TabKind {
     fn has_address(self) -> bool {
-        matches!(self, Self::Directory | Self::Home | Self::Recycle)
+        matches!(self, Self::Directory | Self::Home | Self::Recycle | Self::Settings)
     }
 }
 struct PrimaryWindow(WindowHandle<Browser>);
@@ -882,6 +882,8 @@ struct Browser {
     view_menu: views::menu::MenuState,
     approved_chrome: chrome_host::State,
     file_context: host_context_menu::State,
+    file_context_layout: host_context_menu::LayoutCache,
+    recent_actions_hover: Option<(u64, u64)>,
     directory_feedback: host_directory_feedback::State,
     tags: host_tags::State,
     profile_compat: host_profile_compat::Host,
@@ -1220,9 +1222,7 @@ impl Browser {
                     if s.is_primary && s.search_panel.read(cx).is_folder_filter() {s.invalidate_instant_main_filter(cx);}
                     else {s.cancel_search_only(cx);}
                 }
-                search_ui::SearchEvent::ClearHistory => s.preferences.update(cx, |state, cx| {
-                    state.change(|p| p.search.clear_history(), cx)
-                }),
+                search_ui::SearchEvent::ClearHistory => s.clear_query_history(cx),
             },
         )
         .detach();
@@ -1391,6 +1391,8 @@ impl Browser {
             view_menu: Default::default(),
             approved_chrome: Default::default(),
             file_context: Default::default(),
+            file_context_layout: Default::default(),
+            recent_actions_hover: None,
             directory_feedback: Default::default(),
             tags: Default::default(),
             profile_compat: Default::default(),
@@ -5453,7 +5455,19 @@ impl Render for Browser {
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if self.tabs[self.active].kind == TabKind::Settings {
-            let body = self.render_settings(w, &frame, cx);
+            let available = (panel_width - content_sidebar - 1.).max(1.);
+            let body = self.render_settings(available, w, &frame, cx);
+            let sidebar = self.render_main_sidebar(density, viewport_width, &frame, cx);
+            let sidebar = if workspace_host::panel_mode(self) { sidebar } else {
+                workspace_host::resizable_sidebar(self, sidebar, sidebar_width, &frame, cx)
+            };
+            let navigation = self.render_global_page_navigation(viewport_width, &frame, w, cx);
+            let status = chrome_ui::status("", self.render_main_recent(&frame, cx), &t).into_any_element();
+            let shell = workspace_host::page_shell(self, chrome_ui::ShellSlots {
+                tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
+                bookmarks: self.render_bookmark_bar(viewport_width, sidebar_width, cx),
+                toolbar: div().into_any_element(), collection: None, content: body, preview: None, status,
+            }, &t, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
             let page=semantic::element(div().size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
@@ -5467,10 +5481,11 @@ impl Render for Browser {
                 .on_action(cx.listener(|s,_:&ShiftTabRight,_,cx|s.shift_tab(true,cx)))
                 .on_action(cx.listener(|s,_:&OpenSettings,_,cx|s.open_settings(cx)))
                 .on_action(cx.listener(|s,_:&CloseTab,_,cx|s.close_active_tab(cx)))
+                .on_action(cx.listener(|s,_:&FocusAddress,w,cx|s.focus_address(w,cx)))
                 .on_action(cx.listener(|s,_:&NewSearch,w,cx|{s.close_font_picker(cx);w.focus(&s.settings_query.read(cx).focus)}))
                 .on_action(cx.listener(|s,_:&ReopenClosedTab,_,cx|s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s,_:&SleepTab,_,cx|s.sleep_active_tab(cx)))
-                .on_action(cx.listener(|s,_:&CancelTask,_,cx|{if !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
+                .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
                 .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if s.font_picker_key(&e.keystroke.key,e.is_held,cx){cx.stop_propagation();return;}if matches!(e.keystroke.key.as_str(),"pagedown"|"pageup"){let (category,scroll)=s.settings_category_scroll(cx);let old=scroll.offset();let maximum=scroll.max_offset();let next=(old.y+px(if e.keystroke.key=="pagedown"{-200.}else{200.})).clamp(-maximum.height,px(0.));scroll.set_offset(point(old.x.clamp(-maximum.width,px(0.)),next));record(serde_json::json!({"event":"settings_scroll","category":category,"y":f32::from(scroll.offset().y)}));cx.notify();}}))
                 .capture_key_down(cx.listener(|s, e:&KeyDownEvent, _, cx| {
                     let key = e.keystroke.key.as_str();
@@ -5480,7 +5495,7 @@ impl Render for Browser {
                         cx.stop_propagation();
                     }
                 }))
-                .child(body).child(feedback).children(font_popup).when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))),1,1,fm_platform_windows::accessibility::Role::Window,"FilesMate",None,None,&frame).root(workspace_host::pane_native_bridge(self)).into_any_element();
+                .child(shell).child(feedback).children(font_popup).when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))),1,1,fm_platform_windows::accessibility::Role::Window,"FilesMate",None,None,&frame).root(workspace_host::pane_native_bridge(self)).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         let sidebar = self.render_main_sidebar(density, viewport_width, &frame, cx);

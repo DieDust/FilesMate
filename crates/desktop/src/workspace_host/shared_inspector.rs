@@ -162,7 +162,13 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
             && tab.panes.inspector_request.ticket().is_some_and(|ticket| tab.session.accepts(ticket));
     let office_entry = (!entry.is_dir && crate::office_native::eligible(&entry.file.path)).then(|| entry.clone());
     if !current {
-        media_controls::MediaView::attach(&mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
+        let media_changed = media_controls::MediaView::attach(
+            &mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
+        if media_changed && tab.preview_mode == preview_window::PaneMode::Information {
+            if let Some(media) = &tab.media {
+                media.update(cx, |media, cx| media.pause_for_information(cx));
+            }
+        }
         super::inspector_pdf::request(s, entry, cx);
     }
     crate::office_native::NativeOffice::attach(&mut s.tabs[s.active].inspector_pdf.office,
@@ -248,7 +254,9 @@ pub(crate) fn render(
         if preview_mode == preview_window::PaneMode::Information || folder {
             tab.primary.as_ref().map(|(_, file)| {
                 if preview_mode == preview_window::PaneMode::Information {
-                    preview_window::information_card_view(file, preview_information.as_ref(), &tab.preview, &t)
+                    let video = tab.media.as_ref().map(|media| media.read(cx))
+                        .filter(|media| !media.audio_only()).map(|media| media.video_information());
+                    preview_window::information_card_view(file, preview_information.as_ref(), &tab.preview, video, &t)
                 } else { preview_window::information_view(file, preview_information.as_ref(), &t) }
             })
         } else {

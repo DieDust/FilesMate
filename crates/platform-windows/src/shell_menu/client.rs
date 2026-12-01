@@ -86,7 +86,7 @@ impl Session {
         self.rx.try_recv()
     }
     pub fn show(&self, x: i32, y: i32) -> Result<(), String> {
-        if self.mode != Mode::Interactive {
+        if self.mode == Mode::Audit {
             return Err("Audit cannot display native menus".into());
         }
         let pid = self.pid.load(Ordering::Acquire);
@@ -123,7 +123,7 @@ impl Session {
     }
     /// Integration calls only after Selected AND a fresh host/context admission.
     pub fn authorize_selected(&self, offset: u32) -> Result<(), String> {
-        if self.mode != Mode::Interactive {
+        if self.mode == Mode::Audit {
             return Err("Audit cannot invoke native commands".into());
         }
         self.tx
@@ -296,15 +296,18 @@ fn supervise(
             if closing.is_none() {
                 while let Ok(command) = commands.try_recv() {
                     match command {
-                        Command::Show { .. } | Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if !ready || selected.is_some() || request.mode!=Mode::Interactive => {
+                        Command::Show { .. } | Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if !ready || selected.is_some() || request.mode == Mode::Audit => {
                             return Err("Native menu is not ready for display".into());
+                        }
+                        Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if request.mode != Mode::Interactive => {
+                            return Err("Native menu projection is not enabled".into());
                         }
                         Command::Expand {..} => {deadline=Instant::now()+Duration::from_secs(15);}
                         Command::Show { .. } | Command::Choose { .. } | Command::ChooseNode { .. } => {
                             deadline = Instant::now() + Duration::from_secs(600)
                         }
                         Command::Invoke { offset, .. }
-                            if selected != Some(offset) || request.mode != Mode::Interactive =>
+                            if selected != Some(offset) || request.mode == Mode::Audit =>
                         {
                             return Err("No matching user-selected command to authorize".into());
                         }

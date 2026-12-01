@@ -7,6 +7,7 @@ use std::path::Path;
 pub(crate) enum AddressPage {
     Recycle,
     Home,
+    Settings,
 }
 
 impl AddressPage {
@@ -14,6 +15,7 @@ impl AddressPage {
         match kind {
             TabKind::Home => Some(Self::Home),
             TabKind::Recycle => Some(Self::Recycle),
+            TabKind::Settings => Some(Self::Settings),
             _ => None,
         }
     }
@@ -22,6 +24,7 @@ impl AddressPage {
         fm_settings::localization::tr(match self {
             Self::Home => "主页",
             Self::Recycle => "回收站",
+            Self::Settings => "设置",
         })
     }
 }
@@ -47,6 +50,7 @@ pub(crate) fn address_target(input: &str) -> AddressTarget {
         "recycle bin" | "recyclebinfolder" | "回收站" | "資源回收筒" | "資源回收桶"
         | "回收桶" | "ごみ箱" | "ゴミ箱" | "::{645ff040-5081-101b-9f08-00aa002f954e}"
         => Page(AddressPage::Recycle),
+        "settings" | "setting" | "设置" | "設定" | "設置" => Page(AddressPage::Settings),
         "desktop" | "桌面" | "デスクトップ" => Known(Folder::Desktop),
         "download" | "downloads" | "下载" | "下載" | "ダウンロード" => Known(Folder::Downloads),
         "personal" | "documents" | "my documents" | "文档" | "我的文档" | "文件" | "我的文件"
@@ -107,6 +111,9 @@ mod tests {
         use AddressTarget::*;
         for input in [" 回收站 ", "資源回收筒", "ごみ箱", "Recycle Bin", "SHELL:RecycleBinFolder"] {
             assert_eq!(address_target(input), Page(AddressPage::Recycle), "{input}");
+        }
+        for input in [" 设置 ", "設定", "設置", "Setting", "SETTINGS", r#""shell:Settings""#] {
+            assert_eq!(address_target(input), Page(AddressPage::Settings), "{input}");
         }
         for input in ["主页", "首頁", "ホーム", "Home", "shell:MyComputerFolder"] {
             assert_eq!(address_target(input), Page(AddressPage::Home), "{input}");

@@ -11,6 +11,8 @@ pub const ID_LAST: u32 = 0x6fff;
 pub enum Mode {
     Audit,
     Interactive,
+    /// An explicit native popup needs no projected labels, icons or submenus.
+    PopupOnly,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
@@ -52,7 +54,7 @@ impl Request {
             return Err("Captured Shell roots must be absolute".into());
         }
         if (self.mode == Mode::Audit && self.owner != 0)
-            || (self.mode == Mode::Interactive && self.owner == 0)
+            || (self.mode != Mode::Audit && self.owner == 0)
         {
             return Err(
                 "Interactive menus require a live owner; audit has no visible owner".into(),
@@ -100,7 +102,44 @@ pub struct Item {
     /// Presentation-only canonical verb. Never grants invocation authority.
     #[serde(default)]
     pub canonical_verb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<MenuIcon>,
     pub submenu: bool,
+}
+
+pub(crate) const MENU_ICON_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MenuIcon {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl std::fmt::Debug for MenuIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{} menu icon", self.width, self.height)
+    }
+}
+
+impl MenuIcon {
+    pub fn valid(&self) -> bool {
+        (1..=48).contains(&self.width) && (1..=48).contains(&self.height)
+            && self.bgra.len() == (self.width * self.height * 4) as usize
+    }
+}
+
+fn icon_bytes(items: impl IntoIterator<Item = Option<usize>>) -> bool {
+    items.into_iter().try_fold(0, |total, size| Some(total + size?))
+        .is_some_and(|bytes| bytes <= MENU_ICON_BYTES)
+}
+
+fn icon_size(item: &Item) -> Option<usize> {
+    match item.icon.as_ref() {
+        Some(image) if image.valid() => Some(image.bgra.len()),
+        Some(_) => None,
+        None => Some(0),
+    }
 }
 
 fn false_value(value: &bool) -> bool { !*value }
@@ -130,6 +169,10 @@ impl Item {
 pub struct Snapshot {
     pub token: u64,
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub application_names: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub registered_verbs: std::collections::BTreeMap<String, String>,
     pub total_top_level: usize,
     pub truncated: bool,
     pub allocated_commands: u32,
@@ -181,12 +224,14 @@ impl Event {
             Self::Ready(s)
                 if s.items.len() > 128
                     || s.items.iter().any(|i| i.label.len() > 8192 || i.canonical_verb.as_ref().is_some_and(|v| v.len() > 1024))
+                    || !icon_bytes(s.items.iter().map(icon_size))
+                    || s.registered_verbs.len() > 128
                     || s.allocated_commands > ID_LAST
                     || !s.native_required =>
             {
                 Err("Invalid native snapshot".into())
             }
-            Self::Expanded {node,items,..} if *node>=4224 || items.len()>128 || items.iter().enumerate().any(|(index,(id,i))|*id<=*node || *id<128 || *id>=4224 || items[..index].iter().any(|(before,_)|before==id) || i.label.len()>8192 || i.canonical_verb.as_ref().is_some_and(|v|v.len()>1024)) => Err("Invalid projected branch".into()),
+            Self::Expanded {node,items,..} if *node>=4224 || items.len()>128 || !icon_bytes(items.iter().map(|(_, item)| icon_size(item))) || items.iter().enumerate().any(|(index,(id,i))|*id<=*node || *id<128 || *id>=4224 || items[..index].iter().any(|(before,_)|before==id) || i.label.len()>8192 || i.canonical_verb.as_ref().is_some_and(|v|v.len()>1024)) => Err("Invalid projected branch".into()),
             Self::ExpansionFailed {message,..} if message.len()>8192 => Err("Oversized expansion error".into()),
             Self::Selected { offset, .. } if *offset >= ID_LAST => {
                 Err("Invalid menu offset".into())

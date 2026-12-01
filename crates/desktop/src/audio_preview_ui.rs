@@ -1,6 +1,7 @@
 //! Reference-based audio card. Signal bars always come from verified PCM bins.
 use super::*;
 use crate::preview_window::body_style;
+use fm_settings::localization::{self, tr};
 use std::{sync::{atomic::{AtomicUsize, Ordering}, mpsc}, time::Duration};
 
 static SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
@@ -20,10 +21,14 @@ fn waveform_error(error:&str)->String {
     } else {label.to_owned()}
 }
 
+pub(crate) fn is_audio_file(path: &std::path::Path) -> bool {
+    matches!(path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase().as_str(),
+        "wav" | "mp3" | "flac" | "m4a" | "aac" | "wma" | "ogg")
+}
+
 impl MediaView {
-    pub(crate) fn audio_only(&self)->bool {
-        matches!(self.file.path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-            "wav"|"mp3"|"flac"|"m4a"|"aac"|"wma"|"ogg")
+    pub(crate) fn audio_only(&self) -> bool {
+        is_audio_file(&self.file.path)
     }
     pub(super) fn cancel_waveform(&mut self) {
         let previous_generation=self.waveform_generation;
@@ -173,13 +178,14 @@ impl MediaView {
     }
     fn audio_loop_button(&self,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
         let t=self.theme.read(cx).clone();let checked=self.looping;
-        let edge=crate::preview_window::common_header::metrics(&t).action_edge;
+        let edge=transport_button_edge(&t);
         let label = fm_settings::localization::tr("preview.animation.loop");
         let hint = t.clone();
         let ink = if checked { t.accent } else { t.muted };
         semantic::element(div().id("audio-loop").flex_shrink_0().min_h(px(edge))
             .px(px(t.gap*0.75)).gap(px(t.gap * 0.5)).flex().items_center().justify_center()
             .rounded(px(crate::ui_style::CornerRadii::new(&t).control)).text_color(rgb(ink))
+            .bg(crate::ui_style::surface(&t,t.panel))
             .when(checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)))
             .track_focus(&self.focus[8]).cursor_pointer()
             .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, checked)))
@@ -195,19 +201,22 @@ impl MediaView {
         let t=self.theme.read(cx).clone();let common=crate::preview_window::common_header::metrics(&t);
         let frame=self.frame.clone().unwrap_or_else(||semantic::frame(0,t.clone()));
         let inset = body_style::inset(&t);
-        let small_font=common.mode_font;let waveform_height=audio_waveform_height(&t);
-        let height=audio_card_height(&t);
-        let body_height=height-common.footer_height;
+        let small_font=common.mode_font;
         let duration=self.status.as_ref().filter(|s|s.duration_ms>0).map(|s|s.duration_ms)
             .or_else(||self.waveform.as_ref().map(|wave|wave.display_duration_ms())).unwrap_or(0);
-        let position=self.draft_seek.or_else(||self.status.as_ref().map(|s|s.position_ms)).unwrap_or(0);
+        let position=self.seek_position_override().or_else(||self.status.as_ref().map(|s|s.position_ms)).unwrap_or(0);
         let ratio=self.waveform.as_ref().map(|wave|wave.played_ratio(position))
             .unwrap_or_else(||if duration>0 {(position as f32/duration as f32).clamp(0.,1.)}else{0.});
         let elapsed=presentation::audio_elapsed(position);
         let total=if duration>0 {presentation::format_ms(duration)}else{"—".into()};
         let silent=self.waveform.as_ref().is_some_and(|wave|wave.bins.iter().filter(|b|b.frames>0).all(|b|b.minimum==0&&b.maximum==0));
         let metadata=self.waveform.as_ref().map(|wave| {
-            let m=wave.metadata;let channels=match m.channels {1=>"单声道".into(),2=>"立体声".into(),n=>format!("{n} 声道")};
+            let m = wave.metadata;
+            let channels = match m.channels {
+                1 => tr("preview.audio.mono").to_owned(),
+                2 => tr("preview.audio.stereo").to_owned(),
+                count => localization::format("preview.audio.channels", &[("count", count.to_string())]),
+            };
             let khz=if m.sample_rate%1000==0 {format!("{}",m.sample_rate/1000)}else{format!("{:.1}",m.sample_rate as f64/1000.)};
             let extension=self.file.path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
             // MF produces PCM16 for analysis. That is not the original bit depth
@@ -217,20 +226,30 @@ impl MediaView {
         }).unwrap_or_else(||self.file.path.extension().unwrap_or_default().to_string_lossy().to_uppercase());
         let failed=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Failed);
         let mut footer = metadata;
-        if silent { footer.push_str(" · 无声样本"); }
-        if failed { footer.push_str(&format!(" · 无法播放：{}", self.message)); }
-        else if self.muted { footer.push_str(" · 已静音"); }
+        if silent {
+            footer.push_str(" · ");
+            footer.push_str(tr("preview.audio.silent"));
+        }
+        if failed {
+            footer.push_str(" · ");
+            footer.push_str(&localization::format("preview.audio.failed", &[("reason", self.message.clone())]));
+        } else if self.muted {
+            footer.push_str(" · ");
+            footer.push_str(tr("preview.audio.muted"));
+        }
         let clock=|id,value:String|semantic::element(div().flex_shrink_0().text_size(px(small_font)).text_color(rgb(t.muted))
             .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
         let playing=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Playing);
-        let transport=div().w_full().min_w_0().h(px(common.action_edge)).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
+        let transport=div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
             .child(self.button(80,if playing {"暂停"}else{"播放"},0,&frame,cx))
             .child(clock(180,elapsed)).child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
-            .child(clock(181,total)).child(self.audio_loop_button(&frame,cx));
+            .child(clock(181,total))
+            .child(self.button(85,if self.muted{"取消静音"}else{"静音"},5,&frame,cx))
+            .child(self.audio_loop_button(&frame,cx));
         let wave=self.waveform.clone();let color=t.accent;let unplayed=rgba((t.muted<<8)|0x55);
         let graph=if let Some(wave)=wave {
             let label=format!("真实 PCM16 波形 · {} 帧 · {} 声道 · {} bins",wave.metadata.frame_count,wave.metadata.channels,wave.bins.len());
-            semantic::element(div().w_full().h(px(waveform_height)).flex_none().child(canvas(|_,_,_|(),move|b,_,window,_| {
+            semantic::element(div().w_full().flex_1().min_h_0().overflow_hidden().child(canvas(|_,_,_|(),move|b,_,window,_| {
                 let width=f32::from(b.size.width);let height=f32::from(b.size.height);
                 let count=(width/6.).floor().max(1.)as usize;let count=count.min(wave.bins.len());
                 let step=width/count as f32;let bar=(step*0.43).clamp(1.,3.);
@@ -246,34 +265,31 @@ impl MediaView {
                 }
             }).size_full()),185,1,fm_platform_windows::accessibility::Role::Image,label,None,None,&frame).into_any_element()
         } else {
-            semantic::element(div().w_full().h(px(waveform_height)).flex_none().flex().items_center().justify_center().overflow_hidden()
+            semantic::element(div().w_full().flex_1().min_h_0().flex().items_center().justify_center().overflow_hidden()
                 .text_color(rgb(t.muted)).text_size(px(small_font)).child(self.waveform_message.clone()),185,1,
                 fm_platform_windows::accessibility::Role::Label,self.waveform_message.clone(),None,None,&frame).into_any_element()
         };
-        let player = body_style::panel(div(), &t, t.raised).w_full().min_w_0()
+        let player = body_style::panel(div(), &t, t.raised).w_full().flex_1().min_w_0().min_h_0()
             .flex().flex_col().p(px(t.gap)).gap(px(t.gap * 0.75))
             .child(graph).child(transport);
-        body_style::workspace(&t).w_full().min_w_0().h(px(height)).flex_shrink_0().flex().flex_col()
+        body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
             .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
-            .child(div().w_full().min_w_0().h(px(body_height)).flex_shrink_0().p(px(inset)).child(player))
+            .child(div().w_full().min_w_0().min_h_0().flex_1().flex().flex_col().p(px(inset)).child(player))
             .child(div().w_full().min_w_0().h(px(common.footer_height)).flex_shrink_0().flex().items_center()
                 .px(px(inset)).border_t_1().border_color(crate::preview_window::common_header::divider_color(&t))
                 .bg(rgb(t.raised)).gap(px(t.gap*0.5))
                 .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(if failed{t.danger}else{t.muted}))
                     .child(crate::ui_elided_label::label(footer.clone(),small_font,crate::ui_elided_label::Elide::Middle)),183,1,
                     fm_platform_windows::accessibility::Role::Label,footer,None,None,&frame))
-                .child(self.button(85,if self.muted{"取消静音"}else{"静音"},5,&frame,cx)))
+            )
             .into_any_element()
     }
 }
 
-pub(crate) fn audio_card_height(theme: &ThemeSnapshot) -> f32 {
+pub(crate) fn audio_default_size(theme: &ThemeSnapshot) -> Size<Pixels> {
     let header = crate::preview_window::common_header::metrics(theme);
-    // Outer insets, card padding and border, and the waveform-to-controls gap.
-    body_style::inset(theme) * 2. + theme.gap * 2.75 + 2.
-        + audio_waveform_height(theme) + header.action_edge + header.footer_height
-}
-
-fn audio_waveform_height(theme: &ThemeSnapshot) -> f32 {
-    (theme.details_font_size * 3.5).max(48.)
+    let waveform = (theme.details_font_size * 3.5).max(48.);
+    let height = header.title_height + header.footer_height + transport_button_edge(theme) + waveform
+        + body_style::inset(theme) * 2. + theme.gap * 2.75 + 4.;
+    size(px((header.title_height / 0.062).max(480.)), px(height.max(180.)))
 }

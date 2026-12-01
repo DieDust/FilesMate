@@ -9,10 +9,18 @@ pub(crate) struct NativePlacement {
     pub requested: window_placement::Rect, pub actual: window_placement::Rect, pub contained: bool,
 }
 
-/// Called only with a just-created preview HWND, before showing it. Rectangles
+/// Position and show the just-created preview HWND without activating it. Rectangles
 /// are actual outer physical screen pixels, including the non-client frame.
+pub(super) fn place_and_show_new_window(hwnd: isize, display: Option<DisplayId>, preferred: Option<super::size_memory::Size>) -> std::io::Result<NativePlacement> {
+    place_window(hwnd, display, preferred, true)
+}
+
+pub(super) fn resize_existing_window(hwnd: isize, preferred: super::size_memory::Size) -> std::io::Result<()> {
+    place_window(hwnd, None, Some(preferred), false).map(|_| ())
+}
+
 #[cfg(windows)]
-pub(super) fn place_new_window(hwnd: isize, display: Option<DisplayId>, preferred: Option<super::size_memory::Size>) -> std::io::Result<NativePlacement> {
+fn place_window(hwnd: isize, display: Option<DisplayId>, preferred: Option<super::size_memory::Size>, show: bool) -> std::io::Result<NativePlacement> {
     use std::{ffi::c_void, io};
     use window_placement::Rect;
     #[repr(C)] struct MonitorInfo { size: u32, monitor: Rect, work: Rect, flags: u32 }
@@ -73,19 +81,22 @@ pub(super) fn place_new_window(hwnd: isize, display: Option<DisplayId>, preferre
         let height=(f64::from(fitted.height)*f64::from(dpi)).floor() as i64+frame[1];
         desired=Rect{left:0,top:0,right:i32::try_from(width.min(info.work.width())).map_err(|_|io::Error::other("preview width overflow"))?,bottom:i32::try_from(height.min(info.work.height())).map_err(|_|io::Error::other("preview height overflow"))?};
     }
-    let requested=window_placement::centered(desired,info.work).ok_or_else(||io::Error::other("invalid preview work-area geometry"))?;
+    let requested = (if show { window_placement::centered(desired, info.work) }
+        else { window_placement::anchored(desired, info.work, before) })
+        .ok_or_else(|| io::Error::other("invalid preview work-area geometry"))?;
     let mut actual=Rect::default();
     unsafe {
-        // SWP_NOACTIVATE | SWP_NOZORDER. Only this newly created own window moves.
-        if SetWindowPos(hwnd,std::ptr::null_mut(),requested.left,requested.top,
-            requested.width() as i32,requested.height() as i32,0x0010|0x0004)==0 || GetWindowRect(hwnd,&mut actual)==0 {
+        // Show in the same call so GPUI activation sees an already-positioned window.
+        let flags = 0x0010 | 0x0004 | if show { 0x0040 } else { 0 }; // NOACTIVATE | NOZORDER | SHOWWINDOW
+        if ((show || requested != before) && SetWindowPos(hwnd,std::ptr::null_mut(),requested.left,requested.top,
+            requested.width() as i32,requested.height() as i32,flags)==0) || GetWindowRect(hwnd,&mut actual)==0 {
             return Err(io::Error::last_os_error());
         }
     }
     Ok(NativePlacement{before,work:info.work,requested,actual,contained:info.work.contains(actual)})
 }
 #[cfg(not(windows))]
-pub(super) fn place_new_window(_: isize, _: Option<DisplayId>, _: Option<super::size_memory::Size>) -> std::io::Result<NativePlacement> {
+fn place_window(_: isize, _: Option<DisplayId>, _: Option<super::size_memory::Size>, _: bool) -> std::io::Result<NativePlacement> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

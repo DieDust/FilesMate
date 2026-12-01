@@ -23,6 +23,15 @@ pub(crate) fn centered(outer: Rect, work: Rect) -> Option<Rect> {
         right: i32::try_from(left + width).ok()?, bottom: i32::try_from(top + height).ok()? })
 }
 
+pub(crate) fn anchored(outer: Rect, work: Rect, anchor: Rect) -> Option<Rect> {
+    let fitted = centered(outer, work)?;
+    let width = fitted.width();
+    let height = fitted.height();
+    let left = i64::from(anchor.left).clamp(i64::from(work.left), i64::from(work.right) - width);
+    let top = i64::from(anchor.top).clamp(i64::from(work.top), i64::from(work.bottom) - height);
+    Some(Rect { left: left as i32, top: top as i32, right: (left + width) as i32, bottom: (top + height) as i32 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

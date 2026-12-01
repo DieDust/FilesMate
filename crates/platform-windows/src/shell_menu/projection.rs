@@ -6,6 +6,7 @@ pub const MAX_NODES:usize=4096;
 pub const MAX_ROWS:usize=128;
 pub trait Driver{
  fn read(&self,menu:usize,position:u32)->Result<(Item,usize),String>;
+ fn icon(&self, _menu: usize, _position: u32) -> Option<super::MenuIcon> { None }
  fn count(&self,menu:usize)->Result<usize,String>;
  fn init(&self,menu:usize,parent_position:u32,command_ids:Range<u32>)->Result<(),String>;
  fn uninit(&self,menu:usize);
@@ -114,6 +115,15 @@ impl Projection{
    self.current(id,d)?;Ok::<_,String>((total,rows))})();
   let(total,mut rows)=match captured{Ok(v)=>v,Err(e)=>{d.uninit(n.child);return Err(e)}};
   admit_owner_drawn_text(self.root, rows.iter_mut().map(|(_, node)| &mut node.item), first, allocated, d);
+  let mut bytes_left = super::protocol::MENU_ICON_BYTES;
+  for (_, row) in &mut rows {
+   if bytes_left == 0 { break; }
+   if row.item.separator { continue; }
+   if let Some(icon) = d.icon(row.menu, row.position).filter(|icon| icon.bgra.len() <= bytes_left) {
+    bytes_left -= icon.bgra.len();
+    row.item.icon = Some(icon);
+   }
+  }
   let branch=Branch{truncated:total>rows.len(),items:rows.iter().map(|(i,n)|(*i,n.item.clone())).collect()};
   self.next+=rows.len()as u32;self.nodes.extend(rows);self.initialized.push(n.child);self.branches.insert(id,branch.clone());Ok(branch)
  }
@@ -123,10 +133,15 @@ impl Projection{
         return Err("Entry requires complete Windows menu".into());
     }
     let offset = offset(&node.item, first, allocated).ok_or("Command outside allocation")?;
-    let live_node = if node.item.owner_drawn {
-        if !node.item.owner_drawn_text || !owner_drawn_candidate(&node.item, first, allocated)
-            || !matches_unique_command(&command_inventory(self.root, driver)?, &node.item)
-        {
+    if node.item.owner_drawn
+        && (!node.item.owner_drawn_text || !owner_drawn_candidate(&node.item, first, allocated))
+    {
+        return Err("Entry requires complete Windows menu".into());
+    }
+    // Closing the initialized submenu may remove or reuse its command ID.
+    // Keep its ancestry alive until the accepted item has been invoked.
+    let live_node = if node.parent.is_some() || node.item.owner_drawn {
+        if !matches_unique_command(&command_inventory(self.root, driver)?, &node.item) {
             return Err("Entry requires complete Windows menu".into());
         }
         self.current(id, driver)?;
@@ -142,7 +157,7 @@ impl Projection{
  ) -> Result<(), String> {
     let selection = self.select(node, allocated, first, driver)?;
     if selection.live_node != Some(node) || selection.offset != offset {
-        return Err("The selected owner-drawn command changed".into());
+        return Err("The selected native menu command changed".into());
     }
     Ok(())
  }

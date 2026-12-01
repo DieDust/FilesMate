@@ -198,7 +198,7 @@ impl Browser {
             .pt(px(d.card_gap)).border_t_1().border_color(rgb(t.border))
             .child(close).child(div().flex().gap(px(d.card_gap)).children(back).child(forward));
         div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().justify_center()
-            .bg(ui_style::surface(&t, t.canvas)).p(px(d.card_gap))
+            .p(px(d.card_gap))
             .child(div().id("quick-setup-card").w(px(width)).max_w_full().max_h(px(height)).min_h_0()
                 .rounded(px(ui_style::CornerRadii::new(&t).surface)).border_1().border_color(rgb(t.border))
                 .bg(rgb(t.raised)).shadow_md().p(px(padding)).flex().flex_col().gap(px(d.card_gap))

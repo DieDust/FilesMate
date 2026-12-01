@@ -1,6 +1,7 @@
 //! Native read-only media adapter. Used only in the bounded decoder process.
-use fm_contracts::LocatedFile;
+use fm_contracts::{LocatedFile, VideoEncoding};
 use std::{
+    cell::OnceCell,
     fs::File,
     sync::{
         Arc, Mutex,
@@ -60,6 +61,7 @@ pub struct State {
     pub width: u32,
     pub height: u32,
     pub has_audio: bool,
+    pub encoding: Option<VideoEncoding>,
     pub can_seek: bool,
     pub volume: f64,
     pub muted: bool,
@@ -199,6 +201,7 @@ pub struct Player {
     frame_available: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    encoding: OnceCell<Option<VideoEncoding>>,
     tokens: [i64; 4],
     surface: Option<Surface>,
     closed: bool,
@@ -304,6 +307,7 @@ impl Player {
             frame_available: frames,
             ended,
             error,
+            encoding: OnceCell::new(),
             tokens: [t0, t1, t2, t3],
             surface: None,
             closed: false,
@@ -336,15 +340,29 @@ impl Player {
     }
     pub fn state(&self) -> Result<State> {
         let session = self.player.PlaybackSession()?;
+        let opened = self.opened.load(Ordering::Acquire);
+        let width = session.NaturalVideoWidth()?;
         Ok(State {
-            opened: self.opened.load(Ordering::Acquire),
+            opened,
             playing: session.PlaybackState()? == MediaPlaybackState::Playing,
             ended: self.ended.load(Ordering::Acquire),
             position_ms: (session.Position()?.Duration.max(0) / 10_000) as u64,
             duration_ms: (session.NaturalDuration()?.Duration.max(0) / 10_000) as u64,
-            width: session.NaturalVideoWidth()?,
+            width,
             height: session.NaturalVideoHeight()?,
             has_audio: self.item.AudioTracks()?.Size()? > 0,
+            encoding: if opened && width > 0 {
+                self.encoding.get_or_init(|| {
+                    let track = self.item.VideoTracks().ok()?.GetAt(0).ok()?;
+                    let properties = track.GetEncodingProperties().ok()?;
+                    let codec = properties.Subtype().ok()?.to_string();
+                    let frame_rate = properties.FrameRate().ok().and_then(|rate| {
+                        let (n, d) = (rate.Numerator().ok()?, rate.Denominator().ok()?);
+                        (n != 0 && d != 0).then_some((n, d))
+                    });
+                    Some(VideoEncoding { codec, frame_rate })
+                }).clone()
+            } else { None },
             can_seek: session.CanSeek()?,
             volume: self.player.Volume()?,
             muted: self.player.IsMuted()?,

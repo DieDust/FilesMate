@@ -1,4 +1,4 @@
-name: Package Windows installer
+name: Package Windows releases
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       attach_to_release:
-        description: Attach the verified installer to the existing GitHub Release
+        description: Attach both verified packages to the existing GitHub Release
         default: false
         type: boolean
   push:
@@ -98,18 +98,18 @@ jobs:
           "@ | Set-Content -LiteralPath $build -Encoding ascii
           & cmd.exe /d /c $build
           exit $LASTEXITCODE
-      - name: Verify the staged application and create the installer
+      - name: Build and verify the installer and portable ZIP
         shell: pwsh
         run: |
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           $application = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
           $stage = Join-Path $env:RUNNER_TEMP 'filesmate-stage'
-          python packaging/installer/build/Build-Release.py --source release-source --cargo-output $application --vc-runtime $env:VC_RUNTIME --makensis $compiler --stage $stage --out installer-out --version $env:FILESMATE_RELEASE_VERSION
+          python packaging/installer/build/Build-Release.py --source release-source --cargo-output $application --vc-runtime $env:VC_RUNTIME --makensis $compiler --stage $stage --out installer-out --version $env:FILESMATE_RELEASE_VERSION --update-channel
           exit $LASTEXITCODE
       - name: Install in the disposable runner and verify the installed payload
         shell: pwsh
         run: |
-          $installer = Get-ChildItem -LiteralPath installer-out -Filter '*-Setup-x64.exe' -File
+          $installer = Get-ChildItem -LiteralPath installer-out -Filter '*-Upgrade-x64.exe' -File
           if (@($installer).Count -ne 1) { throw 'Expected exactly one x64 installer.' }
           $destination = Join-Path $env:RUNNER_TEMP 'FilesMate-Install-Check'
           $setup = Start-Process -FilePath $installer.FullName -ArgumentList '/S', "/D=$destination" -PassThru -WindowStyle Hidden
@@ -120,7 +120,7 @@ jobs:
             $installed = Get-FileHash -LiteralPath (Join-Path $destination $file.path) -Algorithm SHA256
             if ($installed.Hash -ine $file.sha256) { throw "Installed file differs from manifest: $($file.path)" }
           }
-      - name: Store the verified installer and checksum
+      - name: Store both verified packages and their checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: FilesMate-Windows-x64-${{ steps.version.outputs.tag }}
@@ -151,5 +151,11 @@ jobs:
           test "$tag_commit" = "$SOURCE_COMMIT"
           gh release view "$TAG" --json tagName --jq '.tagName' | grep -Fx "$TAG"
           cd installer-out
-          sha256sum --check SHA256SUMS.txt
-          gh release upload "$TAG" *-Setup-x64.exe SHA256SUMS.txt
+          polish=${TAG##*.polish}
+          sha256sum --check --strict SHA256SUMS.txt
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/release-notes/${TAG#v}.md?ref=$SOURCE_COMMIT" > release-notes.md
+          test -s release-notes.md
+          gh release upload "$TAG" "FilesMate-Rust-Polish${polish}-Upgrade-x64.exe#Windows x64 Installer" \
+            "FilesMate-Polish${polish}-Portable-x64.zip" SHA256SUMS.txt
+          gh release edit "$TAG" --notes-file release-notes.md

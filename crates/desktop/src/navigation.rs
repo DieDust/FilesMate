@@ -1133,7 +1133,7 @@ impl Browser {
         if self.experimental_active(cx)&&self.tabs[index].kind==TabKind::Directory{
             self.experimental_navigate_with_reveal(index,directory.path,Some(directory.id),None,true,None,selected,true,cx);return;
         }
-        let target_index = if matches!(self.tabs[index].kind, TabKind::Home | TabKind::Recycle | TabKind::Search) {
+        let target_index = if matches!(self.tabs[index].kind, TabKind::Home | TabKind::Recycle | TabKind::Search | TabKind::Settings) {
             // Virtual pages retain their own tab state. The typed location opens
             // a normal browsing tab through the same identity-bound admission.
             let Some(index) = self.open_address_directory(directory.path.clone(), Some(directory.id), cx) else { return; };
@@ -1158,6 +1158,7 @@ impl Browser {
             match page {
                 AddressPage::Recycle => self.open_recycle_page(cx),
                 AddressPage::Home => self.open_home_page(cx),
+                AddressPage::Settings => self.open_settings(cx),
             }
             return;
         }

@@ -29,15 +29,16 @@ pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, items: Vec<AnyE
 struct Location {
     node: u64, width: f32, name: String, detail: String, date: Option<String>,
     directory: bool, enabled: bool, card: bool, mouse_activate_once: bool, folder_press: bool, row_layout_width: Option<f32>, icon: Option<AnyElement>, trailing: Option<crate::chrome_ui::Icon>,
+    recent: Option<fm_settings::workspace_policy::home::RecentUsed>,
 }
 impl Location {
     fn card(node: u64, width: f32, name: String, detail: String, directory: bool) -> Self {
-        Self {node, width, name, detail, date: None, directory, enabled: true, card: true, mouse_activate_once: false, folder_press: false, row_layout_width: None, icon: None, trailing: None}
+        Self {node, width, name, detail, date: None, directory, enabled: true, card: true, mouse_activate_once: false, folder_press: false, row_layout_width: None, icon: None, trailing: None, recent: None}
     }
 }
 impl Browser {
     fn home_location(&self, item: Location, run: semantic::Command,
-        frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let m = ui_style::Metrics::new(&t);
         let focus = self.semantic_focus(item.node, cx).tab_stop(true);
@@ -79,8 +80,13 @@ impl Browser {
             .px(px(if item.card {t.gap * 2.} else {t.gap})).py(px(if item.card {t.gap} else {layout::recent_row_padding(t.gap)}))
             .when(item.card, |d| d.border_1().border_color(rgb(t.border)).rounded(px(m.control_radius)))
             .when(!item.card, |d| d.rounded(px(m.control_radius)).border_1().border_color(rgb(t.border)))
-            .track_focus(&focus).flex().items_center().child(content)
-            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into());
+            .track_focus(&focus).flex().items_center().child(content.flex_1().min_w_0())
+            .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
+            .when_some(item.recent, |row, recent| {
+                let first = (item.node - LOCATION_NODE) * 2 + 994_000;
+                let action_height = row_height - 2. * layout::recent_row_padding(t.gap) - 2.;
+                self.with_recent_file_actions(row, item.node, first, action_height, recent, window, frame, cx)
+            });
         let row = if enabled && item.folder_press {
             navigation::folder_navigation_button(row, mouse, Some(click_focus), cx)
         } else {
@@ -103,7 +109,7 @@ impl Browser {
     }
 
     pub(super) fn render_home_sections(&self, available: f32, tile_width: f32, owner: u64, generation: u64,
-        frame: &semantic::Frame, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+        frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
         let t = self.theme.read(cx).clone();
         let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
         let quick = if prefs.show_quick_access {
@@ -119,7 +125,7 @@ impl Browser {
                     if s.home_current(owner, generation) && pin.unavailable.is_none()
                         && s.preferences.read(cx).prefs.navigation.pins.iter().any(|current| current == &pin) {s.open_pin(pin.id, cx);}
                 });
-                items.push(self.home_location(item, run, frame, cx));
+                items.push(self.home_location(item, run, frame, window, cx));
             }
             Some(section("快速访问", ui_catalog::Glyph::Folder.into(), items,
                 "尚未固定位置，可从已有侧栏添加。", None, &t).into_any_element())
@@ -134,13 +140,14 @@ impl Browser {
                 let mut item = Location::card(LOCATION_NODE + 1000 + index as u64, (width - layout::RECENT_RAIL_WIDTH).max(1.), name, detail, recent.directory);
                 item.card = false; item.date = Some(columns::format_local_timestamp(recent.opened_at_ms));
                 item.folder_press = recent.directory;
+                item.recent = Some(recent.clone());
                 let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
                     if !s.home_current(owner, generation) || !s.preferences.read(cx).prefs.workspace.home.recent_used.contains(&recent) {return;}
                     let request = SystemRequest {schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Sidebar,
                         session: owner, command: SystemCommand::Open, files: vec![recent.file.clone()]};
                     s.operations.update(cx, |hub, cx| hub.system(request, s.native_handle, cx));
                 });
-                items.push(self.home_location(item, run, frame, cx));
+                items.push(self.home_location(item, run, frame, window, cx));
             }
             let history = self.home_text_action(HOME_ACTION_BASE + 10, "查看历史记录", true, false,
                 std::rc::Rc::new(move |host, cx| {
@@ -176,7 +183,7 @@ impl Browser {
                         if bookmark.is_group() { s.queue_main_menu("bookmark-menu", cx); }
                         else if !bookmark.needs_confirmation() { s.compat_bookmark_action(bookmark.legacy_id.clone(), cx); }
                     });
-                    items.push(self.home_location(item, run, frame, cx));
+                    items.push(self.home_location(item, run, frame, window, cx));
                 }
             }
             // Only the independent Bar projection belongs to Home's bookmarks.
@@ -194,7 +201,7 @@ impl Browser {
                         s.open_reference(fm_settings::bookmarks::Surface::Bar,pin.id,cx);
                     }
                 });
-                items.push(self.home_location(item,run,frame,cx));
+                items.push(self.home_location(item,run,frame,window,cx));
             }
             let tools = self.home_text_action(HOME_ACTION_BASE + 12, "全部书签", true, false,
                 std::rc::Rc::new(move |s, cx| {

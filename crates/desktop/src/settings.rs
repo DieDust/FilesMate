@@ -181,13 +181,12 @@ impl Browser {
     }
     pub(super) fn render_settings(
         &mut self,
+        viewport_width: f32,
         window: &mut Window,
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
-        let viewport_width = self.workspace.as_ref().map(|b| b.viewport_width)
-            .unwrap_or(f32::from(window.viewport_size().width));
         let design = crate::settings_tab::design::Design::for_width(viewport_width);
         self.ensure_workspace_settings(cx);
         self.settings_query.update(cx, |input, _| { input.chrome = false; input.role = input::InputRole::SettingsQuery; input.set_placeholder("\u{641c}\u{7d22}\u{8bbe}\u{7f6e}"); });
@@ -195,7 +194,9 @@ impl Browser {
         let settings_ui = self.settings_presentation(cx);
         let guide = settings_ui.read(cx).quick_setup;
         if let Some(step) = guide {
-            return self.render_quick_setup(step, settings_ui, frame, window, cx);
+            let guide = self.render_quick_setup(step, settings_ui, frame, window, cx);
+            return div().flex_1().min_h_0().min_w_0().flex().flex_col()
+                .child(guide).into_any_element();
         }
         let preview_viewport = size(px(viewport_width), window.viewport_size().height);
         settings_ui.update(cx, |ui, _| ui.preview_viewport = preview_viewport);
@@ -224,14 +225,10 @@ impl Browser {
             .h_full()
             .flex()
             .flex_col()
-            .bg(crate::ui_style::surface(&t, t.sidebar))
             .border_r_1()
-            .border_color(rgb(crate::ui_style::blend(t.border, t.sidebar, 0.57)))
+            .border_color(rgb(crate::ui_style::blend(t.border, t.panel, 0.57)))
             .px(px(if measured.compact { 3. } else { 8. }))
-            .pt(px(design.card_gap))
-            .when(!layout.compact_navigation, |d| {
-                d.child(div().w_full().min_w_0().flex_none().child(self.render_settings_search(frame, cx)))
-            });
+            .pt(px(layout.padding));
         navigation = navigation.child(self.settings_keyboard_choices(Category::NAVIGATION.into_iter().map(|c| c.navigation_id()).collect(), navigation_choices.finish(
             div()
                 .flex_1()
@@ -283,9 +280,6 @@ impl Browser {
             .min_w_0()
             .flex()
             .flex_col()
-            .when(layout.compact_navigation, |d| {
-                d.child(div().w_full().min_w_0().flex_none().child(self.render_settings_search(frame, cx)))
-            })
             .when(category == Category::FilterSort, |body| {
                 let back = self.settings_button(74780, Category::Files.title(), true,
                     |host, cx| host.set_settings_category(Category::Files.index(), cx), cx);
@@ -294,7 +288,13 @@ impl Browser {
                     .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Back, design.field, t.muted))
                     .child(back))
             })
-            .child(self.settings_heading(category.title(), "", cx).pb(px(design.card_gap * 1.5)));
+            .child(div().w_full().min_w_0().flex().flex_wrap().items_start().justify_between()
+                .gap(px(design.card_gap)).pb(px(design.card_gap * 1.5))
+                .child(self.settings_heading(category.title(), "", cx).h(px(design.control_height))
+                    .w_auto().flex_shrink_0().justify_center())
+                .child(div().id("settings-content-search").w(px(layout.content_width.min(224.)))
+                    .min_w_0().max_h(px(170.)).overflow_y_scroll()
+                    .child(self.render_settings_search(frame, cx))));
         if let Some(editor) = self.render_settings_skin_editor(settings_ui.clone(), viewport_width,
             layout.content_width, frame, cx) {
             content = div().w(px(layout.content_width)).max_w_full().min_w_0().child(editor);
@@ -367,7 +367,6 @@ impl Browser {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(crate::ui_style::surface(&t, t.canvas))
             .flex()
             .flex_col()
             .child(

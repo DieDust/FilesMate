@@ -24,15 +24,22 @@ pub(crate) struct Observer{sink:Arc<Sink>}
 impl Observer{
  pub(crate) fn allow(&self,allowed:bool){if self.sink.allowed.swap(allowed,Ordering::AcqRel)&&!allowed{self.programmatic_change();}}
  pub(crate) fn programmatic_change(&self){self.sink.sizing.store(false,Ordering::Release);let mut t=self.sink.tracking.lock().unwrap_or_else(|e|e.into_inner());t.gesture=None;t.session.programmatic_or_dpi_change();}
+ pub(crate) fn select_file(&self, record: Option<Record>) {
+  self.sink.sizing.store(false, Ordering::Release);
+  let mut tracking = self.sink.tracking.lock().unwrap_or_else(|e| e.into_inner());
+  tracking.gesture = None;
+  tracking.session.select_file(record);
+  tracking.memory = size_memory::Memory::loaded(record);
+ }
  pub(crate) fn sizing(&self)->bool{self.sink.sizing.load(Ordering::Acquire)}
  pub(crate) fn take(&self)->Option<Record>{self.sink.latest.lock().unwrap_or_else(|e|e.into_inner()).take()}
 }
 impl Drop for Observer{fn drop(&mut self){self.sink.alive.store(false,Ordering::Release);self.programmatic_change();self.sink.tracking.lock().unwrap_or_else(|e|e.into_inner()).session.close();}}
-pub(crate) fn attach(hwnd:isize,epoch:u64,wake:Arc<dyn Fn()+Send+Sync>)->io::Result<Observer>{
+pub(crate) fn attach(hwnd:isize,epoch:u64,record:Option<Record>,wake:Arc<dyn Fn()+Send+Sync>)->io::Result<Observer>{
  let mut pid=0;let thread=unsafe{GetWindowThreadProcessId(hwnd,&mut pid)};
  if hwnd==0||unsafe{IsWindow(hwnd)}==0||pid!=unsafe{GetCurrentProcessId()}||thread!=unsafe{GetCurrentThreadId()}{return Err(io::Error::other("size memory requires our exact preview HWND/thread"));}
  let mut existing=0;if unsafe{GetWindowSubclass(hwnd,Some(callback),ID,&mut existing)}!=0{return Err(io::Error::other("preview sizing observer already attached"));}
- let owner=size_memory::Owner{window:hwnd as u64,epoch};let sink=Arc::new(Sink{hwnd,pid,thread,owner,alive:AtomicBool::new(true),native_owned:AtomicBool::new(true),allowed:AtomicBool::new(true),sizing:AtomicBool::new(false),tracking:Mutex::new(Tracking{session:size_memory::Session::new(owner,None),memory:Default::default(),gesture:None}),latest:Mutex::new(None),wake});
+ let owner=size_memory::Owner{window:hwnd as u64,epoch};let sink=Arc::new(Sink{hwnd,pid,thread,owner,alive:AtomicBool::new(true),native_owned:AtomicBool::new(true),allowed:AtomicBool::new(true),sizing:AtomicBool::new(false),tracking:Mutex::new(Tracking{session:size_memory::Session::new(owner,record),memory:size_memory::Memory::loaded(record),gesture:None}),latest:Mutex::new(None),wake});
  let raw=Arc::into_raw(sink.clone());if unsafe{SetWindowSubclass(hwnd,Some(callback),ID,raw as usize)}==0{unsafe{drop(Arc::from_raw(raw));}return Err(io::Error::last_os_error());}Ok(Observer{sink})
 }
 fn normal(hwnd:isize)->bool{unsafe{IsIconic(hwnd)==0&&IsZoomed(hwnd)==0}}

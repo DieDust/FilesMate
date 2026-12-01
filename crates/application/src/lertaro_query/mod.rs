@@ -298,6 +298,32 @@ impl Panel{
  }
  fn flush(&mut self){if !self.failed&&self.authority_epoch!=backend::epoch(){self.fail("来源已切换，旧队列已撤销");return}while let Some(v)=self.pending.pop_front(){match self.reply.try_send(v){Ok(())=>{},Err(mpsc::TrySendError::Full(v))=>{self.pending.push_front(v);break},Err(mpsc::TrySendError::Disconnected(_))=>{self.cancel.cancel();self.pending.clear();break}}}}
  fn emit(&mut self,v:DirectoryUpdate){let before_failed=self.failed;let before_revision=self.revision;self.flush();if (!before_failed&&self.failed)||before_revision!=self.revision{return}if self.pending.len()<64{self.pending.push_back(v);self.flush();}else{self.fail("搜索界面消息拥堵，请重新搜索");}}
+ // Reuse a row identity only for the same verified file at the same path.
+ // A same-source refresh may change its position without changing the selection.
+ fn replace_refreshed_rows(&mut self, mut rows: Vec<DirectoryRow>) {
+     let old_ids: HashMap<_, _> = self.rows.iter()
+         .map(|row| ((row.entry.file.id, row.entry.file.path.as_path()), row.id))
+         .collect();
+     let mut last_id = self.rows.iter().map(|row| row.id.0).max().unwrap_or(0);
+     let mut selected = HashSet::new();
+     for row in &mut rows {
+         let file = &row.entry.file;
+         row.id = if let Some(&id) = old_ids.get(&(file.id, file.path.as_path())) {
+             if self.selected.contains(&id) { selected.insert(id); }
+             id
+         } else {
+             last_id += 1;
+             RowId(last_id)
+         };
+     }
+     if selected != self.selected {
+         self.primary = self.primary.filter(|id| selected.contains(id));
+         self.selected = selected;
+         self.selection_revision += 1;
+     }
+     self.rows = rows;
+     self.offset = self.offset.min(self.rows.len().saturating_sub(1) / MAX_PAGE * MAX_PAGE);
+ }
  fn publish(&mut self){if !self.failed&&self.authority_epoch!=backend::epoch(){self.fail("来源已切换");return}self.emit(DirectoryUpdate::View(self.view()));self.page(self.offset);}
  fn page(&mut self,start:usize){if self.authority_epoch!=backend::epoch(){return}if start>self.rows.len(){return}let rows=self.rows.iter().skip(start).take(MAX_PAGE).cloned().map(|mut r|{r.selected=self.selected.contains(&r.id);r}).collect();self.emit(DirectoryUpdate::Page{ticket:self.ticket,revision:self.revision,query_generation:self.qg,start,rows});}
  fn fail(&mut self,s:&str){if self.failed{return}self.failed=true;self.pending.clear();self.rows.clear();self.selected.clear();self.primary=None;self.revision=REVISIONS.fetch_add(1,Ordering::Relaxed);self.emit(DirectoryUpdate::View(self.view()));self.emit(DirectoryUpdate::Error{ticket:self.ticket,message:s.into()});}
@@ -533,7 +559,7 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
  let result=query_rows(c,scope,expected,fm_index::Scope::Global,&p.options,&p.cancel,backend::QueryIntent::Refresh);
  if p.cancel.is_cancelled(){if let Some(r)=p.refresh.as_mut(){r.stop();}return}
  match result{
- Ok((rev,mut rows,matched))=>{
+ Ok((rev,rows,matched))=>{
   if p.authority_epoch!=backend::epoch(){p.fail("搜索来源已切换");return}if !p.refresh.as_mut().unwrap().finish_revision(token,rev,now){return}
   let counts_changed = p.matched != matched;
   let same=p.rows.len()==rows.len()&&p.rows.iter().zip(&rows).all(|(a,b)|a.entry==b.entry);
@@ -546,8 +572,9 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
      p.publish();
     }
    } else {
-   p.revision=REVISIONS.fetch_add(1,Ordering::Relaxed);p.selected.clear();p.primary=None;p.selection_revision+=1;
-   for row in &mut rows{row.available=true;}p.rows=rows;p.offset=p.offset.min(p.rows.len().saturating_sub(1)/MAX_PAGE*MAX_PAGE);p.publish();
+    p.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
+    p.replace_refreshed_rows(rows);
+    p.publish();
   }
  },Err(_)=>{p.refresh.as_mut().unwrap().finish(token,false,now);p.emit(DirectoryUpdate::Details{ticket:p.ticket,text:"搜索更新暂未完成，正在有界重试；可取消搜索".into()});}
  }

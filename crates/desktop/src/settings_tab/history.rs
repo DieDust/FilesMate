@@ -241,6 +241,8 @@ impl Browser {
                 .flex_1().min_h(px(design.control_height)).px(px(5.)).py(px(2.))
                 .rounded(px(ui_style::CornerRadii::new(&theme).row))
                 .child(icon).child(desc);
+
+            let context = record.clone();
             let action = self.settings_visual_action(node, &label, Role::Button, SettingsActionState::Checked(false), true,
                 open, move |host, cx| {
                     if !host.preferences.read(cx).prefs.workspace.home.recent_used.contains(&record) { return; }
@@ -248,13 +250,17 @@ impl Browser {
                         session: host.tabs[host.active].session.id, command: SystemCommand::Open, files: vec![record.file.clone()] };
                     host.operations.update(cx, |hub, cx| hub.system(request, host.native_handle, cx));
                 }, cx);
-            rows = rows.child(div().w_full().min_w_0().flex().items_center().gap(px(4.))
-                .py(px(2.)).border_b_1().border_color(rgba((theme.border << 8) | 0x60))
-                .when(checked, |row| row.bg(rgb(theme.selected)))
+            let row = div().id(("history-visit", node))
+                .w_full().min_w_0().flex().items_center().gap(px(4.))
+                .py(px(2.)).rounded(px(ui_style::CornerRadii::new(&theme).row))
+                .border_b_1().border_color(if checked { transparent_black() } else { rgba((theme.border << 8) | 0x60).into() })
+                .when(checked, |row| row.bg(ui_style::role_surface(&theme, ui_style::SurfaceRole::FileSelected)))
                 .child(choose)
                 .child(div().w(px(design.field * 3.4)).flex_none().text_size(px(design.description))
                     .text_color(rgb(theme.muted)).child(time))
-                .child(div().min_w_0().flex_1().child(action))
+                .child(div().min_w_0().flex_1().child(action));
+            rows = rows.child(self.with_recent_file_actions(row, node, 998_000 + 2 * index as u64,
+                design.control_height, context, window, frame, cx)
                 .child(self.management_action(85300 + index as u64,tr("删除记录"),Glyph::Close,writable,
                     move |host, cx| host.remove_history(&removal, &remove, cx), cx)));
         }

@@ -2,7 +2,7 @@
 //! Original image geometry comes from the typed preview.image message arguments,
 //! never from a localized displayed string or the downsampled output raster.
 use super::{FileInformation, body_style, markdown_view::colors};
-use fm_contracts::{LocatedFile,ThemeSnapshot,UiText};
+use fm_contracts::{LocatedFile, MediaStatus, ThemeSnapshot, UiText};
 use gpui::{prelude::*,*};
 pub(super) fn image_dimensions(text:&UiText)->Option<(u32,u32)> {
     match text {
@@ -35,7 +35,8 @@ fn rows(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText)-
     rows.push((tr("位置"),file.path.display().to_string()));
     rows
 }
-pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText,theme:&ThemeSnapshot)->Div {
+pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText,
+    video: Option<(Option<&MediaStatus>, bool)>, theme:&ThemeSnapshot)->Div {
     let palette = colors::surface(theme, theme.raised);
     let theme = &palette;
     let tr=fm_settings::localization::tr;
@@ -57,7 +58,8 @@ pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,prev
     let row=|label:&'static str,value:String| div().min_w_0().w_full().flex()
         .items_start().gap(px(gap * 1.15)).line_height(relative(1.25))
         .py(px(gap * 0.32))
-        .child(div().w(px((font * 5.).clamp(54.,86.))).flex_none().text_color(rgb(theme.muted)).child(label))
+        .child(div().w(px((font * 8.).clamp(80., 120.))).max_w(relative(0.46))
+            .flex_none().text_color(rgb(theme.muted)).child(label))
         .child(div().min_w_0().flex_1().whitespace_normal()
             .when(show_pdf_badge && label==tr("preview.info.file_type"), |d| {
                 d.flex().items_center().gap(px(gap * 0.7))
@@ -76,6 +78,35 @@ pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,prev
             metadata_items+=1;
         }
     }
+    let video = video.map(|(details, loading)| {
+        let mut group = section().child(heading(tr("preview.info.video")));
+        if let Some(details) = details {
+            group = group.child(row(tr("preview.info.video.resolution"), format!("{} × {}", details.width, details.height)));
+            if details.duration_ms > 0 {
+                group = group.child(row(tr("preview.info.video.duration"), crate::media_controls::clock(details.duration_ms)));
+            }
+            if let Some(encoding) = details.encoding.as_ref() {
+                if !encoding.codec.is_empty() {
+                    let label = match encoding.codec.to_ascii_uppercase().as_str() {
+                        "H264" | "AVC1" => "H.264",
+                        "H265" | "HEVC" | "HEV1" | "HVC1" => "HEVC (H.265)",
+                        _ => &encoding.codec,
+                    };
+                    group = group.child(row(tr("preview.info.video.codec"), label.to_owned()));
+                }
+                if let Some((n, d)) = encoding.frame_rate.filter(|&(_, d)| d > 0) {
+                    let fps = f64::from(n) / f64::from(d);
+                    let formatted = if n % d == 0 { format!("{fps:.0}") } else { format!("{fps:.2}") };
+                    group = group.child(row(tr("preview.info.video.fps"), format!("{formatted} fps")));
+                }
+            }
+            let audio = tr(if details.has_audio { "preview.info.video.audio_present" } else { "preview.info.video.audio_absent" });
+            group.child(row(tr("preview.info.video.audio"), audio.to_owned()))
+        } else {
+            group.child(row(tr("preview.info.status"),
+                tr(if loading { "preview.info.video.loading" } else { "preview.info.video.unavailable" }).to_owned()))
+        }
+    });
     let for_mouse=path.clone();
     let for_key=path.clone();
     let copy=div().id("preview-info-copy-path").tab_index(0).cursor_pointer()
@@ -97,6 +128,7 @@ pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,prev
         .p(px(gap * 0.75)).gap(px(gap * 0.55))
         .font(crate::ui_style::font(theme)).text_size(px(font)).text_color(rgb(theme.text))
         .child(summary_group.child(summary))
+        .children(video)
         .when(metadata_items>0, |d| d.child(metadata_group.child(metadata)))
         .child(location)
 }

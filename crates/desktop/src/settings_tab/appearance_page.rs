@@ -293,6 +293,8 @@ impl Browser {
         let side = 18.;
         let preview_width = side * 3. + sample_gap * 2.;
         let mut actions_width = sample_gap;
+        let active = if use_system { 799811 } else { 799810 };
+        let group = ui_style::ChoiceGroup::new("appearance-file-icons", Some(active), self.theme.read(cx));
         let mut choices = div().w_full().min_w_0().flex().flex_row().flex_wrap()
             .justify_end().gap(px(sample_gap));
         for (id, label, system) in [(799811, tr("系统图标"), true), (799810, tr("FilesMate 图标"), false)] {
@@ -310,13 +312,13 @@ impl Browser {
                         else { ui_icons::bundled_file_icon(name, directory, side) }
                     })));
             let body = self.appearance_option(option_width, selected, enabled, label, sample, cx);
-            choices = choices.child(self.settings_visual_action(id, label,
+            choices = choices.child(group.item(id, self.settings_visual_action(id, label,
                 fm_platform_windows::accessibility::Role::RadioButton,
                 SettingsActionState::Checked(selected), enabled, body, move |host, cx| {
                     host.preferences.update(cx, |state, cx| state.change(|p| p.use_system_file_icons = system, cx));
-                }, cx));
+                }, cx)));
         }
-        let control = self.settings_keyboard_choices(vec![799811, 799810], choices, cx);
+        let control = self.settings_keyboard_choices(vec![799811, 799810], group.finish(choices), cx);
         self.settings_content_row(tr("文件图标"), if available { "" } else { tr("系统图标暂不可用。") },
             width, actions_width.min(width), control.into_any_element(), cx)
     }

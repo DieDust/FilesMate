@@ -76,6 +76,7 @@ enum Command {
     Query(broker::Request),
     Index(control::Control),
     ChangeHotkey(Vec<String>),
+    ClearQueryHistory,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -413,6 +414,43 @@ pub(super) fn search_settings(section: crate::main_menu::filter_settings::Sectio
     true
 }
 
+pub(super) fn clear_query_history(cx: &App) -> Option<Task<Result<(), String>>> {
+    if !launcher() { return None; }
+    let channel = cx.try_global::<Link>()?.channel.clone();
+    Some(cx.background_executor().spawn(async move {
+        match call(&channel, &Command::ClearQueryHistory, false)? {
+            Some(Reply::Accepted) => Ok(()),
+            Some(Reply::Error(error)) => Err(error),
+            _ => Err(fm_settings::localization::tr("search.history.settings_unavailable").into()),
+        }
+    }))
+}
+
+fn answer_query_history_clear(request: fm_settings::single_instance::profile_channel::Request, cx: &mut App) {
+    let settings = settings::entity(cx);
+    let queued = settings.update(cx, |state, cx| state.clear_query_history(cx));
+    cx.spawn(async move |cx| {
+        let reply = match queued {
+            Err(error) => Reply::Error(error),
+            Ok(revision) => loop {
+                if request.expired() || !request.process.alive() { return; }
+                let Some(outcome) = cx.update(|cx| {
+                    let state = settings.read(cx);
+                    if state.saved >= revision {
+                        Some(Reply::Accepted)
+                    } else {
+                        state.last_save_failure.as_ref().filter(|(failed, _)| *failed >= revision)
+                            .map(|(_, error)| Reply::Error(error.clone()))
+                    }
+                }).ok() else { return; };
+                if let Some(reply) = outcome { break reply; }
+                Timer::after(Duration::from_millis(25)).await;
+            },
+        };
+        if let Ok(body) = serde_json::to_vec(&reply) { let _ = request.respond(body); }
+    }).detach();
+}
+
 pub(super) fn index_command(command: control::Control, cx: &App) -> Option<Task<Result<control::Outcome, String>>> {
     if !manager() { return None; }
     let channel = cx.try_global::<Link>()?.channel.clone();
@@ -533,6 +571,10 @@ pub(super) fn tick(cx: &mut App) {
                 && cx.global::<Link>().manager.as_ref().is_some_and(|manager| manager.alive() && manager.pid() == request.process.pid()) =>
             {
                 quick_hotkey::stage_remote_binding(labels, cx).map(Reply::Hotkey).unwrap_or_else(Reply::Error)
+            }
+            Ok(Command::ClearQueryHistory) if manager() => {
+                answer_query_history_clear(request, cx);
+                continue;
             }
             Ok(Command::ShowLauncher) if launcher() => {
                 quick_hotkey::open(cx);

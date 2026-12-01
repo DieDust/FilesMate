@@ -1,4 +1,4 @@
-"""Stage a Windows release from Cargo outputs, verify it, and build NSIS setup."""
+"""Stage and verify Windows installer and portable packages from Cargo outputs."""
 
 import argparse
 from hashlib import file_digest
@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
+from zipfile import ZIP_DEFLATED, ZipFile
 
 
 BUILD = Path(__file__).resolve().parent
@@ -135,6 +137,22 @@ def prepare_stage(args):
     return exe, manifest, hashes
 
 
+def build_portable(application, hashes, archive, stage, verify):
+    with ZipFile(archive, "x", compression=ZIP_DEFLATED) as bundle:
+        bundle.writestr(".filesmate-portable", "FilesMate portable v1\n")
+        for relative in hashes:
+            bundle.write(application / relative, relative)
+
+    with TemporaryDirectory(prefix="portable-", dir=stage) as temporary:
+        extracted = Path(temporary) / "FilesMate Portable"
+        with ZipFile(archive) as bundle:
+            bundle.extractall(extracted)
+        for relative, expected in hashes.items():
+            if digest(extracted / relative) != expected:
+                raise ValueError(f"Portable payload differs from the manifest: {relative}")
+        verify(extracted / RUST_IMAGES[0], stage, portable=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
@@ -144,6 +162,8 @@ def main():
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--update-channel", action="store_true",
+                        help="Use a GitHub installer filename discoverable by older FilesMate versions.")
     parser.add_argument("--pdfium-archive", type=Path)
     args = parser.parse_args()
     polish = re.fullmatch(r"\d+\.\d+\.\d+-test-beta\.\d{8}\.polish(\d+)", args.version)
@@ -154,16 +174,22 @@ def main():
     args.stage.mkdir(parents=True, exist_ok=False)
     args.out.mkdir(parents=True, exist_ok=False)
     exe, manifest, hashes = prepare_stage(args)
-    runpy.run_path(str(BUILD / "Verify-Staged.py"))["verify"](exe, args.stage)
+    verify = runpy.run_path(str(BUILD / "Verify-Staged.py"))["verify"]
+    verify(exe, args.stage)
     receipt = {"startup_smoke_passed": True, "normal_exit_passed": True,
                "profile_isolation_verified": True, "native_index_smoke_passed": True,
                "candidate_version": args.version, "main_exe_sha256": hashes[exe.name],
                "package_manifest_sha256": digest(manifest)}
     (manifest.parent / "HostReceipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    installer = args.out / f"FilesMate-Polish{polish[1]}-Setup-x64.exe"
+    installer_name = (f"FilesMate-Rust-Polish{polish[1]}-Upgrade-x64.exe"
+                      if args.update_channel else f"FilesMate-Polish{polish[1]}-Setup-x64.exe")
+    installer = args.out / installer_name
+    portable = args.out / f"FilesMate-Polish{polish[1]}-Portable-x64.zip"
+    build_portable(exe.parent, hashes, portable, args.stage, verify)
     subprocess.run([sys.executable, args.source / "installer/build/Build-Nsis.py", "--package", args.stage,
                     "--makensis", args.makensis, "--output", installer], check=True)
-    (args.out / "SHA256SUMS.txt").write_text(f"{digest(installer)}  {installer.name}\n", encoding="ascii", newline="\n")
+    checksums = "".join(f"{digest(asset)}  {asset.name}\n" for asset in (installer, portable))
+    (args.out / "SHA256SUMS.txt").write_text(checksums, encoding="ascii", newline="\n")
 
 
 if __name__ == "__main__":

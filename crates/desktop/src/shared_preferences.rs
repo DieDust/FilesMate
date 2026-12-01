@@ -246,11 +246,11 @@ impl State {
         Ok((revision, edit))
     }
 
-    pub(crate) fn remember_preview_window_size(&mut self,record:crate::preview_window::size_memory::Record,cx:&mut Context<Self>)->Result<u64,String>{
+    pub(crate) fn remember_preview_window_size(&mut self,file:&fm_contracts::LocatedFile,record:crate::preview_window::size_memory::Record,cx:&mut Context<Self>)->Result<u64,String>{
         if self.compact_closing {return Err("settings closing".into());}
         if self.compatibility_pending.is_some()||!self.collection_writable{return Err("设置暂不可写，预览尺寸仅在本窗口保留".into());}
-        if crate::preview_window::size_preferences::read(&self.prefs)==Some(record){return Ok(self.revision);}
-        let mut preferences=self.prefs.clone();crate::preview_window::size_preferences::put(&mut preferences,record)?;preferences.validate()?;
+        if crate::preview_window::size_preferences::read(&self.prefs,file)==Some(record){return Ok(self.revision);}
+        let mut preferences=self.prefs.clone();crate::preview_window::size_preferences::put(&mut preferences,file,record)?;preferences.validate()?;
         let revision=self.revision.checked_add(1).ok_or("设置版本已达上限")?;
         let snapshot=Snapshot{schema:fm_settings::SCHEMA,revision,preferences};
         // Preserve the newest legitimate preference in memory even if the bounded
@@ -283,6 +283,14 @@ impl State {
             cx.notify();
         }
         Ok(())
+    }
+
+    pub(crate) fn clear_query_history(&mut self, cx: &mut Context<Self>) -> Result<u64, String> {
+        self.queue_search_preferences(|search| {
+            search.clear_history();
+            Ok(())
+        }, cx)?;
+        Ok(self.revision)
     }
 
     pub(crate) fn queue_search_preferences(&mut self,
