@@ -71,6 +71,7 @@ enum Command {
     RestoreManager,
     ShowResults { saved: SavedSearchPreference, directory: Option<fm_contracts::IndexDirectoryScope> },
     OpenPath(PathBuf),
+    LocateFile(LocatedFile),
     DocumentSearch { root: Option<PathBuf>, term: String },
     SearchSettings(crate::main_menu::filter_settings::Section),
     Query(broker::Request),
@@ -403,6 +404,29 @@ pub(super) fn open_path(path: PathBuf, cx: &App) -> Option<Task<Result<(), Strin
     request(Command::OpenPath(path), cx)
 }
 
+pub(super) fn locate_file(file: LocatedFile, cx: &App) -> Option<Task<Result<(), String>>> {
+    if !launcher() { return None; }
+    request(Command::LocateFile(file), cx)
+}
+
+fn answer_location(request: fm_settings::single_instance::profile_channel::Request, file: LocatedFile, cx: &mut App) {
+    let target = cx.background_executor().spawn(async move { fm_application::input_path::resolve_reveal(&file) });
+    cx.spawn(async move |cx| {
+        let result = target.await;
+        if request.expired() || !request.process.alive() { return; }
+        let _ = cx.update(|cx| {
+            let reply = match result {
+                Ok(target) => {
+                    if app_lifecycle::open_captured_location(target, cx) { Reply::Accepted }
+                    else { Reply::Error(fm_settings::localization::tr("主窗口暂时不能打开路径").into()) }
+                }
+                Err(error) => Reply::Error(error),
+            };
+            if let Ok(body) = serde_json::to_vec(&reply) { let _ = request.respond(body); }
+        });
+    }).detach();
+}
+
 pub(super) fn document_search(root: Option<PathBuf>, term: String, cx: &App) -> Option<Task<Result<(), String>>> {
     if !launcher() { return None; }
     request(Command::DocumentSearch { root, term }, cx)
@@ -585,6 +609,10 @@ pub(super) fn tick(cx: &mut App) {
                 open_manager_results(saved, directory, cx)
             }
             Ok(Command::OpenPath(path)) if manager() && app_lifecycle::open_companion_path(&path, cx) => Reply::Accepted,
+            Ok(Command::LocateFile(file)) if manager() => {
+                answer_location(request, file, cx);
+                continue;
+            }
             Ok(Command::SearchSettings(section)) if manager() => with_manager(cx, |host, cx| {
                 crate::main_menu::filter_settings::open(host, section, cx);
             }),

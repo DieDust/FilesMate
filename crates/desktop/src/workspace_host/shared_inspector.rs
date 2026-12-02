@@ -31,9 +31,10 @@ pub(super) fn active(s: &Browser) -> bool {
     })
 }
 pub(crate) fn show(s: &Browser) -> bool {
-    settings(s).get().open && active(s)
+    s.tabs[s.active].kind != TabKind::Recycle && settings(s).get().open && active(s)
 }
 pub(crate) fn toggle(s: &mut Browser, cx: &mut Context<Browser>) {
+    if s.tabs[s.active].kind == TabKind::Recycle { return; }
     let _ = cancel_resize(s, cx);
     let state = settings(s);
     let mut value = state.get();
@@ -99,7 +100,7 @@ pub(crate) fn width(s: &Browser, w: &Window, cx: &App) -> f32 {
     )
 }
 pub(crate) fn footprint(s: &Browser, w: &Window, cx: &App) -> f32 {
-    if !settings(s).get().open {
+    if s.tabs[s.active].kind == TabKind::Recycle || !settings(s).get().open {
         return 0.;
     }
     width(s, w, cx) + inspector_geometry::HIT_WIDTH + s.theme.read(cx).gap
@@ -126,6 +127,7 @@ pub(crate) fn accepts(tab: &mut Tab, ticket: Ticket) -> bool {
 /// Refresh only a changed selected file. Selection and captured metadata originate in
 /// the directory actor; layout/resize/mode switches never enumerate directories.
 pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
+    if crate::app_lifecycle::window_in_tray(s.native_handle, cx) { return; }
     if active(s) { super::selected_file::sync_active(s, cx); }
     let value = settings(s).get();
     s.preview_sidebar = value.open; s.preview_width = value.width;
@@ -191,10 +193,6 @@ pub(crate) fn render(
     let preview_body_height = s.preview_body_height.get().max(metrics.control_height * 4.);
     let preview_height_cell = s.preview_body_height.clone();
     let preview_height_owner = cx.entity().downgrade();
-    let preview_resize_focus = s.semantic_focus(54019, cx);
-    let width_session=s.tabs[s.active].session.id;
-    let width_max=maximum_width(s,w,cx);
-    let preview_resize_mouse_focus = preview_resize_focus.clone();
     let pdf_controls = if s.tabs[s.active].preview_mode == preview_window::PaneMode::Preview {
         super::inspector_pdf::controls(s, w, frame, cx)
     } else { None };
@@ -211,7 +209,7 @@ pub(crate) fn render(
     let office_notice = office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx));
     let office_showing = office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::showing(view, cx));
     let office_switch = office_anchor.as_ref().map(|_| s.view_available_control(54026,
-        fm_settings::localization::tr(if office_summary { "查看原版式" } else { "查看内容摘要" }),
+        fm_settings::localization::tr(if office_summary { "preview.office.original_layout" } else { "preview.office.document_content" }),
         true, |host, cx| {
             let state = &mut host.tabs[host.active].inspector_pdf;
             state.office_summary = !state.office_summary;
@@ -335,30 +333,7 @@ pub(crate) fn render(
     let document_choices = crate::ui_style::ChoiceGroup::new(("inspector-document-mode", preview_session),
         Some(if document_mode==fm_application::preview_model::markdown::Mode::Rendered {54021} else {54022}), &t)
         .transparent_segments(preview_window::common_header::metrics(&t).mode_height*0.5);
-    Some(
-        div().flex().h_full().flex_shrink_0().child(semantic::element(
-            crate::sidebar::splitter::hit(s,54019,true,s.preview_resize.is_some(),false,&t,cx)
-                .id("preview-width-divider").w(px(inspector_geometry::HIT_WIDTH)).h_full()
-                .flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
-                .track_focus(&preview_resize_focus)
-
-                .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    s.preview_resize = Some((e.position.x, preview_width));
-                    w.focus(&preview_resize_mouse_focus);
-                    cx.stop_propagation();
-                }))
-                .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    let delta = match e.keystroke.key.as_str() { "left" => 20., "right" => -20., _ => return };
-                    let displayed = width(s, w, cx);
-                    set_width(s, displayed + delta);
-                    cx.notify();cx.stop_propagation();
-                })),
-            54019,1,fm_platform_windows::accessibility::Role::Slider,
-            fm_settings::localization::tr("调整预览宽度"),Some(semantic::Route::InspectorWidth{session:width_session}),Some(preview_resize_focus),&frame,
-        ).focus_outline(false) // Compact splitter ink supplies keyboard focus; no full-height outline.
-            .numeric(preview_width as f64,inspector_geometry::MIN_WIDTH.min(width_max)as f64,width_max as f64)).child(
-            div()
-                .id("preview")
+    let panel = inspector_panel(preview_width, &t)
                 // A real scoped action wins before Browser's global Ctrl+F.
                 // Keep the Inspector's buttons out of the TextInput context.
                 .when(find_available,|d|d.key_context("PreviewTextReader"))
@@ -377,21 +352,6 @@ pub(crate) fn render(
                         preview_window::text_reader::find_ui::host_key(&reader_navigation, event, w, cx);
                     }
                 })
-                .w(px(preview_width))
-                .h_full()
-                .flex_shrink_0()
-                .min_w_0()
-                .min_h_0()
-                .p(px(t.gap * 1.5))
-                .mr(px(t.gap))
-                .mb(px(t.gap))
-                .rounded(px(crate::ui_style::CornerRadii::new(&t).surface))
-                .border_1()
-                .border_color(rgb(t.border))
-                .bg(crate::ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
-                .flex()
-                .flex_col()
-                .gap(px(t.gap))
                 .child(div().id("inspector-filename-header").w_full().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
                     .border_b_1().border_color(preview_window::common_header::divider_color(&t))
                     .child(semantic::element(div().id("inspector-filename").flex_1().min_w_0().overflow_hidden()
@@ -440,7 +400,8 @@ pub(crate) fn render(
                     .min_h(px(preview_window::common_header::metrics(&t).toolbar_height)).flex_shrink_0()
                     .when(text_reading,|d|d.child(s.view_document_wrap(54023,fm_settings::localization::tr(if wrap{"preview.code.wrap_on"}else{"preview.code.wrap_off"}),wrap,document_toolbar.font,
                         |s,cx|{let state=settings(s);let mut value=state.get();value.wrap=!value.wrap;state.set(value);s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();},cx)))
-                    .when(find_available,|d|d.child(preview_window::text_reader::open_button(find_reader.clone(),preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63},&t,cx)))
+                    .when(find_available,|d|d.child(preview_window::text_reader::find_tools(&find_reader,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63},&t,cx)))
+                    .when(find_available && find_reader.borrow().find_is_open(), |d| d.h_auto().py(px(3.)).flex_wrap())
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(rgb(t.muted))
                         .when(text_reading && (document.is_none()||is_code||binary_reading),|d|d.child(if binary_reading {fm_settings::localization::tr("十六进制")}else{preview_window::text_reader::type_label(&reader_route_file.as_ref().unwrap().path,document_mode==fm_application::preview_model::markdown::Mode::Source)})))
                     .when(document.is_some()&&!is_code,|d|d.child(document_choices.finish(div().flex().items_center().flex_shrink_0()
@@ -449,10 +410,8 @@ pub(crate) fn render(
                         .child(document_choices.item(54022,s.view_document_mode_choice(54022,fm_settings::localization::tr("\u{6e90}\u{7801}"),document_mode==fm_application::preview_model::markdown::Mode::Source,document_toolbar.font,
                             |s,cx|super::selected_file::set_document_mode(s,fm_application::preview_model::markdown::Mode::Source,cx),cx))))))
                 ))
-                .children(find_available.then(|| preview_window::text_reader::find_bar(&find_reader, &t)).flatten())
                 .children(pdf_controls)
-                .children(office_notice.map(|text|crate::office_native::notice(&t,text)))
-                .children(office_switch)
+                .children(office_notice.map(|text| crate::office_native::notice(&t, text, office_switch.map(IntoElement::into_any_element))))
                 .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col()
                   .child(pdf_body.or(image_body).unwrap_or_else(||
                     div()
@@ -542,8 +501,48 @@ pub(crate) fn render(
                     let focus=s.semantic_focus(id,cx);
                     d.child(preview_window::text_reader::rail(reader.clone(),id,semantic::Route::TextScroll{session:preview_session,file:reader_route_file.clone().unwrap(),generation,state:reader.clone()},focus,&frame,&t,
                         Rc::new(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());})))
-                }),
-        ).into_any_element())
+                });
+    Some(with_width_divider(s, w, frame, &t, preview_width, panel, cx))
+}
+
+fn inspector_panel(width: f32, theme: &ThemeSnapshot) -> Stateful<Div> {
+    div().id("preview")
+        .w(px(width)).h_full().flex_shrink_0().min_w_0().min_h_0()
+        .p(px(theme.gap * 1.5)).mr(px(theme.gap)).mb(px(theme.gap))
+        .rounded(px(ui_style::CornerRadii::new(theme).surface))
+        .border_1().border_color(rgb(theme.border))
+        .bg(ui_style::role_surface(theme, ui_style::SurfaceRole::Floating))
+        .flex().flex_col().gap(px(theme.gap))
+}
+
+fn with_width_divider(s: &Browser, w: &Window, frame: &semantic::Frame, theme: &ThemeSnapshot,
+    preview_width: f32, panel: impl IntoElement, cx: &mut Context<Browser>) -> AnyElement {
+    let focus = s.semantic_focus(54019, cx);
+    let mouse_focus = focus.clone();
+    let session = s.tabs[s.active].session.id;
+    let maximum = maximum_width(s, w, cx);
+    let splitter = crate::sidebar::splitter::hit(s, 54019, true, s.preview_resize.is_some(), false, theme, cx)
+        .id("preview-width-divider").w(px(inspector_geometry::HIT_WIDTH)).h_full()
+        .flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
+        .track_focus(&focus)
+        .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+            s.preview_resize = Some((e.position.x, preview_width));
+            w.focus(&mouse_focus);
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+            let delta = match e.keystroke.key.as_str() { "left" => 20., "right" => -20., _ => return };
+            let displayed = width(s, w, cx);
+            set_width(s, displayed + delta);
+            cx.notify();
+            cx.stop_propagation();
+        }));
+    let divider = semantic::element(splitter, 54019, 1, fm_platform_windows::accessibility::Role::Slider,
+        fm_settings::localization::tr("调整预览宽度"), Some(semantic::Route::InspectorWidth { session }),
+        Some(focus), frame)
+        .focus_outline(false)
+        .numeric(preview_width as f64, inspector_geometry::MIN_WIDTH.min(maximum) as f64, maximum as f64);
+    div().flex().h_full().flex_shrink_0().child(divider).child(panel).into_any_element()
 }
 
 fn maximum_width(s:&Browser,w:&Window,cx:&App)->f32{

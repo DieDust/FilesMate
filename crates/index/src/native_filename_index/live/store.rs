@@ -117,7 +117,15 @@ pub(super) fn merge_postings(scope: &Scope, shared: &Shared) -> Result<usize> {
     Ok(remaining)
 }
 
+#[cfg(test)]
 pub(super) fn load_journal_checkpoint(scope: &Scope) -> Result<Option<Cursor>> {
+    read_journal_checkpoint(scope, &mut None)
+}
+
+pub(super) fn read_journal_checkpoint(
+    scope: &Scope,
+    replay_reader: &mut Option<Snapshot>,
+) -> Result<Option<Cursor>> {
     let directory = scope.inspect_root()?;
     let storage = &scope.root.storage;
     if !storage.join(DATABASE).try_exists()? {
@@ -132,9 +140,16 @@ pub(super) fn load_journal_checkpoint(scope: &Scope) -> Result<Option<Cursor>> {
         return Ok(None);
     }
     let state = state(&snapshot.0)?;
-    Ok(compatible(&state, scope, directory)
+    let cursor = compatible(&state, scope, directory)
         .then(|| saved_cursor(&state))
-        .flatten())
+        .flatten();
+    // A short-lived query still checks the current saved cursor on every
+    // slice. Keep one idle connection so SQLite can reuse its WAL index
+    // across slices instead of rescanning the WAL after the last close.
+    if cursor.is_some() && replay_reader.is_none() {
+        *replay_reader = Some(snapshot);
+    }
+    Ok(cursor)
 }
 
 pub(super) fn save_journal_checkpoint(scope: &Scope, prior: &Cursor, next: &Cursor) -> Result<()> {

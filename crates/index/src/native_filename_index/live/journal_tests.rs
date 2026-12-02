@@ -35,7 +35,7 @@ fn record(file: u64, parent: u64, usn: i64, reason: u32, attributes: u32) -> IdC
 }
 
 #[test]
-fn a_committed_prefix_keeps_the_unconsumed_journal_records_in_memory() {
+fn a_committed_prefix_reuses_buffered_records_after_ntfs_trims_the_start() {
     let volume = volume();
     let initial = journal(200);
     let start = capture(&volume, &journal(100)).unwrap();
@@ -54,11 +54,35 @@ fn a_committed_prefix_keeps_the_unconsumed_journal_records_in_memory() {
         |_| panic!("the remaining journal records were already read"), || Ok(())).unwrap();
     assert_eq!(&window.records[window.first..], &[record(22, 12, 150, CREATE, 0)]);
 
-    // Reuse is conditional on the journal still covering the checked cursor.
     let rotated = Journal { first: 160, ..initial };
-    assert!(position.next_changes(&volume, &rotated, |_| unreachable!(), || Ok(()))
+    assert!(!valid(&position.checked, &volume, &rotated));
+    let window = position.next_changes(&volume, &rotated,
+        |_| panic!("the buffered suffix still bridges the retained journal"), || Ok(())).unwrap();
+    assert_eq!(&window.records[window.first..], &[record(22, 12, 150, CREATE, 0)]);
+    let end = window.end.clone();
+    assert!(position.should_save(&end, &rotated, 0, true, Instant::now()));
+
+    let past_buffer = Journal { first: 210, next: 220, ..rotated };
+    assert!(position.next_changes(&volume, &past_buffer, |_| unreachable!(), || Ok(()))
         .is_err_and(|error| journal_gap(error.as_ref())));
     assert!(position.buffered.is_none());
+}
+
+#[test]
+fn buffered_replay_still_requires_the_same_journal_and_a_proven_start() {
+    let volume = volume();
+    let start = capture(&volume, &journal(100)).unwrap();
+    let end = capture(&volume, &journal(200)).unwrap();
+    assert!(!valid_buffered_interval(&start, &end, &volume, &Journal {
+        id: 8, ..journal(220)
+    }));
+    assert!(!valid_buffered_interval(&start, &end, &volume, &Journal {
+        lowest_valid: 160, ..journal(220)
+    }));
+    let zero = Cursor { next_usn: 0, ..start };
+    assert!(!valid_buffered_interval(&zero, &end, &volume, &Journal {
+        first: 1, lowest_valid: 0, ..journal(220)
+    }));
 }
 
 #[test]
@@ -86,6 +110,69 @@ fn cursor_only_progress_waits_for_age_replay_budget_or_retention_pressure() {
     position.record(checked.clone(), Some(checked), now);
     assert_eq!(position.durable, position.checked);
     assert_eq!(position.deferred_since, None);
+}
+
+#[test]
+fn retention_pressure_runs_and_saves_before_the_regular_poll_even_on_a_busy_disk() {
+    const CAPACITY: u64 = 32 * 1024 * 1024;
+    let volume = volume();
+    let saved = capture(&volume, &journal(100)).unwrap();
+    let now = Instant::now();
+    let mut recovery = Recovery { next_check: Some(now + INTERVAL), ..Recovery::default() };
+    let head = journal(saved.next_usn + CAPACITY as i64 / 2);
+    let checked = capture(&volume, &head).unwrap();
+    assert!(!recovery.periodic_due(now, true));
+    recovery.capacity_pressure = near_retention_limit(&saved, &volume, &head, CAPACITY);
+    assert!(recovery.periodic_due(now, true));
+    let mut position = ReplayPosition::new(saved);
+    assert!(position.should_save(&checked, &head, CAPACITY, true, now));
+    position.record(checked.clone(), Some(checked), now);
+    assert_eq!(position.durable, position.checked);
+    recovery.schedule_replay(true);
+    assert!(!recovery.periodic_due(now, true));
+}
+
+#[test]
+#[ignore = "requires a local NTFS volume with an active USN journal"]
+fn periodic_empty_interval_leaves_storage_closed_and_preserves_real_changes() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let storage = fixture.0.join("missing-index");
+    let scope = Scope::new(
+        LiveRoot { root: source.clone(), storage: storage.clone(), exclude: vec![] },
+        &HashSet::new(),
+    ).unwrap();
+    let shared = Shared {
+        stop: AtomicBool::new(false),
+        wake: Condvar::new(),
+        state: Mutex::new(vec![Mailbox::new(&scope)]),
+    };
+    let mut reader = UnprivilegedJournal::open(&source).unwrap();
+    let observation = reader.journal().unwrap();
+    let saved = capture(&reader.volume, &observation).unwrap();
+    let mut position = ReplayPosition::new(saved.clone());
+    assert_eq!(
+        defer_empty_periodic_replay(&scope, &mut reader, &mut position, &observation, &shared)
+            .unwrap(),
+        Some(true),
+    );
+    assert_eq!(position.durable, saved);
+    assert!(!storage.exists());
+
+    let added = source.join("keep-created-file.txt");
+    fs::write(&added, b"new indexed name").unwrap();
+    let observation = reader.journal().unwrap();
+    assert_eq!(
+        defer_empty_periodic_replay(&scope, &mut reader, &mut position, &observation, &shared)
+            .unwrap(),
+        None,
+    );
+    assert_eq!(position.checked, saved);
+    assert!(position.buffered.as_ref().unwrap().records.iter().any(|entry| {
+        entry.file == id(&added) && entry.reason & CREATE != 0
+    }));
+    assert!(!storage.exists());
 }
 
 #[test]
@@ -208,7 +295,7 @@ fn leaves_changes_beyond_the_fixed_fence_for_the_next_pass() {
 
 #[test]
 fn resumed_check_finishes_at_its_original_end_and_validates_the_current_floor() {
-    let required = RequiredReplay { journal_id: 7, start: 100, end: 300, skipped: 0 };
+    let required = RequiredReplay { journal_id: 7, start: 100, end: 300, skipped: 0, checkpoint_reader: None };
     let current = journal(600);
     assert_eq!(required.observation(&current, 150).next, 300);
     let current = Journal { first: 180, ..current };
@@ -545,7 +632,7 @@ fn two_busy_journals_finish_their_saved_intervals_while_new_records_arrive() {
         ReplayPosition::new(capture(volume, &journal(100)).unwrap())
     });
     let ends = [100 + 212_000 * 80, 100 + 263_000 * 80];
-    let targets = ends.map(|end| RequiredReplay { journal_id: 7, start: 100, end, skipped: 0 });
+    let targets = ends.map(|end| RequiredReplay { journal_id: 7, start: 100, end, skipped: 0, checkpoint_reader: None });
     let mut listings = [0, 0];
     let mut listings_seen = [Vec::new(), Vec::new()];
     let mut completed = [false, false];
@@ -680,7 +767,7 @@ fn replay_inserts_known_files_without_listing_the_destination_directory() {
         }, || Ok(())).unwrap();
     assert!(creation.parents.is_empty());
     mark_check(&shared, 0, LiveCheck::Incremental);
-    let target = RequiredReplay { journal_id: 7, start: 100, end: 200, skipped: 0 };
+    let target = RequiredReplay { journal_id: 7, start: 100, end: 200, skipped: 0, checkpoint_reader: None };
     target.report(&shared, 0, 120);
     creation.report_progress = true;
     let next = capture(&volume, &journal(120)).unwrap();

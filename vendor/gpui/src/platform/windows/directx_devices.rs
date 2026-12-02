@@ -16,7 +16,7 @@ use windows::Win32::{
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+            DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3, IDXGIFactory6,
         },
     },
 };
@@ -56,6 +56,12 @@ pub(crate) struct DirectXDevices {
 }
 
 impl DirectXDevices {
+    pub(crate) fn trim_memory(&self) {
+        if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+            unsafe { device.Trim(); }
+        }
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =

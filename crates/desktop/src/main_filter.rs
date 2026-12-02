@@ -78,10 +78,16 @@ impl Browser {
     }
     pub(crate) fn begin_main_filter(&mut self,cx:&mut Context<Self>) {
         let tab=&self.tabs[self.active];
+        if tab.kind == TabKind::Recycle {
+            if self.active_recycle_session(cx).is_some() {
+                self.toggle_instant_folder_filter(self.recycle_filter_draft(), true, cx);
+            }
+            return;
+        }
         if tab.kind!=TabKind::Directory || tab.sleeping || tab.unavailable {return;}
         let mut saved=saved_from_view(tab,self.query_input.read(cx).buffer.text.clone());
         saved.scope_id=match tab.search_scope {SearchScope::Subtree=>"subtree",_=>"directory"}.into();
-        self.toggle_instant_folder_filter(saved,cx);
+        self.toggle_instant_folder_filter(saved,false,cx);
     }
     fn filter_draft(&self)->Option<&Draft> {
         let tab=&self.tabs[self.active];
@@ -359,6 +365,11 @@ impl Browser {
     /// Called only with a complete validated editor snapshot. It never closes the editor.
     pub(crate) fn request_instant_main_filter(&mut self,saved:SavedSearch,cx:&mut Context<Self>) {
         let tab=&self.tabs[self.active];
+        if !self.search_panel.read(cx).owns_folder_filter(tab.session.id) { return; }
+        if tab.kind == TabKind::Recycle {
+            self.apply_recycle_filter(saved, cx);
+            return;
+        }
         if tab.kind!=TabKind::Directory || tab.sleeping || tab.unavailable {return;}
         if !matches!(saved.scope_id.as_str(),"directory"|"subtree")
             || PathBuf::from(&saved.directory)!=tab.session.directory {

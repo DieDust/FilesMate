@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["limits"] }
 sha2 = "=0.10.9"
 fm-recycle-bin.workspace = true
 fm-contracts.workspace = true
@@ -16,11 +16,12 @@ fm-operations.workspace = true
 fm-settings.workspace = true
 fm-platform-windows.workspace = true
 gpui.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "png"] }
 raw-window-handle = "=0.6.2"
-windows = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"] }
 
 [features]
 internal-diagnostics = ["fm-contracts/internal-diagnostics"]

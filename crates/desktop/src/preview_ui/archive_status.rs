@@ -1,9 +1,9 @@
-//! Fixed ZIP status; central counts and physical file bytes have distinct meanings.
+//! Archive status separates member counts from the physical archive size.
 use super::*;
 impl PreviewWindow{
  pub(super)fn archive_status(&self)->Option<(String,String)>{
   if self.mode!=PaneMode::Preview||!self.available||self.aggregate||self.loading{return None;}
-  if !self.file.path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("zip")){return None;}
+  if !fm_preview::is_archive(&self.file.path){return None;}
   let (mut status,bytes,metadata_only)=if let Some(catalog)=self.catalog.as_ref().filter(|c|c.archive){
    let mut status=fm_settings::localization::format(if catalog.truncated{"preview.catalog.archive_partial"}else{"preview.catalog.total"},&[("shown",catalog.entries.len().to_string()),("total",catalog.total.to_string())]);
    if catalog.issues>0{status.push_str(" · ");status.push_str(&fm_settings::localization::format("preview.catalog.issues",&[("count",catalog.issues.to_string())]));}

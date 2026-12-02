@@ -173,16 +173,11 @@ pub fn stats(owner: u64, cx: &App) -> (usize, usize) {
         .and_then(|g| g.owners.get(&owner))
         .map_or((0, 0), |o| (o.model.rows(), o.model.bytes()))
 }
-// Keep thumbnail pixel sources independent of the layout. Crops and scaling
-// are calculated separately when the same decoded picture is drawn.
-const PHOTO_SOURCE_EDGE: u32 = 256;
-
-fn decode_edge(entry: &Entry) -> u32 {
-    if fm_application::view_thumbnails::is_video(&entry.file.path) {
-        super::thumbnail_model::MAX_PHYSICAL_EDGE
-    } else {
-        PHOTO_SOURCE_EDGE
-    }
+// Reuse the same raster while scrolling or making small zoom changes.
+fn decode_edge(side: f32, scale: f32) -> u32 {
+    let pixels = side * scale;
+    [256, 384, super::thumbnail_model::MAX_PHYSICAL_EDGE].into_iter()
+        .find(|edge| *edge as f32 >= pixels).unwrap_or(super::thumbnail_model::MAX_PHYSICAL_EDGE)
 }
 
 pub(super) fn snapshot(
@@ -191,6 +186,7 @@ pub(super) fn snapshot(
     index: usize,
     row: &DirectoryRow,
     edge: f32,
+    scale: f32,
     cx: &App,
 ) -> Option<Snapshot<Picture>> {
     if !row.available || row.entry.is_link || edge < 32. || (row.entry.is_dir && edge < 48.) {
@@ -206,17 +202,18 @@ pub(super) fn snapshot(
             index,
             row.id,
             &row.entry,
-            decode_edge(&row.entry),
+            decode_edge(edge, scale),
         )
         .map(super::thumbnail_model::display)
 }
 impl Browser {
     fn view_thumbnail_allowed(&self, entry: &Entry, cx: &App) -> bool {
-        policy::allowed(&self.preferences.read(cx).prefs.view.thumbnails, &entry.file.path, entry.is_dir)
+        (!entry.is_dir || self.tabs[self.active].kind == TabKind::Directory)
+            && policy::allowed(&self.preferences.read(cx).prefs.view.thumbnails, &entry.file.path, entry.is_dir)
     }
-    fn view_thumbnail_scope(&self) -> Option<Scope> {
+    pub(crate) fn view_thumbnail_scope(&self) -> Option<Scope> {
         let tab = &self.tabs[self.active];
-        if !self.is_primary || tab.kind != TabKind::Directory || tab.sleeping || tab.unavailable {
+        if !self.is_primary || !matches!(tab.kind, TabKind::Directory | TabKind::Search) || tab.sleeping || tab.unavailable {
             return None;
         }
         let view = tab.view.as_ref()?;
@@ -248,8 +245,7 @@ impl Browser {
         let Some(owner) = registry.owners.get(&token.owner) else {
             return false;
         };
-        if owner.model.request_entry(token).is_none_or(|entry|
-            !self.view_thumbnail_allowed(entry, cx) || token.physical_edge != decode_edge(entry)) {
+        if owner.model.request_entry(token).is_none_or(|entry| !self.view_thumbnail_allowed(entry, cx)) {
             return false;
         }
         if let Some(row) = self.tabs[self.active].cache.get(&token.index) {
@@ -436,7 +432,27 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if crate::app_lifecycle::window_in_tray(self.native_handle, cx) { return; }
         self.flush_view_thumbnail_atlas(window, cx);
+        let tab = &self.tabs[self.active];
+        let g = tab.geometry;
+        let scale = window.scale_factor();
+        let base = tab.scroll.0.borrow().base_handle.clone();
+        let indices = super::thumbnail_visibility::sources(
+            g, -f32::from(tab.horizontal.offset().x), -f32::from(base.offset().y),
+            f32::from(bounds.size.width), f32::from(bounds.size.height), self.count(),
+        );
+        if tab.kind == TabKind::Search
+            && window.is_window_active()
+            && crate::workspace_host::selected_file::is_active(self)
+        {
+            let after = indices.last().map_or(0..0, |&last| last + 1..(last + 9).min(self.count()));
+            let keys = indices.iter().copied().chain(after)
+                .filter_map(|index| self.row(index).filter(|row| row.available))
+                .filter_map(|row| crate::ui_icons::system::entry_resource_key(&row.entry, g.icon_size, scale))
+                .collect();
+            crate::ui_icons::system::prioritize_resources(keys);
+        }
         let preferences = self.preferences.read(cx).prefs.view.thumbnails;
         let Some(owner) = cx
             .try_global::<Registry>()
@@ -445,10 +461,13 @@ impl Browser {
             return;
         };
         if owner.preferences != Some(preferences) {
+            let limits_changed = owner.preferences.is_some_and(|old|
+                old.local_max_mib != preferences.local_max_mib || old.network_max_mib != preferences.network_max_mib);
             let owner_id = cx.entity_id().as_u64();
             let state = cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap();
             state.preferences = Some(preferences);
-            let demand = state.model.restrict(|entry| policy::allowed(&preferences,&entry.file.path,entry.is_dir));
+            let demand = if limits_changed { state.model.suspend() }
+                else { state.model.restrict(|entry| policy::allowed(&preferences,&entry.file.path,entry.is_dir)) };
             dispatch(owner_id,demand,cx);
             self.flush_view_thumbnail_atlas(window, cx);
         }
@@ -458,8 +477,6 @@ impl Browser {
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         };
-        let view = tab.view.as_ref().unwrap();
-        let g = tab.geometry;
         if !self.is_primary || g.icon_size < 32.
             || !self.preferences.read(cx).prefs.view.thumbnails.any_enabled()
         {
@@ -467,15 +484,7 @@ impl Browser {
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         }
-        let base = tab.scroll.0.borrow().base_handle.clone();
-        let indices = super::thumbnail_visibility::sources(
-            g,
-            -f32::from(tab.horizontal.offset().x),
-            -f32::from(base.offset().y),
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-            view.rows,
-        );
+        let edge = decode_edge(g.icon_size, scale);
         let mut visible = vec![];
         for index in indices {
             let row = tab.cache.get(&index);
@@ -489,7 +498,7 @@ impl Browser {
                 index,
                 row: row.map(|r| r.id),
                 entry: row.map(|r| r.entry.clone()),
-                physical_edge: row.map_or(PHOTO_SOURCE_EDGE, |r| decode_edge(&r.entry)),
+                physical_edge: edge,
                 allow_start: row.is_some_and(|r| !r.entry.is_dir || g.icon_size >= 48.),
             });
         }

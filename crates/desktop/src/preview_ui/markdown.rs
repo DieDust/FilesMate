@@ -5,6 +5,7 @@ use fm_application::preview_model::markdown::{BlockKind, CodeToken, Document, Li
 use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 use std::{cell::{Cell, OnceCell}, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
+use super::text_reader::markdown239_landmarks::LIMIT as READING_LANDMARK_LIMIT;
 #[path = "markdown_layout.rs"] pub(crate) mod layout;
 #[path = "markdown_theme.rs"] pub(crate) mod colors;
 #[path = "markdown_outline.rs"] pub(crate) mod outline;
@@ -15,10 +16,10 @@ use std::{cell::{Cell, OnceCell}, collections::BTreeMap, ops::Range, rc::Rc, syn
 
 #[derive(Default)]
 pub(crate) struct Navigation {
-    pub(super) worksheet:bool,
     document: std::sync::Weak<Document>,
     last_mode:std::cell::Cell<Option<Mode>>,
     forward_block:std::cell::Cell<Option<usize>>,
+    rendered_block: Rc<Cell<Option<usize>>>,
     rendered: ScrollHandle,
     source: ScrollHandle,
     pub(crate) reader: super::text_reader::Shared,
@@ -35,7 +36,7 @@ impl Navigation {
         if document.is_none() && self.document.upgrade().is_none() && self.anchors.is_empty()
             && self.outline.empty() && !self.outline.complete() { return; }
         self.document = document.map_or_else(std::sync::Weak::new, Arc::downgrade);
-        self.last_mode.set(None);self.forward_block.set(None);
+        self.last_mode.set(None);self.forward_block.set(None);self.rendered_block.set(None);
         self.outline.replace(document.map_or_else(outline::Outline::default, |document| outline::Outline::from_document(document)));
         self.reader.borrow_mut().reset();
         self.rendered_reader.borrow_mut().reset();
@@ -43,7 +44,9 @@ impl Navigation {
         self.anchors.clear();self.horizontal_scrolls.get_mut().clear();self.table_grabs.get_mut().clear();self.rendered.set_offset(point(px(0.), px(0.))); self.source.set_offset(point(px(0.), px(0.)));
         if let Some(document) = document {
             for (index, block) in document.blocks.iter().enumerate() {
-                if block.anchor.is_some() { self.anchors.insert(index, ScrollAnchor::for_handle(self.rendered.clone())); }
+                if index < READING_LANDMARK_LIMIT || block.anchor.is_some() {
+                    self.anchors.insert(index, ScrollAnchor::for_handle(self.rendered.clone()));
+                }
             }
         }
     }
@@ -54,7 +57,8 @@ impl Navigation {
     fn mode_anchor(&self,document:&Document,mode:Mode,w:&mut Window,cx:&mut App)->Option<usize>{
         let previous=self.last_mode.replace(Some(mode));
         if previous==Some(Mode::Rendered)&&mode==Mode::Source{
-            let block=self.outline.active_block239();self.forward_block.set(block);
+            let block=self.rendered_block.get().or_else(|| self.outline.active_block239());
+            self.forward_block.set(block);
             return block.and_then(|block|document.blocks.get(block)).map(|b|b.range.start);
         }
         if previous==Some(Mode::Source)&&mode==Mode::Rendered{
@@ -63,17 +67,18 @@ impl Navigation {
         }
         None
     }
-    pub(crate) fn scroll(&self, mode: Mode) -> &ScrollHandle { if mode == Mode::Rendered { &self.rendered } else { &self.source } }
-    pub(super) fn worksheet_rail(&self,doc:&Document,t:&ThemeSnapshot,width:f32)->Option<gpui::Stateful<Div>> {
-        if !self.worksheet{return None}
-        let (start,columns)=doc.blocks.iter().enumerate().find_map(|(i,b)|match &b.kind{
-            BlockKind::TableRow{cells,..}=>Some((i,cells.len())), _=>None
-        })?;
-        let (scroll,grab)=self.table_scroll(start);
-        let available=(width-t.gap*3.-12.).max(1.);
-        if scroll.max_offset().width<=px(0.) && columns as f32*100.<=available{return None}
-        Some(table_scrollbar(start,scroll,grab,t))
+    fn reading_landmark(&self, row: Div, index: usize) -> Div {
+        if index >= READING_LANDMARK_LIMIT { return row; }
+        let active = self.rendered_block.clone();
+        row.relative().child(canvas(move |bounds, w, _| {
+            let mask = w.content_mask().bounds;
+            if bounds.bottom() > mask.top() && bounds.top() < mask.bottom()
+                && active.get().is_none_or(|current| index < current) {
+                active.set(Some(index));
+            }
+        }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
     }
+    pub(crate) fn scroll(&self, mode: Mode) -> &ScrollHandle { if mode == Mode::Rendered { &self.rendered } else { &self.source } }
     fn table_scroll(&self,start:usize)->(ScrollHandle,Rc<Cell<Option<f32>>>) {
         let scroll=self.horizontal_scroll(start);
         let grab=self.table_grabs.borrow_mut().entry(start).or_insert_with(||Rc::new(Cell::new(None))).clone();(scroll,grab)
@@ -248,6 +253,7 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
     let line = crate::ui_style::blend(theme.border, theme.panel, 0.60);
     let header_fill = crate::ui_style::blend(theme.accent, theme.panel, 0.11);
     let stripe = crate::ui_style::blend(theme.sidebar, theme.panel, 0.32);
+    let inner_radius = px((crate::ui_style::CornerRadii::new(theme).control - 1.).max(0.));
     let mut rows = div().min_w_full().flex().flex_col();
     for (index, block) in document.blocks[start..end].iter().enumerate() {
         let BlockKind::TableRow { header, cells, alignments } = &block.kind else { continue; };
@@ -256,6 +262,8 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
         let mut inline_theme = colors::surface(theme, fill);
         inline_theme.panel = fill;
         let mut row = div().min_w_full().flex().bg(rgb(fill))
+            .when(index == 0, |d| d.rounded_t(inner_radius))
+            .when(start + index + 1 == end, |d| d.rounded_b(inner_radius))
             .when(*header, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(start + index + 1 < end, |d| d.border_b_1().border_color(rgb(line)));
         for (column, cell) in cells.iter().enumerate() {
@@ -305,7 +313,7 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
                     }
                 });
             }).absolute().size_full())))
-        .when(!navigation.worksheet,|d|d.child(table_scrollbar(start,horizontal,grab,theme)))
+        .child(table_scrollbar(start,horizontal,grab,theme))
 }
 
 /// The outer host retains its existing independently scrollable preview viewport.
@@ -324,7 +332,8 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         }else{(document.source.as_ref(),&[][..])};
         let binding=super::text_reader::Binding{session,file:file.clone(),frame:frame.clone(),parent};
         if mode==Mode::Source&&!standalone{
-            let targets=document.blocks.iter().enumerate().filter(|(_,b)|matches!(b.kind,BlockKind::Heading(_))).map(|(i,b)|(i,b.range.start)).collect::<Vec<_>>();
+            let targets=document.blocks.iter().take(READING_LANDMARK_LIMIT)
+                .enumerate().map(|(i,b)|(i,b.range.start)).collect::<Vec<_>>();
             let body=super::text_reader::render_markdown239(text,tokens,theme,wrap,&navigation.reader,w,cx,binding,&targets);
             if let Some(byte)=source_anchor{navigation.reader.borrow().scroll_to_byte239(text,byte,w,cx);}
             return body;
@@ -332,6 +341,7 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         return super::text_reader::render(text,tokens,theme,wrap,&navigation.reader,w,cx,binding);
     }
     navigation.reader.borrow_mut().deactivate();
+    navigation.rendered_block.set(None);
     let binding = super::text_reader::Binding { session, file: file.clone(), frame: frame.clone(), parent };
     let projection = navigation.rendered_reader.borrow().find_is_open()
         .then(|| navigation.find_projection.get_or_init(|| find::Projection::new(document)));
@@ -342,7 +352,7 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
     let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
     let reading_width = (theme.details_font_size * 55.).clamp(620., 860.);
     let page_inset = (width * 0.032).clamp(theme.gap * 1.5, theme.gap * 3.);
-    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().when(!navigation.worksheet,|v|v.max_w(px(reading_width))).flex().flex_col().gap(px(theme.gap * 1.25))
+    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().max_w(px(reading_width)).flex().flex_col().gap(px(theme.gap * 1.25))
         .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
         .font_weight(FontWeight(theme.font_weight as f32))
         .line_height(px((theme.details_font_size * 1.6).max(18.)))
@@ -353,7 +363,10 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         if matches!(block.kind, BlockKind::TableRow { .. }) {
             let mut end = index + 1;
             while end < document.blocks.len() && matches!(document.blocks[end].kind, BlockKind::TableRow { header: false, .. }) { end += 1; }
-            body = body.child(table(document, handles, index, end, theme, navigation, &mut search)); index = end; continue;
+            let table = table(document, handles, index, end, theme, navigation, &mut search);
+            let table = navigation.reading_landmark(div().min_w_0().child(table), index)
+                .id(("markdown-table-landmark", index)).anchor_scroll(navigation.anchors.get(&index).cloned());
+            body = body.child(table); index = end; continue;
         }
         let unit = find::Unit::Block(index);
         let mut row = div().min_w_0().w_full().flex_shrink_0();
@@ -401,7 +414,9 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
                 .border_l(px(2.)).border_color(rgb(theme.accent)).pl(px(theme.gap * 1.5)).child(row);
         }
         if matches!(block.kind, BlockKind::Heading(_)) { row = row.relative().child(measurement.heading(index)); }
-        body = body.child(row.id(("markdown-block", index)).anchor_scroll(navigation.anchors.get(&index).cloned())); index += 1;
+        body = body.child(navigation.reading_landmark(row, index).id(("markdown-block", index))
+            .anchor_scroll(navigation.anchors.get(&index).cloned()));
+        index += 1;
     }
     if let Some(tail) = find::truncated_tail(document) {
         let unit = find::Unit::Tail;

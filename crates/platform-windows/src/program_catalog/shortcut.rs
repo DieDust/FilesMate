@@ -81,7 +81,11 @@ pub(super) fn windows_error(operation:&str,error:windows::core::Error)->String {
     // operation/code diagnostics without echoing untrusted COM descriptions.
     format!("{operation} failed (HRESULT 0x{:08X}): system error",error.code().0 as u32)
 }
-pub(super) fn read(entry:&Entry,cancel:&Cancel)->Result<Option<LaunchIdentity>,String> {
+#[cfg(test)]
+fn read(entry: &Entry, cancel: &Cancel) -> Result<Option<LaunchIdentity>, String> {
+    read_shortcut(entry, cancel, false)
+}
+pub(super) fn read_shortcut(entry:&Entry,cancel:&Cancel,registered:bool)->Result<Option<LaunchIdentity>,String> {
     let file=OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000).open(&entry.file.path).map_err(|e|format!("Open shortcut: {e}"))?;
     let mut info=BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()),&mut info) }.map_err(|e|windows_error("GetFileInformationByHandle(shortcut)",e))?;
@@ -92,7 +96,10 @@ pub(super) fn read(entry:&Entry,cancel:&Cancel)->Result<Option<LaunchIdentity>,S
     if id!=entry.file.id || size!=entry.size || modified!=entry.modified_ms || info.dwFileAttributes&0x400!=0 { return Err("Shortcut identity or metadata changed".into()); }
     let mut bytes=Vec::new(); (&file).take(MAX_BYTES as u64+1).read_to_end(&mut bytes).map_err(|e|format!("Read shortcut: {e}"))?;
     if bytes.len()>MAX_BYTES { return Err("Shortcut exceeds byte budget".into()); }
-    let Some(parsed)=format::parse(&bytes) else {return Ok(None);};
+    let Some(parsed)=format::parse_shortcut(&bytes, registered) else {return Ok(None);};
+    if parsed.user_files && !parsed.raw_path.as_deref().is_some_and(native::under_user_profile) {
+        return Ok(None);
+    }
     let (show_command,hotkey,volume)=parsed.header;
     let raw_target=parsed.raw_path.as_ref().map(|path|native::verified(path,cancel)
         .map_err(|e|format!("Verify shortcut target: {e}"))).transpose()?;
@@ -124,7 +131,7 @@ pub(super) fn read(entry:&Entry,cancel:&Cancel)->Result<Option<LaunchIdentity>,S
         if !verified.is_dir { return Ok(None); }
         WorkingDirectory::Verified {id:verified.file.id,path:directory}
     };
-    Ok(Some(LaunchIdentity {merge_policy:if parsed.folder.is_some() {MergePolicy::EntryOnly} else {MergePolicy::Verified},target:target.file.id,target_path:path,arguments:args,working_directory,show_command,hotkey}))
+    Ok(Some(LaunchIdentity {merge_policy:if parsed.entry_only {MergePolicy::EntryOnly} else {MergePolicy::Verified},target:target.file.id,target_path:path,arguments:args,working_directory,show_command,hotkey}))
 }
 #[cfg(test)]
 mod tests {

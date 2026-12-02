@@ -757,6 +757,12 @@ impl App {
         self.platform.set_quit_on_last_window_closed(quit);
     }
 
+    /// Release temporary graphics driver allocations after the application goes idle.
+    #[cfg(target_os = "windows")]
+    pub fn trim_graphics_memory(&self) {
+        self.platform.trim_graphics_memory();
+    }
+
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
     pub fn refresh_windows(&mut self) {

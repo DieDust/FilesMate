@@ -21,7 +21,10 @@ use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute},
+            Gdi::*,
+        },
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -79,6 +82,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
     pub(crate) is_popup: bool,
+    pub(super) clip_composition_corners: bool,
     pub(crate) is_movable: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) windows_version: WindowsVersion,
@@ -99,6 +103,7 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         disable_direct_composition: bool,
+        clip_composition_corners: bool,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -118,7 +123,7 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
+        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition, clip_composition_corners)
             .context("Creating DirectX renderer")?;
         let callbacks = Callbacks::default();
         let input_handler = None;
@@ -268,6 +273,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.disable_direct_composition,
+            context.clip_composition_corners,
         )?);
 
         Ok(Rc::new_cyclic(|this| Self {
@@ -279,6 +285,7 @@ impl WindowsWindowInner {
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
             is_popup: context.is_popup,
+            clip_composition_corners: context.clip_composition_corners,
             is_movable: context.is_movable,
             executor: context.executor.clone(),
             windows_version: context.windows_version,
@@ -417,6 +424,7 @@ struct WindowCreateContext {
     platform_window_handle: HWND,
     appearance: WindowAppearance,
     disable_direct_composition: bool,
+    clip_composition_corners: bool,
     directx_devices: DirectXDevices,
     ole_apartment: Rc<OleApartment>,
 }
@@ -443,11 +451,9 @@ impl WindowsWindow {
             directx_devices,
             ole_apartment: _,
         } = creation_info;
-        // GDI/Qt Office preview handlers hosted in cross-process child HWNDs need
-        // a real DWM redirection surface. A lower DirectComposition target on a
-        // WS_EX_NOREDIRECTIONBITMAP parent instead leaves a transparent hole.
-        // Keep GPU rendering via the existing D3D11 HWND swap chain for this window.
+        // GDI/Qt children need a redirected surface to paint into.
         let disable_direct_composition = disable_direct_composition || params.host_native_children;
+        let clip_composition_corners = params.clip_composition_corners && !disable_direct_composition;
         register_window_class(icon);
         let hide_title_bar = params
             .titlebar
@@ -508,6 +514,7 @@ impl WindowsWindow {
             platform_window_handle,
             appearance,
             disable_direct_composition,
+            clip_composition_corners,
             directx_devices,
             ole_apartment,
         };
@@ -536,6 +543,18 @@ impl WindowsWindow {
 
         register_drag_drop(&this)?;
         configure_dwm_dark_mode(hwnd, appearance);
+        if clip_composition_corners {
+            // The composed client is the entire visible frame. The system's
+            // square caption strip and shadow would otherwise show through it.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    std::ptr::from_ref(&DWMNCRP_DISABLED).cast(),
+                    std::mem::size_of_val(&DWMNCRP_DISABLED) as u32,
+                ).log_err();
+            }
+        }
         this.state.borrow_mut().border_offset.update(hwnd)?;
         let placement = retrieve_window_placement(
             hwnd,
@@ -831,6 +850,12 @@ impl PlatformWindow for WindowsWindow {
 
     fn set_async_external_moves(&mut self, enabled: bool) {
         self.0.state.borrow_mut().async_external_moves=enabled;
+    }
+
+    fn set_composition_corner_radius(&self, radius: Pixels) -> bool {
+        let mut state = self.0.state.borrow_mut();
+        let radius = f32::from(radius) * state.scale_factor;
+        state.renderer.set_corner_radius(radius)
     }
 
     fn set_title(&mut self, title: &str) {

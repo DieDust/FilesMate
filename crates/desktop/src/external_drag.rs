@@ -87,10 +87,20 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.bounds.contains(&event.event.position)
-            || event.event.pressed_button != Some(MouseButton::Left)
-            || !fm_platform_windows::native_drag::left_button_down()
+        // This listener also runs on sibling panes. Event bounds describe the
+        // listener's view, while the pointer uses window client coordinates.
+        let client = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        if client.contains(&event.event.position) || event.event.pressed_button != Some(MouseButton::Left)
         {
+            return;
+        }
+        let source = event.drag(cx).clone();
+        let FileDragSource::Directory { client, ticket, revision, selection_revision, one } = &source.source else {
+            // Keep the internal gesture for GPUI to forward to another FilesMate
+            // window. A release over desktop space naturally ends the drag.
+            return;
+        };
+        if source.count == 0 || !fm_platform_windows::native_drag::left_button_down() {
             return;
         }
         if self.session_closing.is_some()
@@ -105,16 +115,6 @@ impl Browser {
         if self.pending_operations.len() >= 4 || !self.operations.read(cx).shell_available() {
             return;
         }
-        let source = event.drag(cx).clone();
-        if source.count == 0 {return;}
-        let FileDragSource::Directory{client,ticket,revision,selection_revision,one}=&source.source else {
-            // Foreign OLE targets cannot join our conflict/history coordinator.
-            // Never allow a reference drag to bypass its cancellation and undo contract.
-            if cx.stop_active_drag(window) {
-                self.operation_error(fm_settings::localization::tr("收纳引用请拖到 FilesMate 中的目录、标签页或书签；外部目标暂不支持").into(),cx);
-            }
-            return;
-        };
         let Some(press)=source.native_press.borrow().as_ref().and_then(|b|b.press_for(cx.entity_id().as_u64(),*ticket,&self.item_interaction))else{return;};
         let Some(tab)=self.tabs.iter().find(|t|t.session.id==ticket.session)else{return;};
         let Some(view) = tab.view.as_ref().filter(|view| view.ticket == *ticket && view.revision == *revision && view.selection_revision == *selection_revision) else { return; };

@@ -194,8 +194,7 @@ impl Browser {
             let request=fm_contracts::SystemRequest{schema:fm_contracts::SYSTEM_COMMAND_SCHEMA,id:crate::next(),
                 origin:CommandOrigin::List,session:host.tabs[host.active].session.id,
                 command:command.clone(),files:vec![hit.file.clone()]};
-            let window=host.native_handle;
-            host.operations.update(cx,|ops,cx|ops.system(request,window,cx));
+            host.submit_captured_system(request,cx);
         })
     }
     pub(super) fn quick_content_projection(&self,names:&mut [search_ui::QuickRow],cx:&App)->search_ui::quick_modes::Projection {
@@ -215,7 +214,7 @@ impl Browser {
         }
         if c.mode==Mode::Both {
             for row in names {
-                if row.open.is_some(){if let Some(hit)=by_id.remove(&row.file_id){row.excerpt=Some(hit.clone());}}
+                if row.open.is_some(){if let Some(hit)=by_id.remove(&row.file.id){row.excerpt=Some(hit.clone());}}
             }
         }
         for hit in &c.rows {

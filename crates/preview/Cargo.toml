@@ -7,11 +7,14 @@ license.workspace = true
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 flate2 = "=1.1.10"
+encoding_rs = "=0.8.42"
+libloading = "=0.8.9"
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 roxmltree = "=0.20.0"
 fm-contracts.workspace = true
 fm-directory.workspace = true
 fm-platform-windows.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 windows.workspace = true

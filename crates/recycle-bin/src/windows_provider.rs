@@ -79,6 +79,26 @@ impl WindowsProvider {
             _apartment: Apartment,
         })
     }
+    /// Confirm an exact object and original location via the same namespace
+    /// that Explorer and the Recycle Bin page use.
+    pub fn recognizes(&self, file: &LocatedFile, original: &Path, deleted: u64, cancel: &Cancel) -> Result<bool, Failure> {
+        let walker = Walker::new()?;
+        while let Some(item) = walker.next()? {
+            if cancel.is_cancelled() {
+                return Err(Failure::new(ErrorKind::Cancelled, "Recycle Bin query cancelled"));
+            }
+            let Ok(path) = shell_name(&item, SIGDN_FILESYSPATH) else { continue; };
+            let path = PathBuf::from(OsString::from_wide(&path));
+            if !same_shell_path(&path, &file.path) {
+                continue;
+            }
+            let (details, _) = read_entry(&item);
+            return Ok(details.identity.as_ref().is_some_and(|id| id.file_id == file.id
+                && same_shell_path(&id.original_path, original)
+                && id.deleted_filetime.abs_diff(deleted) < 10_000_000));
+        }
+        Ok(false)
+    }
     /// Read-only probe of the exact batch lookup/revalidation path. No MoveItem,
     /// staging directories or mutation leases; consumes its own prepared cache.
     pub fn inspect_restore_batch(
@@ -110,6 +130,13 @@ impl WindowsProvider {
         }
         Ok(inspection)
     }
+}
+fn same_shell_path(a: &Path, b: &Path) -> bool {
+    fn dos(path: &Path) -> Option<&str> {
+        let path = path.to_str()?;
+        Some(path.strip_prefix(r"\\?\").unwrap_or(path))
+    }
+    dos(a).zip(dos(b)).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 fn fresh_candidate(
     selected: &RecycleIdentity,

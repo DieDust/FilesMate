@@ -22,6 +22,24 @@ pub(crate) fn idle(independent: bool, saved: &SavedSearch) -> bool {
         && !saved.query.has_conditions() && saved.category_id == "All"
 }
 
+/// The compact launcher's ordinary query should rank names before file types.
+pub(crate) fn default_relevance(
+    saved: &SavedSearch,
+    prefs: &fm_settings::Preferences,
+) -> Option<fm_query::ranking::LiteralQuery> {
+    use crate::search_order_bridge::{Availability, read_effective};
+    if saved.scope_id != "global" || !saved.directory.trim().is_empty()
+        || saved.category_id != "All" || saved.query.has_conditions()
+        || saved.query.flags.match_path || saved.sort.descending
+        || saved.sort.column != fm_query::ordering::SortColumn::Name
+        || !prefs.search.ranking.smart_enabled
+        || read_effective(prefs).availability() != Availability::Neutral
+    {
+        return None;
+    }
+    fm_query::ranking::literal_query(&saved.query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

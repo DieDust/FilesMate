@@ -312,6 +312,36 @@ mod native {
             filesystem: path16(&fs).to_string_lossy().into_owned(),
         })
     }
+
+    /// Parallel staging helps a fixed NTFS drive whose driver reports no seek penalty.
+    pub fn supports_parallel_copy(source: &Path, target: &Path, expected_volume: u64) -> bool {
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d_1400;
+        const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+        const DRIVE_FIXED: u32 = 3;
+
+        let (Ok(volume), Ok(destination)) = (volume(source), volume(target)) else { return false; };
+        if volume.serial != expected_volume || !volume.guid.eq_ignore_ascii_case(&destination.guid)
+            || !volume.filesystem.eq_ignore_ascii_case("NTFS")
+            || unsafe { GetDriveTypeW(wide(&volume.mount).as_ptr()) } != DRIVE_FIXED
+        {
+            return false;
+        }
+        let Ok(device) = OpenOptions::new().access_mode(0).share_mode(3)
+            .open(volume.guid.trim_end_matches('\\')) else { return false; };
+        // STORAGE_PROPERTY_QUERY with PropertyStandardQuery. The reply has two
+        // u32 header fields followed by the one-byte IncursSeekPenalty value.
+        let query = [STORAGE_DEVICE_SEEK_PENALTY_PROPERTY, 0, 0];
+        let mut descriptor = [0u32; 3];
+        let mut written = 0;
+        let ok = unsafe {
+            DeviceIoControl(device.as_raw_handle(), IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast(), std::mem::size_of_val(&query) as u32,
+                descriptor.as_mut_ptr().cast(), std::mem::size_of_val(&descriptor) as u32,
+                &mut written, std::ptr::null_mut())
+        };
+        ok != 0 && written >= 9 && descriptor[0] >= 9 && descriptor[1] >= 9
+            && descriptor[2] & 0xff == 0
+    }
     pub struct Reader {
         pub volume: Volume,
         file: File,
@@ -612,7 +642,7 @@ mod native {
     }
 }
 #[cfg(windows)]
-pub use native::{Reader, UnprivilegedJournal, volume};
+pub use native::{Reader, UnprivilegedJournal, supports_parallel_copy, volume};
 #[cfg(test)]
 mod tests {
     use super::*;

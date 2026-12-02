@@ -33,6 +33,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     let browser_render=body(s.main.split("impl Render for Browser {").nth(1).ok_or("missing Browser render")?,"fn render(")?;
     require(browser_render,"let top = self.render_toolbar(","first directory window lost its live toolbar")?;
     require(browser_render,"toolbar: top","first directory toolbar is not mounted in the shell")?;
+    require(browser_render,"self.render_recycle_page(top,","Recycle Bin lost the shared toolbar")?;
     require(body(s.toolbar,"fn render_toolbar(")?,"self.render_configured_toolbar(","toolbar does not use configured command renderer")?;
     let configured=body(s.configured,"fn render_configured_toolbar(")?;
     require(configured,"crate::chrome_ui::toolbar_plan::measured_plan(","toolbar no longer consumes its measured plan")?;
@@ -42,8 +43,8 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
         require(primary,&format!("\"{key}\""),"editable command is missing from measured toolbar entries")?;
     }
     require(plan,"width:measured_width(key)","toolbar slots lost measured command widths")?;
-    require(plan,"let slots=fit_slots(&items,SlotBudget {width,","configured commands bypass measured overflow planning")?;
-    require(plan,"more_width:measured_width(\"menu\")},configured_more)","overflow planning lost the measured More button")?;
+    require(plan,"fit_slots(&items,budget,configured_more)","configured commands bypass measured overflow planning")?;
+    require(plan,"more_width:measured_width(\"menu\")","overflow planning lost the measured More button")?;
     require(plan,"primary:slots.primary.iter().map(","primary toolbar commands bypass fitted slots")?;
     require(plan,"overflow:slots.overflow.iter().map(","overflow commands bypass fitted slots")?;
     require(plan,"(keys,plan,slots.more,toolbar)","rendered More visibility differs from fitted slots")?;

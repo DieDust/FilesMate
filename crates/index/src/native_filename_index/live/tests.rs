@@ -95,6 +95,53 @@ fn results(snapshot: &Snapshot, query: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[test]
+fn filename_watch_ignores_content_and_times_and_reports_names_and_attributes() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    let root = fixture.root("filename-watch");
+    let content = root.root.join("content.txt");
+    let attributes = root.root.join("attributes.txt");
+    fs::write(&content, b"existing file").unwrap();
+    fs::write(&attributes, b"existing file").unwrap();
+    let mut watcher = watch::Watch::open(&root.root).unwrap();
+
+    let mut file = fs::OpenOptions::new().append(true).open(&content).unwrap();
+    file.write_all(b" appended").unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3600)))
+        .unwrap();
+    drop(file);
+    let original = fs::metadata(&attributes).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&attributes, readonly).unwrap();
+    fs::write(root.root.join("new-name.txt"), b"new file").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_name = false;
+    let mut saw_attribute = false;
+    let mut saw_content = false;
+    while !(saw_name && saw_attribute) && Instant::now() < deadline {
+        match watcher.poll().unwrap() {
+            watch::Poll::Changes(changes) => {
+                for change in changes {
+                    saw_name |= change.path == Path::new("new-name.txt") && change.present == Some(true);
+                    saw_attribute |= change.path == Path::new("attributes.txt") && change.metadata;
+                    saw_content |= change.path == Path::new("content.txt");
+                }
+            }
+            watch::Poll::Pending => {
+                watch::wait_for_change(std::iter::once(&watcher), Duration::from_millis(50));
+            }
+            watch::Poll::Rescan => panic!("A few changes should not overflow the directory watch"),
+        }
+    }
+    fs::set_permissions(&attributes, original).unwrap();
+    assert!(saw_name && saw_attribute);
+    assert!(!saw_content);
+}
+
 fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
     let mut db = create(&root.storage).unwrap();
     db.execute_batch("CREATE TABLE live_format (id INTEGER PRIMARY KEY);")
@@ -588,10 +635,14 @@ fn two_roots_follow_changes_and_resume_with_open_readers() {
     let revision = b.revision().unwrap();
     let changes = rt.changes_for(&second.storage).unwrap();
     let before = changes.revision();
-    fs::write(second.root.join("BETA.txt"), "changed size").unwrap();
-    wait_for(|| changes.revision() > before);
-    assert_eq!(b.revision().unwrap(), revision);
-    assert_eq!(results(&b, "beta"), [second.root.join("BETA.txt")]);
+    let beta = second.root.join("BETA.txt");
+    let permissions = fs::metadata(&beta).unwrap().permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&beta, read_only).unwrap();
+    wait_for(|| changes.revision() > before && b.revision().unwrap() > revision);
+    fs::set_permissions(&beta, permissions).unwrap();
+    assert_eq!(results(&b, "beta"), [beta]);
 
     rt.shutdown().unwrap();
     fs::remove_file(first.root.join("fresh.txt")).unwrap();

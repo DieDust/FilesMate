@@ -171,6 +171,8 @@ pub(crate) trait Platform: 'static {
     fn quit(&self);
     #[cfg(target_os = "windows")]
     fn set_quit_on_last_window_closed(&self, _quit: bool) {}
+    #[cfg(target_os = "windows")]
+    fn trim_graphics_memory(&self) {}
     fn restart(&self, binary_path: Option<PathBuf>);
     fn activate(&self, ignoring_other_apps: bool);
     fn hide(&self);
@@ -487,6 +489,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_async_external_moves(&mut self, _enabled: bool) {}
+
+    fn set_composition_corner_radius(&self, _radius: Pixels) -> bool {
+        false
+    }
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
     fn zoom(&self);
@@ -1136,6 +1142,9 @@ pub struct WindowOptions {
     /// Host native child HWNDs on the GPU-rendered, redirected window surface (Windows only).
     #[cfg(windows)]
     pub host_native_children: bool,
+    /// Enable a fractional-alpha clip for the composed client surface (Windows only).
+    #[cfg(windows)]
+    pub clip_composition_corners: bool,
     /// Specifies the state and bounds of the window in screen coordinates.
     /// - `None`: Inherit the bounds.
     /// - `Some(WindowBounds)`: Open a window with corresponding state and its restore size.
@@ -1195,6 +1204,8 @@ pub struct WindowOptions {
 pub(crate) struct WindowParams {
     #[cfg(windows)]
     pub host_native_children: bool,
+    #[cfg(windows)]
+    pub clip_composition_corners: bool,
     pub bounds: Bounds<Pixels>,
 
     /// The titlebar configuration of the window
@@ -1274,6 +1285,8 @@ impl Default for WindowOptions {
         Self {
             #[cfg(windows)]
             host_native_children: false,
+            #[cfg(windows)]
+            clip_composition_corners: false,
             window_bounds: None,
             titlebar: Some(TitlebarOptions {
                 title: Default::default(),

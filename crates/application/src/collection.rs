@@ -252,30 +252,32 @@ impl Controller {
             self.marquee = None;
         }
     }
+    fn available_selection(&self) -> impl Iterator<Item = &Item> {
+        self.collection.items.iter().filter(|item| {
+            item.unavailable.is_none() && self.selection.selected.contains(&item.id)
+        })
+    }
+    pub fn has_available_selection(&self) -> bool {
+        self.available_selection().next().is_some()
+    }
     pub fn capture(&self, revision: u64) -> Result<Captured, String> {
         if self.collection.revision != revision {
             return Err("Collection selection changed revision".into());
         }
-        let items = self
-            .collection
-            .items
-            .iter()
-            .filter(|item| self.selection.selected.contains(&item.id))
-            .collect::<Vec<_>>();
-        if items.is_empty() {
+        if self.selection.selected.is_empty() {
             return Err("Collection selection is empty".into());
         }
-        if items.iter().any(|item| item.unavailable.is_some()) {
+        // Keep unavailable references selectable for removal, but leave them
+        // out of file operations on the remaining selection.
+        let (ids, files): (Vec<_>, Vec<_>) = self.available_selection()
+            .map(|item| (item.id, item.file.clone())).unzip();
+        if ids.is_empty() {
             return Err("Collection selection contains unavailable references".into());
         }
-        Ok(Captured {
-            revision,
-            ids: items.iter().map(|item| item.id).collect(),
-            files: items.iter().map(|item| item.file.clone()).collect(),
-        })
+        Ok(Captured { revision, ids, files })
     }
-    /// Dragging a selected row captures the whole selection; an unselected row captures
-    /// only itself. Press/drag does not collapse the existing selection or range anchor.
+    /// Dragging a selected row captures the available selection; an unselected
+    /// row captures only itself. Press/drag preserves the selection and range anchor.
     pub fn capture_row(&self, revision:u64, id:u64)->Result<Captured,String> {
         if self.collection.revision!=revision {return Err("Collection changed before drag".into());}
         let item=self.collection.items.iter().find(|item|item.id==id)

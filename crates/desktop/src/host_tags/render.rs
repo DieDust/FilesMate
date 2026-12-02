@@ -123,7 +123,8 @@ impl Browser {
             self.configurable_toolbar_command("back", "", |host, cx| host.close_tag_page(cx), cx),
             self.configurable_toolbar_command("refresh", "", |host, cx| host.retry_tags(cx), cx),
         ];
-        let navigation = self.render_query_navigation(controls, sidebar_width, Some(prefix), query, None, submit, &t);
+        let editor = self.address_field(&t, &m, cx);
+        let navigation = self.render_query_navigation(controls, sidebar_width, editor, Some(prefix), query, None, submit, &t);
         let sidebar = self.render_main_sidebar(density, width, frame, cx);
         let sidebar = workspace_host::resizable_sidebar(self, sidebar, sidebar_width, frame, cx);
         let toolbar = if self.tags.error.is_empty() { div().into_any_element() }

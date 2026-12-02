@@ -18,6 +18,7 @@ use std::{rc::Rc,sync::mpsc};
 pub const ID_BASE:u64=55000;
 const REVEAL_ID:u64=56800; const PREVIEW_ID:u64=56801;
 const COPY_UNAVAILABLE_PATH_ID:u64=56802;
+const SEARCH_MENU_ID: u64 = 56803;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
@@ -113,6 +114,18 @@ pub(crate) fn physical_point(hwnd:isize,p:Point<Pixels>,scale:f32)->Option<(i32,
 impl Browser {
     pub(crate) fn file_context_requested(&self)->bool { self.file_context.generation!=0 }
     pub(crate) fn captured_tag_files(&self) -> Vec<LocatedFile> { self.file_context.files.clone() }
+    pub(crate) fn palette_context(&self, cx: &Context<Self>) -> Option<MenuContext> {
+        let mut current = self.file_context(cx)?;
+        // The palette uses the accepted projection, rather than the popup's staged click.
+        if !self.directory_projection_current() { return None; }
+        let tab = &self.tabs[self.active];
+        let view = tab.view.as_ref()?;
+        current.binding.menu_generation = 0;
+        current.selection_pending = false;
+        current.selected_unavailable = view.selected > 0
+            && matches!(view.state, LoadState::Unknown | LoadState::Loading | LoadState::Failed(_) | LoadState::Cancelled);
+        Some(current)
+    }
     fn file_context(&self,cx:&Context<Self>)->Option<MenuContext> {
         let tab=self.tabs.get(self.active)?;
         if !matches!(tab.kind,TabKind::Directory|TabKind::Search){return None;}
@@ -1062,11 +1075,15 @@ impl Browser {
         });
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extension_status.as_ref());
+        let at = view_model.items.len().saturating_sub(1);
+        view_model.items.insert(at, Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
+        shell_lazy.insert(SEARCH_MENU_ID);
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
             view_model.items.insert(last, Item::heading(
                 fm_settings::localization::tr("context.compact.full_menu_failed")));
         }
         let mut icons=std::collections::BTreeMap::new();
+        icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
             (MenuCommand::Copy,chrome_ui::Icon::Shared(Glyph::Copy)),
@@ -1115,6 +1132,15 @@ impl Browser {
         cx.notify();
     }
     fn invoke_file_context(&mut self,id:u64,cx:&mut Context<Self>) {
+        if id == SEARCH_MENU_ID {
+            if let Some(menu) = self.file_context.menu.clone() {
+                let theme = self.theme.clone();
+                menu.update(cx, |menu, cx| menu.enable_context_filter(theme, cx));
+                self.file_context.focus_pending = true;
+                cx.notify();
+            }
+            return;
+        }
         if let Some(copy)=self.file_context.copy_only.as_ref() {
             if id==COPY_UNAVAILABLE_PATH_ID && self.copy_only_target_current(copy) {
                 // Pure presentation: copy the bound displayed path, not a

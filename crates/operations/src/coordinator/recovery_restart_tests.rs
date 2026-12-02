@@ -157,7 +157,8 @@ fn redo_proof_refused_everywhere(f:&mut Fixture,label:&str) {
     let journal=f.c.journal_path.clone();let before=fs::read(&journal).unwrap();let state=serde_json::to_vec(&f.c.durable_state().unwrap()).unwrap();
     let mut known=Vec::new();
     for action in f.c.redo.last().unwrap().inverse.iter().chain(&f.c.redo.last().unwrap().completed) {
-        let file=match action{Inverse::Remove{file,..}|Inverse::MoveBack{file,..}=>file,Inverse::Restore(s)=>&s.shell.file};
+        let file=match action{Inverse::Remove{file,..}|Inverse::MoveBack{file,..}|Inverse::MoveBackIdentity{file,..}|Inverse::RecycleIdentity{file,..}=>file,Inverse::Restore(s)=>&s.shell.file,
+            Inverse::RestoreDirect { record, .. } => &record.item};
         known.push((file.clone(),fs::read(&file.path).unwrap()));
     }
     let original_source=f.root.join("src/owned.txt");let source_before=platform::locate(&original_source).ok().map(|f|(f,fs::read(&original_source).unwrap()));

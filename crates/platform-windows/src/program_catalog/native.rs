@@ -23,6 +23,11 @@ fn known(id: &GUID) -> Result<PathBuf,String> {
     unsafe { CoTaskMemFree(Some(value.0.cast())); }
     result
 }
+
+pub(super) fn under_user_profile(path: &Path) -> bool {
+    known(&windows::Win32::UI::Shell::FOLDERID_Profile)
+        .is_ok_and(|root| path != root && path.starts_with(root))
+}
 pub(super) fn plan(cancel: &Cancel,deadline:Instant) -> Plan {
     let mut plan=Plan::default();
     for (id,source) in [(FOLDERID_Programs,Source::UserPrograms),(FOLDERID_CommonPrograms,Source::CommonPrograms)] {
@@ -33,6 +38,15 @@ pub(super) fn plan(cancel: &Cancel,deadline:Instant) -> Plan {
     }
     registry::append(&mut plan,cancel,deadline);
     plan
+}
+
+pub(super) fn start_menu_roots() -> Vec<(PathBuf, Source)> {
+    [(FOLDERID_Programs, Source::UserPrograms), (FOLDERID_CommonPrograms, Source::CommonPrograms)]
+        .into_iter().filter_map(|(id, owner)| {
+            let path = known(&id).ok()?;
+            let entry = verified(&path, &Cancel::default()).ok()?;
+            (entry.is_dir && !entry.is_link).then_some((path, owner))
+        }).collect()
 }
 
 pub(crate) fn application_shortcut_path(path: &Path) -> bool {
@@ -142,17 +156,35 @@ impl Provider for Native {
 /// Registered Start-menu entries cannot treat hidden OS scaffolding such as
 /// AppData as an intentionally hidden application folder. Keep all validation,
 /// including all reparse checks, and only scope the display visibility bit.
-pub(super) struct LauncherNative<'a>(pub &'a [(PathBuf, Source)]);
+pub(super) struct LauncherNative<'a> {
+    roots: &'a [(PathBuf, Source)],
+    startup: Vec<PathBuf>,
+}
+impl<'a> LauncherNative<'a> {
+    pub(super) fn new(roots: &'a [(PathBuf, Source)]) -> Self {
+        use windows::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_Startup};
+        let startup = [FOLDERID_Startup, FOLDERID_CommonStartup].iter()
+            .filter_map(|id| known(id).ok()).collect();
+        Self { roots, startup }
+    }
+
+    fn in_startup(&self, path: &Path) -> bool {
+        self.startup.iter().any(|root| path.starts_with(root))
+    }
+}
 impl Provider for LauncherNative<'_> {
     fn children(&self, path: &Path, remaining: usize, cancel: &Cancel) -> Result<Vec<Node>,String> {
-        Native.children(path, remaining, cancel)
+        let mut children = Native.children(path, remaining, cancel)?;
+        children.retain(|node| !self.in_startup(&node.path));
+        Ok(children)
     }
     fn candidate(&self, path: &Path, source: Source, alias: &str, cancel: &Cancel) -> Result<Candidate,String> {
         self.candidate_with_issue(path,source,alias,cancel).map(|(candidate,_)| candidate)
     }
     fn candidate_with_issue(&self, path: &Path, source: Source, alias: &str, cancel: &Cancel) -> Result<(Candidate,Option<String>),String> {
         let start_root = if matches!(source, Source::UserPrograms | Source::CommonPrograms) {
-            Some(self.0.iter().find_map(|(root,owner)| (*owner == source && path != root.as_path() && path.starts_with(root)).then_some(root.as_path()))
+            if self.in_startup(path) { return Err("Startup entry is outside the launcher application list".into()); }
+            Some(self.roots.iter().find_map(|(root,owner)| (*owner == source && path != root.as_path() && path.starts_with(root)).then_some(root.as_path()))
                 .ok_or("Program entry lies outside its registered Start root")?)
         } else { None };
         candidate_scoped(path, source, alias, cancel, start_root)
@@ -169,7 +201,7 @@ fn candidate_scoped(path: &Path, source: Source, alias: &str, cancel: &Cancel,
         if entry.is_dir || entry.is_link || !supported_extension(path) { return Err("Unsupported program entry".into()); }
         let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
         let (launch,issue)=match ext.as_str() {
-            "lnk" => match shortcut::read(&entry,cancel) {
+            "lnk" => match shortcut::read_shortcut(&entry,cancel,start_root.is_some()) {
                 Ok(launch)=>(launch,None),
                 Err(error)=>(None,Some(error)),
             },

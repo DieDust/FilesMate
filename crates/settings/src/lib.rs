@@ -62,9 +62,15 @@ pub enum Column {
     NameLength,
     ReadOnly,
     Compressed,
+    FolderName,
+    PathLength,
+    Hidden,
+    System,
+    ArchiveFlag,
+    Encrypted,
 }
 impl Column {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 20] = [
         Self::Name,
         Self::Location,
         Self::Type,
@@ -79,6 +85,12 @@ impl Column {
         Self::NameLength,
         Self::ReadOnly,
         Self::Compressed,
+        Self::FolderName,
+        Self::PathLength,
+        Self::Hidden,
+        Self::System,
+        Self::ArchiveFlag,
+        Self::Encrypted,
     ];
     pub fn sort_key(self) -> fm_contracts::SortKey {
         use fm_contracts::SortKey;
@@ -97,6 +109,12 @@ impl Column {
             Self::NameLength => SortKey::NameLength,
             Self::ReadOnly => SortKey::ReadOnly,
             Self::Compressed => SortKey::Compressed,
+            Self::FolderName => SortKey::FolderName,
+            Self::PathLength => SortKey::PathLength,
+            Self::Hidden => SortKey::Hidden,
+            Self::System => SortKey::System,
+            Self::ArchiveFlag => SortKey::ArchiveFlag,
+            Self::Encrypted => SortKey::Encrypted,
         }
     }
     pub fn id(self) -> &'static str {
@@ -121,6 +139,12 @@ impl Column {
             Self::NameLength => crate::localization::tr("名称长度"),
             Self::ReadOnly => crate::localization::tr("只读状态"),
             Self::Compressed => crate::localization::tr("NTFS 压缩"),
+            Self::FolderName => crate::localization::tr("column.folder_name"),
+            Self::PathLength => crate::localization::tr("column.path_length"),
+            Self::Hidden => crate::localization::tr("column.hidden"),
+            Self::System => crate::localization::tr("column.system"),
+            Self::ArchiveFlag => crate::localization::tr("column.archive_flag"),
+            Self::Encrypted => crate::localization::tr("column.encrypted"),
         }
     }
 }

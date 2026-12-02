@@ -22,7 +22,7 @@ pub(crate) fn control(theme:&ThemeSnapshot,kind:Kind,state:&model::State,on_acti
  let visual=div().id(("pdf-left-navigation",kind as usize)).h(px(28.)).min_w_0().flex().items_center().justify_center()
   .when(toggle,|d|d.w(px(28.)).flex_shrink_0().font_family("Segoe Fluent Icons").text_size(px(16.)))
   .when(!toggle,|d|d.flex_1().px(px(m.gap*0.75)).text_size(px(crate::chrome_ui::ChromeRoles::TOOLBAR_LABEL)))
-  .rounded(px(crate::ui_style::PdfChromeRadii::new(theme).control)).text_color(rgb(ink))
+  .rounded(px(crate::ui_style::CornerRadii::new(theme).control)).text_color(rgb(ink))
   .when(selected,|d|d.bg(rgb(selected_surface)).font_weight(FontWeight::SEMIBOLD))
   .hover(|d|d.bg(if selected { rgb(selected_surface).into() } else {
     crate::ui_style::command_hover_surface(theme,false)

@@ -132,8 +132,8 @@ impl Browser{
       57202|57203=>s.collection_start(if cmd==57202{OperationKind::Copy}else{OperationKind::Move},false,CommandOrigin::Menu,cx),
       _ if files.len()==ids.len()=>{
        let origin=if s.accessibility_dispatch{CommandOrigin::Accessibility}else{CommandOrigin::Menu};
-       let request=SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:next(),origin,session:s.tabs[s.active].session.id,command:if cmd==57101{SystemCommand::Reveal}else{SystemCommand::CopyPath},files:files.clone()};let owner=s.native_handle;
-       s.operations.update(cx,|h,cx|h.system(request,owner,cx));
+       let request=SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:next(),origin,session:s.tabs[s.active].session.id,command:if cmd==57101{SystemCommand::Reveal}else{SystemCommand::CopyPath},files:files.clone()};
+       s.submit_captured_system(request,cx);
       },
       _=>{},
      }

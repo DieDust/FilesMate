@@ -138,12 +138,13 @@ impl Browser {
         let focus=self.collection.focus.clone();
         let list_frame=frame.clone();
         let list=uniform_list("collection-list",count,cx.processor(move|s,range:std::ops::Range<usize>,_w,cx|{
+            let drag_plan = s.collection_drag_plan();
             let state=&s.collection;let revision=state.controller.persisted().revision;let epoch=state.epoch;
             let rows=range.filter_map(|index|state.controller.persisted().items.get(index)
                 .map(|item|(index,item.clone(),state.controller.selection().selected.contains(&item.id),state.visual.get(&item.id).filter(|v|v.file==item.file).cloned()))).collect::<Vec<_>>();
             rows.into_iter().map(|(index,item,selected,visual)|{
                 let id=item.id;let name=item.name();let label=if item.unavailable.is_some(){fm_settings::localization::format("{name}（失效）", &[("name", format!("{}", name))])}else{name};
-                let drag=s.collection_row_drag(id,cx);
+                let drag = item.unavailable.is_none().then(|| s.collection_row_drag(&drag_plan, id, &item.file)).flatten();
                 let t=s.theme.read(cx).clone();
                 let directory=visual.as_ref().is_some_and(|v|v.directory);
                 let size=visual.as_ref().and_then(|v|v.size).map(columns::format_size).unwrap_or_else(||"—".into());
@@ -151,10 +152,11 @@ impl Browser {
                 let row=div().id(("collection-reference",id)).h(px(row_height)).w_full().min_w_0()
                     .px(px(8.*(t.font_size/13.).max(1.)))
                     .flex().items_center().gap(px(t.gap)).overflow_hidden()
-                    .when(selected,|d|d.rounded(px(ui_style::CornerRadii::new(&t).row)).border_1().border_color(rgba((t.accent<<8)|0x66)))
-                    .when(!selected && index+1<count,|d|d.border_b_1().border_color(rgb(t.border)))
-                    .bg(if selected {ui_style::surface(&t,t.selected)} else {transparent_black()})
-                    .hover(|d|d.bg(ui_style::surface(&t,if selected {t.selected}else{t.hover})))
+                    .rounded(px(views::presentation::file_row_radius(&t, row_height)))
+                    .border_1().border_color(if selected {ui_style::role_surface(&t,ui_style::SurfaceRole::FileHoverBorder)} else {transparent_black()})
+                    .bg(if selected {ui_style::role_surface(&t,ui_style::SurfaceRole::FileSelected)}
+                        else if index % 2 == 1 {ui_style::role_surface(&t,ui_style::SurfaceRole::FileStripe)} else {transparent_black()})
+                    .hover(|d|d.bg(views::presentation::file_row_hover(&t, selected)))
                     .child(ui_icons::file_icon(&item.name(),directory,22.*(t.font_size/13.).max(1.)))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
                         .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(if item.unavailable.is_some(){t.muted}else{t.text})).child(label.clone()))
@@ -211,7 +213,7 @@ impl Browser {
                 w.focus(&s.collection.focus);cx.notify();cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(move|s,e:&MouseMoveEvent,_,cx|{
-                if e.pressed_button!=Some(MouseButton::Left){return;}
+                if e.pressed_button!=Some(MouseButton::Left) || s.collection.gesture.is_none() {return;}
                 let order=s.collection.order();let Some(bounds)=s.collection.bounds else{return;};
                 let offset=s.collection.scroll.0.borrow().base_handle.offset();
                 let current=point(e.position.x-bounds.left(),e.position.y-bounds.top()-offset.y);

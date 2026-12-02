@@ -2,6 +2,21 @@
 use crate::ui_catalog::{CommandId, Glyph};
 use crate::*;
 
+/// First suffix index that fits together with the root and an overflow control.
+fn breadcrumb_suffix(widths: &[f32], gap: f32, overflow: f32, available: f32) -> usize {
+    if widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32 <= available {
+        return 0;
+    }
+    let mut used = widths.first().copied().unwrap_or(0.) + overflow + gap;
+    let mut start = widths.len().saturating_sub(1);
+    if let Some(last) = widths.last() { used += last + gap; }
+    while start > 1 && used + widths[start - 1] + gap <= available {
+        start -= 1;
+        used += widths[start] + gap;
+    }
+    start
+}
+
 // Original TabView SizeToContent: measured header, 120..240 DIP, 12/4 padding.
 pub(super) fn tab_width(label: &str, theme: &ThemeSnapshot, window: &Window) -> f32 {
     let text: SharedString = label.to_owned().into();
@@ -14,6 +29,20 @@ pub(super) fn tab_width(label: &str, theme: &ThemeSnapshot, window: &Window) -> 
 }
 
 impl Browser {
+    pub(super) fn scroll_tab_strip(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let scroll = &self.approved_chrome.tab_strip_scroll;
+        let span = (scroll.bounds().size.width * 0.75).max(px(96.));
+        let offset = scroll.offset();
+        let next = (offset.x + if forward { -span } else { span })
+            .clamp(-scroll.max_offset().width, px(0.));
+        if next != offset.x {
+            self.approved_chrome.tab_strip_scroll_epoch =
+                self.approved_chrome.tab_strip_scroll_epoch.wrapping_add(1);
+            scroll.set_offset(point(next, offset.y));
+            cx.notify();
+        }
+    }
+
     pub(super) fn window_control(
         &mut self,
         area: WindowControlArea,
@@ -207,14 +236,27 @@ impl Browser {
                 };
                 crumbs.push((label, current.clone()));
             }
+            let gap = t.gap * 0.5;
+            let overflow = metrics.control_height;
+            let available = self.approved_chrome.breadcrumb_width
+                .unwrap_or_else(|| workspace_host::pane_chrome_width(self, w) * 0.55);
+            let widths: Vec<_> = crumbs.iter().map(|(label, _)| {
+                let label: SharedString = label.clone().into();
+                let run = TextRun { len: label.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
+                    background_color: None, underline: None, strikethrough: None };
+                let natural = f32::from(w.text_system().shape_line(label, px(font_size), &[run], None).width);
+                (natural.ceil() + t.gap + 2.).min(210.) + 14.
+            }).collect();
+            let suffix = breadcrumb_suffix(&widths, gap, overflow, available);
+            let single = suffix > 0 && widths.first().is_some_and(|root| root + overflow + 2. * gap + 46. > available);
             let total = crumbs.len();
-            let compact = workspace_host::pane_chrome_width(self,w) < 780.;
+            let open_label = fm_settings::localization::tr("breadcrumb.hidden");
             div()
                 .w_full()
                 .flex_1()
                 .flex()
                 .items_center()
-                .gap(px(t.gap * 0.5))
+                .gap(px(gap))
                 .min_w_0()
                 .overflow_hidden()
                 .children(
@@ -222,23 +264,17 @@ impl Browser {
                         .into_iter()
                         .enumerate()
                         .filter(|(index, _)| {
-                            if compact {
+                            if single {
                                 *index + 1 == total
                             } else {
-                                total <= 4 || *index == 0 || *index >= total - 3
+                                *index == 0 || *index >= suffix
                             }
                         })
                         .map(|(index, (label, target))| {
-                            let text: SharedString = label.clone().into();
-                            let run = TextRun { len: text.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
-                                background_color: None, underline: None, strikethrough: None };
-                            let natural = f32::from(w.text_system().shape_line(text, px(font_size), &[run], None).width);
-                            let crumb_width = (natural.ceil() + t.gap + 2.).min(210.);
                             let arrow_slot = 14.;
-                            // A compact pane shows only the current crumb. Its arrow
-                            // lists the parent's children so peer navigation remains available.
-                            let dropdown_parent = if compact { target.parent().unwrap_or(&target).to_path_buf() } else { target.clone() };
-                            let dropdown_label = if compact { crate::known_folder_labels::caption(&dropdown_parent) } else { label.clone() };
+                            let crumb_width = widths[index] - arrow_slot;
+                            let dropdown_parent = if single { target.parent().unwrap_or(&target).to_path_buf() } else { target.clone() };
+                            let dropdown_label = if single { crate::known_folder_labels::caption(&dropdown_parent) } else { label.clone() };
                             let dropdown = self.render_breadcrumb_dropdown(index, dropdown_parent, &dropdown_label, &metrics, frame, cx);
                             let run: semantic::Command = std::rc::Rc::new({
                                 let target = target.clone();
@@ -273,21 +309,40 @@ impl Browser {
                                 frame,
                             )
                             .into_any_element();
-                            div()
+                            let crumb = div()
                                 .flex()
                                 .items_center()
                                 .w(px(crumb_width + arrow_slot))
                                 .flex_shrink()
-                                .min_w(px(if natural < 80. { crumb_width + arrow_slot } else { arrow_slot + 12. }))
+                                .min_w(px((crumb_width + arrow_slot).min(46.)))
                                 .max_w(px(crumb_width + arrow_slot))
                                 .overflow_hidden()
                                 .child(crumb)
-                                .child(dropdown)
+                                .child(dropdown);
+                            div().flex().items_center().min_w_0().flex_shrink()
+                                .when(suffix > 1 && !single && index == suffix, |d| {
+                                    let hint_theme = t.clone();
+                                    d.gap(px(gap)).child(div().id("breadcrumb-overflow")
+                                        .w(px(overflow)).h(px(metrics.input_height - 4.)).flex_none()
+                                        .flex().items_center().justify_center().cursor_pointer()
+                                        .rounded(px(metrics.control_radius))
+                                        .hover(|d|d.bg(ui_style::command_hover_surface(&t, false)))
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.focus_address(w, cx); cx.stop_propagation();
+                                        }))
+                                        .tooltip(move |_,cx| cx.new(|_| ui_style::Hint {
+                                            text: open_label.to_owned(), theme: hint_theme.clone(),
+                                        }).into())
+                                        .child("…"))
+                                })
+                                .child(crumb)
                                 .into_any_element()
                         }),
                 )
                 .into_any_element()
         };
+        let weak = cx.weak_entity();
+        let measured_width = self.approved_chrome.breadcrumb_width;
         let path = semantic::element(
             self.address_field(&t, &metrics, cx)
                 .id("path-surface").relative()
@@ -301,6 +356,19 @@ impl Browser {
                     }
                 }))
                 .child(content)
+                .child(canvas(move |bounds, _, cx| {
+                    let width = (f32::from(bounds.size.width) - 2. * t.gap - 4.).max(0.);
+                    if measured_width.is_some_and(|old| (old - width).abs() <= 0.5) { return; }
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |s, cx| {
+                            if s.approved_chrome.breadcrumb_width.is_none_or(|old| (old - width).abs() > 0.5) {
+                                s.approved_chrome.breadcrumb_width = Some(width);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }, |_, _, _, _| {}).absolute().top(px(0.)).left(px(0.)).size_full())
                 .when_some(error, |d,message| d.child(deferred(
                     div().absolute().top(px(metrics.input_height+3.)).left(px(0.)).w_full()
                         .p(px(8.)).rounded(px(metrics.card_radius)).border_1().border_color(rgb(t.accent))

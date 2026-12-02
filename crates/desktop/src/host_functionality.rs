@@ -404,7 +404,7 @@ impl Browser {
         let chrome=crate::chrome_ui::metrics(&t);
         let mut available=(width-sidebar_width-2.*chrome.gap-68.).max(0.);
         let prefs = &self.preferences.read(cx).prefs;
-        let pins = prefs.navigation.references(bookmarks::Surface::Bar).to_vec();
+        let pins: std::rc::Rc<[fm_settings::Pin]> = prefs.navigation.references(bookmarks::Surface::Bar).into();
         let folders = crate::settings_tab::bookmarks::Folders::read(prefs);
         let mut has_bar_items = !pins.is_empty() || !folders.names.is_empty();
         let mut clipped = false;
@@ -628,7 +628,7 @@ impl Browser {
     pub(crate) fn bookmark_row_behavior(&self, cx: &Context<Self>) -> crate::chrome_ui::menu::RowBehavior {
         use std::{cell::Cell, rc::Rc};
         let prefs = &self.preferences.read(cx).prefs;
-        let bookmarks = prefs.navigation.references(bookmarks::Surface::Bar).to_vec();
+        let bookmarks: Rc<[fm_settings::Pin]> = prefs.navigation.references(bookmarks::Surface::Bar).into();
         let folders = crate::settings_tab::bookmarks::Folders::read(prefs);
         let owner = cx.weak_entity();
         let source = cx.entity_id();

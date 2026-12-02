@@ -854,12 +854,11 @@ pub(crate) fn transport_button_edge(theme: &ThemeSnapshot) -> f32 {
 fn seek_icon(forward: bool, ink: u32) -> impl IntoElement {
     canvas(|_, _, _| (), move |bounds, _, window, _| {
         let x = |value: f32| if forward { value } else { 16. - value };
-        let mut path = PathBuilder::fill();
-        for start in [1., 8.] {
-            path.move_to(bounds.origin + point(px(x(start)), px(3.)));
-            path.line_to(bounds.origin + point(px(x(start + 7.)), px(8.)));
-            path.line_to(bounds.origin + point(px(x(start)), px(13.)));
-            path.close();
+        let mut path = PathBuilder::stroke(px(1.7));
+        for start in [2., 8.] {
+            path.move_to(bounds.origin + point(px(x(start)), px(3.5)));
+            path.line_to(bounds.origin + point(px(x(start + 5.)), px(8.)));
+            path.line_to(bounds.origin + point(px(x(start)), px(12.5)));
         }
         if let Ok(path) = path.build() {
             window.paint_path(path, rgb(ink));

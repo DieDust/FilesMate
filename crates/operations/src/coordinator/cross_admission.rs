@@ -41,7 +41,7 @@ fn prove_same_volume(tx:&Transaction)->Result<(),&'static str> {
     for (pending,actions) in [(true,&tx.inverse),(false,&tx.completed)] {
         for action in actions {
             match action {
-                Inverse::MoveBack{file,original,parent:p,..}=>{
+                Inverse::MoveBack{file,original,parent:p,..}|Inverse::MoveBackIdentity{file,original,parent:p}=>{
                     observe(file.id)?;observe(p.id)?;parent(p)?;
                     if !file.path.is_absolute()||!original.is_absolute()||original.parent().is_none_or(|v|path_key(v)!=path_key(&p.path)) {
                         return Err("rename destination does not bind to its parent receipt");
@@ -63,6 +63,7 @@ fn prove_same_volume(tx:&Transaction)->Result<(),&'static str> {
                         return Err("unbound recycled conflict receipt");
                     }
                 }
+                Inverse::RestoreDirect { .. } | Inverse::RecycleIdentity { .. } => return Err("standalone recycle receipt cannot authorize a MOVE"),
             }
         }
     }
@@ -90,7 +91,8 @@ fn prove_same_volume(tx:&Transaction)->Result<(),&'static str> {
             let (file,path,p)=match action {
                 Inverse::Remove{file,..}=>(file,file.path.as_path(),None),
                 Inverse::Restore(s)=>(&s.shell.file,s.original.as_path(),Some(&s.parent)),
-                Inverse::MoveBack{..}=>continue,
+                Inverse::MoveBack{..}|Inverse::MoveBackIdentity{..}=>continue,
+                Inverse::RestoreDirect { .. } | Inverse::RecycleIdentity { .. } => return Err("standalone recycle receipt cannot authorize a MOVE"),
             };
             let key=path_key(path);
             let Some(rename)=destinations.get(&key) else{return Err("artifact is not a bound rename conflict backup");};

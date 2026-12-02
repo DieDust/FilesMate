@@ -174,6 +174,8 @@ fn manifest_keeps_full_content_identity_and_change_rejection_with_reused_storage
     let root = retained_fixture();
     fs::write(root.join("long.bin"), vec![0x5a; CHUNK * 2 + 17]).unwrap();
     fs::write(root.join("short.txt"), b"abc").unwrap();
+    fs::OpenOptions::new().write(true).open(root.join("short.txt")).unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_700)).unwrap();
     fs::write(root.join("zero.txt"), b"").unwrap();
     fs::create_dir(root.join("empty")).unwrap();
     let source = platform::locate(&root).unwrap();
@@ -185,7 +187,11 @@ fn manifest_keeps_full_content_identity_and_change_rejection_with_reused_storage
         ("zero.txt", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
     ] {
         let stamp = initial.iter().find(|s| s.relative.path == Path::new(name)).unwrap();
-        assert_eq!(stamp.file.id, platform::locate(&root.join(name)).unwrap().id);
+        let path = root.join(name);
+        assert_eq!(stamp.file.id, platform::locate(&path).unwrap().id);
+        let legacy_modified = fs::symlink_metadata(&path).unwrap().modified().unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        assert_eq!(stamp.modified, legacy_modified);
         assert_eq!(hex(stamp.digest), expected);
     }
     assert!(same_tree(&initial, &manifest(&source, &Cancel::default()).unwrap(), true));

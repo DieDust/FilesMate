@@ -31,6 +31,13 @@ impl SavedSearch {
         self.query.validate_stored()?;
         self.validate_context()
     }
+    pub fn validate_listing_filter(&self) -> Result<(), String> {
+        if self.scope_id != "directory" || !self.directory.is_empty() {
+            return Err("筛选范围与当前列表不匹配".into());
+        }
+        self.query.compile()?;
+        self.validate_category()
+    }
     fn validate_context(&self) -> Result<(), String> {
         if !["directory", "subtree", "global"].contains(&self.scope_id.as_str()) {
             return Err("搜索范围必须显式为当前目录、子树或全局".into());
@@ -41,6 +48,9 @@ impl SavedSearch {
         if self.directory.is_empty() && self.scope_id != "global" {
             return Err("当前目录和子树搜索需要明确目录".into());
         }
+        self.validate_category()
+    }
+    fn validate_category(&self) -> Result<(), String> {
         if self.category_id.is_empty()
             || self.category_id.len() > 64
             || !self

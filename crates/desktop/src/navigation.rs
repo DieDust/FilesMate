@@ -68,7 +68,7 @@ pub(crate) struct PinDrag {
     pub source:EntityId,
     pub surface: fm_settings::bookmarks::Surface,
     pub id: u64,
-    pub original: Vec<fm_settings::Pin>,
+    pub original: std::rc::Rc<[fm_settings::Pin]>,
     pub label: String,
     pub directory: Option<bool>,
     pub theme: Entity<ThemeSnapshot>,
@@ -218,13 +218,10 @@ fn reusable_pin_projection(current:bool,state:Option<&LoadState>,recursive:bool,
     }
 }
 impl Browser {
-    /// Only a fresh system Open result for an actual pin may reuse a live, unfiltered directory.
-    /// Explicit new-tab/new-window requests take their original paths.
-    pub(super) fn reuse_verified_pin(&mut self,index:usize,file:&fm_contracts::LocatedFile,cx:&mut Context<Self>)->bool {
+    /// Reuse the verified, unfiltered destination for an ordinary folder open.
+    pub(super) fn reuse_open_directory(&mut self,index:usize,file:&LocatedFile,dest:fm_settings::workspace_policy::OpenTarget,cx:&mut Context<Self>)->bool {
         use fm_settings::workspace_policy::OpenTarget;
         let p=&self.preferences.read(cx).prefs;
-        if !p.navigation.pins.iter().any(|pin|pin.directory==*file){ return false; }
-        let dest=p.workspace.navigation.open_destination(None,self.tabs[index].kind==TabKind::Directory);
         let plain=crate::folder_view_memory::options(p,Some(file.path.as_path()));
         let ready=|t:&crate::Tab|t.kind==TabKind::Directory&&!t.sleeping&&!t.unavailable&&!t.relocating
             &&t.pending_navigation.is_none()&&t.pending_tab_admission.is_none()&&t.navigation_frame.is_none()
@@ -266,6 +263,7 @@ impl Browser {
             && crate::navigation_shortcuts::return_selects_child(&file.path,target,forward)).cloned()
     }
     pub(super) fn restore_input_child(&mut self,index:usize,child:Option<LocatedFile>){
+        if child.is_some() && index == self.active { self.restore_list_focus = true; }
         self.restore_returned_child(index,child.clone());
         self.tabs[index].sibling_reveal=self.tabs[index].directory_ticket.zip(child);
     }
@@ -875,6 +873,7 @@ impl Browser {
         self.open_reference(fm_settings::bookmarks::Surface::Sidebar,id,cx);
     }
     pub(super) fn open_reference(&mut self, surface: fm_settings::bookmarks::Surface, id:u64, cx:&mut Context<Self>) {
+        if self.session_closing.is_some() { return; }
         let Some(pin) = self
             .preferences
             .read(cx)
@@ -898,6 +897,11 @@ impl Browser {
         {
             if kind == TabKind::Recycle { self.open_address_directory(path, None, cx); }
             else { self.navigate(path, cx); }
+            return;
+        }
+        if pin.unavailable.is_none() && self.reference_directory_kind(&pin, cx) == Some(true) {
+            let target = manager.then_some(fm_settings::workspace_policy::OpenTarget::NewTab);
+            self.route_verified_directory(self.active, pin.directory, target, cx);
             return;
         }
         let request = SystemRequest {
@@ -970,8 +974,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
-        let pins = self.preferences.read(cx).prefs.navigation.pins.clone();
-
         let density=if compact {crate::chrome_ui::Density::Rail} else {crate::chrome_ui::Density::Full};
         let enabled = self.preferences.read(cx).sidebar_writable() && !self.functionality.pin_picker;
         let label = fm_settings::localization::tr("添加固定文件夹");
@@ -996,30 +998,32 @@ impl Browser {
             .child(self.sidebar_group_heading(fm_settings::sidebar::Group::Pins,fm_settings::localization::tr("已固定"),crate::ui_catalog::Glyph::Pin.into(),
                 Some(add.into_any_element()),density,frame,cx));
         if self.sidebar_collapsed(fm_settings::sidebar::Group::Pins,cx) {return list.into_any_element();}
+        let pins: std::rc::Rc<[Pin]> = self.preferences.read(cx).prefs.navigation.pins.as_slice().into();
         let order=pins.iter().map(|pin|pin.id).collect::<Vec<_>>();
-        for pin in pins {
+        let active_path = self.is_primary.then(|| fm_contracts::path_key(&self.tabs[self.active].session.directory));
+        for pin in pins.iter() {
             let id = pin.id;
             let node = 6000 + id;
             let focus = self.semantic_focus(node, cx);
-            let selected = if self.is_primary { self.tabs.get(self.active).is_some_and(|tab|
-                fm_contracts::path_key(&tab.session.directory) == fm_contracts::path_key(&pin.directory.path)) }
-                else { self.selected_pin == Some(id) };
+            let selected = active_path.as_ref().map_or(self.selected_pin == Some(id), |path|
+                *path == fm_contracts::path_key(&pin.directory.path));
+            let caption = crate::known_folder_labels::pin_caption(pin);
             let label = if pin.unavailable.is_some() {
-                fm_settings::localization::format("{} · 不可用", &[("0", crate::known_folder_labels::pin_caption(&pin).to_owned())])
+                fm_settings::localization::format("{} · 不可用", &[("0", caption.to_owned())])
             } else {
-                crate::known_folder_labels::pin_caption(&pin).to_owned()
+                caption.to_owned()
             };
             let drag = PinDrag {
                 source:cx.entity_id(),
                 surface: fm_settings::bookmarks::Surface::Sidebar,
-                id, original: self.preferences.read(cx).prefs.navigation.pins.clone(),
-                label: crate::known_folder_labels::pin_caption(&pin).to_owned(),
-                directory: self.reference_directory_kind(&pin, cx),
+                id, original: pins.clone(),
+                label: caption.to_owned(),
+                directory: self.reference_directory_kind(pin, cx),
                 theme: self.theme.clone(),
             };
             let row = semantic::element(
                 crate::sidebar::presentation::item_body(("pinned",id),label.clone(),
-                    self.reference_icon(&pin,cx),
+                    self.reference_icon(pin,cx),
                     if compact {crate::chrome_ui::Density::Rail} else {crate::chrome_ui::Density::Full},&t)
                     // The outer complete row owns the only hover fill, including sibling actions.
                     .track_focus(&focus)
@@ -1112,6 +1116,47 @@ impl Browser {
 }
 
 impl Browser {
+    pub(crate) fn locate_captured_file(&mut self, file: LocatedFile, cx: &mut Context<Self>) {
+        if !self.is_primary {
+            self.locate_quick_file(file, cx);
+            return;
+        }
+        if self.session_closing.is_some() { return; }
+        let tab = &self.tabs[self.active];
+        let (session, ticket) = (tab.session.id, tab.directory_ticket);
+        let request = next();
+        self.operations.update(cx, |hub, _| hub.navigation_intents.begin(session, request));
+        let probe = cx.background_executor().spawn(async move { fm_application::input_path::resolve_reveal(&file) });
+        cx.spawn(async move |host, cx| {
+            let result = probe.await;
+            let _ = host.update(cx, |s, cx| {
+                let tab = &s.tabs[s.active];
+                if s.session_closing.is_some() || tab.session.id != session || tab.directory_ticket != ticket
+                    || !s.operations.read(cx).navigation_intents.current(session, request) { return; }
+                s.operations.update(cx, |hub, _| hub.navigation_intents.submitted(session, request));
+                match result {
+                    Ok(target) => {
+                        s.show_history = false;
+                        s.close_chrome_menu();
+                        s.navigate_input_target(s.active, target, cx);
+                    }
+                    Err(error) => s.operation_error(error, cx),
+                }
+            });
+        }).detach();
+    }
+
+    pub(crate) fn submit_captured_system(&mut self, request: SystemRequest, cx: &mut Context<Self>) {
+        if request.command != SystemCommand::Reveal {
+            self.operations.update(cx, |hub, cx| hub.system(request, self.native_handle, cx));
+            return;
+        }
+        if let Err(error) = request.validate() {
+            self.operation_error(error, cx);
+            return;
+        }
+        if let Some(file) = request.files.into_iter().next() { self.locate_captured_file(file, cx); }
+    }
     pub(super) fn open_address_directory(
         &mut self, path: PathBuf, expected: Option<FileId>, cx: &mut Context<Self>,
     ) -> Option<usize> {
@@ -1128,6 +1173,17 @@ impl Browser {
     pub(crate) fn navigate_input_target(&mut self,index:usize,target:fm_application::input_path::Target,cx:&mut Context<Self>){
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx)&&self.experimental_attach_input(index,&target){return;}
+        let tab = &self.tabs[index];
+        if target.selected.is_some() && tab.kind == TabKind::Directory
+            && tab.session.directory == target.directory.path && tab.directory_ticket.is_some()
+            && !tab.sleeping && !tab.unavailable && !tab.relocating
+            && (tab.root_file.as_ref() == Some(&target.directory) || tab.navigation_expected == Some(target.directory.id))
+            && tab.options.query.is_none() && tab.options.search.is_none() && tab.options.filter.is_empty()
+        {
+            self.restore_input_child(index, target.selected);
+            cx.notify();
+            return;
+        }
         let fm_application::input_path::Target{directory,selected}=target;
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx)&&self.tabs[index].kind==TabKind::Directory{

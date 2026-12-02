@@ -91,15 +91,15 @@ impl PreparedQuery {
             && self.snapshot.include_executables
     }
 }
-/// Each result keeps the selected column sort within its configured type.
+/// A type order is applied only when the user configured one for all global results.
 pub(crate) fn result_ranking(prefs: &SearchPreferences, global: bool, all: bool) -> fm_contracts::SearchRanking {
     let mut ranking = prefs.ranking.clone();
-    if global && all {
+    if !global || !all {
+        ranking.type_priority.clear();
+    } else if !ranking.type_priority.is_empty() {
         for (_, kind) in crate::search_order_bridge::FILE_TYPES {
             if !ranking.type_priority.contains(&kind) { ranking.type_priority.push(kind); }
         }
-    } else {
-        ranking.type_priority.clear();
     }
     ranking
 }
@@ -109,6 +109,8 @@ pub(crate) fn result_ranking(prefs: &SearchPreferences, global: bool, all: bool)
 fn global_all_applies_saved_type_order_independently_of_scope_categories() {
     use fm_contracts::SearchResultType as Type;
     let mut prefs = SearchPreferences::default();
+    let default = result_ranking(&prefs, true, true);
+    assert!(default.smart_enabled && default.type_priority.is_empty());
     prefs.ranking.type_priority = vec![Type::Folder, Type::Document];
     assert_eq!(&result_ranking(&prefs, true, true).type_priority[..2], &[Type::Folder, Type::Document]);
     assert_eq!(result_ranking(&prefs, true, true).type_priority.len(), 7);

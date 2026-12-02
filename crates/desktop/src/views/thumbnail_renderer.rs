@@ -80,7 +80,7 @@ impl Element for ThumbnailIcon {
         cx: &mut App,
     ) -> AnyElement {
         if self.row.available && let Some(original)=ui_icons::embedded_entry_icon(&self.row.entry,self.edge) {
-            let mut inner=div().size(px(self.edge)).flex_shrink_0().child(original).into_any_element();
+            let mut inner=ui_icons::system::visible_icon(original, self.edge).into_any_element();
             inner.prepaint_as_root(bounds.origin,bounds.size.map(AvailableSpace::Definite),w,cx);
             return inner;
         }
@@ -90,6 +90,7 @@ impl Element for ThumbnailIcon {
             self.index,
             &self.row,
             self.edge,
+            w.scale_factor(),
             cx,
         );
         // No directory IO or decoding here. A bound snapshot is the only
@@ -337,6 +338,11 @@ fn c_folder_icon(
     let neutral = || tile().child(ui_icons::bundled_file_icon("",true,edge));
     let open_shell = || tile().child(face("deep-rear","filesmate/cover-c-deep-rear.svg"));
     let front = || face("front","filesmate/cover-c-front.svg");
+    let child_folder = |side: f32| {
+        let name = ui_icons::cover_c_quality_assets::resource("child", side, scale)
+            .unwrap_or_else(|| "filesmate/cover-c-child-folder.svg".to_owned());
+        img(name).size(px(side))
+    };
     if occupancy == FolderOccupancy::Empty {
         return open_shell().child(face("closed","filesmate/cover-c-closed.svg"));
     }
@@ -356,9 +362,11 @@ fn c_folder_icon(
         let inserts = cover_file_inserts(&snapshot.file_types, unusable, 3-count);
         if count + inserts.len() == 0 { return open_shell().child(front()); }
         if count == 0 && inserts.len() == 1 && inserts[0].0 {
+            // Enlarge the same insert used for mixed contents, keeping its
+            // lower edge inside the shared pocket.
+            let unit = edge / 64.;
             return open_shell()
-                .child(ui_icons::bundled_file_icon("", true, edge * 0.64).absolute()
-                    .left(px(edge * 0.27)).top(px(edge * 0.24)))
+                .child(child_folder(46. * unit).absolute().left(px(11. * unit)).top(px(9. * unit)))
                 .child(front());
         }
         if edge < 48. {
@@ -432,7 +440,7 @@ fn c_folder_icon(
                     body=body.child(holder.overflow_hidden().child(img(poster.raw.clone())
                         .w(px(side)).h(px(height)).object_fit(ObjectFit::Contain)));
                 } else if is_dir {
-                    body=body.child(holder.child(ui_icons::bundled_file_icon("", true, side)));
+                    body=body.child(holder.child(child_folder(side)));
                 } else {
                     body=body.child(holder.child(ui_icons::pocket_file_icon(suffix,side,height,spec.tilt())));
                 }

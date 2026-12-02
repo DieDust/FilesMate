@@ -17,6 +17,7 @@ fn order_clause_inner(sort: SortKey, descending: bool, grouping: EntryGrouping, 
         EntryGrouping::Mixed => "",
         EntryGrouping::FilesFirst => "dir ASC,",
     };
+    let attribute;
     let column = match sort {
         SortKey::Name => "key COLLATE FM_NATURAL",
         SortKey::Size => "CASE WHEN size>=0 THEN size END",
@@ -34,8 +35,14 @@ fn order_clause_inner(sort: SortKey, descending: bool, grouping: EntryGrouping, 
         SortKey::Location => "fm_sort_parent(path) COLLATE FM_NATURAL",
         SortKey::FullPath => "fm_sort_path(path) COLLATE FM_NATURAL",
         SortKey::NameLength => "length(name)",
-        SortKey::ReadOnly => "CASE WHEN coalesce(json_extract(details,'$.verification'),'HandleVerified') IN ('HandleVerified','DirectorySnapshot') THEN (json_extract(details,'$.attributes') & 1) END",
-        SortKey::Compressed => "CASE WHEN coalesce(json_extract(details,'$.verification'),'HandleVerified') IN ('HandleVerified','DirectorySnapshot') THEN (json_extract(details,'$.attributes') & 2048) END",
+        SortKey::FolderName => "fm_sort_folder_name(path) COLLATE FM_NATURAL",
+        SortKey::PathLength => "fm_sort_path_length(path)",
+        SortKey::ReadOnly | SortKey::Compressed | SortKey::Hidden | SortKey::System
+        | SortKey::ArchiveFlag | SortKey::Encrypted => {
+            let mask = sort.attribute_mask().unwrap_or_default();
+            attribute = format!("CASE WHEN coalesce(json_extract(details,'$.verification'),'HandleVerified') IN ('HandleVerified','DirectorySnapshot') THEN (json_extract(details,'$.attributes') & {mask}) END");
+            &attribute
+        }
         // A successfully opened, empty catalog means known untagged, not unknown.
         SortKey::Tags => {
             "coalesce((SELECT sort_key FROM fm_tag_sort WHERE file_key=fm_tag_key(volume,object)),'') COLLATE FM_TAGS"
@@ -53,7 +60,7 @@ fn order_clause_inner(sort: SortKey, descending: bool, grouping: EntryGrouping, 
         format!(
             "CASE WHEN NOT {display_basis} OR ({column}) IS NULL THEN 1 ELSE 0 END,"
         )
-    } else if matches!(sort, SortKey::Location | SortKey::FullPath | SortKey::ReadOnly | SortKey::Compressed) {
+    } else if matches!(sort, SortKey::Location | SortKey::FullPath | SortKey::FolderName) || sort.attribute_mask().is_some() {
         format!("CASE WHEN ({column}) IS NULL THEN 1 ELSE 0 END,")
     } else {
         String::new()

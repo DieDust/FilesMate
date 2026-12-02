@@ -16,6 +16,11 @@ fn reciprocal(action:&Inverse,receipt:&ItemReceipt,operation:u64,state:&DurableS
             Ok(Inverse::MoveBack{file:destination.clone(),stamp:relocate_manifest(stamp,destination),
                 original:source.path.clone(),parent:platform::locate(source.path.parent().ok_or_else(denied)?)?})
         },
+        Inverse::MoveBackIdentity{original,..}=>{
+            if destination.path!=*original||!receipt.source_removed{return Err(denied());}
+            Ok(Inverse::MoveBackIdentity{file:destination.clone(),original:source.path.clone(),
+                parent:platform::locate(source.path.parent().ok_or_else(denied)?)?})
+        },
         Inverse::Restore(saved)=>{
             if destination.path!=saved.original||!receipt.source_removed{return Err(denied());}
             // Bind the actual Restore observation/publication, not only the final path.
@@ -24,6 +29,16 @@ fn reciprocal(action:&Inverse,receipt:&ItemReceipt,operation:u64,state:&DurableS
                 &&e.expected==*stamp) {return Err(denied());}
             Ok(Inverse::Remove{file:destination.clone(),stamp:relocate_manifest(stamp,destination)})
         },
+        Inverse::RestoreDirect { record, parent } => {
+            if destination != &record.source || !receipt.source_removed || !state.shell_recovery.iter().any(|e|
+                e.view.operation == Some(operation) && e.view.kind == "direct_restore"
+                && e.view.source == *source && e.view.resolved.as_ref() == Some(destination)
+                && e.direct.as_ref() == Some(record)) {
+                return Err(denied());
+            }
+            Ok(Inverse::RecycleIdentity { file: destination.clone(), parent: parent.clone() })
+        }
+        Inverse::RecycleIdentity { .. } => Err(denied()),
         Inverse::Remove{..}=>{
             if receipt.source_removed{return Err(denied());}
             let e=state.shell_recovery.iter().find(|e|e.view.operation==Some(operation)&&e.view.kind=="recycle"

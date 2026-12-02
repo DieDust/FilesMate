@@ -89,7 +89,7 @@ fn lazy_path_targets_native_lifecycle() {
     let hwnd=HiddenWindow::new();let devices=DirectXDevices::new().unwrap();
     let mut reports=Vec::new();
     for legacy in [false,true] {
-        let mut renderer=DirectXRenderer::new(hwnd.hwnd,&devices,legacy).unwrap();
+        let mut renderer=DirectXRenderer::new(hwnd.hwnd,&devices,legacy,false).unwrap();
         assert!(renderer.resources.as_ref().unwrap().path_targets.is_none());
         for scale in [1.,1.75,2.,1.] {
             renderer.resize(size(DevicePixels((96.*scale) as i32),DevicePixels((80.*scale) as i32))).unwrap();

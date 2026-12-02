@@ -101,6 +101,7 @@ pub(crate) fn install_once(browser: &mut Browser, cx: &mut Context<Browser>) {
     };
     let sink_actor = actor.clone();
     let sink: thumbnails::DemandSink = Rc::new(move |demand, cx| {
+        let limits = crate::shared_preferences::entity(cx).read(cx).prefs.view.thumbnails;
         let cancel: Vec<_> = demand.cancel.into_iter().map(encode).collect();
         let start = demand
             .start
@@ -109,6 +110,7 @@ pub(crate) fn install_once(browser: &mut Browser, cx: &mut Context<Browser>) {
                 token: encode(r.token),
                 entry: r.entry,
                 cancel: r.cancel,
+                limits,
             })
             .collect();
         for token in sink_actor.submit(start, &cancel) {

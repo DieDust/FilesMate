@@ -3,27 +3,16 @@ use super::*;
 #[path = "presentation.rs"]
 mod presentation;
 
+pub(super) fn deleted_unix_ms(value: Option<u64>) -> Option<u64> {
+    presentation::deleted_unix_ms(value)
+}
+
 pub(super) fn row_height(t: &ThemeSnapshot) -> f32 {
     views::presentation::main_details_theme(t).row_height
 }
 pub(super) fn deleted_label(value: Option<u64>) -> String {
-    presentation::deleted_unix_ms(value).map(columns::format_local_timestamp)
-        .unwrap_or_else(|| fm_settings::localization::tr("未提供").into())
+    deleted_unix_ms(value).map(columns::local_date::format_seconds).unwrap_or_else(|| "—".into())
 }
-
-fn table_layout(viewport: f32, t: &ThemeSnapshot, view: &fm_settings::view_preferences::ViewPreferences, shown: &[bool; 5]) -> columns::Layout {
-    use fm_settings::Column;
-    let left = t.gap * 1.5;
-    let right = t.gap * 2.;
-    let widths = presentation::widths(viewport, t.font_size.max(t.details_font_size), left + right);
-    let mut layout = columns::Layout {cells: [Column::Name, Column::Type, Column::Size, Column::Modified, Column::Location]
-        .into_iter().zip(widths).enumerate().filter(|(index, _)| shown[*index]).map(|(_, (column, width))| (column, view.column_widths.iter().find(|saved| saved.column == column).map_or(width, |saved| saved.width))).collect(),
-        content_width: 0.,
-        gap: 0., left, right};
-    layout.content_width = layout.cells.iter().map(|(_, width)| *width).sum::<f32>() + left + right;
-    layout
-}
-
 
 fn receipt_text(report:&fm_recycle_bin::RestoreItemReport)->String {
     let status=match &report.result {
@@ -36,53 +25,18 @@ fn receipt_text(report:&fm_recycle_bin::RestoreItemReport)->String {
         report.error.as_ref().map(|e|format!(" · {}",failure_text(e))).unwrap_or_default())
 }
 
+fn recycle_item_type(entry: &fm_recycle_bin::RecycleEntry) -> String {
+    use fm_settings::localization::tr;
+    match entry.directory {
+        Some(true) => tr("文件夹").into(),
+        None => tr("未提供").into(),
+        Some(false) => std::path::Path::new(&entry.name).extension()
+            .map(|extension| extension.to_string_lossy().to_uppercase())
+            .filter(|extension| !extension.is_empty()).unwrap_or_else(|| tr("文件").into()),
+    }
+}
+
 impl Browser {
-    pub(super) fn recycle_action(&self,id:u64,label:&str,glyph:ui_catalog::Glyph,enabled:bool,primary:bool,danger:bool,
-        action:impl Fn(&mut Self,&mut Context<Self>)+'static,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
-        let t=self.theme.read(cx).clone();
-        let focus=self.semantic_focus(id,cx);let click_focus=focus.clone();let key_focus=focus.clone();
-        let run:semantic::Command=std::rc::Rc::new(action);let click=run.clone();let key=run.clone();
-        // The same flat action control used by ordinary folder toolbars. Only
-        // command-specific ink differs; host gates and semantic routes stay here.
-        let mut action_theme=t.clone();
-        action_theme.text=if danger {t.danger}else if primary {t.accent}else{t.text};
-        let body=crate::chrome_ui::action(("recycle-action",id),label.to_owned(),glyph.into(),
-                true,enabled,false,&action_theme)
-            .track_focus(&focus).tab_stop(enabled)
-            .on_click(cx.listener(move|s,e:&ClickEvent,w,cx|{
-                if enabled && !e.is_keyboard(){w.focus(&click_focus);click(s,cx);}cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{
-                if enabled && !e.is_held && key_focus.is_focused(w) && matches!(e.keystroke.key.as_str(),"enter"|"space") {key(s,cx);cx.stop_propagation();}
-            }));
-        let key=match id {
-            937=>"recycle-restore",936=>"recycle-refresh",938=>"recycle-cancel",56530=>"recycle-empty",
-            56540=>"recycle-sort-menu",56541=>"recycle-filter-menu",56542=>"recycle-view-menu",_=>"recycle-action",
-        };
-        semantic::element(body,id,1,fm_platform_windows::accessibility::Role::Button,label.to_owned(),
-            enabled.then_some(semantic::Route::Button{key,run}),Some(focus),frame).disabled(!enabled).into_any_element()
-    }
-    fn recycle_table_header(&self, layout: &columns::Layout, t: &ThemeSnapshot, frame: &semantic::Frame, cx: &mut Context<Self>) -> Div {
-        let details = views::presentation::DetailsMetrics::main(t);
-        views::presentation::header_frame(layout, t).w(px(layout.content_width))
-            .children(layout.cells.iter().map(|(column, width)| {
-                let title = match column {
-                    fm_settings::Column::Name => "名称",
-                    fm_settings::Column::Type => "类型",
-                    fm_settings::Column::Location => "原位置",
-                    fm_settings::Column::Size => "大小",
-                    fm_settings::Column::Modified => "删除时间",
-                    _ => "",
-                };
-                let cell = div().w(px(*width)).min_w_0().flex_shrink_0().overflow_hidden()
-                    .pl(px(if *column == fm_settings::Column::Name {
-                        views::presentation::name_leading_with(layout, t, &details)
-                    } else { details.cell_padding })).pr(px(details.cell_padding))
-                    .child(ui_elided_label::label(fm_settings::localization::tr(title),
-                        t.details_font_size, ui_elided_label::Elide::Tail));
-                workspace_host::resizable_column_header(self, *column, *width, cell.into_any_element(), frame, cx)
-            }))
-    }
     fn recycle_table_context(&mut self, session: u64, ticket: fm_recycle_bin::RecycleTicket,
         allow_restore: bool, original: Option<PathBuf>, anchor: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs[self.active].kind != TabKind::Recycle || self.tabs[self.active].session.id != session
@@ -123,12 +77,12 @@ impl Browser {
         ]), icons, commands, anchor, w, cx);
     }
 
-    pub(crate) fn render_recycle_page(&mut self, tabs: impl IntoElement, frame: &semantic::Frame,
+    pub(crate) fn render_recycle_page(&mut self, toolbar: AnyElement, frame: &semantic::Frame,
         w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.cancel_stale_recycle_marquee(w, cx);
         self.clear_recycle_hits();
         let theme = self.theme.read(cx).clone();
-        let t = views::presentation::main_details_theme(&theme);
+        let t = self.view_presentation_theme(cx);
         let m = ui_style::Metrics::new(&theme);
         let session = self.tabs[self.active].session.id;
         let (total, ticket, selected, status, error, refresh_required) = {
@@ -159,37 +113,17 @@ impl Browser {
         let projection = self.recycle_projection(cx);
         let count = projection.as_ref().map_or(0, |p| p.sources.len());
         let count_label = if count == total { count.to_string() } else { format!("{count}/{total}") };
-        let mut actions=vec![
-            self.recycle_action(937,fm_settings::localization::tr("恢复所选"),ui_catalog::Glyph::Undo,
-                self.chrome_action_enabled("recycle-restore",cx),true,false,
-                move|s,cx|{if let Some(ticket)=ticket{s.restore_recycle_if_current(session,ticket,cx);}},frame,cx),
-            self.recycle_action(936,fm_settings::localization::tr("刷新"),ui_catalog::Glyph::Refresh,
-                self.chrome_action_enabled("recycle-refresh",cx),false,false,
-                move|s,cx|s.recycle_command(session,false,cx),frame,cx),
-        ];
-        if self.chrome_action_enabled("recycle-cancel",cx) {
-            actions.push(self.recycle_action(938,fm_settings::localization::tr("取消"),ui_catalog::Glyph::Close,
-                true,false,false,|s,cx|s.cancel_recycle(cx),frame,cx));
-        }
-        let clear=self.recycle_action(56530,fm_settings::localization::tr("清空回收站"),ui_catalog::Glyph::Recycle,
-            true,false,true,
-            move|s,cx|super::empty_entry::request(s,session,ticket,cx),frame,cx);
-        actions.push(clear);
-        let presentation_actions = [super::menus::Menu::Sort, super::menus::Menu::Filter, super::menus::Menu::View]
-            .into_iter().map(|menu| self.recycle_presentation_action(menu, frame, cx)).collect::<Vec<_>>();
-        let mut presentation_actions = presentation_actions;
-        presentation_actions.push(self.render_workspace_split_action(cx));
-        let controls=crate::chrome_ui::toolbar(presentation_actions,actions,&theme);
-        let toolbar = controls;
         let chrome_width = workspace_host::pane_chrome_width(self, w);
         let density = crate::chrome_ui::Density::for_width(chrome_width);
         let shared_chrome = workspace_host::panel_mode(self);
         let chrome_sidebar_width = self.main_sidebar_width(chrome_width, density, cx);
         let sidebar_width = if shared_chrome { 0. } else { chrome_sidebar_width };
-        let viewport = (workspace_host::pane_viewport_width(self, w, cx) - sidebar_width - 12.).max(1.);
+        let viewport = (workspace_host::pane_viewport_width(self, w, cx) - sidebar_width - 12. - t.gap * 2.).max(1.);
         let column_view = workspace_host::column_view(self, &self.preferences.read(cx).prefs.view);
-        let layout = table_layout(viewport, &t, &column_view, &self.recycle_input.options.columns);
-        let header = self.recycle_table_header(&layout, &t, frame, cx);
+        use fm_settings::Column;
+        let layout = columns::Layout::new(&[Column::Name, Column::Type, Column::Size, Column::Modified, Column::Location],
+            &column_view, viewport, t.gap);
+        let header = self.render_recycle_details_header(&layout, frame, cx);
         let extent = layout.content_width;
         let list_frame = frame.clone();
         let row_layout = layout.clone();
@@ -207,7 +141,7 @@ impl Browser {
                         .and_then(|source| page.entries.get(source)).map(|entry| (index, current, entry.clone(),
                         entry.identity.as_ref().is_some_and(|id| page.is_selected(id)), page.running, projection.stamp))).collect::<Vec<_>>()
                 };
-                let t = views::presentation::main_details_theme(s.theme.read(cx));
+                let t = s.view_presentation_theme(cx);
                 let details = views::presentation::DetailsMetrics::main(&t);
                 visible.into_iter().map(|(index, ticket, entry, selected, running, stamp)| {
                     let node = semantic::ROW_NODE_BASE + (1u64 << 40) + index as u64;
@@ -226,12 +160,7 @@ impl Browser {
                         .unwrap_or_else(|| fm_settings::localization::tr("未提供").into());
                     let size = if entry.directory == Some(true) { Some("—".into()) } else { entry.size.map(columns::format_size) }
                         .unwrap_or_else(|| fm_settings::localization::tr("未提供").into());
-                    let kind = match entry.directory {
-                        Some(true) => fm_settings::localization::tr("文件夹").into(),
-                        None => fm_settings::localization::tr("未提供").into(),
-                        Some(false) => std::path::Path::new(&entry.name).extension().map(|e| e.to_string_lossy().to_uppercase())
-                            .filter(|e| !e.is_empty()).unwrap_or_else(|| fm_settings::localization::tr("文件").into()),
-                    };
+                    let kind = recycle_item_type(&entry);
                     let deleted = deleted_label(entry.deleted_filetime);
                     let diagnostics = entry.errors.iter().map(failure_text).collect::<Vec<_>>().join(" · ");
                     let name = if diagnostics.is_empty() { entry.name.clone() }
@@ -262,7 +191,7 @@ impl Browser {
                         });
                     let mut icon = Some(icon);
                     let content = div().relative().h_full().w(px(row_layout.content_width))
-                        .flex().items_center().pl(px(row_layout.left)).pr(px(row_layout.right))
+                        .flex().items_center().pl(px(row_layout.left)).pr(px(row_layout.right)).gap(px(row_layout.gap))
                         .children(row_layout.cells.iter().map(|(column, width)| {
                             let value = values[match column {
                                 fm_settings::Column::Name => 0, fm_settings::Column::Type => 1,
@@ -282,14 +211,15 @@ impl Browser {
                                 views::presentation::table_parts::type_cell(cell, *width, &details).child(views::presentation::table_parts::type_badge(value,
                                     &entry.name, entry.directory.unwrap_or(false), &t, &details))
                             } else {
-                                cell.px(px(details.cell_padding)).child(ui_elided_label::label(value, t.details_font_size,
-                                    ui_elided_label::Elide::Tail))
+                                views::presentation::table_parts::metadata_cell(cell, *column, value, &t, &details)
                             }
                         }));
                     let row = views::presentation::row_frame(g, &row_layout).id(("recycle-row", index))
                         .group("directory-row").cursor_pointer()
                         .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
-                        .child(views::presentation::row_highlight(index, display_selected, column_view.alternating_rows, g, &row_layout, &t)).child(content)
+                        .child(views::presentation::row_highlight_with_region(index, display_selected, column_view.alternating_rows,
+                            g, &row_layout, &t, views::presentation::item_regions(g, &row_layout, &t, &details, 0)))
+                        .child(content)
                         .capture_any_mouse_down(cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             if e.button != MouseButton::Left { return; }
                             if item_interaction::name_contains(&press_name, Some(e.position))
@@ -358,10 +288,12 @@ impl Browser {
                     if phase == DispatchPhase::Capture && owner.update(cx, |s, cx| s.recycle_marquee_update(event, w, cx)).unwrap_or(false) { cx.stop_propagation(); }
                 });
             }).absolute().size_full()).child(list).child(marquee);
-        let table = div().id("recycle-table-scroll").flex_1().min_w_0().min_h_0()
-            .track_scroll(&self.recycle_input.horizontal)
-            .overflow_x_scroll().flex().flex_col().child(header)
-            .child(selection_surface);
+        let mut table = div().id("recycle-table-scroll").flex_1().min_w_0().min_h_0()
+            .track_scroll(&self.tabs[self.active].horizontal)
+            .overflow_x_scroll()
+            .child(div().w(px(extent)).min_w_full().h_full().flex().flex_col()
+                .child(header).child(selection_surface));
+        table.style().restrict_scroll_to_axis = Some(true);
         let table = table.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
             if let Some(stamp) = projection.as_ref().map(|p| p.stamp).filter(|stamp| s.recycle_projection_current(*stamp, cx)) {
                 s.recycle_table_context(session, stamp.ticket, true, None, e.position, w, cx);
@@ -372,7 +304,7 @@ impl Browser {
             highlight_height: (t.row_height - 2.).max(1.), item_width: extent, viewport_width: viewport, ..Default::default()};
         let bar = self.list_scrollbar_for(count, geometry,
             ticket.map(|ticket| crate::ListScrollSource::Recycle {session, ticket}), &t, frame, None, cx);
-        let header_height = t.row_height.max((t.details_font_size * 1.5).ceil() + 4.);
+        let header_height = views::presentation::header_height(&t);
         let bar = div().w(px(12.)).h_full().flex_shrink_0().flex().flex_col()
             .child(div().h(px(header_height)).flex_shrink_0())
             .child(div().flex_1().min_h_0().child(bar));
@@ -383,7 +315,11 @@ impl Browser {
                 status.clone()
             }
         });
-        let table = div().relative().flex_1().min_w_0().min_h_0().flex().child(table).child(bar)
+        let horizontal = self.render_horizontal_scrollbar(geometry, extent, frame, cx);
+        let table = views::presentation::details_surface(
+            div().relative().flex_1().min_w_0().min_h_0().flex().flex_col()
+                .child(div().flex_1().min_w_0().min_h_0().flex().child(table).child(bar))
+                .child(horizontal), &theme)
             .when_some(empty_hint.as_ref(), |table, label| {
                 let text = div().absolute().inset_0().top(px(header_height))
                     .flex().items_center().justify_center().px(px(m.gap))
@@ -396,26 +332,34 @@ impl Browser {
             &[("count", count_label), ("selected", selected.to_string())],
         );
         let footer_text = if status.is_empty() || empty_hint.is_some() { summary } else { format!("{status} · {summary}") };
-        let footer = crate::chrome_ui::status(footer_text,
-            self.render_main_recent(frame, cx), &theme);
+        let status_actions = div().flex().items_center().gap(px(m.gap))
+            .when(self.chrome_action_enabled("recycle-cancel", cx), |actions| {
+                actions.child(self.command_button("recycle-cancel", "", |s, cx| {
+                    s.recycle_toolbar_command("recycle-cancel", cx);
+                }, true, cx))
+            })
+            .child(self.render_main_recent(frame, cx));
+        let footer = crate::chrome_ui::status(footer_text, status_actions.into_any_element(), &theme);
         let notices = div().id("recycle-notices").min_h_0().max_h(px(row_height(&theme) * 3.))
             .overflow_y_scroll()
             .when(refresh_required, |d| d.child(div().px(px(m.gap)).text_color(rgb(theme.muted))
                 .child(fm_settings::localization::tr("数据可能已变化，请刷新后再恢复。"))))
             .when_some(error, |d, e| d.child(div().px(px(m.gap)).text_color(rgb(theme.danger)).child(failure_text(&e))));
-        let body = div().flex_1().min_w_0().min_h_0().flex().flex_col()
+        let body = div().id("recycle-body").flex_1().min_w_0().min_h_0().flex().flex_col()
             .child(notices)
             .child(table)
             ;
+        let body = self.recycle_file_drop_target(body, CommandOrigin::List, 2, cx);
         let sidebar = self.render_main_sidebar(density, chrome_width, frame, cx);
         let sidebar = if shared_chrome { sidebar } else {
             workspace_host::resizable_sidebar(self, sidebar, chrome_sidebar_width, frame, cx)
         };
         let navigation = self.render_global_page_navigation(chrome_width, frame, w, cx);
         let bookmarks = self.render_bookmark_bar(chrome_width, chrome_sidebar_width, cx);
+        let collection = self.render_collection_panel(w, frame, cx);
         let shell = workspace_host::page_shell(self, crate::chrome_ui::ShellSlots {
-            tabs: tabs.into_any_element(), navigation, sidebar,
-            bookmarks, toolbar: toolbar.into_any_element(), collection: None,
+            tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
+            bookmarks, toolbar, collection: Some(collection),
             content: body.into_any_element(), preview: None, status: footer.into_any_element(),
         }, &theme, cx);
         let root = div().size_full().min_w_0().flex().flex_col()
@@ -428,7 +372,8 @@ impl Browser {
             .on_action(cx.listener(|s, _: &NewSearch, w, cx| s.focus_page_global_search(w, cx)))
             .on_action(cx.listener(|s, _: &FocusAddress, w, cx| s.focus_address(w, cx)))
             .on_action(cx.listener(|s, _: &CancelTask, w, cx| {
-                if !s.cancel_address_edit(w, cx) && !s.dismiss_context_popup(cx) {
+                if !cx.stop_active_drag(w) && !s.cancel_collection_drop(cx)
+                    && !s.cancel_address_edit(w, cx) && !s.dismiss_context_popup(cx) {
                     s.cancel_recycle(cx);
                 }
                 cx.stop_propagation();
@@ -446,7 +391,7 @@ impl Browser {
                     if let Some(ticket) = ticket { s.restore_recycle_if_current(session, ticket, cx); }
                     cx.stop_propagation();
                 } else if s.recycle_key(&e.keystroke.key, e.keystroke.modifiers, cx) { cx.stop_propagation(); }
-            })).child(shell);
+            })).child(shell).children(self.render_listing_filter(frame, cx));
         semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
             "FilesMate", None, None, frame).root(workspace_host::pane_native_bridge(self)).into_any_element()
     }

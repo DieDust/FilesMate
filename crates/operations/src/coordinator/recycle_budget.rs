@@ -26,10 +26,9 @@ impl Reservation {
     }
 }
 impl Coordinator {
-    pub(super) fn recycle_reservation(&self, request:&FileRequest, tx:&Transaction, tree:&[Stamp]) -> io::Result<Reservation> {
+    pub(super) fn recycle_reservation(&self, request:&FileRequest, tx:&Transaction, tree:usize) -> io::Result<Reservation> {
         let checkpoint=self.checkpoint_size()?;
         let pending=serde_json::to_vec(tx).map_err(io::Error::other)?.len();
-        let tree=metadata_bytes(tree)?; // the real compact/legacy typed encoding, including its allowance
         let capture=serde_json::to_vec(request).map_err(io::Error::other)?.len();
         // Existing state is retained unchanged. Pending transaction locations can
         // occur again in the terminal/recent report. A new recycle retains TWO
@@ -56,17 +55,16 @@ impl Coordinator {
         let inverse=post.saturating_mul(3).saturating_add(MAX_FRAME_BYTES*2+4096);
         Ok(Reservation{checkpoint:post,forward,inverse})
     }
-    pub(super) fn recycle_lifecycle_budget(&self, request:&FileRequest, tx:&Transaction, tree:&[Stamp]) -> io::Result<()> {
+    pub(super) fn recycle_lifecycle_budget(&self, request:&FileRequest, tx:&Transaction, tree:usize) -> io::Result<()> {
         let reservation=self.recycle_reservation(request,tx,tree)?;
         reservation.check(self.journal.metadata()?.len())?;
         // The reciprocal restore also needs a new recovery slot/tree; do not
         // accept a forward mutation at the last free slot or metadata byte.
         let actions=tx.inverse.len().saturating_add(tx.completed.len());
         let metadata=tx.inverse.iter().chain(&tx.completed).try_fold(
-            self.recovery.iter().try_fold(metadata_bytes(tree)?.saturating_mul(2),|n,e|
-                metadata_bytes(&e.expected).map(|m|n.saturating_add(m)))?,|n,inverse| {
-                let stamp=match inverse { Inverse::Remove{stamp,..}|Inverse::MoveBack{stamp,..}=>stamp, Inverse::Restore(s)=>&s.stamp };
-                metadata_bytes(stamp).map(|m|n.saturating_add(m))
+            self.recovery.iter().try_fold(tree.saturating_mul(2),|n,e|
+                e.metadata_len().map(|m|n.saturating_add(m)))?,|n,inverse| {
+                inverse.metadata_len().map(|m|n.saturating_add(m))
             })?;
         if self.recovery.len().saturating_add(actions).saturating_add(2)>4096 || metadata>UNDO_METADATA_LIMIT {
             return Err(error("complete Recycle/Undo recovery reservation exhausted; no recycling"));

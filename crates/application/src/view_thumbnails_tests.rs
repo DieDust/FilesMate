@@ -127,6 +127,7 @@ fn request(id: u64, seq: u64) -> Request {
         token: token(id, seq),
         entry: entry(id, false),
         cancel: Cancel::default(),
+        limits: Default::default(),
     }
 }
 struct Fake {
@@ -765,6 +766,39 @@ fn standalone_video_reaches_thumbnail_decoder() {
     req.entry.file.path.set_extension("mp4");
     assert!(service.submit(vec![req.clone()], &[]).is_empty());
     assert!(matches!(receive(&rx), Event::Image {token, pixels: Some(_), ..} if token == req.token));
+}
+
+#[test]
+fn a_busy_video_decoder_does_not_delay_photo_requests() {
+    struct BusyVideo(std::sync::mpsc::SyncSender<()>);
+    impl Backend for BusyVideo {
+        fn current(&self, _: &Entry) -> io::Result<bool> { Ok(true) }
+        fn stamp(&self, _: &Entry) -> io::Result<u128> { Ok(1) }
+        fn discover(&self, entry: &Entry, _: &Cancel) -> io::Result<Vec<Entry>> {
+            Ok(vec![entry.clone()])
+        }
+        fn decode(&self, entry: &Entry, edge: u32, cancel: &Cancel) -> io::Result<Pixels> {
+            if thumbnails::is_video(&entry.file.path) {
+                let _ = self.0.send(());
+                while !cancel.is_cancelled() {
+                    thread::park_timeout(Duration::from_millis(1));
+                }
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(Pixels { width: edge, height: edge, bgra: vec![42; edge as usize * edge as usize * 4] })
+        }
+    }
+    let (started, video_running) = std::sync::mpsc::sync_channel(1);
+    let service = Service::start(Arc::new(BusyVideo(started))).unwrap();
+    let rx = service.receiver(1).unwrap();
+    let mut video = request(100, 1);
+    video.entry.file.path.set_extension("mp4");
+    let photo = request(101, 2);
+    assert!(service.submit(vec![video.clone()], &[]).is_empty());
+    video_running.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(service.submit(vec![photo.clone()], &[]).is_empty());
+    assert!(matches!(receive(&rx), Event::Image { token, pixels: Some(_), .. } if token == photo.token));
+    service.submit(vec![], &[video.token]);
 }
 
 #[test]

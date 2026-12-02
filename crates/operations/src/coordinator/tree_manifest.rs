@@ -1,0 +1,334 @@
+//! Bounded content proofs for file operations, with parallel reads on local SSDs.
+use super::*;
+use std::{
+    io::{Seek, SeekFrom},
+    os::windows::fs::MetadataExt,
+    thread,
+};
+
+const DIRECTORY: u32 = 0x10;
+const REPARSE_OR_DEVICE: u32 = 0x400 | 0x40;
+const ENCRYPTED: u32 = 0x4000;
+const MIN_PARALLEL_FILES: usize = 64;
+const MAX_WORKERS: usize = 4;
+const MAX_PARALLEL_FILE_BYTES: u64 = 128 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct Reader {
+    workers: usize,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self { workers: 1 }
+    }
+}
+
+impl Reader {
+    pub(super) fn for_tree(source: &LocatedFile, peer: &Path) -> Self {
+        let workers =
+            thread::available_parallelism().map_or(1, |count| count.get().min(MAX_WORKERS));
+        if workers > 1
+            && source_snapshot::local_fixed_path(&source.path)
+            && source_snapshot::local_fixed_path(peer)
+            && fs::symlink_metadata(&source.path).is_ok_and(|meta| meta.is_dir() && !reparse(&meta))
+            && platform::ntfs::supports_parallel_copy(&source.path, peer, source.id.volume)
+        {
+            Self { workers }
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(super) fn read(
+        self,
+        root: &LocatedFile,
+        cancel: &Cancel,
+        owned: Option<&File>,
+        recycle: bool,
+    ) -> io::Result<Vec<Stamp>> {
+        check(cancel)?;
+        let read = ReadTree {
+            root,
+            cancel,
+            recycle,
+        };
+        let root_facts = match owned {
+            Some(handle) => platform::verify(root).and_then(|()| source_snapshot::read(handle)),
+            None => source_snapshot::read_path(&root.path),
+        }
+        .map_err(|e| read.named(&root.path, e))?;
+        if root_facts.id != root.id {
+            return Err(error("source identity changed while reading"));
+        }
+        check_attributes(root_facts.attributes)?;
+        let mut queue = VecDeque::from([Node {
+            path: root.path.clone(),
+            directory: root_facts.attributes & DIRECTORY != 0,
+        }]);
+        let mut files = Vec::new();
+        let mut stamps = Vec::new();
+        let mut path_budget = 0usize;
+        let mut hash_buffer = Vec::new();
+        let mut small_files = owned.is_none();
+        while let Some(node) = queue.pop_front() {
+            check(cancel)?;
+            use std::os::windows::ffi::OsStrExt;
+            path_budget =
+                path_budget.saturating_add(node.path.as_os_str().encode_wide().count() * 4 + 256);
+            if path_budget > TREE_PATH_MEMORY_LIMIT {
+                return Err(error(
+                    "tree path/metadata budget reached; original retained, no truncation",
+                ));
+            }
+            if node.directory {
+                let handle;
+                let directory = if node.path == root.path
+                    && let Some(owned) = owned
+                {
+                    owned
+                } else {
+                    handle = streams::directory_lease(&node.path)
+                        .map_err(|e| read.named(&node.path, e))?;
+                    &handle
+                };
+                let stamp = read
+                    .stamp(&node, directory, &mut hash_buffer)
+                    .map_err(|e| read.named(&node.path, e))?;
+                stamps.push(stamp);
+                for entry in fs::read_dir(&node.path).map_err(|e| read.named(&node.path, e))? {
+                    check(cancel)?;
+                    let entry = entry.map_err(|e| read.named(&node.path, e))?;
+                    if stamps.len() + files.len() + queue.len() + 1 > ENTRY_LIMIT {
+                        return Err(error(
+                            "tree exceeds 65536-entry safety budget; nothing silently truncated",
+                        ));
+                    }
+                    let meta = entry.metadata().map_err(|e| read.named(&entry.path(), e))?;
+                    check_attributes(meta.file_attributes())?;
+                    small_files &= meta.len() <= MAX_PARALLEL_FILE_BYTES || meta.is_dir();
+                    queue.push_back(Node {
+                        path: entry.path(),
+                        directory: meta.is_dir(),
+                    });
+                }
+            } else if self.workers > 1 && owned.is_none() {
+                files.push(node);
+            } else {
+                stamps.push(read.file(
+                    &node,
+                    owned.filter(|_| node.path == root.path),
+                    &mut hash_buffer,
+                )?);
+            }
+        }
+        if small_files && files.len() >= MIN_PARALLEL_FILES && self.workers > 1 {
+            stamps.extend(read.parallel(&files, self.workers)?);
+        } else {
+            for node in &files {
+                stamps.push(read.file(node, None, &mut hash_buffer)?);
+            }
+        }
+        stamps.sort_by(|a, b| a.relative.path.cmp(&b.relative.path));
+        if metadata_bytes(&stamps)? > TREE_METADATA_LIMIT {
+            return Err(error(
+                "tree receipt exceeds 2 MiB metadata budget; original retained",
+            ));
+        }
+        Ok(stamps)
+    }
+}
+
+struct Node {
+    path: PathBuf,
+    directory: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReadTree<'a> {
+    root: &'a LocatedFile,
+    cancel: &'a Cancel,
+    recycle: bool,
+}
+
+impl ReadTree<'_> {
+    fn named(self, path: &Path, e: io::Error) -> io::Error {
+        if self.recycle && matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+            io::Error::new(e.kind(), format!("{}: {}", path.display(), e))
+        } else {
+            e
+        }
+    }
+
+    fn file(self, node: &Node, owned: Option<&File>, buffer: &mut Vec<u8>) -> io::Result<Stamp> {
+        (|| {
+            check(self.cancel)?;
+            let input = if let Some(owned) = owned {
+                let mut input = owned.try_clone()?;
+                input.seek(SeekFrom::Start(0))?;
+                input
+            } else {
+                platform::source_lease(&node.path, false)?
+            };
+            self.stamp(node, &input, buffer)
+        })()
+        .map_err(|e| self.named(&node.path, e))
+    }
+
+    fn stamp(self, node: &Node, mut handle: &File, buffer: &mut Vec<u8>) -> io::Result<Stamp> {
+        let facts = source_snapshot::read(handle)?;
+        check_attributes(facts.attributes)?;
+        if (facts.attributes & DIRECTORY != 0) != node.directory {
+            return Err(error("source type changed while reading"));
+        }
+        if node.path.to_str().is_none() {
+            return Err(error(
+                "M3 mutation receipts require Unicode paths; original retained",
+            ));
+        }
+        if node.path == self.root.path && facts.id != self.root.id {
+            return Err(error("source identity changed while reading"));
+        }
+        let relative = LocatedFile {
+            id: facts.id,
+            path: node
+                .path
+                .strip_prefix(&self.root.path)
+                .map_err(io::Error::other)?
+                .to_owned(),
+        };
+        let file = LocatedFile {
+            id: facts.id,
+            path: node.path.clone(),
+        };
+        let modified = if node.directory {
+            0
+        } else {
+            facts
+                .modified_100ns
+                .checked_sub(WINDOWS_UNIX_EPOCH_100NS)
+                .ok_or_else(|| error("file modified before the Unix epoch"))?
+                .wrapping_mul(100)
+        };
+        let digest = if node.directory {
+            [0; 32]
+        } else {
+            fingerprint(&mut handle, self.cancel, buffer)?
+        };
+        let streams = streams::stamp(handle, &file, self.cancel, buffer)?;
+        if !node.directory {
+            let after = handle.metadata()?;
+            if after.len() != facts.bytes || after.last_write_time() != facts.modified_100ns {
+                return Err(error("source changed while reading"));
+            }
+        }
+        Ok(Stamp {
+            file,
+            relative,
+            directory: node.directory,
+            size: if node.directory { 0 } else { facts.bytes },
+            modified,
+            digest,
+            streams,
+        })
+    }
+
+    fn parallel(self, files: &[Node], workers: usize) -> io::Result<Vec<Stamp>> {
+        let cancel = self.cancel.child();
+        let read = ReadTree {
+            cancel: &cancel,
+            ..self
+        };
+        thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for files in files.chunks(files.len().div_ceil(workers)) {
+                jobs.push(
+                    thread::Builder::new()
+                        .name("fm-tree-proof".into())
+                        .spawn_scoped(scope, move || {
+                            let mut buffer = Vec::new();
+                            let result = files
+                                .iter()
+                                .map(|node| read.file(node, None, &mut buffer))
+                                .collect::<io::Result<Vec<_>>>();
+                            if result.is_err() {
+                                read.cancel.cancel();
+                            }
+                            result
+                        })?,
+                );
+            }
+            let mut proof = Vec::new();
+            let mut failure: Option<io::Error> = None;
+            for job in jobs {
+                match job
+                    .join()
+                    .unwrap_or_else(|_| Err(error("tree proof worker stopped")))
+                {
+                    Ok(mut stamps) => proof.append(&mut stamps),
+                    Err(e)
+                        if failure
+                            .as_ref()
+                            .is_none_or(|old| old.kind() == io::ErrorKind::Interrupted) =>
+                    {
+                        failure = Some(e)
+                    }
+                    Err(_) => {}
+                }
+            }
+            failure.map_or(Ok(proof), Err)
+        })
+    }
+}
+
+fn check_attributes(attributes: u32) -> io::Result<()> {
+    if attributes & REPARSE_OR_DEVICE != 0 {
+        return Err(error(
+            "reparse points and special files require a separate explicit policy",
+        ));
+    }
+    if attributes & ENCRYPTED != 0 {
+        return Err(error(
+            "encrypted files need security-preserving transfer receipts; original retained",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_tree_proof_matches_serial_including_named_streams() {
+        let root = std::env::temp_dir().join(format!(
+            "fm-parallel-tree-proof-{}-{}",
+            std::process::id(),
+            IDS.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("nested")).unwrap();
+        for i in 0..128 {
+            let parent = if i % 2 == 0 {
+                root.clone()
+            } else {
+                root.join("nested")
+            };
+            fs::write(parent.join(format!("{i}.bin")), [i as u8; 4096]).unwrap();
+        }
+        fs::write(root.join("nested/1.bin:details"), b"alternate data").unwrap();
+        let root = platform::locate(&root).unwrap();
+        let cancel = Cancel::default();
+        let serial = Reader::default().read(&root, &cancel, None, false).unwrap();
+        let reader = Reader { workers: 4 };
+        let parallel = reader.read(&root, &cancel, None, false).unwrap();
+        assert!(same_tree(&serial, &parallel, true));
+        assert!(parallel.iter().any(|stamp| stamp.streams.len() == 1));
+        fs::write(root.path.join("nested/1.bin:details"), b"modified data!").unwrap();
+        let updated = reader.read(&root, &cancel, None, false).unwrap();
+        assert!(!same_tree(&serial, &updated, true));
+        cancel.cancel();
+        assert!(
+            matches!(reader.read(&root, &cancel, None, false), Err(e) if e.kind() == io::ErrorKind::Interrupted)
+        );
+    }
+}

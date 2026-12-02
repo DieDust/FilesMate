@@ -4643,6 +4643,10 @@ mod scan_work_batch_tests {
 
 #[cfg(all(windows, any(test, feature = "experimental-compact-index")))]
 mod compact_contract_adapter;
+#[cfg(windows)]
+mod entry_predicate;
+#[cfg(windows)]
+pub use entry_predicate::EntryPredicate;
 #[cfg(all(windows, feature = "experimental-compact-index", feature = "experimental-native-filename-index"))]
 pub use compact_contract_adapter::{
     NativeEntryPredicate, native_entry_order, native_entry_plan, native_entry_predicate,

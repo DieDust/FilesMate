@@ -828,7 +828,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if self.is_popup {
+        if self.is_popup || (self.clip_composition_corners && !self.state.borrow().is_maximized()) {
             // Borderless popups draw their whole HWND through the compositor.
             // Normal-window insets leave an opaque non-client rectangle behind
             // the antialiased alpha edge and make the client origin disagree.

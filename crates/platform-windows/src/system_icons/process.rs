@@ -1,6 +1,6 @@
 use super::{
     IconKey, Pixels,
-    model::{HEADER, MAGIC, MAX_FRAME, MAX_REQUEST, decode},
+    model::{HEADER, MAGIC, MAX_REQUEST, decode},
     native,
 };
 use fm_contracts::Cancel;
@@ -25,6 +25,8 @@ use windows::Win32::{
 };
 
 const FLAG: &str = "--fm-system-icon-v1";
+pub const MAX_RESOURCE_BATCH: usize = 8;
+const MAX_BATCH_REQUEST: usize = MAX_REQUEST * MAX_RESOURCE_BATCH;
 static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -111,15 +113,65 @@ pub fn extract_isolated(key: &IconKey) -> io::Result<Pixels> {
 }
 pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pixels> {
     key.validate()?;
+    let request = key.file.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::other)?;
+    if request.as_ref().is_some_and(|bytes| bytes.len() > MAX_REQUEST) {
+        return Err(io::Error::other("Icon request exceeded budget"));
+    }
+    let kind = if key.is_resource() { "resource" } else if key.directory { "directory" } else { "file" };
+    let frame = exchange(kind, key.pixels, &key.extension, request.as_deref(), frame_size(key), cancel)?;
+    decode(&frame, key)
+}
+
+/// Read a screenful of local resource icons in one bounded, disposable process.
+pub fn extract_resource_batch(keys: &[IconKey], cancel: &Cancel) -> io::Result<Vec<Option<Pixels>>> {
+    validate_batch(keys)?;
+    let request = serde_json::to_vec(keys).map_err(io::Error::other)?;
+    if request.len() > MAX_BATCH_REQUEST { return Err(io::Error::other("Icon batch request exceeded budget")); }
+    let output_limit = keys.iter().map(|key| 4 + frame_size(key)).sum();
+    let frame = exchange("resource-batch", 0, "", Some(&request), output_limit, cancel)?;
+    decode_batch(&frame, keys)
+}
+
+fn validate_batch(keys: &[IconKey]) -> io::Result<()> {
+    if keys.is_empty() || keys.len() > MAX_RESOURCE_BATCH || keys.iter().any(|key| !key.is_resource()) {
+        return Err(io::Error::other("Invalid resource icon batch"));
+    }
+    keys.iter().try_for_each(IconKey::validate)
+}
+
+fn frame_size(key: &IconKey) -> usize {
+    HEADER + key.pixels as usize * key.pixels as usize * 4
+}
+
+fn decode_batch(mut bytes: &[u8], keys: &[IconKey]) -> io::Result<Vec<Option<Pixels>>> {
+    let mut results = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut length = [0; 4];
+        bytes.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length == 0 {
+            results.push(None);
+        } else {
+            let (frame, rest) = bytes.split_at_checked(length).ok_or_else(|| io::Error::other("Incomplete resource icon batch"))?;
+            results.push(Some(decode(frame, key)?));
+            bytes = rest;
+        }
+    }
+    if !bytes.is_empty() { return Err(io::Error::other("Extra resource icon batch data")); }
+    Ok(results)
+}
+
+fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, output_limit: usize,
+    cancel: &Cancel) -> io::Result<Vec<u8>> {
     if cancel.is_cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"Icon request cancelled"));}
     if CIRCUIT_OPEN.load(Ordering::Acquire) {
         return Err(io::Error::other("Icon helper shutdown was not confirmed"));
     }
     let mut child = Command::new(std::env::current_exe()?)
         .arg(FLAG)
-        .arg(if key.file.is_some() { "resource" } else if key.directory { "directory" } else { "file" })
-        .arg(key.pixels.to_string())
-        .arg(&key.extension)
+        .arg(kind)
+        .arg(edge.to_string())
+        .arg(extension)
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -143,11 +195,9 @@ pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pix
         // Helper blocks before Shell lookup until it is inside the restrictive Job.
         let mut input=child.stdin.take().ok_or_else(||io::Error::other("Missing icon input"))?;
         input.write_all(&[1])?;
-            if let Some(file)=&key.file {
-                let request=serde_json::to_vec(file).map_err(io::Error::other)?;
-            if request.len()>MAX_REQUEST {return Err(io::Error::other("Icon request exceeded budget"));}
+        if let Some(request) = request {
             input.write_all(&(request.len() as u32).to_le_bytes())?;
-            input.write_all(&request)?;
+            input.write_all(request)?;
         }
         drop(input);
         let mut output = child
@@ -155,7 +205,7 @@ pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pix
             .take()
             .ok_or_else(|| io::Error::other("Missing icon output"))?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut frame = Vec::with_capacity(HEADER + key.pixels as usize * key.pixels as usize * 4);
+        let mut frame = Vec::with_capacity(output_limit);
         loop {
             if cancel.is_cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"Icon request cancelled"));}
             if Instant::now() >= deadline {
@@ -176,7 +226,7 @@ pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pix
                 let mut buffer = [0; 4096];
                 let length = (available as usize).min(buffer.len());
                 let read = output.read(&mut buffer[..length])?;
-                if frame.len() + read > MAX_FRAME {
+                if frame.len() + read > output_limit {
                     return Err(io::Error::other("Icon helper output exceeded budget"));
                 }
                 frame.extend_from_slice(&buffer[..read]);
@@ -186,7 +236,13 @@ pub fn extract_isolated_cancellable(key:&IconKey,cancel:&Cancel)->io::Result<Pix
                 if !status.success() {
                     return Err(io::Error::other("System icon helper failed"));
                 }
-                return decode(&frame, key);
+                // The helper can finish between PeekNamedPipe and try_wait.
+                let remaining = (output_limit - frame.len()) as u64;
+                output.take(remaining + 1).read_to_end(&mut frame)?;
+                if frame.len() > output_limit {
+                    return Err(io::Error::other("Icon helper output exceeded budget"));
+                }
+                return Ok(frame);
             }
             std::thread::sleep(Duration::from_millis(8));
         }
@@ -227,6 +283,27 @@ pub fn run_helper_if_requested() -> Option<i32> {
         if arguments.len() != 5 {
             return Err(io::Error::other("Invalid icon helper arguments"));
         }
+        let mut authorization = [0];
+        let mut stdin = io::stdin().lock();
+        stdin.read_exact(&mut authorization)?;
+        if authorization != [1] {
+            return Err(io::Error::other("Icon helper not authorized"));
+        }
+        let mut output = io::stdout().lock();
+        if arguments[2] == "resource-batch" {
+            let keys: Vec<IconKey> = read_request(&mut stdin, MAX_BATCH_REQUEST)?;
+            validate_batch(&keys)?;
+            for key in keys {
+                match native::extract(&key) {
+                    Ok(pixels) => {
+                        output.write_all(&(frame_size(&key) as u32).to_le_bytes())?;
+                        write_pixels(&mut output, &pixels)?;
+                    }
+                    Err(_) => output.write_all(&0u32.to_le_bytes())?,
+                }
+            }
+            return output.flush();
+        }
         let directory = match arguments[2].as_str() {
             "directory" => true,
             "file" | "resource" => false,
@@ -238,29 +315,30 @@ pub fn run_helper_if_requested() -> Option<i32> {
             extension: arguments[4].clone(),
             file:None,
         };
-        let mut authorization = [0];
-        let mut stdin=io::stdin().lock();
-        stdin.read_exact(&mut authorization)?;
-        if authorization != [1] {
-            return Err(io::Error::other("Icon helper not authorized"));
-        }
         if arguments[2]=="resource" {
-            let mut length=[0;4];
-            stdin.read_exact(&mut length)?;
-            let length=u32::from_le_bytes(length) as usize;
-            if length==0 || length>MAX_REQUEST {return Err(io::Error::other("Invalid file icon request size"));}
-            let mut request=vec![0;length];
-            stdin.read_exact(&mut request)?;
-            key.file=Some(serde_json::from_slice(&request).map_err(io::Error::other)?);
+            key.file = Some(read_request(&mut stdin, MAX_REQUEST)?);
         }
         key.validate()?;
         let pixels = native::extract(&key)?;
-        let mut output = io::stdout().lock();
-        output.write_all(&MAGIC)?;
-        output.write_all(&pixels.edge.to_le_bytes())?;
-        output.write_all(&[0, 0])?;
-        output.write_all(&pixels.bgra)?;
+        write_pixels(&mut output, &pixels)?;
         output.flush()
     })();
     Some(if result.is_ok() { 0 } else { 2 })
+}
+
+fn read_request<T: serde::de::DeserializeOwned>(input: &mut impl Read, limit: usize) -> io::Result<T> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length == 0 || length > limit { return Err(io::Error::other("Invalid file icon request size")); }
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+fn write_pixels(output: &mut impl Write, pixels: &Pixels) -> io::Result<()> {
+    output.write_all(&MAGIC)?;
+    output.write_all(&pixels.edge.to_le_bytes())?;
+    output.write_all(&[0, 0])?;
+    output.write_all(&pixels.bgra)
 }

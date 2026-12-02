@@ -10,3 +10,4 @@ serde_json.workspace = true
 sha2 = "=0.10.9"
 fm-contracts.workspace = true
 fm-platform-windows.workspace = true
+fm-recycle-bin.workspace = true

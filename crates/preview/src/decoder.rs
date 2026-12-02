@@ -25,7 +25,7 @@ fn acquire_kind(cancel: &Cancel, thumbnail: bool) -> io::Result<Permit> {
     } else {
         &CHILDREN
     };
-    let limit = if thumbnail { 1 } else { 2 };
+    let limit = 2;
     let started = Instant::now();
     loop {
         if cancel.is_cancelled() {
@@ -374,6 +374,9 @@ pub fn worker() -> i32 {
     if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==4) {return crate::image_region::worker(&input);}
     if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==3) {
         return crate::image_decode::worker(&input);
+    }
+    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==5) {
+        return crate::archive_preview::worker(&input);
     }
     let request: Request = match serde_json::from_slice(&input) { Ok(request) => request, Err(_) => return 2 };
     if request.schema != 1 { return 2; }

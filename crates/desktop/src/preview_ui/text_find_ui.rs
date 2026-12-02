@@ -5,14 +5,19 @@ use crate::ui_catalog::Glyph;
 use std::{rc::Weak,sync::{Arc,atomic::{AtomicBool,Ordering}},time::Duration,ops::Range};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub(crate) enum Kind {Vertical=0,Open=1,Query=2,Previous=3,Next=4,Close=5}
 #[derive(Default)] pub(super) struct Search {
- pub open:bool,pub compact:bool,pub busy:bool,pub needs_restart:bool,pub revision:u64,pub hits:std::rc::Rc<[Range<usize>]>,pub active:Option<usize>,pub status:String,
+ pub open:bool,pub busy:bool,pub needs_restart:bool,pub revision:u64,pub hits:std::rc::Rc<[Range<usize>]>,pub active:Option<usize>,pub status:String,
  pub controls:Option<Entity<FindView>>,pub token:Option<Arc<AtomicBool>>,pub jump:Option<usize>,
 }
 impl Drop for Search {fn drop(&mut self){if let Some(token)=&self.token{token.store(true,Ordering::Release);}}}
 pub(crate) struct FindView {reader:Weak<std::cell::RefCell<super::State>>,document:u64,theme:Entity<fm_contracts::ThemeSnapshot>,input:Entity<crate::input::Input>,focus:[FocusHandle;3],worker:model::Worker,observed:Option<model::EditKey>,task:Option<Task<()>>,_observe:Subscription,_submit:Subscription}
 impl FindView {
  pub(super) fn new(reader:&Shared,theme:&fm_contracts::ThemeSnapshot,cx:&mut Context<Self>)->Self {
-  let theme=cx.new(|_|theme.clone());let input=cx.new(|cx|crate::input::Input::preview_find("preview.find.placeholder",theme.clone(),cx));
+  let theme = cx.new(|_| theme.clone());
+  let input = cx.new(|cx| {
+      let mut input = crate::input::Input::preview_find("preview.find.placeholder", theme.clone(), cx);
+      input.chrome = false;
+      input
+  });
   let observe=cx.observe(&input,|s,_,cx|s.changed(cx));
   let submit=cx.subscribe(&input,|s,_,_:&crate::input::Submitted,cx|{s.navigate(true);cx.notify();cx.refresh_windows();});
   Self{reader:std::rc::Rc::downgrade(reader),document:reader.borrow().document,theme,input,focus:std::array::from_fn(|_|cx.focus_handle()),worker:model::Worker::new(),observed:None,task:None,_observe:observe,_submit:submit}
@@ -68,44 +73,30 @@ impl FindView {
  }
 }
 impl Render for FindView {
- fn render(&mut self,_w:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+ fn render(&mut self,w:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
   let Some(state)=self.shared()else{return div();};let s=state.borrow();let Some(binding)=s.binding.as_ref().and_then(|binding|binding.upgrade())else{return div();};if !s.find.open{return div();}
-  let compact = s.find.compact;
   let caption=format!("{}/{}",s.find.active.map_or(0,|i|i+1),s.find.hits.len());let status=s.find.status.clone();let enabled=!s.find.busy&&!s.find.hits.is_empty();
-  let snippet = compact.then(|| {
-      let range = s.find.hits.get(s.find.active?)?.clone();
-      let before = s.source.get(..range.start)?.rsplit('\n').next()?;
-      let after = s.source.get(range.end..)?.split('\n').next()?;
-      let start = range.start - before.len() + before.char_indices().rev().nth(23).map_or(0, |(i, _)| i);
-      let end = range.end + after.char_indices().nth(100).map_or(after.len(), |(i, _)| i);
-      s.source.get(start..end).map(|line| (line.to_owned(), range.start-start..range.end-start))
-  }).flatten();
   drop(s);
   let theme=self.theme.read(cx).clone();let focus=self.input.read(cx).focus.clone();
+  let border = if focus.is_focused(w) { rgb(theme.accent) }
+      else { super::super::common_header::divider_color(&theme) };
   let query=super::semantic(self.input.clone(),Kind::Query,fm_settings::localization::tr("preview.find.label"),focus,&binding,&state).focus_outline(false).value(self.input.read(cx).buffer.text.clone());
+  let field = div().flex_1().flex_basis(px(model::QUERY_BASIS)).min_w(px(model::QUERY_MIN)).max_w(px(380.))
+      .h(px(crate::input::PREVIEW_FIND_HEIGHT)).flex().items_center().pl(px(8.))
+      .rounded(px(crate::ui_style::CornerRadii::new(&theme).control)).border_1().border_color(border)
+      .bg(crate::ui_style::surface(&theme, theme.panel))
+      .child(div().flex_none().child(crate::ui_style::glyph(Glyph::Search, 14., theme.muted)))
+      .child(div().min_w_0().flex_1().child(query));
   let status_label = || crate::semantic::element(div().min_w_0().truncate().text_color(rgb(theme.muted)).child(status.clone()),state.borrow().node_base+7,binding.parent,fm_platform_windows::accessibility::Role::Label,status.clone(),None,None,&binding.frame);
-  let compact_context = compact.then(|| {
-      let hint_theme = theme.clone();
-      div().id(("office-find-context", state.borrow().node_base)).min_w_0().flex_1().px(px(theme.gap * 0.5))
-          .truncate().text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
-          .when(!status.is_empty(), |detail| detail.child(status_label()))
-          .when_some(snippet.filter(|_| status.is_empty()), |detail, (line, hit)| {
-              let hint = line.clone();
-              detail.child(StyledText::new(line).with_highlights([(hit, HighlightStyle {
-                  background_color: Some(rgb(theme.selected).into()), color: Some(rgb(theme.text).into()), ..Default::default()
-              })])).tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())
-          })
-  });
   div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(px(2.)).font(crate::ui_style::font(&theme)).text_size(px(super::super::common_header::metrics(&theme).mode_font))
-   .child(div().w_full().min_w_0().flex().when(!compact, |row| row.flex_wrap()).items_center().gap(px(model::SEARCH_GAP))
-    .child(div().flex_1().flex_basis(px(model::QUERY_BASIS)).min_w(px(model::QUERY_MIN)).max_w(px(380.)).child(query))
-    .children(compact_context)
+   .child(div().w_full().min_w_0().flex().flex_wrap().items_center().gap(px(model::SEARCH_GAP))
+    .child(field)
     .child(div().flex_1().flex_basis(px(model::CONTROLS_BASIS)).min_w(px(model::CONTROLS_MIN)).max_w(px(model::CONTROLS_BASIS)).flex().items_center().gap(px(model::SEARCH_GAP))
     .child(crate::semantic::element(div().flex_1().min_w(px(model::COUNT_MIN)).max_w(px(model::COUNT_WIDTH)).truncate().font_family("Consolas").text_size(px(12.)).text_center().text_color(rgb(theme.muted)).child(caption.clone()),state.borrow().node_base+6,binding.parent,fm_platform_windows::accessibility::Role::Label,fm_settings::localization::format("preview.find.matches", &[("count", caption)]),None,None,&binding.frame))
     .child(self.button(Kind::Previous,fm_settings::localization::tr("preview.find.previous"),Glyph::Up,&binding,&state,enabled,cx))
     .child(self.button(Kind::Next,fm_settings::localization::tr("preview.find.next"),Glyph::Down,&binding,&state,enabled,cx))
     .child(self.button(Kind::Close,fm_settings::localization::tr("preview.find.close"),Glyph::Close,&binding,&state,true,cx))))
-   .when(!compact && !status.is_empty(),|d|d.child(status_label()))
+   .when(!status.is_empty(),|d|d.child(status_label()))
  }
 }
 pub(crate) fn native(state:&Shared,kind:Kind,action:fm_platform_windows::accessibility::Action,data:Option<&fm_platform_windows::accessibility::ActionData>,w:&mut Window,cx:&mut App)->bool{

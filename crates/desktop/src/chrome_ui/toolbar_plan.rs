@@ -4,6 +4,22 @@ use fm_contracts::ThemeSnapshot;
 use fm_settings::{ToolbarAction,toolbar_layout::{Plan,default_show_text}};
 use gpui::*;
 pub const FILTER_LABEL:&str="筛选";
+pub(crate) const RECYCLE_ACTIONS: [&str; 3] = ["recycle-empty", "recycle-restore", "recycle-refresh"];
+
+pub(crate) fn overflow_key(key: &str) -> Option<&'static str> {
+    fm_settings::toolbar_layout::ITEM_KEYS.into_iter()
+        .find(|candidate| *candidate == key)
+}
+
+pub(crate) fn toolbar_item(toolbar: &fm_settings::Toolbar, key: &str, primary: bool) -> fm_settings::toolbar_layout::Item {
+    let mut item = toolbar.item(key);
+    if primary && (default_show_text(key) || key == "recycle-empty")
+        && !toolbar.items.iter().any(|saved| saved.key == key)
+    {
+        item.show_text = true;
+    }
+    item
+}
 fn label_width(label:&str,t:&ThemeSnapshot,window:&Window,font_size:f32)->f32 {
     let text:SharedString=label.to_owned().into();
     let run=TextRun {len:text.len(),font:ui_style::font(t),color:rgb(t.text).into(),background_color:None,underline:None,strikethrough:None};
@@ -60,11 +76,13 @@ fn fit_slots(items: &[LayoutItem], budget: SlotBudget, configured_more: bool) ->
     plan.overflow.sort_unstable();
     plan
 }
-pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot,window:&Window,is_primary:bool,alphabet:bool)->(Vec<&'static str>,Plan,bool,fm_settings::Toolbar) {
+pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot,window:&Window,is_primary:bool,alphabet:bool,recycle:bool)->(Vec<&'static str>,Plan,bool,fm_settings::Toolbar) {
     let m=if is_primary {super::metrics(t)} else {ui_style::Metrics::new(t)};
     if is_primary {
-        for key in fm_settings::toolbar_layout::ITEM_KEYS.into_iter().filter(|key|default_show_text(key)) {
-            if !toolbar.items.iter().any(|item|item.key==key) {let mut item=toolbar.item(key);item.show_text=true;toolbar.items.push(item);}
+        for key in fm_settings::toolbar_layout::ITEM_KEYS.into_iter().filter(|key| default_show_text(key)) {
+            if !toolbar.items.iter().any(|item| item.key == key) {
+                toolbar.items.push(toolbar_item(&toolbar, key, true));
+            }
         }
         if toolbar.item("menu").visible {
             for action in [ToolbarAction::CopyTarget,ToolbarAction::MoveTarget,ToolbarAction::SearchWindow,ToolbarAction::Theme] {
@@ -81,6 +99,16 @@ pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot
         keys.insert(after, crate::alphabet_rail::TOOLBAR_KEY);
     }
     toolbar.order_keys(&mut keys);
+    if recycle {
+        keys.retain(|key| matches!(*key, "filter-menu" | "sort-menu" | "collection" | "split-workspace"));
+        keys.splice(0..0, RECYCLE_ACTIONS);
+        // Each group already scrolls horizontally in the shared row.
+        let plan = Plan {
+            primary: keys.iter().filter(|key| toolbar.item(key).visible).map(|&key| key.into()).collect(),
+            overflow: Vec::new(),
+        };
+        return (keys, plan, false, toolbar);
+    }
     let configured_more=toolbar.item("menu").visible;
     if toolbar.validate().is_err() {return (keys,Plan::default(),configured_more,toolbar);}
     let measured_width=|key:&'static str| {
@@ -90,7 +118,7 @@ pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot
                 5. + label_width(item.display_text(fm_settings::localization::tr("字母定位")), t, window, 11.)
             } else { 0. };
         }
-        let item=toolbar.item(key);let spec=ui_catalog::from_action_key(key).expect("catalog toolbar key").spec();
+        let item=toolbar_item(&toolbar,key,is_primary);let spec=ui_catalog::from_action_key(key).expect("catalog toolbar key").spec();
         let label=item.display_text(toolbar_label(key, spec.label, t, is_primary));
         let text=item.text_visible().then(||label_width(label,t,window,if is_primary {super::ChromeRoles::TOOLBAR_LABEL}else{t.font_size}));
         let chevron=(is_primary&&(key=="split-workspace" || (item.text_visible()&&matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu")))).then_some(super::ChromeRoles::CHEVRON);
@@ -102,11 +130,13 @@ pub fn measured_plan(mut toolbar:fm_settings::Toolbar,width:f32,t:&ThemeSnapshot
         let scale=window.scale_factor();
         if scale.is_finite() && scale>0. {(measured*scale).ceil()/scale} else {measured.ceil()}
     };
-    let items=keys.iter().map(|key| LayoutItem {width:measured_width(key),right:toolbar.group_for(key)==Some(1),
-        visible:toolbar.item(key).visible,menu_only:toolbar.hidden.iter().any(|action|action.key(false)==*key)}).collect::<Vec<_>>();
+    let measure_item = |key| LayoutItem {width:measured_width(key),right:toolbar.group_for(key)==Some(1),
+        visible:toolbar.item(key).visible,menu_only:toolbar.hidden.iter().any(|action|action.key(false)==key)};
+    let items=keys.iter().copied().map(measure_item).collect::<Vec<_>>();
     let chrome=super::metrics(t);
-    let slots=fit_slots(&items,SlotBudget {width,padding:chrome.gap,group_gap:chrome.gap,
-        item_gap:super::ChromeRoles::TOOL_GAP,more_width:measured_width("menu")},configured_more);
+    let budget=SlotBudget {width,padding:chrome.gap,group_gap:chrome.gap,
+        item_gap:super::ChromeRoles::TOOL_GAP,more_width:measured_width("menu")};
+    let slots=fit_slots(&items,budget,configured_more);
     let mut plan=Plan {primary:slots.primary.iter().map(|&index|keys[index].into()).collect(),
         overflow:slots.overflow.iter().map(|&index|keys[index].into()).collect()};
     if slots.more {

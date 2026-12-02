@@ -12,7 +12,7 @@
 use super::{body_style, markdown_view::colors};
 use fm_application::preview_model::{pdf, pdf_reader as model};
 use fm_contracts::ThemeSnapshot;
-#[path="pdf_wheel.rs"]mod wheel;
+use super::zoom_wheel as wheel;
 pub(crate)type OnZoom=Rc<dyn Fn(bool,&mut App)->bool>;
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, sync::Arc};

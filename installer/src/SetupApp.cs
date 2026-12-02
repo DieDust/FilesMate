@@ -831,6 +831,131 @@ namespace FilesMate.Setup
                 expectedInstalledTable="cd646517e3bd0c7b1619eaeafdfca2bbdf92ea408c5c4aa0d536d887d714a301";
                 hasTrayExit = true;
             }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish246") {
+                expectedTable="a0d6523c49dfc777cc474f1a86aa3f911f00c2fe567662edc059d37fb4d1f7be";
+                expectedInstalledTable="df464396cc10839215a3226576b6804afae900ae2c9e9ce82dd539894dbf7bb0";
+                // The accepted local test build has a different payload from the GitHub release.
+                additionalTables = new[] {
+                    "fcf6f618149fe7608250977f14ef3b9a2b1578b2c08f3b9b50d21fa463088b61",
+                    "f1996d57d28c890273217ad56bfd7fb36bfe5fe08f0678f6a81b1bc1a9a6ee91"
+                };
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish247") {
+                expectedTable="b49ff5024e9349de52bdfa200cd5e3f05060415d33a2484ca847a2c3b8fbf9d2";
+                expectedInstalledTable="64e0c233145cb3ba79b7b1a26d18498d33de98d3a8a71f3e0b27554dd5977c79";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish248") {
+                expectedTable="f3760feb5bfb78f092c7f358c3f4d051bc6c18409d6b2718012ae5360de4f43a";
+                expectedInstalledTable="3cb866e46d97ef490ac2bf3207a640d15d31197bb76ad138f28c71a74edbe09c";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish249") {
+                expectedTable="061d936ffcc5b85beaa32b98be77ad093b933624c3f7ec54f9fd40345e369e2c";
+                expectedInstalledTable="c5a90d2b98cd3359421ad012e65cde418f9ee884be9cf53d18600239a10c455a";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261201.polish250") {
+                expectedTable="eb76ee072e5cd6af7a5b7110c6180ef7aee43274b30223680eac6870ae5c688b";
+                expectedInstalledTable="eafd6d36bd97283e8d5a394b3d54271943a764316a65e4aa0b9f7007af3052f9";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish251") {
+                expectedTable="39cf714b13d43c0f6e2448c88fca5affa82c57ac6b48d1d46df0da93748d7710";
+                expectedInstalledTable="f8678c039f258a8ca02c64b9c2646999017578a5ac5d23afd6fab59f343a8b86";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish252") {
+                expectedTable="295aab0f854768e92c0cd813d8aa46f381bf1f91dbeb45f8009beac6a22bd720";
+                expectedInstalledTable="eff15cf2290f2f0b576c1652d0630f95861622d6e63618588011f7470174fc3e";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish253") {
+                expectedTable="28611b42281a3fc59709a40dc9a76859949555f2c68ae740c97ddd0cde054db1";
+                expectedInstalledTable="938d73f13067974ba38db531c9bb8bad8e411da37c2e45e94dc38154107ecbde";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish254") {
+                expectedTable="d322fa03a6bf0e6abe16ce647551d377985e7280f06a927cb663314699e0e489";
+                expectedInstalledTable="788db56fa6bd6bc5bdba4b8e88d4a50e9dc95d1ca3fa4f5cbad64947adc948be";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish255") {
+                expectedTable="1a4329ec70594e34a15edce390a0d295c606571f4387d915665bc6d08b99889f";
+                expectedInstalledTable="6bc3379d6642bfd1c4241296e8260631c562916bd2059517616ed2cc1f2da2e0";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish256") {
+                expectedTable="dcbed0ef97a38ebda7f092dd67b906f8069f3ef09a3da8d840a6cd8747847936";
+                expectedInstalledTable="ebecc2b4de4ce933ec880aa608238f48c6a15872fdf610d5b69652fcdcabb74c";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish257") {
+                expectedTable="8dc1e35caf92e4af9bb59bc2f63738e8fc195da71b1073daefc2e6ee5eafc857";
+                expectedInstalledTable="00eaa513674f083cccab1b7b9dab99330dfb7218994d8d75a489acd0d4e7776f";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish258") {
+                expectedTable="16f07498fb69ba4c536c8425c0a63edf01e44c93853032b7077f73563e3eb8a1";
+                expectedInstalledTable="0d3c93b9ccd57c309763581d4c642ab9d4161953ccd5bc4130908871413596db";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish259") {
+                expectedTable="a6a1bb56089b4f63360715929319f77bd84ceeed2b29059585fe09c6b65f665c";
+                expectedInstalledTable="daa9b52b34e637d20af1fcf8508f080504ed997867ed1ab8f2c24c3683a82eec";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish260") {
+                expectedTable="a32303bdfa153961a0f89ee3547dacaa48927527f5a1b9b1680576232bbbae0c";
+                expectedInstalledTable="712931edbadf6b434967a1174c39f0a914e9c9407ebd5eb3e1f920faa47eb979";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish261") {
+                expectedTable="bb6f6a0af5103e574c80ac0de25f3cab4e5368186d5209fcf00530d66087d209";
+                expectedInstalledTable="abdfcc54c8f035378ee46644056d5226e523e6c736b4351f4d9b74ac3ffdb132";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish262") {
+                expectedTable="2666b4c5a2ae1e3bddd206b43b5cea3bb356f2da7f89b440dd290b3762bd59b3";
+                expectedInstalledTable="f18096d7c61be09801f4d9c81474ab482e2735724c672b387bf35dea834a988d";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish263") {
+                expectedTable="7709dc67a1c8d3f3c897bf91a038c6ef87814ab6d0126f74af5d8e27b968e0c7";
+                expectedInstalledTable="30dc6e4319cb659d2092e2d40ad6fb1bd2e766921449ffd979779d85bfc8b42d";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish264") {
+                expectedTable="2abcf50ee0d23a9bec8938aba6c6ea3242c325109cc5b88ec18eb5c5cd173d2b";
+                expectedInstalledTable="27c3d8e51c6baf4c47a59a4c0d605a0f4b58e7571bd28d65d0cc667013a064de";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish265") {
+                expectedTable="a0a347d7eb548b9cc1f8c32c6bf493503b86ea2d9dcb6914228963a9f8849738";
+                expectedInstalledTable="cb0f20d77a854b232ef275eaf6aa7b3bbe28230960512a10245e600e39bd7606";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish266") {
+                expectedTable="29192f0713ec231bcfe0fdbc3468d6fc5e1d5618977fc574e4db56527709a879";
+                expectedInstalledTable="2566096fc607abe2db72c4e5df97568e022717362251bdef0cbd03354bb6520a";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish267") {
+                expectedTable="1a0d2f132541dec95fd06f46b3b1a5254ab73760962bf09d6b95a93536b2d15d";
+                expectedInstalledTable="422242a07905ecf098b7a77d7c2b980c6e7ca89798688b654291692438fe7f8c";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish268") {
+                expectedTable="82509a81b398ab15c7f4e6c75aa2019c5ff04ebb4796312ce19001019ac0b926";
+                expectedInstalledTable="82d19fac2c825d0d2f346ae1ada9c2fde7fdbc3fc4da449929e188568f9d5fcd";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish269") {
+                expectedTable="4c53e91645c0a90fad99317cb81b229e85b5078b6f638dba2e622dbe0e62ffdf";
+                expectedInstalledTable="de6ff4a5c8bf13ca7890eb4c72b85f494d8bb5293534d92b70547da8a1040600";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

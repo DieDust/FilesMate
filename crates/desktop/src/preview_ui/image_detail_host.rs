@@ -29,14 +29,21 @@ impl PreviewWindow{
   if let Some(source)=&self.image_detail.source{super::record(serde_json::json!({"event":"image_source_bound","file":self.file,"source":source,"generation":self.load_generation}));}
  }
  pub(super)fn image_actual_zoom(&self)->f32{
-  let Some(source)=&self.image_detail.source else{return self.image_zoom;};
+  let Some((width_px, height_px)) = self.image_pixel_dimensions() else { return self.image_zoom; };
   if !self.image_detail.fit{return self.image_zoom;}
   let viewport=self.image_detail.layer.borrow().viewport.or_else(||self.pdf_viewport.map(|v|(v.width,v.height,v.scale)));
-  viewport.map_or(1.,|(width,height,dpi)|((width*dpi/source.width as f32).min(height*dpi/source.height as f32)).min(1.).max(0.000001))
+  viewport.map_or(1.,|(width,height,dpi)|((width*dpi/width_px as f32).min(height*dpi/height_px as f32)).min(1.).max(0.000001))
  }
  pub(super)fn image_min_zoom(&self)->f32{
-  let Some(source)=&self.image_detail.source else{return 0.25;};
-  self.image_detail.layer.borrow().viewport.map_or(0.001,|(width,height,dpi)|((width*dpi/source.width as f32).min(height*dpi/source.height as f32)/16.).clamp(0.000001,0.01))
+  let Some((width_px, height_px)) = self.image_pixel_dimensions() else { return 0.25; };
+  self.image_detail.layer.borrow().viewport.map_or(0.001,|(width,height,dpi)|((width*dpi/width_px as f32).min(height*dpi/height_px as f32)/16.).clamp(0.000001,0.01))
+ }
+ pub(super) fn image_pixel_dimensions(&self) -> Option<(u32, u32)> {
+    if self.image_animated { return None; }
+    if let Some(source) = &self.image_detail.source { return Some((source.width, source.height)); }
+    let raster = self.image.as_ref()?.size(0);
+    let dimensions = (raster.width.0 as u32, raster.height.0 as u32);
+    (super::information_card::image_dimensions(&self.text)? == dimensions).then_some(dimensions)
  }
  pub(super)fn cancel_image_detail(&mut self){self.image_detail.cancel();}
  pub(super)fn clear_image_detail(&mut self,cx:&mut App){self.image_detail.clear(cx);}

@@ -20,6 +20,7 @@ pub struct State {
     pub(crate) current_breadcrumb: Option<crate::breadcrumb_navigation::Request>,
     pub(crate) breadcrumb_bounds: BTreeMap<usize,Bounds<Pixels>>,
     pub(crate) breadcrumb_anchors: BTreeMap<usize, Point<Pixels>>,
+    pub(crate) breadcrumb_width: Option<f32>,
     pub(crate) batch_closing_tabs: bool,
     pub(crate) tab_strip_scroll: ScrollHandle,
     pub(crate) tab_strip_scroll_epoch: u64,

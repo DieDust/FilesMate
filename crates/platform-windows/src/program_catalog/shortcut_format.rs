@@ -5,10 +5,15 @@ use super::*;
 const DOCUMENTS:[u8;16]=[0xd0,0x9a,0xd3,0xfd,0x8f,0x23,0xaf,0x46,0xad,0xb4,0x6c,0x85,0x48,0x03,0x69,0xc7];
 const VOLUME:[u8;16]=[0xb1,0x16,0x6d,0x44,0xad,0x8d,0x70,0x48,0xa7,0x48,0x40,0x2e,0xa4,0x3d,0x78,0x8c];
 const SCALAR:[u8;16]=[0xe2,0x8a,0x58,0x46,0xbc,0x4c,0x38,0x43,0xbb,0xfc,0x13,0x93,0x26,0x98,0x6d,0xce];
+const APP_MODEL:[u8;16]=[0x55,0x28,0x4c,0x9f,0x79,0x9f,0x39,0x4b,0xa8,0xd0,0xe1,0xd4,0x2d,0xe1,0xd5,0xf3];
+const USER_FILES:[u8;16]=[0x7c,0x0f,0xce,0xf3,0x01,0x49,0xcc,0x4a,0x86,0x48,0xd5,0xd4,0x4b,0x04,0xef,0x8f];
+const USER_FILES_ITEM:[u8;18]=[0x1f,0x49,0x47,0x1a,0x03,0x59,0x72,0x3f,0xa7,0x44,0x89,0xc5,0x55,0x95,0xfe,0x6b,0x30,0xee];
 pub(super) struct Parsed<'a> {
     pub header:(i32,u16,Option<[u8;16]>),
     pub folder:Option<(&'a [u8],usize)>,
     pub raw_path:Option<PathBuf>,
+    pub user_files: bool,
+    pub entry_only: bool,
 }
 fn u16_at(b:&[u8],at:usize)->Option<u16> {Some(u16::from_le_bytes(b.get(at..at+2)?.try_into().ok()?))}
 fn items(b:&[u8])->Option<Vec<usize>> {
@@ -20,11 +25,11 @@ fn items(b:&[u8])->Option<Vec<usize>> {
         b.get(at..at.checked_add(size)?)?;result.push(at);at+=size;
     }
 }
-fn property(b:&[u8])->Option<([u8;16],bool)> {
-    let mut at=8;let mut volume=None;let mut scalar=false;
+fn property_store(b: &[u8], registered: bool) -> Option<([u8; 16], bool, bool)> {
+    let mut at=8;let mut volume=None;let mut scalar=false;let mut application_id=false;
     loop {
         let size=u32_at(b,at)? as usize;
-        if size==0 {return (at+4==b.len()).then_some((volume?,scalar));}
+        if size==0 {return (at+4==b.len()).then_some((volume?,scalar,application_id));}
         let s=b.get(at..at.checked_add(size)?)?;
         if size<28 || u32_at(s,4)?!=0x53505331 {return None;}
         if s.get(8..24)?==VOLUME && volume.is_none() {
@@ -32,20 +37,35 @@ fn property(b:&[u8])->Option<([u8;16],bool)> {
             let mut block=Vec::from(&[69,0,0,0,9,0,0,160][..]);
             block.extend_from_slice(s);block.extend_from_slice(&[0;4]);
             volume=Some(volume_property(&block)?);
-        } else if s.get(8..24)?==SCALAR && !scalar {
+        } else if s.get(8..24)?==SCALAR && !scalar
+            || registered && s.get(8..24)?==APP_MODEL && !application_id {
             // This GUID/id is not assigned semantics here. Accept only one
             // bounded, well-formed VT_LPWSTR value, never an interface/stream.
-            if u32_at(s,24)? as usize!=size-28 || u32_at(s,28)?!=4
+            let app_model = s.get(8..24)? == APP_MODEL;
+            let property_id = if app_model { 5 } else { 4 };
+            if u32_at(s,24)? as usize!=size-28 || u32_at(s,28)?!=property_id
                 || s.get(32..37)?!=[0,31,0,0,0] || s.get(size-4..)?!=[0;4] {return None;}
             let count=u32_at(s,37)? as usize;
-            if count==0 || count>1024 || 41usize.checked_add(count.checked_mul(2)?)?!=size-4 {return None;}
-            let text:Vec<_>=s.get(41..size-4)?.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect();
-            if text.last()!=Some(&0) || text[..text.len()-1].contains(&0)
-                || String::from_utf16(&text[..text.len()-1]).is_err() {return None;}
-            scalar=true;
+            if count==0 || count>1024 {return None;}
+            let end=41 + count*2;
+            let padding=s.get(end..size-4)?;
+            if !(padding.is_empty() || registered && count%2==1 && padding==[0;2]) {return None;}
+            let text:Vec<_>=s.get(41..end)?.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect();
+            if text.last()!=Some(&0) || text[..text.len()-1].contains(&0) {return None;}
+            let value=String::from_utf16(&text[..text.len()-1]).ok()?;
+            if app_model {
+                if value.is_empty() || text.len() > 129 || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return None;
+                }
+                application_id=true;
+            } else { scalar=true; }
         } else {return None;}
         at+=size;
     }
+}
+#[cfg(test)]
+fn property(b: &[u8]) -> Option<([u8; 16], bool)> {
+    property_store(b, false).map(|(volume, scalar, _)| (volume, scalar))
 }
 fn local_info(b:&[u8])->Option<PathBuf> {
     let header=u32_at(b,4)? as usize;
@@ -106,7 +126,12 @@ pub(super) fn icon_target(bytes: &[u8]) -> Option<PathBuf> {
         .then_some(path)
 }
 
-pub(super) fn parse(bytes:&[u8])->Option<Parsed<'_>> {
+#[cfg(test)]
+pub(super) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
+    parse_shortcut(bytes, false)
+}
+
+pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> {
     if bytes.len()<76 || bytes.len()>MAX_BYTES || u32_at(bytes,0)?!=76
         || bytes.get(4..20)?!=[1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70] {return None;}
     let flags=u32_at(bytes,20)?;if flags & !0xff!=0 {return None;}
@@ -122,34 +147,53 @@ pub(super) fn parse(bytes:&[u8])->Option<Parsed<'_>> {
     for bit in [4,8,16,32,64] {
         if flags&bit!=0 {let size=u16_at(bytes,at)? as usize;at=at.checked_add(2+size*if flags&128!=0 {2}else{1})?;bytes.get(..at)?;}
     }
-    let mut volume=None;let mut tracker=false;let mut scalar=false;let mut special=None;let mut known=None;
+    let mut volume=None;let mut tracker=false;let mut scalar=false;let mut app_id=false;
+    let mut special=None;let mut known=None;
     loop {
         let size=u32_at(bytes,at)? as usize;
         if size==0 {if at+4!=bytes.len() {return None;}break;}
         let b=bytes.get(at..at.checked_add(size)?)?;
         match u32_at(b,4)? {
             0xa0000003 if size==96 && !tracker => tracker=true,
-            0xa0000009 if volume.is_none() => {let (v,s)=property(b)?;volume=Some(v);scalar=s;},
-            0xa0000005 if size==16 && special.is_none() && u32_at(b,8)?==5 => special=Some(u32_at(b,12)? as usize),
-            0xa000000b if size==28 && known.is_none() && b.get(8..24)?==DOCUMENTS => known=Some(u32_at(b,24)? as usize),
+            0xa0000009 if volume.is_none() => {let (v,s,a)=property_store(b, registered)?;volume=Some(v);scalar=s;app_id=a;},
+            0xa0000005 if size==16 && special.is_none() => {
+                let id=u32_at(b,8)?;
+                if id!=5 && !(registered && id==u32::MAX) { return None; }
+                special=Some((u32_at(b,12)? as usize,id==u32::MAX));
+            },
+            0xa000000b if size==28 && known.is_none() => {
+                let id=b.get(8..24)?;
+                if id!=DOCUMENTS && !(registered && id==USER_FILES) { return None; }
+                known=Some((u32_at(b,24)? as usize,id==USER_FILES));
+            },
             _=>return None,
         }
         at+=size;
     }
     if special.is_some() && known.is_some() && special!=known {return None;}
-    let folder=if let Some(offset)=special.or(known) {
+    let user_files=known.is_some_and(|(_,user)|user);
+    if special.is_some_and(|(_,user)|user) && !user_files { return None; }
+    let folder=if let Some((offset,profile))=special.or(known) {
         let data=idlist?;
         if offset==0 || !boundaries.contains(&offset) {return None;}
+        if profile {
+            if data.get(2..20)? != USER_FILES_ITEM || boundaries.get(1)!=Some(&offset)
+                || data.get(offset+2)!=Some(&0x74) || boundaries.iter().skip(2)
+                .any(|v| !matches!(data.get(v+2),Some(0x31|0x32))) { return None; }
+            None
+        } else {
         // Only the built-in root item followed by filesystem items. Shell APIs
         // must still validate all three path interpretations before Load.
         if u16_at(data,0)?<20 || data.get(2..4)?!=[0x1f,0x48] || boundaries.iter().skip(1)
             .any(|v| !matches!(data.get(v+2),Some(0x31|0x32))) {return None;}
-        Some((data,offset))
+            Some((data,offset))
+        }
     } else {None};
     // Do not admit the uninterpreted scalar in arbitrary non-folder links.
-    if scalar && folder.is_none() {return None;}
-    let raw_path=if folder.is_some() {Some(local_info(info?)?)} else {None};
-    Some(Parsed {header:(u32_at(bytes,60)? as i32,u16_at(bytes,64)?,volume),folder,raw_path})
+    if scalar && folder.is_none() && !user_files {return None;}
+    let entry_only = folder.is_some() || user_files || app_id;
+    let raw_path=if entry_only {Some(local_info(info?)?)} else {None};
+    Some(Parsed {header:(u32_at(bytes,60)? as i32,u16_at(bytes,64)?,volume),folder,raw_path,user_files,entry_only})
 }
 #[cfg(test)]
 mod tests {
@@ -191,6 +235,20 @@ mod tests {
             assert!(property(&store(&[s,volume()])).is_none(),"offset {at}");
         }
         let s=store(&[scalar(),volume()]);for end in 0..s.len() {assert!(property(&s[..end]).is_none());}
+    }
+    #[test]
+    fn app_id_storage_is_limited_to_registered_shortcuts_and_accepts_shell_padding() {
+        let mut application_id = scalar();
+        application_id[8..24].copy_from_slice(&APP_MODEL);
+        put(&mut application_id, 28, 5);
+        application_id.extend_from_slice(&[0; 2]);
+        put(&mut application_id, 0, 53);
+        put(&mut application_id, 24, 25);
+        let store_data = store(&[application_id.clone(), volume()]);
+        assert!(property_store(&store_data, false).is_none());
+        assert_eq!(property_store(&store_data, true), Some(([0;16], false, true)));
+        application_id[47] = 1;
+        assert!(property_store(&store(&[application_id,volume()]), true).is_none());
     }
     #[test] fn documents_references_require_consistent_ids_item_boundaries_and_local_info() {
         let b=link();let p=parse(&b).unwrap();assert_eq!(p.folder.unwrap().1,22);assert!(p.raw_path.is_some());

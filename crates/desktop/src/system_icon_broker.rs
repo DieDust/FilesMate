@@ -1,6 +1,6 @@
 //! Bounded asynchronous type-icon cache. UI calls only touch the bounded queue/cache.
 use fm_contracts::Cancel;
-use fm_platform_windows::system_icons::IconKey;
+use fm_platform_windows::system_icons::{IconKey, MAX_RESOURCE_BATCH};
 use gpui::RenderImage;
 use std::{collections::{HashMap,HashSet,VecDeque},future::poll_fn,
     sync::{Arc,Mutex,Condvar,atomic::{AtomicUsize,Ordering}},task::{Poll,Waker},time::{Duration,Instant}};
@@ -14,16 +14,23 @@ struct Cached{image:Option<Arc<RenderImage>>,bytes:usize,touched:u64,expires:Ins
 #[derive(Default)]
 struct State{
     generation:u64,revision:u64,clock:u64,bytes:usize,entries:HashMap<IconKey,Cached>,
+    retired:Vec<Arc<RenderImage>>,
     pending:HashSet<(u64,IconKey)>,queue:VecDeque<(u64,IconKey,Cancel)>,wake:Option<Waker>,
     cancel:Cancel,closed:bool,stopped:bool,active:usize,completed:u64,failed:u64,discarded:u64,
 }
 impl State{
+    fn remove(&mut self, key: &IconKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.bytes -= entry.bytes;
+            self.retired.extend(entry.image);
+        }
+    }
     fn put(&mut self,key:IconKey,image:Option<Arc<RenderImage>>){
-        if let Some(old)=self.entries.remove(&key){self.bytes-=old.bytes;}
+        self.remove(&key);
         let bytes=if image.is_some(){key.pixels as usize*key.pixels as usize*4}else{0};
         while self.entries.len()>=ENTRIES||self.bytes+bytes>BYTES{
             let Some(oldest)=self.entries.iter().min_by_key(|(_,v)|v.touched).map(|(k,_)|k.clone()) else{break;};
-            self.bytes-=self.entries.remove(&oldest).unwrap().bytes;
+            self.remove(&oldest);
         }
         self.clock=self.clock.wrapping_add(1);self.bytes+=bytes;
         let expires=Instant::now()+if image.is_some(){SUCCESS_TTL}else{FAILURE_TTL};
@@ -31,11 +38,13 @@ impl State{
     }
     fn clear_generation(&mut self){
         self.cancel.cancel();self.cancel=Cancel::default();self.generation=self.generation.wrapping_add(1);
-        self.queue.clear();self.pending.clear();self.entries.clear();self.bytes=0;
+        self.queue.clear();self.pending.clear();
+        self.retired.extend(self.entries.drain().filter_map(|(_, entry)| entry.image));
+        self.bytes=0;
         self.revision=self.revision.wrapping_add(1);
     }
 }
-type Extractor=Arc<dyn Fn(&IconKey,&Cancel)->Option<Arc<RenderImage>>+Send+Sync>;
+type Extractor=Arc<dyn Fn(&[IconKey],&Cancel)->Option<Vec<Option<Arc<RenderImage>>>>+Send+Sync>;
 pub(super) struct Broker{state:Arc<Mutex<State>>,work:Arc<Condvar>,workers:Arc<AtomicUsize>}
 impl Broker{
     pub(super) fn new(extract:Extractor)->Arc<Self>{
@@ -46,23 +55,45 @@ impl Broker{
             let started=std::thread::Builder::new().name(format!("fm-type-icon-{index}")).spawn(move||{
                 struct Worker(Arc<AtomicUsize>);impl Drop for Worker{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
                 let _worker=Worker(workers);
+                let mut batch_after = Instant::now();
                 loop{
-                    let (generation,key,cancel)={
+                    let (generation,keys,cancel)={
                         let mut s=state.lock().unwrap();
                         while s.queue.is_empty()&&!s.stopped{s=work.wait(s).unwrap();}
                         if s.stopped{break;}
-                        let request=s.queue.pop_front().unwrap();s.active+=1;request
+                        let (generation, first, cancel) = s.queue.pop_front().unwrap();
+                        let batch = first.is_resource() && Instant::now() >= batch_after;
+                        let mut keys = vec![first];
+                        while batch && keys.len() < MAX_RESOURCE_BATCH
+                            && s.queue.front().is_some_and(|(current, key, _)| *current == generation && key.is_resource())
+                        {
+                            keys.push(s.queue.pop_front().unwrap().1);
+                        }
+                        s.active += keys.len();
+                        (generation, keys, cancel)
                     };
                     // Extraction and frame construction never hold the UI-visible lock.
-                    let image=if cancel.is_cancelled(){None}else{
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||extract(&key,&cancel))).unwrap_or(None)
+                    let images=if cancel.is_cancelled(){None}else{
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(||extract(&keys,&cancel))).unwrap_or(None)
                     };
-                    let wake={let mut s=state.lock().unwrap();s.active-=1;s.pending.remove(&(generation,key.clone()));
-                        if generation==s.generation&&!s.closed&&!s.stopped&&!cancel.is_cancelled(){
-                            if image.is_some(){s.completed+=1;}else{s.failed+=1;}
-                            s.put(key,image);
-                        }else{s.discarded+=1;}
-                        s.revision=s.revision.wrapping_add(1);s.wake.take()};
+                    let retry_singly = keys.len() > 1 && images.as_ref().is_none_or(|images| images.len() != keys.len());
+                    if retry_singly { batch_after = Instant::now() + Duration::from_secs(2); }
+                    let wake = {
+                        let mut s = state.lock().unwrap();
+                        s.active -= keys.len();
+                        let mut images = images.into_iter().flatten();
+                        for key in keys {
+                            s.pending.remove(&(generation, key.clone()));
+                            if generation == s.generation && !s.closed && !s.stopped && !cancel.is_cancelled() {
+                                if retry_singly { continue; } // A failed batch does not poison unrelated icon keys.
+                                let image = images.next().flatten();
+                                if image.is_some() { s.completed += 1; } else { s.failed += 1; }
+                                s.put(key, image);
+                            } else { s.discarded += 1; }
+                        }
+                        s.revision = s.revision.wrapping_add(1);
+                        s.wake.take()
+                    };
                     if let Some(wake)=wake{wake.wake();}
                 }
             });
@@ -80,7 +111,7 @@ impl Broker{
         s.clock=s.clock.wrapping_add(1);let clock=s.clock;
         if let Some(entry)=s.entries.get_mut(&key){
             if entry.expires>Instant::now(){entry.touched=clock;return entry.image.clone().map(Lookup::Ready).unwrap_or(Lookup::Fallback);}
-            let old=s.entries.remove(&key).unwrap();s.bytes-=old.bytes;
+            s.remove(&key);
         }
         let generation=s.generation;
         if s.pending.contains(&(generation,key.clone())){return Lookup::Pending;}
@@ -88,7 +119,34 @@ impl Broker{
         let cancel=s.cancel.clone();s.queue.push_back((generation,key.clone(),cancel));s.pending.insert((generation,key));
         self.work.notify_one();Lookup::Pending
     }
+    /// Replace queued file work with the current paint demand. Running batches
+    /// can finish into the bounded cache, and type-association icons keep their queue.
+    pub(super) fn prioritize(&self, keys: Vec<IconKey>) {
+        if self.workers.load(Ordering::Acquire) == 0 { return; }
+        let mut s = self.state.lock().unwrap();
+        if s.closed || s.stopped { return; }
+        let generation = s.generation;
+        let cancel = s.cancel.clone();
+        let mut other = VecDeque::new();
+        while let Some(request) = s.queue.pop_front() {
+            if request.1.is_resource() { s.pending.remove(&(request.0, request.1)); }
+            else { other.push_back(request); }
+        }
+        let now = Instant::now();
+        for key in keys {
+            if s.pending.len() >= QUEUE { break; }
+            if s.entries.get(&key).is_some_and(|entry| entry.expires > now) { continue; }
+            if s.pending.insert((generation, key.clone())) {
+                s.queue.push_back((generation, key, cancel.clone()));
+            }
+        }
+        s.queue.append(&mut other);
+        if !s.queue.is_empty() { self.work.notify_all(); }
+    }
     pub(super) fn invalidate(&self){self.reset(false,false);}
+    pub(super) fn take_retired(&self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.state.lock().unwrap().retired)
+    }
     pub(super) fn begin_shutdown(&self){self.reset(true,false);}
     pub(super) fn resume(&self){
         let wake={let mut s=self.state.lock().unwrap();if s.stopped{return;}s.clear_generation();s.closed=false;s.wake.take()};
@@ -126,6 +184,9 @@ mod tests {
             image::RgbaImage::from_raw(edge as u32, edge as u32, vec![0; edge as usize * edge as usize * 4]).unwrap();
         Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
     }
+    fn test_broker(extract: impl Fn(&IconKey, &Cancel) -> Option<Arc<RenderImage>> + Send + Sync + 'static) -> Arc<Broker> {
+        Broker::new(Arc::new(move |keys, cancel| Some(keys.iter().map(|key| extract(key, cancel)).collect())))
+    }
     #[test]
     fn fixture_cache_enforces_byte_and_entry_budgets() {
         let mut state = State::default();
@@ -150,12 +211,12 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let release = Mutex::new(release_rx);
-        let broker = Broker::new(Arc::new(move |key,_cancel| {
+        let broker = test_broker(move |key,_cancel| {
             counted.fetch_add(1, Ordering::Relaxed);
             let _ = entered_tx.send(());
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(1));
             Some(fixture(key.pixels))
-        }));
+        });
         let key = IconKey::for_name("f.pdf", false, 16., 1.);
         assert!(matches!(broker.lookup(key.clone()), Lookup::Pending));
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -175,12 +236,12 @@ mod tests {
     #[test]
     fn shutdown_cancels_active_extractors_and_never_runs_queued_demands() {
         let calls=Arc::new(AtomicUsize::new(0));let counted=calls.clone();let observed=Arc::new(AtomicUsize::new(0));let cancelled=observed.clone();let (tx,rx)=mpsc::sync_channel(2);
-        let broker=Broker::new(Arc::new(move|_,cancel| {
+        let broker=test_broker(move|_,cancel| {
             counted.fetch_add(1,Ordering::AcqRel);tx.send(()).unwrap();
             let deadline=Instant::now()+Duration::from_secs(1);
             while !cancel.is_cancelled()&&Instant::now()<deadline{std::thread::yield_now();}
             if cancel.is_cancelled(){cancelled.fetch_add(1,Ordering::AcqRel);}None
-        }));
+        });
         for name in ["f.a","f.b"]{assert!(matches!(broker.lookup(IconKey::for_name(name,false,16.,1.)),Lookup::Pending));}
         for _ in 0..2{rx.recv_timeout(Duration::from_secs(1)).unwrap();}
         for index in 0..10{assert!(matches!(broker.lookup(IconKey::for_name(&format!("f.queue{index}"),false,16.,1.)),Lookup::Pending));}
@@ -191,7 +252,7 @@ mod tests {
     #[test]
     fn negative_cache_retries_after_expiry_and_shutdown_can_resume() {
         let calls=Arc::new(AtomicUsize::new(0));let counted=calls.clone();
-        let broker=Broker::new(Arc::new(move|_,_|{counted.fetch_add(1,Ordering::AcqRel);None}));
+        let broker=test_broker(move|_,_|{counted.fetch_add(1,Ordering::AcqRel);None});
         let key=IconKey::for_name("f.unknown",false,16.,1.);assert!(matches!(broker.lookup(key.clone()),Lookup::Pending));
         let deadline=Instant::now()+Duration::from_secs(1);
         while broker.state.lock().unwrap().entries.is_empty()&&Instant::now()<deadline{std::thread::yield_now();}

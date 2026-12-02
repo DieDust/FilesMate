@@ -166,7 +166,9 @@ pub fn default_width(column: Column) -> f32 {
         Column::Attributes => 180.,
         Column::Extension => 100.,
         Column::Tags => 176.,
-        Column::NameLength | Column::ReadOnly | Column::Compressed => 110.,
+        Column::FolderName => 164.,
+        Column::NameLength | Column::PathLength | Column::ReadOnly | Column::Compressed
+        | Column::Hidden | Column::System | Column::ArchiveFlag | Column::Encrypted => 110.,
     }
 }
 impl ViewPreferences {

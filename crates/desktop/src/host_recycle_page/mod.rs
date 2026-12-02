@@ -6,7 +6,6 @@ pub(crate) mod empty_executor;
 pub(crate) mod interaction;
 mod selection;
 mod projection;
-mod menus;
 use crate::*;
 use fm_recycle_bin::{Failure, RecycleIdentity};
 use selection::Intent;
@@ -143,8 +142,9 @@ impl Browser {
         let stamp = projection::Stamp { session: tab.session.id, ticket: page.ticket?,
             revision: hub.recycle.revision(), presentation: self.recycle_input.presentation };
         let mut cached = self.recycle_input.projection.borrow_mut();
-        if cached.as_ref().is_none_or(|p| p.stamp != stamp) {
-            *cached = Some(projection::Projection::new(stamp, &page.entries, self.recycle_input.options));
+        if !cached.as_mut().is_some_and(|projection| projection.retag(stamp, page.entries.len())) {
+            *cached = Some(projection::Projection::new(stamp, &page.entries, &tab.options,
+                self.recycle_input.filter.as_ref().map(|(_, filter)| filter)));
         }
         cached.clone()
     }
@@ -199,19 +199,16 @@ impl Browser {
     }
     pub(super) fn recycle_action_state(&self,key:&str,cx:&App)->ui_catalog::CommandState {
         if key=="open-recycle-bin" {return ui_catalog::CommandState::enabled(self.is_primary);}
-        if matches!(key,"recycle-sort-menu"|"recycle-filter-menu"|"recycle-view-menu") {
-            return ui_catalog::CommandState::enabled(self.recycle_projection(cx)
-                .is_some_and(|p|self.recycle_presentation_available(p.stamp,cx)));
-        }
-        let session=self.tabs[self.active].session.id;
+        let Some(session) = self.active_recycle_session(cx) else {
+            return ui_catalog::CommandState::enabled(false);
+        };
         if key=="recycle-empty" {
             let ticket=self.operations.read(cx).recycle.page(session).and_then(|p|p.ticket);
             return ui_catalog::CommandState::enabled(empty_entry::available(self,session,ticket,cx));
         }
         let hub=self.operations.read(cx);
         let page=hub.recycle.page(session);
-        let active=self.tabs[self.active].kind==TabKind::Recycle;
-        let allowed=active && page.is_some_and(|p|match key {
+        let allowed=page.is_some_and(|p|match key {
             "recycle-refresh"=>!hub.busy && hub.system_pending==0 && !hub.recycle.is_busy() && !fm_platform_windows::native_drag::is_active(),
             "recycle-restore"=>!hub.busy && hub.system_pending==0 && !hub.recycle.is_busy()
                 && !fm_platform_windows::native_drag::is_active() && !p.running && p.selected_count()>0 && !hub.recycle.refresh_required(session)
@@ -221,6 +218,64 @@ impl Browser {
             _=>false,
         });
         ui_catalog::CommandState::enabled(allowed)
+    }
+    pub(super) fn active_recycle_session(&self, cx: &App) -> Option<u64> {
+        let tab = self.tabs.get(self.active)?;
+        (tab.kind == TabKind::Recycle && !tab.sleeping && self.session_closing.is_none()
+            && self.operations.read(cx).recycle.page(tab.session.id).is_some()).then_some(tab.session.id)
+    }
+    pub(crate) fn recycle_filter_draft(&self) -> fm_query::suggestions::SavedSearch {
+        self.recycle_input.filter.as_ref().map_or_else(Default::default, |(saved, _)| saved.clone())
+    }
+    pub(crate) fn apply_recycle_filter(&mut self, saved: fm_query::suggestions::SavedSearch, cx: &mut Context<Self>) {
+        let Some(session) = self.active_recycle_session(cx) else { return; };
+        let result = (|| {
+            saved.validate_listing_filter()?;
+            let categories = self.preferences.read(cx).prefs.search.category_values()?;
+            let category = categories.iter().find(|category| category.id == saved.category_id)
+                .ok_or_else(|| fm_settings::localization::tr("分类已删除，请重新选择").to_owned())?;
+            fm_index::EntryPredicate::new(&saved.query, category)
+        })();
+        let filter = match result {
+            Ok(filter) => filter,
+            Err(error) => { self.operation_error(fm_settings::localization::validation_error(&error), cx); return; }
+        };
+        if self.recycle_filter_draft() == saved { return; }
+        // Filter changes must not leave hidden items selected for Restore.
+        let ticket = self.operations.read(cx).recycle.page(session)
+            .filter(|page| page.selected_count() > 0).and_then(|page| page.ticket);
+        if let Some(ticket) = ticket {
+            if !self.operations.update(cx, |hub, cx| {
+                let cleared = hub.recycle.replace_selection(session, ticket, &[]);
+                if cleared { cx.notify(); }
+                cleared
+            }) { return; }
+        }
+        self.tabs[self.active].recycle_anchor = None;
+        self.tabs[self.active].recycle_cursor = None;
+        self.recycle_input.filter = Some((saved, filter));
+        self.refresh_recycle_projection(cx);
+    }
+    pub(crate) fn refresh_recycle_projection(&mut self, cx: &mut Context<Self>) {
+        self.recycle_marquee_cancel(cx);
+        self.recycle_input.invalidate_presentation();
+        self.tabs[self.active].scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.accessibility_epoch += 1;
+        cx.notify();
+    }
+    pub(super) fn recycle_toolbar_command(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.active_recycle_session(cx) else { return; };
+        if !self.chrome_action_enabled(key, cx) { return; }
+        let ticket = self.operations.read(cx).recycle.page(session).and_then(|p| p.ticket);
+        match key {
+            "recycle-empty" => empty_entry::request(self, session, ticket, cx),
+            "recycle-restore" => {
+                if let Some(ticket) = ticket { self.restore_recycle_if_current(session, ticket, cx); }
+            }
+            "recycle-refresh" => self.recycle_command(session, false, cx),
+            "recycle-cancel" => self.cancel_recycle(cx),
+            _ => {}
+        }
     }
     fn restore_recycle_if_current(&mut self,session:u64,ticket:fm_recycle_bin::RecycleTicket,cx:&mut Context<Self>) {
         if !self.chrome_action_enabled("recycle-restore",cx) {return;}

@@ -13,7 +13,7 @@ pub(crate) struct Contents {
     pub modes: AnyElement,
     pub format: Option<AnyElement>,
     pub default_open: Option<AnyElement>,
-    pub navigation: [AnyElement; 2],
+    pub navigation: AnyElement,
     pub window: [AnyElement; 2],
 }
 pub(crate) fn header(theme: &ThemeSnapshot, content: Contents) -> Stateful<Div> {
@@ -28,8 +28,7 @@ pub(crate) fn header(theme: &ThemeSnapshot, content: Contents) -> Stateful<Div> 
         .children(content.format)
         .child(div().flex_shrink_0().child(content.modes))
         .children(content.default_open)
-        .child(div().flex().items_center().flex_shrink_0().gap(px(theme.gap * 0.25))
-            .children(content.navigation))
+        .child(div().flex_shrink_0().child(content.navigation))
         .child(div().flex().items_center().flex_shrink_0().gap(px(theme.gap * 0.25))
             .pl(px(theme.gap * 0.5)).border_l_1().border_color(divider_color(theme))
             .children(content.window))

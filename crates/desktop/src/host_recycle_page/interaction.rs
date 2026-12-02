@@ -17,11 +17,9 @@ struct Gesture { binding: Binding, start: (f32, f32), current: (f32, f32), mode:
 pub(crate) struct State {
     pub viewport: Cell<Option<Bounds<Pixels>>>,
     pub origin: Cell<Option<Point<Pixels>>>,
-    pub horizontal: ScrollHandle,
-    pub(super) options: projection::Options,
+    pub(super) filter: Option<(fm_query::suggestions::SavedSearch, fm_index::EntryPredicate)>,
     pub(super) presentation: u64,
     pub(super) projection: RefCell<Option<projection::Projection>>,
-    pub(super) menu_anchors: BTreeMap<super::menus::Menu, Point<Pixels>>,
     painted: BTreeMap<usize, PaintedRow>,
     pointer: input::Pointer<RowKey>,
     gesture: Option<Gesture>,
@@ -64,7 +62,7 @@ impl Browser {
         let projection = self.recycle_projection(cx)?;
         Some(Binding { stamp: projection.stamp,
             viewport: self.recycle_input.viewport.get()?, origin: self.recycle_input.origin.get()?, vertical: -f32::from(tab.scroll.0.borrow().base_handle.offset().y),
-            horizontal: -f32::from(self.recycle_input.horizontal.offset().x), row_height: super::render::row_height(self.theme.read(cx)),
+            horizontal: -f32::from(tab.horizontal.offset().x), row_height: super::render::row_height(self.theme.read(cx)),
             count: projection.sources.len(), active: w.is_window_active() })
     }
     fn recycle_cells(&self, binding: Binding, cx: &App) -> Vec<CellHit> {

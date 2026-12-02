@@ -13,11 +13,13 @@ mod model;
 pub(crate) enum Action {
     ZoomOut,
     ResetZoom,
+    Fit,
     ZoomIn,
     TogglePlaying,
     /// Normalized position in the accepted animation's actual duration.
     SeekTo(f32),
     ToggleLoop,
+    StepFrame(bool),
 }
 pub(crate) type OnAction = Rc<dyn Fn(Action, &mut Window, &mut App)>;
 
@@ -32,6 +34,9 @@ pub(crate) enum Kind {
     Timeline,
     Duration,
     Loop,
+    Fit,
+    PreviousFrame,
+    NextFrame,
 }
 
 pub(crate) struct ControlState {
@@ -47,6 +52,8 @@ pub(crate) struct ControlState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ImageState {
     pub native_pixels: bool,
+    pub show_fit: bool,
+    pub fitted: bool,
     /// Actual owner zoom ratio, with 1 representing 100 percent.
     pub zoom: f32,
     pub enabled: bool,
@@ -61,6 +68,8 @@ pub(crate) struct ImageLabels {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AnimationState {
+    pub frame: usize,
+    pub frames: usize,
     pub playing: bool,
     /// Accepted current animation position, not wall-clock uptime.
     pub elapsed_ms: u64,
@@ -164,6 +173,12 @@ pub(crate) fn image_toolbar(
         label: model::zoom_accessible(state.zoom,&reset_action), enabled: valid, selected: false,
         value: valid.then_some(f64::from(state.zoom) * 100.)}, None,
         Some(model::zoom_label(state.zoom)), &on_action, decorate);
+    let fit = state.show_fit.then(|| {
+        let label = fm_settings::localization::tr("preview.image.fit");
+        button(&zoom_theme, ControlState {kind: Kind::Fit, action: Some(Action::Fit),
+            label: label.into(), enabled: valid, selected: state.fitted, value: None},
+            Some(Glyph::Maximize), None, &on_action, decorate)
+    });
     let into = button(&zoom_theme, ControlState {kind: Kind::ZoomIn, action: Some(Action::ZoomIn),
         label: labels.zoom_in, enabled: valid && state.can_zoom_in, selected: false, value: None},
         Some(Glyph::Add), None, &on_action, decorate);
@@ -179,7 +194,7 @@ pub(crate) fn image_toolbar(
         }));
     }
     tool_strip(theme).border_b_1().child(tool_row(theme).gap(px(theme.gap)).child(dimensions)
-        .child(tool_group(theme).children([out, zoom, into])))
+        .child(tool_group(theme).children(fit).children([out, zoom, into])))
 }
 
 fn time_control(
@@ -296,8 +311,22 @@ pub(crate) fn animation_transport(
     let loop_control = button(theme, ControlState {kind: Kind::Loop, action: Some(Action::ToggleLoop),
         label: labels.loop_playback, enabled: state.enabled, selected: state.looping, value: None},
         Some(Glyph::Refresh), None, &on_action, decorate);
+    let frames = (state.frames > 1).then(|| {
+        let tr = fm_settings::localization::tr;
+        let previous = button(theme, ControlState { kind: Kind::PreviousFrame, action: Some(Action::StepFrame(false)),
+            label: tr("preview.animation.previous_frame").into(), enabled: state.enabled && state.frame > 0,
+            selected: false, value: None }, Some(Glyph::PreviousFile), None, &on_action, decorate);
+        let next = button(theme, ControlState { kind: Kind::NextFrame, action: Some(Action::StepFrame(true)),
+            label: tr("preview.animation.next_frame").into(), enabled: state.enabled && state.frame + 1 < state.frames,
+            selected: false, value: None }, Some(Glyph::NextFile), None, &on_action, decorate);
+        div().flex_none().flex().items_center().border_l_1().pl(px(theme.gap * 0.5))
+            .border_color(super::common_header::divider_color(theme)).child(previous)
+            .child(div().flex_none().text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
+                .child(format!("{} / {}", state.frame + 1, state.frames)))
+            .child(next)
+    });
     super::body_style::panel(div(), theme, theme.raised)
         .w_full().min_w_0().flex_none().flex().items_center()
         .gap(px(theme.gap * 0.5)).px(px(theme.gap * 0.5)).py(px(3.))
-        .children([play, elapsed, track, duration, loop_control])
+        .children([play, elapsed, track, duration, loop_control]).children(frames)
 }

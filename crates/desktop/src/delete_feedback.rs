@@ -109,7 +109,7 @@ impl State {
                     let friendly=crate::operation_feedback_model::recycle_error_details(r);
                     details.push_str(if friendly.len()==1{friendly[0].as_str()}else{e.as_str()});
                 }
-                ItemState::OutcomeUnknown(e)=>{details.push_str(unknown_hint());details.push('\n');details.push_str(e);}
+                ItemState::OutcomeUnknown(_)=>details.push_str(unknown_hint()),
                 ItemState::Cancelled=>details.push_str(label("已取消","已取消","Cancelled","キャンセルされました")),
                 ItemState::Skipped=>details.push_str(label("已跳过","已略過","Skipped","スキップしました")),
                 ItemState::Complete=>details.push_str(unknown_hint()),
@@ -158,6 +158,10 @@ impl Browser {
         let path = running.and_then(|request| live.and_then(|progress| progress.source.as_ref())
             .or_else(|| request.captured.sources.first())).map(target).or(n.path);
         let active = transfer.map(|progress| progress.kind).or(running.map(|_| FileOperationKind::Recycle));
+        let record_kind = hub.history.as_ref().and_then(|history|
+            history.recent.iter().find(|entry| entry.report.operation == n.id))
+            .map(|entry| FileOperationKind::for_command(&entry.report.command));
+        let recorded = active.is_none() && record_kind.is_some() && self.file_history_visible(cx);
         let transferred = transfer.is_some();
         let identity = (if transferred { "transfer-notice-entry" } else { "delete-notice-entry" }, n.revision);
         let theme = self.theme.read(cx).clone();
@@ -180,12 +184,7 @@ impl Browser {
                 .child(div().size(px(29.)).flex_none().rounded_full().flex().items_center().justify_center()
                     .bg(rgba((accent << 8) | 0x21))
                     .child(ui_style::glyph(if n.error { ui_catalog::Glyph::Info } else {
-                        match active {
-                            Some(FileOperationKind::Copy) => ui_catalog::Glyph::Copy,
-                            Some(FileOperationKind::Move) => ui_catalog::Glyph::Folder,
-                            Some(FileOperationKind::Recycle) => ui_catalog::Glyph::Recycle,
-                            _ => ui_catalog::Glyph::Check,
-                        }
+                        active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
                     }, 15., accent)))
                 .child(title).child(close));
         if let Some((done, total, ratio)) = progress {
@@ -227,7 +226,12 @@ impl Browser {
                 });
             },cx));
         }
-        if n.retry { body = body.child(actions); }
+        if recorded {
+            actions=actions.child(self.settings_button(897627,fm_settings::localization::tr("history.card.view_activity"),true,|host,cx|{
+                host.toggle_operation_details(cx);
+            },cx));
+        }
+        if n.retry || recorded { body = body.child(actions); }
         div().child(Self::anchor_operation_panel(window,
             ui_style::appear_menu(identity, body, &theme, true), 90))
     }

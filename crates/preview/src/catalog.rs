@@ -1,6 +1,7 @@
 //! Bounded, read-only catalog capture for directory and ZIP preview bodies.
 //! ZIP contents are never extracted or executed; payload CRCs are not verified by a catalog read.
 use fm_contracts::Cancel;
+use serde::{Deserialize, Serialize};
 #[path="zip_names.rs"] mod zip_names;
 use std::{fs, io::{self, Read, Seek, SeekFrom}, path::Path, time::{Duration, Instant}};
 
@@ -9,7 +10,7 @@ const DIRECTORY_TIME: Duration = Duration::from_millis(250);
 const CENTRAL_BYTES: u64 = 2 * 1024 * 1024;
 const CENTRAL_ENTRIES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
@@ -17,7 +18,7 @@ pub struct Entry {
     /// Stable kind identity; the presentation owner supplies localized display text.
     pub kind: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub entries: Vec<Entry>,
     /// Directory: observed names, a lower bound when truncated. ZIP: exact central entry count.
@@ -80,7 +81,7 @@ pub fn directory(path: &Path, cancel: &Cancel) -> io::Result<Catalog> {
         let (is_dir, size, kind) = match entry.file_type() {
             Ok(kind) if kind.is_symlink() => (false, None, "Symbolic link"),
             Ok(kind) if kind.is_dir() => (true, None, "Directory"),
-            Ok(kind) if kind.is_file() => match fs::symlink_metadata(entry.path()) {
+            Ok(kind) if kind.is_file() => match entry.metadata() {
                 Ok(metadata) if metadata.file_type().is_symlink() => (false, None, "Symbolic link"),
                 Ok(metadata) if metadata.is_dir() => (true, None, "Directory"),
                 Ok(metadata) => (false, Some(metadata.len()), "File"),

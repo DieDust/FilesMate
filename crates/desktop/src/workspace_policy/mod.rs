@@ -113,9 +113,7 @@ impl Browser {
     pub(crate) fn open_external_input_target(&mut self,target:fm_application::input_path::Target,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
         let reply=self.open_external_directory_reason(target.directory.clone(),cx);
         if reply==fm_settings::single_instance::activation_reply::Reply::Accepted&&target.selected.is_some(){
-            if let Some(index)=self.tabs.iter().position(|tab|tab.kind==TabKind::Directory&&tab.session.directory==target.directory.path){
-                self.navigate_input_target(index,target,cx);
-            }
+            self.navigate_input_target(self.active,target,cx);
         }
         reply
     }
@@ -245,7 +243,9 @@ impl Browser {
             return;
         }
         let policy = self.preferences.read(cx).prefs.workspace.navigation;
-        match policy.open_destination(explicit, self.tabs[index].kind == TabKind::Directory) {
+        let destination = policy.open_destination(explicit, self.tabs[index].kind == TabKind::Directory);
+        if explicit.is_none() && self.reuse_open_directory(index, &file, destination, cx) { return; }
+        match destination {
             OpenTarget::CurrentTab => {
                 self.navigate_expected_at(index, file.path, Some(file.id), cx)
             }

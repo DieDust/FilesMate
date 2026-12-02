@@ -65,5 +65,5 @@ pub(crate) fn consume(host: &mut Browser, window: &mut Window, cx: &mut Context<
         Item::heading(fm_settings::localization::tr(warning)),
         Item::command(56531, fm_settings::localization::tr("取消")),
         Item::command(56532, fm_settings::localization::tr(confirm_label)),
-    ]), BTreeMap::new(), commands, point(window.viewport_size().width - px(320.), px(120.)), window, cx);
+    ]), BTreeMap::new(), commands, host.main_menu_anchor("recycle-empty", cx), window, cx);
 }

@@ -173,7 +173,7 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
         let parent = entry.parent.and_then(|block| controller.ids.get().node(a11y::Kind::Heading(block))).unwrap_or(tree_id);
         let title = if entry.title.is_empty() { fm_settings::localization::tr("preview.pdf.outline.untitled").to_owned() } else { entry.title.clone() };
         let mut row = div().relative().min_w_0().w_full().flex_shrink_0().flex().items_center()
-            .gap(px(theme.gap * 0.25)).rounded(px(corners.row))
+            .gap(px(theme.gap * 0.25)).rounded(px(corners.control))
             .pl(px(super::layout::indentation(entry.depth, plan.drawn, theme.details_font_size, theme.gap) + theme.gap * 0.4))
             .when(active, |d| d.bg(rgb(selected)).child(div().absolute().left(px(2.)).top(px(5.)).bottom(px(5.))
                 .w(px(2.)).rounded(px(1.)).bg(rgb(theme.accent))));
@@ -186,7 +186,7 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
         } else { row = row.child(div().w(px(theme.details_font_size * 1.5)).flex_shrink_0()); }
         let kind = a11y::Kind::Heading(block); let focus = controller.focus(block, false, cx); let run = controller.action(kind, scroll, focus.clone());
         let title_hint = title.clone(); let hint_theme = theme.clone();
-        let visual = button(("markdown-directory-title", block).into(), focus.clone(), run.clone(), theme, corners.row)
+        let visual = button(("markdown-directory-title", block).into(), focus.clone(), run.clone(), theme, corners.control)
             .flex_1().min_w_0().min_h(px((theme.details_font_size * 1.95).max(23.)))
             .flex().items_center().px(px(theme.gap * 0.4)).overflow_hidden()
             .text_color(rgb(if active { active_ink } else { theme.text }))

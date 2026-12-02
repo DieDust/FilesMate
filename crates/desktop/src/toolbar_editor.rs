@@ -3,7 +3,7 @@ use super::*;
 use fm_platform_windows::accessibility::Role;
 use fm_settings::{Toolbar, localization::tr};
 
-use fm_settings::toolbar_layout::{EDIT_GROUPS, edit_group};
+use fm_settings::toolbar_layout::{EDIT_GROUPS, ITEM_KEYS, edit_group};
 
 #[derive(Clone)]
 struct ToolDrag { owner: EntityId, key: &'static str, label: String, theme: Entity<ThemeSnapshot> }
@@ -409,7 +409,7 @@ impl Browser {
     fn render_toolbar_live_preview(&self, toolbar: Toolbar, width: f32, window: &Window,
         cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.read(cx).clone();
-        let (keys, plan, more, toolbar) = chrome_ui::toolbar_plan::measured_plan(toolbar, width, &theme, window, self.is_primary, true);
+        let (keys, plan, more, toolbar) = chrome_ui::toolbar_plan::measured_plan(toolbar, width, &theme, window, self.is_primary, true, false);
         let mut left = Vec::new();
         let mut right = Vec::new();
         for key in plan.primary.iter().filter_map(|key| keys.iter().copied().find(|candidate| candidate == key)) {

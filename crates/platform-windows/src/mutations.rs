@@ -32,6 +32,16 @@ pub fn batch_lease(path: &Path) -> io::Result<File> {
         .custom_flags(0x02000000 | 0x00200000)
         .open(path)
 }
+/// Creates private staging with a handle that can publish the same object by rename.
+pub fn create_rename_stage(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(0xc001_0000) // GENERIC_READ | GENERIC_WRITE | DELETE
+        .share_mode(1)
+        .create_new(true)
+        .open(path)
+}
 /// Until stream-aware receipts exist, never silently drop alternate file data.
 pub fn reject_alternate_streams(path: &Path) -> io::Result<()> {
     #[repr(C)]

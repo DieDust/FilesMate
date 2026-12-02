@@ -21,6 +21,13 @@ impl Browser {
             return ui_catalog::CommandState::enabled(self.functionality.auto_sizes || self.tabs[self.active].kind==TabKind::Directory)
                 .checked(self.functionality.auto_sizes);
         }
+        if tab.kind == TabKind::Recycle {
+            match key {
+                "view-menu" | "preview-pane" | "menu" => return ui_catalog::CommandState::enabled(false),
+                "filter-menu" | "sort-menu" => return ui_catalog::CommandState::enabled(self.active_recycle_session(cx).is_some()),
+                _ => {}
+            }
+        }
         if key=="filter-menu" {
             let tab=&self.tabs[self.active];
             return ui_catalog::CommandState::enabled((tab.kind==TabKind::Directory || key=="filter-menu" && tab.kind==TabKind::Search)

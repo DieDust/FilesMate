@@ -77,7 +77,8 @@ pub(crate) struct InlinePrimary {
     pub parent: String,
 }
 pub struct QuickRow {
-    pub(crate) file_id: fm_contracts::FileId,
+    pub(crate) file: fm_contracts::LocatedFile,
+    pub(crate) actor_index: usize,
     pub(crate) is_dir: bool,
     pub(crate) excerpt: Option<crate::body_content::Hit>,
     pub title_matches: Vec<std::ops::Range<usize>>,
@@ -181,6 +182,7 @@ pub struct SearchPanel {
     size_editor: SizeEditor,
     date_editor: DateEditor,
     filter_only: bool,
+    recycle_filter: bool,
     modified: Entity<Input>,
     date_start: Entity<Input>,
     date_end: Entity<Input>,
@@ -234,6 +236,7 @@ pub struct SearchPanel {
     quick_filter_advanced: bool,
     quick_filter_scroll: ScrollHandle,
     quick_navigation: quick_navigation::QuickNavigation<(fm_contracts::Ticket, u64)>,
+    quick_actor_order: Vec<usize>,
     focused_control: Option<String>,
     hovered_result: Option<String>,
     quick_page_size: usize,
@@ -332,6 +335,7 @@ impl SearchPanel {
             size_editor: SizeEditor::default(),
             date_editor: DateEditor::default(),
             filter_only: false,
+            recycle_filter: false,
             modified,
             date_start,
             date_end,
@@ -384,6 +388,7 @@ impl SearchPanel {
             quick_filter_advanced: false,
             quick_filter_scroll: ScrollHandle::new(),
             quick_navigation: Default::default(),
+            quick_actor_order: Vec::new(),
             focused_control: None,
             hovered_result: None,
             quick_page_size: 1,
@@ -542,7 +547,8 @@ impl SearchPanel {
                     && status.view_query_generation == Some(status.query_generation)
                     && status.ticket.is_some_and(|ticket| ticket.session == status.session));
             let closing = s.quick_size_frozen;
-            let presented = if show_results && (accepted || closing) { rows.len().min(QUICK_FILE_LIMIT) } else { 0 };
+            let indexed_count = if show_results && (accepted || closing) { rows.len().min(QUICK_FILE_LIMIT) } else { 0 };
+            rows.truncate(indexed_count);
             let show_more = (s.more.is_some() || s.quick_more_pending) && show_results && accepted
                 && error.is_none() && s.popup.is_none() && status.is_some_and(|v| v.total > 0);
             let limit = quick_window::height_limit(w, m.gap).unwrap_or_else(|| {
@@ -552,7 +558,7 @@ impl SearchPanel {
                 })
             });
             let extra_count = if show_results { s.content_projection.additional.len() } else { 0 };
-            let snippet_height:f32=rows.iter().take(presented).filter_map(|r|r.excerpt.as_ref())
+            let snippet_height:f32=rows.iter().filter_map(|r|r.excerpt.as_ref())
                 .chain(s.content_projection.additional.iter().take(extra_count).map(|x|&x.hit))
                 .map(|h|quick_modes::excerpt_height(&t,h.visible_line_count(s.content_projection.line_limit))).sum();
             let notice_height = if !s.filter_message().is_empty() && s.popup.is_none() {
@@ -561,27 +567,41 @@ impl SearchPanel {
             let body_only = s.content_projection.mode == fm_settings::search_preferences::GlobalSearchMode::Text;
             let pending_files = show_results && !accepted && error.is_none()
                 && status.is_some_and(|v| matches!(v.index_progress, QuickIndexProgress::Ready | QuickIndexProgress::Updating));
-            let mut app_lane = if composing || typed_path || (pending_files && !closing)
-                || body_only {
-                None
+            let apps = if show_results && (!pending_files || closing) && !body_only {
+                s.fresh_app_section(cx)
+            } else { None };
+            let mut app_rows = Vec::new();
+            if let Some(apps) = apps.as_ref() {
+                let mut separate_count = 0;
+                for (index, app) in apps.rows.iter().enumerate() {
+                    let mirror = rows.iter().position(|row| row.open.is_some() && app.mirrors(&row.file));
+                    if let Some(position) = mirror {
+                        if apps.open_token(index).is_some() {
+                            app_rows.push((index, Some(rows.remove(position))));
+                        }
+                    } else if separate_count < layout::QUICK_APP_SLOTS {
+                        app_rows.push((index, None));
+                        separate_count += 1;
+                    }
+                }
             }
-                else { s.render_app_lane(&mut rows[..presented], style, m, w, cx) };
-            let has_app_matches = app_lane.is_some();
-            let app_height = app_lane.as_ref().map_or(0., |(_, h)| *h + m.gap);
+            let presented = rows.len();
+            let app_count = app_rows.len();
+            let has_app_matches = app_count > 0;
             let body_notice=(!s.content_projection.notice.is_empty() && show_results
                 && s.content_projection.mode!=fm_settings::search_preferences::GlobalSearchMode::Files)
                 .then(||s.content_projection.notice.clone());
             let body_notice_height=body_notice.as_ref().map_or(0., |_| (roles.quick_details_size*1.4).ceil()*2.+m.gap);
             let summary_height = s.quick_summary_height(m, cx) + body_notice_height;
-            let app_position = if has_app_matches { s.registered_app_position(&rows[..presented], cx) }
-                else { presented };
+            let app_position = app_rows.first().zip(apps.as_ref()).map_or(presented,
+                |(&(index, _), apps)| s.registered_app_position(&apps.rows[index], &rows, &draft, cx));
             let sections = result_layout::indexed_sections(rows[..app_position].iter().map(|row| row.is_dir))
                 .into_iter().flatten().chain(result_layout::indexed_sections(
                     rows[app_position..presented].iter().map(|row| row.is_dir))
                     .into_iter().flatten().map(|(index, kind)| (app_position + index, kind)))
                 .collect::<Vec<_>>();
             let section_height = quick_section_height(style);
-            let empty = show_results && presented == 0 && extra_count == 0;
+            let empty = show_results && indexed_count == 0 && extra_count == 0;
             let feedback = status.filter(|_| !composing && !typed_path).and_then(|status| {
                 if body_only {
                     return (empty && body_notice.is_none()).then(|| {
@@ -636,7 +656,7 @@ impl SearchPanel {
             let footer_history = !composing && !show_results && !s.content_menu.open
                 && s.history_enabled && !s.history.entries().is_empty();
             let footer_has_content = feedback.is_some() || has_app_matches || footer_history
-                || (accepted && presented > 0)
+                || (accepted && indexed_count > 0)
                 || (body_only && s.content_projection.completed && extra_count > 0);
             let show_footer = show_more || (footer_has_content && !typed_path && s.popup.is_none()
                 && height_budget >= style.chrome_height() + header_extras + min_results + style.footer_height());
@@ -646,19 +666,21 @@ impl SearchPanel {
             let inline_feedback = feedback.as_ref().filter(|_| !show_footer && !advanced);
             let inline_height = inline_feedback.map_or(0., |_| style.status_height());
             let content_height = if advanced { 0. } else {
-                (presented + extra_count) as f32 * style.row + snippet_height + app_height + inline_height
-                    + (sections.len() + usize::from(extra_count > 0)) as f32 * section_height
+                (presented + app_count + extra_count) as f32 * style.row + snippet_height + inline_height
+                    + (sections.len() + usize::from(extra_count > 0) + usize::from(has_app_matches)) as f32 * section_height
             };
             let results_visible = has_rows && !advanced;
             if results_visible && !s.quick_results_visible && !closing {
                 s.quick_result_entry.begin();
             }
             s.quick_results_visible = results_visible;
-            let visible_headings = sections.iter().take_while(|(index, _)| *index < compact::VISIBLE_ROWS).count()
+            let visible_headings = sections.iter().filter(|(index, _)| {
+                let preceding_apps = if *index >= app_position { app_count } else { 0 };
+                *index + preceding_apps < compact::VISIBLE_ROWS
+            }).count()
                 + usize::from(has_app_matches && app_position < compact::VISIBLE_ROWS)
-                + usize::from(extra_count > 0 && presented < compact::VISIBLE_ROWS);
-            let heading_space = visible_headings as f32 * section_height
-                + if has_app_matches && app_position < compact::VISIBLE_ROWS { m.gap } else { 0. };
+                + usize::from(extra_count > 0 && presented + app_count < compact::VISIBLE_ROWS);
+            let heading_space = visible_headings as f32 * section_height;
             let mut extent = compact::Extent::for_content(style, limit, extras, content_height, heading_space);
             let viewport_height=f32::from(w.viewport_size().height);
             let sizing=quick_window::native_sizing(w);
@@ -731,26 +753,57 @@ impl SearchPanel {
                     s.clear_quick_focus_scroll();
                 }
             }
-            let complete = status.is_some_and(|v| presented == v.total.min(50));
-            let available = s.quick_navigation.target().and_then(|index| rows.get(index))
+            let complete = status.is_some_and(|v| indexed_count == v.total.min(QUICK_FILE_LIMIT));
+            let available = s.quick_navigation.target().and_then(|index| {
+                rows.iter().chain(app_rows.iter().filter_map(|(_, row)| row.as_ref()))
+                    .find(|row| row.actor_index == index)
+            })
                 .is_some_and(|row| row.open.is_some());
             let reveal = query.and_then(|query| s.quick_navigation.consume(
                 query, status.and_then(|v| v.primary_index), complete, available,
             ));
             let mut headings = sections.iter().copied().enumerate().peekable();
-            for (index,row) in rows.into_iter().take(if advanced { 0 } else { presented }).enumerate() {
-                if index == app_position && let Some((lane, _)) = app_lane.take() {
-                    results = results.child(div().flex_none().pb(px(m.gap)).child(lane));
+            let mut scroll_slots = [None; QUICK_FILE_LIMIT];
+            let mut child_slot = 0;
+            s.quick_actor_order.clear();
+            if !advanced {
+                let mut files = rows.into_iter();
+                let mut app_rows = app_rows.into_iter();
+                for index in 0..=presented {
+                    if index == app_position && has_app_matches && let Some(apps) = apps.as_ref() {
+                        results = results.child(quick_section(result_layout::Section::Apps, 4, style, &t, frame));
+                        child_slot += 1;
+                        let mut app_slot = 0;
+                        for (app_index, mirror) in app_rows.by_ref() {
+                            let line = if let Some(mut row) = mirror {
+                                let app = &apps.rows[app_index];
+                                row.title.clone_from(&app.label);
+                                row.title_matches.retain(|range| range.end <= row.title.len());
+                                row.kind = fm_settings::localization::tr("应用程序").into();
+                                let i = row.actor_index;
+                                scroll_slots[i] = Some(child_slot);
+                                s.quick_actor_order.push(i);
+                                s.render_indexed_quick_row(row, m, w, cx)
+                            } else {
+                                let line = s.render_app_row(apps, app_index, app_slot, style, m, w, cx);
+                                app_slot += 1;
+                                line
+                            };
+                            results = results.child(line);
+                            child_slot += 1;
+                        }
+                    }
+                    let Some(row) = files.next() else { break; };
+                    if headings.peek().is_some_and(|&(_, (start, _))| start == index) {
+                        let (slot, (_, section)) = headings.next().unwrap();
+                        results = results.child(quick_section(section, slot, style, &t, frame));
+                        child_slot += 1;
+                    }
+                    scroll_slots[row.actor_index] = Some(child_slot);
+                    s.quick_actor_order.push(row.actor_index);
+                    results = results.child(s.render_indexed_quick_row(row, m, w, cx));
+                    child_slot += 1;
                 }
-                if headings.peek().is_some_and(|&(_, (start, _))| start == index) {
-                    let (slot, (_, section)) = headings.next().unwrap();
-                    results = results.child(quick_section(section, slot, style, &t, frame));
-                }
-                let excerpt=row.excerpt.as_ref().and_then(|h|quick_modes::excerpt(h,&t,s.content_projection.line_limit));
-                results = results.child(s.quick_row(index,row,excerpt,m,w,cx));
-            }
-            if let Some((lane, _)) = app_lane {
-                results = results.child(div().flex_none().pb(px(m.gap)).child(lane));
             }
             if !advanced && extra_count > 0 {
                 results = results.child(quick_section(result_layout::Section::Contents, 5, style, &t, frame))
@@ -758,8 +811,9 @@ impl SearchPanel {
             }
             if let Some(reveal) = reveal {
                 let index = reveal.index;
-                let heading_count = sections.iter().take_while(|(start, _)| *start <= index).count();
-                s.quick_scroll.scroll_to_item(index + heading_count + usize::from(has_app_matches && app_position <= index));
+                if let Some(slot) = scroll_slots.get(index).copied().flatten() {
+                    s.quick_scroll.scroll_to_item(slot);
+                }
                 // Only the original navigation focus follows its accepted row.
                 let row_focused = reveal.source_focus.is_some_and(|key| {
                     s.controls.get(&key).is_some_and(|focus| focus.is_focused(w))
@@ -777,9 +831,9 @@ impl SearchPanel {
             let footer = show_footer.then(|| {
                 let count = if body_only && s.content_projection.completed && extra_count > 0 {
                     Some(extra_count.to_string())
-                } else if accepted && presented > 0 {
-                    status.map(|v| if v.partial { format!("{}+", v.total.max(presented)) }
-                        else { v.total.max(presented).to_string() })
+                } else if accepted && indexed_count > 0 {
+                    status.map(|v| if v.partial { format!("{}+", v.total.max(indexed_count)) }
+                        else { v.total.max(indexed_count).to_string() })
                 } else { None };
                 let mut left = div().min_w_0().flex_1().flex().items_center().gap(px(style.gap));
                 if let Some(feedback) = &feedback {
@@ -1055,6 +1109,7 @@ impl SearchPanel {
         }
         let (include, hidden) = &self.app_privacy;
         let saved = self.app_saved.as_ref()?;
+        if *saved != self.snapshot(cx) { return None; }
         let shared = crate::shared_preferences::entity(cx);
         let usage = shared.read(cx).prefs.search.usage_scores(&saved.query);
         let mut apps = self.app_worker.section(self.app_epoch, saved, *include, false, &usage)?;
@@ -1073,12 +1128,19 @@ impl SearchPanel {
             })
     }
 
-    fn registered_app_position(&self, files: &[QuickRow], cx: &App) -> usize {
+    fn registered_app_position(&self, app: &launcher_apps::AppRow, files: &[QuickRow],
+        saved: &SavedSearch, cx: &App) -> usize {
+        if saved.category_id == "Apps" { return 0; }
         if !self.registered_app_group_scope(cx) {
             return files.len();
         }
         let preferences = crate::shared_preferences::entity(cx);
         let prefs = &preferences.read(cx).prefs;
+        if let Some(query) = quick_scope::default_relevance(saved, prefs) {
+            return files.iter().position(|file| app.precedes_file(
+                fm_query::ranking::literal_name_tier(&query, &file.title, file.is_dir)))
+                .unwrap_or(files.len());
+        }
         let rank = crate::host_search_page::result_ranking(&prefs.search, true, true);
         let priority = &rank.type_priority;
         let order = crate::search_order_bridge::displayed_order(prefs);
@@ -1151,14 +1213,13 @@ impl SearchPanel {
             }).ok().flatten();
             if let Some(mut request) = captured.filter(|_| host.tabs[host.active].session.id == session) {
                 request.command = command;
-                host.operations.update(cx, |ops, cx| ops.system(request, host.native_handle, cx));
+                host.submit_captured_system(request, cx);
             }
         })
     }
 
-    fn render_app_lane(&mut self, files: &mut [QuickRow], style: compact::Style, m: Metrics,
-        w: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, f32)> {
-        let apps = self.fresh_app_section(cx)?;
+    fn render_app_row(&mut self, apps: &launcher_apps::AppSection, catalog_index: usize, i: usize,
+        style: compact::Style, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let roles = ui_style::Metrics::new(&t);
         let frame = self.frame.clone();
@@ -1174,99 +1235,76 @@ impl SearchPanel {
                 ui_style::glyph(ui_catalog::Glyph::Application, roles.quick_icon_size, t.accent).into_any_element()
             }
         };
-        // Keep the indexed row and its selection/reveal routes when the exact
-        // shortcut already has a visible, actionable result.
-        let mut covered = std::collections::HashSet::new();
-        for file in files.iter_mut().take(50).filter(|row| row.open.is_some()) {
-            if let Some(row) = apps.rows.iter().find(|r| r.candidate.entry.file.id == file.file_id) {
-                if row.candidate.launch.as_ref().is_some_and(|launch|
-                    launch.merge_policy == fm_platform_windows::program_catalog::MergePolicy::Verified) {
-                    file.icon = Some(icon(&row.candidate));
-                }
-                covered.insert(file.file_id);
-            }
-        }
-        let mut body = div().flex_none().flex().flex_col();
-        if let Some(frame) = &frame {
-            body = body.child(quick_section(result_layout::Section::Apps, 4, style, &t, frame));
-        }
-        let mut count = 0;
-        for (catalog_index, row) in apps.rows.iter().enumerate()
-            .filter(|(_, row)| !covered.contains(&row.candidate.entry.file.id)).take(3) {
-            let i = count;
-            count += 1;
-            let label = row.label.clone();
-            let row_key = format!("registered-app-{}-{}", row.candidate.entry.file.id.volume, row.candidate.entry.file.id.object);
-            let label_key = format!("quick-app-label-{i}");
-            let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
-            let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let location = self.result_location(
-                &format!("quick-app-location-{i}"), parent, false, m, cx);
-            let name = div().min_w_0().truncate().line_height(px((roles.quick_name_size * 1.25).ceil()))
-                .text_size(px(roles.quick_name_size)).child(crate::ui_elided_label::label(
-                    label.clone(), roles.quick_name_size, crate::ui_elided_label::Elide::Middle)
-                    .with_inherited_line_height());
-            let token = apps.shortcut_reveal_token(catalog_index);
-            let reveal = token.clone().map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::Reveal, cx));
-            let copy = token.map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::CopyPath, cx));
-            let actions = self.quick_row_actions(&row_key, &label_key, &format!("app-{i}"),
-                None, false, reveal.clone(), copy.clone(), m, w, cx);
-            let context_title=label.clone();
-            let context_token=apps.open_token(catalog_index);
-            let context_panel=cx.weak_entity();
-            let context_open=context_token.map(|token| Rc::new(move |_:&mut crate::Browser,cx:&mut Context<crate::Browser>|{
-                let _=context_panel.update(cx,|panel,cx|panel.open_quick_app(token.clone(),cx));
-            }) as crate::semantic::Command);
-            let columns = quick_modes::result_columns(
-                style, Some(icon(&row.candidate)), name, location, None, actions);
-            let focus = self.focus_handle(&label_key, self.app_launch_pending, w, cx);
-            let can_open = !self.app_launch_pending && apps.open_token(catalog_index).is_some();
-            let mut line = self.track_result_hover(div().id(SharedString::from(label_key.clone())), row_key, cx)
-                .h(px(style.row)).flex_shrink_0().min_w_0().flex().flex_col().px(px(style.row_padding()))
-                .rounded(px(roles.row_radius)).track_focus(&focus).tab_stop(can_open)
-                .hover(|row| row.bg(rgb(quick_hover_ink(&t)))).focus(|row| row.bg(rgb(quick_hover_ink(&t))))
-                .child(columns);
-            line=line.on_mouse_down(MouseButton::Right,cx.listener(move |panel,event:&MouseDownEvent,_,cx|{
-                panel.quick_context=Some((event.position,context_title.clone(),
-                    vec![(CommandId::Open,context_open.clone()),(CommandId::Reveal,reveal.clone()),(CommandId::CopyPath,copy.clone())]));
-                cx.notify();
-                cx.stop_propagation();
-            }));
-            let mut route = None;
-            if let Some(token) = apps.open_token(catalog_index).filter(|_| can_open) {
-                let weak = cx.weak_entity();
-                let action: crate::semantic::Command = Rc::new(move |_, cx| {
-                    let _ = weak.update(cx, |panel, cx| panel.open_quick_app(token.clone(), cx));
-                });
-                let click = action.clone();
-                let keyboard = action.clone();
-                let key_focus = focus.clone();
-                line = line.cursor_pointer()
-                    .on_click(cx.listener(move |panel, event: &ClickEvent, _, cx| {
-                        if !event.is_keyboard() && event.click_count() == 1 {
-                            panel.dispatch(Action::Host(Some(click.clone())), cx);
-                        }
+        let row = &apps.rows[catalog_index];
+        let label = row.label.clone();
+        let row_key = format!("registered-app-{}-{}", row.candidate.entry.file.id.volume, row.candidate.entry.file.id.object);
+        let label_key = format!("quick-app-label-{i}");
+        let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
+        let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let location = self.result_location(
+            &format!("quick-app-location-{i}"), parent, false, m, cx);
+        let name = div().min_w_0().truncate().line_height(px((roles.quick_name_size * 1.25).ceil()))
+            .text_size(px(roles.quick_name_size)).child(crate::ui_elided_label::label(
+                label.clone(), roles.quick_name_size, crate::ui_elided_label::Elide::Middle)
+                .with_inherited_line_height());
+        let token = apps.shortcut_reveal_token(catalog_index);
+        let reveal = token.clone().map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::Reveal, cx));
+        let copy = token.map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::CopyPath, cx));
+        let actions = self.quick_row_actions(&row_key, &label_key, &format!("app-{i}"),
+            None, false, reveal.clone(), copy.clone(), m, w, cx);
+        let context_title=label.clone();
+        let context_token=apps.open_token(catalog_index);
+        let context_panel=cx.weak_entity();
+        let context_open=context_token.map(|token| Rc::new(move |_:&mut crate::Browser,cx:&mut Context<crate::Browser>|{
+            let _=context_panel.update(cx,|panel,cx|panel.open_quick_app(token.clone(),cx));
+        }) as crate::semantic::Command);
+        let columns = quick_modes::result_columns(
+            style, Some(icon(&row.candidate)), name, location, None, actions);
+        let focus = self.focus_handle(&label_key, self.app_launch_pending, w, cx);
+        let can_open = !self.app_launch_pending && apps.open_token(catalog_index).is_some();
+        let mut line = self.track_result_hover(div().id(SharedString::from(label_key.clone())), row_key, cx)
+            .h(px(style.row)).flex_shrink_0().min_w_0().flex().flex_col().px(px(style.row_padding()))
+            .rounded(px(roles.row_radius)).track_focus(&focus).tab_stop(can_open)
+            .hover(|row| row.bg(rgb(quick_hover_ink(&t)))).focus(|row| row.bg(rgb(quick_hover_ink(&t))))
+            .child(columns);
+        line=line.on_mouse_down(MouseButton::Right,cx.listener(move |panel,event:&MouseDownEvent,_,cx|{
+            panel.quick_context=Some((event.position,context_title.clone(),
+                vec![(CommandId::Open,context_open.clone()),(CommandId::Reveal,reveal.clone()),(CommandId::CopyPath,copy.clone())]));
+            cx.notify();
+            cx.stop_propagation();
+        }));
+        let mut route = None;
+        if let Some(token) = apps.open_token(catalog_index).filter(|_| can_open) {
+            let weak = cx.weak_entity();
+            let action: crate::semantic::Command = Rc::new(move |_, cx| {
+                let _ = weak.update(cx, |panel, cx| panel.open_quick_app(token.clone(), cx));
+            });
+            let click = action.clone();
+            let keyboard = action.clone();
+            let key_focus = focus.clone();
+            line = line.cursor_pointer()
+                .on_click(cx.listener(move |panel, event: &ClickEvent, _, cx| {
+                    if !event.is_keyboard() && event.click_count() == 1 {
+                        panel.dispatch(Action::Host(Some(click.clone())), cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, w, cx| {
+                    if key_focus.is_focused(w) && !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        if !event.is_held { panel.dispatch(Action::Host(Some(keyboard.clone())), cx); }
                         cx.stop_propagation();
-                    }))
-                    .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, w, cx| {
-                        if key_focus.is_focused(w) && !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            if !event.is_held { panel.dispatch(Action::Host(Some(keyboard.clone())), cx); }
-                            cx.stop_propagation();
-                        }
-                    }));
-                route = Some(crate::semantic::Route::Button { key: "quick-app-open", run: action });
-            }
-            let line = match (frame.as_ref(), layout::native_id(&label_key,None)) {
-                (Some(frame), Some(id)) => crate::semantic::element(line, id, 54100,
-                    if route.is_some() { fm_platform_windows::accessibility::Role::Button }
-                    else { fm_platform_windows::accessibility::Role::Label },
-                    label, route, Some(focus), frame).description(Some(path)).disabled(self.app_launch_pending).into_any_element(),
-                _ => line.into_any_element(),
-            };
-            body = body.child(line);
+                    }
+                }));
+            route = Some(crate::semantic::Route::Button { key: "quick-app-open", run: action });
         }
-        (count > 0).then(|| (body.into_any_element(), quick_section_height(style) + style.row * count as f32))
+        match (frame.as_ref(), layout::native_id(&label_key,None)) {
+            (Some(frame), Some(id)) => crate::semantic::element(line, id, 54100,
+                if route.is_some() { fm_platform_windows::accessibility::Role::Button }
+                else { fm_platform_windows::accessibility::Role::Label },
+                label, route, Some(focus), frame).description(Some(path)).disabled(self.app_launch_pending).into_any_element(),
+            _ => line.into_any_element(),
+        }
     }
     pub(crate) fn freeze_quick_size(&mut self, frozen: bool) {
         self.quick_size_frozen = frozen;
@@ -1304,6 +1342,10 @@ impl SearchPanel {
     pub fn quick_page_rows(&self, _cx: &App) -> usize {
         self.quick_page_size
     }
+
+    pub(crate) fn quick_actor_order(&self) -> &[usize] {
+        &self.quick_actor_order
+    }
     fn clear_quick_focus_scroll(&mut self) {
         if self.focus_scroll_request.borrow().as_ref().is_some_and(|key| key.starts_with("quick-")) {
             self.focus_scroll_request.borrow_mut().take();
@@ -1329,6 +1371,12 @@ impl SearchPanel {
             self.busy = busy;
             cx.notify();
         }
+    }
+    pub(crate) fn cancel_query(&mut self, cx: &mut Context<Self>) {
+        self.debounce = None;
+        self.gate.invalidate();
+        cx.emit(SearchEvent::Cancel);
+        cx.notify();
     }
     /// Host acknowledgement also covers a query submitted through a shared shortcut/header.
     pub fn accepted(&mut self, saved: SavedSearch, cx: &mut Context<Self>) {
@@ -1522,7 +1570,8 @@ impl SearchPanel {
         cx.notify();
     }
     fn validate_search(&self, saved: &SavedSearch) -> Result<(), String> {
-        saved.validate().and_then(|_| {
+        let validated = if self.filter_only && self.recycle_filter { saved.validate_listing_filter() } else { saved.validate() };
+        validated.and_then(|_| {
             filter_facets::validate_selection(saved,&self.categories).map_err(|error|error.to_string())?;
             if !crate::main_menu::filter_settings::sort_supported(saved.sort.column){return Err(fm_settings::localization::tr("UNC 标签仓库暂不支持排序").into());}
             self.categories
@@ -1873,12 +1922,7 @@ impl SearchPanel {
                 }
             }
             Action::Submit => self.apply(cx),
-            Action::Cancel => {
-                self.debounce = None;
-                self.gate.invalidate();
-                cx.emit(SearchEvent::Cancel);
-                cx.notify();
-            }
+            Action::Cancel => self.cancel_query(cx),
             Action::Reset => {
                 let mut saved = self.snapshot(cx);
                 filters::clear_all(&mut saved);
@@ -2584,8 +2628,8 @@ impl SearchPanel {
                 frame,
             )
             .value(input.read(cx).buffer.text.clone())
-            // The composite quick-query row owns its single visible focus outline.
-            .focus_outline(!(key == "field-query" && self.surface == Surface::Quick))
+            // The surrounding search chrome owns the query field's focus border.
+            .focus_outline(!(key == "field-query" && matches!(self.surface, Surface::Quick | Surface::Page)))
             .into_any_element()
         } else {
             input.into_any_element()
@@ -2697,11 +2741,12 @@ impl SearchPanel {
             let label=if self.surface==Surface::Local {"搜本目录正文"} else if self.quick_folder_chip.is_some() {"搜范围正文"} else {"搜正文…"};
             row=row.child(self.button("search-scoped-body",label,Action::StartScopedBody,false,Kind::Quiet,false,None,m,w,cx));
         }
-        if self.surface != Surface::Quick {
-            if self.surface != Surface::Page {
-                row = row.child(self.button("search-submit", fm_settings::localization::tr("搜索"),
-                    Action::Submit, false, Kind::Primary, false, None, m, w, cx));
-            }
+        if self.surface == Surface::Page {
+            return row;
+        }
+        if !quick {
+            row = row.child(self.button("search-submit", fm_settings::localization::tr("搜索"),
+                Action::Submit, false, Kind::Primary, false, None, m, w, cx));
             if self.busy {
                 row = row.child(self.button(
                     "search-cancel",
@@ -3388,6 +3433,7 @@ impl SearchPanel {
             .cursor_pointer().rounded(px(roles.control_radius))
             .track_focus(&focus).tab_stop(true)
             .when_some(width,|d,width|d.w(px(width)).max_w(px(width)).flex_shrink_0())
+            .when(!clear && width.is_none(), |d| d.w_full().max_w_full())
             .when(clear, |d|d.bg(ui_style::role_surface(&theme,ui_style::SurfaceRole::ControlHover)))
             .hover(move|s|s.bg(ui_style::role_surface(&hover_theme,ui_style::SurfaceRole::ControlHover)))
             .focus(|s|s.bg(rgb(quick_hover_ink(&theme))))
@@ -3408,9 +3454,6 @@ impl SearchPanel {
                 && quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size), |d|
                 d.tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:tooltip.clone(),theme:hint_theme.clone()}).into()));
         if let Some(label)=label {
-            if !clear && width.is_none() {
-                control=control.w(px(path_label_width(&theme,&label,roles.quick_details_size,w))).max_w_full();
-            }
             control=control.child(div().min_w_0().flex_1().overflow_hidden()
                 .line_height(px((roles.quick_details_size*1.25).ceil()))
                 .text_size(px(roles.quick_details_size))
@@ -3499,6 +3542,14 @@ impl SearchPanel {
             .into_any_element()
     }
 
+    fn render_indexed_quick_row(&mut self, row: QuickRow, m: Metrics, w: &mut Window,
+        cx: &mut Context<Self>) -> AnyElement {
+        let excerpt = row.excerpt.as_ref().and_then(|hit| {
+            quick_modes::excerpt(hit, self.theme.read(cx), self.content_projection.line_limit)
+        });
+        self.quick_row(row.actor_index, row, excerpt, m, w, cx)
+    }
+
     fn quick_row(
         &mut self,
         index: usize,
@@ -3537,6 +3588,8 @@ impl SearchPanel {
             .flex_col()
             .px(px(style.row_padding()))
             .rounded(px(roles.row_radius))
+            .border_1()
+            .border_color(transparent_black())
             .when(hovered && !row.selected, |d| d.bg(rgb(quick_hover_ink(&t))))
             .when(row.selected, |d| {
                 d.bg(rgb(quick_selected_ink(&t)))
@@ -3580,7 +3633,7 @@ impl SearchPanel {
                 .hover(|s| {
                     s.bg(rgb(if selected { quick_selected_ink(&t) } else { quick_hover_ink(&t) }))
                 })
-                .focus(|s| s.bg(rgb(quick_selected_ink(&t))))
+                .focus(|s| s.border_color(rgb(t.accent)))
                 .active(|s| s.bg(rgb(quick_pressed_ink(&t))))
                 .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
                     let modifiers = event.keystroke.modifiers;
@@ -4194,10 +4247,4 @@ mod quick_auto_path_hint_tests {
 
 fn quick_icon_action(key: &str) -> bool {
     key.starts_with("quick-reveal-") || key.starts_with("quick-copy-path-")
-}
-
-fn path_label_width(theme: &ThemeSnapshot, text: &str, size: f32, w: &mut Window) -> f32 {
-    let run=TextRun { len:text.len(), font:ui_style::font(theme), color:rgb(theme.muted).into(),
-        background_color:None, underline:None, strikethrough:None };
-    f32::from(w.text_system().shape_line(text.to_owned().into(),px(size),&[run],None).width).ceil()
 }

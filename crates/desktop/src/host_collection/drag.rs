@@ -1,21 +1,53 @@
 //! Reference drag adapters. File mutation always goes through OperationHub.
 use super::*;
 use fm_application::collection::Captured;
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+#[derive(Clone, Copy)]
+struct ReferencePreview {
+    target: EntityId,
+    target_revision: u64,
+    source_revision: u64,
+    result: crate::navigation_drop::ReferenceDropPreview,
+}
 
 #[derive(Clone)]
 pub(crate) struct ReferenceDrag {
-    original:Collection,
-    captured:Captured,
+    original:Arc<Collection>,
+    captured:Arc<Captured>,
     preferences:Entity<settings::State>,
+    preview: Rc<Cell<[Option<ReferencePreview>; 2]>>,
 }
 impl ReferenceDrag {
-    pub(crate) fn preview_references(&self,original:&fm_settings::Preferences,surface:fm_settings::bookmarks::Surface,
-        before:Option<u64>,count:usize,cx:&App)->crate::navigation_drop::ReferenceDropPreview {
-        if !self.current(cx) {return crate::navigation_drop::ReferenceDropPreview::Rejected;}
-        crate::navigation_drop::reference_incoming_preview(original,surface,before,count,Some(&self.captured.files))
+    pub(crate) fn files(&self) -> &[LocatedFile] { &self.captured.files }
+    pub(crate) fn preview_references(
+        &self, target: &Entity<settings::State>, surface: fm_settings::bookmarks::Surface, cx: &App,
+    ) -> crate::navigation_drop::ReferenceDropPreview {
+        use crate::navigation_drop::{ReferenceDropPreview, reference_incoming_preview};
+        use fm_settings::bookmarks::Surface;
+        let target_settings = target.read(cx);
+        let source_revision = self.preferences.read(cx).revision;
+        let slot = match surface { Surface::Bar => 0, Surface::Sidebar => 1 };
+        let mut previews = self.preview.get();
+        if let Some(preview) = previews[slot].filter(|preview| preview.target == target.entity_id()
+            && preview.target_revision == target_settings.revision && preview.source_revision == source_revision) {
+            return preview.result;
+        }
+        // The target checks its anchor separately. Insertion order does not
+        // change whether the same set of references fits on this surface.
+        let result = if self.current(cx) {
+            reference_incoming_preview(&target_settings.prefs, surface, None, self.files().len(), Some(self.files()))
+        } else {
+            ReferenceDropPreview::Rejected
+        };
+        previews[slot] = Some(ReferencePreview {
+            target: target.entity_id(), target_revision: target_settings.revision, source_revision, result,
+        });
+        self.preview.set(previews);
+        result
     }
     fn current(&self,cx:&App)->bool {
-        self.preferences.read(cx).prefs.collection==self.original
+        &self.preferences.read(cx).prefs.collection==self.original.as_ref()
             && bridge::unchanged_capture(&self.original,&self.captured)
     }
 }
@@ -26,6 +58,7 @@ pub(crate) enum DropDestination {
     References { surface: fm_settings::bookmarks::Surface, before: Option<u64>, folder: Option<u64> },
     Tabs,
     Directory { file: LocatedFile, origin: CommandOrigin },
+    Recycle { origin: CommandOrigin },
 }
 impl DropDestination {
     pub(crate) fn bookmark_group(folder: u64) -> Self {
@@ -33,7 +66,24 @@ impl DropDestination {
     }
 }
 
+enum PreparedDrop {
+    Files { files: Vec<LocatedFile>, kind: Option<OperationKind> },
+    Recycle(FileRequest),
+}
+
 impl Browser {
+    pub(crate) fn recycle_file_drop_target(&self, target: Stateful<Div>, origin: CommandOrigin,
+        priority: u8, cx: &mut Context<Self>) -> Stateful<Div> {
+        target
+            .on_drag_move(move |event: &DragMoveEvent<FileDrag>, w, cx| {
+                crate::drag_destination::offer_recycle(event, w, cx, priority, event.bounds);
+            })
+            .on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
+                s.receive_internal_drop(files, DropDestination::Recycle { origin }, w.modifiers(), cx);
+                cx.stop_propagation();
+            }))
+    }
+
     pub(crate) fn receive_internal_drop(&mut self, source: &FileDrag,
         destination: DropDestination, modifiers: Modifiers, cx: &mut Context<Self>) {
         if !source.claim.valid() {self.operation_error("Selection changed before drag handoff; no operation was started".into(),cx);return;}
@@ -46,10 +96,11 @@ impl Browser {
         if paths.move_transfer().is_some() {
             match destination {
                 DropDestination::Directory{file,origin}=>self.receive_native_move(paths,file,origin,cx),
-                DropDestination::References{..}|DropDestination::Tabs=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
+                DropDestination::References{..}|DropDestination::Tabs|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
             }
             return;
         }
+        if matches!(destination, DropDestination::Recycle { .. }) { return; }
         // A path-only or unnegotiated platform event is still COPY-only.
         if matches!(destination, DropDestination::Directory { .. })
             && (modifiers.shift || modifiers.alt) {
@@ -66,7 +117,7 @@ impl Browser {
             return;
         }
         let pins = self.preferences.read(cx).prefs.navigation.references(Surface::Sidebar);
-        let file = (pins == drag.original.as_slice()).then(|| pins.iter()
+        let file = (pins == drag.original.as_ref()).then(|| pins.iter()
             .find(|pin| pin.id == drag.id && pin.unavailable.is_none()))
             .flatten().map(|pin| pin.directory.clone());
         if let Some(file) = file {
@@ -87,6 +138,10 @@ impl Browser {
         };
         if reference.as_ref().is_some_and(|r| !r.current(cx)) {
             self.navigation_drop_notice("拖放引用源已变化；未执行操作".into(), cx); return;
+        }
+        if matches!(destination, DropDestination::Recycle { .. }) && !crate::drag_destination::recycle_allowed(modifiers) {
+            self.navigation_drop_notice(fm_settings::localization::tr("drag.destination.invalid").into(), cx);
+            return;
         }
         let original = self.preferences.read(cx).prefs.clone();
         if matches!(destination, DropDestination::References { .. })
@@ -130,6 +185,7 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let source_directory = self.tabs[self.active].session.directory.clone();
         let background_destination = destination.clone();
+        let accessibility = self.accessibility_dispatch;
         let task = cx.background_executor().spawn(async move {
             let files = if let Some((ticket,rx)) = source {
                 match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
@@ -167,8 +223,13 @@ impl Browser {
                             shift:modifiers.shift, alt:modifiers.alt }, &files, file)?
                     })
                 },
+                DropDestination::Recycle { origin } => {
+                    let origin = if accessibility { CommandOrigin::Accessibility } else { *origin };
+                    let request = fm_application::file_drop::capture_recycle(request, origin, files)?;
+                    return Ok(Some(PreparedDrop::Recycle(request)));
+                }
             };
-            Ok::<_,String>(Some((files,kind)))
+            Ok::<_,String>(Some(PreparedDrop::Files { files, kind }))
         });
         cx.spawn(async move |owner,cx| {
             let result = task.await;
@@ -182,7 +243,13 @@ impl Browser {
                     s.navigation_drop_notice("拖放期间窗口、来源或操作状态已变化；未执行操作".into(),cx); return;
                 }
                 let (files,kind) = match result {
-                    Ok(Some(result)) => result,
+                    Ok(Some(PreparedDrop::Files { files, kind })) => (files, kind),
+                    Ok(Some(PreparedDrop::Recycle(request))) => {
+                        s.restore_list_focus = true;
+                        s.operations.update(cx, |hub, cx| hub.request(request, cx));
+                        cx.notify();
+                        return;
+                    }
                     Ok(None) => { cx.notify(); return; },
                     Err(error) => { s.navigation_drop_notice(error,cx); return; },
                 };
@@ -234,6 +301,7 @@ impl Browser {
                             Err(error) => s.navigation_drop_notice(error,cx),
                         }
                     },
+                    DropDestination::Recycle { .. } => unreachable!("prepared Recycle request was handled above"),
                 }
                 cx.notify();
             });
@@ -243,18 +311,46 @@ impl Browser {
 
 enum Incoming { Internal(FileDragSource,bridge::DropClaim), External(Vec<PathBuf>), Pin(LocatedFile) }
 
+#[derive(Clone)]
+pub(super) struct DragPlan {
+    original: Arc<Collection>,
+    selected: Arc<std::collections::BTreeSet<u64>>,
+    batch: Option<Arc<Captured>>,
+}
+
 impl Browser {
-    pub(crate) fn collection_row_drag(&self,id:u64,cx:&App)->Option<FileDrag> {
-        if self.collection_busy(cx){return None;}
-        let original=self.collection.controller.persisted().clone();
-        let captured=self.collection.controller.capture_row(original.revision,id).ok()?;
-        let destination = crate::drag_destination::Hint::default();
-        destination.capture(captured.files.clone());
-        Some(FileDrag{preview:Default::default(),native_press:Default::default(),destination,count:captured.files.len(),icons:captured.files.iter().take(3).map(|file|crate::drag_visuals::FileIcon{
-            name:file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned(),
-            directory:self.tabs[self.active].cache.values().find(|row|row.entry.file==*file).is_some_and(|row|row.entry.is_dir),
-        }).collect(),theme:self.theme.clone(),claim:Default::default(),
-            source:FileDragSource::Collection(ReferenceDrag{original,captured,preferences:self.preferences.clone()})})
+    pub(super) fn collection_drag_plan(&self) -> DragPlan {
+        // Like directory rows, picking up a reference does not reserve a file
+        // operation. The shared drop handler checks availability on release.
+        let controller = &self.collection.controller;
+        let revision = controller.persisted().revision;
+        let selection = &controller.selection().selected;
+        let mut cached = self.collection.drag_plan.borrow_mut();
+        let retained = cached.as_ref().filter(|plan| plan.original.revision == revision);
+        if let Some(plan) = retained.filter(|plan| plan.selected.as_ref() == selection) {
+            return plan.clone();
+        }
+        let original = retained.map_or_else(|| Arc::new(controller.persisted().clone()), |plan| plan.original.clone());
+        let plan = DragPlan {
+            original,
+            selected: Arc::new(selection.clone()),
+            batch: controller.capture(revision).ok().map(Arc::new),
+        };
+        *cached = Some(plan.clone());
+        plan
+    }
+    pub(super) fn collection_row_drag(&self, plan: &DragPlan, id: u64, file: &LocatedFile) -> Option<FileDrag> {
+        let captured = if plan.selected.contains(&id) { plan.batch.clone()? } else {
+            Arc::new(Captured { revision: plan.original.revision, ids: vec![id], files: vec![file.clone()] })
+        };
+        let icons = captured.ids.iter().zip(&captured.files).take(3).map(|(id, file)| crate::drag_visuals::FileIcon {
+            name: file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned(),
+            directory: self.collection.visual.get(id).is_some_and(|row| row.file == *file && row.directory),
+        }).collect();
+        Some(FileDrag { preview: Default::default(), native_press: Default::default(), destination: Default::default(),
+            count: captured.files.len(), icons, theme: self.theme.clone(), claim: Default::default(),
+            source: FileDragSource::Collection(ReferenceDrag { original: plan.original.clone(), captured,
+                preferences: self.preferences.clone(), preview: Default::default() }) })
     }
     pub(crate) fn cancel_collection_drop(&mut self,cx:&mut Context<Self>)->bool {
         if !self.collection.drop_pending {return false;}
@@ -279,7 +375,7 @@ impl Browser {
     }
     fn collection_receive(&mut self,incoming:Incoming,cx:&mut Context<Self>) {
         self.sync_collection(cx);
-        if !self.is_primary || self.tabs[self.active].kind!=TabKind::Directory || self.collection_busy(cx) {
+        if !self.collection_available() || self.collection_busy(cx) {
             self.operation_error(fm_settings::localization::tr("收纳当前不可接收拖入；未添加引用").into(),cx);return;
         }
         let source_claim=match &incoming {Incoming::Internal(_,claim)=>Some(claim.clone()),_=>None};

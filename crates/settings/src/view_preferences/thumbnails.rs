@@ -25,14 +25,22 @@ pub struct ThumbnailPreferences {
     pub images: bool,
     pub videos: bool,
     pub persist: bool,
+    pub local_max_mib: u32,
+    pub network_max_mib: u32,
 }
 impl Default for ThumbnailPreferences {
     fn default() -> Self {
         // Missing settings use the product default; serde keeps explicit choices.
-        Self { folders: true, images: true, videos: true, persist: true }
+        Self { folders: true, images: true, videos: true, persist: true,
+            local_max_mib: u32::MAX, network_max_mib: 8 }
     }
 }
 impl ThumbnailPreferences {
+    pub fn permits_size(self, size: u64, network: bool) -> bool {
+        let limit = if network { self.network_max_mib } else { self.local_max_mib };
+        limit == u32::MAX || limit > 0 && size <= u64::from(limit) * 1024 * 1024
+    }
+
     pub fn enabled(self, kind: ThumbnailKind) -> bool {
         match kind {
             ThumbnailKind::Folder => self.folders,

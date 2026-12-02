@@ -127,6 +127,19 @@ pub fn information_view_with_density(
             rows.push((fm_settings::localization::tr("访问时间"), crate::columns::format_local_timestamp(accessed)));
         }
     }
+    body = body.child(property_rows(rows, theme));
+    if info.is_none() {
+        body = body.child(div().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("详细信息暂不可用")));
+    }
+    if info.is_some() {
+        if let Some(reason)=supplied.and_then(|info|crate::directory_read_status::notice(&info.verification)) {
+            body=body.child(div().text_color(rgb(theme.muted)).child(reason));
+        }
+    }
+    body
+}
+
+pub(crate) fn property_rows(rows: impl IntoIterator<Item = (&'static str, String)>, theme: &ThemeSnapshot) -> Div {
     let mut properties = div().w_full().flex().flex_col().min_w_0().gap(px(theme.gap * 1.25));
     for (label, value) in rows {
         let hint = value.clone();
@@ -164,14 +177,5 @@ pub fn information_view_with_density(
                 ),
         );
     }
-    body = body.child(properties);
-    if info.is_none() {
-        body = body.child(div().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("详细信息暂不可用")));
-    }
-    if info.is_some() {
-        if let Some(reason)=supplied.and_then(|info|crate::directory_read_status::notice(&info.verification)) {
-            body=body.child(div().text_color(rgb(theme.muted)).child(reason));
-        }
-    }
-    body
+    properties
 }

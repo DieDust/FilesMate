@@ -2,7 +2,6 @@
 use super::*;
 use std::{io::{Read,Write,BufRead,BufReader},process::{Command,Stdio},os::windows::process::CommandExt,sync::mpsc};
 use serde_json::{json,Value};
-#[path="office_native_find.rs"] mod find;
 #[path="office_native_chrome.rs"] mod chrome;
 #[link(name="user32")]unsafe extern "system"{fn IsWindow(hwnd:isize)->i32;fn IsChild(parent:isize,child:isize)->i32;fn GetWindowThreadProcessId(hwnd:isize,pid:*mut u32)->u32;fn ShowWindowAsync(hwnd:isize,how:i32)->i32;
  fn IsWindowVisible(hwnd: isize) -> i32;
@@ -12,17 +11,21 @@ use serde_json::{json,Value};
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ScreenRect { left: i32, top: i32, right: i32, bottom: i32 }
-fn preview_child_visible(proxy: isize, pid: u32, parent: isize) -> bool {
+fn preview_child_visible(proxy: isize, pid: u32, parent: isize, floating: bool) -> bool {
     if !own(proxy, pid, parent) { return false; }
+    // The floating viewport is presented only once the broker shows its page.
+    // IsWindowVisible includes the currently hidden top-level viewport.
+    let visible = |hwnd| if floating { chrome::has_visible_style(hwnd) }
+        else { unsafe { IsWindowVisible(hwnd) != 0 } };
     unsafe {
-        if IsWindowVisible(proxy) == 0 { return false; }
+        if !visible(proxy) { return false; }
         let mut viewport = ScreenRect::default();
         if GetWindowRect(proxy, &mut viewport) == 0 { return false; }
         let mut child = GetWindow(proxy, 5); // GW_CHILD
         for _ in 0..32 {
             if child == 0 { break; }
             let mut rect = ScreenRect::default();
-            if IsWindowVisible(child) != 0 && GetWindowRect(child, &mut rect) != 0
+            if visible(child) && GetWindowRect(child, &mut rect) != 0
                 && rect.right.min(viewport.right) > rect.left.max(viewport.left) + 2
                 && rect.bottom.min(viewport.bottom) > rect.top.max(viewport.top) + 2 {
                 return true;
@@ -172,9 +175,7 @@ fn run_inner(file:&LocatedFile,version:(u64,u64),shared:&Arc<Shared>,id:&str,arc
   let mut last_resize = started - resize_interval;
   let mut first_show = None;
   let mut last_probe = last_resize;
-  let mut find_key_down = false;
   let mut was_presented = false;
-  let mut find_worker = None;
   let mut wps_clip = (provider == "WPS Office").then(|| chrome::WpsClip::new(started));
  loop{
   let cancel=shared.cancel.load(Ordering::Acquire);if cancel&&closing.is_none(){closing=Some(Instant::now());if let Some((h,p,o))=*shared.proxy.lock().unwrap(){hide_owned(h,p,o);}let _=write(&mut input,&nonce,"close",None);}
@@ -216,7 +217,7 @@ fn run_inner(file:&LocatedFile,version:(u64,u64),shared:&Arc<Shared>,id:&str,arc
            }
            if shown && last_probe.elapsed() >= Duration::from_millis(120) {
                last_probe = Instant::now();
-               let drawable = proxy.is_some_and(|(h, p, owner)| preview_child_visible(h, p, owner));
+               let drawable = proxy.is_some_and(|(h, p, owner)| preview_child_visible(h, p, owner, v.floating));
                if drawable {
                    was_presented = true;
                    if !shared.presented.swap(true, Ordering::AcqRel) {
@@ -227,21 +228,6 @@ fn run_inner(file:&LocatedFile,version:(u64,u64),shared:&Arc<Shared>,id:&str,arc
                    shared.presented.store(false, Ordering::Release);
                    failure = Some(NO_PAGE);
                }
-           }
-           if shown && shared.presented.load(Ordering::Acquire) && shared.find_enabled.load(Ordering::Acquire) {
-               if let Some((hwnd, pid, parent)) = proxy.filter(|&(hwnd, pid, parent)| own(hwnd,pid,parent)) {
-                   let pressed = find::shortcut_pressed(hwnd,parent);
-                   if pressed && !find_key_down { shared.find_requested.store(true,Ordering::Release); }
-                   find_key_down = pressed;
-                   if shared.find_match.lock().unwrap().is_some() {
-                       if find_worker.is_none() {
-                           find_worker = find::RevealWorker::start(hwnd, pid, parent, shared.clone());
-                       }
-                       if let Some(worker) = &find_worker { worker.request(); }
-                   }
-               }
-           } else {
-               find_key_down = false;
            }
        }
    }

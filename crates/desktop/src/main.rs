@@ -362,8 +362,7 @@ impl OperationHub {
                                 }
                             }
                             s.busy=false;s.conflict=None;s.runtime.operation_finished();s.undo_depth=report.undo_depth;
-                            if matches!(report.command,FileCommand::Recycle) && report.items.iter().any(|item|
-                                item.source_removed || matches!(item.state,ItemState::OutcomeUnknown(_))) {
+                            if operation_history::recycle_view_changed(&report) {
                                 s.recycle.invalidate();
                             }
                             if !report.changed.is_empty(){s.changed_paths=report.changed.iter().map(|f|f.path.clone()).collect();s.resync_required=report.items.iter().any(|r|matches!(r.state,ItemState::OutcomeUnknown(_)));s.revision+=1;let changes=fm_application::history_location_changes(&report, &history);host_collection::reconcile_receipts(&changes,cx);s.locations.push_back((s.revision,changes));while s.locations.len()>8{s.locations.pop_front();}}
@@ -1063,7 +1062,17 @@ impl Browser {
         .detach();
         cx.observe(&pref_depth, |_, _, cx| cx.notify()).detach();
         cx.observe(&preferences, |s, entity, cx| {
-            let revision = entity.read(cx).revision;
+            let state = entity.read(cx);
+            let revision = state.revision;
+            if state.sidebar_only_update_since(s.settings_revision) {
+                let sidebar = state.prefs.sidebar.clone();
+                let cloud_changed = s.applied_preferences.sidebar.cloud_folders != sidebar.cloud_folders;
+                s.applied_preferences.sidebar = sidebar;
+                s.settings_revision = revision;
+                if cloud_changed { s.sync_cloud_locations(cx); }
+                cx.notify();
+                return;
+            }
             if s.settings_revision != revision {
                 s.settings_revision = revision;
                 let prefs = entity.read(cx).prefs.clone();
@@ -1602,8 +1611,13 @@ impl Browser {
             media: None,
             preview_mode: preview_window::PaneMode::Preview,
             inspector_pdf: Default::default(),
-            options: folder_view_memory::options(&self.preferences.read(cx).prefs,
-                (kind==TabKind::Directory && self.is_primary).then_some(path.as_path())),
+            options: if kind == TabKind::Recycle {
+                ViewOptions { sort: SortKey::Modified, descending: true, grouping: fm_contracts::EntryGrouping::Mixed,
+                    ..ViewOptions::default() }
+            } else {
+                folder_view_memory::options(&self.preferences.read(cx).prefs,
+                    (kind==TabKind::Directory && self.is_primary).then_some(path.as_path()))
+            },
             hidden_visibility: hidden_visibility::Transition::default(),
             query_generation: 0,
             search_scope: if kind == TabKind::Directory { self.default_folder_search_scope(cx) } else { match search_ui::quick_scope::scope(!self.is_primary, self.preferences.read(cx).prefs.search_scope) {
@@ -2312,7 +2326,6 @@ impl Browser {
                     self.route_verified_directory(index, file,
                         Some(fm_settings::workspace_policy::OpenTarget::NewWindow), cx);
                 } else {
-                    if sidebar && self.reuse_verified_pin(index,&file,cx) {continue;}
                     let target = (sidebar && self.tabs[index].kind == TabKind::Settings)
                         .then_some(fm_settings::workspace_policy::OpenTarget::NewTab);
                     self.route_verified_directory(index, file, target, cx);
@@ -2655,8 +2668,12 @@ impl Browser {
                                     continue;
                                 }
                                 request.files = files;
-                                self.operations
-                                    .update(cx, |h, cx| h.system_with_search_usage(request, self.native_handle, context, cx));
+                                if request.command == SystemCommand::Reveal {
+                                    self.submit_captured_system(request, cx);
+                                } else {
+                                    self.operations.update(cx, |h, cx|
+                                        h.system_with_search_usage(request, self.native_handle, context, cx));
+                                }
                             }
 
                             CapturedAction::Execute(mut request) => {
@@ -3257,6 +3274,8 @@ impl Browser {
                     file: source,
                     previous,
                     next,
+                    position: index + 1,
+                    total: view.rows,
                     run,
                 },
                 cx,
@@ -4094,20 +4113,30 @@ impl Browser {
         let viewport = t.scroll.0.borrow().base_handle.bounds().size.height;
         let page = if self.is_primary { geometry.page_bands(f32::from(viewport)) }
             else { self.search_panel.read(cx).quick_page_rows(cx) };
-        let Some(index) = views::navigation::in_geometry(
-            key, v.primary_index,
-            if self.is_primary { v.rows } else { v.rows.min(50) },
-            geometry, page,
-        ) else {
+        let quick_order = self.search_panel.read(cx).quick_actor_order();
+        let quick_order = (!self.is_primary && !quick_order.is_empty()).then_some(quick_order);
+        let index = if let Some(order) = quick_order {
+            let current = v.primary_index.and_then(|index| order.iter().position(|&i| i == index));
+            views::navigation::destination(key, current, order.len(), 1, page).map(|i| order[i])
+        } else {
+            views::navigation::in_geometry(key, v.primary_index,
+                if self.is_primary { v.rows } else { v.rows.min(50) }, geometry, page)
+        };
+        let Some(index) = index else {
             return;
         };
         let selection = if modifiers.shift {
             if let Some(anchor) = t.anchor {
-                SelectionCommand::RangeFrom {
-                    anchor,
-                    end: index,
-                    additive: modifiers.control,
-                }
+                quick_order.and_then(|order| {
+                    let from = order.iter().position(|i| t.cache.get(i).is_some_and(|row| row.id == anchor))?;
+                    let to = order.iter().position(|&i| i == index)?;
+                    Some(SelectionCommand::Indices {
+                        indices: order[from.min(to)..=from.max(to)].to_vec(),
+                        mode: if modifiers.control { fm_contracts::SelectionMode::Add }
+                            else { fm_contracts::SelectionMode::Replace },
+                        expected_selection_revision: v.selection_revision,
+                    })
+                }).unwrap_or(SelectionCommand::RangeFrom { anchor, end: index, additive: modifiers.control })
             } else {
                 SelectionCommand::Index {
                     index,
@@ -4126,11 +4155,14 @@ impl Browser {
         t.keep_anchor = modifiers.shift;
         let navigation_ticket = v.ticket;
         let navigation_query_generation = v.query_generation;
+        let primary = if matches!(selection, SelectionCommand::Indices { .. }) {
+            t.cache.get(&index).map(|row| row.id)
+        } else { None };
         if let Err(e) = t.send_directory_command(&self.directories.client, DirectoryCommand::Select {
             ticket: v.ticket,
             revision: v.revision,
             selection,
-            primary: None,
+            primary,
         }, cx) {
             t.preview = e.into();
         } else {
@@ -4577,6 +4609,7 @@ impl Browser {
             | "toolbar-new-folder" | "toolbar-cut" | "toolbar-copy" | "toolbar-paste"
             | "toolbar-rename" | "toolbar-recycle" | "sort-menu" | "view-menu"
             | "preview-pane" | "collection" | "menu" | "pin-current" | "show-hidden-files" | "filter-menu" | "folder-size-menu")
+            || chrome_ui::toolbar_plan::RECYCLE_ACTIONS.contains(&id)
             || fm_settings::ToolbarAction::ALL.iter().any(|a| a.key(false) == id));
         let component_tooltip = main_control && presentation.as_ref().and_then(|p|p.spec.icon).is_some();
         let compact_tool = sidebar && show_label && matches!(id,"open-recycle-bin"|"settings");
@@ -4645,7 +4678,7 @@ impl Browser {
                         && matches!(e.keystroke.key.as_str(), "enter" | "space")
                     {
                         cx.stop_propagation();
-                        if (id!="folder-size-menu" && !id.starts_with("conflict-")) || !e.is_held {key(s, cx);}
+                        if !e.is_held || (id!="folder-size-menu" && !id.starts_with("conflict-") && !id.starts_with("recycle-")) {key(s, cx);}
                     }
                 })),
             node_id,
@@ -5066,7 +5099,7 @@ impl Render for Browser {
         self.file_tab_hover_tick(w,cx);
         self.insertion_tick(w,cx);
         view_thumbnail_source::install_once(self, cx);
-        if !self.is_primary || self.tabs[self.active].kind != TabKind::Directory {
+        if self.view_thumbnail_scope().is_none() {
             self.suspend_view_thumbnails(cx);
         }
         self.flush_view_thumbnail_atlas(w, cx);
@@ -5125,7 +5158,7 @@ impl Render for Browser {
         let page_search = self.tabs[self.active].kind == TabKind::Search;
         // The disclosure owns editor visibility; accepted queries and drafts survive folding it.
         let local_search = self.tabs[self.active].kind == TabKind::Directory && self.advanced_search;
-        let active_search = (!self.is_primary && self.quick_presentation.interactive()) || local_search || (self.tabs[self.active].kind==TabKind::Directory && self.search_panel.read(cx).is_folder_filter());
+        let active_search = (!self.is_primary && self.quick_presentation.interactive()) || local_search || self.listing_filter_active(cx);
         let query_busy = self.tabs[self.active].session.state == LoadState::Loading;
         self.search_panel.update(cx, |panel, cx| {
             panel.set_active(active_search, cx);
@@ -5304,7 +5337,7 @@ impl Render for Browser {
                                     if let Some(folder) = &hint_folder {
                                         drag_destination::offer(e, w, cx, folder, 1, e.bounds);
                                     }
-                                    s.file_tab_hover_move(tab_session,e,w,cx);
+                                    if is_directory { s.file_tab_hover_move(tab_session,e,w,cx); }
                                 }))
                                 .on_drop(cx.listener(move |s, d: &navigation::TabDrag, w, cx| {
                                     s.motion_tab_drop(d, Some(tab_session), w, cx)
@@ -5334,10 +5367,7 @@ impl Render for Browser {
                                         }
                                     }
                                 }))
-                                .on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
-                                    if !is_directory {
-                                        return;
-                                    }
+                                .when(is_directory, |face| face.on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
                                     if target_id.is_some() {
                                         s.drop_files_checked(
                                             files,
@@ -5350,7 +5380,8 @@ impl Render for Browser {
                                     } else {
                                         s.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx)
                                     }
-                                }));
+                                })))
+                                .when(tab.kind == TabKind::Recycle, |face| self.recycle_file_drop_target(face, CommandOrigin::Tab, 3, cx));
                             #[cfg(test)] let face=real_gpui_tab_tests::observe_source(face,tab_session);
                             face},
                             100 + i as u64,
@@ -5412,9 +5443,15 @@ impl Render for Browser {
         // Own hitbox excludes ancestor tab/file drop targets from this caption region.
         let caption_reserve = div().id("tab-strip-caption-drag").size_full().occlude()
             .when(owns_caption, |d| d.window_control_area(WindowControlArea::Drag));
+        let tab_arrows = tab_plan.overflow.then(|| (
+            self.icon_button_with_glyph("tab-scroll-back", fm_settings::localization::tr("tabs.scroll_back"),
+                ui_catalog::Glyph::PreviousFile, |s, cx| s.scroll_tab_strip(false, cx), cx),
+            self.icon_button_with_glyph("tab-scroll-forward", fm_settings::localization::tr("tabs.scroll_forward"),
+                ui_catalog::Glyph::NextFile, |s, cx| s.scroll_tab_strip(true, cx), cx),
+        ));
         let tabs = chrome_ui::adaptive_tab_strip_in(self.render_tab_picker_trigger(cx), tab_items,
             new_tab, controls, &t, tab_divider, caption_reserve.into_any_element(),
-            &self.approved_chrome.tab_strip_scroll)
+            &self.approved_chrome.tab_strip_scroll, tab_arrows)
             .on_scroll_wheel(cx.listener(|s, _, _, _| {
                 // A user wheel gesture wins over a pending automatic reveal.
                 s.approved_chrome.tab_strip_scroll_epoch = s.approved_chrome.tab_strip_scroll_epoch.wrapping_add(1);
@@ -5449,7 +5486,7 @@ impl Render for Browser {
             let page=div().size_full().flex().flex_col()
                 .bg(ui_style::surface(&t, t.canvas))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
-                .child(div().flex_1().min_h_0().child(self.render_recycle_page(div().h(px(0.)),&frame,w,cx)))
+                .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
@@ -5570,9 +5607,7 @@ impl Render for Browser {
                     .overflow_hidden()
                     .bg(crate::ui_style::surface(&t, t.panel))
                     .when(self.is_primary && self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |d| {
-                        d.mx(px(t.gap)).mb(px(t.gap)).border_1()
-                            .rounded(px(crate::ui_style::Metrics::new(&t).control_radius))
-                            .border_color(rgba((t.border << 8) | 0x45))
+                        views::presentation::details_surface(d, &t)
                     })
                     .child(
                         div().relative().flex().flex_1().min_w_0().min_h_0()
@@ -5604,7 +5639,7 @@ impl Render for Browser {
                         .child(scrollbar)
                         .children(alphabet),
                     )
-                    .child(self.render_horizontal_scrollbar(width, &frame, cx))
+                    .child(self.render_horizontal_scrollbar(self.tabs[self.active].geometry, width, &frame, cx))
                     .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,_,cx| {
                         if s.is_primary {
                             s.approved_chrome.anchors.insert("directory-blank-menu",e.position);
@@ -6247,6 +6282,18 @@ impl Render for Browser {
                     }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    let mods = e.keystroke.modifiers;
+                    if e.keystroke.key == "p" && mods.control && mods.shift && !mods.alt && !mods.platform
+                        && s.operations.read(cx).conflict.is_none()
+                        && s.properties.is_none() && s.naming.is_none() && s.batch_rename.is_none()
+                    {
+                        if !e.is_held {
+                            s.close_file_context(cx);
+                            s.queue_main_menu("command-palette", cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     // Capture observes commands even when a row stops Bubble.
                     // Modifier-only transitions may still choose OLE copy/move.
                     if !matches!(e.keystroke.key.as_str(), "control" | "shift" | "alt" | "cmd" | "super" | "meta") {
@@ -6339,10 +6386,7 @@ impl Render for Browser {
                     }
                 }))
                 .child(shell)
-                .when(self.tabs[self.active].kind==TabKind::Directory && self.search_panel.read(cx).is_folder_filter(),|root| {
-                    root.child(search_ui::SearchPanel::mount_folder_filter(&self.search_panel,&frame,
-                        self.approved_chrome.trigger_bounds.get("filter-menu").copied(),cx))
-                })
+                .children(self.render_listing_filter(&frame,cx))
                 .when_some(self.render_name_validation_hint(w,&frame,cx),|root,hint|root.child(deferred(hint).with_priority(120)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(context_popup, |root, menu| root.child(menu))
@@ -6351,7 +6395,7 @@ impl Render for Browser {
                 .when_some(properties_popup, |root, panel| root.child(deferred(panel).with_priority(111)))
                 .when_some(directory_feedback_popup, |root, panel| root.child(deferred(panel).with_priority(115)))
                 .when_some(chrome_popup, |root, menu| root.child(deferred(menu).with_priority(100)))
-                .when_some(self.render_conflict_card(w,cx),|root,card|root.child(deferred(card).with_priority(140))),
+                .when_some(self.render_conflict_card(w,&frame,cx),|root,card|root.child(deferred(card).with_priority(140))),
             1,
             1,
             fm_platform_windows::accessibility::Role::Window,

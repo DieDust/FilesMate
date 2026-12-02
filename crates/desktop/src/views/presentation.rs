@@ -80,6 +80,12 @@ pub fn header_frame(layout: &columns::Layout, t: &ThemeSnapshot) -> Div {
         .bg(ui_style::surface(t, t.panel)).border_b_1().border_color(rgba((t.border<<8)|0x30))
         .text_size(px(t.details_font_size)).flex_shrink_0()
 }
+pub(crate) fn details_surface(body: Div, theme: &ThemeSnapshot) -> Div {
+    body.mx(px(theme.gap)).mb(px(theme.gap)).border_1().overflow_hidden()
+        .rounded(px(ui_style::Metrics::new(theme).control_radius))
+        .border_color(rgba((theme.border << 8) | 0x45))
+        .bg(ui_style::surface(theme, theme.panel))
+}
 pub fn name_leading(layout: &columns::Layout, t: &ThemeSnapshot) -> f32 {
     name_leading_with(layout,t,&DetailsMetrics::new(t))
 }
@@ -193,6 +199,12 @@ pub(crate) fn item_regions(g: Geometry, layout: &columns::Layout, t: &ThemeSnaps
 pub fn row_highlight(index: usize, selected: bool, alternating_rows: bool, g: Geometry, layout: &columns::Layout, t: &ThemeSnapshot) -> Div {
     row_highlight_with_region(index,selected,alternating_rows,g,layout,t,item_regions(g,layout,t,&DetailsMetrics::new(t),0))
 }
+pub(crate) fn file_row_radius(theme: &ThemeSnapshot, height: f32) -> f32 {
+    ui_style::Metrics::new(theme).row_radius.min(height * 0.5)
+}
+pub(crate) fn file_row_hover(theme: &ThemeSnapshot, selected: bool) -> Hsla {
+    ui_style::role_surface(theme, if selected { ui_style::SurfaceRole::FileSelectedHover } else { ui_style::SurfaceRole::FileHover })
+}
 pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternating_rows: bool, g: Geometry, layout: &columns::Layout, t: &ThemeSnapshot, item_regions: super::item_region::Spec) -> Div {
     let icon = g.kind == LayoutKind::Icons;
     let details = g.kind == LayoutKind::Details;
@@ -203,7 +215,7 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
     // extent; filename, icon and tree-control hit regions remain independent.
     let surface_left=layout.left;
     let surface_right=layout.right;
-    let selection_radius=ui_style::Metrics::new(t).row_radius.min(g.highlight_height * 0.5);
+    let selection_radius=file_row_radius(t, g.highlight_height);
     let paint_radius=if details{selection_radius}else{ui_style::Metrics::new(t).control_radius};
     let inset = if details { 0. } else { layout.left };
     if details && selected {
@@ -211,7 +223,7 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
         // Paint the decoration inside the final visible horizontal bounds;
         // row geometry, hit targets, scrolling and rename placement stay shared.
         let selected_fill = ui_style::role_surface(t, ui_style::SurfaceRole::FileSelected);
-        let hover_fill = ui_style::role_surface(t, ui_style::SurfaceRole::FileSelectedHover);
+        let hover_fill = file_row_hover(t, true);
         let outline = ui_style::role_surface(t, ui_style::SurfaceRole::FileHoverBorder);
         return div().absolute().left_0().right_0().top(px(1.))
             .h(px(g.highlight_height))
@@ -263,7 +275,7 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
                     f32::from(mask.left()),f32::from(mask.right()),surface_left,surface_right);
                 Bounds::new(point(px(left),bounds.top()+px(1.)),size(px(width),px(g.highlight_height)))
             }else{bounds};
-            let hot=ui_style::role_surface(&hover_theme,if selected{ui_style::SurfaceRole::FileSelectedHover}else{ui_style::SurfaceRole::FileHover});
+            let hot=file_row_hover(&hover_theme, selected);
             let normal_border=if selected{rgb(hover_theme.accent).into()}else{transparent_black()};
             let hot_border=if details{transparent_black()}else{rgb(if selected{hover_theme.accent}else{ui_style::ink(&hover_theme,ui_style::SurfaceRole::FileHoverBorder)}).into()};
             window.paint_pointer_quad(&hits,fill(paint_bounds,transparent_black()).corner_radii(px(paint_radius))

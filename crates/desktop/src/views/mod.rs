@@ -64,8 +64,11 @@ pub(crate) struct SearchHeader {
 }
 impl Browser {
     fn uses_main_details(&self, cx: &App) -> bool {
-        self.is_primary && matches!(self.tabs[self.active].kind,crate::TabKind::Directory|crate::TabKind::Search)
-            && self.active_folder_view(cx).mode == ViewMode::Details
+        self.is_primary && match self.tabs[self.active].kind {
+            crate::TabKind::Recycle => true,
+            crate::TabKind::Directory | crate::TabKind::Search => self.active_folder_view(cx).mode == ViewMode::Details,
+            _ => false,
+        }
     }
     pub(crate) fn view_presentation_theme(&self, cx: &App) -> ThemeSnapshot {
         let theme=self.theme.read(cx);
@@ -342,6 +345,20 @@ impl Browser {
         frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
         self.render_details_header(layout, None, true, false, false, frame, cx)
     }
+    pub(crate) fn render_recycle_details_header(&self, layout: &columns::Layout,
+        frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        self.render_details_header(layout, None, false, true, false, frame, cx)
+    }
+    pub(crate) fn details_column_heading(&self, column: fm_settings::Column) -> &'static str {
+        if self.tabs[self.active].kind == crate::TabKind::Recycle {
+            match column {
+                fm_settings::Column::Location => return fm_settings::localization::tr("原位置"),
+                fm_settings::Column::Modified => return fm_settings::localization::tr("删除时间"),
+                _ => {}
+            }
+        }
+        presentation::column_heading(column)
+    }
 
     fn render_details_header(&self, layout: &columns::Layout, search: Option<SearchHeader>,
         is_global: bool, directory_sort: bool, reorder: bool,
@@ -349,7 +366,8 @@ impl Browser {
         let t = self.view_presentation_theme(cx);
         let details = self.view_details_metrics(&t, cx);
         let name_leading = presentation::name_leading_with(layout, &t, &details);
-        let heading=|column|if is_global&&column==fm_settings::Column::Location {fm_settings::localization::tr("search.column.folder_address")}else{presentation::column_heading(column)};
+        let heading=|column|if is_global&&column==fm_settings::Column::Location {fm_settings::localization::tr("search.column.folder_address")}else{self.details_column_heading(column)};
+        let widths: std::rc::Rc<[(fm_settings::Column, f32)]> = layout.cells.as_slice().into();
         let body = presentation::header_frame(layout, &t)
             .children(layout.cells.iter().map(|&(column, width)| {
                 let content_width = (width - crate::workspace_host::COLUMN_RESIZE_HIT_WIDTH).max(1.);
@@ -404,16 +422,7 @@ impl Browser {
                             &label,
                             column == fm_settings::Column::Size,
                             if column == fm_settings::Column::Name { name_leading } else { details.cell_padding },
-                            move |s, cx| {
-                                // A header command owns this tab even when the saved
-                                // default is unchanged and publishes no preferences event.
-                                let tab = &mut s.tabs[s.active];
-                                tab.capture_sort_viewport();
-                                tab.options.sort = sort;
-                                tab.options.descending = descending;
-                                s.apply_options(cx);
-                                s.persist_active_directory_sort(cx);
-                            },
+                            move |s, cx| s.set_directory_sort(sort, descending, cx),
                             cx,
                         ))
                         .into_any_element()
@@ -433,11 +442,7 @@ impl Browser {
                     )
                     .into_any_element()
                 };
-                if reorder {
-                    crate::workspace_host::column_header(self, column, width, header, frame, cx)
-                } else {
-                    crate::workspace_host::resizable_column_header(self, column, width, header, frame, cx)
-                }
+                crate::workspace_host::column_header(self, (column, width), widths.clone(), header, reorder, frame, cx)
             }));
         if reorder {
             crate::workspace_host::reorder_header(self, body, layout, cx)
@@ -515,6 +520,45 @@ impl Browser {
         let is_dir = entry.is_dir;
         let recursive = if read_only { row.expanded || row.depth > 0 } else { self.recursive_view() };
         let can_expand = recursive && is_dir && !entry.is_link && row.available;
+        let locate_key = (!read_only && tab.kind == crate::TabKind::Search && row.available
+            && entry.file.path.parent().is_some() && !self.inline_rename_matches(entry))
+            .then(|| self.interaction_key(index)).flatten();
+        let locate_edge = m.control_height.min(g.highlight_height - 2.).max(16.);
+        let locate = |cx: &mut Context<Self>| locate_key.map(|key| {
+            let file = entry.file.clone();
+            let node = (1u64 << 57) | (node_id - semantic::ROW_NODE_BASE);
+            let label = fm_settings::localization::tr("在文件夹中定位");
+            let focus = self.semantic_focus(node, cx).tab_stop(true);
+            let key_focus = focus.clone();
+            let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
+                if host.interaction_key(index) == Some(key) && host.row(index).is_some_and(|row| row.entry.file == file) {
+                    host.locate_captured_file(file.clone(), cx);
+                }
+            });
+            let mouse = run.clone();
+            let keyboard = run.clone();
+            let hint = t.clone();
+            let button = div().id(("search-result-location", node)).relative().size(px(locate_edge)).flex_none()
+                .flex().items_center().justify_center().cursor_pointer().track_focus(&focus)
+                .child(ui_style::glyph(crate::ui_catalog::Glyph::Folder, m.command_icon_size, t.muted))
+                .child(crate::drag_visuals::record_hit(control_hit.clone()))
+                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: label.into(), theme: hint.clone()}).into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |host, event: &ClickEvent, _, cx| {
+                    if !event.is_keyboard() { mouse(host, cx); }
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                    if key_focus.is_focused(window) && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        if !event.is_held { keyboard(host, cx); }
+                    }
+                }));
+            semantic::element(crate::search_ui::row_action_feedback(button, &t), node, node_id,
+                fm_platform_windows::accessibility::Role::Button, label,
+                Some(semantic::Route::Button { key: "search-result-location", run }), Some(focus), frame)
+                .into_any_element()
+        });
         let indent = geometry::tree_indent(row.depth);
         let show_guides = recursive && self.preferences.read(cx).prefs.view.tree_guides;
         let file_icon = |edge: f32, cx: &Context<Self>| {
@@ -625,6 +669,8 @@ impl Browser {
                             depth + arrow_slot, if first { -layout.left } else { 0. }, (depth + content_slot).min(width));
                         let arrow = disclosure(indent);
                         let arrow_visible = can_expand && indent + arrow_slot + m.command_icon_size <= width;
+                        let locator = (width >= 2. * locate_edge + m.command_icon_size).then(|| locate(cx)).flatten();
+                        let name_width = width - locator.as_ref().map_or(0., |_| locate_edge);
                         cell.relative()
                             .flex()
                             .when(recursive, |d| d.h_full())
@@ -642,7 +688,7 @@ impl Browser {
                             .child(
                                 // Keep the first-column arrow in the outer gutter,
                                 // but clip fixed-width name content before the next cell.
-                                presentation::table_parts::name_content(width, indent + content_slot,
+                                presentation::table_parts::name_content(name_width, indent + content_slot,
                                     file_icon(details.icon_size, cx),
                                     if !read_only && self.inline_rename_matches(entry) {
                                         self.view_inline_rename(node_id, frame, cx)
@@ -651,39 +697,20 @@ impl Browser {
                                             .with_search_matches(hits.clone(),text_ink(t.accent))
                                             .with_name_hit(name_hit.clone(), display_name.len()).with_name_hover(name_hover).into_any_element()
                                     }, &details)
-                            )
+                            ).children(locator)
                     } else if column == fm_settings::Column::Type {
                         presentation::table_parts::type_cell(cell, width, &details).child(
                             presentation::table_parts::type_badge(columns::type_badge(entry), &entry.name, entry.is_dir, &t, &details)
                                 .text_color(text_ink(ui_style::type_badge_palette(&t, &entry.name, entry.is_dir,
                                     theme_override.is_none() && self.preferences.read(cx).explorer_list()).1))
                         )
-                    } else if column == fm_settings::Column::Size {
-                        cell.px(px(details.cell_padding))
-                            .flex()
-                            .items_center().justify_end().text_right()
-                            .child(div().min_w_0().truncate().child(
-                                if value.is_empty() { "\u{2014}".to_owned() } else { value.clone() }))
                     } else if let Some(color) = tag_color {
                         cell.px(px(details.cell_padding)).flex().items_center().gap(px(5.))
                             .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(color)))
                             .child(div().flex_1().min_w_0().child(crate::ui_elided_label::label(
                                 value.clone(),t.details_font_size,crate::ui_elided_label::Elide::Tail)))
                     } else {
-                        cell.px(px(details.cell_padding)).child(crate::ui_elided_label::label(
-                            value.clone(),
-                            t.details_font_size,
-                            if matches!(
-                                column,
-                                fm_settings::Column::Location | fm_settings::Column::FullPath
-                            ) {
-                                crate::ui_elided_label::Elide::Middle
-                            } else if column == fm_settings::Column::Modified {
-                                crate::ui_elided_label::Elide::Timestamp
-                            } else {
-                                crate::ui_elided_label::Elide::Tail
-                            },
-                        ))
+                        presentation::table_parts::metadata_cell(cell, column, value.clone(), &t, &details)
                     };
                     let cell_node=(1u64 << 60) | ((node_id - semantic::ROW_NODE_BASE) << 4) | column as u64;
                     let size_binding=(!read_only && column==fm_settings::Column::Size && row.available
@@ -750,6 +777,7 @@ impl Browser {
                     d.child(div().absolute().top_0().left(px(if read_only { 4. } else { 26. })).child(expander(m.command_icon_size, cx)))
                 })
                 .child(file_icon(g.icon_size, cx))
+                .when_some(locate(cx), |tile, button| tile.child(div().absolute().top(px(2.)).right(px(2.)).child(button)))
                 .when(!read_only && row.available && !self.inline_rename_matches(entry), |tile| {
                     let expected = self.interaction_key(index);
                     tile.when_some(expected, |tile, key| tile.child(item_surface::tile_selection(
@@ -842,6 +870,7 @@ impl Browser {
                             )
                         }),
                 )
+                .children(locate(cx))
                 .when(!status.is_empty(), |d| {
                     d.child(
                         div()

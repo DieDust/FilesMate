@@ -218,11 +218,21 @@ pub fn discover_launcher(cancel: &Cancel) -> Report {
     let deadline = Instant::now() + DISCOVERY_BUDGET;
     let plan = native::plan(cancel, deadline);
     let roots = plan.directories.clone();
-    collect_until(plan, &native::LauncherNative(&roots), cancel, deadline)
+    collect_until(plan, &native::LauncherNative::new(&roots), cancel, deadline)
 }
 #[cfg(not(windows))]
 pub fn discover_launcher(cancel: &Cancel) -> Report {
     discover(cancel, Vec::new())
+}
+
+#[cfg(windows)]
+pub fn launcher_start_menu_paths() -> Vec<PathBuf> {
+    native::start_menu_roots().into_iter().map(|(path, _)| path).collect()
+}
+
+#[cfg(windows)]
+pub fn recheck_start_menu_entry(path: &std::path::Path, source: Source, cancel: &Cancel) -> Result<Candidate, String> {
+    native::LauncherNative::new(&native::start_menu_roots()).candidate(path, source, "", cancel)
 }
 
 /// Shape check only; never grants authority to launch. A shortcut requires a

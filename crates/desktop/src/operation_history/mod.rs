@@ -1,6 +1,6 @@
 //! Passive history surface; all writes remain in the shared OperationHub.
 use fm_contracts::{
-    FileCommand, ItemState, LocatedFile, OperationKind, OperationProgress, ThemeSnapshot,
+    FileCommand, FileOperationKind, FileReport, ItemState, LocatedFile, OperationKind, OperationProgress, ThemeSnapshot,
 };
 use fm_operations::coordinator::history::{
     HistoryDirection, HistoryEntry, HistorySnapshot, RecoveryReview, RecoveryStatus,
@@ -14,7 +14,6 @@ pub(crate) mod middle_ellipsis;
 mod popup_scroll;
 mod selection;
 pub(crate) mod scroll_rail;
-mod observed_time;
 mod recovery;
 pub(crate) use popup_policy::{undo_target,redo_target};
 
@@ -34,6 +33,7 @@ pub enum HistoryAction {
     Cancel,
     Open(LocatedFile),
     Locate(LocatedFile),
+    OpenRecycleBin,
     SelectOperation(u64),
     SelectReceipt(selection::Key,u64),
     PickRecord(selection::Pick, u64),
@@ -92,7 +92,6 @@ pub struct HistoryPanel {
     recovery_tools:bool,
     popup_open:bool,
     time_generation:u64,
-    observed_times:observed_time::ObservedTimes,
     pub(crate) semantic_frame: Option<crate::semantic::Frame>,
 }
 impl EventEmitter<HistoryAction> for HistoryPanel {}
@@ -130,7 +129,6 @@ impl HistoryPanel {
             recovery_tools:false,
             popup_open:false,
             time_generation:0,
-            observed_times:Default::default(),
             semantic_frame: None,
         }
     }
@@ -179,7 +177,6 @@ impl HistoryPanel {
         if before!=self.receipt_selection.key {self.pending_hide=None;}
         self.selected=self.receipt_selection.key.map(|k|k.0);
         if before!=self.receipt_selection.key{self.file_page=0;}
-        self.observed_times.observe(snapshot.recent.iter().map(compact_row::key),compact_row::now());
         self.snapshot = Some(snapshot);
         self.busy = busy;
         self.progress = progress;
@@ -381,13 +378,6 @@ impl HistoryPanel {
             .iter()
             .filter(|i| matches!(i.state, ItemState::Complete))
             .count();
-        let path = entry
-            .report
-            .items
-            .iter()
-            .rev()
-            .find_map(|i| i.destination.as_ref().or(i.source.as_ref()))
-            .cloned();
         let details = entry
             .report
             .items
@@ -417,10 +407,10 @@ impl HistoryPanel {
                 .child(div().text_color(rgb(if danger {t.danger}else{t.muted})).child(label))
                 .child(self.row_action(9_200_400+index as u64,fm_settings::localization::tr("history.card.undo"),HistoryAction::UndoOperation(id),can_undo,t,cx))
                 .when(can_redo,|d|d.child(self.row_action(9_200_500+index as u64,fm_settings::localization::tr("history.card.redo"),HistoryAction::RedoOperation(id),true,t,cx)))
-                .when_some(path.clone(),|d,file|d.child(self.row_action(9_200_200+index as u64,
-                    fm_settings::localization::tr("history.card.locate"),HistoryAction::Locate(file),true,t,cx))))
+                .when_some(summary.locate.clone(),|d,(label,action)|d.child(self.row_action(9_200_200+index as u64,label,action,true,t,cx))))
             .child(div().min_w_0().flex().items_center().gap(px(t.gap))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(summary.destination))
+                .child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(compact_row::time_caption(entry.recorded_at_ms, true)))
                 .child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(fm_settings::localization::format("history.card.count",&[("complete",complete.to_string()),("total",entry.report.items.len().to_string())]))))
             .when(!self.compact,|d|d.child(self.row_action(9_200_300+index as u64,
                 fm_settings::localization::tr("history.card.inspect"),HistoryAction::SelectOperation(id),self.selected!=Some(id),t,cx)))
@@ -437,6 +427,27 @@ impl HistoryPanel {
 pub(crate) fn compact_summary(entry:&HistoryEntry)->String {
     let (state,_)=state_label(entry);
     fm_settings::localization::format("最近操作：{} {} 项 · {}", &[("0", format!("{}", title(entry))), ("1", format!("{}", entry.report.items.len())), ("2", format!("{}", state))])
+}
+pub(crate) fn operation_glyph(kind: FileOperationKind) -> crate::ui_catalog::Glyph {
+    use crate::ui_catalog::Glyph;
+    match kind {
+        FileOperationKind::Copy => Glyph::Copy,
+        FileOperationKind::Move | FileOperationKind::CreateFolder => Glyph::Folder,
+        FileOperationKind::Recycle => Glyph::Recycle,
+        FileOperationKind::Undo | FileOperationKind::Redo => Glyph::History,
+        FileOperationKind::Rename | FileOperationKind::BatchRename | FileOperationKind::CreateFile => Glyph::Document,
+    }
+}
+pub(crate) fn recycle_view_changed(report: &FileReport) -> bool {
+    report.items.iter().any(|item| {
+        let uncertain = matches!(item.state, ItemState::OutcomeUnknown(_));
+        if matches!(report.command, FileCommand::Recycle) {
+            return item.source_removed || uncertain;
+        }
+        (item.source_removed || uncertain || matches!(item.state, ItemState::Complete))
+            && [item.source.as_ref(), item.destination.as_ref()].into_iter()
+                .any(|file| matches!(card_summary::Endpoint::from_file(file, false), card_summary::Endpoint::RecycleBin))
+    })
 }
 fn command_label(command: &FileCommand) -> &'static str {
     match command {
@@ -614,10 +625,12 @@ impl Render for HistoryPanel {
                 );
                 for (index, tx) in view.preserved.iter().enumerate() {
                     for (location, file) in tx.locations.iter().take(4).enumerate() {
+                        let endpoint = card_summary::Endpoint::from_file(Some(file), true);
+                        let Some((label, action)) = endpoint.locate() else { continue; };
                         content = content.child(self.button(
                             ("history-preserved", index * 4 + location),
-                            &fm_settings::localization::format("检查保留位置 · #{}", &[("0", format!("{}", tx.operation))]),
-                            HistoryAction::Locate(file.clone()),
+                            &format!("{label} · #{}", tx.operation),
+                            action,
                             true,
                             &t,
                             cx,
@@ -640,7 +653,7 @@ impl Render for HistoryPanel {
                     .report
                     .items
                     .iter()
-                    .filter_map(|i| i.destination.as_ref().or(i.source.as_ref()))
+                    .filter(|item| item.destination.is_some() || item.source.is_some())
                     .collect::<Vec<_>>();
                 let pages = files.len().div_ceil(16).max(1);
                 let page = self.file_page.min(pages - 1);
@@ -668,36 +681,33 @@ impl Render for HistoryPanel {
                                 cx,
                             )),
                     );
-                for (index, file) in files.into_iter().skip(page * 16).take(16).enumerate() {
-                    content = content.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(t.gap))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_ellipsis()
-                                    .child(file.path.to_string_lossy().into_owned()),
-                            )
-                            .child(self.button(
+                for (index, item) in files.into_iter().skip(page * 16).take(16).enumerate() {
+                    let view = card_summary::ReceiptView::new(item, title(entry));
+                    let endpoint = view.location();
+                    let mut row = div().flex().flex_wrap().gap(px(t.gap))
+                        .child(div().flex_1().min_w_0().text_ellipsis().child(view.name.clone()))
+                        .child(div().text_color(rgb(t.muted)).child(endpoint.text()));
+                    if let card_summary::Endpoint::Path { file, locatable: true } = endpoint {
+                        row = row.child(self.button(
                                 ("history-file-open", index),
                                 fm_settings::localization::tr("打开"),
                                 HistoryAction::Open(file.clone()),
                                 true,
                                 &t,
                                 cx,
-                            ))
-                            .child(self.button(
+                        ));
+                    }
+                    if let Some((label, action)) = endpoint.locate() {
+                        row = row.child(self.button(
                                 ("history-file-locate", index),
-                                fm_settings::localization::tr("定位"),
-                                HistoryAction::Locate(file.clone()),
+                                label,
+                                action,
                                 true,
                                 &t,
                                 cx,
-                            )),
-                    );
+                        ));
+                    }
+                    content = content.child(row);
                 }
             }
         } else {

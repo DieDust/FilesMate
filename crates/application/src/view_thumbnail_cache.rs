@@ -79,6 +79,10 @@ pub(super) fn remove(parent: &Path) -> io::Result<()> {
 }
 
 impl Cache {
+    pub(super) fn release_page_cache(&self) {
+        let _ = self.database.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub(super) fn open(parent: &Path) -> io::Result<Self> {
         let (dir, held) = private_dir(parent, true)?;
         let path = dir.join(NAME);

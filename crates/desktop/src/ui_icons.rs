@@ -15,6 +15,7 @@ const NAMES: &[&str] = &[
     #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-empty.svg",
     #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-back.svg",
     #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-front.svg",
+    #[cfg(feature = "c-folder-cover-v4")] "filesmate/cover-c-child-folder.svg",
     "filesmate/destination-cloud.svg",
     "filesmate/destination-recycle.svg",
     "filesmate/destination-tools.svg",
@@ -145,6 +146,8 @@ impl AssetSource for Assets {
             "filesmate/cover-c-back.svg" => include_bytes!("../assets/file-icons/format/cover-c-back.svg"),
             #[cfg(feature = "c-folder-cover-v4")]
             "filesmate/cover-c-front.svg" => include_bytes!("../assets/file-icons/format/cover-c-front.svg"),
+            #[cfg(feature = "c-folder-cover-v4")]
+            "filesmate/cover-c-child-folder.svg" => include_bytes!("../assets/file-icons/format/cover-c-child-folder.svg"),
             "filesmate/generic.svg" => include_bytes!("../assets/file-icons/format/generic.svg"),
             "filesmate/go.svg" => include_bytes!("../assets/file-icons/format/go.svg"),
             "filesmate/html.svg" => include_bytes!("../assets/file-icons/format/html.svg"),
@@ -229,25 +232,31 @@ pub(crate) fn navigation_directory(letter: Option<char>, side: f32, theme: &fm_c
     bundled_file_icon("", true, side).into_any_element()
 }
 
+fn resource_extension(entry: &fm_contracts::Entry) -> Option<&str> {
+    if entry.is_dir || entry.is_link
+        || !(entry.details.verification.verified() || entry.details.verification.pending()) {
+        return None;
+    }
+    let ext = entry.file.path.extension()?.to_str()?;
+    (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")).then_some(ext)
+}
+
 pub(crate) fn embedded_entry_icon(entry:&fm_contracts::Entry,side:f32)->Option<Img> {
-    // The icon worker rechecks the file identity and version before reading resources.
-    // A directory snapshot can request an icon without waiting for a metadata pass.
-    (!entry.is_dir && !entry.is_link
-        && (entry.details.verification.verified() || entry.details.verification.pending())
-        && entry.file.path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("exe")))
-        .then(||system::executable(entry.file.clone(),Some((entry.size,entry.modified_ms)),side,
-            bundled_icon_path(&entry.name,false)))
+    // The worker verifies the snapshot's identity and version before opening resources.
+    let ext = resource_extension(entry)?;
+    if ext.eq_ignore_ascii_case("exe") {
+        Some(system::executable(entry.file.clone(), Some((entry.size, entry.modified_ms)), side,
+            bundled_icon_path(&entry.name, false)))
+    } else {
+        Some(system::application_shortcut(entry, side))
+    }
 }
 pub(crate) fn entry_icon(entry:&fm_contracts::Entry,side:f32)->Img {
     embedded_entry_icon(entry,side).unwrap_or_else(||file_icon(&entry.name,entry.is_dir,side))
 }
 
 pub(crate) fn launcher_entry_icon(entry: &fm_contracts::Entry, available: bool, side: f32) -> AnyElement {
-    let shortcut = available && !entry.is_dir && !entry.is_link
-        && (entry.details.verification.verified() || entry.details.verification.pending())
-        && entry.file.path.extension().and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-    let icon = if shortcut { system::application_shortcut(entry, side) } else { entry_icon(entry, side) };
+    let icon = if available { entry_icon(entry, side) } else { file_icon(&entry.name, entry.is_dir, side) };
     system::visible_icon(icon, side).into_any_element()
 }
 

@@ -82,7 +82,7 @@ pub(super) fn read(path:&Path,key:&str,version:u8)->io::Result<Entry> {
         stamp_receipt::legacy_recovery_bytes(&record.payload).map_err(io::Error::other)?));
     let payload=record.payload;
     if payload.schema!=1||payload.version!=version||payload.entry.view.durable_key.as_deref()!=Some(key)||!valid_digest
-        ||payload.entry.expected.is_empty()||payload.entry.expected.len()>ENTRY_LIMIT||metadata_bytes(&payload.entry.expected)?>UNDO_METADATA_LIMIT {
+        ||!payload.entry.valid_proof()||payload.entry.metadata_len()?>UNDO_METADATA_LIMIT {
         return Err(error("invalid recovery checksum/schema/provenance"));
     }
     Ok(payload.entry)
@@ -97,7 +97,7 @@ pub(super) fn unavailable(primary:io::Error)->history::RecoveryReview {
 pub(super) fn same_intent(a:&Entry,b:&Entry)->bool {
     a.view.source==b.view.source && a.view.operation==b.view.operation && a.view.kind==b.view.kind
         && a.view.intended==b.view.intended && a.view.staging==b.view.staging && a.view.source_parsing==b.view.source_parsing
-        && a.view.durable_key==b.view.durable_key && a.expected==b.expected
+        && a.view.durable_key==b.view.durable_key && a.expected==b.expected && a.direct==b.direct
 }
 fn verify_locations(entry:&mut Entry) {
     let view=&mut entry.view;let mut candidates=vec![view.source.path.clone(),view.intended.clone()];
@@ -107,7 +107,11 @@ fn verify_locations(entry:&mut Entry) {
     candidates.sort();candidates.dedup();let mut found=Vec::new();
     for path in candidates {
         if let Ok(file)=platform::locate(&path) {
-            if file.id==view.source.id && manifest(&file,&Cancel::default()).is_ok_and(|tree|same_tree(&relocate_manifest(&entry.expected,&file),&tree,true)) {found.push(file);}
+            if file.id==view.source.id && match &entry.direct {
+                Some(record) if file == record.item => record.verify().is_ok(),
+                Some(record) => file == record.source && platform::inspect(&file.path).is_ok_and(|item| !item.is_link && item.file.id == file.id),
+                None => manifest(&file,&Cancel::default()).is_ok_and(|tree|same_tree(&relocate_manifest(&entry.expected,&file),&tree,true)),
+            } {found.push(file);}
         }
     }
     let detail=if found.len()==1 {
@@ -117,9 +121,9 @@ fn verify_locations(entry:&mut Entry) {
             if let Some(parsing)=view.source_parsing.as_ref().filter(|p|platform::locate(Path::new(p)).is_ok_and(|f|f.id==file.id)){view.parsing=Some(parsing.clone());}
         }
         view.resolved=Some(file);
-        "one candidate identity and tree verified"
-    }else if found.is_empty(){"no candidate identity/tree verified; native intent remains unresolved"}
-    else{"multiple candidate names match identity/tree; ambiguous, no inferred action"};
+        "one candidate verified"
+    }else if found.is_empty(){"no candidate verified; native intent remains unresolved"}
+    else{"multiple candidate names match the proof; ambiguous, no inferred action"};
     view.frozen=true;view.latest_for_identity=true;
     view.issue=Some(format!("Unacknowledged persistent Shell intent/receipt: {detail}; inspect original/intended/observed locations; no automatic retry"));
     view.phase="restart reconciliation; read-only, no replay".into();

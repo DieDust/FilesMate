@@ -7,7 +7,7 @@ use gpui::{prelude::*, *};
 fn face(kind: &str) -> (&'static str, Glyph) {
     match kind {
         REGISTERED_APPS => (tr("已注册应用"), Glyph::View),
-        "application" => (tr("应用文件"), Glyph::View),
+        "application" => (tr("应用文件（exe/com）"), Glyph::View),
         "shortcut" => (tr("快捷方式"), Glyph::Link),
         "document" => (tr("文档"), Glyph::Document),
         "folder" => (tr("文件夹"), Glyph::Folder),
@@ -38,12 +38,19 @@ impl Browser {
         let order = search_order_bridge::displayed_order(&state.prefs);
         let effective = search_order_bridge::read_effective(&state.prefs);
         let editable = state.sidebar_writable() && matches!(effective, Effective::Valid(ref rank) if !rank.mirror_conflict());
+        let customized = matches!(effective, Effective::Valid(ref rank) if !rank.order.is_empty());
+        let relevance = state.prefs.search.ranking.smart_enabled;
         let revision = state.revision;
         let source = cx.entity_id();
         let theme = self.theme.read(cx).clone();
         let design = self.settings_design(cx);
+        let mode = self.settings_labeled_toggle(87628, tr("自定义类型优先级"), customized, editable,
+            move |host, cx| {
+                let order: &[&str] = if customized { &[] } else { &search_order_bridge::DEFAULT_CUSTOM_ORDER };
+                host.save_search_rank(order, revision, cx);
+            }, cx);
         let mut list = div().w_full().min_w_0().flex().flex_col();
-        for (index, &kind) in order.iter().enumerate() {
+        for (index, &kind) in order.iter().enumerate().filter(|_| customized) {
             let (label, icon) = face(kind);
             let theme_drag = theme.clone();
             let hover = theme.selected;
@@ -75,20 +82,28 @@ impl Browser {
                 })));
             list = list.when(index > 0, |list| list.child(self.settings_divider(cx))).child(row);
         }
+        let note = if !editable { tr("当前排序设置暂不可编辑。") }
+            else if customized { tr("全局搜索按这里的类型顺序排列。已注册应用用于启动器。") }
+            else if relevance { tr("默认按名称相关性排序。启动器优先显示名称完全匹配的已注册应用。") }
+            else { tr("全局搜索按当前排序列排列。") };
         div().w(px(width)).max_w_full().min_w_0().flex().flex_col().gap(px(design.card_gap * 0.5))
-            .when(!editable, |body| body.child(self.settings_note(tr("当前排序设置暂不可编辑。"), cx)))
+            .child(div().flex().items_start().child(mode))
+            .child(self.settings_note(note, cx))
             .child(list).into_any_element()
     }
 
     fn move_search_rank(&mut self, kind: &'static str, to: usize, revision: u64, cx: &mut Context<Self>) {
-        let result = self.preferences.update(cx, |state, cx| {
-            let mut order = search_order_bridge::displayed_order(&state.prefs);
-            let Some(from) = order.iter().position(|candidate| *candidate == kind) else { return Ok(()); };
-            if to == from || to >= order.len() { return Ok(()); }
-            order.remove(from);
-            order.insert(to, kind);
-            state.queue_registered_app_order(revision, &serde_json::json!(order), cx)
-        });
+        let mut order = search_order_bridge::displayed_order(&self.preferences.read(cx).prefs);
+        let Some(from) = order.iter().position(|candidate| *candidate == kind) else { return; };
+        if to == from || to >= order.len() { return; }
+        order.remove(from);
+        order.insert(to, kind);
+        self.save_search_rank(&order, revision, cx);
+    }
+
+    fn save_search_rank(&mut self, order: &[&str], revision: u64, cx: &mut Context<Self>) {
+        let request = serde_json::json!(order);
+        let result = self.preferences.update(cx, |state, cx| state.queue_registered_app_order(revision, &request, cx));
         if let Err(error) = result { self.operation_error(error, cx); }
     }
 }

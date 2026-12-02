@@ -17,8 +17,11 @@ struct Offer {
     window: gpui::WindowId,
     position: Point<Pixels>,
     priority: u8,
-    folder: LocatedFile,
+    target: StoredTarget,
 }
+
+enum Target<'a> { Folder(&'a LocatedFile), Recycle }
+enum StoredTarget { Folder(LocatedFile), Recycle }
 
 impl Hint {
     pub(crate) fn capture(&self, sources: Vec<LocatedFile>) {
@@ -36,10 +39,16 @@ impl Hint {
             return None;
         }
         let modifiers = window.modifiers();
-        let folder = &offer.folder;
-        let message = operation(&state.sources, count, folder, modifiers);
-        let name = crate::known_folder_labels::caption(&folder.path);
-        Some(tr(message).replace("{folder}", &name))
+        match &offer.target {
+            StoredTarget::Folder(folder) => {
+                let message = operation(&state.sources, count, folder, modifiers);
+                let name = crate::known_folder_labels::caption(&folder.path);
+                Some(tr(message).replace("{folder}", &name))
+            }
+            StoredTarget::Recycle => Some(tr(if recycle_allowed(modifiers) && count > 0 {
+                "移到回收站"
+            } else { "drag.destination.invalid" }).to_owned()),
+        }
     }
 }
 
@@ -102,6 +111,17 @@ pub(crate) fn offer(
     priority: u8,
     bounds: Bounds<Pixels>,
 ) {
+    offer_target(event, window, cx, Target::Folder(folder), priority, bounds);
+}
+pub(crate) fn recycle_allowed(modifiers: Modifiers) -> bool {
+    !modifiers.control && !modifiers.alt && !modifiers.platform
+}
+pub(crate) fn offer_recycle(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App,
+    priority: u8, bounds: Bounds<Pixels>) {
+    offer_target(event, window, cx, Target::Recycle, priority, bounds);
+}
+fn offer_target(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App, target: Target<'_>,
+    priority: u8, bounds: Bounds<Pixels>) {
     let position = event.event.position;
     if !bounds.contains(&position) {
         return;
@@ -121,7 +141,10 @@ pub(crate) fn offer(
         window,
         position,
         priority,
-        folder: folder.clone(),
+        target: match target {
+            Target::Folder(folder) => StoredTarget::Folder(folder.clone()),
+            Target::Recycle => StoredTarget::Recycle,
+        },
     });
 }
 

@@ -19,13 +19,19 @@ pub struct Facts {
     pub attributes: u32,
     pub links: u32,
 }
+
+/// Capture identity, attributes and full-resolution timestamps together.
+pub fn read_path(path: &Path) -> io::Result<Facts> {
+    read(&open_metadata(path)?)
+}
+
 pub fn read(file: &File) -> io::Result<Facts> {
     let handle = HANDLE(file.as_raw_handle());
     if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
         return Err(io::Error::other("Snapshot requires a disk file"));
     }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(io::Error::other)?;
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(metadata_windows_error)?;
     let ticks =
         |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     Ok(Facts {

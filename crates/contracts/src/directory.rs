@@ -18,13 +18,20 @@ pub enum SortKey {
     NameLength,
     ReadOnly,
     Compressed,
+    FolderName,
+    PathLength,
+    Hidden,
+    System,
+    ArchiveFlag,
+    Encrypted,
 }
 impl SortKey {
     /// Stable field IDs shared with SortColumn and filter_sort_management.
     /// Order here is the default six fields followed by optional fields.
-    pub const ALL: [Self; 14] = [Self::Name, Self::Modified, Self::Type, Self::Size,
+    pub const ALL: [Self; 20] = [Self::Name, Self::Modified, Self::Type, Self::Size,
         Self::Created, Self::Tags, Self::Extension, Self::Attributes,
-        Self::Accessed, Self::Location, Self::FullPath, Self::NameLength, Self::ReadOnly, Self::Compressed];
+        Self::Accessed, Self::Location, Self::FullPath, Self::NameLength, Self::ReadOnly, Self::Compressed,
+        Self::FolderName, Self::PathLength, Self::Hidden, Self::System, Self::ArchiveFlag, Self::Encrypted];
     pub const fn id(self) -> &'static str {
         match self {
             Self::Name => "name", Self::Modified => "modified", Self::Type => "type",
@@ -32,9 +39,26 @@ impl SortKey {
             Self::Extension => "extension", Self::Attributes => "attributes",
             Self::Accessed => "accessed", Self::Location => "location", Self::FullPath => "path",
             Self::NameLength => "name_length", Self::ReadOnly => "read_only", Self::Compressed => "compressed",
+            Self::FolderName => "folder_name",
+            Self::PathLength => "path_length",
+            Self::Hidden => "hidden",
+            Self::System => "system",
+            Self::ArchiveFlag => "archive_flag",
+            Self::Encrypted => "encrypted",
         }
     }
     pub fn from_id(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|key| key.id() == id) }
+    pub const fn attribute_mask(self) -> Option<u32> {
+        match self {
+            Self::ReadOnly => Some(0x0001),
+            Self::Hidden => Some(0x0002),
+            Self::System => Some(0x0004),
+            Self::ArchiveFlag => Some(0x0020),
+            Self::Compressed => Some(0x0800),
+            Self::Encrypted => Some(0x4000),
+            _ => None,
+        }
+    }
     /// Supplemental values share the existing bounded verification/cache path.
     /// A sort change never resets metadata or retries terminal failures.
     pub const fn requires_exact_metadata(self) -> bool {

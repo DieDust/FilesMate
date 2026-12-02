@@ -126,12 +126,17 @@ mod tests {
     }
 }
 
-/// Shared existing literal-tier and query-scoped usage rule. This orders only supplied matches.
-pub fn literal_rank_key(literal:&LiteralQuery,usage:&[fm_contracts::SearchUsageScore],name:&str,is_dir:bool,id:FileId)->Vec<u8>{
+/// Name relevance independent of usage and file type.
+pub fn literal_name_tier(literal: &LiteralQuery, name: &str, is_dir: bool) -> u8 {
   let name=if literal.case_sensitive{name.to_owned()}else{name.to_lowercase()};
   let q=&literal.text;
   let stem=if !is_dir {name.rsplit_once('.').filter(|(a,b)|!a.is_empty()&&!b.is_empty()).map(|(a,_)|a)}else{None};
-  let tier=if name==*q||stem==Some(q.as_str()){0u8}else if name.starts_with(q){1}else if name.contains(q){2}else{3};
+  if name==*q||stem==Some(q.as_str()){0}else if name.starts_with(q){1}else if name.contains(q){2}else{3}
+}
+
+/// Shared existing literal-tier and query-scoped usage rule. This orders only supplied matches.
+pub fn literal_rank_key(literal:&LiteralQuery,usage:&[fm_contracts::SearchUsageScore],name:&str,is_dir:bool,id:FileId)->Vec<u8>{
+  let tier=literal_name_tier(literal,name,is_dir);
   let opens=usage.iter().find(|s|s.file==id).map_or(0,|s|s.opens);
   let mut key=vec![tier];key.extend_from_slice(&(u32::MAX-opens).to_be_bytes());key
 }

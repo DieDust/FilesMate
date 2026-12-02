@@ -5,6 +5,8 @@ use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 use std::{rc::Rc, sync::Arc, time::{Duration,Instant}};
 
+pub(super) const FIT_CONTROL: u64 = 173;
+
 impl PreviewWindow {
     pub(super) fn start_animation_clock(&mut self,cx:&mut Context<Self>) {
         self.animation_task=None;
@@ -29,11 +31,16 @@ impl PreviewWindow {
     pub(super) fn image_action(&mut self,action:image_tools::Action,cx:&mut Context<Self>) {
         if !self.available || self.mode!=PaneMode::Preview || self.image.is_none() || self.media.is_some() || self.pdf_page_size.is_some() {return;}
         use image_tools::Action;
-        if self.image_detail.source.is_some()&&!self.image_animated&&matches!(action,Action::ZoomOut|Action::ResetZoom|Action::ZoomIn){
+        if self.image_pixel_dimensions().is_some() && matches!(action,Action::ZoomOut|Action::ResetZoom|Action::ZoomIn){
             let zoom=self.image_actual_zoom();self.image_zoom=match action{Action::ZoomOut=>(zoom/1.25).max(self.image_min_zoom()),Action::ResetZoom=>1.,Action::ZoomIn=>(zoom*1.25).min(16.),_=>unreachable!()};
             self.image_detail.fit=false;self.image_pan.borrow_mut().cancel_drag();self.schedule_image_resolution(cx);cx.notify();return;
         }
         match action {
+            Action::Fit => {
+                self.image_detail.fit = true;
+                self.image_zoom = 1.;
+                self.image_pan.borrow_mut().reset();
+            }
             Action::ZoomOut=>self.image_zoom=(self.image_zoom/1.25).max(0.25),
             Action::ResetZoom=>self.image_zoom=1.,
             Action::ZoomIn=>self.image_zoom=(self.image_zoom*1.25).min(4.),
@@ -43,6 +50,10 @@ impl PreviewWindow {
             }
             Action::SeekTo(fraction) if self.image_animated=>self.animation_playback.seek(fraction),
             Action::ToggleLoop if self.image_animated=>self.animation_playback.toggle_loop(),
+            Action::StepFrame(forward) if self.image_animated => {
+                self.animation_playback.step_frame(forward);
+                self.animation_task = None;
+            }
             _=>return,
         }
         if !self.image_animated {self.image_pan.borrow_mut().cancel_drag();self.schedule_image_resolution(cx);}
@@ -51,13 +62,16 @@ impl PreviewWindow {
     pub(super) fn image_controls(&self,theme:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->(Div, Option<Div>) {
         let weak=cx.entity().downgrade();let file=self.file.clone();let generation=self.load_generation;
         let run:image_tools::OnAction=Rc::new(move|action,w,cx|{let _=weak.update(cx,|s,cx|{
-            if s.file==file && s.load_generation==generation {let index=match action{image_tools::Action::ZoomOut=>0,image_tools::Action::ResetZoom=>1,image_tools::Action::ZoomIn=>2,image_tools::Action::TogglePlaying=>3,image_tools::Action::SeekTo(_)=>4,image_tools::Action::ToggleLoop=>5};w.focus(&s.image_focus[index]);s.image_action(action,cx);}
+            if s.file==file && s.load_generation==generation {let index=match action{image_tools::Action::ZoomOut=>0,image_tools::Action::ResetZoom=>1,image_tools::Action::ZoomIn=>2,image_tools::Action::TogglePlaying=>3,image_tools::Action::SeekTo(_)=>4,image_tools::Action::ToggleLoop=>5,image_tools::Action::Fit=>6,image_tools::Action::StepFrame(false)=>7,image_tools::Action::StepFrame(true)=>8};w.focus(&s.image_focus[index]);s.image_action(action,cx);}
         });});
         let mut decorate=|visual:Stateful<Div>,state:image_tools::ControlState| {
             use image_tools::Kind;
-            let id=match state.kind {Kind::ZoomOut=>120,Kind::Zoom=>121,Kind::ZoomIn=>122,Kind::PlayPause=>123,Kind::Timeline=>124,Kind::Loop=>125,Kind::Elapsed=>126,Kind::Duration=>127,Kind::Metadata=>169};
-            let interactive=id<=125;let enabled=state.enabled;let timeline=state.kind==Kind::Timeline;
-            let focus=interactive.then(||self.image_focus[(id-120)as usize].clone());
+            let id=match state.kind {Kind::ZoomOut=>120,Kind::Zoom=>121,Kind::ZoomIn=>122,Kind::PlayPause=>123,Kind::Timeline=>124,Kind::Loop=>125,Kind::Elapsed=>126,Kind::Duration=>127,Kind::Metadata=>169,Kind::Fit=>FIT_CONTROL,Kind::PreviousFrame=>171,Kind::NextFrame=>172};
+            let enabled=state.enabled;let timeline=state.kind==Kind::Timeline;
+            let focus=match id {120..=125=>Some(self.image_focus[(id-120)as usize].clone()),
+                FIT_CONTROL=>Some(self.image_focus[6].clone()),
+                171..=172=>Some(self.image_focus[(id-164)as usize].clone()),_=>None};
+            let interactive=focus.is_some();
             let mut visual=visual;
             if let Some(focus)=&focus {
                 let keyboard=focus.clone();let action=state.action;let run=run.clone();
@@ -82,12 +96,13 @@ impl PreviewWindow {
         let tr=fm_settings::localization::tr;
         let transport = self.image_animated.then(|| {
             image_tools::animation_transport(theme,image_tools::AnimationState{
+                frame: self.animation_playback.frame(), frames: self.animation_playback.frame_count(),
                 playing:self.animation_playback.playing,elapsed_ms:self.animation_playback.position_ms,
                 duration_ms:Some(self.animation_playback.duration_ms),looping:self.animation_playback.looping,enabled:self.available,
             },image_tools::AnimationLabels{play:tr("播放").into(),pause:tr("暂停").into(),timeline:tr("preview.animation.timeline").into(),loop_playback:tr("preview.animation.loop").into()},
                 &self.image_gesture,run.clone(),&mut decorate)
         });
-        let native_pixels = !self.image_animated && self.image_detail.source.is_some();
+        let native_pixels = self.image_pixel_dimensions().is_some();
         let zoom = if self.image_animated { self.image_zoom } else { self.image_actual_zoom() };
         let minimum = if self.image_animated { 0.25 } else { self.image_min_zoom() };
         let maximum = if native_pixels { 16. } else { 4. };
@@ -98,7 +113,8 @@ impl PreviewWindow {
             })
         });
         let tools = image_tools::image_toolbar(theme, image_tools::ImageState {
-            native_pixels, zoom, enabled: self.available,
+            native_pixels, show_fit: true, fitted: if native_pixels { self.image_detail.fit } else { self.image_zoom == 1. },
+            zoom, enabled: self.available,
             can_zoom_out: zoom > minimum, can_zoom_in: zoom < maximum,
         }, image_tools::ImageLabels {
             zoom_out: tr("preview.image.zoom_out").into(), reset_zoom: tr("preview.image.reset_zoom").into(),
@@ -115,6 +131,7 @@ impl PreviewWindow {
         use super::image_pan::{Point as PanPoint,Size as PanSize};
         let raster=image.size(frame_index);let raster=PanSize{width:raster.width.0 as f32,height:raster.height.0 as f32};
         let native_source=self.image_detail.source.clone();let layout_source=native_source.clone();let paint_source=native_source.clone();
+        let exact_size = self.image_pixel_dimensions().map(|(width, height)| PanSize { width: width as f32, height: height as f32 });
         let layout_layer=self.image_detail.layer.clone();let paint_layer=self.image_detail.layer.clone();let fit_mode=self.image_detail.fit;
         let bounds=Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));let measure_bounds=bounds.clone();let down_bounds=bounds.clone();let wheel_bounds=bounds.clone();let paint_bounds=bounds.clone();
         let layout_pan=self.image_pan.clone();let paint_pan=self.image_pan.clone();let zoom_field=self.image_zoom;let file=self.file.clone();let generation=self.load_generation;
@@ -124,7 +141,7 @@ impl PreviewWindow {
             .on_scroll_wheel(cx.listener(move|s,event:&ScrollWheelEvent,_,cx|{
                 if s.file!=wheel_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
                 let delta=event.delta.pixel_delta(px(40.));let m=event.modifiers;let current=s.image_actual_zoom();
-                let maximum=if s.image_detail.source.is_some(){16.}else{4.};
+                let maximum=if s.image_pixel_dimensions().is_some(){16.}else{4.};
                 let Some(zoom)=super::image_wheel::target(current,s.image_min_zoom(),maximum,[f32::from(delta.x),f32::from(delta.y)],super::image_wheel::Modifiers{control:m.control,alt:m.alt,shift:m.shift,platform:m.platform})else{return;};
                 cx.stop_propagation();if (zoom-current).abs()<f32::EPSILON{return;}
                 let b=wheel_bounds.get();s.image_pan.borrow_mut().zoom_at(PanPoint{x:f32::from(event.position.x-b.left()),y:f32::from(event.position.y-b.top())},zoom);
@@ -137,10 +154,14 @@ impl PreviewWindow {
             }))
             .child(canvas(move|bounds,w,cx|{
                 measure_bounds.set(bounds);let viewport=PanSize{width:f32::from(bounds.size.width),height:f32::from(bounds.size.height)};let dpi=w.scale_factor();
-                let zoom=if let Some(source)=&layout_source{if fit_mode{(viewport.width*dpi/source.width as f32).min(viewport.height*dpi/source.height as f32).min(1.).max(f32::MIN_POSITIVE)}else{zoom_field}}else{zoom_field};
-                let mut result=if let Some(source)=&layout_source{layout_pan.borrow_mut().layout_native(viewport,PanSize{width:source.width as f32,height:source.height as f32},zoom,dpi)}else{layout_pan.borrow_mut().layout(viewport,raster,zoom)};
+                let zoom = exact_size.filter(|_| fit_mode).map_or(zoom_field, |source|
+                    (viewport.width * dpi / source.width).min(viewport.height * dpi / source.height)
+                        .min(1.).max(f32::MIN_POSITIVE));
+                let mut result = if let Some(source) = exact_size {
+                    layout_pan.borrow_mut().layout_native(viewport, source, zoom, dpi)
+                } else { layout_pan.borrow_mut().layout(viewport, raster, zoom) };
                 if let Some((g,changed))=result{
-                    if layout_source.is_some()&&(zoom-1.).abs()<0.00001{
+                    if exact_size.is_some()&&(zoom-1.).abs()<0.00001{
                         let origin=PanPoint{x:((f32::from(bounds.left())+g.origin.x)*dpi).round()/dpi-f32::from(bounds.left()),y:((f32::from(bounds.top())+g.origin.y)*dpi).round()/dpi-f32::from(bounds.top())};
                         if let Some(snapped)=layout_pan.borrow_mut().snap_origin(origin){result=Some((snapped,changed||snapped.origin!=g.origin));}
                     }

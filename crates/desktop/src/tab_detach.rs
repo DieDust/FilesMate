@@ -689,7 +689,11 @@ impl Browser {
         observe_lifecycle(reason,"cancel_entry",cx.entity_id(),gesture,w,cx);
         let mut changed=cancel(cx.entity_id(),cx);
         changed|=self.sidebar_drag_cancel(cx);
-        changed|=self.cancel_collection_drop(cx);
+        // Repainting an unfocused target window can follow a valid drop.
+        // Its accepted work is already bound to the destination and source.
+        if reason != "inactive_render" {
+            changed |= self.cancel_collection_drop(cx);
+        }
         changed|=self.directory_marquee_cancel(cx);
         changed|=workspace_host::cancel_width_resize(self,cx);
         changed|=workspace_host::cancel_pane_resize(self,cx);

@@ -141,7 +141,7 @@ impl Browser {
         self.is_primary && self.preferences.read(cx).prefs.sidebar.collapsed.contains(&group)
     }
     fn set_sidebar_group(&mut self, group: Group, collapsed: bool, cx: &mut Context<Self>) {
-        if !self.is_primary { return; }
+        if !self.is_primary || self.sidebar_collapsed(group, cx) == collapsed { return; }
         let mut next = self.preferences.read(cx).prefs.sidebar.clone();
         if collapsed { next.collapsed.insert(group); } else { next.collapsed.remove(&group); }
         match self.preferences.update(cx, |prefs,cx|prefs.replace_sidebar(next,cx)) {
@@ -180,7 +180,8 @@ impl Browser {
         let drag=GroupDrag {source:group,owner:cx.weak_entity(),order:self.preferences.read(cx).prefs.sidebar.order.clone(),label:label.into(),theme:self.theme.clone()};
         let button = div().id(("sidebar-disclosure",node)).flex_1().min_w_0().h(px(row_height)).min_h(px(row_height)).rounded(px(ui_style::Metrics::new(&t).row_radius))
             .text_size(px(presentation::metrics(&t).secondary)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.muted)).cursor_pointer()
-            .hover(|d|d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover))).track_focus(&focus).tab_stop(true).child(heading)
+            .hover(|d|d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
+            .active(|d|d.bg(rgb(t.selected))).track_focus(&focus).tab_stop(true).child(heading)
             .on_drag(drag,|drag:&GroupDrag,_,_,cx| {
                 let _=drag.owner.update(cx,|s,cx|{
                     s.sidebar_state.reorder=Some(Reorder {original:drag.order.clone(),order:drag.order.clone(),source:drag.source,
@@ -189,17 +190,17 @@ impl Browser {
                 cx.new(|_|drag.clone())
             })
             .on_click(cx.listener(move|s,e:&ClickEvent,_,cx| {
-                if !e.is_keyboard() {s.set_sidebar_group(group,!collapsed,cx);} cx.stop_propagation();
+                if !e.is_keyboard() {s.set_sidebar_group(group,!s.sidebar_collapsed(group,cx),cx);} cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx| {
                 if key_focus.is_focused(w) && matches!(e.keystroke.key.as_str(),"enter"|"space"|"left"|"right") {
-                    if !e.is_held {s.set_sidebar_group(group,match e.keystroke.key.as_str(){"left"=>true,"right"=>false,_=>!collapsed},cx);}
+                    if !e.is_held {s.set_sidebar_group(group,match e.keystroke.key.as_str(){"left"=>true,"right"=>false,_=>!s.sidebar_collapsed(group,cx)},cx);}
                     cx.stop_propagation();
                 }
             }));
         let button = semantic::element(button,node,1,fm_platform_windows::accessibility::Role::Button,
             disclosure_label,
-            Some(semantic::Route::Button{key:"sidebar-disclosure",run:std::rc::Rc::new(move|s,cx|s.set_sidebar_group(group,!collapsed,cx))}),
+            Some(semantic::Route::Button{key:"sidebar-disclosure",run:Rc::new(move|s,cx|s.set_sidebar_group(group,!s.sidebar_collapsed(group,cx),cx))}),
             Some(focus),frame).checked(!collapsed).sidebar_row_focus().into_any_element();
         // Reserve the same rightmost action slot in every expanded group.
         div().id(("sidebar-heading-full",node)).w_full().flex().items_center().flex_shrink_0()

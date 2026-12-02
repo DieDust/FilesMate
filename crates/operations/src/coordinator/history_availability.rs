@@ -39,7 +39,11 @@ impl HistoryChecks {
             .map_or(Availability::Unchecked, |c|c.state)
     }
 }
-struct Item { root: LocatedFile, stamp: Stamp }
+struct Item {
+    root: LocatedFile,
+    stamp: Option<Stamp>,
+    recycle: Option<platform::direct_recycle::Receipt>,
+}
 fn item_path(root:&Path,relative:&Path)->PathBuf {if relative.as_os_str().is_empty(){root.to_owned()}else{root.join(relative)}}
 struct Plan { key: CheckedTransaction, items: Vec<Item>, targets: Vec<(PathBuf, LocatedFile, Option<FileId>)>, expected: BTreeSet<PathBuf> }
 pub struct Probe { next: Option<u64>, plans: Vec<Plan> }
@@ -54,15 +58,27 @@ impl Coordinator {
             let Some(tx)=tx else {continue;};
             let mut items=Vec::new();let mut targets=Vec::new();let mut expected=BTreeSet::new();
             for action in tx.inverse.iter().chain(&tx.completed) {
-                let (file,stamps)=match action {Inverse::Remove{file,stamp}|Inverse::MoveBack{file,stamp,..}=>(file,stamp),Inverse::Restore(s)=>(&s.shell.file,&s.stamp)};
-                for stamp in stamps {expected.insert(item_path(&file.path,&stamp.relative.path));items.push(Item{root:file.clone(),stamp:stamp.clone()});}
+                let (file,stamps)=match action {
+                    Inverse::Remove{file,stamp}|Inverse::MoveBack{file,stamp,..}=>(file,stamp),
+                    Inverse::Restore(s)=>(&s.shell.file,&s.stamp),
+                    Inverse::MoveBackIdentity{file,..}|Inverse::RecycleIdentity{file,..}=>{
+                        items.push(Item{root:file.clone(),stamp:None,recycle:None});
+                        continue;
+                    }
+                    Inverse::RestoreDirect { record, .. } => {
+                        items.push(Item{root:record.item.clone(),stamp:None,recycle:Some(record.clone())});
+                        continue;
+                    }
+                };
+                for stamp in stamps {expected.insert(item_path(&file.path,&stamp.relative.path));items.push(Item{root:file.clone(),stamp:Some(stamp.clone()),recycle:None});}
             }
             for action in &tx.inverse {
-                let target=match action {Inverse::MoveBack{original,parent,..}=>Some((original,parent)),Inverse::Restore(s)=>Some((&s.original,&s.parent)),_=>None};
+                let target=match action {Inverse::MoveBack{original,parent,..}|Inverse::MoveBackIdentity{original,parent,..}=>Some((original,parent)),Inverse::Restore(s)=>Some((&s.original,&s.parent)),
+                    Inverse::RestoreDirect { record, parent } => Some((&record.source.path, parent)), _=>None};
                 if let Some((original,parent))=target {
                     // Paths being vacated by this same transaction are permitted by execution preflight.
                     let alias=matches!(action,Inverse::MoveBack{file,..} if file.path.file_name().and_then(|n|n.to_str()).zip(original.file_name().and_then(|n|n.to_str())).is_some_and(|(a,b)|a!=b && a.eq_ignore_ascii_case(b)) && file.path.parent()==original.parent());
-                    if !tx.inverse.iter().any(|a|match a {Inverse::MoveBack{file,..}|Inverse::Remove{file,..}=>file.path==*original,_=>false}) {
+                    if !tx.inverse.iter().any(|a|match a {Inverse::MoveBack{file,..}|Inverse::MoveBackIdentity{file,..}|Inverse::Remove{file,..}|Inverse::RecycleIdentity{file,..}=>file.path==*original,_=>false}) {
                         let alias_id=if alias {match action {Inverse::MoveBack{file,..}=>Some(file.id),_=>None}}else{None};
                         targets.push((original.clone(),parent.clone(),alias_id));
                     }
@@ -119,8 +135,21 @@ impl ProbeCache {
             if let Some(state)=blocked {scan.key.state=state;scan.cursor=0;scan.target_cursor=0;}
             else if scan.target_cursor==plan.targets.len() {
                 while scan.cursor<plan.items.len() && Instant::now()<deadline && stats.hashed_bytes<4*1024*1024 {
-                    let item=&plan.items[scan.cursor];let path=item_path(&item.root.path,&item.stamp.relative.path);
-                    let result=inspect_item(item,&path,&plan.expected,&mut scan.proofs,&mut stats,deadline);
+                    let item=&plan.items[scan.cursor];
+                    let result=if let Some(recycle)=&item.recycle {
+                        stats.metadata_reads+=2;
+                        recycle.verify().map(|()| true).map_err(classify)
+                    } else if let Some(stamp)=&item.stamp {
+                        let path=item_path(&item.root.path,&stamp.relative.path);
+                        inspect_item(stamp,&path,&plan.expected,&mut scan.proofs,&mut stats,deadline)
+                    } else {
+                        stats.metadata_reads+=1;
+                        match platform::inspect(&item.root.path) {
+                            Ok(entry) if entry.file.id==item.root.id && !entry.is_link=>Ok(true),
+                            Ok(_)=>Err(Availability::Replaced),
+                            Err(e)=>Err(classify(e)),
+                        }
+                    };
                     match result {
                         Ok(true)=>scan.cursor+=1,
                         Ok(false)=>{scan.key.state=Availability::Unchecked;break;},
@@ -136,14 +165,14 @@ impl ProbeCache {
     }
 }
 fn same_key(a:&CheckedTransaction,b:&CheckedTransaction)->bool {a.operation==b.operation&&a.direction==b.direction&&a.remaining==b.remaining&&a.completed==b.completed}
-fn inspect_item(item:&Item,path:&Path,expected:&BTreeSet<PathBuf>,proofs:&mut BTreeMap<PathBuf,Proof>,stats:&mut ProbeStats,deadline:Instant)->Result<bool,Availability> {
+fn inspect_item(stamp:&Stamp,path:&Path,expected:&BTreeSet<PathBuf>,proofs:&mut BTreeMap<PathBuf,Proof>,stats:&mut ProbeStats,deadline:Instant)->Result<bool,Availability> {
     let handle=metadata(path).map_err(classify)?;let observed=token(&handle).map_err(classify)?;stats.metadata_reads+=1;
-    if observed.id!=item.stamp.file.id {return Err(Availability::Replaced);}
-    if observed.directory!=item.stamp.directory || observed.size!=item.stamp.size || observed.modified!=item.stamp.modified {return Err(Availability::Changed);}
+    if observed.id!=stamp.file.id {return Err(Availability::Replaced);}
+    if observed.directory!=stamp.directory || observed.size!=stamp.size || observed.modified!=stamp.modified {return Err(Availability::Changed);}
     if proofs.get(path).is_none_or(|p|p.token!=observed) {
         let names = streams::list(&handle).map_err(classify)?;
-        if names.len() != item.stamp.streams.len()
-            || names.iter().zip(&item.stamp.streams).any(|((name, size), stamp)| {
+        if names.len() != stamp.streams.len()
+            || names.iter().zip(&stamp.streams).any(|((name, size), stamp)| {
                 *name != stamp.name || *size != stamp.size
             })
         { return Err(Availability::Changed); }
@@ -168,12 +197,12 @@ fn inspect_item(item:&Item,path:&Path,expected:&BTreeSet<PathBuf>,proofs:&mut BT
         proof.directory = None;
     }
     let mut buffer = [0u8; 64 * 1024];
-    while proof.stream <= item.stamp.streams.len() {
+    while proof.stream <= stamp.streams.len() {
         let mut input = if proof.stream == 0 {
             fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x00200000)
                 .open(path).map_err(classify)?
         } else {
-            let named = &item.stamp.streams[proof.stream - 1];
+            let named = &stamp.streams[proof.stream - 1];
             streams::open(path, &named.name, observed.id).map_err(classify)?
         };
         if token(&handle).map_err(classify)? != observed {
@@ -191,9 +220,9 @@ fn inspect_item(item:&Item,path:&Path,expected:&BTreeSet<PathBuf>,proofs:&mut BT
             stats.hashed_bytes += n as u64;
         }
         let (expected_size, expected_digest) = if proof.stream == 0 {
-            (item.stamp.size, item.stamp.digest)
+            (stamp.size, stamp.digest)
         } else {
-            let named = &item.stamp.streams[proof.stream - 1];
+            let named = &stamp.streams[proof.stream - 1];
             (named.size, named.digest)
         };
         if proof.offset != expected_size || <[u8; 32]>::from(proof.hash.finalize_reset()) != expected_digest {

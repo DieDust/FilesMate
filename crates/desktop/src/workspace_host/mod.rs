@@ -47,7 +47,7 @@ pub(crate) use tab_panes::{State as PaneState,request_layout,sidebar_motion,layo
     snapshot_panes,can_move_layout_to_page,move_layout_to_page,memory_ready as pane_memory_ready,close_idle as panes_close_idle};
 pub(crate) use pane_controls::{cancel_resize as cancel_width_resize,sidebar_resizing};
 pub(crate) use tab_panes::cancel_resize as cancel_pane_resize;
-pub(crate) use pane_controls::{COLUMN_RESIZE_HIT_WIDTH,column_header,resizable_column_header,view as column_view,sidebar as resizable_sidebar,sidebar_width};
+pub(crate) use pane_controls::{COLUMN_RESIZE_HIT_WIDTH,column_header,view as column_view,sidebar as resizable_sidebar,sidebar_width};
 pub(crate) use pane_controls::{column_pose, reorder_header, tick_column_reorder};
 pub(crate) use pane_accessibility::route as route_pane_accessibility;
 pub(super) use settings_state::SettingsState;

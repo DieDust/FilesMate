@@ -38,6 +38,20 @@ pub fn resolve_literal(path: &Path) -> Result<Target, UiText> {
         .ok_or_else(|| UiText::message("目录读取不可用"))?;
     resolve_expanded(scope, path)
 }
+/// Resolve the parent of an already captured item and retain the item's identity
+/// for the directory actor. A same-name replacement cannot become the selection.
+pub fn resolve_reveal(file: &LocatedFile) -> Result<Target, String> {
+    let target = (|| {
+        let scope = crate::INDEX_READ_SCOPE.get()
+            .ok_or_else(|| UiText::message("目录读取未就绪"))?;
+        let current = scope.inspect(&file.path).map_err(|error| inspect_error(&file.path, &error))?;
+        if current.file != *file {
+            return Err(UiText::message("文件已移动或不可访问"));
+        }
+        selected_parent(scope, current.file)
+    })();
+    target.map_err(|error| fm_settings::localization::render(&error))
+}
 fn inspect_error(path: &Path, error: &std::io::Error) -> UiText {
     let path = path.display().to_string();
     if error.kind() == std::io::ErrorKind::NotFound {
@@ -50,11 +64,14 @@ fn resolve_expanded(scope:&ReadScope,path:&Path)->Result<Target,UiText>{
  let entry=scope.inspect(path).map_err(|e|inspect_error(path,&e))?;
  if entry.is_link{return Err(UiText::message("此路径是链接，请使用目标文件或文件夹的实际路径"))}
  if entry.is_dir{return Ok(Target{directory:entry.file,selected:None})}
- let parent=entry.file.path.parent().ok_or_else(||UiText::message("文件没有可访问的父文件夹"))?;
+ selected_parent(scope, entry.file)
+}
+fn selected_parent(scope:&ReadScope, file:LocatedFile)->Result<Target,UiText>{
+ let parent=file.path.parent().ok_or_else(||UiText::message("文件没有可访问的父文件夹"))?;
  let directory=scope.inspect(parent).map_err(|error|UiText::format("无法读取父文件夹 {path}：{error}",
   &[("path", parent.display().to_string()), ("error", error.to_string())]))?;
  if !directory.is_dir||directory.is_link{return Err(UiText::message("文件所在位置不是可访问的普通文件夹"))}
- Ok(Target{directory:directory.file,selected:Some(entry.file)})
+ Ok(Target{directory:directory.file,selected:Some(file)})
 }
 #[cfg(test)]mod tests{
  use super::*;

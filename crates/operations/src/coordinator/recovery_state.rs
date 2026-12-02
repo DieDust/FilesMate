@@ -29,24 +29,73 @@ pub(super) struct Entry {
     pub view: ShellRecoveryObservation,
     #[serde(with="stamp_receipt::recovery")]
     pub(super) expected: Vec<Stamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) direct: Option<platform::direct_recycle::Receipt>,
+}
+
+impl Entry {
+    pub(super) fn metadata_len(&self) -> io::Result<usize> {
+        if let Some(record) = &self.direct {
+            serde_json::to_vec(record).map(|bytes| bytes.len() + 512).map_err(io::Error::other)
+        } else {
+            metadata_bytes(&self.expected)
+        }
+    }
+
+    pub(super) fn valid_proof(&self) -> bool {
+        match &self.direct {
+            Some(record) => self.expected.is_empty() && record.valid() && match self.view.kind.as_str() {
+                "direct_recycle" => self.view.source == record.source && self.view.intended == record.item.path,
+                "direct_restore" => self.view.source == record.item && self.view.intended == record.source.path,
+                _ => false,
+            },
+            None => !self.expected.is_empty() && self.expected.len() <= ENTRY_LIMIT
+                && matches!(self.view.kind.as_str(), "recycle" | "restore"),
+        }
+    }
 }
 
 impl Coordinator {
     pub(super) fn reserve_recovery(&mut self, kind: &str, source: &LocatedFile, intended: &Path, staging: Option<&Path>, source_parsing: Option<&str>, expected: &[Stamp]) -> io::Result<usize> {
+        self.reserve_native(kind, source, intended, staging, source_parsing, expected.to_vec(), None)
+    }
+
+    pub(super) fn reserve_direct(&mut self, record: &platform::direct_recycle::Receipt, restoring: bool) -> io::Result<usize> {
+        if restoring {
+            self.reserve_native("direct_restore", &record.item, &record.source.path, None, None, vec![], Some(record.clone()))
+        } else {
+            self.reserve_native("direct_recycle", &record.source, &record.item.path, None, None, vec![], Some(record.clone()))
+        }
+    }
+
+    fn reserve_native(&mut self, kind: &str, source: &LocatedFile, intended: &Path, staging: Option<&Path>,
+        source_parsing: Option<&str>, expected: Vec<Stamp>, direct: Option<platform::direct_recycle::Receipt>) -> io::Result<usize> {
         if self.recovery.len() >= 4096 { return Err(error("recovery observation budget exhausted; no eviction or mutation")); }
-        let mut metadata = metadata_bytes(expected)?;
-        for entry in &self.recovery { metadata = metadata.saturating_add(metadata_bytes(&entry.expected)?); }
-        if metadata > UNDO_METADATA_LIMIT { return Err(error("recovery metadata reservation exhausted; no eviction or mutation")); }
-        self.recovery.try_reserve(1).map_err(io::Error::other)?;
-        let slot = self.recovery.len();
-        self.recovery.push(Entry { expected: expected.to_vec(), view: ShellRecoveryObservation {
+        let entry = Entry { expected, direct, view: ShellRecoveryObservation {
             operation: self.active_operation, durable_key: Some(recovery_store::key()?), kind: kind.into(), source: source.clone(), intended: intended.to_owned(),
             staging: staging.map(Path::to_owned), source_parsing: source_parsing.map(str::to_owned),
             observed: None, resolved: None, parsing: None, aggregate_failure: None,
             phase: "reserved before native operation".into(), latest_for_identity: true, frozen: false, issue: None,
-        }});
+        }};
+        let metadata = self.recovery.iter().try_fold(entry.metadata_len()?, |n, existing|
+            existing.metadata_len().map(|m| n.saturating_add(m)))?;
+        if metadata > UNDO_METADATA_LIMIT || !entry.valid_proof() { return Err(error("recovery proof or metadata reservation invalid")); }
+        self.recovery.try_reserve(1).map_err(io::Error::other)?;
+        let slot = self.recovery.len();
+        self.recovery.push(entry);
         self.persist_recovery(slot,0).map_err(|e|self.freeze_recovery(slot,format!("durable intent failed before native operation: {e}")))?;
         Ok(slot)
+    }
+    pub(super) fn direct_outcome(&mut self, slot: usize, file: &LocatedFile, phase: &str) -> io::Result<()> {
+        for (index, entry) in self.recovery.iter_mut().enumerate() {
+            if index != slot && entry.view.resolved.as_ref().is_some_and(|prior| prior.id == file.id) {
+                entry.view.latest_for_identity = false;
+            }
+        }
+        let view = &mut self.recovery[slot].view;
+        view.resolved = Some(file.clone());
+        view.phase = phase.into();
+        self.record_recovery(slot, 1, "direct_recycle_observation")
     }
     pub(super) fn own_observation(&mut self, slot: usize, observation: mutations::ShellObservation) {
         let source_id = self.recovery[slot].view.source.id;

@@ -40,7 +40,7 @@ impl Browser {
             }
             if let Some(d)=value.downcast_ref::<FileDrag>() {
                 return match &d.source {
-                    FileDragSource::Collection(reference)=>reference.preview_references(&state.prefs,surface,before,d.count,cx),
+                    FileDragSource::Collection(reference)=>reference.preview_references(&prefs,surface,cx),
                     FileDragSource::Directory{..}=>reference_incoming_preview(&state.prefs,surface,before,d.count,None),
                 };
             }
@@ -56,7 +56,7 @@ impl Browser {
         let allowed_order=valid.clone();
         let insertion_line = !directory_item;
         let moving_state=self.functionality.insertion.clone();
-        let folders = horizontal_folders(surface, &self.preferences.read(cx).prefs);
+        let folder_preferences = self.preferences.clone();
         let motion_owner=cx.weak_entity();
         let source_window=cx.entity_id();
         let motion_theme=t.clone();
@@ -118,6 +118,7 @@ impl Browser {
                 let local = drag.source == source_window && drag.surface == surface;
                 let admitted = local && event.bounds.contains(&event.event.position)
                     && allowed_order(drag,cx) == ReferenceDropPreview::Ready;
+                let folders = horizontal_folders(surface, &folder_preferences.read(cx).prefs);
                 let mut order = drag.original.iter().filter(|pin|
                     folders.as_ref().is_none_or(|folders| folders.location(pin.id).is_none()))
                     .map(|pin| pin.id).collect::<Vec<_>>();
@@ -170,14 +171,21 @@ impl Browser {
     /// Unknown/offline objects show a neutral type, never a Pin in place of type.
     pub(crate) fn reference_directory_kind(&self, pin:&fm_settings::Pin, cx:&mut Context<Self>)->Option<bool> {
         let key=(pin.directory.id,pin.directory.path.clone());
-        let navigation=&self.preferences.read(cx).prefs.navigation;
-        self.functionality.reference_kinds.borrow_mut().retain(|(id,path),_|
-            navigation.references(Surface::Sidebar).iter().chain(navigation.references(Surface::Bar)).any(|p|p.directory.id==*id && p.directory.path==*path));
         if !self.functionality.reference_kinds.borrow().contains_key(&key) {
-            self.functionality.reference_kinds.borrow_mut().insert(key.clone(),None);
+            let mut kinds = self.functionality.reference_kinds.borrow_mut();
+            if kinds.len() >= 2 * fm_settings::PIN_LIMIT {
+                let navigation = &self.preferences.read(cx).prefs.navigation;
+                kinds.retain(|(id, path), _| navigation.references(Surface::Sidebar).iter()
+                    .chain(navigation.references(Surface::Bar))
+                    .any(|p| p.directory.id == *id && p.directory.path == *path));
+            }
+            kinds.insert(key.clone(), None);
+            drop(kinds);
             let expected=pin.directory.clone();
             let task=cx.background_executor().spawn(async move {
-                fm_platform_windows::inspect(&expected.path).ok().filter(|entry|entry.file==expected).map(|entry|entry.is_dir)
+                fm_platform_windows::inspect(&expected.path).ok()
+                    .filter(|entry| entry.file == expected && !entry.is_link)
+                    .map(|entry| entry.is_dir)
             });
             let completed = key.clone();
             cx.spawn(async move|owner,cx| {

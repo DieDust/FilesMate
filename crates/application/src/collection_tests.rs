@@ -209,6 +209,38 @@ fn collection_reference_removal_and_shared_revision_do_not_retarget_stale_events
     assert!(controller.synchronize(&collision).is_err());
 }
 #[test]
+fn collection_can_drag_the_remaining_selection_after_a_file_is_deleted() {
+    let mut controller = populated();
+    let order = ids(&controller);
+    let deleted = order[1];
+    controller
+        .key(1, &order, Key::SelectAll, Modifiers::default())
+        .unwrap();
+    let before = controller.capture(1).unwrap();
+    let mut latest = controller.persisted().clone();
+    latest
+        .command(1, Command::Availability {
+            id: deleted,
+            reason: Some("Recycled".into()),
+        })
+        .unwrap();
+    controller.synchronize(&latest).unwrap();
+
+    let expected: Vec<_> = order.iter().copied().filter(|&id| id != deleted).collect();
+    assert!(controller.has_available_selection());
+    let capture = controller.capture_row(latest.revision, order[0]).unwrap();
+    assert_eq!(capture.ids, expected);
+    assert_eq!(capture.files, expected.iter().copied().map(file).collect::<Vec<_>>());
+    assert!(controller.capture_row(latest.revision, deleted).is_err());
+    assert!(controller.verify_capture(&before).is_err());
+
+    // A marked reference can still be selected for removal from the shelf.
+    controller.click(latest.revision, &order, deleted, Modifiers::default()).unwrap();
+    assert_eq!(selected(&controller), vec![deleted]);
+    assert!(!controller.has_available_selection());
+    assert!(controller.capture(latest.revision).is_err());
+}
+#[test]
 fn collection_filtered_list_never_captures_invisible_selection() {
     let mut controller = populated();
     let order = ids(&controller);

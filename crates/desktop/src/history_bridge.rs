@@ -202,8 +202,6 @@ impl Browser {
         });
     }
     pub(super) fn history_action(&mut self, action: HistoryAction, cx: &mut Context<Self>) {
-        let locate = matches!(&action, HistoryAction::Locate(_));
-        let copy_path=matches!(&action,HistoryAction::CopyPath(_));
         match action {
             HistoryAction::UndoOperation(id)=>self.operations.update(cx,|h,cx|h.history_command_expected(FileCommand::Undo,id,cx)),
             HistoryAction::RedoOperation(id)=>self.operations.update(cx,|h,cx|h.history_command_expected(FileCommand::Redo,id,cx)),
@@ -241,18 +239,26 @@ impl Browser {
                     }
                 }
             }
-            HistoryAction::Open(file) | HistoryAction::Locate(file) | HistoryAction::CopyPath(file) => {
-                let command = if copy_path {SystemCommand::CopyPath} else if locate {
-                    SystemCommand::Reveal
-                } else {
-                    SystemCommand::Open
-                };
+            HistoryAction::Locate(file) => self.locate_captured_file(file, cx),
+            HistoryAction::OpenRecycleBin => {
+                self.close_operation_details(self.operation_notification(cx), cx);
+                self.open_recycle_page(cx);
+            }
+            HistoryAction::CopyPath(file) => {
+                // Copy the recorded text, also when the operation moved the source away.
+                if let Err(error) = fm_platform_windows::file_clipboard::write_paths(
+                    self.native_handle, std::slice::from_ref(&file),
+                ) {
+                    self.operation_error(error.to_string(), cx);
+                }
+            }
+            HistoryAction::Open(file) => {
                 let request = SystemRequest {
                     schema: SYSTEM_COMMAND_SCHEMA,
                     id: next(),
                     origin: CommandOrigin::Menu,
                     session: self.tabs[self.active].session.id,
-                    command,
+                    command: SystemCommand::Open,
                     files: vec![file],
                 };
                 let owner = self.native_handle;

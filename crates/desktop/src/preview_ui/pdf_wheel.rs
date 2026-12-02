@@ -1,4 +1,4 @@
-//! PDF wheel policy: ordinary scrolling and other modified gestures stay local.
+//! Preview zoom gesture. Ordinary scrolling and other modifiers stay local.
 pub(crate) fn direction(delta:[f32;2],control:bool,platform:bool,alt:bool,shift:bool)->Option<bool>{
  if (!control&&!platform)||alt||shift||!delta[0].is_finite()||!delta[1].is_finite()||delta[1].abs()<0.01{return None;}
  Some(delta[1]>0.)

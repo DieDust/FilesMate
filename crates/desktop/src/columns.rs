@@ -79,8 +79,12 @@ fn column_text(e: &Entry, c: Column, show_modified_time: bool) -> String {
         Column::Extension => if e.is_dir { String::new() } else { ext },
         Column::FullPath => e.file.path.display().to_string(),
         Column::NameLength => e.name.chars().count().to_string(),
-        Column::ReadOnly | Column::Compressed => {
-            let bit = if c == Column::ReadOnly { 1 } else { 2048 };
+        Column::FolderName => e.file.path.parent().map(|parent|
+            parent.file_name().unwrap_or(parent.as_os_str()).to_string_lossy().into_owned()).unwrap_or_default(),
+        Column::PathLength => e.file.path.to_string_lossy().chars().count().to_string(),
+        Column::ReadOnly | Column::Compressed | Column::Hidden | Column::System
+        | Column::ArchiveFlag | Column::Encrypted => {
+            let bit = c.sort_key().attribute_mask().unwrap_or_default();
             match e.details.attributes.filter(|_| e.details.verification.verified() || e.details.verification.pending()) {
                 Some(flags) => fm_settings::localization::tr(if flags & bit != 0 { "是" } else { "否" }).into(),
                 None => "—".into(),

@@ -23,6 +23,15 @@ pub(super) fn install(db: &Connection) -> Result<()> {
         })
         .map_err(err)?;
     }
+    db.create_scalar_function("fm_sort_folder_name", 1, flags, |ctx| {
+        let native = path(ctx.get(0)?);
+        Ok(native.parent().map(|parent|
+            parent.file_name().unwrap_or(parent.as_os_str()).to_string_lossy().to_lowercase()))
+    }).map_err(err)?;
+    db.create_scalar_function("fm_sort_path_length", 1, flags, |ctx| {
+        let native = path(ctx.get(0)?);
+        Ok(native.to_string_lossy().chars().count() as i64)
+    }).map_err(err)?;
     Ok(())
 }
 impl Catalog {

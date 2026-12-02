@@ -1,6 +1,6 @@
 //! One serialized mutation coordinator, immutable captures and guarded undo.
 use fm_contracts::*;
-use fm_platform_windows::{self as platform, mutations};
+use fm_platform_windows::{self as platform, mutations, source_snapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::windows::fs::OpenOptionsExt;
@@ -22,6 +22,11 @@ pub mod recovery_state;
 mod recovery_store;
 mod stamp_receipt;
 mod streams;
+mod copy_stage;
+mod identity_move;
+mod pinned_file;
+mod tree_manifest;
+mod direct_recycle;
 #[cfg(test)]
 mod recovery_restart_tests;
 pub mod move_completion;
@@ -52,6 +57,7 @@ const TREE_METADATA_LIMIT: usize = 2 * 1024 * 1024;
 // In-memory paths are not the durable receipt encoding. Bound both separately.
 const TREE_PATH_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const UNDO_METADATA_LIMIT: usize = 16 * 1024 * 1024;
+const WINDOWS_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 static IDS: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Stamp {
@@ -88,7 +94,32 @@ enum Inverse {
         original: PathBuf,
         parent: LocatedFile,
     },
+    MoveBackIdentity {
+        file: LocatedFile,
+        original: PathBuf,
+        parent: LocatedFile,
+    },
     Restore(Saved),
+    RestoreDirect {
+        record: platform::direct_recycle::Receipt,
+        parent: LocatedFile,
+    },
+    RecycleIdentity {
+        file: LocatedFile,
+        parent: LocatedFile,
+    },
+}
+
+impl Inverse {
+    fn metadata_len(&self) -> io::Result<usize> {
+        match self {
+            Self::Remove { stamp, .. } | Self::MoveBack { stamp, .. } => metadata_bytes(stamp),
+            Self::Restore(saved) => metadata_bytes(&saved.stamp),
+            Self::MoveBackIdentity { .. } | Self::RestoreDirect { .. } | Self::RecycleIdentity { .. } => serde_json::to_vec(self)
+                .map(|record| record.len() + 512)
+                .map_err(io::Error::other),
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Transaction {
@@ -115,6 +146,8 @@ pub struct Coordinator {
     available_space: Option<u64>,
     #[cfg(test)]
     shell_failure_after_receipt: bool,
+    #[cfg(test)]
+    direct_recycle_test_enabled: bool,
     #[cfg(test)]
     terminal_probe: Option<Box<dyn FnMut(&FileReport)+Send>>,
     #[cfg(test)]
@@ -198,140 +231,7 @@ fn manifest_owned(
     cancel: &Cancel,
     owned: Option<&File>,
 ) -> io::Result<Vec<Stamp>> {
-    manifest_impl(root, cancel, owned, false)
-}
-fn recycle_manifest(root: &LocatedFile, cancel: &Cancel) -> io::Result<Vec<Stamp>> {
-    manifest_impl(root, cancel, None, true)
-}
-fn manifest_impl(root:&LocatedFile,cancel:&Cancel,owned:Option<&File>, recycle:bool)->io::Result<Vec<Stamp>> {
-    // The OS error otherwise crosses the report boundary without the nested path.
-    // Keep unrelated errors and every non-recycle call unchanged.
-    let named = |path: &Path, e: io::Error| {
-        if recycle && matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
-            io::Error::new(e.kind(),format!("{}: {}",path.display(),e))
-        } else {e}
-    };
-    platform::verify(root).map_err(|e|named(&root.path,e))?;
-    let mut queue = VecDeque::from([root.path.clone()]);
-    let mut stamps = Vec::new();
-    let mut path_budget = 0usize;
-    let mut hash_buffer = Vec::new();
-    while let Some(path) = queue.pop_front() {
-        (|| -> io::Result<()> {
-        check(cancel)?;
-        if stamps.len() + queue.len() >= ENTRY_LIMIT {
-            return Err(error(
-                "tree exceeds 65536-entry safety budget; nothing silently truncated",
-            ));
-        }
-        let own = if path == root.path { owned } else { None };
-        let meta = if let Some(handle) = own {
-            handle.metadata()?
-        } else {
-            fs::symlink_metadata(&path)?
-        };
-        if reparse(&meta) || !meta.is_file() && !meta.is_dir() {
-            return Err(error(
-                "reparse points and special files require a separate explicit policy",
-            ));
-        }
-        if path.to_str().is_none() {
-            return Err(error(
-                "M3 mutation receipts require Unicode paths; raw UTF-16 remains readable and original is retained",
-            ));
-        }
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x4000 != 0 {
-                return Err(error(
-                    "encrypted files need security-preserving transfer receipts; original retained",
-                ));
-            }
-        }
-        let file = platform::locate(&path)?;
-        use std::os::windows::ffi::OsStrExt;
-        path_budget = path_budget.saturating_add(path.as_os_str().encode_wide().count() * 4 + 256);
-        if path_budget > TREE_PATH_MEMORY_LIMIT {
-            return Err(error(
-                "tree path/metadata budget reached; original retained, no truncation",
-            ));
-        }
-        let relative = LocatedFile {
-            id: file.id,
-            path: path
-                .strip_prefix(&root.path)
-                .map_err(io::Error::other)?
-                .to_owned(),
-        };
-        let modified = if meta.is_file() {
-            meta.modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_nanos() as u64
-        } else {
-            0
-        };
-        let (digest, streams) = if meta.is_file() {
-            let mut input = if let Some(handle) = own {
-                let mut file = handle.try_clone()?;
-                use std::io::Seek;
-                file.seek(std::io::SeekFrom::Start(0))?;
-                file
-            } else {
-                platform::source_lease(&path, false)?
-            };
-            if platform::identity(&input)? != file.id {
-                return Err(error("source identity changed while reading"));
-            }
-            let digest = fingerprint(&mut input, cancel, &mut hash_buffer)?;
-            let streams = streams::stamp(&input, &file, cancel, &mut hash_buffer)?;
-            let after = input.metadata()?;
-            if after.len() != meta.len() || after.modified()? != meta.modified()? {
-                return Err(error("source changed while reading"));
-            }
-            (digest, streams)
-        } else {
-            let lease;
-            let directory = if let Some(handle) = own {
-                handle
-            } else {
-                lease = streams::directory_lease(&path)?;
-                &lease
-            };
-            if platform::identity(directory)? != file.id {
-                return Err(error("Directory identity changed while reading"));
-            }
-            ([0; 32], streams::stamp(directory, &file, cancel, &mut hash_buffer)?)
-        };
-        if meta.is_dir() {
-            for entry in fs::read_dir(&path)? {
-                check(cancel)?;
-                if stamps.len() + queue.len() >= ENTRY_LIMIT {
-                    return Err(error("tree exceeds entry budget"));
-                }
-                queue.push_back(entry?.path());
-            }
-        }
-        stamps.push(Stamp {
-            file,
-            relative,
-            directory: meta.is_dir(),
-            size: if meta.is_file() { meta.len() } else { 0 },
-            modified,
-            digest,
-            streams,
-        });
-        Ok(())
-        })().map_err(|e|named(&path,e))?;
-    }
-    drop(hash_buffer);
-    stamps.sort_by(|a, b| a.relative.path.cmp(&b.relative.path));
-    if metadata_bytes(&stamps)? > TREE_METADATA_LIMIT {
-        return Err(error(
-            "tree receipt exceeds 2 MiB metadata budget; original retained",
-        ));
-    }
-    Ok(stamps)
+    tree_manifest::Reader::default().read(root, cancel, owned, false)
 }
 fn same_tree(a: &[Stamp], b: &[Stamp], identities: bool) -> bool {
     a.len() == b.len()
@@ -415,6 +315,8 @@ impl Coordinator {
             available_space: None,
             #[cfg(test)]
             shell_failure_after_receipt: false,
+            #[cfg(test)]
+            direct_recycle_test_enabled: false,
             #[cfg(test)]
             terminal_probe: None,
             user_captured, capture: None, journal_path: journal_path.to_owned(),
@@ -523,11 +425,7 @@ impl Coordinator {
             .chain(std::iter::once(tx))
         {
             for inverse in transaction.inverse.iter().chain(&transaction.completed) {
-                let stamp = match inverse {
-                    Inverse::Remove { stamp, .. } | Inverse::MoveBack { stamp, .. } => stamp,
-                    Inverse::Restore(s) => &s.stamp,
-                };
-                bytes = bytes.saturating_add(metadata_bytes(stamp)?);
+                bytes = bytes.saturating_add(inverse.metadata_len()?);
             }
         }
         if bytes > UNDO_METADATA_LIMIT {
@@ -719,9 +617,12 @@ impl Coordinator {
                 Err(e) => {
                     let unknown = self.uncertain;
                     let destination = tx.inverse[before..].iter().rev().find_map(|a| match a {
-                        Inverse::Remove { file, .. } | Inverse::MoveBack { file, .. } => {
+                        Inverse::Remove { file, .. } | Inverse::MoveBack { file, .. }
+                            | Inverse::MoveBackIdentity { file, .. } | Inverse::RecycleIdentity { file, .. } => {
                             Some(file.clone())
                         }
+                            Inverse::Restore(saved) if matches!(request.command, FileCommand::Recycle) => Some(saved.shell.file.clone()),
+                            Inverse::RestoreDirect { record, .. } => Some(record.item.clone()),
                         _ => None,
                     });
                     ItemReceipt {
@@ -950,12 +851,31 @@ impl Coordinator {
             FileCommand::Recycle => {
                 let source = &intent.sources[item];
                 self.sample(source)?;
-                let stamp = recycle_manifest(source, cancel)?;
+                if self.user_captured
+                    && let Some(retired) = self.recycle_direct(request, tx, source, cancel)?
+                {
+                    let destination = retired.record.item.clone();
+                    tx.retained += retired.record.size;
+                    tx.inverse.push(Inverse::RestoreDirect { record: retired.record, parent: retired.parent });
+                    return Ok((Some(destination), true, ItemState::Complete));
+                }
+                let pinned = if self.user_captured {
+                    pinned_file::PinnedFile::for_recycle(source)?
+                } else {
+                    None
+                };
+                let reader = if self.user_captured && pinned.is_none() {
+                    tree_manifest::Reader::for_tree(source, &source.path)
+                } else {
+                    tree_manifest::Reader::default()
+                };
+                let stamp = reader.read(source, cancel, pinned.as_ref().map(|p| &p.input), true)?;
                 let bytes = tree_bytes(&stamp);
+                let metadata = metadata_bytes(&stamp)?;
                 self.budget(bytes + tx.retained)?;
-                self.metadata_budget(tx, metadata_bytes(&stamp)?)?;
-                self.recycle_lifecycle_budget(request, tx, &stamp)?;
-                let retired = self.saved(source, stamp, cancel)?;
+                self.metadata_budget(tx, metadata)?;
+                self.recycle_lifecycle_budget(request, tx, metadata)?;
+                let retired = self.saved_with_proof(source, stamp, pinned.as_ref(), reader, cancel)?;
                 let destination = retired.saved.shell.file.clone();
                 tx.retained += bytes;
                 tx.inverse.push(Inverse::Restore(retired.saved));
@@ -993,7 +913,27 @@ impl Coordinator {
                         .ok_or_else(|| error("missing name"))?
                         .to_owned()
                 };
-                let initial = manifest(source, cancel)?;
+                if self.user_captured && transfer == Some(OperationKind::Move)
+                    && intent.origin != CommandOrigin::ExternalDrop
+                    && let Some(destination) = identity_move::plan(source, &intent.target, &source_path, &target_path, &name)?
+                {
+                    return self.move_by_identity(request, source, destination, cancel, progress, tx);
+                }
+                if self.user_captured && transfer == Some(OperationKind::Copy)
+                    && intent.origin != CommandOrigin::ExternalDrop
+                    && let Some(destination) = identity_move::plan(source, &intent.target, &source_path, &target_path, &name)?
+                    && let Some(pinned) = pinned_file::PinnedFile::for_copy(source)?
+                {
+                    return self.copy_pinned_file(request, source, pinned, destination, cancel, progress, tx);
+                }
+                let reader = if self.user_captured && transfer == Some(OperationKind::Copy)
+                    && intent.origin != CommandOrigin::ExternalDrop
+                {
+                    tree_manifest::Reader::for_tree(source, &intent.target.path)
+                } else {
+                    tree_manifest::Reader::default()
+                };
+                let initial = reader.read(source, cancel, None, false)?;
                 let bytes = tree_bytes(&initial);
                 // Check real execution capacity before any conflicting object is recycled.
                 let same_volume_move = (transfer.is_none() || transfer == Some(OperationKind::Move))
@@ -1008,14 +948,15 @@ impl Coordinator {
                 }
                 // Isolated tests keep their historic safety budget; product execution does not use Undo bytes as copy capacity.
                 self.budget(bytes + tx.retained)?;
-                self.metadata_budget(tx, metadata_bytes(&initial)?.saturating_mul(3))?;
+                let metadata = metadata_bytes(&initial)?;
+                self.metadata_budget(tx, metadata.saturating_mul(3))?;
                 let Some(destination) = self.destination(
                     request,
                     item,
                     source,
                     &name,
                     bytes,
-                    metadata_bytes(&initial)?.saturating_mul(2),
+                    metadata.saturating_mul(2),
                     cancel,
                     conflict,
                     tx,
@@ -1080,10 +1021,10 @@ impl Coordinator {
                 let commit = (|| -> io::Result<Vec<Stamp>> {
                     check(cancel)?;
                     platform::verify(&intent.target)?;
-                    if !same_tree(&initial, &manifest(source, cancel)?, true) {
+                    if !same_tree(&initial, &reader.read(source, cancel, None, false)?, true) {
                         return Err(error("source tree changed before publication"));
                     }
-                    let verified = manifest(&staged, cancel)?;
+                    let verified = reader.read(&staged, cancel, None, false)?;
                     if !same_tree(&initial, &verified, false) {
                         return Err(error("copy verification failed; source retained"));
                     }
@@ -1141,96 +1082,6 @@ impl Coordinator {
                 unreachable!()
             }
         }
-    }
-    fn copy_stage(
-        &self,
-        source: &LocatedFile,
-        tree: &[Stamp],
-        stage: &Path,
-        op: u64,
-        cancel: &Cancel,
-        progress: &mut impl FnMut(OperationProgress),
-    ) -> io::Result<LocatedFile> {
-        let mut staged = None;
-        let result = (|| -> io::Result<LocatedFile> {
-            let total = tree_bytes(tree);
-            self.require_space(stage.parent().ok_or_else(|| error("Stage parent missing"))?, total, tree.len())?;
-            let mut copied = 0;
-            let mut buffer = vec![0; 128 * 1024];
-            for s in tree {
-                progress(OperationProgress { operation: op, completed_bytes: copied, total_bytes: total,
-                    phase: "copy-checkpoint".into(), detail: Some(OperationProgressDetail::CopyCheckpoint { completed: copied, total: Some(total) }) });
-                check(cancel)?;
-                let path = tree_path(stage, &s.relative.path);
-                let original = tree_path(&source.path, &s.relative.path);
-                let mut advance = |count: u64| {
-                    copied += count;
-                    progress(OperationProgress {
-                        operation: op,
-                        detail: Some(OperationProgressDetail::CopyCheckpoint { completed: copied, total: Some(total) }),
-                        completed_bytes: copied,
-                        total_bytes: total,
-                        phase: "copy".into(),
-                    });
-                };
-                if s.directory {
-                    fs::create_dir(&path)?;
-                    if staged.is_none() {
-                        staged = Some(platform::locate(stage)?);
-                    }
-                    if !s.streams.is_empty() {
-                        let directory = streams::directory_lease(&path)?;
-                        streams::stage(&original, &path, s, platform::identity(&directory)?, cancel,
-                            &mut buffer, &mut advance)?;
-                    }
-                } else {
-                    let mut input = platform::source_lease(&original, false)?;
-                    if platform::identity(&input)? != s.file.id {
-                        return Err(error("source changed during staged copy"));
-                    }
-                    let mut output = platform::staging(&path)?;
-                    if staged.is_none() {
-                        staged = Some(LocatedFile {
-                            id: platform::identity(&output)?,
-                            path: stage.to_owned(),
-                        });
-                    }
-                    let mut hash = Sha256::new();
-                    loop {
-                        check(cancel)?;
-                        let n = input.read(&mut buffer)?;
-                        if n == 0 {
-                            break;
-                        }
-                        output.write_all(&buffer[..n])?;
-                        hash.update(&buffer[..n]);
-                        advance(n as u64);
-                    }
-                    if <[u8; 32]>::from(hash.finalize()) != s.digest {
-                        return Err(error("source content changed during copy"));
-                    }
-                    streams::stage(&original, &path, s, platform::identity(&output)?, cancel,
-                        &mut buffer, &mut advance)?;
-                    output.set_times(
-                        fs::FileTimes::new().set_modified(input.metadata()?.modified()?),
-                    )?;
-                    output.sync_all()?;
-                }
-                if staged.is_none() {
-                    staged = Some(platform::locate(stage)?);
-                }
-            }
-            platform::locate(stage)
-        })();
-        progress(OperationProgress { operation: op, completed_bytes: 0, total_bytes: 0,
-            phase: "copy-pause-window-ended".into(), detail: Some(OperationProgressDetail::CopyPhaseEnded) });
-        if result.is_err() {
-            // A file stage can exist before the first completed read; capture only the exclusively created object.
-            if let Some(file) = staged {
-                self.cleanup_stage(&file)?;
-            }
-        }
-        result
     }
     fn cleanup_stage(&self, stage: &LocatedFile) -> io::Result<()> {
         platform::verify(stage)?;

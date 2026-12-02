@@ -370,6 +370,10 @@ impl Platform for WindowsPlatform {
         self.inner.state.borrow_mut().quit_on_last_window_closed = quit;
     }
 
+    fn trim_graphics_memory(&self) {
+        self.inner.state.borrow().directx_devices.trim_memory();
+    }
+
     fn restart(&self, binary_path: Option<PathBuf>) {
         let pid = std::process::id();
         let Some(app_path) = binary_path.or(self.app_path().log_err()) else {

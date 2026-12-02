@@ -26,6 +26,10 @@ pub fn require_content(kind: ThumbnailType) -> io::Result<()> {
     Ok(())
 }
 pub fn render(file: &LocatedFile) -> io::Result<Vec<u8>> {
+    render_at(file, 500)
+}
+pub fn render_at(file: &LocatedFile, edge: u32) -> io::Result<Vec<u8>> {
+    if !(1..=500).contains(&edge) { return Err(io::Error::other("Invalid native poster size")); }
     unsafe {
         RoInitialize(RO_INIT_MULTITHREADED).map_err(io::Error::other)?;
     }
@@ -59,7 +63,7 @@ pub fn render(file: &LocatedFile) -> io::Result<Vec<u8>> {
         .get()
         .map_err(io::Error::other)?;
     let thumbnail = stored
-        .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::SingleItem, 500)
+        .GetThumbnailAsyncOverloadDefaultOptions(ThumbnailMode::SingleItem, edge)
         .map_err(io::Error::other)?
         .get()
         .map_err(io::Error::other)?;
@@ -90,4 +94,19 @@ pub fn render(file: &LocatedFile) -> io::Result<Vec<u8>> {
     // A path-based Shell adapter must verify the same identity after native lookup too.
     crate::verify(file)?;
     Ok(bytes)
+}
+/// Classify UNC paths and mapped Windows drives without opening the file.
+pub fn network_volume(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(root)) = path.components().next() else { return false };
+    match root.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        #[cfg(windows)]
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+            let drive = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+            unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) == 4 }
+        }
+        _ => false,
+    }
 }

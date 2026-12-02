@@ -202,7 +202,7 @@ fn control(
     let mode = matches!(kind, Kind::Page | Kind::Text | Kind::Outline);
     let toggle = kind == Kind::SearchToggle;
     let segmented = popup && matches!(kind, Kind::Page | Kind::Text);
-    let segment_color = if selected { theme.selected } else { super::common_header::tool_group_color(theme) };
+    let segment_color = if selected { theme.selected } else { super::common_header::chrome_color(theme) };
     let ink = if segmented {
         super::markdown_view::colors::readable(if selected { theme.accent } else { theme.text }, segment_color, 4.5)
     } else if enabled { theme.text } else { theme.muted };
@@ -227,7 +227,7 @@ fn control(
         .when(toggle && !popup, |d| d.min_w(px(28.)).max_w(px(100.)))
         .when(!mode && !toggle, |d| d.w(px(28.)))
         .whitespace_nowrap()
-        .rounded(px(crate::ui_style::PdfChromeRadii::new(theme).control))
+        .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
         .border_1()
         .border_color(if selected && !segmented {
             rgb(theme.border).into()
@@ -391,7 +391,9 @@ pub(crate) fn parts(
             ));
         let search_row = div().w_full().min_w_0().flex().items_center()
             .when(!popup,|d|d.justify_end())
-            .when(popup,|d|d.px(px(theme.gap * 1.25)).py(px(5.)).bg(rgb(theme.panel)).border_b_1().border_color(rgb(theme.border)))
+            .when(popup,|d|d.px(px(theme.gap * 1.25)).py(px(theme.gap * 0.5))
+                .bg(ui_style::surface(theme, super::common_header::chrome_color(theme)))
+                .border_b_1().border_color(super::common_header::divider_color(theme)))
             .child(search);
         search_row.into_any_element()
     });

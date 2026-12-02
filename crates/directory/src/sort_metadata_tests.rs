@@ -219,7 +219,7 @@ fn directory_sort_all_cached_fields_and_unknown_tails_use_real_values() {
 fn optional_directory_sort_uses_native_flags_and_unicode_length() {
     let fixture = Fixture::new("optional-fields");
     let mut catalog = Catalog::open(Path::new(":memory:")).unwrap();
-    let rows: Vec<_> = [(2, "丙a", Some(1)), (3, "abc", Some(2048)), (4, "A", Some(0)),
+    let rows: Vec<_> = [(2, "丙a", Some(0x4003)), (3, "abc", Some(0x824)), (4, "A", Some(0)),
         (5, "absent", None), (6, "z", Some(2049))].into_iter().map(|(id, name, attributes)| {
         let mut row = entry(id, fixture.0.join(name), false);
         row.name = name.into();
@@ -231,7 +231,10 @@ fn optional_directory_sort_uses_native_flags_and_unicode_length() {
     seed(&catalog, &fixture.0, &rows);
     assert_eq!(names(&mut catalog, SortKey::NameLength, false), ["A", "z", "丙a", "abc", "absent"]);
     assert_eq!(names(&mut catalog, SortKey::NameLength, true), ["absent", "abc", "丙a", "A", "z"]);
-    for (key, first) in [(SortKey::ReadOnly, "丙a"), (SortKey::Compressed, "abc")] {
+    assert_eq!(names(&mut catalog, SortKey::PathLength, false), ["A", "z", "丙a", "abc", "absent"]);
+    for (key, first) in [(SortKey::ReadOnly, "丙a"), (SortKey::Compressed, "abc"),
+        (SortKey::Hidden, "丙a"), (SortKey::System, "abc"),
+        (SortKey::ArchiveFlag, "abc"), (SortKey::Encrypted, "丙a")] {
         let asc = names(&mut catalog, key, false);
         assert_eq!(asc[2], first);
         assert_eq!(&asc[3..], ["absent", "z"]);

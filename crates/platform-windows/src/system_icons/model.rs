@@ -14,7 +14,7 @@ pub(crate) struct IconFile {
 }
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IconKey {
     pub directory: bool,
     pub extension: String,
@@ -22,6 +22,9 @@ pub struct IconKey {
     pub(crate) file: Option<IconFile>,
 }
 impl IconKey {
+    pub fn is_resource(&self) -> bool {
+        self.file.is_some()
+    }
     pub fn for_name(name: &str, directory: bool, logical_edge: f32, scale: f32) -> Self {
         let wanted = if logical_edge.is_finite() && scale.is_finite() && logical_edge > 0. && scale > 0. {
             (logical_edge * scale).ceil().clamp(16., MAX_EDGE as f32) as u16

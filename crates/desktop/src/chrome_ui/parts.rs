@@ -373,16 +373,16 @@ fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pix
 
 pub fn tab_strip(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
     t: &ThemeSnapshot) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, None, None, None)
+    tab_strip_body(leading, tabs, new_tab, controls, t, None, None, None, None)
 }
 pub fn tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
     t: &ThemeSnapshot, divider: TabStripDivider) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), None, None)
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), None, None, None)
 }
 pub fn adaptive_tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement,
     controls: AnyElement, t: &ThemeSnapshot, divider: TabStripDivider,
-    caption_reserve: AnyElement, scroll: &ScrollHandle) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), Some(caption_reserve), Some(scroll))
+    caption_reserve: AnyElement, scroll: &ScrollHandle, arrows: Option<(AnyElement, AnyElement)>) -> Stateful<Div> {
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), Some(caption_reserve), Some(scroll), arrows)
 }
 fn tab_strip_body(
     leading: AnyElement,
@@ -393,11 +393,13 @@ fn tab_strip_body(
     divider: Option<TabStripDivider>,
     caption_reserve: Option<AnyElement>,
     scroll: Option<&ScrollHandle>,
+    arrows: Option<(AnyElement, AnyElement)>,
 ) -> Stateful<Div> {
     let m = super::metrics(t);
     let border = t.border;
     let top_radius = px(m.card_radius);
     let hover_radius = px(m.control_radius);
+    let (back, forward) = arrows.map_or((None, None), |(back, forward)| (Some(back), Some(forward)));
     div()
         .id("approved-titlebar").relative().w_full().min_w_0()
         .h(px(m.title_height))
@@ -429,6 +431,8 @@ fn tab_strip_body(
                 .justify_center()
                 .child(leading),
         )
+        .when_some(back, |d, arrow| d.child(div().h(px(m.tab_height)).flex_none()
+            .flex().items_center().child(arrow)))
         .child(
             div()
                 .id("approved-tabs-scroll")
@@ -444,6 +448,8 @@ fn tab_strip_body(
                 .children(tabs)
                 .when(scroll.is_some(), |d| d.child(div().w(px(tab_strip_layout::ACTIVE_TAB_FOOT)).flex_none())),
         )
+        .when_some(forward, |d, arrow| d.child(div().h(px(m.tab_height)).flex_none()
+            .flex().items_center().child(arrow)))
         // Keep + reachable even when the tab viewport scrolls.
         .child(div().w(px(m.control_height + m.gap)).flex_shrink_0()
             .h(px(m.tab_height)).flex().items_center().px(px(m.gap * 0.5)).child(new_tab))

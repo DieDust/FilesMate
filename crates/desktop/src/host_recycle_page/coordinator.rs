@@ -259,6 +259,24 @@ pub fn hidden_list_sessions(owned:impl IntoIterator<Item=(u64,bool)>,active:Opti
  #[test] fn close_keeps_worker_gate_and_mailbox_until_terminal(){let(mut c,p)=fixture(Mode::List);c.open(1).unwrap();c.list(1,false,1).unwrap();wait(||p.entered.load(Ordering::SeqCst));c.close(1);wait(||p.cancel_seen.load(Ordering::SeqCst));assert!(c.is_busy());assert!(c.page(1).is_none());assert!(!c.cancel_hidden_list(1));assert!(!c.pump().terminal);p.release.store(true,Ordering::SeqCst);drain(&mut c);assert!(!c.pages.contains_key(&1));c.open(1).unwrap();c.list(1,false,2).unwrap();drain(&mut c);assert_eq!(p.calls.load(Ordering::SeqCst),2);}
  #[test] fn hidden_restore_is_not_cancelled(){let(mut c,p)=fixture(Mode::Restore);c.open(1).unwrap();let ticket=c.list(1,false,1).unwrap();drain(&mut c);assert!(c.select(1,ticket,&identity(),true));c.restore(1,false,2).unwrap();wait(||p.entered.load(Ordering::SeqCst));assert!(!c.cancel_hidden_list(1));assert!(c.is_busy());assert!(!p.cancel_seen.load(Ordering::SeqCst));p.release.store(true,Ordering::SeqCst);drain(&mut c);assert!(!p.cancel_seen.load(Ordering::SeqCst));assert!(matches!(c.completion.items[0].result,OperationResult::Complete{..}));}
  #[test] fn hidden_mock_empty_is_not_cancelled(){let(mut c,p)=fixture(Mode::Empty);c.open(1).unwrap();let ticket=c.list(1,false,1).unwrap();drain(&mut c);let confirm=EmptyConfirmation::after_explicit_user_confirmation(EmptyScope::CurrentUserAllDrives,true).unwrap();c.empty(1,ticket,false,2,confirm).unwrap();wait(||p.entered.load(Ordering::SeqCst));assert!(!c.cancel_hidden_list(1));assert!(c.is_busy());p.release.store(true,Ordering::SeqCst);drain(&mut c);assert!(!p.cancel_seen.load(Ordering::SeqCst));}
+ #[test]
+ fn clearing_display_selection_during_restore_preserves_the_captured_result() {
+    let (mut coordinator, probe) = fixture(Mode::Restore);
+    coordinator.open(1).unwrap();
+    let listed = coordinator.list(1, false, 1).unwrap();
+    drain(&mut coordinator);
+    assert!(coordinator.select(1, listed, &identity(), true));
+    let restoring = coordinator.restore(1, false, 2).unwrap();
+    wait(|| probe.entered.load(Ordering::SeqCst));
+    assert!(!coordinator.replace_selection(1, listed, &[]));
+    assert!(coordinator.replace_selection(1, restoring, &[]));
+    assert!(!coordinator.replace_selection(1, restoring, &[identity()]));
+    assert_eq!(coordinator.page(1).unwrap().selected_count(), 0);
+    probe.release.store(true, Ordering::SeqCst);
+    drain(&mut coordinator);
+    assert_eq!(coordinator.completion.items[0].identity, identity());
+    assert!(matches!(coordinator.completion.items[0].result, OperationResult::Complete { .. }));
+ }
 }
 
 #[cfg(test)]

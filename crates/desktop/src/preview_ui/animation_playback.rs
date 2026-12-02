@@ -26,6 +26,14 @@ impl Playback {
  pub fn toggle_playing(&mut self){if !self.playing{if self.position_ms>=self.duration_ms{self.position_ms=0;self.completed_plays=0;}else if self.total_plays.is_some_and(|n|self.completed_plays>=u64::from(n)){self.completed_plays=0;}}self.playing=!self.playing&&self.ends.len()>1;}
  pub fn toggle_loop(&mut self){self.looping=!self.looping;if self.looping{self.total_plays=None;}}
  pub fn frame(&self)->usize{self.ends.partition_point(|end|*end<=self.position_ms).min(self.ends.len().saturating_sub(1))}
+ pub fn frame_count(&self) -> usize { self.ends.len() }
+ pub fn step_frame(&mut self, forward: bool) {
+    if self.ends.is_empty() { return; }
+    self.playing = false;
+    let frame = self.frame();
+    let next = if forward { (frame + 1).min(self.ends.len() - 1) } else { frame.saturating_sub(1) };
+    self.position_ms = next.checked_sub(1).map_or(0, |previous| self.ends[previous]);
+ }
  pub fn next_delay_ms(&self)->u64{self.ends.get(self.frame()).copied().unwrap_or(250).saturating_sub(self.position_ms).clamp(16,250)}
 }
 #[cfg(test)]mod tests{

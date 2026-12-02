@@ -14,6 +14,10 @@ pub(crate) const FILE_TYPES: [(&str, Type); 7] = [
     ("image", Type::Image), ("media", Type::Media), ("folder", Type::Folder), ("other", Type::Other),
 ];
 
+pub(crate) const DEFAULT_CUSTOM_ORDER: [&str; 8] = [
+    REGISTERED_APPS, "folder", "document", "image", "media", "shortcut", "application", "other",
+];
+
 pub(crate) fn displayed_order(prefs: &Preferences) -> Vec<&'static str> {
     let mut order = Vec::with_capacity(FILE_TYPES.len() + 1);
     if let Effective::Valid(rank) = read_effective(prefs) {

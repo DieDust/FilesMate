@@ -30,36 +30,6 @@ impl Browser {
             tab.kind==TabKind::Directory&&tab.navigation_frame.is_none()&&!tab.unavailable&&!tab.sleeping&&!tab.relocating)
     }
 
-    pub(crate) fn render_workspace_split_action(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.read(cx).clone();
-        let frame = self.accessibility_frame.as_ref().expect("current frame");
-        let key = "split-workspace";
-        let label = fm_settings::localization::tr("切换分栏");
-        let enabled = self.workspace_split_enabled();
-        let focus = self.semantic_focus(934, cx);
-        let key_focus = focus.clone();
-        let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
-            if s.workspace_split_enabled() { s.queue_main_menu(key, cx); }
-        });
-        let click = run.clone();
-        let keyboard = run.clone();
-        let button = chrome::action(key, label, chrome::Icon::SplitVertical, false, enabled, false, &theme)
-            .track_focus(&focus).tab_stop(enabled)
-            .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
-                if !event.is_keyboard() && enabled { click(s, cx); }
-                cx.stop_propagation();
-            }))
-            .on_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
-                if enabled && key_focus.is_focused(w) && !event.is_held
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    keyboard(s, cx);
-                    cx.stop_propagation();
-                }
-            }));
-        semantic::element(button, 934, 1, fm_platform_windows::accessibility::Role::Button, label,
-            Some(semantic::Route::Button { key, run }), Some(focus), frame).disabled(!enabled).into_any_element()
-    }
-
     pub(crate) fn render_main_navigation(
         &self, width: f32, frame: &semantic::Frame, w: &mut Window, cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -355,14 +325,15 @@ impl Browser {
         let theme=self.theme.read(cx).clone();let panel=self.active_search_panel(cx);
         let return_focus=self.semantic_focus(68714,cx);
         panel.update(cx,|panel,_|panel.bind_filter_return_focus(return_focus));
-        let page = self.tabs[self.active].search_page.as_ref().map(|binding| &binding.editor);
+        let tab = &self.tabs[self.active];
+        let page = tab.search_page.as_ref().map(|binding| &binding.editor);
         let body = page.and_then(|page| page.read(cx).body_view());
-        let body_submit=body.clone();
-        let query = if let Some(body) = body {
+        let query = if let Some(body) = &body {
             body.update(cx, |view,cx| view.navigation_query(frame,w,cx))
         } else {
             search_ui::SearchPanel::page_header_query(&panel,frame,w,cx)
         };
+        let query_focused = page.is_some_and(|page| page.read(cx).visible_query(cx).read(cx).focus.is_focused(w));
         let mode = page.map(|page| {
             let current = page.read(cx).content_mode(cx);
             let label = match current {
@@ -373,13 +344,21 @@ impl Browser {
             self.render_main_popup_button("page-search-mode",55006,
                 fm_settings::localization::tr(label), chrome::Icon::SearchContent(current), cx)
         });
-        let submit = self.icon_button("search",fm_settings::localization::tr("查询"),move|host,cx|{
-                if let Some(body)=&body_submit {
-                    body.update(cx,|view,cx|view.submit_visible(cx));
-                } else if let Some(binding)=host.tabs[host.active].search_page.as_ref() {
-                    binding.editor.update(cx,|page,cx|page.submit(cx));
+        let stop = body.is_none() && tab.session.state == LoadState::Loading;
+        let session = tab.session.id;
+        let submit = self.search_page_query_action(stop, frame, &theme, std::rc::Rc::new(move |host, cx| {
+            let tab = &host.tabs[host.active];
+            if tab.session.id != session { return; }
+            if stop {
+                if tab.session.state == LoadState::Loading {
+                    panel.update(cx, |panel, cx| panel.cancel_query(cx));
                 }
-            },cx);
+            } else if let Some(body) = &body {
+                body.update(cx, |view, cx| view.submit_visible(cx));
+            } else if let Some(binding) = &tab.search_page {
+                binding.editor.update(cx, |page, cx| page.submit(cx));
+            }
+        }), cx);
         let prefix = self.tabs[self.active].options.index_directory.as_ref().map(|scope| {
             let path = &scope.directory.path;
             let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
@@ -393,17 +372,41 @@ impl Browser {
                 .child(self.icon_button("close","清除目录范围",|host,cx|host.clear_search_index_directory(cx),cx))
                 .into_any_element()
         });
+        let editor = self.address_field(&theme, &chrome::metrics(&theme), cx)
+            .when(query_focused, |field| field.border_color(rgb(theme.accent)));
         self.render_query_navigation(self.main_navigation_controls(cx),
-            self.main_sidebar_width(width,Density::for_width(width),cx), prefix, query, mode, submit, &theme)
+            self.main_sidebar_width(width,Density::for_width(width),cx), editor, prefix, query, mode, submit, &theme)
     }
-    pub(crate) fn render_query_navigation(&self, controls: Vec<AnyElement>, sidebar_width: f32,
+    fn search_page_query_action(&self, stop: bool, frame: &semantic::Frame, theme: &ThemeSnapshot,
+        run: semantic::Command, cx: &mut Context<Self>) -> AnyElement {
+        let id = "search";
+        let node = button_ids::node(id);
+        let command = if stop { ui_catalog::CommandId::SearchCancel } else { ui_catalog::CommandId::SearchSubmit };
+        let spec = command.spec();
+        let focus = self.semantic_focus(node, cx);
+        let key_focus = focus.clone();
+        let click = run.clone();
+        let keyboard = run.clone();
+        let action = chrome::action(id, spec.label, spec.icon.expect("query action glyph").into(), false, true, false, theme)
+            .track_focus(&focus).tab_stop(true)
+            .on_click(cx.listener(move |host, event: &ClickEvent, _, cx| {
+                if !event.is_keyboard() { click(host, cx); }
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                if key_focus.is_focused(window) && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    if !event.is_held { keyboard(host, cx); }
+                    cx.stop_propagation();
+                }
+            }));
+        semantic::element(action, node, 1, fm_platform_windows::accessibility::Role::Button,
+            spec.label, Some(semantic::Route::Button { key: id, run }), Some(focus), frame).into_any_element()
+    }
+    pub(crate) fn render_query_navigation(&self, controls: Vec<AnyElement>, sidebar_width: f32, editor: Div,
         prefix: Option<AnyElement>, query: AnyElement, mode: Option<AnyElement>, submit: AnyElement,
         theme: &ThemeSnapshot) -> AnyElement {
         let m = chrome::metrics(theme);
-        let editor = div().w_full().min_w_0().h(px(m.input_height)).flex().items_center()
-            .gap(px(m.gap * 0.5)).pl(px(m.gap)).pr(px(m.gap * 0.5))
-            .border_1().border_color(rgb(theme.border)).rounded(px(m.address_radius))
-            .bg(ui_style::surface(theme,theme.panel)).children(prefix)
+        let editor = editor.gap(px(m.gap * 0.5)).pr(px(m.gap * 0.5)).children(prefix)
             .child(div().flex_1().min_w_0().h(px(m.input_height - 2.)).flex().items_center().child(query))
             .children(mode.map(|control| div().flex_none().child(control)))
             .child(div().flex_none().child(submit)).into_any_element();
@@ -473,11 +476,13 @@ impl Browser {
         let focus=self.semantic_focus(node,cx);
         let keyboard_focus=focus.clone();
         let mouse=run.clone();let keyboard=run.clone();let context=run.clone();let context_label=label.to_owned();
+        let recycle_target = matches!(&destination, Some(workspace_host::SidebarDestination::RecycleBin));
         let drag=destination.map(|destination| workspace_host::SidebarDrag::new(self, destination, label, icon, cx));
         semantic::element(chrome::sidebar_item(("main-sidebar",node),label.to_owned(),
             icon.render(t,crate::sidebar::presentation::metrics(t).icon,if selected {t.accent}else{t.text}).into_any_element(),selected,
             if compact {Density::Rail} else {Density::Full},t)
             .when(tool,|d|d.h(px(chrome::sidebar_tool_height(t))))
+            .when(recycle_target, |row| self.recycle_file_drop_target(row, CommandOrigin::Sidebar, 3, cx))
             .when_some(drag, |row, drag| row.on_drag(drag, workspace_host::SidebarDrag::preview))
             .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
                 s.sidebar_item_context(&context_label,context.clone(),e.position,w,cx);cx.stop_propagation();

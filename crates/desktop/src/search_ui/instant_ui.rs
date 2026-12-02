@@ -13,12 +13,19 @@ impl SearchPanel {
         self.controls.insert("search-trigger-matching".into(),focus);
     }
     pub(crate) fn preserves_folder_editor(&self,session:u64,directory:&std::path::Path)->bool {
-        self.filter_only && self.local_scope_owner.as_ref().is_some_and(|(_,owner)|*owner==session)
+        self.owns_folder_filter(session)
             && std::path::Path::new(&self.draft.directory)==directory
     }
-    pub(crate) fn configure_folder_filter(&mut self,owner:WeakEntity<crate::Browser>,session:u64,cx:&mut Context<Self>) {
+    pub(crate) fn owns_folder_filter(&self, session: u64) -> bool {
+        self.filter_only && self.local_scope_owner.as_ref().is_some_and(|(_, owner)| *owner == session)
+    }
+    pub(crate) fn configure_folder_filter(&mut self,owner:WeakEntity<crate::Browser>,session:u64,recycle:bool,cx:&mut Context<Self>) {
         self.filter_only=true;self.surface=Surface::Local;
+        self.recycle_filter = recycle;
         self.local_scope_owner=Some((owner,session));self.set_active(true,cx);
+    }
+    pub(super) fn filter_date_label(&self) -> &'static str {
+        fm_settings::localization::tr(if self.filter_only && self.recycle_filter { "删除时间" } else { "修改日期" })
     }
     pub(crate) fn toggle_folder_filter(&mut self,saved:SavedSearch,cx:&mut Context<Self>) {
         if self.folder_popup_open() {self.cancel_popup(false,cx);return;}
@@ -171,7 +178,7 @@ impl SearchPanel {
         if self.calendar.is_some() {
             return body.child(self.popup_body(Flyout::Date,m,w,cx));
         }
-        if self.surface!=Surface::Quick {
+        if self.surface!=Surface::Quick && !(self.filter_only && self.recycle_filter) {
             let mut scope=div().flex().gap(px(m.gap/2.));
             for id in ["global","directory","subtree"] {
                 if self.filter_only && id=="global" {continue;}
@@ -182,7 +189,7 @@ impl SearchPanel {
         }
         body=body.child(div().font_weight(FontWeight::SEMIBOLD).child("文件大小"))
             .child(self.instant_size_fields(m,w,cx))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("修改日期"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(self.filter_date_label()))
             .child(self.instant_date_fields(m,w,cx))
             .child(self.field("field-extensions","扩展名（分号分隔）",self.extensions.clone(),w,cx));
         let mut flags=div().flex().flex_wrap().gap(px(m.gap/2.));
@@ -190,7 +197,7 @@ impl SearchPanel {
             ("regex","正则表达式",self.draft.query.flags.regex),("extended","增强语法",self.draft.query.flags.extended)] {
             flags=flags.child(self.button(&format!("search-flag-{id}"),label,Action::Flag(id),value,Kind::Choice,false,self.popup,m,w,cx));
         }
-        body=body.child(flags);
+        if !(self.filter_only && self.recycle_filter) { body=body.child(flags); }
         if !self.filter_message().is_empty() {body=body.child(self.instant_notice(cx));}
         for notice in [self.current_size_editor(cx).value().ok().and_then(|v|v.notice),self.current_date_editor(cx).value().ok().and_then(|v|v.notice)].into_iter().flatten(){
             body=body.child(div().text_color(rgb(t.muted)).child(notice));

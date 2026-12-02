@@ -34,6 +34,14 @@ pub fn capture(
     Ok(intent)
 }
 
+/// One identity-bound recycle request for any internal drag source.
+pub fn capture_recycle(id: u64, origin: CommandOrigin, files: Vec<LocatedFile>) -> Result<FileRequest, String> {
+    let parent = files.first().and_then(|file| file.path.parent())
+        .ok_or("没有可移入回收站的项目")?.to_path_buf();
+    let captured = Runtime::capture(id, origin, OperationKind::Copy, files, &parent)?;
+    Ok(FileRequest { schema: OPERATION_SCHEMA, captured, command: FileCommand::Recycle })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

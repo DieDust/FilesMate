@@ -57,7 +57,7 @@ fn admitted_recycle_reserves_next_undo_after_its_own_real_durable_growth() {
     f.c.log(serde_json::json!({"schema":OPERATION_SCHEMA,"event":"accepted","request":request})).unwrap();
     let transaction=tx(1112);
     let admitted=f.c.metadata_budget(&transaction,metadata_bytes(&tree).unwrap())
-        .and_then(|_|f.c.recycle_lifecycle_budget(&request,&transaction,&tree)).is_ok();
+        .and_then(|_|f.c.recycle_lifecycle_budget(&request,&transaction,metadata_bytes(&tree)?)).is_ok();
     println!("forward_admitted={admitted} metadata={} journal={}",metadata_bytes(&tree).unwrap(),f.c.journal.metadata().unwrap().len());
     if admitted {
         commit_observed_recycle(&mut f,&request,tree,transaction);
@@ -81,8 +81,8 @@ fn small_inert_receipts_fit_the_reserved_real_checkpoint_and_log_growth() {
         f.c.begin_history(&request,None).unwrap();
         f.c.log(serde_json::json!({"schema":OPERATION_SCHEMA,"event":"accepted","request":request})).unwrap();
         let before=f.c.journal.metadata().unwrap().len();
-        let reservation=f.c.recycle_reservation(&request,&transaction,&tree).unwrap();
-        f.c.recycle_lifecycle_budget(&request,&transaction,&tree).unwrap();
+        let reservation=f.c.recycle_reservation(&request,&transaction,metadata_bytes(&tree).unwrap()).unwrap();
+        f.c.recycle_lifecycle_budget(&request,&transaction,metadata_bytes(&tree).unwrap()).unwrap();
         commit_observed_recycle(&mut f,&request,tree,transaction);
         let after=f.c.journal.metadata().unwrap().len();let checkpoint=f.c.checkpoint_size().unwrap();
         assert!(checkpoint<=reservation.checkpoint && after-before<=reservation.forward as u64);
@@ -94,7 +94,7 @@ fn small_inert_receipts_fit_the_reserved_real_checkpoint_and_log_growth() {
 
 #[test]
 fn lifecycle_session_threshold_accepts_exactly_and_refuses_one_byte_over() {
-    let f=Fixture::new();let r=f.c.recycle_reservation(&f.request(1,FileCommand::Recycle),&tx(1),&f.tree(1)).unwrap();
+    let f=Fixture::new();let r=f.c.recycle_reservation(&f.request(1,FileCommand::Recycle),&tx(1),metadata_bytes(&f.tree(1)).unwrap()).unwrap();
     assert!(r.required()<16*1024*1024);
     let edge=16*1024*1024-r.required();
     assert!(r.check(edge-1).is_ok());assert!(r.check(edge).is_ok());assert!(r.check(edge+1).is_err());assert!(r.check(u64::MAX).is_err());
@@ -112,7 +112,7 @@ fn actual_forward_consumer_refuses_before_shell_and_keeps_seen_and_data() {
     let mut f=Fixture::new();let source=f.root.join("known.txt");fs::write(&source,b"owned source bytes").unwrap();
     let original=platform::locate(&source).unwrap();
     let mut request=f.request(101,FileCommand::Recycle);request.captured.sources.push(original.clone());
-    let tree=manifest(&original,&Cancel::default()).unwrap();let reservation=f.c.recycle_reservation(&request,&tx(101),&tree).unwrap();
+    let tree=manifest(&original,&Cancel::default()).unwrap();let reservation=f.c.recycle_reservation(&request,&tx(101),metadata_bytes(&tree).unwrap()).unwrap();
     let target=(16*1024*1024-reservation.required()+1) as usize;
     let empty=serde_json::to_vec(&serde_json::json!({"event":"fixture_padding","text":""})).unwrap().len()+1;
     f.c.log(serde_json::json!({"event":"fixture_padding","text":"x".repeat(target-empty)})).unwrap();

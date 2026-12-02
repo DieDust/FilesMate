@@ -4,31 +4,20 @@ use fm_contracts::{LocatedFile,ThemeSnapshot};
 use gpui::{prelude::*,*};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant},path::{Path,PathBuf}};
 #[path="office_native_process.rs"] mod process;
+#[path="office_native_viewport.rs"] mod viewport;
+use std::{cell::RefCell, rc::Rc};
 static ACTIVE:AtomicUsize=AtomicUsize::new(0);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) struct Viewport{pub parent:isize,pub x:i32,pub y:i32,pub width:i32,pub height:i32,pub visible:bool}
+pub(super) struct Viewport{pub parent:isize,pub x:i32,pub y:i32,pub width:i32,pub height:i32,pub visible:bool,pub floating:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(super) enum Status{Waiting,Opening,Ready(&'static str),RetryAfterWiden(i32),Failed(String),Stopped}
-pub(super) struct Shared{pub viewport:Mutex<Option<Viewport>>,pub status:Mutex<Status>,pub cancel:AtomicBool,pub presented:AtomicBool,pub proxy:Mutex<Option<(isize,u32,isize)>>,
- pub find_enabled:AtomicBool,pub find_requested:AtomicBool,pub find_match:Mutex<Option<(String,usize)>>}
+pub(super) struct Shared{pub viewport:Mutex<Option<Viewport>>,pub status:Mutex<Status>,pub cancel:AtomicBool,pub presented:AtomicBool,pub proxy:Mutex<Option<(isize,u32,isize)>>}
 impl Shared {
  fn stop(&self){self.cancel.store(true,Ordering::Release);if let Some((hwnd,pid,parent))=*self.proxy.lock().unwrap(){process::hide_owned(hwnd,pid,parent);}}
 }
-pub(crate) struct NativeOffice{file:LocatedFile,version:(u64,u64),shared:Arc<Shared>,last:Status,task:Option<Task<()>>,suspended:bool,started:bool,waiting:Instant}
+pub(crate) struct NativeOffice{file:LocatedFile,version:(u64,u64),shared:Arc<Shared>,host:Rc<RefCell<Option<viewport::Host>>>,last:Status,last_presented:bool,task:Option<Task<()>>,suspended:bool,started:bool,waiting:Instant}
 pub(crate) fn eligible(path:&Path)->bool{path.extension().and_then(|x|x.to_str()).is_some_and(|x|matches!(x.to_ascii_lowercase().as_str(),"docx"|"xlsx"|"pptx"))}
 
-pub(crate) fn focus_preview_controls(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{Foundation::HWND, UI::{Input::KeyboardAndMouse::{GetFocus, SetFocus}, WindowsAndMessaging::GetForegroundWindow}};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return; };
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
-    // The embedded Office process can still own Win32 focus even when GPUI
-    // has selected the search field in its own focus tree.
-    unsafe {
-        if GetForegroundWindow() == hwnd && GetFocus() != hwnd { let _ = SetFocus(Some(hwnd)); }
-    }
-}
 impl NativeOffice {
  pub(crate) fn attach<T:'static>(slot:&mut Option<Entity<Self>>,binding:Option<(&LocatedFile,(u64,u64))>,cx:&mut Context<T>){
   let binding=binding.filter(|(f,_)|eligible(&f.path));
@@ -37,11 +26,10 @@ impl NativeOffice {
   let Some((file,version))=binding else{return;};let file=file.clone();
   let view=cx.new(|cx|Self::new(file,version,cx));cx.observe(&view,|_,_,cx|cx.notify()).detach();*slot=Some(view);
  }
- pub(crate) fn clear(slot:&mut Option<Entity<Self>>,cx:&mut App){if let Some(view)=slot.take(){view.update(cx,|s,_|s.shared.stop());}}
- pub(crate) fn suspend(view:&Entity<Self>,suspended:bool,cx:&mut App){view.update(cx,|s,cx|{if s.suspended!=suspended{s.suspended=suspended;if suspended{if let Some(ref mut v)=*s.shared.viewport.lock().unwrap(){v.visible=false;}if let Some((h,p,o))=*s.shared.proxy.lock().unwrap(){process::hide_owned(h,p,o);}}cx.notify();}});}
+ pub(crate) fn clear(slot:&mut Option<Entity<Self>>,cx:&mut App){if let Some(view)=slot.take(){view.update(cx,|s,_|{s.shared.stop();let host=s.host.borrow_mut().take();drop(host);});}}
+ pub(crate) fn suspend(view:&Entity<Self>,suspended:bool,cx:&mut App){view.update(cx,|s,cx|{if s.suspended!=suspended{s.suspended=suspended;if suspended{if let Some(host)=s.host.borrow().as_ref(){host.hide();}if let Some(ref mut v)=*s.shared.viewport.lock().unwrap(){v.visible=false;}if let Some((h,p,o))=*s.shared.proxy.lock().unwrap(){process::hide_owned(h,p,o);}}cx.notify();}});}
  fn new(file:LocatedFile,version:(u64,u64),cx:&mut Context<Self>)->Self{
-  let shared=Arc::new(Shared{viewport:Mutex::new(None),status:Mutex::new(Status::Waiting),cancel:AtomicBool::new(false),presented:AtomicBool::new(false),proxy:Mutex::new(None),
-      find_enabled:AtomicBool::new(false),find_requested:AtomicBool::new(false),find_match:Mutex::new(None)});
+  let shared=Arc::new(Shared{viewport:Mutex::new(None),status:Mutex::new(Status::Waiting),cancel:AtomicBool::new(false),presented:AtomicBool::new(false),proxy:Mutex::new(None)});
   cx.on_release(|s,_|{s.shared.stop();s.task=None;}).detach();
   let task=cx.spawn(async move|s,cx|{
    let mut interval=Duration::from_millis(12);
@@ -49,8 +37,15 @@ impl NativeOffice {
     Timer::after(interval).await;
     let next=s.update(cx,|s,cx|{
        s.admit();let now=s.shared.status.lock().unwrap().clone();
-       if now!=s.last{crate::record(serde_json::json!({"event":"office_native_status","file":s.file,"status":format!("{now:?}")}));s.last=now;cx.notify();}
-       if s.shared.find_requested.load(Ordering::Acquire) { cx.notify(); }
+       let presented = s.shared.presented.load(Ordering::Acquire);
+       if now != s.last || presented != s.last_presented {
+           if now != s.last {
+               crate::record(serde_json::json!({"event":"office_native_status","file":s.file,"status":format!("{now:?}")}));
+           }
+           s.last = now;
+           s.last_presented = presented;
+           cx.notify();
+       }
        match s.last {
         Status::Stopped|Status::Failed(_)=>None,
         Status::RetryAfterWiden(_)=>Some(Duration::from_millis(200)),
@@ -61,7 +56,7 @@ impl NativeOffice {
     interval=next;
    }
   });
-  Self{file,version,shared,last:Status::Waiting,task:Some(task),suspended:false,started:false,waiting:Instant::now()}
+  Self{file,version,shared,host:Rc::default(),last:Status::Waiting,last_presented:false,task:Some(task),suspended:false,started:false,waiting:Instant::now()}
  }
  fn admit(&mut self){
   if self.suspended||self.shared.cancel.load(Ordering::Acquire){return;}
@@ -94,26 +89,24 @@ impl NativeOffice {
     let office = view.read(cx);
     !office.suspended && office.shared.presented.load(Ordering::Acquire) && matches!(office.last, Status::Ready(_))
  }
- pub(crate) fn take_find_request(view:&Entity<Self>,enabled:bool,cx:&App)->bool {
-    let shared=&view.read(cx).shared;
-    shared.find_enabled.store(enabled,Ordering::Release);
-    shared.find_requested.swap(false,Ordering::AcqRel) && enabled
- }
- pub(crate) fn show_match(view:&Entity<Self>,text:String,index:usize,cx:&App) {
-    if Self::showing(view,cx) && !text.is_empty() {
-        *view.read(cx).shared.find_match.lock().unwrap() = Some((text,index));
-    }
+ pub(crate) fn has_original(view: &Entity<Self>, cx: &App) -> bool {
+    !matches!(view.read(cx).last, Status::Failed(_) | Status::Stopped)
  }
  pub(crate) fn waiting(view: &Entity<Self>, cx: &App) -> bool {
     let office = view.read(cx);
     !office.suspended && matches!(office.last, Status::Waiting | Status::Opening)
  }
  pub(crate) fn status_label(view: &Entity<Self>, cx: &App) -> Option<String> {
-   match &view.read(cx).last {
-    Status::Waiting | Status::Opening => Some("正在打开 Office / WPS 预览…".into()),
-    Status::Ready(name) => Some(format!("{name} · 只读预览")),
-    Status::RetryAfterWiden(_) => Some("只读内容预览".into()),
-    Status::Failed(reason) if reason.contains("只读摘要") => Some("只读内容预览".into()),
+   use fm_settings::localization::{format, tr};
+   let view = view.read(cx);
+   if view.suspended && matches!(view.last, Status::Waiting | Status::Opening | Status::Ready(_)) {
+       return Some(tr("preview.office.read_only").into());
+   }
+   match &view.last {
+    Status::Waiting | Status::Opening => Some(tr("preview.office.loading").into()),
+    Status::Ready(name) => Some(format("preview.office.original_status", &[("provider", (*name).to_owned())])),
+    Status::RetryAfterWiden(_) => Some(tr("preview.office.read_only").into()),
+    Status::Failed(reason) if reason.contains("只读摘要") => Some(tr("preview.office.read_only").into()),
     Status::Failed(reason) => Some(reason.clone()),
     Status::Stopped => None,
    }
@@ -127,15 +120,23 @@ impl NativeOffice {
  pub(crate) fn standalone_anchor(view:&Entity<Self>,cx:&App)->Option<AnyElement>{
   let v=view.read(cx);
   if matches!(v.last,Status::Failed(_)|Status::Stopped){return None}
-  Some(viewport_anchor(v.shared.clone(),!v.suspended).into_any_element())
+  Some(viewport_anchor(v.shared.clone(),!v.suspended,None).into_any_element())
+ }
+ pub(crate) fn floating_anchor(view: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+    let view = view.read(cx);
+    if matches!(view.last, Status::Failed(_) | Status::Stopped) {
+        if let Some(host) = view.host.borrow().as_ref() { host.hide(); }
+        return None;
+    }
+    Some(viewport_anchor(view.shared.clone(), !view.suspended, Some(view.host.clone())).into_any_element())
  }
 }
-fn viewport_anchor(shared:Arc<Shared>,show:bool)->impl IntoElement {
+fn viewport_anchor(shared:Arc<Shared>,show:bool,host:Option<Rc<RefCell<Option<viewport::Host>>>>)->impl IntoElement {
  canvas(|bounds,_,_|bounds,move|_,bounds,w,_|{
     use raw_window_handle::{HasWindowHandle,RawWindowHandle};
     if let Ok(handle) = w.window_handle() {
         if let RawWindowHandle::Win32(handle) = handle.as_raw() {
-            let parent = handle.hwnd.get();
+            let owner = handle.hwnd.get();
             let scale = w.scale_factor();
             let clip = w.content_mask().bounds;
             let left = bounds.left().max(clip.left());
@@ -145,18 +146,39 @@ fn viewport_anchor(shared:Arc<Shared>,show:bool)->impl IntoElement {
             let physical = |value: Pixels| (f32::from(value) * scale).round() as i32;
             let width = physical(right).saturating_sub(physical(left)).max(0);
             let height = physical(bottom).saturating_sub(physical(top)).max(0);
-            let rect = Viewport { parent, x: physical(left), y: physical(top), width, height,
-                visible: show && width > 0 && height > 0 };
+            let (x, y) = (physical(left), physical(top));
+            let visible = show && width > 0 && height > 0;
+            let mut rect = Viewport { parent: owner, x, y, width, height, visible, floating: false };
+            if let Some(slot) = host.as_ref() {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() && visible {
+                    *slot = viewport::Host::create(owner);
+                    if slot.is_none() {
+                        *shared.status.lock().unwrap() = Status::Failed("只读摘要".into());
+                    }
+                }
+                let Some(host) = slot.as_ref() else { return };
+                let bounds = windows::Win32::Foundation::RECT {
+                    left: x, top: y, right: x + width, bottom: y + height,
+                };
+                host.place(bounds, visible && shared.presented.load(Ordering::Acquire));
+                rect = Viewport { parent: host.hwnd(), x: 0, y: 0, floating: true, ..rect };
+            }
             *shared.viewport.lock().unwrap() = Some(rect);
         }
     }
    }).absolute().inset_0().size_full()
 }
 /// Shared compact status row for both preview surfaces. No layout animation.
-pub(crate) fn notice(theme:&ThemeSnapshot,text:String)->AnyElement{
- div().flex_shrink_0().min_w_0().w_full().px(px(theme.gap)).py(px(theme.gap*0.75))
-  .border_b_1().border_color(rgb(theme.border)).bg(crate::ui_style::surface(theme,theme.raised))
-  .flex().items_start().gap(px(theme.gap)).text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
-  .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Info,theme.details_font_size,theme.muted).flex_shrink_0())
-  .child(div().min_w_0().flex_1().child(text)).into_any_element()
+pub(crate) fn notice(theme: &ThemeSnapshot, text: String, action: Option<AnyElement>) -> AnyElement {
+    let height = (theme.details_font_size * 1.75 + theme.gap).max(30.);
+    div().w_full().min_w_0().h(px(height)).flex_shrink_0().px(px(theme.gap))
+        .border_b_1().border_color(crate::preview_window::common_header::divider_color(theme))
+        .bg(rgb(theme.raised)).flex().items_center().gap(px(theme.gap))
+        .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
+        .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Info, theme.details_font_size, theme.muted).flex_none())
+        .child(div().min_w_0().flex_1().child(crate::ui_elided_label::label(
+            text, theme.details_font_size, crate::ui_elided_label::Elide::Tail)))
+        .children(action.map(|action| div().min_w_0().flex_none().child(action)))
+        .into_any_element()
 }

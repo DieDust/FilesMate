@@ -972,6 +972,8 @@ impl Window {
         let WindowOptions {
             #[cfg(windows)]
             host_native_children,
+            #[cfg(windows)]
+            clip_composition_corners,
             window_bounds,
             titlebar,
             focus,
@@ -997,6 +999,8 @@ impl Window {
             WindowParams {
                 #[cfg(windows)]
                 host_native_children,
+                #[cfg(windows)]
+                clip_composition_corners,
                 bounds,
                 titlebar,
                 kind,
@@ -1920,6 +1924,12 @@ impl Window {
     /// ExternalPaths::move_transfer and the one-shot durable completion contract.
     pub fn set_async_external_moves(&mut self, enabled: bool) {
         self.platform_window.set_async_external_moves(enabled);
+    }
+
+    /// Clips the composed client surface to antialiased corners when supported.
+    /// The radius is in logical pixels. Native children keep their own bounds.
+    pub fn set_composition_corner_radius(&self, radius: Pixels) -> bool {
+        self.platform_window.set_composition_corner_radius(radius)
     }
 
     /// Sets the application identifier.

@@ -352,6 +352,8 @@ pub fn delete_leased(_: &File) -> io::Result<()> {
 pub mod file_clipboard;
 #[cfg(windows)]
 pub mod mutations;
+#[cfg(windows)]
+pub mod direct_recycle;
 
 pub mod pdf_preview;
 pub mod pdfium;

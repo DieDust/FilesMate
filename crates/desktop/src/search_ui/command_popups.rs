@@ -88,7 +88,8 @@ impl SearchPanel {
                 }
                 commands.insert(54204,Command::Advanced(Flyout::Date));dates.push(Item::command(54204,tr("开始日期")));
                 icons.insert(54141,Icon::Picture);icons.insert(54144,Icon::File{name:"",directory:false});icons.insert(54142,Icon::FolderSize);icons.insert(54143,Glyph::Calendar.into());
-                titles.insert(54141,tr("文件类别").into());titles.insert(54144,tr("扩展名").into());titles.insert(54142,tr("文件大小").into());titles.insert(54143,tr("修改日期").into());
+                let date_label = self.filter_date_label();
+                titles.insert(54141,tr("文件类别").into());titles.insert(54144,tr("扩展名").into());titles.insert(54142,tr("文件大小").into());titles.insert(54143,date_label.into());
                 let mut rows=vec![Item::submenu(54141,category,categories).selected(saved.category_id!="All")];
                 let mut fields=vec![(tr("文件类别"),54141)];
                 if extension_applicable{
@@ -99,7 +100,7 @@ impl SearchPanel {
                     Item::submenu(54143,if saved.query.conditions.modified.is_empty(){tr("任意日期").into()}else{layout::date_caption(&saved.query.conditions.modified)},dates).selected(!saved.query.conditions.modified.is_empty()),
                     Item::submenu(54142,if saved.query.conditions.size.is_empty(){tr("任意大小").into()}else{layout::compact(&saved.query.conditions.size)},sizes).selected(!saved.query.conditions.size.is_empty()),
                     command(54122,tr("清除筛选"),Action::Reset,None,&mut commands),command(54127,tr("高级条件"),Action::QuickFilterAdvanced,None,&mut commands)]);
-                fields.extend([(tr("修改日期"),54143),(tr("文件大小"),54142)]);
+                fields.extend([(date_label,54143),(tr("文件大小"),54142)]);
                 (rows,RootLayout::Filter{fields,chips:vec![],reset:54122,apply:54127})
             }
             _=>unreachable!(),
@@ -166,7 +167,9 @@ impl SearchPanel {
         }
         let title=if kind==Flyout::Matching{tr("筛选条件")}else{kind.title()};
         let subtitle=match kind {
-            Flyout::Matching=>Some(if self.filter_message().is_empty(){layout::scope_label(&saved.scope_id).to_owned()}else{self.filter_message().to_owned()}),
+            Flyout::Matching=>Some(if !self.filter_message().is_empty(){self.filter_message().to_owned()}
+                else if self.filter_only && self.recycle_filter { tr("回收站").to_owned() }
+                else { layout::scope_label(&saved.scope_id).to_owned() }),
             Flyout::Sort=>Some(tr(saved.sort.column.label()).into()),_=>None,
         };
         let frame=self.frame.clone();let input_theme=self.theme.clone();

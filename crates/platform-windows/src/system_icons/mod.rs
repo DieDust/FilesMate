@@ -4,7 +4,7 @@ mod native;
 mod process;
 pub use model::{IconKey, MAX_EDGE, Pixels};
 pub(crate) use native::registered_menu_icon;
-pub use process::{extract_isolated, extract_isolated_cancellable, run_helper_if_requested};
+pub use process::{MAX_RESOURCE_BATCH, extract_isolated, extract_isolated_cancellable, extract_resource_batch, run_helper_if_requested};
 
 #[cfg(test)]
 mod tests;

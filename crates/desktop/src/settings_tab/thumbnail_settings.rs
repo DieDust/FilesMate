@@ -72,12 +72,41 @@ impl Browser {
             })),
         }).collect();
         let fit_label = tr("thumbnail.fit.label");
-        let fit = self.settings_picker(53987, fit_label, current, options, page, cx);
+        let fit = self.settings_picker(53987, fit_label, current, options, page.clone(), cx);
+        let mut limits = Vec::new();
+        let limit_name = |mib: u32| match mib {
+            0 => tr("thumbnail.limit.off").to_owned(),
+            u32::MAX => tr("thumbnail.limit.unlimited").to_owned(),
+            value => format!("{value} MiB"),
+        };
+        for (offset, network, label, selected) in [
+            (0, false, tr("thumbnail.limit.local"), preferences.local_max_mib),
+            (1, true, tr("thumbnail.limit.network"), preferences.network_max_mib),
+        ] {
+            let options = [0, 8, 64, 256, 1024, u32::MAX].into_iter().enumerate()
+                .map(|(index, value)| SettingsPickerOption {
+                    id: 53992 + offset * 8 + index as u64,
+                    title: limit_name(value),
+                    selected: selected == value,
+                    enabled: true,
+                    run: std::rc::Rc::new(move |host, cx| host.preferences.update(cx, |state, cx| {
+                        state.change(|p| {
+                            if network { p.view.thumbnails.network_max_mib = value; }
+                            else { p.view.thumbnails.local_max_mib = value; }
+                        }, cx);
+                    })),
+                }).collect();
+            let title = limit_name(selected);
+            let picker = self.settings_picker(53990 + offset, label, &title, options, page.clone(), cx);
+            limits.push(self.settings_content_row(label, if network { tr("thumbnail.limit.network_hint") } else { "" },
+                width, 172., picker, cx));
+        }
         div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(gap))
             .child(sources)
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(fit_label, "", width, 172., fit, cx))
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(persist_label, "", width, d.toggle_width, persist, cx))
+            .children(limits)
     }
 }

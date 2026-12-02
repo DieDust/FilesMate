@@ -2,7 +2,7 @@
 #[path = "system_icon_broker.rs"]
 mod broker;
 use broker::{Broker, Lookup};
-use fm_platform_windows::system_icons::{IconKey, extract_isolated_cancellable};
+use fm_platform_windows::system_icons::{IconKey, extract_isolated_cancellable, extract_resource_batch};
 use gpui::{prelude::*, *};
 use std::sync::{
     Arc, OnceLock,
@@ -26,14 +26,20 @@ fn install(cx: &mut App) {
     cx.set_global(Installed);
     let service = BROKER
         .get_or_init(|| {
-            Broker::new(Arc::new(|key,cancel| {
-                let pixels = extract_isolated_cancellable(key,cancel).ok()?;
-                // The helper protocol retains zero RGB in transparent pixels.
-                // Add sampling guard colors only to this local renderer frame.
-                let (width,height,bgra) = super::frame::prepare(&pixels.bgra,
-                    pixels.edge as usize,pixels.edge as usize,pixels.edge as usize)?;
-                let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
-                Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+            Broker::new(Arc::new(|keys, cancel| {
+                let pixels = if keys.len() == 1 {
+                    vec![extract_isolated_cancellable(&keys[0], cancel).ok()]
+                } else {
+                    extract_resource_batch(keys, cancel).ok()?
+                };
+                Some(pixels.into_iter().map(|pixels| {
+                    let pixels = pixels?;
+                    // Add sampling guard colors only to this local renderer frame.
+                    let edge = pixels.edge as usize;
+                    let (width, height, bgra) = super::frame::prepare(&pixels.bgra, edge, edge, edge)?;
+                    let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
+                    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+                }).collect())
             }))
         })
         .clone();
@@ -41,7 +47,10 @@ fn install(cx: &mut App) {
         let mut revision = 0;
         loop {
             revision = service.changed(revision).await;
-            if cx.update(refresh_windows).is_err() {
+            if cx.update(|cx| {
+                drop_retired(&service, cx);
+                refresh_windows(cx);
+            }).is_err() {
                 break;
             }
         }
@@ -59,7 +68,17 @@ pub(crate) fn enabled() -> bool {USE_SYSTEM.load(Ordering::Acquire)}
 pub(crate) fn available()->bool {BROKER.get().is_some_and(|b|b.available())}
 pub(crate) fn begin_shutdown(){if let Some(b)=BROKER.get(){b.begin_shutdown();}}
 pub(crate) fn resume_after_shutdown_cancel(){if let Some(b)=BROKER.get(){b.resume();}}
-pub(crate) fn release_idle_cache(){if let Some(b)=BROKER.get(){b.invalidate();}}
+fn drop_retired(broker: &Broker, cx: &mut App) {
+    for image in broker.take_retired() {
+        cx.drop_image(image, None);
+    }
+}
+pub(crate) fn release_idle_cache(cx: &mut App) {
+    if let Some(broker) = BROKER.get() {
+        broker.invalidate();
+        drop_retired(broker, cx);
+    }
+}
 pub(crate) fn stop(){if let Some(b)=BROKER.get(){b.stop();}}
 pub(crate) fn snapshot()->serde_json::Value {BROKER.get().map_or(serde_json::Value::Null,|b|b.snapshot())}
 /// Called after GPUI returns: native extraction/worker waits never block its event loop.
@@ -85,6 +104,21 @@ pub(crate) fn application_shortcut(entry: &fm_contracts::Entry, side: f32) -> Im
     let name = entry.name.clone();
     icon_source_with_fallback(side, move || super::file_icon(&name, false, side).into_any_element(),
         move |w| IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, w.scale_factor()))
+}
+
+pub(crate) fn entry_resource_key(entry: &fm_contracts::Entry, side: f32, scale: f32) -> Option<IconKey> {
+    let ext = super::resource_extension(entry)?;
+    let file = &entry.file;
+    let stamp = (entry.size, entry.modified_ms);
+    if ext.eq_ignore_ascii_case("lnk") {
+        IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, scale)
+    } else {
+        IconKey::for_executable(file.path.clone(), file.id, Some(stamp), side, scale)
+    }
+}
+
+pub(crate) fn prioritize_resources(keys: Vec<IconKey>) {
+    if let Some(broker) = BROKER.get() { broker.prioritize(keys); }
 }
 
 /// The quick list lays out all result rows. Defer native icon demand until the

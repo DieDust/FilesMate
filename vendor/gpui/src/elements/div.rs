@@ -2550,27 +2550,32 @@ impl Interactivity {
             }
 
             if let Some(drag) = cx.active_drag.take() {
-                let mut can_drop = true;
-                if let Some(can_drop_predicate) = &self.can_drop_predicate {
-                    can_drop = can_drop_predicate(drag.value.as_ref(), window, cx);
+                let drag_type = drag.value.as_ref().type_id();
+                // Evaluate drop admission only for a style that could be shown.
+                // Actual drops check the predicate again in the mouse-up listener.
+                let mut can_drop = None;
+                let mut allows_style = |window: &mut Window, cx: &mut App| {
+                    *can_drop.get_or_insert_with(|| self.can_drop_predicate.as_ref()
+                        .is_none_or(|predicate| predicate(drag.value.as_ref(), window, cx)))
+                };
+
+                for (state_type, group_drag_style) in &self.group_drag_over_styles {
+                    if *state_type == drag_type
+                        && let Some(group_hitbox_id) =
+                            GroupHitboxes::get(&group_drag_style.group, cx)
+                        && group_hitbox_id.is_hovered(window)
+                        && allows_style(window, cx)
+                    {
+                        style.refine(&group_drag_style.style);
+                    }
                 }
 
-                if can_drop {
-                    for (state_type, group_drag_style) in &self.group_drag_over_styles {
-                        if let Some(group_hitbox_id) =
-                            GroupHitboxes::get(&group_drag_style.group, cx)
-                            && *state_type == drag.value.as_ref().type_id()
-                            && group_hitbox_id.is_hovered(window)
-                        {
-                            style.refine(&group_drag_style.style);
-                        }
-                    }
-
-                    for (state_type, build_drag_over_style) in &self.drag_over_styles {
-                        if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window)
-                        {
-                            style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
-                        }
+                for (state_type, build_drag_over_style) in &self.drag_over_styles {
+                    if *state_type == drag_type
+                        && hitbox.is_hovered(window)
+                        && allows_style(window, cx)
+                    {
+                        style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
                     }
                 }
 

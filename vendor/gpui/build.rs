@@ -297,6 +297,7 @@ mod windows {
             "underline",
             "monochrome_sprite",
             "polychrome_sprite",
+            "frame_mask",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

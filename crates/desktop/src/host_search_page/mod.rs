@@ -423,7 +423,7 @@ impl Browser {
         tab.search_draft = Some(saved);
         self.restart_search_page_at(index, 0, cx);
     }
-    fn restart_search_page_at(&mut self, index: usize, offset: usize, cx: &mut Context<Self>) {
+    pub(super) fn restart_search_page_at(&mut self, index: usize, offset: usize, cx: &mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) {
             self.experimental_restart_search_page(index, offset, cx); return;

@@ -339,6 +339,39 @@ impl Browser {
             && tab.view.as_ref().is_some_and(|view| tab.cache.values().any(|row|
                 binding.accepts(&tab.session, view, tab.query_generation, row)))
     }
+    pub(crate) fn locate_quick_file(&mut self, file: LocatedFile, cx: &mut Context<Self>) {
+        if !self.quick_presentation.interactive() || self.quick_folder.path_request.is_some() { return; }
+        let token = next();
+        self.quick_folder.path_request = Some(token);
+        #[cfg(all(windows, feature = "lertaro-runtime"))]
+        if let Some(task) = crate::search_process::locate_file(file.clone(), cx) {
+            cx.spawn(async move |owner, cx| {
+                let result = task.await;
+                let _ = owner.update(cx, |s, cx| s.finish_quick_location(token, result, cx));
+            }).detach();
+            return;
+        }
+        let target = cx.background_executor().spawn(async move { fm_application::input_path::resolve_reveal(&file) });
+        cx.spawn(async move |owner, cx| {
+            let result = target.await;
+            let _ = owner.update(cx, |s, cx| {
+                if s.quick_folder.path_request != Some(token) { return; }
+                let result = result.and_then(|target| {
+                    app_lifecycle::open_captured_location(target, cx).then_some(())
+                        .ok_or_else(|| fm_settings::localization::tr("主窗口暂时不能打开路径").into())
+                });
+                s.finish_quick_location(token, result, cx);
+            });
+        }).detach();
+    }
+    fn finish_quick_location(&mut self, token: u64, result: Result<(), String>, cx: &mut Context<Self>) {
+        if self.quick_folder.path_request != Some(token) { return; }
+        self.quick_folder.cancel_path();
+        match result {
+            Ok(()) => self.quick_dismiss(false, cx),
+            Err(error) => self.search_panel.update(cx, |panel, cx| panel.path_error(error, cx)),
+        }
+    }
     pub(super) fn quick_open_typed_path(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_primary || !self.quick_presentation.interactive() || self.search_panel.read(cx).composing(cx) {
             return false;
@@ -459,6 +492,7 @@ impl Browser {
                     panel.set_active(false, cx);
                 });
                 s.cancel_search_only(cx);
+                app_lifecycle::schedule_memory_release(cx);
                 quick_hotkey::return_source(return_focus, cx);
                 cx.notify();
             });
@@ -691,10 +725,10 @@ impl Browser {
                     let bound = binding.clone();
                     std::rc::Rc::new(move |s, cx| {
                         if s.quick_bound(&bound) {
-                            if command == SystemCommand::Open {
-                                s.open_quick_result(id, bound.file.clone(), cx);
-                            } else {
-                                s.system_command(command, CommandOrigin::List, Some(id), cx);
+                            match command {
+                                SystemCommand::Open => s.open_quick_result(id, bound.file.clone(), cx),
+                                SystemCommand::Reveal => s.locate_captured_file(bound.file.clone(), cx),
+                                _ => s.system_command(command, CommandOrigin::List, Some(id), cx),
                             }
                         }
                     })
@@ -702,7 +736,7 @@ impl Browser {
                 let interaction_key = self.interaction_key(index);
                 let context_binding=binding.clone();
                 rows.push(search_ui::QuickRow {
-                    file_id:file.id,is_dir:row.entry.is_dir,excerpt:None,
+                    file: file.clone(), actor_index: index, is_dir:row.entry.is_dir,excerpt:None,
                     narrow:(available && selected && file.path.parent().is_some()
                         && fm_application::index_parent_scope_available())
                         .then(||{

@@ -43,7 +43,12 @@ impl Browser {
     /// Re-project active sessions after ranking/usage changes; never reorder a visible page alone.
     pub(super) fn sync_search_ranking(&mut self, prefs: &fm_settings::search_preferences::SearchPreferences, primary_changed: bool, cx: &mut Context<Self>) {
         let mut errors = Vec::new();
-        for tab in &mut self.tabs {
+        let mut reopen = Vec::new();
+        #[cfg(all(windows, feature = "lertaro-runtime"))]
+        let external = fm_application::lertaro_query::configured();
+        #[cfg(not(all(windows, feature = "lertaro-runtime")))]
+        let external = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let query = query_from_options(&tab.options);
             #[cfg(feature="experimental-compact-index")]
             if compact_owner::is_present(cx){
@@ -65,9 +70,20 @@ impl Browser {
                 if let Some(saved) = tab.search_draft.as_mut() { saved.sort = prefs.sort_value().unwrap_or_default(); }
             }
             if let Some(ticket) = tab.directory_ticket {
+                if external && tab.search_scope == SearchScope::Global {
+                    reopen.push(index);
+                    continue;
+                }
                 if let Err(error) = tab.send_directory_command(&self.directories.client,DirectoryCommand::Options {
                     ticket, query_generation: tab.query_generation, options: tab.options.clone(),
                 },cx) { errors.push(error); }
+            }
+        }
+        for index in reopen {
+            if self.tabs[index].kind == TabKind::Search {
+                self.restart_search_page_at(index, 0, cx);
+            } else {
+                self.reload(index, cx);
             }
         }
         if !errors.is_empty() { self.operation_error(errors.join("; "), cx); }

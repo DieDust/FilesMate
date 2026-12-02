@@ -14,7 +14,7 @@ struct WidthDrag {
     column: Option<Column>,
     origin: Rc<Cell<f32>>,
     width: f32,
-    widths: Vec<(Column,f32)>,
+    widths: Rc<[(Column, f32)]>,
     released: Rc<Cell<bool>>,
 }
 impl Render for WidthDrag {
@@ -84,7 +84,8 @@ pub(crate) fn view(
     view
 }
 fn has_resize_header(s: &Browser) -> bool {
-    s.tabs[s.active].geometry.kind == views::LayoutKind::Details
+    let active = &s.tabs[s.active];
+    active.kind == TabKind::Recycle || active.geometry.kind == views::LayoutKind::Details
         || matches!(s.tags.mode, crate::host_tags::Mode::Results(_))
 }
 fn current_scope(s:&Browser,cx:&App)->Option<super::pane_state::ResizeScope> {
@@ -259,23 +260,15 @@ pub(crate) fn reorder_header(
 
 pub(crate) fn column_header(
     s: &Browser,
-    column: Column,
-    width: f32,
+    (column, width): (Column, f32),
+    widths: Rc<[(Column, f32)]>,
     header: AnyElement,
+    reorder: bool,
     frame: &semantic::Frame,
     cx: &mut Context<Browser>,
 ) -> AnyElement {
-    column_header_inner(s, column, width, header, frame, cx, true)
-}
-pub(crate) fn resizable_column_header(s: &Browser, column: Column, width: f32, header: AnyElement,
-    frame: &semantic::Frame, cx: &mut Context<Browser>) -> AnyElement {
-    column_header_inner(s, column, width, header, frame, cx, false)
-}
-fn column_header_inner(s: &Browser, column: Column, width: f32, header: AnyElement,
-    frame: &semantic::Frame, cx: &mut Context<Browser>, reorder: bool) -> AnyElement {
     let session = s.tabs[s.active].session.id;
     let owner = cx.weak_entity();
-    let widths = s.view_columns(cx).cells;
     let keyboard_widths=widths.clone();
     let focus = s.semantic_focus(7_100_100 + column as u64, cx);
     let key_focus = focus.clone();
@@ -432,7 +425,7 @@ pub(crate) fn sidebar(
                         column: None,
                         origin,
                         width,
-                        widths:Vec::new(),
+                        widths:Default::default(),
                         released:Default::default(),
                     },
                     |drag, _, w, cx| {

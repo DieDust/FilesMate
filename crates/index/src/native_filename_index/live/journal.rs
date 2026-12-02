@@ -1,7 +1,7 @@
 //! Recover a normal directory snapshot by re-enumerating journal-touched parents.
 use super::{
     Batch, Job, LiveCheck, LiveJournalProgress, LiveJournalStage, Result, Scope, Shared, contains, key,
-    store, validate_path_shape,
+    Snapshot, store, validate_path_shape,
 };
 use crate::ntfs_backend::{Continuity, Cursor, continuity};
 use fm_platform_windows::ntfs::{IdBatch, IdChange, Journal, UnprivilegedJournal, Volume};
@@ -157,7 +157,11 @@ impl ReplayPosition {
         read: impl FnMut(i64) -> Result<IdBatch>,
         cancel: impl FnMut() -> Result<()>,
     ) -> Result<&BufferedChanges> {
-        if !valid(&self.checked, volume, observation) {
+        let covered = match &self.buffered {
+            Some(batch) => valid_buffered_interval(&self.checked, &batch.end, volume, observation),
+            None => valid(&self.checked, volume, observation),
+        };
+        if !covered {
             self.buffered = None;
             self.observed_parents.clear();
             return Err(JournalGap.into());
@@ -226,6 +230,7 @@ struct RequiredReplay {
     start: i64,
     end: i64,
     skipped: u64,
+    checkpoint_reader: Option<Snapshot>,
 }
 
 impl RequiredReplay {
@@ -255,8 +260,12 @@ impl RequiredReplay {
 }
 
 impl Recovery {
-    fn load_position(&mut self, scope: &Scope) -> Result<Option<&mut ReplayPosition>> {
-        let stored = store::load_journal_checkpoint(scope)?;
+    fn load_position(
+        &mut self,
+        scope: &Scope,
+        replay_reader: &mut Option<Snapshot>,
+    ) -> Result<Option<&mut ReplayPosition>> {
+        let stored = store::read_journal_checkpoint(scope, replay_reader)?;
         if stored.as_ref() != self.position.as_ref().map(|position| &position.durable) {
             self.position = stored.map(ReplayPosition::new);
         }
@@ -267,13 +276,25 @@ impl Recovery {
         self.next_check.is_some()
     }
 
-    pub(super) fn due(&self, now: Instant) -> bool {
-        self.next_check.is_some_and(|next| now >= next)
+    pub(super) fn periodic_due(&self, now: Instant, disk_busy: bool) -> bool {
+        self.next_check.is_some_and(|next| self.capacity_pressure || (!disk_busy && now >= next))
     }
 
     pub(super) fn pending(&self) -> bool { self.required.is_some() }
 
     pub(super) fn waiting_for_full(&self) -> bool { self.waiting_for_full }
+
+    pub(super) fn under_pressure(&self) -> bool {
+        self.capacity_pressure
+    }
+
+    fn schedule_replay(&mut self, caught_up: bool) {
+        let delay = if caught_up { INTERVAL } else { BACKLOG_YIELD };
+        self.next_check = Some(Instant::now() + delay);
+        if caught_up {
+            self.capacity_pressure = false;
+        }
+    }
 
     pub(super) fn save_position(&self, scope: &Scope) -> Result<()> {
         let Some(position) = &self.position else { return Ok(()) };
@@ -287,12 +308,13 @@ impl Recovery {
         Ok(())
     }
 
-    pub(super) fn pressure(&mut self, scope: &Scope, now: Instant) -> bool {
+    pub(super) fn refresh_pressure(&mut self, scope: &Scope, now: Instant) {
         if !self.has_checkpoint() && !self.pending() {
-            return false;
+            self.capacity_pressure = false;
+            return;
         }
         if self.next_capacity_check.is_some_and(|next| now < next) {
-            return self.capacity_pressure;
+            return;
         }
         self.next_capacity_check = Some(now + CAPACITY_CHECK_INTERVAL);
         self.capacity_pressure = (|| {
@@ -301,7 +323,6 @@ impl Recovery {
             let (journal, capacity) = reader.journal_with_capacity().ok()?;
             Some(near_retention_limit(saved, &reader.volume, &journal, capacity))
         })().unwrap_or(false);
-        self.capacity_pressure
     }
 
     pub(super) fn update(
@@ -310,7 +331,8 @@ impl Recovery {
         let mut batch = Some(batch);
         if self.has_checkpoint() {
             let replay = (|| {
-                let position = self.load_position(scope)?.ok_or(JournalGap)?;
+                let mut replay_reader = None;
+                let position = self.load_position(scope, &mut replay_reader)?.ok_or(JournalGap)?;
                 let mut reader = open(scope)?;
                 let observation = reader.journal()?;
                 replay_step(scope, &mut reader, position, &observation, shared, true, None, |mut repair, cursor, persist| {
@@ -320,8 +342,7 @@ impl Recovery {
             })();
             match replay {
                 Ok(replayed) => {
-                    let delay = if replayed.caught_up { INTERVAL } else { BACKLOG_YIELD };
-                    self.next_check = Some(Instant::now() + delay);
+                    self.schedule_replay(replayed.caught_up);
                     if let Some(skipped) = replayed.skipped { return Ok(skipped); }
                 }
                 Err(error) if batch.is_none() => return Err(error),
@@ -346,7 +367,17 @@ impl Recovery {
         self.waiting_for_full = false;
         self.next_check = None;
         let periodic = reconcile == Reconcile::Periodic;
+        if periodic
+            && let Some(position) = &mut self.position
+            && let Ok((mut reader, observation)) = observe(scope)
+            && let Ok(Some(caught_up)) =
+                defer_empty_periodic_replay(scope, &mut reader, position, &observation, shared)
+        {
+            self.schedule_replay(caught_up);
+            return if caught_up { Outcome::Idle } else { Outcome::Pending };
+        }
         let mut required = self.required.take();
+        let mut replay_reader = required.as_mut().and_then(|target| target.checkpoint_reader.take());
         if !periodic && required.is_some() {
             set_stage(shared, index, LiveJournalStage::ReadingJournal);
         }
@@ -354,7 +385,7 @@ impl Recovery {
             self.position = None;
             None
         } else {
-            match self.load_position(scope) {
+            match self.load_position(scope, &mut replay_reader) {
                 Ok(position) => position,
                 Err(error) => {
                     return Outcome::Complete(Err(error));
@@ -364,10 +395,7 @@ impl Recovery {
         if position.is_some() && !periodic && required.is_none() {
             mark_check(shared, index, LiveCheck::Incremental);
         }
-        let mut journal = match open(scope).and_then(|reader| {
-            let observation = reader.journal()?;
-            Ok((reader, observation))
-        }) {
+        let mut journal = match observe(scope) {
             Ok(journal) => Some(journal),
             Err(error) if position.is_some() && !journal_gap(error.as_ref()) => {
                 // Keep the existing cursor during temporary journal access failures.
@@ -379,6 +407,7 @@ impl Recovery {
         if let (Some(position), Some((reader, observation))) = (position, &mut journal) {
             let target = (!periodic).then(|| required.get_or_insert(RequiredReplay {
                 journal_id: observation.id, start: position.checked.next_usn, end: observation.next, skipped: 0,
+                checkpoint_reader: None,
             }));
             if let Some(target) = target.as_ref() {
                 target.report(shared, index, position.checked.next_usn);
@@ -395,7 +424,7 @@ impl Recovery {
             if !replay.as_ref().is_err_and(|error| journal_gap(error.as_ref())) {
                 return match replay {
                     Ok(replayed) if replayed.caught_up => {
-                        self.next_check = Some(Instant::now() + INTERVAL);
+                        self.schedule_replay(true);
                         if periodic { Outcome::Idle } else {
                             Outcome::Complete(Ok(replayed.skipped.unwrap_or(0)
                                 .saturating_add(target.map_or(0, |target| target.skipped))))
@@ -405,17 +434,18 @@ impl Recovery {
                         if let Some(target) = target {
                             target.skipped = target.skipped.saturating_add(replayed.skipped.unwrap_or(0));
                             set_stage(shared, index, LiveJournalStage::WaitingForBatch);
+                            target.checkpoint_reader = replay_reader;
                             self.required = required;
-                            Outcome::Pending
                         } else {
-                            self.next_check = Some(Instant::now() + BACKLOG_YIELD);
-                            Outcome::Idle
+                            self.schedule_replay(false);
                         }
+                        Outcome::Pending
                     }
                     Err(error) => Outcome::Complete(Err(error)),
                 };
             }
         }
+        drop(replay_reader);
         self.position = None;
         if periodic { return Outcome::Gap; }
         if !watcher_initialized { return Outcome::WaitForWatcher; }
@@ -465,6 +495,81 @@ pub(super) fn set_stage(shared: &Shared, index: usize, stage: LiveJournalStage) 
     });
 }
 
+fn observe(scope: &Scope) -> Result<(UnprivilegedJournal, Journal)> {
+    let reader = open(scope)?;
+    let observation = reader.journal()?;
+    Ok((reader, observation))
+}
+
+fn buffer_replay_changes(
+    reader: &mut UnprivilegedJournal,
+    position: &mut ReplayPosition,
+    observation: &Journal,
+    shared: &Shared,
+) -> Result<()> {
+    let journal_id = position.checked.journal_id;
+    position.next_changes(
+        &reader.volume.clone(),
+        observation,
+        |next| {
+            super::io_budget::read(fm_platform_windows::ntfs::BUFFER_BYTES);
+            match reader.changes(next, journal_id, CHANGE_MASK) {
+                Ok(batch) => Ok(batch),
+                Err(error) if journal_gap(&error) => Err(error.into()),
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!("Could not read the NTFS change journal at {next:#x}: {error}"),
+                )
+                .into()),
+            }
+        },
+        || shared.checkpoint(),
+    )?;
+    Ok(())
+}
+
+fn validate_replay_interval(
+    scope: &Scope,
+    reader: &UnprivilegedJournal,
+    saved: &Cursor,
+    buffered_end: &Cursor,
+) -> Result<(Journal, u64)> {
+    let (after, capacity) = reader.journal_with_capacity()?;
+    let mounted = fm_platform_windows::ntfs::volume(&scope.root.root)?;
+    if !valid_buffered_interval(saved, buffered_end, &mounted, &after)
+        || scope.inspect_root()? != reader.directory
+    {
+        return Err(JournalGap.into());
+    }
+    Ok((after, capacity))
+}
+
+fn defer_empty_periodic_replay(
+    scope: &Scope,
+    reader: &mut UnprivilegedJournal,
+    position: &mut ReplayPosition,
+    observation: &Journal,
+    shared: &Shared,
+) -> Result<Option<bool>> {
+    shared.checkpoint()?;
+    buffer_replay_changes(reader, position, observation, shared)?;
+    let batch = position.buffered.as_ref().expect("validated journal interval");
+    if batch.first != batch.records.len() {
+        return Ok(None);
+    }
+    let end = batch.end.clone();
+    let (after, capacity) = validate_replay_interval(scope, reader, &position.checked, &end)?;
+    let now = Instant::now();
+    if position.should_save(&end, &after, capacity, true, now) {
+        return Ok(None);
+    }
+    // This only advances the in-memory cursor. The regular path checks the
+    // saved cursor before publishing and reuses the buffered journal records.
+    let caught_up = end.next_usn >= observation.next;
+    position.record(end, None, now);
+    Ok(Some(caught_up))
+}
+
 fn replay_step(
     scope: &Scope,
     reader: &mut UnprivilegedJournal,
@@ -480,23 +585,7 @@ fn replay_step(
         set_stage(shared, index, LiveJournalStage::ReadingJournal);
     }
     let saved = position.checked.clone();
-    position.next_changes(
-        &reader.volume.clone(),
-        observation,
-        |next| {
-            super::io_budget::read(fm_platform_windows::ntfs::BUFFER_BYTES);
-            match reader.changes(next, saved.journal_id, CHANGE_MASK) {
-                Ok(batch) => Ok(batch),
-                Err(error) if journal_gap(&error) => Err(error.into()),
-                Err(error) => Err(io::Error::new(
-                    error.kind(),
-                    format!("Could not read the NTFS change journal at {next:#x}: {error}"),
-                )
-                .into()),
-            }
-        },
-        || shared.checkpoint(),
-    )?;
+    buffer_replay_changes(reader, position, observation, shared)?;
     if let Some(index) = progress {
         set_stage(shared, index, LiveJournalStage::ResolvingPaths);
     }
@@ -512,13 +601,7 @@ fn replay_step(
         },
         || shared.checkpoint(),
     )?;
-    let (after, capacity) = reader.journal_with_capacity()?;
-    let mounted = fm_platform_windows::ntfs::volume(&scope.root.root)?;
-    if !valid(&saved, &mounted, &after) || !valid(&replay.checkpoint, &mounted, &after)
-        || scope.inspect_root()? != reader.directory
-    {
-        return Err(JournalGap.into());
-    }
+    let (after, capacity) = validate_replay_interval(scope, reader, &saved, &batch.end)?;
     let caught_up = replay.checkpoint.next_usn >= observation.next;
     let now = Instant::now();
     let defer_cursor_only = periodic || !caught_up;
@@ -615,6 +698,15 @@ fn valid(cursor: &Cursor, volume: &Volume, journal: &Journal) -> bool {
         && journal.lowest_valid >= 0
         && journal.next >= journal.first.max(journal.lowest_valid)
         && continuity(cursor, volume, journal) == Continuity::Continue
+}
+
+fn valid_buffered_interval(start: &Cursor, end: &Cursor, volume: &Volume, journal: &Journal) -> bool {
+    // Successfully read pages cover the interval through end, even after NTFS
+    // trims its start. A new journal or a trim past the buffer loses coverage.
+    // A read starting at zero can silently begin at the current oldest record.
+    valid(end, volume, journal)
+        && start.next_usn >= journal.lowest_valid
+        && (start.next_usn != 0 || journal.first == 0)
 }
 
 fn read_interval(

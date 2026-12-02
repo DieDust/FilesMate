@@ -39,6 +39,8 @@ impl Drop for Fixture {
         // Keep all fixture directories/evidence. Restore only exact recycle receipts
         // created by these tests; never enumerate/empty the user's recycle bin.
         if let Some(c) = self.coordinator.take() {
+            let direct: Vec<_> = c.recovery.iter().filter_map(|entry| entry.direct.clone())
+                .filter(|receipt| receipt.source.path.starts_with(&self.root)).collect();
             let mut seen = BTreeSet::new();
             let saved: Vec<_> = c.undo.iter().chain(&c.redo).chain(&c.preserved)
                 .flat_map(|t| t.inverse.iter().chain(&t.completed)).filter_map(|a| match a {
@@ -54,15 +56,299 @@ impl Drop for Fixture {
                     mutations::restore_recycled(saved, &parent.join(format!("restored-receipt-{i}")), &Cancel::default()).unwrap();
                 }
             }
+            for (i, record) in direct.iter().enumerate() {
+                if let Ok(leases) = record.leases(true) {
+                    mutations::rename_leased(&leases.item, &self.root.join(format!("direct-receipt-{i}"))).unwrap();
+                    platform::direct_recycle::remove_info(&leases.info).unwrap();
+                }
+            }
         }
     }
 }
+
+#[test]
+#[ignore = "Requires an NTFS test host with a compatible current-user Windows Recycle Bin"]
+fn production_direct_recycle_undo_redo_restart_and_late_collision() {
+    let mut fixture = Fixture::new();
+    fixture.c().direct_recycle_test_enabled = true;
+    let parent = fixture.root.join("src");
+    let source = parent.join("目录");
+    fs::create_dir(&source).unwrap();
+    let child = source.join("copy.bin");
+    fs::write(&child, b"owned data").unwrap();
+    fs::write(source.join("copy.bin:details"), b"named stream").unwrap();
+    let object = platform::locate(&source).unwrap();
+    let request = fixture.request(FileCommand::Recycle, &[source.clone()], &parent);
+    let report = fixture.run(&request);
+    complete(&report);
+    let record = match fixture.c().undo.last().unwrap().inverse.as_slice() {
+        [Inverse::RestoreDirect { record, .. }] => record.clone(),
+        _ => panic!("expected a verified direct recycle receipt"),
+    };
+    let shell = fm_recycle_bin::WindowsProvider::new().unwrap();
+    assert!(shell.recognizes(&record.item, &source, record.deleted, &Cancel::default()).unwrap());
+    assert_eq!(report.items[0].destination.as_ref(), Some(&record.item));
+    assert!(report.items[0].undoable && report.items[0].source_removed);
+    let receipt_time = fixture.c().history_snapshot().recent[0].recorded_at_ms.unwrap();
+    let journal = fixture.c().journal_path.clone();
+    fixture.coordinator = None;
+    fixture.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &journal).unwrap());
+    fixture.c().direct_recycle_test_enabled = true;
+    assert_eq!(fixture.c().history_snapshot().recent[0].recorded_at_ms, Some(receipt_time));
+
+    let restore = fixture.request(FileCommand::Undo, &[], &fixture.root);
+    let displaced = fixture.c().run(&restore, &Cancel::default(), |progress| {
+        if matches!(progress.detail, Some(OperationProgressDetail::Steps { .. })) && !source.exists() {
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("late.txt"), b"unrelated occupant").unwrap();
+        }
+    }, |_| panic!("history restore must not request an overwrite"));
+    assert!(matches!(displaced.items.last().unwrap().state, ItemState::Failed(_)));
+    assert_eq!(fs::read(source.join("late.txt")).unwrap(), b"unrelated occupant");
+    assert!(record.verify().is_ok());
+    fs::remove_file(source.join("late.txt")).unwrap();
+    fs::remove_dir(&source).unwrap();
+
+    complete(&fixture.history(FileCommand::Undo));
+    assert_eq!(platform::locate(&source).unwrap().id, object.id);
+    assert_eq!(fs::read(source.join("copy.bin:details")).unwrap(), b"named stream");
+    assert!(!record.info.path.exists() && !record.item.path.exists());
+    fs::write(&child, b"changed after restoring").unwrap();
+    complete(&fixture.history(FileCommand::Redo));
+    complete(&fixture.history(FileCommand::Undo));
+    assert_eq!(fs::read(&child).unwrap(), b"changed after restoring");
+}
+
+#[test]
+#[ignore = "Requires an NTFS test host with a compatible current-user Windows Recycle Bin"]
+fn production_direct_recycle_interrupted_intent_recovers_both_exact_locations() {
+    let mut fixture = Fixture::new();
+    let source_path = fixture.root.join("src/crash-sample.bin");
+    fs::write(&source_path, b"only this owned file").unwrap();
+    let source = platform::locate(&source_path).unwrap();
+    let cancel = Cancel::default();
+    let candidate = platform::direct_recycle::Candidate::prepare(&source, &cancel).unwrap().unwrap();
+    let mut created = candidate.create_record().unwrap();
+    let record = created.receipt.clone();
+    let journal = fixture.c().journal_path.clone();
+    fixture.c().active_operation = Some(1);
+    fixture.c().reserve_direct(&record, false).unwrap();
+    created.retain();
+    mutations::rename_leased(&candidate.lease, &record.item.path).unwrap();
+    drop(created);
+    drop(candidate);
+    // Review the exact durable intent before the eventual coordinator commit.
+    let review = Coordinator::review_journal(&journal).unwrap();
+    assert_eq!(review.status, history::RecoveryStatus::OutcomeUnknown);
+    let snapshot = review.snapshot.unwrap();
+    assert!(snapshot.outcome_unknown && !snapshot.can_undo);
+    let observed = snapshot.shell_recovery.last().unwrap();
+    assert_eq!(observed.source, source);
+    assert_eq!(observed.resolved.as_ref(), Some(&record.item));
+    assert_eq!(fs::read(&record.item.path).unwrap(), b"only this owned file");
+    // Fixture::drop restores only the verified record it created.
+}
+
+#[test]
+#[ignore = "Requires an NTFS test host with a compatible current-user Windows Recycle Bin"]
+fn production_direct_recycle_reviews_old_intent_with_different_path_casing() {
+    let mut fixture = Fixture::new();
+    let original = fixture.root.join("src/isolated-download.fdownloading");
+    let bytes = b"owned partial download";
+    fs::write(&original, bytes).unwrap();
+    let source = platform::locate(&original).unwrap();
+    let cancel = Cancel::default();
+    let candidate = platform::direct_recycle::Candidate::prepare(&source, &cancel).unwrap().unwrap();
+    let mut created = candidate.create_record().unwrap();
+    let actual = created.receipt.clone();
+    let mut recorded = actual.clone();
+    recorded.item.path.set_extension("FDOWNLOADING");
+    recorded.info.path.set_extension("FDOWNLOADING");
+    assert_ne!(recorded.item.path, actual.item.path);
+
+    let coordinator = fixture.c();
+    let journal = coordinator.journal_path.clone();
+    coordinator.active_operation = Some(1);
+    let slot = coordinator.reserve_direct(&recorded, false).unwrap();
+    created.retain();
+    mutations::rename_leased(&candidate.lease, &actual.item.path).unwrap();
+    let _ = coordinator.freeze_recovery(slot, "direct recycle destination could not be verified");
+    drop(created);
+    drop(candidate);
+
+    let journal_before = fs::read(&journal).unwrap();
+    let review = Coordinator::review_journal(&journal);
+    assert_eq!(fs::read(&journal).unwrap(), journal_before);
+    assert!(!original.exists());
+    // Return only the owned fixture, even when the review rejects the older spelling.
+    let leases = actual.leases(true).unwrap();
+    mutations::rename_leased(&leases.item, &original).unwrap();
+    platform::direct_recycle::remove_info(&leases.info).unwrap();
+    drop(leases);
+
+    let review = review.unwrap();
+    assert_eq!(review.status, history::RecoveryStatus::OutcomeUnknown);
+    let snapshot = review.snapshot.unwrap();
+    assert!(!snapshot.can_undo && !snapshot.can_redo);
+    let observed = snapshot.shell_recovery.last().unwrap();
+    assert_eq!(observed.source, source);
+    assert_eq!(observed.resolved.as_ref(), Some(&recorded.item));
+    assert_eq!(platform::locate(&original).unwrap().id, source.id);
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+}
+
 fn complete(report: &FileReport) {
     assert!(!report.items.is_empty());
     assert!(report.items.iter().all(|i| matches!(i.state, ItemState::Complete)), "{report:?}");
 }
 fn digest(path: &Path) -> [u8; 32] {
     fingerprint(&mut File::open(path).unwrap(), &Cancel::default(), &mut Vec::new()).unwrap()
+}
+
+#[test]
+fn production_identity_move_preserves_edits_and_reopens_history() {
+    let mut fixture = Fixture::new();
+    let source = fixture.root.join("src/tree");
+    let target = fixture.root.join("dst");
+    let moved = target.join("tree");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("child.bin"), vec![1; 4 * 1024 * 1024]).unwrap();
+    fs::write(source.join("child.bin:details"), b"named stream").unwrap();
+    let id = platform::locate(&source).unwrap().id;
+    let mut request = fixture.request(FileCommand::Transfer(OperationKind::Move), &[source.clone()], &target);
+    request.captured.kind = OperationKind::Move;
+    complete(&fixture.run(&request));
+    assert!(!source.exists());
+    assert_eq!(platform::locate(&moved).unwrap().id, id);
+    assert!(matches!(
+        fixture.c().undo.last().unwrap().inverse.as_slice(),
+        [Inverse::MoveBackIdentity { .. }]
+    ));
+    fs::write(moved.join("child.bin"), b"saved in new folder").unwrap();
+    let mut probe = history_availability::ProbeCache::default();
+    let (checks, stats) = probe.check(fixture.c().history_probe());
+    assert_eq!(checks.transactions[0].state, history_availability::Availability::Available);
+    assert_eq!(stats.hashed_bytes, 0);
+
+    let journal = fixture.c().journal_path.clone();
+    fixture.coordinator = None;
+    fixture.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &journal).unwrap());
+    complete(&fixture.history(FileCommand::Undo));
+    assert_eq!(platform::locate(&source).unwrap().id, id);
+    assert_eq!(fs::read(source.join("child.bin")).unwrap(), b"saved in new folder");
+    assert_eq!(fs::read(source.join("child.bin:details")).unwrap(), b"named stream");
+    complete(&fixture.history(FileCommand::Redo));
+    assert_eq!(platform::locate(&moved).unwrap().id, id);
+}
+
+#[test]
+fn production_identity_move_leaves_late_destination_collision_intact() {
+    let mut fixture = Fixture::new();
+    let source = fixture.root.join("src/item.txt");
+    let target = fixture.root.join("dst");
+    let destination = target.join("item.txt");
+    fs::write(&source, b"source").unwrap();
+    let mut request = fixture.request(FileCommand::Transfer(OperationKind::Move), &[source.clone()], &target);
+    request.captured.kind = OperationKind::Move;
+    let report = fixture.c().run(
+        &request,
+        &Cancel::default(),
+        |progress| {
+            if matches!(progress.detail, Some(OperationProgressDetail::Destination { .. })) {
+                fs::write(&destination, b"concurrent item").unwrap();
+            }
+        },
+        |_| panic!("destination was initially empty"),
+    );
+    assert!(matches!(report.items[0].state, ItemState::Failed(_)), "{report:?}");
+    assert_eq!(fs::read(source).unwrap(), b"source");
+    assert_eq!(fs::read(destination).unwrap(), b"concurrent item");
+    assert!(!fixture.c().history_snapshot().can_undo);
+}
+
+#[test]
+fn production_pinned_copy_cancellation_releases_leases_and_removes_stage() {
+    let mut fixture = Fixture::new();
+    let source = fixture.root.join("src/item.bin");
+    let target = fixture.root.join("dst");
+    fs::write(&source, vec![7; 5 * 1024 * 1024]).unwrap();
+    let before = digest(&source);
+    let request = fixture.request(FileCommand::Transfer(OperationKind::Copy), &[source.clone()], &target);
+    let cancel = Cancel::default();
+    let report = fixture.c().run(
+        &request,
+        &cancel,
+        |progress| {
+            if let Some(OperationProgressDetail::CopyCheckpoint { completed, .. }) = progress.detail
+                && completed > 0
+            {
+                assert_eq!(
+                    fs::OpenOptions::new().write(true).open(&source).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+                cancel.cancel();
+            }
+        },
+        |_| panic!("destination was initially empty"),
+    );
+    assert!(matches!(report.items[0].state, ItemState::Cancelled), "{report:?}");
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+    assert_eq!(digest(&source), before);
+    fs::OpenOptions::new().write(true).open(&source).unwrap();
+    assert!(!fixture.c().history_snapshot().can_undo);
+}
+
+#[test]
+fn production_pinned_recycle_keeps_a_restartable_shell_receipt() {
+    let mut fixture = Fixture::new();
+    let parent = fixture.root.join("src");
+    let source = parent.join("item.bin");
+    fs::write(&source, vec![29; 5 * 1024 * 1024]).unwrap();
+    let located = platform::locate(&source).unwrap();
+    assert!(pinned_file::PinnedFile::for_recycle(&located).unwrap().is_some());
+    let before = digest(&source);
+    let request = fixture.request(FileCommand::Recycle, &[source.clone()], &parent);
+    let report = fixture.run(&request);
+    complete(&report);
+    assert!(!source.exists());
+    assert!(report.items[0].undoable);
+    assert_eq!(report.items[0].destination.as_ref().unwrap().id, located.id);
+    let journal = fixture.c().journal_path.clone();
+    fixture.coordinator = None;
+    fixture.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &journal).unwrap());
+    complete(&fixture.history(FileCommand::Undo));
+    assert_eq!(platform::locate(&source).unwrap().id, located.id);
+    assert_eq!(digest(&source), before);
+}
+
+#[test]
+fn production_directory_copy_rejects_changed_bytes_with_the_same_timestamp() {
+    let mut fixture = Fixture::new();
+    let source = fixture.root.join("src/tree");
+    let target = fixture.root.join("dst");
+    fs::create_dir(&source).unwrap();
+    for i in 0..96 {
+        fs::write(source.join(format!("{i}.bin")), [3; 4096]).unwrap();
+    }
+    let changed = source.join("1.bin");
+    let modified = fs::metadata(&changed).unwrap().modified().unwrap();
+    let request = fixture.request(FileCommand::Transfer(OperationKind::Copy), &[source], &target);
+    let report = fixture.c().run(
+        &request,
+        &Cancel::default(),
+        |progress| {
+            if matches!(progress.detail, Some(OperationProgressDetail::CopyPhaseEnded)) {
+                fs::write(&changed, [9; 4096]).unwrap();
+                fs::OpenOptions::new().write(true).open(&changed).unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+            }
+        },
+        |_| panic!("destination was initially empty"),
+    );
+    assert!(matches!(report.items[0].state, ItemState::Failed(_)), "{report:?}");
+    assert_eq!(modified, fs::metadata(&changed).unwrap().modified().unwrap());
+    assert_eq!(fs::read(&changed).unwrap(), [9; 4096]);
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
 }
 
 #[test]

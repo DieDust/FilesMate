@@ -78,8 +78,14 @@ pub(crate) fn worker(input: &[u8]) -> i32 {
     let request: Request = match serde_json::from_slice(input) { Ok(r) => r, Err(_) => return 2 };
     if request.schema != 3 || scaled_size(1, 1, request.edge).is_err() { return 2; }
     if request.thumbnail && request.edge > crate::DISPLAY_EDGE { return 2; }
-    let decoded = if request.thumbnail { crate::thumbnails::worker_pixels(&request.file, request.edge) }
-        else { native(&request.file, request.edge) };
+    let decoded = if request.thumbnail {
+        crate::thumbnails::worker_pixels(&request.file, request.edge)
+    } else if request.file.path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| crate::additional_images::supported(&ext.to_ascii_lowercase())) {
+        crate::additional_images::read(&request.file, request.edge)
+    } else {
+        native(&request.file, request.edge)
+    };
     let (pixels, error) = match decoded {
         Ok(pixels) => (Some(pixels), None),
         Err(error) => (None, Some(error.to_string().chars().take(512).collect::<String>())),

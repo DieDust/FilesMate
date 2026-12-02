@@ -38,6 +38,7 @@ pub struct State {
     history: history::History,
     pub sessions: fm_settings::SessionRepository,
     pub revision: u64,
+    last_sidebar_revision: Option<u64>,
     pub saved: u64,
     pub last_save_failure: Option<(u64,String)>,
     collection_writable: bool,
@@ -106,6 +107,7 @@ impl State {
             history: history::History::default(), prefs: loaded.snapshot.preferences,
             sessions,
             revision,
+            last_sidebar_revision: None,
             saved: if loaded.writable { revision } else { 0 },
             last_save_failure: None,
             collection_writable: loaded.writable,
@@ -324,18 +326,30 @@ impl State {
         cx.notify();
     }
     pub fn sidebar_writable(&self) -> bool { self.collection_writable }
+    pub(crate) fn sidebar_only_update_since(&self, previous_revision: u64) -> bool {
+        self.last_sidebar_revision == Some(self.revision) && previous_revision.checked_add(1) == Some(self.revision)
+    }
     pub fn replace_sidebar(&mut self, next:fm_settings::sidebar::Sidebar, cx:&mut Context<Self>)->Result<(),String> {
         if self.compact_closing {return Err("settings closing".into());}
         if self.compatibility_pending.is_some() { return Err("确认结果正在保存，请稍后再改设置".into()); }
         if !self.collection_writable { return Err(fm_settings::localization::tr("当前配置为只读，侧栏设置未修改").into()); }
         if self.prefs.sidebar == next { return Ok(()); }
-        let mut preferences=self.prefs.clone(); preferences.sidebar=next; preferences.validate()?;
+        next.validate()?;
         let revision=self.revision.checked_add(1).ok_or(fm_settings::localization::tr("设置版本已用尽"))?;
+        let mut preferences=self.prefs.clone();
+        preferences.sidebar=next.clone();
         let snapshot=Snapshot {schema:fm_settings::SCHEMA,revision,preferences};
-        self.tx.try_send(snapshot.clone()).map_err(|error|fm_settings::localization::format("侧栏设置未保存：{error}", &[("error", format!("{}", error))]))?;
-        self.record_edit(&snapshot.preferences);
-        self.prefs=snapshot.preferences; self.revision=revision; self.notice=fm_settings::localization::tr("正在保存侧栏设置").into();
-        crate::record(serde_json::json!({"event":"sidebar_settings_changed","revision":revision,"sidebar":self.prefs.sidebar}));
+        self.tx.try_send(snapshot).map_err(|error|fm_settings::localization::format("侧栏设置未保存：{error}", &[("error", format!("{}", error))]))?;
+        if let (Ok(before), Ok(after)) = (serde_json::to_value(&self.prefs.sidebar), serde_json::to_value(&next)) {
+            let after = serde_json::json!({"sidebar":after});
+            self.history.record(&serde_json::json!({"sidebar":before}), &after);
+            #[cfg(any(test, feature = "internal-diagnostics"))]
+            crate::record(serde_json::json!({"event":"sidebar_settings_changed","revision":revision,"sidebar":&after["sidebar"]}));
+        }
+        self.prefs.sidebar=next;
+        self.revision=revision;
+        self.last_sidebar_revision=Some(revision);
+        self.notice=fm_settings::localization::tr("正在保存侧栏设置").into();
         cx.notify(); Ok(())
     }
     pub fn replace_collection(&mut self,expected:u64,next:fm_settings::collection::Collection,cx:&mut Context<Self>)->Result<(),String> {

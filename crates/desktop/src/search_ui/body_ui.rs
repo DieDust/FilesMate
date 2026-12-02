@@ -330,13 +330,7 @@ impl ContentView {
                 return;
             }
             if cmd == SystemCommand::Reveal {
-                // Keep the search tab open. The ordinary file-location route selects the same child in its parent.
-                let Ok(target) = fm_application::input_path::resolve_normalized(&file.path) else {
-                    return;
-                };
-                if target.selected.as_ref() == Some(&file) {
-                    reveal_body_result(host, target, file.clone(), cx);
-                }
+                host.locate_captured_file(file.clone(), cx);
                 return;
             }
             let request = SystemRequest {
@@ -384,7 +378,7 @@ impl ContentView {
         let input=semantic::element(query.clone(),54102,54100,fm_platform_windows::accessibility::Role::TextInput,
             label,Some(semantic::Route::InputEntity(query.clone())),
             Some(query.read(cx).focus.clone()),frame)
-            .value(query.read(cx).buffer.text.clone()).description(description);
+            .value(query.read(cx).buffer.text.clone()).description(description).focus_outline(false);
         let edit=div().id("body-query-container").flex_1().min_w_0().h_full().flex().items_center().child(input)
             .capture_key_down(move|event:&KeyDownEvent,w,cx|{
                 if query.read(cx).buffer.marked.is_some()||event.keystroke.modifiers.modified(){return;}
@@ -408,130 +402,4 @@ fn query_label(indexed: bool, mode: Mode) -> &'static str {
         (true, _) => "搜索已索引磁盘的文件名或正文",
         (false, _) => "在所选目录中搜索文件名或正文",
     }
-}
-
-/// Locate a body hit through the normal directory actor. A user selection or a tab
-/// change cancels the pending action. No directory enumeration is performed here.
-fn reveal_body_result(
-    host: &mut Browser,
-    target: fm_application::input_path::Target,
-    file: fm_contracts::LocatedFile,
-    cx: &mut Context<Browser>,
-) {
-    use fm_contracts::LoadState;
-    let folder = target.directory;
-    // A search tab opens the verified parent in a directory tab.
-    host.navigate_input_target(
-        host.active,
-        fm_application::input_path::Target {
-            directory: folder.clone(),
-            selected: None,
-        },
-        cx,
-    );
-    let tab = &host.tabs[host.active];
-    if tab.kind != crate::TabKind::Directory || tab.session.directory != folder.path {
-        return;
-    }
-    let session = tab.session.id;
-    let intent = tab.source_intent.clone();
-    let now = std::time::Instant::now();
-    cx.spawn(async move |owner, cx| {
-        let mut cursor = 0usize;
-        let mut projection = None;
-        let mut selection = None;
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(25))
-                .await;
-            let waiting = owner.update(cx, |host, cx| {
-                let tab = &host.tabs[host.active];
-                if tab.session.id != session
-                    || tab.session.directory != folder.path
-                    || intent.is_cancelled()
-                {
-                    return false;
-                }
-                if now.elapsed() > Duration::from_secs(15) {
-                    host.operation_error("定位超时，请重新搜索并重试".into(), cx);
-                    return false;
-                }
-                let Some(ticket) = tab.directory_ticket else {
-                    return true;
-                };
-                if !host.directory_projection_current() {
-                    return true;
-                }
-                let Some(v) = tab.view.as_ref() else {
-                    return true;
-                };
-                if !matches!(
-                    v.state,
-                    LoadState::Complete | LoadState::Partial(_) | LoadState::Empty
-                ) || v.root_file.as_ref() != Some(&folder)
-                {
-                    return true;
-                }
-                if let Some(rx) = &selection {
-                    if let Some(index) = v
-                        .primary_index
-                        .filter(|_| v.primary.as_ref().is_some_and(|(_, e)| e.file == file))
-                    {
-                        host.reveal_view_source(index);
-                        cx.notify();
-                        return false;
-                    }
-                    let rx: &std::sync::mpsc::Receiver<
-                        Result<Option<(u64, fm_contracts::RowId)>, String>,
-                    > = rx;
-                    if let Ok(Err(error)) = rx.try_recv() {
-                        host.operation_error(error, cx);
-                        return false;
-                    }
-                    return true;
-                }
-                let identity = (ticket, v.revision);
-                if projection.is_some_and(|previous| previous != identity) {
-                    return false;
-                }
-                projection = Some(identity);
-                if let Some((_, row)) = tab
-                    .cache
-                    .iter()
-                    .find(|(_, row)| row.available && row.entry.file == file)
-                {
-                    let (reply, rx) = std::sync::mpsc::sync_channel(1);
-                    let command = crate::DirectoryCommand::SelectVisibleRow {
-                        ticket,
-                        query_generation: v.query_generation,
-                        row: row.id,
-                        expected: file.clone(),
-                        provisional_epoch: None,
-                        reply,
-                    };
-                    match host.send_directory_command(command, cx) {
-                        Ok(()) => selection = Some(rx),
-                        Err(e) => {
-                            host.operation_error(e, cx);
-                            return false;
-                        }
-                    }
-                    return true;
-                }
-                while cursor < v.rows && tab.cache.contains_key(&cursor) {
-                    cursor += 1;
-                }
-                if cursor >= v.rows || cursor >= 4096 {
-                    host.operation_error("当前文件夹视图中找不到该文件".into(), cx);
-                    return false;
-                }
-                host.request_range(cursor..cursor + 1, cx);
-                true
-            });
-            if !matches!(waiting, Ok(true)) {
-                break;
-            }
-        }
-    })
-    .detach();
 }

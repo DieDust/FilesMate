@@ -95,10 +95,10 @@ pub(crate) struct PopupGroups {
     pub text: super::pdf_text_controls::Parts,
 }
 pub(super) fn popup_toolbar(theme: &ThemeSnapshot, plan: popup_layout::Plan, groups: PopupGroups) -> Div {
-    use super::common_header::{tool_group, tool_row, tool_strip};
+    use super::common_header::{tool_row, tool_strip};
     use popup_layout::Arrangement;
 
-    let radii = crate::ui_style::PdfChromeRadii::new(theme);
+    let radii = crate::ui_style::CornerRadii::new(theme);
     let segments = crate::ui_style::ChoiceGroup::new(
         "pdf-page-text-segment", Some(if groups.text.showing_text { 141 } else { 151 }), theme,
     ).transparent_segments(radii.control);
@@ -106,16 +106,16 @@ pub(super) fn popup_toolbar(theme: &ThemeSnapshot, plan: popup_layout::Plan, gro
     let track = div().flex().items_center().gap(px(super::header_layout::TOOL_GAP))
         .child(segments.item(151, page)).child(segments.item(141, text));
     let reading = div().flex().items_center().flex_none().gap(px(plan.gap))
-        .child(groups.navigation).child(tool_group(theme).child(segments.finish(track)));
+        .child(groups.navigation).child(segments.finish(track));
     let font_size = crate::ui_style::Typography::BODY;
-    let pages = tool_group(theme).text_size(px(font_size))
-        .line_height(px((font_size * 1.5).ceil())).children(groups.pagination);
+    let pages = pagination(groups.pagination, plan.gap);
     let [minus, percent, plus] = groups.zoom;
-    let zoom = tool_group(theme).children(plan.zoom_steps.then_some(minus)).child(percent)
+    let zoom = atomic(plan.zoom_steps.then_some(minus), plan.gap).child(percent)
         .children(plan.zoom_steps.then_some(plus));
     let actions = [groups.text.toggle, groups.overflow];
     let row = || tool_row(theme).gap(px(plan.gap));
-    let strip = tool_strip(theme).border_b_1();
+    let strip = tool_strip(theme).bg(crate::ui_style::surface(theme, super::common_header::chrome_color(theme)))
+        .border_b_1();
     let strip = if plan.arrangement == Arrangement::Wrapped {
         strip.child(row().justify_between().child(reading).child(atomic(actions, plan.gap)))
             .child(row().justify_between().child(pages).child(zoom))

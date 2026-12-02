@@ -1,5 +1,5 @@
 //! Shared file actions for Home's recent items and the visit history.
-use crate::{Browser, CommandOrigin, SystemCommand, SystemRequest, SYSTEM_COMMAND_SCHEMA,
+use crate::{Browser,
     chrome_context::Menu, next, semantic, ui_catalog::Glyph, ui_style};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::{localization::tr, workspace_policy::home::RecentUsed};
@@ -38,11 +38,7 @@ impl Browser {
         }
         match action {
             FileAction::Reveal => {
-                let request = SystemRequest {
-                    schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Sidebar,
-                    session, command: SystemCommand::Reveal, files: vec![recent.file],
-                };
-                self.operations.update(cx, |hub, cx| hub.system(request, self.native_handle, cx));
+                self.locate_captured_file(recent.file, cx);
             }
             FileAction::Copy => {
                 let file = recent.file.clone();

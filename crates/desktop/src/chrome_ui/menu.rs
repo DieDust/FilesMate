@@ -100,6 +100,7 @@ pub struct MenuView {
     filter: Option<Entity<crate::input::Input>>,
     source_model: Option<Model>,
     filter_text: String,
+    context_filter: bool,
     filter_subscriptions: Vec<Subscription>,
     pointer_motion: [Option<Point<Pixels>>; 2],
     panel_regions: Vec<Rect>,
@@ -110,6 +111,32 @@ pub struct MenuView {
 #[derive(Default)]
 struct MenuTextWidths { font: String, fallbacks: Vec<String>, rev:u64, scale:u32, store:BTreeMap<u32,BTreeMap<String,f32>>, count:usize }
 impl EventEmitter<MenuEvent> for MenuView {}
+
+fn filtered_context(source: &Model, query: &str) -> Model {
+    if query.is_empty() { return source.clone(); }
+    fn matching(items: &[Item], query: &str, out: &mut Vec<Item>) {
+        for item in items {
+            if let Kind::Submenu(children) = &item.kind {
+                let label = item.label.to_lowercase();
+                if item.focusable() && query.split_whitespace().all(|part| label.contains(part)) {
+                    out.push(item.clone());
+                } else {
+                    matching(children, query, out);
+                }
+            } else if item.focusable() {
+                let label = item.label.to_lowercase();
+                if query.split_whitespace().all(|part| label.contains(part)) {
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    if let Some(quick) = &source.quick { matching(quick, query, &mut items); }
+    matching(&source.items, query, &mut items);
+    if items.is_empty() { items.push(Item::heading(fm_settings::localization::tr("commands.empty"))); }
+    Model::plain(items)
+}
 impl Focusable for MenuView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if let Some(id)=self.header_focus {
@@ -186,6 +213,7 @@ impl MenuView {
             filter: None,
             source_model: None,
             filter_text: String::new(),
+            context_filter: false,
             filter_subscriptions: Vec::new(),
             pointer_motion: [None, None],
             panel_regions: Vec::new(),
@@ -222,29 +250,38 @@ impl MenuView {
     /// Optional tab-picker query reuses the product's real IME-capable input.
     /// Filtering affects this immutable menu snapshot only, never directory data.
     pub fn enable_filter(&mut self, theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) {
+        self.enable_named_filter(theme, "搜索标签页", "没有匹配的标签页", cx);
+    }
+    pub(crate) fn enable_named_filter(&mut self, theme: Entity<ThemeSnapshot>, placeholder: &'static str,
+        empty: &'static str, cx: &mut Context<Self>) {
         self.root_layout = RootLayout::Commands;
         self.source_model = Some(self.model.clone());
         let input = cx.new(|cx| {
-            let mut input = crate::input::Input::new("搜索标签页", theme, cx);
+            let mut input = crate::input::Input::new(placeholder, theme, cx);
             input.role = crate::input::InputRole::MenuFilter;
             input
         });
         self.filter_subscriptions.clear();
         self.filter_subscriptions
-            .push(cx.observe(&input, |s, input, cx| {
+            .push(cx.observe(&input, move |s, input, cx| {
                 let text = input.read(cx).buffer.text.trim().to_lowercase();
                 if text == s.filter_text {
                     return;
                 }
                 s.filter_text = text;
                 if let Some(source) = &s.source_model {
-                    s.model = source.clone();
-                    if !s.filter_text.is_empty() {
+                    if s.context_filter {
+                        s.model = filtered_context(source, &s.filter_text);
+                    } else {
+                        s.model = source.clone();
+                    }
+                    if !s.context_filter && !s.filter_text.is_empty() {
                         s.model.items.retain(|item| {
-                            item.focusable() && item.label.to_lowercase().contains(&s.filter_text)
+                            let label = item.label.to_lowercase();
+                            item.focusable() && s.filter_text.split_whitespace().all(|token| label.contains(token))
                         });
                         if s.model.items.is_empty() {
-                            s.model.items.push(Item::heading(fm_settings::localization::tr("没有匹配的标签页")));
+                            s.model.items.push(Item::heading(fm_settings::localization::tr(empty)));
                         }
                     }
                     s.navigation.reset(&s.model);
@@ -260,6 +297,15 @@ impl MenuView {
             },
         ));
         self.filter = Some(input);
+    }
+    pub(crate) fn enable_context_filter(&mut self, theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) {
+        if self.filter.is_none() {
+            self.context_filter = true;
+            self.enable_named_filter(theme, "commands.search", "commands.empty", cx);
+            self.navigation.reset(&self.model);
+            self.rows.borrow_mut().clear();
+            cx.notify();
+        }
     }
     pub fn replace(
         &mut self,
@@ -277,6 +323,7 @@ impl MenuView {
         self.filter = None;
         self.source_model = None;
         self.filter_text.clear();
+        self.context_filter = false;
         self.filter_subscriptions.clear();
         self.panel_tools.clear();self.secondary.clear();self.secondary_source=None;
         self.header_focus=None;self.search_focus=None;
@@ -319,6 +366,11 @@ impl MenuView {
     /// Keep keyboard identity and scroll handles, but do not append late extensions
     /// after Properties or retain removed/filtered commands as grey duplicates.
     pub fn replace_context_commands(&mut self, model:Model, icons:BTreeMap<u64,Icon>, cx:&mut Context<Self>) {
+        let model = if self.context_filter {
+            let filtered = filtered_context(&model, &self.filter_text);
+            self.source_model = Some(model);
+            filtered
+        } else { model };
         if self.model.items != model.items || self.model.quick != model.quick {
             self.navigation = refresh::retain_navigation(&self.model, &model, &self.navigation);
             self.model = model;

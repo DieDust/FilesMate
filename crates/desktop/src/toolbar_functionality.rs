@@ -1,9 +1,7 @@
 //! Measured overflow uses the same commands, enabled state and shared settings as the main row.
 use crate::*;
-use fm_settings::{
-    ToolbarAction,
-    toolbar_layout::{ITEM_KEYS, Item},
-};
+use crate::chrome_ui::toolbar_plan::{RECYCLE_ACTIONS, overflow_key, toolbar_item};
+use fm_settings::{ToolbarAction, toolbar_layout::Item};
 #[path="toolbar_editor.rs"]
 mod editor;
 pub(crate) use editor::{EditorBounds, EditorDrag};
@@ -11,20 +9,24 @@ pub(crate) use editor::{EditorBounds, EditorDrag};
 fn toolbar_popup_anchor(key: &str, bounds: Bounds<Pixels>) -> Point<Pixels> {
     match key {
         "toolbar-new-folder" => point(bounds.left(), bounds.bottom() + px(4.)),
-        "filter-menu" | "folder-size-menu" => bounds.bottom_left(),
+        "filter-menu" | "folder-size-menu" | "recycle-empty" => bounds.bottom_left(),
         _ => bounds.bottom_right(),
     }
 }
 
 impl Browser {
     pub(super) fn toolbar_item_command(&mut self, key: &'static str, overflow: bool, cx: &mut Context<Self>) {
-        if self.is_primary && overflow && matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace") {
+        if self.is_primary && overflow && matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace"|"recycle-empty") {
             // The original trigger may be hidden after reflow. Anchor its native
             // popup to the currently visible fixed More slot instead.
             if let Some(bounds)=self.approved_chrome.trigger_bounds.get("menu").copied() {
                 self.approved_chrome.trigger_bounds.insert(key,bounds);
                 self.approved_chrome.anchors.insert(key, toolbar_popup_anchor(key, bounds));
             }
+        }
+        if RECYCLE_ACTIONS.contains(&key) {
+            self.recycle_toolbar_command(key, cx);
+            return;
         }
         if key=="folder-size-menu" {
             if self.chrome_action_enabled(key,cx){
@@ -89,11 +91,7 @@ impl Browser {
         cx.notify();
     }
     pub(super) fn effective_toolbar_item(&self,key:&str,cx:&App)->Item {
-        let toolbar=self.preview_toolbar(cx);
-        let mut item=toolbar.item(key);
-        if self.is_primary && fm_settings::toolbar_layout::default_show_text(key)
-            && !toolbar.items.iter().any(|saved|saved.key==key) {item.show_text=true;}
-        item
+        toolbar_item(&self.preview_toolbar(cx), key, self.is_primary)
     }
     fn configured_toolbar_button(
         &self,
@@ -116,7 +114,7 @@ impl Browser {
                 .on_drop(cx.listener(|s,paths:&ExternalPaths,_,cx|{s.collection_drop_external(paths,cx);cx.stop_propagation();}))
                 .into_any_element();
         }
-        if (!self.is_primary && key!="view-menu") || !matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace"|"menu") {
+        if (!self.is_primary && key!="view-menu") || !matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace"|"menu"|"recycle-empty") {
             return button;
         }
         let weak = cx.entity().downgrade();
@@ -171,15 +169,18 @@ impl Browser {
             toolbar.items.retain(|item|item.key != "search-window");
             toolbar.items.push(search);
         }
+        let recycle = self.tabs[self.active].kind == TabKind::Recycle;
         let (keys, plan, more_visible, toolbar) = crate::chrome_ui::toolbar_plan::measured_plan(
-            toolbar, width, &t, window, self.is_primary, self.alphabet_eligible(cx));
+            toolbar, width, &t, window, self.is_primary, self.alphabet_eligible(cx),
+            recycle);
         *self.functionality.toolbar.borrow_mut() = plan.clone();
         let mut left = Vec::new();
         let mut right = Vec::new();
         for key in plan.primary.iter().filter_map(|key|keys.iter().copied().find(|candidate|candidate==key)) {
             let button = if key == crate::alphabet_rail::TOOLBAR_KEY { self.render_alphabet_toolbar_button(cx) }
                 else { self.configured_toolbar_button(key,false,cx) };
-            if toolbar.group_for(key)==Some(1){right.push(button);}else{left.push(button);}
+            let right_group = if recycle { !RECYCLE_ACTIONS.contains(&key) } else { toolbar.group_for(key) == Some(1) };
+            if right_group { right.push(button); } else { left.push(button); }
         }
         let more=more_visible.then(||self.configured_toolbar_button("menu",false,cx));
         crate::chrome_ui::toolbar_with_overflow(left, right, more, &t).id("configurable-toolbar")
@@ -203,7 +204,7 @@ impl Browser {
             .children(
                 plan.overflow
                     .iter()
-                    .filter_map(|key| ITEM_KEYS.into_iter().find(|candidate| candidate == key))
+                    .filter_map(|key| overflow_key(key))
                     .filter(|key| toolbar.item(key).visible)
                     .map(|key| self.configured_toolbar_button(key, true, cx)),
             )

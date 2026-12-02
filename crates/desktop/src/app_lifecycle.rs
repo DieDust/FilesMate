@@ -4,6 +4,8 @@ use crate::*;
 mod activation_target;
 #[path="launcher_close_policy.rs"]
 mod launcher_close_policy;
+#[path = "background_memory.rs"]
+mod background_memory;
 use fm_platform_windows::tray::{self, Status, Tray};
 use launcher_close_policy::LastWindowClosed;
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}};
@@ -18,6 +20,7 @@ struct Coordinator {
     windows: BTreeMap<isize, AnyWindowHandle>,
     registered_window: bool,
     hidden: BTreeSet<isize>,
+    memory_release_at: Option<Instant>,
     last: Option<isize>,
     exit_started: Option<Instant>,
     observed: Option<(bool, u32, u32)>,
@@ -57,7 +60,7 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
     cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(), hidden: BTreeSet::new(),
-        registered_window: false, last: None, exit_started: None, observed: None,
+        registered_window: false, last: None, exit_started: None, observed: None, memory_release_at: None,
         #[cfg(feature="experimental-compact-index")] compact_failure_reported:false });
     cx.spawn(async move |cx| loop {
         Timer::after(Duration::from_millis(100)).await;
@@ -99,6 +102,7 @@ pub(super) fn background_on_close(window: &mut Window, cx: &mut App) -> bool {
     let Some(hwnd)=hwnd else { return false; };
     if !tray::hide_owned_window(hwnd) { return false; }
     let c=cx.global_mut::<Coordinator>();c.hidden.insert(hwnd);c.last=Some(hwnd);
+    schedule_memory_release(cx);
     record(serde_json::json!({"event":"window_hidden_to_tray","hwnd":hwnd,"reason":"background_preference"}));
     lifecycle::refresh_runtime();
     true
@@ -280,6 +284,7 @@ fn poll(cx: &mut App) {
     }
     else if restore_request&&!exiting() {restore_or_reopen(cx);}
     if launcher_only() && !exiting() { quick_hotkey::release_hidden_window(cx); }
+    background_memory::poll(cx);
     crate::updates::tick(cx);
     if exiting() {progress_exit(cx);}
 }
@@ -305,11 +310,26 @@ pub(super) fn open_companion_path(path: &std::path::Path, cx: &mut App) -> bool 
     }
 }
 
+pub(super) fn open_captured_location(target: fm_application::input_path::Target, cx: &mut App) -> bool {
+    use fm_settings::single_instance::activation_reply::Reply;
+    if exiting() || cx.try_global::<Coordinator>().is_none() { return false; }
+    let (received, window) = open_folder_target(target, cx);
+    received == Reply::Accepted && match window {
+        Some(handle) => restore_exact(handle, cx),
+        None => restore_or_reopen(cx),
+    }
+}
+
 fn open_folder(path:&std::path::Path,cx:&mut App)->(fm_settings::single_instance::activation_reply::Reply,Option<AnyWindowHandle>) {
     use fm_settings::single_instance::activation_reply::Reply;
     let file=match fm_application::input_path::resolve_normalized(path){Ok(file)=>file,Err(error)=>{
         record(serde_json::json!({"event":"folder_open_refused","error":error}));return (Reply::DirectoryRejected,None);
     }};
+    open_folder_target(file, cx)
+}
+
+fn open_folder_target(file: fm_application::input_path::Target, cx: &mut App) -> (fm_settings::single_instance::activation_reply::Reply, Option<AnyWindowHandle>) {
+    use fm_settings::single_instance::activation_reply::Reply;
     let live=cx.windows();
     let primary=cx.try_global::<PrimaryWindow>().map(|p|p.0).filter(|h|live.iter().any(|w|w.downcast::<Browser>()==Some(*h)));
     if activation_target::primary_preferred(primary.is_some()) {
@@ -461,6 +481,7 @@ fn finish(cx: &mut App) {
 }
 pub(super) fn after_window_closed(cx: &mut App) {
     cull(cx);
+    schedule_memory_release(cx);
     let live = cx.windows();
     if cx.try_global::<PrimaryWindow>().is_some_and(|p| !live.contains(&p.0.into())) {
         cx.remove_global::<PrimaryWindow>();
@@ -475,12 +496,20 @@ pub(super) fn after_window_closed(cx: &mut App) {
                 record(serde_json::json!({"event":"launcher_residency_entered"}));
                 lifecycle::refresh_runtime();
             }
-            if live.is_empty() {
-                ui_icons::system::release_idle_cache();
-            }
         }
         LastWindowClosed::Exit => request_exit(cx),
     }
+}
+
+pub(crate) fn schedule_memory_release(cx: &mut App) {
+    if !exiting() && cx.has_global::<Coordinator>() {
+        cx.global_mut::<Coordinator>().memory_release_at = Some(Instant::now() + background_memory::GRACE);
+    }
+}
+
+pub(crate) fn window_in_tray(hwnd: isize, cx: &App) -> bool {
+    cx.try_global::<Coordinator>().is_some_and(|state| state.hidden.contains(&hwnd))
+        && !tray::visible_owned_window(hwnd)
 }
 
 impl Browser {

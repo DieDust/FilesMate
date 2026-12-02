@@ -1,5 +1,7 @@
 //! The existing Shell mover owns mutation; keep every observed recovery location.
 use super::*;
+use super::pinned_file::PinnedFile;
+use super::tree_manifest::Reader;
 
 pub(super) struct Retired {
     pub saved: Saved,
@@ -10,9 +12,19 @@ fn missing(path: &Path) -> bool {
 }
 impl Coordinator {
     pub(super) fn saved(&mut self, file: &LocatedFile, stamp: Vec<Stamp>, cancel: &Cancel) -> io::Result<Retired> {
+        self.saved_with_proof(file, stamp, None, Reader::default(), cancel)
+    }
+
+    pub(super) fn saved_with_proof(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
+        pinned: Option<&PinnedFile>, reader: Reader, cancel: &Cancel) -> io::Result<Retired> {
         let parent = platform::locate(file.path.parent().ok_or_else(|| error("source parent missing"))?)?;
         let _parent = self.target(&parent)?;
-        if !same_tree(&stamp, &manifest(file, cancel)?, true) {
+        check(cancel)?;
+        let unchanged = match pinned {
+            Some(pinned) => { platform::verify(file)?; pinned.unchanged()? }
+            None => same_tree(&stamp, &reader.read(file, cancel, None, true)?, true),
+        };
+        if !unchanged {
             return Err(error("object changed immediately before recycling; no mutation performed"));
         }
         self.log_recycle_before(file, &stamp)?;
@@ -41,7 +53,18 @@ impl Coordinator {
             Ok(shell) => shell,
             Err(e) => return Err(self.freeze_recovery(slot, e)),
         };
-        let recycled_stamp = match manifest(&shell.file, &Cancel::default()) {
+        let relocated = if let Some(pinned) = pinned {
+            // Shell returned the same, still-leased NTFS object. Retain the
+            // original content proof at its observed location.
+            match pinned.unchanged() {
+                Ok(true) => Ok(relocate_manifest(&stamp, &shell.file)),
+                Ok(false) => Err(error("recycled content proof changed")),
+                Err(error) => Err(error),
+            }
+        } else {
+            reader.read(&shell.file, &Cancel::default(), None, true)
+        };
+        let recycled_stamp = match relocated {
             Ok(tree) => tree,
             Err(error) => return Err(self.freeze_recovery(slot, error)),
         };
@@ -109,7 +132,8 @@ impl Coordinator {
 pub(super) fn known_retirement(actions:&[Inverse],source:&LocatedFile)->bool {
     missing(&source.path) && actions.iter().any(|action|match action {
         Inverse::Restore(saved)=>saved.original==source.path && saved.shell.file.id==source.id,
-        Inverse::MoveBack{file,original,..}=>original==&source.path && file.id==source.id,
+        Inverse::RestoreDirect { record, .. } => &record.source == source,
+        Inverse::MoveBack{file,original,..}|Inverse::MoveBackIdentity{file,original,..}=>original==&source.path && file.id==source.id,
         _=>false,
     })
 }

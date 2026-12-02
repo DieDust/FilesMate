@@ -8,6 +8,7 @@ pub enum Surface {
     Quick,
 }
 pub const CONTROLS_SEMANTIC_ROOT: u64 = 54100;
+pub(super) const QUICK_APP_SLOTS: usize = 3;
 /// Page controls live in the always-painted header. Its empty body may have no bounds.
 pub fn structured_body_semantic_root(surface: Surface) -> u64 {
     if surface == Surface::Page { 55240 } else { CONTROLS_SEMANTIC_ROOT }
@@ -302,9 +303,9 @@ pub fn native_id(key: &str, category_index: Option<usize>) -> Option<u64> {
         ("calendar-day-", 54220, 42),
         ("search-history-", 54600, 50),
         ("search-suggestion-", 54700, 12),
-        ("quick-app-label-", 54720, 3),
-        ("quick-reveal-app-", 54724, 3),
-        ("quick-copy-path-app-", 54728, 3),
+        ("quick-app-label-", 54720, QUICK_APP_SLOTS),
+        ("quick-reveal-app-", 54724, QUICK_APP_SLOTS),
+        ("quick-copy-path-app-", 54728, QUICK_APP_SLOTS),
         ("search-size-preset-", 54330, 5),
         ("search-date-preset-", 54340, 6),
         ("search-format-", 54350, 8),
@@ -438,9 +439,9 @@ mod tests {
         for (prefix, limit) in [
             ("search-history-", 50),
             ("search-suggestion-", 12),
-            ("quick-app-label-", 3),
-            ("quick-reveal-app-", 3),
-        ("quick-copy-path-app-", 3),
+            ("quick-app-label-", QUICK_APP_SLOTS),
+            ("quick-reveal-app-", QUICK_APP_SLOTS),
+            ("quick-copy-path-app-", QUICK_APP_SLOTS),
             ("search-size-preset-", 5),
             ("search-date-preset-", 6),
             ("search-format-", 8),

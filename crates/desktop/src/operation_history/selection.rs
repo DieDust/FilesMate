@@ -48,7 +48,7 @@ impl Selection{
 }
 #[cfg(test)]mod tests{
     use super::*;use fm_contracts::{FileCommand,FileReport,ItemReceipt,ItemState,OperationKind};
-    fn entry(id:u64)->HistoryEntry{HistoryEntry{direction:None,relocations:vec![],report:FileReport{operation:id,command:FileCommand::Transfer(OperationKind::Copy),items:vec![ItemReceipt{item:0,source:None,destination:None,state:ItemState::Complete,source_removed:false,undoable:true}],undo_depth:1,changed:vec![]}}}
+    fn entry(id:u64)->HistoryEntry{HistoryEntry{direction:None,relocations:vec![],recorded_at_ms:None,report:FileReport{operation:id,command:FileCommand::Transfer(OperationKind::Copy),items:vec![ItemReceipt{item:0,source:None,destination:None,state:ItemState::Complete,source_removed:false,undoable:true}],undo_depth:1,changed:vec![]}}}
     #[test]fn repeated_toggle_and_refresh_preserve_collapsed_state(){let rows=vec![entry(1)];let mut s=Selection::default();s.reconcile(&rows);assert_eq!(s.key,None);assert!(s.toggle(&rows,(1,0)));assert!(s.toggle(&rows,(1,0)));s.reconcile(&rows);assert_eq!(s.key,None);}
     #[test]fn reorder_does_not_rebind_details(){let a=entry(1);let b=entry(2);let mut s=Selection::default();s.toggle(&[a.clone(),b.clone()],(1,0));let rev=s.revision;s.reconcile(&[b,a]);assert_eq!(s.key,Some((1,0)));assert_eq!(s.revision,rev);}
     #[test]fn changed_payload_or_removed_receipt_closes(){let a=entry(1);let mut s=Selection::default();s.toggle(&[a.clone()],(1,0));let mut replacement=a.clone();replacement.report.items[0].state=ItemState::Failed("real reason".into());s.reconcile(&[replacement]);assert_eq!(s.key,None);s.toggle(&[a],(1,0));s.reconcile(&[]);assert_eq!(s.key,None);}

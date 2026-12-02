@@ -3,9 +3,10 @@
 use fm_contracts::{Cancel, LocatedFile};
 use fm_platform_windows::program_catalog::{self, Candidate, MergePolicy, Report, Source};
 use fm_query::{ranking::literal_query, suggestions::SavedSearch};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     collections::BTreeSet,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, TryRecvError}},
     time::{Duration, Instant},
 };
 
@@ -26,7 +27,8 @@ impl PreparedCatalog {
         for entry in report.entries.iter().take(MAX_PINYIN_KEYS) {
             if cancel.is_cancelled() { return None; }
             pronunciations.push(if entry.source.registered() && !entry.entry.is_dir
-                && !entry.entry.is_link && entry.launch.as_ref().is_some_and(|x| x.merge_policy == MergePolicy::Verified) {
+                && !entry.entry.is_link && (is_start_shortcut(entry) && entry.launch.is_some()
+                    || entry.launch.as_ref().is_some_and(|x| x.merge_policy == MergePolicy::Verified)) {
                 pinyin::Keys::for_label(display_name(&entry.entry.name))
             } else { None });
         }
@@ -62,7 +64,7 @@ fn is_start_shortcut(candidate: &Candidate) -> bool {
 fn activatable_shortcut(candidate: &Candidate) -> bool {
     is_start_shortcut(candidate)
         && !uninstall_label(display_name(&candidate.entry.name))
-        && candidate.launch.as_ref().is_some_and(|launch| launch.merge_policy==MergePolicy::Verified)
+        && candidate.launch.is_some()
 }
 
 fn exact_shortcut_version(expected: &Candidate, observed: &Candidate) -> bool {
@@ -80,9 +82,16 @@ pub(super) fn revalidate_open(candidate: &Candidate, cancel: &Cancel) -> Result<
     if !activatable_shortcut(candidate) || cancel.is_cancelled() {
         return Err("无法验证此应用快捷方式".into());
     }
-    let report=program_catalog::discover_launcher(cancel);
-    if cancel.is_cancelled() || !report.entries.iter().any(|observed|
-        exact_shortcut_version(candidate,observed)) {
+    // The background executor may reuse an MTA thread. ShellLink inspection
+    // needs a fresh STA, just like the catalog's discovery thread.
+    let observed = std::thread::scope(|scope| {
+        std::thread::Builder::new().name("filesmate-launcher-shortcut".into())
+            .spawn_scoped(scope, || program_catalog::recheck_start_menu_entry(
+                &candidate.entry.file.path, candidate.source, cancel))
+            .map_err(|error| error.to_string())?.join()
+            .map_err(|_| "Application shortcut verification stopped".to_owned())?
+    });
+    if cancel.is_cancelled() || !observed.is_ok_and(|observed| exact_shortcut_version(candidate, &observed)) {
         return Err("应用快捷方式已变化或无法重新验证，请刷新搜索结果后重试".into());
     }
     // Preserve the original shortcut, including its verified arguments and working directory.
@@ -93,6 +102,33 @@ pub(super) fn revalidate_open(candidate: &Candidate, cancel: &Cancel) -> Result<
 pub(super) struct AppRow {
     pub label: String,
     pub candidate: Candidate,
+    relevance: AppMatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AppMatch {
+    Exact,
+    Prefix,
+    PinyinExact,
+    PinyinPrefix,
+    Contains,
+    Alias(u8),
+}
+
+impl AppRow {
+    pub fn mirrors(&self, file: &LocatedFile) -> bool {
+        let entry = &self.candidate.entry.file;
+        entry.id == file.id && fm_contracts::path_key(&entry.path) == fm_contracts::path_key(&file.path)
+    }
+
+    pub fn precedes_file(&self, name_tier: u8) -> bool {
+        match self.relevance {
+            AppMatch::Exact => true,
+            AppMatch::Prefix => name_tier > 0,
+            AppMatch::Contains | AppMatch::PinyinExact | AppMatch::PinyinPrefix
+            | AppMatch::Alias(_) => name_tier > 2,
+        }
+    }
 }
 #[derive(Debug)]
 pub(super) struct AppSection {
@@ -159,11 +195,27 @@ impl AppSection {
 }
 #[derive(Default)]
 pub(super) struct Worker {
-    job: Option<(Receiver<PreparedCatalog>, Cancel)>,
+    job: Option<(Receiver<(PreparedCatalog, Option<RecommendedWatcher>)>, Cancel)>,
     snapshot: Option<(Instant, u64, PreparedCatalog)>,
     attempted: Option<Instant>,
+    start_watcher: Option<RecommendedWatcher>,
+    start_changed: Arc<AtomicBool>,
     epoch: u64,
 }
+
+fn watch_start_menu(changed: Arc<AtomicBool>) -> Option<RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if !event.is_ok_and(|event| matches!(event.kind, EventKind::Access(_))) {
+            changed.store(true, Ordering::Release);
+        }
+    }).ok()?;
+    let mut watching = false;
+    for path in program_catalog::launcher_start_menu_paths() {
+        watching |= watcher.watch(&path, RecursiveMode::Recursive).is_ok();
+    }
+    watching.then_some(watcher)
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some((_, cancel)) = &self.job {
@@ -178,6 +230,7 @@ impl Worker {
     pub fn refresh_if_due(&mut self, now: Instant, saved: &SavedSearch, include_executables: bool) {
         if self.job.is_some() || search_text(saved, include_executables).is_none()
             || self.attempted.is_some_and(|at| now.saturating_duration_since(at) < REFRESH_AFTER)
+                && !self.start_changed.load(Ordering::Acquire)
         {
             return;
         }
@@ -185,12 +238,15 @@ impl Worker {
         let (tx, rx) = mpsc::sync_channel(1);
         let cancel = Cancel::default();
         let task = cancel.clone();
+        self.start_changed.store(false, Ordering::Release);
+        let changed = self.start_watcher.is_none().then(|| self.start_changed.clone());
         if std::thread::Builder::new().name("filesmate-launcher-apps".into())
             .spawn(move || {
                 if !task.is_cancelled() {
+                    let watcher = changed.and_then(watch_start_menu);
                     let result = program_catalog::discover_launcher(&task);
                     if let Some(prepared) = PreparedCatalog::new(result, &task) {
-                        if !task.is_cancelled() { let _ = tx.try_send(prepared); }
+                        if !task.is_cancelled() { let _ = tx.try_send((prepared, watcher)); }
                     }
                 }
             }).is_ok() {
@@ -208,7 +264,8 @@ impl Worker {
             Err(TryRecvError::Empty) => return false,
         };
         self.job = None;
-        if let Some(report) = report {
+        if let Some((report, watcher)) = report {
+            if watcher.is_some() { self.start_watcher = watcher; }
             self.epoch = self.epoch.wrapping_add(1);
             self.snapshot = Some((now, self.epoch, report));
         } else {
@@ -252,7 +309,7 @@ fn search_text(saved: &SavedSearch, include_executables: bool) -> Option<String>
     // A file/shortcut requested literally stays in the file lane. We do not
     // change or consume that file query, and never use a path as an app alias.
     let input = literal.text.trim();
-    if input.contains(['\\', '/', ':']) || input.rsplit_once('.').is_some_and(|(_, ext)| {
+    if saved.query.text.contains(['\\', '/', ':']) || input.rsplit_once('.').is_some_and(|(_, ext)| {
         ["lnk", "exe", "com", "appref-ms"].iter().any(|x| ext.eq_ignore_ascii_case(x))
     }) { return None; }
     // Match folded names only where the existing parser certifies a literal.
@@ -285,7 +342,8 @@ fn project(report: &Report, key: &str, show_hidden: bool, phonetic: Option<&piny
     pronunciations: &[Option<pinyin::Keys>], usage: &[fm_contracts::SearchUsageScore]) -> Vec<AppRow> {
     let mut matches = report.entries.iter().enumerate().filter_map(|(i, c)| {
         if !c.source.registered() || c.entry.is_dir || c.entry.is_link
-            || c.launch.as_ref()?.merge_policy != MergePolicy::Verified
+            || (!is_start_shortcut(c) && c.launch.as_ref()?.merge_policy != MergePolicy::Verified)
+            || c.launch.is_none()
             || (!show_hidden && (c.hidden_parent || c.entry.details.attributes.is_some_and(|a| a & 2 != 0)))
         { return None; }
         let label = display_name(&c.entry.name);
@@ -301,23 +359,27 @@ fn project(report: &Report, key: &str, show_hidden: bool, phonetic: Option<&piny
         // phonetic head match is stronger than incidental literal/alias matches.
         // No candidate is blacklisted by label (e.g. a deliberate uninstall
         // query still sees its literal match), and there is no pinyin infix.
-        let rank = match (display, transliterated) {
-            (Some(0), _) => Some(0),
-            (Some(1), _) => Some(1),
-            (_, Some(pinyin::Match::Exact)) => Some(2),
-            (_, Some(pinyin::Match::Prefix)) => Some(3),
-            (Some(_), _) => Some(4),
-            _ => c.aliases.iter().filter_map(|a| tier(key, display_name(a))).min().map(|t| 5 + t),
+        let relevance = match (display, transliterated) {
+            (Some(0), _) => Some(AppMatch::Exact),
+            (Some(1), _) => Some(AppMatch::Prefix),
+            (_, Some(pinyin::Match::Exact)) => Some(AppMatch::PinyinExact),
+            (_, Some(pinyin::Match::Prefix)) => Some(AppMatch::PinyinPrefix),
+            (Some(_), _) => Some(AppMatch::Contains),
+            _ => c.aliases.iter().filter_map(|a| tier(key, display_name(a))).min().map(AppMatch::Alias),
         }?;
         let opens = usage.iter().find(|score| score.file == c.entry.file.id).map_or(0, |score| score.opens);
-        Some((rank, std::cmp::Reverse(opens), c.preference(), label.to_lowercase(), label, c))
+        Some((relevance, std::cmp::Reverse(opens), c.preference(), label.to_lowercase(), label, c))
     }).collect::<Vec<_>>();
     matches.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
         .then_with(|| a.3.cmp(&b.3)).then_with(|| a.5.entry.file.path.cmp(&b.5.entry.file.path)));
     let mut seen = BTreeSet::new();
-    matches.into_iter().filter(|(_,_,_,_,_,c)| c.launch_key().ok().flatten().is_some_and(|k| seen.insert(k)))
+    matches.into_iter().filter(|(_,_,_,_,_,c)| match c.launch_key() {
+        Ok(Some(key)) => seen.insert(key),
+        Ok(None) => is_start_shortcut(c),
+        Err(_) => false,
+    })
         .take(MAX_VISIBLE)
-        .map(|(_,_,_,_,name,c)| AppRow { label: name.into(), candidate: c.clone() }).collect()
+        .map(|(relevance, _, _, _, name, c)| AppRow { label: name.into(), candidate: c.clone(), relevance }).collect()
 }
 
 #[cfg(test)]
@@ -425,7 +487,7 @@ mod direct_activation_tests {
                 show_command:1,hotkey:0})}
     }
     fn section(candidate: Candidate) -> AppSection {
-        AppSection {binding:AppBinding{query_epoch:4,catalog_epoch:7}, rows:vec![AppRow{label:"Foo".into(),candidate}],partial:false}
+        AppSection {binding:AppBinding{query_epoch:4,catalog_epoch:7}, rows:vec![AppRow{label:"Foo".into(),candidate,relevance:AppMatch::Exact}],partial:false}
     }
     #[test]
     fn only_direct_registered_same_target_is_eligible() {

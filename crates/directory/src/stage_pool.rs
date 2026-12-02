@@ -95,7 +95,16 @@ impl Loan{
  }
 }
 impl Drop for Loan{fn drop(&mut self){
- let Some(core)=self.core.take()else{return};let good=matches!(self.state,Phase::Reserved|Phase::Ready|Phase::Idle)&&!std::thread::panicking();
+ let Some(mut core)=self.core.take()else{return};let good=matches!(self.state,Phase::Reserved|Phase::Ready|Phase::Idle)&&!std::thread::panicking();
+ if good {
+  if let Some(db) = core.db.as_ref() {
+   // The returned stage has already finished its transaction and detached.
+   let _ = db.execute_batch("PRAGMA shrink_memory;");
+  }
+ } else {
+  // Quarantined slots retain the path reservation, with their SQLite pages released.
+  core.db = None;
+ }
  if let Ok(mut s)=self.shared.state.lock(){if !s.closed{if good{s.idle.push(core)}else{s.quarantine.push(core)};return}}
  drop(core);
 }}

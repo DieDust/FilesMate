@@ -35,6 +35,8 @@ pub fn recognizes(ext: &str) -> bool {
             | "pptm"
             | "potx"
             | "potm"
+            | "ppsx"
+            | "ppsm"
             | "odt"
             | "ods"
             | "odp"
@@ -498,7 +500,7 @@ fn package_text(
         .filter(|p| match ext {
             "docx" | "docm" | "dotx" | "dotm" => p.name == "word/document.xml",
             "xlsx" | "xlsm" | "xltx" | "xltm" => numbered(&p.name, "xl/worksheets/sheet").is_some(),
-            "pptx" | "pptm" | "potx" | "potm" => numbered(&p.name, "ppt/slides/slide").is_some(),
+            "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => numbered(&p.name, "ppt/slides/slide").is_some(),
             _ => p.name == "content.xml",
         })
         .collect();

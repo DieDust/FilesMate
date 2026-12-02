@@ -493,6 +493,22 @@ struct QuadFragmentInput {
 
 StructuredBuffer<Quad> quads: register(t1);
 
+StructuredBuffer<float> frame_radius: register(t1);
+
+float4 frame_mask_vertex(uint vertex_id: SV_VertexID, uint corner: SV_InstanceID): SV_Position {
+    float reach = frame_radius[0];
+    float2 vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 side = float2(float(corner & 1u), 0.5 * float(corner & 2u));
+    return to_device_position_impl(side * (global_viewport_size - reach) + vertex * reach);
+}
+
+float4 frame_mask_fragment(float4 position: SV_Position): SV_Target {
+    float radius = frame_radius[0];
+    float2 edge = min(position.xy, global_viewport_size - position.xy);
+    float distance = length(max(radius - edge, 0.0));
+    return float4(0.0, 0.0, 0.0, saturate(radius - distance + 0.5));
+}
+
 QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     Quad quad = quads[quad_id];

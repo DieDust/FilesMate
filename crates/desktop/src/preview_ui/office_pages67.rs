@@ -13,7 +13,7 @@ impl Pages {
     pub fn sync(&mut self,path:&Path,document:Option<&Arc<Document>>) {
         let pages=path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("xlsx")||v.eq_ignore_ascii_case("pptx"));
         let Some(doc)=document.filter(|_|pages) else{
-            if self.shown.is_some()||self.source.strong_count()>0{*self=Self::default();}
+            if !self.sections.is_empty(){*self=Self::default();}
             return
         };
         if self.source.upgrade().is_some_and(|s|Arc::ptr_eq(&s,doc)){return}
@@ -25,6 +25,9 @@ impl Pages {
         self.shown=None;
         let Some(range)=self.sections.get(self.selected) else{return};
         let Some(source)=self.source.upgrade() else{return};
+        if source.blocks[range.start].anchor.as_deref().is_some_and(|anchor| anchor.starts_with("worksheet-")) {
+            return;
+        }
         let mut blocks=source.blocks[range.start+1..range.end].to_vec();
         let start=blocks.first().map_or(0,|b|b.range.start);
         let end=blocks.last().map_or(start,|b|b.range.end);
@@ -49,6 +52,12 @@ impl Pages {
             source_truncated:source.source_truncated && range.end==source.blocks.len(),
             render_truncated:false,
         }));
+    }
+    pub fn worksheet(&self) -> Option<(Arc<Document>, Range<usize>)> {
+        let document = self.source.upgrade()?;
+        let section = self.sections.get(self.selected)?.clone();
+        document.blocks[section.start].anchor.as_deref()?.strip_prefix("worksheet-")?;
+        Some((document, section))
     }
     pub fn document(&self)->Option<&Arc<Document>>{self.shown.as_ref()}
     pub fn title(&self)->Option<String>{

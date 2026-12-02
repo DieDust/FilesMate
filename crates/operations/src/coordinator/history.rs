@@ -42,6 +42,9 @@ pub struct HistoryEntry {
     /// The application owner merges these before per-step invalidations.
     pub relocations: Vec<HistoryRelocation>,
     pub report: FileReport,
+    /// When the worker produced this receipt. Legacy checkpoints omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at_ms: Option<u64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryTransaction {
@@ -135,9 +138,18 @@ pub(super) mod recycled_receipt {
         })
     }
 }
+fn valid_direct_recycle_receipt(user_captured: bool, tx: &Transaction, original: &LocatedFile, parent: &LocatedFile) -> bool {
+    user_captured && !tx.batch && matches!(tx.command, FileCommand::Recycle)
+        && original.path.is_absolute() && original.id.volume == parent.id.volume
+        && original.path.parent() == Some(parent.path.as_path())
+        && tx.authority.iter().any(|captured| captured == parent)
+}
+
 fn current(inverse: &Inverse) -> (&LocatedFile, &[Stamp]) {
     match inverse {
         Inverse::Remove { file, stamp } | Inverse::MoveBack { file, stamp, .. } => (file, stamp),
+        Inverse::MoveBackIdentity { file, .. } | Inverse::RecycleIdentity { file, .. } => (file, &[]),
+        Inverse::RestoreDirect { record, .. } => (&record.item, &[]),
         Inverse::Restore(saved) => (&saved.shell.file, &saved.stamp),
     }
 }
@@ -420,20 +432,21 @@ impl Coordinator {
             }
             for action in tx.inverse.iter().chain(&tx.completed) {
                 let (object, stamp) = current(action);
-                if stamp.is_empty() || stamp.len() > ENTRY_LIMIT {
+                let identity_only = matches!(action, Inverse::MoveBackIdentity { .. } | Inverse::RecycleIdentity { .. } | Inverse::RestoreDirect { .. });
+                if (!identity_only && stamp.is_empty()) || stamp.len() > ENTRY_LIMIT {
                     return Err(error("invalid tree receipt"));
                 }
-                if !stamp
+                if !identity_only && (!stamp
                     .iter()
                     .any(|s| s.relative.path.as_os_str().is_empty() && s.file.id == object.id)
                     || stamp.iter().any(|s| {
                         s.file.path != tree_path(&object.path, &s.relative.path)
                             || s.file.id != s.relative.id
-                    })
+                    }))
                 {
                     return Err(error("manifest location/identity mismatch"));
                 }
-                metadata = metadata.saturating_add(metadata_bytes(stamp)?);
+                metadata = metadata.saturating_add(action.metadata_len()?);
                 let original = match action {
                     Inverse::Remove { file, .. } => &file.path,
                     Inverse::MoveBack {
@@ -441,6 +454,20 @@ impl Coordinator {
                     } => {
                         if original.parent() != Some(parent.path.as_path()) {
                             return Err(error("receipt parent mismatch"));
+                        }
+                        original
+                    }
+                    Inverse::MoveBackIdentity { file, original, parent } => {
+                        if !user_captured || tx.batch || !matches!(tx.command, FileCommand::Transfer(OperationKind::Move))
+                            || !file.path.is_absolute() || !original.is_absolute()
+                            || path_key(&file.path) == path_key(original)
+                            || file.path.file_name() != original.file_name()
+                            || file.id.volume != parent.id.volume
+                            || original.parent() != Some(parent.path.as_path())
+                            || !tx.authority.iter().any(|a| a == parent)
+                            || !file.path.parent().is_some_and(|p| tx.authority.iter().any(|a| path_key(p) == path_key(&a.path)))
+                        {
+                            return Err(error("rename identity receipt escaped its captured parents"));
                         }
                         original
                     }
@@ -456,6 +483,18 @@ impl Coordinator {
                             return Err(error("recycle receipt parsing identity mismatch"));
                         }
                         &saved.original
+                    }
+                    Inverse::RestoreDirect { record, parent } => {
+                        if !valid_direct_recycle_receipt(user_captured, tx, &record.source, parent) || !record.valid() {
+                            return Err(error("direct recycle receipt escaped its captured parent"));
+                        }
+                        &record.source.path
+                    }
+                    Inverse::RecycleIdentity { file, parent } => {
+                        if !valid_direct_recycle_receipt(user_captured, tx, file, parent) {
+                            return Err(error("direct recycle redo escaped its captured parent"));
+                        }
+                        &file.path
                     }
                 };
                 let original_parent = fs::canonicalize(
@@ -491,6 +530,8 @@ impl Coordinator {
             available_space: None,
             #[cfg(test)]
             shell_failure_after_receipt: false,
+            #[cfg(test)]
+            direct_recycle_test_enabled: false,
             #[cfg(test)]
             terminal_probe: None,
             user_captured, capture: None, journal_path: path.to_owned(),
@@ -655,6 +696,10 @@ impl Coordinator {
             direction,
             relocations: std::mem::take(&mut self.history_relocations),
             report: report.clone(),
+            recorded_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()),
         });
         while self.recent.len() > UNDO_LIMIT {
             self.recent.pop_front();
@@ -801,13 +846,14 @@ impl Coordinator {
         }
         for action in tx.inverse.iter().chain(&tx.completed) {
             let (file, stamp) = current(action);
-            if !same_tree(stamp, &manifest(file, cancel)?, true) {
+            if !matches!(action, Inverse::MoveBackIdentity { .. } | Inverse::RecycleIdentity { .. } | Inverse::RestoreDirect { .. })
+                && !same_tree(stamp, &manifest(file, cancel)?, true) {
                 return Err(error(
                     "history object changed/replaced; no mutation performed",
                 ));
             }
             match action {
-                Inverse::MoveBack { file, parent, .. } => {
+                Inverse::MoveBack { file, parent, .. } | Inverse::MoveBackIdentity { file, parent, .. } => {
                     self.sample(file)?;
                     let _ = self.target(parent)?;
                 }
@@ -817,25 +863,35 @@ impl Coordinator {
                     }
                     let _ = self.target(&s.parent)?;
                 }
+                Inverse::RestoreDirect { record, parent } => {
+                    let _ = self.target(parent)?;
+                    record.verify()?;
+                }
+                Inverse::RecycleIdentity { file, parent } => {
+                    self.sample(file)?;
+                    let _ = self.target(parent)?;
+                }
                 Inverse::Remove { file, .. } => self.sample(file)?,
             }
         }
         for action in &tx.inverse {
             let original = match action {
-                Inverse::MoveBack { original, .. } => Some(original),
+                Inverse::MoveBack { original, .. } | Inverse::MoveBackIdentity { original, .. } => Some(original),
                 Inverse::Restore(s) => Some(&s.original),
+                Inverse::RestoreDirect { record, .. } => Some(&record.source.path),
                 _ => None,
             };
             if let Some(original) = original {
                 if original.try_exists()? && !matches!(action, Inverse::MoveBack {file,..} if case_alias(file,original))
-                    && !tx.inverse.iter().any(|a| matches!(a, Inverse::Remove{file,..} | Inverse::MoveBack{file,..} if file.path == *original)) {
+                    && !tx.inverse.iter().any(|a| matches!(a, Inverse::Remove{file,..} | Inverse::MoveBack{file,..}
+                        | Inverse::MoveBackIdentity{file,..} | Inverse::RecycleIdentity { file, .. } if file.path == *original)) {
                     return Err(error("history original path occupied; no overwrite"));
                 }
             }
         }
         Ok(())
     }
-    fn inverse(&mut self, action: &Inverse, cancel: &Cancel) -> io::Result<(LocatedFile, Inverse, Option<String>)> {
+    fn inverse(&mut self, request: &FileRequest, tx: &Transaction, action: &Inverse, cancel: &Cancel) -> io::Result<(LocatedFile, Inverse, Option<String>)> {
         match action {
             Inverse::Remove { file, stamp } => {
                 self.sample(file)?;
@@ -899,6 +955,16 @@ impl Coordinator {
                     None,
                 ))
             }
+            Inverse::MoveBackIdentity { file, original, parent } => {
+                self.sample(file)?;
+                let _target = self.target(parent)?;
+                let old = platform::locate(file.path.parent().ok_or_else(|| error("parent missing"))?)?;
+                let lease = self.rename_identity(file, original, cancel, "before_history_rename")?;
+                self.confirm_identity_rename(&lease, original)?;
+                let restored = LocatedFile { id: file.id, path: original.clone() };
+                let inverse = Inverse::MoveBackIdentity { file: restored.clone(), original: file.path.clone(), parent: old };
+                Ok((restored, inverse, None))
+            }
             Inverse::Restore(saved) => {
                 let _target = self.target(&saved.parent)?;
                 if !same_tree(&saved.stamp, &manifest(&saved.shell.file, cancel)?, true)
@@ -909,6 +975,20 @@ impl Coordinator {
                 self.log(serde_json::json!({"event":"before_history_restore","file":saved.shell.file,"destination":saved.original}))?;
                 let (restored,stamp,failure)=self.restore_saved(saved,cancel)?;
                 Ok((restored.clone(), Inverse::Remove {file:restored,stamp}, failure))
+            }
+            Inverse::RestoreDirect { record, parent } => self.restore_direct(record, parent, cancel),
+            Inverse::RecycleIdentity { file, parent } => {
+                self.sample(file)?;
+                let _ = self.target(parent)?;
+                if let Some(retired) = self.recycle_direct(request, tx, file, cancel)? {
+                    let destination = retired.record.item.clone();
+                    return Ok((destination, Inverse::RestoreDirect { record: retired.record, parent: retired.parent }, None));
+                }
+                let reader = tree_manifest::Reader::for_tree(file, &file.path);
+                let stamp = reader.read(file, cancel, None, true)?;
+                self.recycle_lifecycle_budget(request, tx, metadata_bytes(&stamp)?)?;
+                let retired = self.saved_with_proof(file, stamp, None, reader, cancel)?;
+                Ok((retired.saved.shell.file.clone(), Inverse::Restore(retired.saved), retired.failure))
             }
         }
     }
@@ -961,7 +1041,7 @@ impl Coordinator {
                 failure = Some(e);
                 break;
             }
-            match self.inverse(&action, cancel) {
+            match self.inverse(request, &tx, &action, cancel) {
                 Ok((file, reciprocal, warning)) => {
                     report.changed.extend([source.clone(), file.clone()]);
                     report.items.push(ItemReceipt {

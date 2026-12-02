@@ -5,7 +5,7 @@ const CLOSED: &str = include_str!("../assets/file-icons/format/cover-c-closed.sv
 const DEEP_REAR: &str = include_str!("../assets/file-icons/format/cover-c-deep-rear.svg");
 const EXTENTS: [u16; 12] = [48, 64, 80, 96, 120, 144, 192, 240, 288, 384, 480, 512];
 pub(crate) fn resource(layer: &str, edge: f32, dpi: f32) -> Option<String> {
-    if !matches!(layer, "empty" | "back" | "front" | "rear" | "closed" | "deep-rear") || !edge.is_finite()
+    if !matches!(layer, "empty" | "back" | "front" | "rear" | "closed" | "deep-rear" | "child") || !edge.is_finite()
         || !dpi.is_finite() || dpi <= 0.0 || !(16.0..=256.0).contains(&edge)
     {
         return None;
@@ -37,6 +37,7 @@ pub(crate) fn load(path: &str) -> Option<Vec<u8>> {
         "closed" => CLOSED,
         "deep-rear" => DEEP_REAR,
         "front" => include_str!("../assets/file-icons/format/cover-c-front.svg"),
+        "child" => include_str!("../assets/file-icons/format/cover-c-child-folder.svg"),
         _ => return None,
     };
     // Retain exact paths/positions and 0 0 64 64 viewBox; change only
@@ -52,7 +53,7 @@ mod tests {
     #[test]
     fn target_sizes_and_resource_bounds() {
         for (dip,dpi,expected) in [(16.,1.,48),(32.,1.5,48),(48.,1.,48),(48.,2.,96),(96.,1.,96),(96.,2.,192)] {
-            for layer in ["empty","back","front","rear","closed","deep-rear"] {
+            for layer in ["empty","back","front","rear","closed","deep-rear","child"] {
                 let name=resource(layer,dip,dpi).unwrap();
                 assert_eq!(name,format!("filesmate/cover-c-shell/{layer}/{expected}.svg"));
                 let svg=String::from_utf8(load(&name).unwrap()).unwrap();

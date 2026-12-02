@@ -1,4 +1,4 @@
-//! The directory header and rows share one bounded horizontal viewport/offset.
+//! Details headers and rows share one bounded horizontal viewport/offset.
 use crate::{Browser, scrollbar, semantic};
 use gpui::{prelude::*, *};
 use std::{cell::RefCell, rc::Rc};
@@ -12,11 +12,11 @@ fn rail_geometry(bounds: Bounds<Pixels>, overflow: Pixels) -> (Pixels, scrollbar
 
 impl Browser {
     pub(crate) fn render_horizontal_scrollbar(
-        &self, content_width: f32, frame: &semantic::Frame, cx: &mut Context<Self>,
+        &self, geometry: super::Geometry, content_width: f32, frame: &semantic::Frame, cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = &self.tabs[self.active];
-        let viewport = tab.geometry.viewport_width;
-        if !matches!(tab.geometry.kind, super::LayoutKind::Details | super::LayoutKind::List)
+        let viewport = geometry.viewport_width;
+        if !matches!(geometry.kind, super::LayoutKind::Details | super::LayoutKind::List)
             || content_width <= viewport + 0.5 {
             tab.horizontal_grab.set(None);
             return div().h(px(0.)).flex_none().into_any_element();
@@ -110,7 +110,7 @@ impl Browser {
                 cx.notify(); cx.stop_propagation();
             }));
         semantic::element(rail, 36, 1, fm_platform_windows::accessibility::Role::Slider,
-            "Directory horizontal scrollbar", Some(semantic::Route::Scroll { session, handle }),
+            "Horizontal scrollbar", Some(semantic::Route::Scroll { session, handle }),
             Some(focus), frame).numeric(value as f64, 0., maximum as f64).into_any_element()
     }
 }

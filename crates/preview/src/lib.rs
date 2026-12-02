@@ -10,12 +10,17 @@ pub mod media;
 pub mod office;
 pub mod thumbnails;
 pub mod catalog;
+mod archive_preview;
+mod additional_images;
 mod markdown_images;
 mod text_formats;
 mod image_decode;
 pub mod image_region;
 mod image_animation;
 mod gif_animation;
+pub fn is_archive(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) || archive_preview::supported(path)
+}
 pub fn is_media(path: &std::path::Path) -> bool {
     matches!(
         path.extension()
@@ -37,6 +42,12 @@ pub fn is_media(path: &std::path::Path) -> bool {
             | "aac"
             | "wma"
             | "ogg"
+            | "opus"
+            | "aiff"
+            | "aif"
+            | "mpg"
+            | "mpeg"
+            | "flv"
     )
 }
 use fm_contracts::*;
@@ -168,12 +179,16 @@ fn read_at_impl(
         fm_platform_windows::verify(file)?;
         return Ok(payload);
     }
-    if extension == "zip" {
-        let listing = catalog::archive(&mut source,cancel)?;
+    if is_archive(&file.path) {
+        let listing = if extension == "zip" {
+            catalog::archive(&mut source, cancel)?
+        } else {
+            archive_preview::read(file, cancel, observe)?
+        };
         return Ok(Payload { image_source: None,catalog:Some(listing),animation:None,pdf_page_size:None,document:None,
             text:UiText::format("preview.archive",&[("path",file.path.display().to_string())]),pixels:None,pages:None,page:0});
     }
-    if office::recognizes(&extension) {
+    if office::recognizes(&extension) && extension != "rtf" {
         drop(source);
         if office::is_package(&extension) {
             let frame = decoder::office(file, cancel, observe)?;
@@ -286,6 +301,19 @@ fn read_at_impl(
     let mut head = [0u8; 32];
     let length = source.read(&mut head)?;
     source.seek(SeekFrom::Start(0))?;
+    if additional_images::supported(&extension) {
+        let pixels = if in_decoder_worker {
+            additional_images::read(file, pdf.edge)?
+        } else {
+            image_decode::render(file, pdf.edge, cancel, observe)?
+        };
+        let text = UiText::format("preview.image.display", &[
+            ("render_width", pixels.width.to_string()),
+            ("render_height", pixels.height.to_string()),
+        ]);
+        return Ok(Payload { image_source: None, catalog: None, animation: None, pdf_page_size: None,
+            document: None, text, pixels: Some(pixels), pages: None, page: 0 });
+    }
     if head[..length].starts_with(b"%PDF-") {
         drop(source);
         let frame = decoder::render_sized(file, page, pdf.edge, cancel, observe)?;
@@ -424,15 +452,24 @@ fn read_at_impl(
         });
     }
     let mut bytes = Vec::new();
-    BufReader::new(source)
-        .take(TEXT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let mut source: Box<dyn Read> = if extension == "gz" {
+        Box::new(flate2::read::GzDecoder::new(BufReader::new(source)))
+    } else {
+        Box::new(BufReader::new(source))
+    };
+    source.by_ref().take(TEXT_BYTES + 1).read_to_end(&mut bytes)?;
     if cancel.is_cancelled() {
         return Err(io::Error::other("preview cancelled"));
     }
     let limited = bytes.len() as u64 > TEXT_BYTES;
     bytes.truncate(TEXT_BYTES as usize);
-    let Some(text) = text_formats::readable(&bytes, limited) else {
+    let text = text_formats::readable(&bytes, limited).or_else(|| {
+        matches!(extension.as_str(), "nfo" | "rtf")
+            .then(|| encoding_rs::WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&bytes))
+            .flatten()
+            .and_then(|text| text_formats::readable(text.as_bytes(), limited))
+    });
+    let Some(text) = text else {
         let summary = UiText::format("二进制文件 · {bytes} 字节\n仅显示前 {sample} 字节的十六进制；未解释或执行文件内容。", &[
             ("bytes", metadata.len().to_string()), ("sample", bytes.len().min(512).to_string()),
         ]);
@@ -526,7 +563,7 @@ mod tests {
         assert_eq!(error_text(&io::Error::other(PreviewMessage("此图片编码尚未启用"))), UiText::message("此图片编码尚未启用"));
         // Legacy Office/WPS never enters a decoder, Shell poster or local COM
         // server merely because it has an installed association.
-        for extension in ["doc", "xls", "ppt", "rtf", "wps", "wpt", "et", "ett", "dps", "dpt"] {
+        for extension in ["doc", "xls", "ppt", "wps", "wpt", "et", "ett", "dps", "dpt"] {
             assert!(office::recognizes(extension) && !office::is_package(extension));
             let legacy = root.join(format!("legacy.{extension}"));
             std::fs::write(&legacy, [0xd0,0xcf,0x11,0xe0]).unwrap();

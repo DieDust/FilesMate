@@ -110,6 +110,9 @@ fn texture_for(frame:&fm_platform_windows::native_drag::preview::Preview)->Optio
     Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 pub(crate) fn file_drag_view(drag:&FileDrag,source_offset:Point<Pixels>,window:&mut Window,cx:&mut App)->Entity<FileDragGhost> {
+    if let FileDragSource::Collection(reference) = &drag.source {
+        drag.destination.capture(reference.files().to_vec());
+    }
     // Prepare before the first paint: a fast pointer can cross the window before rendering.
     let prepared=prepare(drag,window,cx);
     *drag.preview.borrow_mut()=prepared.as_ref().map(|p|std::sync::Arc::downgrade(&p.frame)).unwrap_or_default();

@@ -4,7 +4,7 @@ use gpui::{prelude::*, *};
 #[path="text_reader_policy.rs"] pub(crate) mod policy;
 #[path="text_find_model.rs"] pub(crate) mod find_model;
 #[path="text_find_ui.rs"] pub(crate) mod find_ui;
-#[path="markdown239_landmarks.rs"] mod markdown239_landmarks;
+#[path="markdown239_landmarks.rs"] pub(super) mod markdown239_landmarks;
 #[path="text_vertical_rail.rs"] mod vertical_rail;
 #[path="text_reader_line.rs"] mod line_content;
 #[path="text_reader_menu.rs"] mod selection_menu;
@@ -122,31 +122,6 @@ pub(super) fn bind_rendered_find(
 }
 
 pub(crate) fn render(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,None)}
-pub(crate) fn compact_find(source:&str, theme:&ThemeSnapshot, shared:&Shared, focus:FocusHandle,
-    w:&mut Window, cx:&mut App, binding:Binding) -> (Option<AnyElement>, Option<(String,usize)>) {
-    {
-        let mut state=shared.borrow_mut();
-        state.bind(binding);
-        state.sync(source,theme.details_font_size,true,f32::from(w.viewport_size().width),theme.gap,w);
-        state.find.compact=true;
-        state.active=true;
-        state.body_focus=Some(focus);
-        if state.open_focus.is_none(){state.open_focus=Some(cx.focus_handle());}
-    }
-    find_ui::ensure(shared,theme,cx);
-    let mut state=shared.borrow_mut();
-    if !state.find.open { return (None,None); }
-    let jump=state.find.jump.take();
-    let hit=state.find.active.and_then(|index|state.find.hits.get(index).cloned().map(|range|(index,range)));
-    let pending=hit.as_ref().filter(|(_,range)|jump==Some(range.start))
-        .and_then(|(index,range)|source.get(range.clone()).map(|text|(text.to_owned(),*index)));
-    let row=div().w_full().h_full().min_w_0().flex_1().flex().items_center().px(px(theme.gap))
-        .capture_any_mouse_down(|event,window,_| {
-            if event.button==MouseButton::Left { crate::office_native::focus_preview_controls(window); }
-        })
-        .children(state.find.controls.clone());
-    (Some(row.into_any_element()),pending)
-}
 pub(crate) fn render_markdown239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:&[(usize,usize)])->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,Some(targets))}
 fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:Option<&[(usize,usize)]>)->Div {
     let fill = theme.raised;
@@ -157,7 +132,7 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     let shortcut_url=internet_shortcut.then(||policy::internet_shortcut_url(source)).flatten();
     let measured_width={let state=shared.borrow();f32::from(state.vertical.bounds().size.width)};
     let viewport_width=if measured_width>1.{measured_width}else{f32::from(w.viewport_size().width) - inset * 2.};
-    {let mut state=shared.borrow_mut();state.bind(binding.clone());state.sync(source,theme.details_font_size,wrap,viewport_width,theme.gap,w);state.viewport_probe.set(viewport_width);state.find.compact=false;state.active=true;
+    {let mut state=shared.borrow_mut();state.bind(binding.clone());state.sync(source,theme.details_font_size,wrap,viewport_width,theme.gap,w);state.viewport_probe.set(viewport_width);state.active=true;
         if state.body_focus.is_none(){state.body_focus=Some(cx.focus_handle());}if state.open_focus.is_none(){state.open_focus=Some(cx.focus_handle());}if state.vertical_focus.is_none(){state.vertical_focus=Some(cx.focus_handle());}}
     let measured239={let mut s=shared.borrow_mut();match targets{
         None=>{s.markdown239=None;None},Some(targets)=>{
@@ -331,7 +306,13 @@ pub(crate) fn rail(state:Shared,id:u64,route:crate::semantic::Route,focus:FocusH
 pub(crate) const NODE_BASE:u64=6_000_000;
 pub(crate) fn supported(path:&std::path::Path)->bool {
     matches!(path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "txt"|"log"|"json"|"jsonc"|"md"|"markdown"|"rs"|"py"|"js"|"ts"|"tsx"|"jsx"|"c"|"cpp"|"h"|"cs"|"java"|"go"|"sh"|"cmd"|"bat"|"ps1"|"xml"|"yaml"|"yml"|"toml"|"ini"|"css"|"html"|"xlsx"|"xlsm"|"xltx"|"xltm")
+        "txt" | "log" | "nfo" | "rst" | "rtf" | "gz" | "csv" | "tsv" | "md" | "markdown" | "mdown"
+        | "json" | "jsonc" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "lock"
+        | "rs" | "py" | "js" | "cjs" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "cc"
+        | "h" | "hpp" | "cs" | "java" | "kt" | "go" | "sh" | "bash" | "cmd" | "bat" | "ps1" | "psm1"
+        | "rb" | "php" | "lua" | "swift" | "dart" | "zig" | "proto" | "graphql" | "sql"
+        | "css" | "scss" | "less" | "htm" | "html" | "svelte" | "vue"
+        | "xlsx" | "xlsm" | "xltx" | "xltm")
 }
 
 pub(crate) fn type_label(path:&std::path::Path,source:bool)->&'static str {fm_settings::localization::tr(policy::type_label(path,source))}
@@ -393,9 +374,16 @@ pub(crate) fn open_button(state:Shared,binding:Binding,theme:&ThemeSnapshot,cx:&
     semantic(row,find_ui::Kind::Open,&hint,focus,&binding,&state).into_any_element()
 }
 
-pub(crate) fn find_bar(state: &Shared, theme: &ThemeSnapshot) -> Option<AnyElement> {
+pub(crate) fn find_editor(state: &Shared) -> Option<AnyElement> {
     let state = state.borrow();
-    let controls = state.find.controls.clone().filter(|_| state.find.open)?;
-    Some(super::common_header::type_toolbar(theme, Some(controls.into_any_element()), None)
+    state.find.controls.clone().filter(|_| state.find.open).map(IntoElement::into_any_element)
+}
+
+pub(crate) fn find_tools(state: &Shared, binding: Binding, theme: &ThemeSnapshot, cx: &App) -> AnyElement {
+    find_editor(state).unwrap_or_else(|| open_button(state.clone(), binding, theme, cx))
+}
+
+pub(crate) fn find_bar(state: &Shared, theme: &ThemeSnapshot) -> Option<AnyElement> {
+    Some(super::common_header::type_toolbar(theme, Some(find_editor(state)?), None)
         .h_auto().min_h(px(crate::input::PREVIEW_FIND_HEIGHT + 8.)).py(px(4.)).into_any_element())
 }

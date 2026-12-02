@@ -55,6 +55,9 @@ pub(crate) struct DirectXRenderer {
     graphics_presentation: GraphicsPresentation,
     surface_size: Size<DevicePixels>,
     disable_direct_composition: bool,
+    clip_composition_corners: bool,
+    corner_radius: f32,
+    frame_mask: Option<PipelineState<f32>>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
@@ -259,6 +262,7 @@ impl DirectXRenderer {
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
+        clip_composition_corners: bool,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -290,6 +294,7 @@ impl DirectXRenderer {
             Some(composition)
         };
 
+        let frame_mask = clip_composition_corners.then(|| create_frame_mask(&devices.device)).transpose()?;
         Ok(DirectXRenderer {
             hover_cache: None,
             hover_cache_denied: false,
@@ -300,6 +305,9 @@ impl DirectXRenderer {
             graphics_presentation: GraphicsPresentation::default(),
             surface_size: size(DevicePixels(1), DevicePixels(1)),
             disable_direct_composition,
+            clip_composition_corners,
+            corner_radius: 0.,
+            frame_mask,
             globals,
             pipelines,
             direct_composition,
@@ -309,6 +317,11 @@ impl DirectXRenderer {
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    pub(crate) fn set_corner_radius(&mut self, radius: f32) -> bool {
+        self.corner_radius = radius.max(0.);
+        self.frame_mask.is_some()
     }
 
     fn pre_draw(&self) -> Result<()> { self.pre_draw_region(None) }
@@ -456,8 +469,7 @@ impl DirectXRenderer {
         let direct_composition = if self.disable_direct_composition {
             None
         } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
             composition.set_swap_chain(&resources.swap_chain)?;
             Some(composition)
         };
@@ -473,6 +485,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.frame_mask = self.clip_composition_corners.then(|| create_frame_mask(&self.devices.device)).transpose()?;
         Ok(())
     }
 
@@ -543,6 +556,20 @@ impl DirectXRenderer {
                     scene.surfaces.len(),))?;
         }
         self.remember_hover_frame(scene,damage);
+        if let Some(mask) = self.frame_mask.as_mut().filter(|_| self.corner_radius > 0.) {
+            let resources = self.resources.as_ref().context("DirectX resources unavailable")?;
+            let radius = self.corner_radius.min(resources.width.min(resources.height) as f32 / 2.);
+            let context = &self.devices.device_context;
+            // The cached scene is still unmasked. Draw all four corners after
+            // any damage scissor so fractional coverage is applied once.
+            unsafe {
+                context.OMSetRenderTargets(Some(&resources.render_target_view), None);
+                context.RSSetState(&self.globals.rasterizer_state);
+            }
+            mask.update_buffer(&self.devices.device, context, &[radius])?;
+            mask.draw(context, &resources.viewport, &self.globals.global_params_buffer,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, 4)?;
+        }
         Ok(())
     }
 
@@ -1513,6 +1540,24 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     }
 }
 
+fn create_frame_mask(device: &ID3D11Device) -> Result<PipelineState<f32>> {
+    // Multiply the accumulated premultiplied RGB and alpha by edge coverage.
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: D3D11_BLEND_ZERO,
+        DestBlend: D3D11_BLEND_SRC_ALPHA,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ZERO,
+        DestBlendAlpha: D3D11_BLEND_SRC_ALPHA,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut state = None;
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))?; }
+    PipelineState::new(device, "frame_mask", ShaderModule::FrameMask, 1, state.unwrap())
+}
+
 #[inline]
 fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
@@ -1673,6 +1718,7 @@ pub(crate) mod shader_resources {
         PathSprite,
         MonochromeSprite,
         PolychromeSprite,
+        FrameMask,
         EmojiRasterization,
     }
 
@@ -1746,6 +1792,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
                     ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
+                },
+                ShaderModule::FrameMask => match target {
+                    ShaderTarget::Vertex => FRAME_MASK_VERTEX_BYTES,
+                    ShaderTarget::Fragment => FRAME_MASK_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1833,6 +1883,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
+                ShaderModule::FrameMask => "frame_mask",
             }
         }
     }

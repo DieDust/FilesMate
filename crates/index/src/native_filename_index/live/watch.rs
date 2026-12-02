@@ -58,6 +58,9 @@ const IO_PENDING: i32 = 997;
 const ENUM_DIR: i32 = 1022;
 const BUFFER_WORDS: usize = 16 * 1024;
 const MAX_RECORDS: usize = 1024;
+const FILE_NAME_CHANGE: u32 = 0x1;
+const DIRECTORY_NAME_CHANGE: u32 = 0x2;
+const ATTRIBUTES_CHANGE: u32 = 0x4;
 
 #[derive(Debug)]
 pub(super) struct Change {
@@ -117,9 +120,9 @@ impl Watch {
         if unsafe { ResetEvent(self.event.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // File/dir names, attributes, size, last write, and creation. Access
-        // times are read as needed and must not let querying schedule writes.
-        let filter = 1 | 2 | 4 | 8 | 0x10 | 0x40;
+        // The index stores names and attributes. Search reads size and times
+        // from the file, so content writes do not need a directory repair.
+        let filter = FILE_NAME_CHANGE | DIRECTORY_NAME_CHANGE | ATTRIBUTES_CHANGE;
         let result = unsafe {
             ReadDirectoryChangesW(
                 self.file.as_raw_handle(),

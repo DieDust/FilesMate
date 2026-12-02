@@ -3,7 +3,8 @@
 //! Input rows must come from one authorized, immutable namespace snapshot.
 use super::*;
 use fm_query::{conditions::SearchQuery,ordering::{SearchSort,SortColumn}};
-use std::{borrow::Cow, collections::{BTreeMap, HashSet}};
+use std::collections::{BTreeMap, HashSet};
+use crate::entry_predicate::{CapturedCalendar, PredicateFields, Prepared, inside, prepare};
 
 #[derive(Clone,Debug)]
 pub(super) struct CandidateRow {pub id:i64,pub entry:Entry,pub root:PathBuf,pub epoch:i64,pub refresh:i64}
@@ -41,26 +42,6 @@ impl SmartRank {
  pub(super) fn compare(&self,a:&Entry,b:&Entry)->std::cmp::Ordering{self.key(&a.name,a.is_dir,a.file.id).cmp(&self.key(&b.name,b.is_dir,b.file.id))}
 }
 
-/// Query-local calendar decisions, not a clock read performed by each page.
-/// Preserve the already converted UTC boundaries as well as the query input:
-/// a timezone change cannot silently change membership under an issued token.
-#[derive(Clone,Debug,PartialEq)]
-pub(super) struct CapturedCalendar{query:SearchQuery,windows:BTreeMap<String,(i64,i64)>}
-impl CapturedCalendar{
- fn capture(query:&SearchQuery,today:&str)->Result<Self,String>{
-  fn collect(expr:&Expr,today:&str,out:&mut BTreeMap<String,(i64,i64)>)->Result<(),String>{
-   match expr{
-    Expr::And(a,b)|Expr::Or(a,b)=>{collect(a,today,out)?;collect(b,today,out)?;},Expr::Not(a)=>collect(a,today,out)?,
-    Expr::Term(Term::LocalModified{value})=>{
-     let(start,end)=fm_query::syntax::local_window(value,today)?;
-     let midnight=|day|{let(y,m,d)=fm_query::syntax::civil_date(day);fm_platform_windows::local_midnight_utc(y,m,d).map_err(error)};
-     out.insert(value.clone(),(midnight(start)?,midnight(end)?));
-    },_=>{},
-   }Ok(())
-  }
-  let mut windows=BTreeMap::new();collect(&query.compile()?,today,&mut windows)?;Ok(Self{query:query.clone(),windows})
- }
-}
 impl QueryRequest{
  pub(super) fn capture_calendar(&mut self)->Result<(),String>{
   let(y,m,d)=fm_platform_windows::local_today();
@@ -78,30 +59,6 @@ impl QueryRequest{
 #[derive(Debug,PartialEq)]
 pub(super) struct CandidatePage {pub total:usize,pub ids:Vec<i64>,pub entries:Vec<Entry>}
 
-enum Prepared {
-    All,And(Box<Self>,Box<Self>),Or(Box<Self>,Box<Self>),Not(Box<Self>),
-    Text(Field,String,bool,bool),Regex(Field,regex::Regex),Kind(bool),
-    Number(Numeric,Compare,i64),Scope(PathBuf,bool),LocalWindow(i64,i64),
-}
-fn prepare(e:Expr,calendar:Option<&CapturedCalendar>)->Result<Prepared,String>{Ok(match e {
-    Expr::All=>Prepared::All,
-    Expr::And(a,b)=>Prepared::And(Box::new(prepare(*a,calendar)?),Box::new(prepare(*b,calendar)?)),
-    Expr::Or(a,b)=>Prepared::Or(Box::new(prepare(*a,calendar)?),Box::new(prepare(*b,calendar)?)),
-    Expr::Not(a)=>Prepared::Not(Box::new(prepare(*a,calendar)?)),
-    Expr::Term(Term::Text{field,value,wildcard,case_sensitive,..})=>{
-        Prepared::Text(field,value,wildcard,case_sensitive)
-    },
-    Expr::Term(Term::Regex{field,pattern,case_sensitive})=>{
-        Prepared::Regex(field,regex::RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).size_limit(2*1024*1024).dfa_size_limit(1024*1024).build().map_err(error)?)
-    },
-    Expr::Term(Term::Kind(dir))=>Prepared::Kind(dir),
-    Expr::Term(Term::Number{field,op,value})=>Prepared::Number(field,op,value),
-    Expr::Term(Term::Scope{value,recursive})=>Prepared::Scope(PathBuf::from(if value.len()==2{format!("{value}\\")}else{value}),recursive),
-    Expr::Term(Term::LocalModified{value})=>{
-        let &(min,max)=calendar.and_then(|c|c.windows.get(&value)).ok_or("Local calendar must be captured for the issued query")?;
-        Prepared::LocalWindow(min,max)
-    },
-})}
 fn extension(e:&Entry)->String{e.file.path.extension().unwrap_or_default().to_string_lossy().to_lowercase()}
 fn numeric(e:&Entry,f:Numeric)->i64{match f{Numeric::Size=>e.size,Numeric::Modified=>e.modified_ms}.min(i64::MAX as u64) as i64}
 
@@ -125,7 +82,7 @@ impl NativeEntryPredicate {
     /// Candidate checks only prune membership. Query callers must still verify
     /// the path's identity, type, and permissions with a current handle.
     pub fn candidate(&self, name: &str, path: Option<&Path>, is_dir: bool) -> Option<bool> {
-        self.0.evaluate(PredicateFields { name, path, is_dir, live: None })
+        self.0.evaluate(PredicateFields { name, path, directory: Some(is_dir), size: None, modified_ms: None })
     }
 
     pub fn matches(&self, entry: &Entry) -> bool {
@@ -210,95 +167,6 @@ pub fn native_entry_order(
             .then_with(|| a.file.id.object.cmp(&b.file.id.object))
     })
 }
-fn compare(a:i64,op:Compare,b:i64)->bool{match op{Compare::Eq=>a==b,Compare::Lt=>a<b,Compare::Le=>a<=b,Compare::Gt=>a>b,Compare::Ge=>a>=b}}
-fn inside(path:&Path,root:&Path,recursive:bool)->bool{
-    if recursive{let(lo,hi)=path_storage::subtree(root);let p=scope_key(path);p>=lo&&p<hi}
-    else{scope_key(path.parent().unwrap_or(Path::new("")))==scope_key(root)}
-}
-#[derive(Clone, Copy)]
-struct PredicateFields<'a> {
-    name: &'a str,
-    path: Option<&'a Path>,
-    is_dir: bool,
-    live: Option<&'a Entry>,
-}
-
-impl Prepared {
- fn needs_path(&self)->bool{match self{
-  Self::Scope(..)|Self::Text(Field::Path,..)|Self::Regex(Field::Path,..)=>true,
-  Self::And(a,b)|Self::Or(a,b)=>a.needs_path()||b.needs_path(),Self::Not(a)=>a.needs_path(),_=>false,
- }}
-    fn matches(&self, entry: &Entry) -> bool {
-        self.evaluate(PredicateFields {
-            name: &entry.name,
-            path: Some(&entry.file.path),
-            is_dir: entry.is_dir,
-            live: Some(entry),
-        }).unwrap_or(false)
-    }
-
-    fn evaluate(&self, fields: PredicateFields<'_>) -> Option<bool> {
-        Some(match self {
-            Self::All => true,
-            Self::And(left, right) => return match left.evaluate(fields) {
-                Some(false) => Some(false),
-                Some(true) => right.evaluate(fields),
-                None => right.evaluate(fields).filter(|&matched| !matched),
-            },
-            Self::Or(left, right) => return match left.evaluate(fields) {
-                Some(true) => Some(true),
-                Some(false) => right.evaluate(fields),
-                None => right.evaluate(fields).filter(|&matched| matched),
-            },
-            Self::Not(inner) => !inner.evaluate(fields)?,
-            Self::Kind(directory) => fields.is_dir == *directory,
-            Self::Scope(path, recursive) => inside(fields.path?, path, *recursive),
-            Self::LocalWindow(min, max) => {
-                let number = numeric(fields.live?, Numeric::Modified);
-                number >= *min && number < *max
-            }
-            Self::Regex(field, regex) => {
-                if *field == Field::Path {
-                    regex.is_match(&fields.path?.to_string_lossy())
-                } else {
-                    regex.is_match(fields.name)
-                }
-            }
-            Self::Text(field, value, wildcard, case) => {
-                let text = match field {
-                    Field::Extension => Cow::Owned(fields.path.unwrap_or_else(|| Path::new(fields.name))
-                        .extension().unwrap_or_default().to_string_lossy().to_lowercase()),
-                    Field::Path if *wildcard || *case => fields.path?.to_string_lossy(),
-                    Field::Path => Cow::Owned(key(fields.path?)),
-                    Field::Name if *wildcard || *case => Cow::Borrowed(fields.name),
-                    Field::Name => Cow::Owned(fields.name.to_lowercase()),
-                };
-                if *wildcard {
-                    fm_query::wildcard::matches(value, &text, *case)
-                } else if *field == Field::Extension {
-                    text == value.as_str()
-                } else {
-                    text.contains(value)
-                }
-            }
-            Self::Number(field, op, value) => {
-                if *field == Numeric::Size && fields.is_dir { return Some(false); }
-                let number = numeric(fields.live?, *field);
-                if *field == Numeric::Modified {
-                    match op {
-                        Compare::Eq => number >= *value && number < value.saturating_add(86_400_000),
-                        Compare::Le => number < value.saturating_add(86_400_000),
-                        Compare::Gt => number >= value.saturating_add(86_400_000),
-                        _ => compare(number, *op, *value),
-                    }
-                } else {
-                    compare(number, *op, *value)
-                }
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn candidate_membership_is_conservative_until_path_and_metadata_arrive() {
@@ -314,13 +182,13 @@ fn candidate_membership_is_conservative_until_path_and_metadata_arrive() {
         name: "MATCH.txt".into(),
         is_dir: false, is_link: false, size: 2048, modified_ms: 0,
     };
-    let without = PredicateFields { name: "MATCH.txt", path: None, is_dir: false, live: None };
+    let without = PredicateFields { name: "MATCH.txt", path: None, directory: Some(false), size: None, modified_ms: None };
     assert_eq!(ambiguous.evaluate(without), None);
     assert!(!ambiguous.matches(&entry));
     entry.size = 1000;
     assert!(ambiguous.matches(&entry));
     assert_eq!(ambiguous.evaluate(PredicateFields { name: "other.txt", ..without }), Some(true));
-    assert_eq!(ambiguous.evaluate(PredicateFields { is_dir: true, ..without }), Some(true));
+    assert_eq!(ambiguous.evaluate(PredicateFields { directory: Some(true), ..without }), Some(true));
 
     let scope = Prepared::Scope(PathBuf::from(r"C:\owned"), true);
     assert_eq!(scope.evaluate(without), None);

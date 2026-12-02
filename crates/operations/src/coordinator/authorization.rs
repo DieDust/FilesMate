@@ -74,8 +74,9 @@ impl Capture {
     pub fn history(tx: &Transaction) -> io::Result<Self> {
         if tx.authority.is_empty() { return Err(error("History lacks captured parent authorization")); }
         let files = tx.inverse.iter().chain(&tx.completed).filter_map(|action| match action {
-            Inverse::Remove { file, .. } | Inverse::MoveBack { file, .. } => Some(file.clone()),
-            Inverse::Restore(_) => None, // Shell parsing identity has its own receipt check.
+            Inverse::Remove { file, .. } | Inverse::MoveBack { file, .. }
+                | Inverse::MoveBackIdentity { file, .. } | Inverse::RecycleIdentity { file, .. } => Some(file.clone()),
+            Inverse::Restore(_) | Inverse::RestoreDirect { .. } => None, // Bin receipts have their own lease and identity checks.
         }).collect();
         Self::lease(tx.authority.clone(), files, None)
     }

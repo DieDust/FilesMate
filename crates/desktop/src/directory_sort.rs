@@ -74,6 +74,12 @@ pub(crate) fn command_id(key: SortKey) -> u64 {
         SortKey::NameLength => 68513,
         SortKey::ReadOnly => 68514,
         SortKey::Compressed => 68515,
+        SortKey::FolderName => 68516,
+        SortKey::PathLength => 68517,
+        SortKey::Hidden => 68518,
+        SortKey::System => 68519,
+        SortKey::ArchiveFlag => 68520,
+        SortKey::Encrypted => 68521,
     }
 }
 pub(crate) fn unavailable_for_root(id: &str, root: &Path) -> Option<&'static str> {
@@ -125,8 +131,21 @@ impl crate::Browser {
     }
 
     pub(crate) fn directory_sort_keys(&self, cx: &gpui::App) -> Vec<SortKey> {
-        configured(&self.preferences.read(cx).prefs, self.recursive_view(),
-            self.tabs[self.active].options.query.is_some())
+        let mut keys = configured(&self.preferences.read(cx).prefs, self.recursive_view(),
+            self.tabs[self.active].options.query.is_some());
+        if self.tabs[self.active].kind == crate::TabKind::Recycle {
+            let supported = [SortKey::Name, SortKey::Type, SortKey::Size, SortKey::Modified, SortKey::Location];
+            keys.retain(|key| supported.contains(key));
+            for key in supported {
+                if !keys.contains(&key) { keys.push(key); }
+            }
+        }
+        keys
+    }
+    pub(crate) fn directory_sort_label(&self, sort: SortKey) -> &'static str {
+        let column = fm_settings::Column::from_id(sort.id()).expect("SortKey canonical ID");
+        if self.tabs[self.active].kind == crate::TabKind::Recycle { self.details_column_heading(column) }
+        else { label(column) }
     }
 
     pub(crate) fn choose_directory_sort(&mut self, sort: SortKey, cx: &mut gpui::Context<Self>) {
@@ -142,11 +161,15 @@ impl crate::Browser {
             self.operation_error(fm_settings::localization::tr(reason).into(), cx);
             return;
         }
-        let tab = &mut self.tabs[self.active];
+        let tab = &self.tabs[self.active];
         if tab.options.query.is_some() && SortColumn::from_id(sort.id()).is_none() { return; }
         let (active, descending) = tab.options.search.as_ref()
             .map_or((tab.options.sort.id(), tab.options.descending), |search| (search.sort.as_str(), search.descending));
         let descending = if toggle_current && active == sort.id() { !descending } else { descending };
+        self.set_directory_sort(sort, descending, cx);
+    }
+    pub(crate) fn set_directory_sort(&mut self, sort: SortKey, descending: bool, cx: &mut gpui::Context<Self>) {
+        let tab = &mut self.tabs[self.active];
         tab.capture_sort_viewport();
         tab.options.sort = sort;
         tab.options.descending = descending;
@@ -158,8 +181,15 @@ impl crate::Browser {
             draft.sort.column = fm_query::ordering::SortColumn::from_id(sort.id()).unwrap_or_default();
             draft.sort.descending = descending;
         }
-        self.apply_options(cx);
-        self.persist_active_directory_sort(cx);
+        self.commit_directory_sort(cx);
+    }
+    pub(crate) fn commit_directory_sort(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.tabs[self.active].kind == crate::TabKind::Recycle {
+            self.refresh_recycle_projection(cx);
+        } else {
+            self.apply_options(cx);
+            self.persist_active_directory_sort(cx);
+        }
     }
 }
 

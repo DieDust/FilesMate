@@ -17,9 +17,10 @@ fn bookmark_folder_context_node(folder: u64) -> u64 { (1u64 << 44) + 72_000_000 
 fn sort_item_icon(sort: SortKey) -> Icon {
     match sort {
         SortKey::Name => Icon::Details,
-        SortKey::Type | SortKey::Attributes | SortKey::ReadOnly | SortKey::Compressed => Glyph::Info.into(),
-        SortKey::Extension | SortKey::NameLength => Glyph::Document.into(),
-        SortKey::Location => Glyph::Folder.into(),
+        SortKey::Type | SortKey::Attributes | SortKey::ReadOnly | SortKey::Compressed
+        | SortKey::Hidden | SortKey::System | SortKey::ArchiveFlag | SortKey::Encrypted => Glyph::Info.into(),
+        SortKey::Extension | SortKey::NameLength | SortKey::PathLength => Glyph::Document.into(),
+        SortKey::Location | SortKey::FolderName => Glyph::Folder.into(),
         SortKey::FullPath => Glyph::Link.into(),
         SortKey::Tags => Icon::Tag,
         SortKey::Size => Icon::FolderSize,
@@ -45,6 +46,60 @@ impl Commands {
     }
 }
 impl Browser {
+    fn command_palette_items(&self, builder: &mut Commands, cx: &Context<Self>) -> Vec<Item> {
+        use fm_application::context_menu::{implementation, Implementation};
+        use fm_contracts::context_menu::{MenuCommand, MENU_COMMANDS};
+        use fm_settings::localization::tr;
+
+        let mut rows = Vec::new();
+        let preferences = &self.preferences.read(cx).prefs;
+        if let Some(current) = self.palette_context(cx) {
+            if let Ok(model) = self.file_context_menu_model(current, cx) {
+                let pinned = preferences.context_menu.quick_keys();
+                let mut commands: Vec<_> = MENU_COMMANDS.iter().enumerate()
+                    .filter(|(_, spec)| implementation(spec.command) == Implementation::ExistingRoute)
+                    .filter(|(_, spec)| model.rows.iter().any(|row|
+                        row.spec.command == spec.command && row.disabled.is_none())
+                        && self.chrome_action_enabled(spec.key, cx))
+                    .collect();
+                commands.sort_by_key(|(_, spec)| pinned.iter().position(|key| key == spec.key).unwrap_or(usize::MAX));
+                for (index, spec) in commands {
+                    let command = spec.command;
+                    let label = if command == MenuCommand::Rename && current.selected > 1 {
+                        tr("批量重命名")
+                    } else {
+                        crate::shell_ui::context_menu::editor::editing::alias(preferences, spec.key)
+                            .unwrap_or_else(|| tr(spec.label))
+                    };
+                    let icon = ui_catalog::from_action_key(spec.key).and_then(|id| id.spec().icon).unwrap_or(Glyph::More);
+                    rows.push(builder.item(7_160_000 + index as u64, label, icon.into(), true, None, move |s, cx| {
+                        let Some(now) = s.palette_context(cx).filter(|now| now.binding == current.binding) else { return };
+                        if let Ok(model) = s.file_context_menu_model(now, cx) {
+                            let _ = s.dispatch_file_context_command(&model, command, now, cx);
+                        }
+                    }));
+                }
+                if current.selected == 1 && !current.selected_unavailable {
+                    rows.push(builder.item(7_160_101, tr("在文件夹中定位"), Glyph::Folder.into(), true, None,
+                        move |s, cx| {
+                            if s.palette_context(cx).is_some_and(|now| now.binding == current.binding) {
+                                s.system_command(SystemCommand::Reveal, CommandOrigin::Menu, None, cx);
+                            }
+                        }));
+                    rows.push(builder.item(7_160_102, tr("预览"), Glyph::Preview.into(), true, None,
+                        move |s, cx| {
+                            if s.palette_context(cx).is_some_and(|now| now.binding == current.binding) {
+                                s.preview_popup(cx);
+                            }
+                        }));
+                }
+            }
+        }
+        rows.push(builder.item(7_160_103, tr("设置"), Glyph::Settings.into(), true, None, Self::open_settings));
+        rows.push(builder.item(7_160_104, tr("新建标签页"), Glyph::Add.into(), true, None, Self::new_navigation_tab));
+        rows
+    }
+
     fn main_pane_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
         let mut rows=Vec::new();
         use workspace_host::pane_geometry::Layout as PaneLayout;
@@ -88,14 +143,27 @@ impl Browser {
         self.menu=false;self.view_menu.open=false;
         cx.notify();
     }
+    pub(super) fn main_menu_anchor(&self, key: &str, cx: &App) -> Point<Pixels> {
+        self.approved_chrome.anchors.get(key).copied().unwrap_or_else(|| {
+            let m = chrome_ui::metrics(self.theme.read(cx));
+            point(px(m.sidebar_width), px(m.title_height + 75. + m.control_height))
+        })
+    }
+    pub(super) fn bind_main_menu_trigger(&self, key: &str, menu: &mut chrome_ui::menu::MenuView) {
+        let bounds = self.approved_chrome.trigger_bounds.get(key).copied();
+        menu.opener_bounds = bounds;
+        menu.center_anchor = matches!(key, "filter-menu" | "sort-menu" | "command-palette");
+        if let Some(bounds) = bounds.filter(|_| menu.center_anchor) {
+            menu.anchor = point(bounds.center().x, bounds.bottom());
+        }
+    }
     pub(crate) fn consume_main_menu(&mut self,w:&mut Window,cx:&mut Context<Self>) {
         let Some(key)=self.approved_chrome.pending_main.take() else {return};
         let continued = self.approved_chrome.continued_main.take() == Some(key);
         if self.consume_reference_context(key,w,cx){return;}
-        if self.consume_recycle_shared_menu(key,continued,w,cx){return;}
-        let anchor=self.approved_chrome.anchors.get(key).copied().unwrap_or_else(|| {
-            let m=chrome_ui::metrics(self.theme.read(cx));point(px(m.sidebar_width),px(m.title_height+75.+m.control_height))
-        });
+        let anchor=if key == "command-palette" {
+            point(w.viewport_size().width / 2., px(56.))
+        } else { self.main_menu_anchor(key, cx) };
         let mut b=Commands {owner:self.tabs[self.active].session.id,actions:BTreeMap::new(),icons:BTreeMap::new()};
         let items=match key {
             "toolbar-new-folder"=>self.main_new_items(&mut b,cx),
@@ -116,6 +184,7 @@ impl Browser {
             "bookmark-folder-menu"=>self.main_bookmark_folder_items(&mut b,cx),
             "bookmark-folder-context-menu"=>self.main_bookmark_folder_context_items(&mut b,cx),
             "bookmark-item-menu"=>self.main_bookmark_context_items(&mut b,cx),
+            "command-palette"=>self.command_palette_items(&mut b,cx),
             _=>self.main_more_items(&mut b,cx),
         };
         let sort_settings_layout = if key == "column-sort-settings" {
@@ -131,7 +200,6 @@ impl Browser {
         if !reused {self.open_chrome_menu(model,b.icons,b.actions,anchor,w,cx);}
         self.approved_chrome.current_main = Some(key);
         if let Some(menu)=self.current_chrome_menu() {
-            let bounds=self.approved_chrome.trigger_bounds.get(key).copied();
             let context_commands=if matches!(key, "bookmark-menu" | "bookmark-folder-menu") {
                 let prefs = &self.preferences.read(cx).prefs;
                 let folders = crate::settings_tab::bookmarks::Folders::read(prefs);
@@ -144,7 +212,6 @@ impl Browser {
             let row_behavior = bookmarks.then(|| self.bookmark_row_behavior(cx));
             let row_icon = bookmarks.then(|| self.bookmark_menu_icons(cx));
             menu.update(cx,|menu,_|{
-                menu.opener_bounds=bounds;
                 menu.context_commands=context_commands;
                 menu.row_behavior=row_behavior;
                 menu.row_icon=row_icon;
@@ -156,16 +223,16 @@ impl Browser {
             }
         }
         if let Some(menu)=self.current_chrome_menu() {
-            let bounds=self.approved_chrome.trigger_bounds.get(key).copied();
             let title=match key {"filter-menu"=>Some("筛选条件"),"sort-menu"=>Some("排序"),"search-scope-menu"=>Some("搜索范围"),_=>None};
             let theme=self.theme.clone();
             menu.update(cx,|menu,cx|{
                 let subtitle=match key{"filter-menu"=>Some(self.main_filter_scope_caption().into()),
-                    "sort-menu"=>fm_settings::Column::from_id(self.tabs[self.active].options.sort.id())
-                        .map(|column|crate::directory_sort::label(column).to_owned()),_=>None};
+                    "sort-menu"=>Some(self.directory_sort_label(self.tabs[self.active].options.sort).to_owned()),_=>None};
                 menu.heading=title.map(|title|(fm_settings::localization::tr(title).into(),subtitle));
-                menu.center_anchor=matches!(key,"filter-menu"|"sort-menu");
-                if menu.center_anchor {if let Some(bounds)=bounds {menu.anchor=point(bounds.center().x,bounds.bottom());}}
+                self.bind_main_menu_trigger(key, menu);
+                if key == "command-palette" {
+                    menu.enable_named_filter(theme.clone(), "commands.search", "commands.empty", cx);
+                }
                 for (id,title) in [(69201,"文件类别"),(69206,"扩展名"),(69202,"文件大小"),(69203,"修改日期")] {menu.submenu_titles.insert(id,fm_settings::localization::tr(title).into());}
                 let mut specs=Vec::new();
                 if key=="filter-menu" {
@@ -322,14 +389,13 @@ impl Browser {
 
     fn main_sort_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
         let tab=&self.tabs[self.active];
-        let enabled=tab.kind==TabKind::Directory && self.chrome_action_enabled("sort-menu",cx);
+        let enabled=matches!(tab.kind, TabKind::Directory | TabKind::Recycle) && self.chrome_action_enabled("sort-menu",cx);
         let mut rows=Vec::new();
         let active_id=tab.options.search.as_ref().map(|v|v.sort.as_str()).unwrap_or(tab.options.sort.id());
         for sort in self.directory_sort_keys(cx) {
             let id=crate::directory_sort::command_id(sort);
-            let column=fm_settings::Column::from_id(sort.id()).expect("SortKey canonical ID");
             let reason=crate::directory_sort::unavailable(sort.id()).map(|r|fm_settings::localization::tr(r).to_string());
-            rows.push(b.item(id,crate::directory_sort::label(column),sort_item_icon(sort),enabled&&reason.is_none(),Some(active_id==sort.id()),move|s,cx|{
+            rows.push(b.item(id,self.directory_sort_label(sort),sort_item_icon(sort),enabled&&reason.is_none(),Some(active_id==sort.id()),move|s,cx|{
                 s.activate_directory_sort(sort, cx);
             }).radio(68500).disabled_reason(reason));
         }
@@ -340,11 +406,7 @@ impl Browser {
             rows.push(b.item(68510+i,fm_settings::localization::tr(label),(if descending {Glyph::SortDescending}else{Glyph::SortAscending}).into(),enabled&&crate::directory_sort::available(key),Some(tab.options.search.as_ref().map(|s|s.descending).unwrap_or(tab.options.descending)==descending),move|s,cx|{
                 let options=&s.tabs[s.active].options;let key=options.search.as_ref().map(|v|v.sort.as_str()).unwrap_or(options.sort.id());
                 if let Some(reason)=crate::directory_sort::unavailable(key){s.operation_error(fm_settings::localization::tr(reason).into(),cx);return;}
-                let tab=&mut s.tabs[s.active];tab.capture_sort_viewport();tab.options.descending=descending;
-                if let Some(search)=&mut tab.options.search {search.descending=descending;}
-                if let Some(draft)=&mut tab.search_draft {draft.sort.descending=descending;}
-                s.apply_options(cx);
-                s.persist_active_directory_sort(cx);
+                s.set_directory_sort(options.sort, descending, cx);
             }).radio(68510).disabled_reason(Some(fm_settings::localization::tr(crate::directory_sort::unavailable(key).unwrap_or(if descending{"降序"}else{"升序"})).into())));
         }
         rows.push(Item::separator());
@@ -353,7 +415,7 @@ impl Browser {
             rows.push(b.item(68530+i,label,match i {0=>Glyph::Folder.into(),1=>Glyph::Document.into(),_=>Glyph::Sort.into()},enabled,Some(tab.options.grouping==grouping),move|s,cx|{
                 if s.tabs[s.active].options.grouping!=grouping {
                     let tab=&mut s.tabs[s.active];tab.capture_sort_viewport();tab.options.grouping=grouping;
-                    s.apply_options(cx);s.persist_active_directory_sort(cx);
+                    s.commit_directory_sort(cx);
                 }
             }).radio(68530));
         }
@@ -363,7 +425,7 @@ impl Browser {
         use filter_settings::Section;
         let Some(menu)=self.current_chrome_menu() else{return;};
         let mut tools=BTreeMap::new();let mut actions=BTreeMap::new();
-        let targets:Vec<_>=match key{"filter-menu"=>vec![(69201,69480,Section::Categories),(69206,69481,Section::Extensions)],"sort-menu"|"recycle-sort-menu"=>vec![(0,69482,Section::SortItems)],_=>vec![]};
+        let targets:Vec<_>=match key{"filter-menu"=>vec![(69201,69480,Section::Categories),(69206,69481,Section::Extensions)],"sort-menu"=>vec![(0,69482,Section::SortItems)],_=>vec![]};
         for (owner,id,section) in targets {
             let label=match section{Section::Categories=>"管理类别",Section::Extensions=>"管理扩展名",Section::SortItems=>"管理排序"};
             tools.insert(owner,Item::command(id,fm_settings::localization::tr(label)));
@@ -640,6 +702,8 @@ impl Browser {
     }
     fn main_more_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
         let mut rows=Vec::new();
+        rows.push(b.item(68658, fm_settings::localization::tr("commands.title"), Glyph::Search.into(),
+            true, None, |s, cx| s.queue_main_menu("command-palette", cx)).shortcut("Ctrl+Shift+P"));
         // A visible public command for the verified current directory also supports
         // keyboard/assistive clients whose provider has no ShowContextMenu support.
         let owner_directory=self.tabs.get(self.active)
@@ -664,7 +728,7 @@ impl Browser {
             rows.push(b.item(7_101_109, fm_settings::localization::tr("字母定位"),
                 Glyph::Sort.into(), self.alphabet_eligible(cx), None, Self::toggle_alphabet_grid));
         }
-        for key in keys.iter().filter_map(|key|fm_settings::toolbar_layout::ITEM_KEYS.into_iter().find(|candidate|candidate==key)) {
+        for key in keys.iter().filter_map(|key|chrome_ui::toolbar_plan::overflow_key(key)) {
             let spec=ui_catalog::from_action_key(key).unwrap().spec();
             let item=self.preview_toolbar(cx).item(key);
             if !item.visible {continue;}

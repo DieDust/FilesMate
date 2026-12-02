@@ -101,14 +101,17 @@ impl PreviewWindow {
     }
     pub(super) fn workbook_ready(&self)->bool {
         self.mode==PaneMode::Preview && !self.loading && self.available && self.file.path.extension()
-            .is_some_and(|v|v.eq_ignore_ascii_case("xlsx")) && self.office_pages.document().is_some()
+            .is_some_and(|v|v.eq_ignore_ascii_case("xlsx")) && self.office_pages.worksheet().is_some()
     }
     pub(super) fn switch_sheet(&mut self,id:u32,cx:&mut Context<Self>)->bool {
         if !self.workbook_ready() || !self.workbook_tabs.doc.upgrade().zip(self.document.as_ref()).is_some_and(|(previous,current)|Arc::ptr_eq(&previous,current)) {return false}
         if self.office_pages.select_sheet(id){cx.notify();true}else{false}
     }
     pub(super) fn sheet_key(&mut self,k:&Keystroke,w:&mut Window,cx:&mut Context<Self>)->bool {
-        if !self.workbook_ready(){return false}
+        if !self.workbook_ready() || self.office_find || self.office.as_ref().is_some_and(|view|
+            crate::office_native::NativeOffice::waiting(view, cx) || crate::office_native::NativeOffice::showing(view, cx)) {
+            return false;
+        }
         let tabs=self.office_pages.sheets();
         let Some(index)=tabs.iter().position(|(_,_,active)|*active) else{return false};
         if !k.modifiers.modified() && matches!(k.key.as_str(), "enter" | "space") {
@@ -147,7 +150,7 @@ impl PreviewWindow {
         let colors = markdown_view::colors::surface(t, surface);
         let active_ink = markdown_view::colors::readable(t.accent, t.selected, 4.5);
         let mut strip=div().id("office-sheet-strip").flex_1().min_w_0()
-            .h(px(common_header::metrics(t).toolbar_height.max(32.))).flex().items_center()
+            .h(px(common_header::metrics(t).toolbar_height.max(32.))).flex().items_center().gap(px(4.)).p(px(1.))
             .overflow_x_scroll().track_scroll(&self.workbook_tabs.scroll);
         for (id,label,selected) in tabs {
             let focus=self.workbook_tabs.focus.entry(id).or_insert_with(||cx.focus_handle()).clone();
@@ -155,7 +158,7 @@ impl PreviewWindow {
             let bound=self.workbook_tabs.doc.clone();
             let row=div().id(("office-sheet-tab",id as usize)).track_focus(&focus).tab_stop(selected)
                 .cursor_pointer().flex_shrink_0().h_full().flex().items_center()
-                .min_w(px(56.)).max_w(px(196.)).px(px(t.gap)).border_b_2()
+                .min_w(px(56.)).max_w(px(196.)).px(px(t.gap)).rounded(px(crate::ui_style::CornerRadii::new(t).control)).border_1()
                 .border_color(if selected { rgb(t.accent) } else { rgba(0) })
                 .when(selected, |d| d.bg(rgb(t.selected)))
                 .text_color(rgb(if selected { active_ink } else { colors.text }))

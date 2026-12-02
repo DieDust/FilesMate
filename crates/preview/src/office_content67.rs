@@ -11,7 +11,15 @@ const PICTURE_CHARS: usize = 26_000;
 const MAX_PAGES: usize = 40;
 const MAX_ROWS: usize = 500;
 const MAX_COLS: usize = 48;
-pub fn supported(ext:&str)->bool { matches!(ext,"docx"|"xlsx"|"pptx") }
+fn family(ext: &str) -> Option<&'static str> {
+    match ext {
+        "docx" | "docm" | "dotx" | "dotm" => Some("docx"),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => Some("xlsx"),
+        "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => Some("pptx"),
+        _ => None,
+    }
+}
+pub fn supported(ext: &str) -> bool { family(ext).is_some() }
 
 #[derive(Serialize,Deserialize)]
 enum Item {
@@ -152,6 +160,7 @@ fn sheet<R:Read+Seek>(p:&mut Package<'_,R>,path:&str,shared:&[String],out:&mut C
     Ok(())
 }
 pub fn worker(input:&mut(impl Read+Seek),ext:&str,cancel:&Cancel)->io::Result<String>{
+    let ext = family(ext).ok_or_else(|| invalid("Unknown Office content type"))?;
     let parts=directory(input,cancel)?;let mut p=Package{input,parts,budget:super::XML_BYTES,cancel};
     let mut out=Content::default();let links=p.links("")?;
     let fallback=match ext{"docx"=>"word/document.xml","xlsx"=>"xl/workbook.xml","pptx"=>"ppt/presentation.xml",_=>return Err(invalid("Unknown Office content type"))};

@@ -32,6 +32,12 @@ impl RecyclePageState {
     pub fn selected_count(&self) -> usize { self.selected.len() }
     /// Apply a captured batch atomically with one list scan, bounded selection storage.
     pub fn replace_selection(&mut self, identities: &[RecycleIdentity]) -> bool {
+        // A running job already owns its restore request. A filter can clear
+        // the visible selection without adding or changing any job targets.
+        if identities.is_empty() {
+            self.selected.clear();
+            return true;
+        }
         if self.running || identities.len() > MAX_SELECTION { return false; }
         let requested: HashSet<_> = identities.iter().cloned().collect();
         if requested.len() != identities.len() { return false; }

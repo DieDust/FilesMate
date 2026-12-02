@@ -27,6 +27,20 @@ pub fn type_cell(cell: Div, width: f32, details: &DetailsMetrics) -> Div {
     cell.px(px(padding)).flex().items_center()
         .when(!details.left_align_type, |d| d.justify_center())
 }
+pub fn metadata_cell(cell: Div, column: Column, value: String, theme: &ThemeSnapshot, details: &DetailsMetrics) -> Div {
+    use crate::ui_elided_label::{Elide, label};
+    let cell = cell.px(px(details.cell_padding));
+    if column == Column::Size {
+        return cell.flex().items_center().justify_end().text_right()
+            .child(div().min_w_0().truncate().child(if value.is_empty() { "—".to_owned() } else { value }));
+    }
+    let elide = match column {
+        Column::Location | Column::FullPath => Elide::Middle,
+        Column::Modified => Elide::Timestamp,
+        _ => Elide::Tail,
+    };
+    cell.child(label(value, theme.details_font_size, elide))
+}
 pub(crate) fn folder_badge_width(label: &str, details: &DetailsMetrics) -> f32 {
     // The bundled CJK labels use full-width glyphs. Allow one em per glyph
     // plus the inset, while keeping the regular badge width for shorter labels.

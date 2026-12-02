@@ -922,12 +922,19 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
     'scan: while !shared.stopped() {
         let mut worked = false;
         let now = Instant::now();
+        if now >= storage_available {
+            // A volume can fill its USN journal even when there are no
+            // filename notifications or while its next replay is scheduled later.
+            for &index in indices {
+                recovery[index].refresh_pressure(&scopes[index], now);
+            }
+        }
         let sample_disk = now >= storage_available && {
             let state = shared.state.lock().unwrap_or_else(|error| error.into_inner());
             indices.iter().any(|&index| {
                 let mail = &state[index];
                 mail.status.scanning || mail.pending_since.is_some() || mail.merge_due(now)
-                    || mail.wal.due(now) || mail.status.ready && recovery[index].due(now)
+                    || mail.wal.due(now) || mail.status.ready && recovery[index].periodic_due(now, false)
             })
         };
         let disk_busy = sample_disk
@@ -946,13 +953,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             if shared.stopped() {
                 break 'scan;
             }
-            let watcher_batch = {
-                let state = shared.state.lock().unwrap_or_else(|error| error.into_inner());
-                state[index].pending_since.is_some()
-            };
-            let capacity_pressure = (watcher_batch || recovery[index].pending()
-                || disk_busy && recovery[index].due(now))
-                && recovery[index].pressure(scope, now);
+            let capacity_pressure = recovery[index].under_pressure();
             let job = (|| {
                 let mut mailboxes = shared.state.lock().unwrap_or_else(|error| error.into_inner());
                 let now = Instant::now();
@@ -960,7 +961,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     let other = &mailboxes[peer];
                     peer != index && other.status.ready && !other.force_full
                         && !recovery[peer].waiting_for_full()
-                        && other.wants_reconcile(recovery[peer].pending(), &schedules[peer], now)
+                        && (other.wants_reconcile(recovery[peer].pending(), &schedules[peer], now)
+                            || !other.rescan && other.watching == Some(true)
+                                && recovery[peer].periodic_due(now, true))
                 });
                 let mail = &mut mailboxes[index];
                 match &mail.bootstrap {
@@ -970,7 +973,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     Bootstrap::Complete => {}
                 }
                 let watches = mail.watching == Some(true);
-                if !disk_busy && mail.wal.due(now) {
+                if !disk_busy && !capacity_pressure && mail.wal.due(now) {
                     return Some(Work::Checkpoint);
                 }
                 let continuing = recovery[index].pending() && !mail.force_full;
@@ -1009,8 +1012,8 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     };
                     return Some(Work::Reconcile { mode, watcher_initialized, defer_full });
                 }
-                if mail.status.ready && watches && !mail.rescan && recovery[index].due(now)
-                    && (!disk_busy || capacity_pressure)
+                if mail.status.ready && watches && !mail.rescan
+                    && recovery[index].periodic_due(now, disk_busy)
                 {
                     if let Some(batch) = mail.take_batch() {
                         return Some(Work::Update(batch, true));
@@ -1054,7 +1057,11 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     }
                     result.map(|publication| publication.skipped)
                 }
-                Work::Update(batch, true) => recovery[index].update(scope, index, shared, batch),
+                Work::Update(batch, true) => {
+                    let result = recovery[index].update(scope, index, shared, batch);
+                    replay_pending = result.is_ok() && recovery[index].under_pressure();
+                    result
+                }
                 Work::Update(batch, false) => store::update(scope, Job::Changes(batch), index, shared.clone()),
                 Work::Checkpoint => {
                     let done = store::checkpoint_wal(scope, shared).unwrap_or(false);

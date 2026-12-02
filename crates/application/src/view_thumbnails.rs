@@ -49,6 +49,7 @@ pub struct Request {
     pub token: Token,
     pub entry: Entry,
     pub cancel: Cancel,
+    pub limits: fm_settings::view_preferences::ThumbnailPreferences,
 }
 pub use fm_preview::thumbnails::{FolderFileTypes, FolderOccupancy};
 
@@ -88,6 +89,9 @@ impl Event {
     }
 }
 trait Backend: Send + Sync + 'static {
+    fn permits_read(&self, _entry: &Entry, _limits: fm_settings::view_preferences::ThumbnailPreferences) -> bool {
+        true
+    }
     fn current(&self, entry: &Entry) -> io::Result<bool>;
     fn discover(&self, entry: &Entry, cancel: &Cancel) -> io::Result<Vec<Entry>>;
     fn folder_stamp(&self, entry: &Entry) -> io::Result<u128> {
@@ -105,6 +109,10 @@ trait Backend: Send + Sync + 'static {
 }
 struct Native;
 impl Backend for Native {
+    fn permits_read(&self, entry: &Entry, limits: fm_settings::view_preferences::ThumbnailPreferences) -> bool {
+        let network = fm_platform_windows::thumbnail_preview::network_volume(&entry.file.path);
+        if entry.is_dir { !network } else { limits.permits_size(entry.size, network) }
+    }
     fn folder_stamp(&self, entry: &Entry) -> io::Result<u128> {
         Ok(std::fs::metadata(&entry.file.path)?
             .modified()?
@@ -119,7 +127,10 @@ impl Backend for Native {
         ))
     }
     fn discover(&self, entry: &Entry, cancel: &Cancel) -> io::Result<Vec<Entry>> {
-        thumbnails::discover(entry, cancel)
+        if cancel.is_cancelled() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+        if entry.is_dir { return thumbnails::discover(entry, cancel); }
+        Ok((!entry.is_link && thumbnails::supports_file(&entry.file.path))
+            .then(|| entry.clone()).into_iter().collect())
     }
     fn begin_discovery(
         &self,
@@ -215,6 +226,11 @@ impl State {
         self.cache.push_back(cached);
         Some(pixels)
     }
+    fn cached_folder_poster(&mut self, wanted: &Key) -> Option<Arc<Pixels>> {
+        let key = self.cache.iter().filter(|item| same_video_version(&item.key, wanted))
+            .min_by_key(|item| (item.key.edge < wanted.edge, item.key.edge.abs_diff(wanted.edge)))?.key.clone();
+        self.cached(&key)
+    }
     fn store(&mut self, key: Key, pixels: Arc<Pixels>) {
         // Expire older content for the same file path, including sub-millisecond changes.
         self.evict(|old| old.id == key.id && old.path == key.path && old.stamp != key.stamp);
@@ -240,10 +256,30 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    disk: Mutex<DiskState>,
+}
+struct DiskState {
+    root: Option<PathBuf>,
+    enabled: Option<bool>,
+    cache: Option<disk_cache::Cache>,
+}
+impl Shared {
+    fn maintain_disk(&self) {
+        let enabled = PERSIST_THUMBNAILS.load(Ordering::Acquire);
+        let mut disk = self.disk.lock().unwrap();
+        if disk.enabled == Some(enabled) { return; }
+        disk.enabled = Some(enabled);
+        disk.cache = None;
+        if let Some(root) = &disk.root {
+            if enabled { disk.cache = disk_cache::Cache::open(root).ok(); }
+            else { let _ = disk_cache::remove(root); }
+        }
+    }
 }
 struct Driver {
     shared: Arc<Shared>,
 }
+static INSTANCE: OnceLock<Mutex<Weak<Driver>>> = OnceLock::new();
 impl Drop for Driver {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
@@ -283,7 +319,6 @@ pub struct Stats {
 }
 impl Service {
     pub fn shared() -> io::Result<Self> {
-        static INSTANCE: OnceLock<Mutex<Weak<Driver>>> = OnceLock::new();
         let mut instance = INSTANCE
             .get_or_init(|| Mutex::new(Weak::new()))
             .lock()
@@ -295,6 +330,24 @@ impl Service {
         *instance = Arc::downgrade(&service.0);
         Ok(service)
     }
+    /// Release decoded pixels once view demand has been cancelled. The disk cache
+    /// remains available to refill the next visible view.
+    pub fn release_idle_cache() {
+        let Some(driver) = INSTANCE.get().and_then(|slot| slot.lock().ok()?.upgrade()) else { return; };
+        let retired = {
+            let mut state = driver.shared.state.lock().unwrap();
+            state.prune();
+            if !state.active.is_empty() { return; }
+            state.bytes = 0;
+            std::mem::take(&mut state.cache)
+        };
+        drop(retired);
+        if let Ok(disk) = driver.shared.disk.try_lock() {
+            if let Some(cache) = disk.cache.as_ref() {
+                cache.release_page_cache();
+            }
+        }
+    }
     #[cfg(test)]
     fn start(backend: Arc<dyn Backend>) -> io::Result<Self> {
         Self::start_worker(backend, None)
@@ -303,12 +356,15 @@ impl Service {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            disk: Mutex::new(DiskState { root: cache_root, enabled: None, cache: None }),
         });
-        let worker = shared.clone();
-        thread::Builder::new()
-            .name("view-thumbnails".into())
-            .spawn(move || run(worker, backend, cache_root))?;
-        Ok(Self(Arc::new(Driver { shared })))
+        let service = Self(Arc::new(Driver { shared: shared.clone() }));
+        for (name, video) in [("view-photo-thumbnails", false), ("view-video-thumbnails", true)] {
+            let shared = shared.clone();
+            let backend = backend.clone();
+            thread::Builder::new().name(name.into()).spawn(move || run(shared, backend, video))?;
+        }
+        Ok(service)
     }
     pub fn receiver(&self, owner: u64) -> io::Result<Receiver> {
         let mut state = self.0.shared.state.lock().unwrap();
@@ -562,27 +618,19 @@ fn emit(shared: &Shared, event: Event, cancel: &Cancel) -> bool {
         state.prune();
     }
 }
-fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, cache_root: Option<PathBuf>) {
+fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, video: bool) {
     let _ = fm_platform_windows::thumbnail_preview::lower_background_priority();
     let mut folders = discovery::Store::default();
-    let mut disk = None;
-    let mut last_policy = None;
     loop {
-        let enabled = PERSIST_THUMBNAILS.load(Ordering::Acquire);
-        if last_policy != Some(enabled) {
-            last_policy = Some(enabled);
-            disk = None;
-            if let Some(root) = &cache_root {
-                if enabled { disk = disk_cache::Cache::open(root).ok(); }
-                else { let _ = disk_cache::remove(root); }
-            }
+        shared.maintain_disk();
+        if !video {
+            let (owners, epoch) = {
+                let state = shared.state.lock().unwrap();
+                (state.owners.clone(), state.discovery_epoch)
+            };
+            folders.maintain(&owners, epoch);
+            shared.state.lock().unwrap().discovery_stats = folders.stats();
         }
-        let (owners, epoch) = {
-            let state = shared.state.lock().unwrap();
-            (state.owners.clone(), state.discovery_epoch)
-        };
-        folders.maintain(&owners, epoch);
-        shared.state.lock().unwrap().discovery_stats = folders.stats();
         let work = {
             let mut state = shared.state.lock().unwrap();
             loop {
@@ -590,12 +638,14 @@ fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, cache_root: Option<PathBu
                 if state.closed {
                     return;
                 }
-                if let Some(token) = state.queue.pop_front() {
-                    if let Some(work) = state.active.get(&token).cloned() {
-                        break Some(work);
-                    }
+                let next = state.queue.iter().position(|token| {
+                    let entry = &state.active[token].request.entry;
+                    (!entry.is_dir && thumbnails::is_video(&entry.file.path)) == video
+                });
+                if let Some(token) = next.and_then(|index| state.queue.remove(index)) {
+                    break state.active.get(&token).cloned();
                 }
-                if state.queue.is_empty() {
+                if !video {
                     if let Some(work) = state
                         .active
                         .values()
@@ -610,23 +660,21 @@ fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, cache_root: Option<PathBu
                         break Some(work);
                     }
                 }
-                if state.queue.is_empty() {
-                    drop(
-                        shared
-                            .changed
-                            .wait_timeout(state, Duration::from_millis(100))
-                            .unwrap(),
-                    );
-                    break None;
-                }
+                drop(
+                    shared
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap(),
+                );
+                break None;
             }
         };
         let Some(work) = work else {
             continue;
         };
         let token = work.request.token;
-        let result = process(&shared, backend.as_ref(), &work, &mut folders, disk.as_mut());
-        shared.state.lock().unwrap().discovery_stats = folders.stats();
+        let result = process(&shared, backend.as_ref(), &work, &mut folders);
+        if !video { shared.state.lock().unwrap().discovery_stats = folders.stats(); }
         if result.is_err() {
             settle_failed(&shared, token);
         }
@@ -673,7 +721,6 @@ fn process(
     backend: &dyn Backend,
     work: &Work,
     folders: &mut discovery::Store,
-    disk: Option<&mut disk_cache::Cache>,
 ) -> io::Result<()> {
     let request = &work.request;
     let guard = fm_contracts::file_reads()
@@ -683,7 +730,7 @@ fn process(
             &request.cancel,
         )
         .map_err(io::Error::other)?;
-    let result = process_with_cancel(shared, backend, work, folders, &guard.cancel, disk);
+    let result = process_with_cancel(shared, backend, work, folders, &guard.cancel);
     if guard.cancel.is_cancelled() {
         Err(io::Error::new(io::ErrorKind::Interrupted, "thumbnail read interrupted"))
     } else {
@@ -694,10 +741,7 @@ fn process(
 fn folder_registration(shared: &Shared, path: &Path, edge: u32) -> Option<(Key,Option<Arc<Pixels>>)> {
     let (id,size,stamp) = poster_stat::version(path)?;
     let wanted = Key { id,path:path.to_owned(),size,stamp,modified_ms:(stamp/1_000_000) as u64,edge };
-    let mut state = shared.state.lock().unwrap();
-    let key = state.cache.iter().filter(|c| same_video_version(&c.key,&wanted))
-        .min_by_key(|c| (c.key.edge < edge,c.key.edge.abs_diff(edge))).map(|c|c.key.clone());
-    let pixels = key.and_then(|k|state.cached(&k));
+    let pixels = shared.state.lock().unwrap().cached_folder_poster(&wanted);
     Some((wanted,pixels))
 }
 
@@ -733,10 +777,14 @@ fn process_with_cancel(
     work: &Work,
     folders: &mut discovery::Store,
     cancel: &Cancel,
-    mut disk: Option<&mut disk_cache::Cache>,
 ) -> io::Result<()> {
     let request = &work.request;
     let token = request.token;
+    if !backend.permits_read(&request.entry, request.limits) {
+        emit(shared, Event::DiscoveryFailed { token }, cancel);
+        continue_discovery(shared, token, true);
+        return Ok(());
+    }
     if !backend.current(&request.entry)? {
         // Retrying an obsolete captured root would spin until the directory watch updates it.
         emit(shared, Event::DiscoveryFailed { token }, cancel);
@@ -812,7 +860,6 @@ fn process_with_cancel(
             return Ok(());
         }
         let current = state.active.get_mut(&token).unwrap();
-        current.folder_video=registration.map(|(key,p)|(key,p.is_some()));
         current.candidates = candidates.clone();
         current.manifest_sent = request.entry.is_dir;
     }
@@ -831,6 +878,19 @@ fn process_with_cancel(
     {
         return Ok(());
     }
+    if let Some((key, poster)) = registration {
+        // A parallel video completion must follow the folder manifest in the event queue.
+        let late_poster = {
+            let mut state = shared.state.lock().unwrap();
+            if !state.live(token) { return Ok(()); }
+            let late = if poster.is_none() { state.cached_folder_poster(&key) } else { None };
+            state.active.get_mut(&token).unwrap().folder_video = Some((key, poster.is_some() || late.is_some()));
+            late
+        };
+        if let Some(pixels) = late_poster {
+            emit(shared, Event::FolderPoster { token, pixels: Some(pixels) }, cancel);
+        }
+    }
     if candidates.is_empty() && !request.entry.is_dir {
         emit(
             shared,
@@ -846,11 +906,16 @@ fn process_with_cancel(
         if cancel.is_cancelled() {
             return Ok(());
         }
+        let verified_source = candidate == request.entry;
+        if !verified_source && !backend.permits_read(&candidate, request.limits) {
+            emit(shared, Event::Image { token, candidate, pixels: None }, cancel);
+            continue;
+        }
         // Defensive boundary for custom backends as well as native discovery.
         if request.entry.is_dir && thumbnails::is_video(&candidate.file.path) {
             return Err(io::Error::other("video must be a cache-only folder insert"));
         }
-        match backend.current(&candidate) {
+        match if verified_source { Ok(true) } else { backend.current(&candidate) } {
             Ok(true) => {}
             Ok(false) => {
                 folders.remove(&request.entry);
@@ -896,12 +961,11 @@ fn process_with_cancel(
         };
         let standalone_video=!request.entry.is_dir && thumbnails::is_video(&candidate.file.path);
         if standalone_video { publish_folder_poster(shared,&key.path,Some(&key),None); }
-        let allow_disk = disk.is_some() && disk_cache::eligible(&candidate)
-            && PERSIST_THUMBNAILS.load(Ordering::Acquire);
+        let allow_disk = disk_cache::eligible(&candidate) && PERSIST_THUMBNAILS.load(Ordering::Acquire);
         let cached = shared.state.lock().unwrap().cached(&key);
         let cached = cached.or_else(|| {
             if !allow_disk { return None; }
-            disk.as_deref().and_then(|cache| cache.get(&key)).map(Arc::new)
+            shared.disk.lock().unwrap().cache.as_ref().and_then(|cache| cache.get(&key)).map(Arc::new)
         });
         let save = allow_disk && cached.is_none();
         let pixels = cached.or_else(|| {
@@ -951,7 +1015,7 @@ fn process_with_cancel(
             return Ok(());
         }
         if save && !cancel.is_cancelled() && PERSIST_THUMBNAILS.load(Ordering::Acquire) {
-            if let (Some(cache), Some(pixels)) = (disk.as_deref_mut(), pixels) {
+            if let (Some(cache), Some(pixels)) = (shared.disk.lock().unwrap().cache.as_mut(), pixels) {
                 let _ = cache.put(&key, &pixels);
             }
         }
