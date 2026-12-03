@@ -1078,7 +1078,8 @@ impl Coordinator {
                 }
                 Ok((Some(file), is_move, ItemState::Complete))
             }
-            FileCommand::Undo | FileCommand::Redo | FileCommand::BatchRename { .. } => {
+            FileCommand::Undo | FileCommand::Redo | FileCommand::BatchRename { .. }
+            | FileCommand::RestoreRecycleBin | FileCommand::EmptyRecycleBin => {
                 unreachable!()
             }
         }

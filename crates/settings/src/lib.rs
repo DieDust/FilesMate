@@ -923,6 +923,7 @@ mod tests {
         }];
         snapshot.preferences.navigation.tabs = vec![SavedTab {
             page_kind: SavedPageKind::Directory,
+            pinned: false,
             panes: None,
             directory: file.into(),
             options: fm_contracts::ViewOptions {

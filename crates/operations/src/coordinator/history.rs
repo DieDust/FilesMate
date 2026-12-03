@@ -89,6 +89,17 @@ pub struct RecoveryReview {
     pub notice: String,
     pub snapshot: Option<HistorySnapshot>,
 }
+/// Identifies one recycle service request admitted to the durable history.
+pub struct RecycleReceipt {
+    operation: u64,
+    command: FileCommand,
+}
+impl RecycleReceipt {
+    pub fn operation(&self) -> u64 {
+        self.operation
+    }
+}
+
 fn zero(value: &u64) -> bool { *value == 0 }
 fn disabled(value: &bool) -> bool { !*value }
 #[derive(Serialize, Deserialize)]
@@ -605,6 +616,74 @@ impl Coordinator {
         }
         report
     }
+    fn reserve_history_space(&mut self) -> io::Result<()> {
+        if self.seen.len() >= ENTRY_LIMIT {
+            return Err(error("durable admission id budget reached; no eviction"));
+        }
+        let checkpoint = self.checkpoint_size()?;
+        if self.user_captured && self.journal.metadata()?.len().saturating_add((checkpoint * 3 + MAX_FRAME_BYTES * 2 + 8192) as u64) > JOURNAL_LIMIT { self.rotate_journal()?; }
+        if checkpoint > RECORD_LIMIT
+            || self
+                .journal
+                .metadata()?
+                .len()
+                .saturating_add((checkpoint.saturating_mul(3) + MAX_FRAME_BYTES * 2 + 4096) as u64)
+                > JOURNAL_LIMIT
+        {
+            return Err(error(
+                "insufficient durable history reservation; no mutation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn begin_recycle_receipt(
+        &mut self,
+        operation: u64,
+        command: FileCommand,
+    ) -> io::Result<RecycleReceipt> {
+        if !command.is_recycle_receipt()
+            || operation == 0
+            || self.active_operation.is_some()
+            || self.uncertain
+            || self.provenance.is_some()
+            || self.seen.contains(&operation)
+            || self.user_captured && self.seen.last().is_some_and(|id| operation <= *id)
+        {
+            return Err(error("Recycle operation is not admissible"));
+        }
+        self.reserve_history_space()?;
+        self.history_relocations.clear();
+        self.completed_move = None;
+        self.log(serde_json::json!({"event":"recycle_pending","operation":operation,"command":command}))?;
+        self.seen.insert(operation);
+        self.uncertain = true;
+        self.external_checkpoint()?;
+        self.active_operation = Some(operation);
+        Ok(RecycleReceipt { operation, command })
+    }
+
+    pub fn finish_recycle_receipt(
+        &mut self,
+        receipt: RecycleReceipt,
+        items: Vec<ItemReceipt>,
+    ) -> io::Result<FileReport> {
+        if self.active_operation != Some(receipt.operation) || !self.uncertain
+            || items.is_empty() || items.iter().any(|item| item.undoable)
+        {
+            return Err(error("Recycle result has no active history reservation"));
+        }
+        self.uncertain = items.iter().any(|item| matches!(item.state, ItemState::OutcomeUnknown(_)));
+        let report = FileReport {
+            operation: receipt.operation,
+            command: receipt.command,
+            items,
+            undo_depth: self.undo.len(),
+            changed: Vec::new(),
+        };
+        Ok(self.finish_history(None, report))
+    }
+
     fn begin_history(
         &mut self,
         request: &FileRequest,
@@ -642,23 +721,7 @@ impl Coordinator {
             ));
         }
         if direction.is_none() { self.prepare_active_history(self.active_history_limit)?; }
-        if self.seen.len() >= ENTRY_LIMIT {
-            return Err(error("durable admission id budget reached; no eviction"));
-        }
-        let checkpoint = self.checkpoint_size()?;
-        if self.user_captured && self.journal.metadata()?.len().saturating_add((checkpoint * 3 + MAX_FRAME_BYTES * 2 + 8192) as u64) > JOURNAL_LIMIT { self.rotate_journal()?; }
-        if checkpoint > RECORD_LIMIT
-            || self
-                .journal
-                .metadata()?
-                .len()
-                .saturating_add((checkpoint.saturating_mul(3) + MAX_FRAME_BYTES * 2 + 4096) as u64)
-                > JOURNAL_LIMIT
-        {
-            return Err(error(
-                "insufficient durable history reservation; no mutation",
-            ));
-        }
+        self.reserve_history_space()?;
         self.log(serde_json::json!({"event":"history_begin","schema":HISTORY_SCHEMA,"request":request,"direction":direction}))?;
         self.seen.insert(request.captured.id);
         self.active_operation = Some(request.captured.id);
@@ -749,6 +812,9 @@ impl Coordinator {
         conflict: impl FnMut(FileConflict) -> ConflictChoice,
     ) -> FileReport {
         self.completed_move = None;
+        if request.command.is_recycle_receipt() {
+            return self.admission_failure(request, error("Recycle receipts cannot be executed"));
+        }
         if let Some(bytes) = content
             && (!matches!(request.command, FileCommand::Create { directory: false, .. })
                 || !request.captured.sources.is_empty() || bytes.is_empty()

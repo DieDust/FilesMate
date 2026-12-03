@@ -28,6 +28,7 @@ pub struct Pump {
     pub terminal: bool,
     pub restore_terminal: bool,
     pub empty_terminal: bool,
+    pub empty_receipt: Option<(u64, Option<Failure>)>,
     pub errors: Vec<Failure>,
     pub progress: Option<OperationProgress>,
     pub directories: Vec<std::path::PathBuf>,
@@ -170,12 +171,21 @@ impl Coordinator {
             if let Some(ticket)=batch.terminal {
                 page.listing=false;page.list_cancel_requested=false;
                 output.terminal=true;
-                if page.emptying {output.empty_terminal=true;page.emptying=false;}
+                if page.emptying {
+                    output.empty_terminal = true;
+                    output.empty_receipt = Some((ticket.operation, batch.errors.first().cloned()));
+                    page.emptying = false;
+                }
                 if !page.selection.is_empty() {
                     output.restore_terminal=true;
                     let items=if !batch.item_reports.is_empty() { batch.item_reports } else {
-                        page.selection.iter().cloned().zip(batch.results).map(|(identity,result)| RestoreItemReport {
-                            identity, result, error: batch.errors.first().cloned(),
+                        let mut results = batch.results.into_iter();
+                        page.selection.iter().cloned().map(|identity| RestoreItemReport {
+                            identity,
+                            result: results.next().unwrap_or_else(|| fm_contracts::OperationResult::OutcomeUnknown {
+                                message: "Recycle service did not return this item".into(),
+                            }),
+                            error: batch.errors.first().cloned(),
                         }).collect()
                     };
                     self.completion=Completion {ticket:Some(ticket),items,errors:batch.errors.clone()};

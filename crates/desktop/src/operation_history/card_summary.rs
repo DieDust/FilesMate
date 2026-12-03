@@ -83,7 +83,9 @@ pub(super) struct ReceiptView<'a> {
 
 impl<'a> ReceiptView<'a> {
     pub(super) fn new(item: &'a ItemReceipt, fallback: &str) -> Self {
-        let source = Endpoint::from_file(item.source.as_ref(), !item.source_removed);
+        let source_locatable =
+            !item.source_removed && !matches!(item.state, ItemState::OutcomeUnknown(_));
+        let source = Endpoint::from_file(item.source.as_ref(), source_locatable);
         let destination = Endpoint::from_file(item.destination.as_ref(), matches!(item.state, ItemState::Complete));
         let name = match (source, destination) {
             (_, Endpoint::Path { file, .. }) | (Endpoint::Path { file, .. }, _) => file
@@ -271,6 +273,25 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn unconfirmed_receipt_shows_recorded_paths_without_offering_file_location() {
+        let mut entry = entry();
+        let item = &mut entry.report.items[0];
+        item.state = ItemState::OutcomeUnknown("restore needs verification".into());
+        item.source_removed = false;
+
+        let view = ReceiptView::new(item, "Move");
+        assert!(matches!(
+            view.source,
+            Endpoint::Path { locatable: false, .. }
+        ));
+        assert!(matches!(
+            view.destination,
+            Endpoint::Path { locatable: false, .. }
+        ));
+        assert!(view.location().locate().is_none());
+    }
+
     #[test]
     fn receipt_details_cover_every_file_once_and_clamp_a_previous_operations_page() {
         assert_eq!(receipt_page(0, usize::MAX), 0..0);

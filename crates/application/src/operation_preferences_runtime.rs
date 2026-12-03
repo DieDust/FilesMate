@@ -18,6 +18,57 @@ impl Runtime {
     pub(super) fn operation_scope(&self, roots: Vec<PathBuf>) -> fm_operations::coordinator::ExecutionScope {
         self.operation_scope.clone().unwrap_or(fm_operations::coordinator::ExecutionScope::Isolated(roots))
     }
+    fn operation_coordinator(
+        &mut self,
+        sample_roots: Vec<PathBuf>,
+    ) -> Result<Arc<std::sync::Mutex<fm_operations::coordinator::Coordinator>>, String> {
+        if self.coordinator.is_none() {
+            let journal = owned_history_directory().join(format!(
+                "process-{}-{}.jsonl",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            self.coordinator = Some(Arc::new(std::sync::Mutex::new(
+                fm_operations::coordinator::Coordinator::new_for_scope(self.operation_scope(sample_roots), &journal)
+                    .map_err(|e| e.to_string())?,
+            )));
+        }
+        Ok(self.coordinator.as_ref().unwrap().clone())
+    }
+
+    pub fn begin_recycle_receipt(
+        &mut self,
+        operation: u64,
+        command: FileCommand,
+        sample_roots: Vec<PathBuf>,
+    ) -> Result<fm_operations::coordinator::history::RecycleReceipt, String> {
+        if self.is_shutting_down() || self.operation.is_some() {
+            return Err("A shared operation is already active or shutting down".into());
+        }
+        self.invalidate_history_checks();
+        let coordinator = self.operation_coordinator(sample_roots)?;
+        let receipt = coordinator.lock().map_err(|_| "History lock failed")?
+            .begin_recycle_receipt(operation, command).map_err(|error| error.to_string())?;
+        self.file_progress = None;
+        self.operation = Some(Cancel::default());
+        Ok(receipt)
+    }
+
+    pub fn finish_recycle_receipt(
+        &mut self,
+        receipt: fm_operations::coordinator::history::RecycleReceipt,
+        items: Vec<ItemReceipt>,
+    ) -> Result<(FileReport, fm_operations::coordinator::history::HistorySnapshot), String> {
+        let coordinator = self.coordinator.as_ref().ok_or("History coordinator missing")?;
+        let mut coordinator = coordinator.lock().map_err(|_| "History lock failed")?;
+        let report = coordinator.finish_recycle_receipt(receipt, items)
+            .map_err(|error| error.to_string())?;
+        Ok((report, coordinator.history_snapshot()))
+    }
+
     pub fn operate_request_with_preferences(
         &mut self,
         request: FileRequest,
@@ -42,20 +93,7 @@ impl Runtime {
             return Err("operation already active".into());
         }
         self.invalidate_history_checks();
-        if self.coordinator.is_none() {
-            let journal = owned_history_directory().join(format!(
-                "process-{}-{}.jsonl",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            self.coordinator = Some(Arc::new(std::sync::Mutex::new(
-                fm_operations::coordinator::Coordinator::new_for_scope(self.operation_scope(sample_roots), &journal)
-                    .map_err(|e| e.to_string())?,
-            )));
-        }
+        let coordinator = self.operation_coordinator(sample_roots)?;
         let progress_state=Arc::new(std::sync::Mutex::new(operation_progress::Tracker::new(&request)));
         self.file_progress=Some(progress_state.clone());
         let copy_pause=matches!(request.command,FileCommand::Transfer(OperationKind::Copy))
@@ -64,7 +102,6 @@ impl Runtime {
         let cancel = Cancel::default();
         self.operation = Some(cancel.clone());
         let tx = self.tx.clone();
-        let coordinator = self.coordinator.as_ref().unwrap().clone();
         let (decision, decision_rx) = mpsc::sync_channel(1);
         self.conflict_reply = Some(decision);
         let observed=progress_state.clone();let conflicts=progress_state.clone();let finished=progress_state.clone();

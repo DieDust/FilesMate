@@ -74,13 +74,70 @@ pub(crate) struct DragPress {
     pub cancel: Cancel,
 }
 #[derive(Clone)]
-struct CtrlDirectoryGesture {key:ItemKey,file:LocatedFile,time:u64,position:[f32;2],opened:bool}
-fn ctrl_directory_click(previous:&mut Option<CtrlDirectoryGesture>,key:ItemKey,file:LocatedFile,count:usize,time:u64,position:[f32;2],timing:ClickTiming)->u8 {
-    let same=previous.as_ref().is_some_and(|p|p.key==key&&p.file==file&&time.checked_sub(p.time).is_some_and(|d|d<=timing.interval_ms)
-        &&(position[0]-p.position[0]).abs()<=timing.tolerance_x&&(position[1]-p.position[1]).abs()<=timing.tolerance_y);
-    if count>2&&same&&previous.as_ref().is_some_and(|p|p.opened){return 2;}
-    if count==2&&same&&previous.as_ref().is_some_and(|p|!p.opened){previous.as_mut().unwrap().opened=true;return 1;}
-    *previous=if count==1&&position.iter().all(|v|v.is_finite()){Some(CtrlDirectoryGesture{key,file,time,position,opened:false})}else{None};0
+struct CtrlDirectoryGesture {
+    key: ItemKey,
+    file: LocatedFile,
+    mode: ItemOpeningMode,
+    time: u64,
+    position: [f32; 2],
+    opened: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlDirectoryClick {
+    Select,
+    Open,
+    Ignore,
+}
+
+fn ctrl_directory_modifiers(press: Modifiers, release: Modifiers) -> bool {
+    matches!(press, Modifiers {
+        control: true, shift: false, alt: false, platform: false, function: false,
+    }) && !release.shift && !release.alt && !release.platform && !release.function
+}
+
+fn ctrl_directory_click(
+    previous: &mut Option<CtrlDirectoryGesture>,
+    click: ItemClick,
+    file: LocatedFile,
+    timing: ClickTiming,
+) -> CtrlDirectoryClick {
+    if click.click_count == 0 || click.position.iter().any(|value| !value.is_finite()) {
+        *previous = None;
+        return CtrlDirectoryClick::Ignore;
+    }
+    if click.mode == ItemOpeningMode::NameClick && !click.name_hit {
+        *previous = None;
+        return CtrlDirectoryClick::Select;
+    }
+    if click.click_count == 1 {
+        let opened = click.mode != ItemOpeningMode::DoubleClick;
+        *previous = Some(CtrlDirectoryGesture {
+            key: click.key,
+            file,
+            mode: click.mode,
+            time: click.time_ms,
+            position: click.position,
+            opened,
+        });
+        return if opened { CtrlDirectoryClick::Open } else { CtrlDirectoryClick::Select };
+    }
+    if let Some(first) = previous.as_mut().filter(|first| {
+        first.key == click.key && first.file == file && first.mode == click.mode
+            && click.time_ms.checked_sub(first.time).is_some_and(|elapsed| elapsed <= timing.interval_ms)
+            && (click.position[0] - first.position[0]).abs() <= timing.tolerance_x
+            && (click.position[1] - first.position[1]).abs() <= timing.tolerance_y
+    }) {
+        if first.opened {
+            return CtrlDirectoryClick::Ignore;
+        }
+        if click.click_count == 2 {
+            first.opened = true;
+            return CtrlDirectoryClick::Open;
+        }
+    }
+    *previous = None;
+    CtrlDirectoryClick::Select
 }
 pub struct State {
     ctrl_directory:Option<CtrlDirectoryGesture>,
@@ -140,7 +197,7 @@ impl State {
     }
 }
 
-fn click_timing(scale: f32) -> ClickTiming {
+pub(crate) fn click_timing(scale: f32) -> ClickTiming {
     #[cfg(windows)]
     {
         #[link(name = "user32")]
@@ -256,77 +313,58 @@ impl Browser {
         let Some(row) = self.row(index).cloned() else {
             return;
         };
-        let mode = self
-            .preferences
-            .read(cx)
-            .prefs
-            .opening
-            .mode(row.entry.is_dir);
-        let modifiers = event.modifiers();
-        if event.is_keyboard() {
+        let ClickEvent::Mouse(mouse) = event else {
             // GPUI synthesizes Enter/Space Click on key-up. File rows already
             // route those keys on key-down; this adapter owns mouse gestures only.
             self.item_interaction.cancel_context();
             return;
-        }
-        // Run before modified-folder routing as well as before the tracker: a
-        // Ctrl/Shift/Alt/command click revokes only the old queued Open, then
-        // follows the original selection/opening policy without early return.
-        let ctrl_directory=modifiers.control&&!modifiers.shift&&!modifiers.alt&&!modifiers.platform
-            &&self.is_primary&&row.available&&row.entry.is_dir&&!row.entry.is_link
-            &&self.tabs[self.active].kind==TabKind::Directory
-            &&self.tabs[self.active].options.query.is_none()&&self.tabs[self.active].options.search.is_none();
+        };
+        let tab = &self.tabs[self.active];
+        let modifiers = mouse.up.modifiers;
+        let timing = click_timing(scale);
+        let now = self.item_interaction.now();
+        let position = mouse.up.position;
+        let click = ItemClick {
+            key: expected,
+            mode: self.preferences.read(cx).prefs.opening.mode(row.entry.is_dir),
+            name_hit,
+            available: row.available,
+            selected_alone: row.selected
+                && tab.view.as_ref().is_some_and(|view| view.selected == 1)
+                && tab.primary.as_ref().is_some_and(|(id, _)| *id == row.id),
+            modifiers: SelectionModifiers {
+                control: modifiers.control,
+                shift: modifiers.shift,
+                alt: modifiers.alt,
+                command: modifiers.platform,
+            },
+            click_count: event.click_count(),
+            time_ms: now,
+            position: [f32::from(position.x), f32::from(position.y)],
+        };
+        let ctrl_directory = ctrl_directory_modifiers(mouse.down.modifiers, modifiers)
+            && self.is_primary && row.available && row.entry.is_dir && !row.entry.is_link
+            && tab.kind == TabKind::Directory
+            && tab.options.query.is_none() && tab.options.search.is_none();
         if ctrl_directory {
-            let Some(position)=event.mouse_position()else{return;};
-            let mut gesture=self.item_interaction.ctrl_directory.take();
-            let decision=ctrl_directory_click(&mut gesture,expected,row.entry.file.clone(),event.click_count(),self.item_interaction.now(),
-                [f32::from(position.x),f32::from(position.y)],click_timing(scale));
-            if decision==1 {
-                // The first Ctrl click remains normal toggle selection. Only the
-                // completed second click creates a plain exact-object ACK intent.
-                self.select_model(index,Modifiers::default(),cx);
-                self.queue_clicked_new_tab(index,expected,cx);
-            }else if decision==0 {self.select_model(index,modifiers,cx);}
-            self.item_interaction.ctrl_directory=gesture;
+            self.item_interaction.tracker.cancel_context();
+            match ctrl_directory_click(
+                &mut self.item_interaction.ctrl_directory, click, row.entry.file.clone(), timing,
+            ) {
+                CtrlDirectoryClick::Select => self.select_model(index, mouse.down.modifiers, cx),
+                CtrlDirectoryClick::Open => {
+                    // An admitted gesture uses the exact-row selection ACK.
+                    self.select_model(index, Modifiers::default(), cx);
+                    self.queue_clicked_new_tab(index, expected, cx);
+                }
+                CtrlDirectoryClick::Ignore => {}
+            }
             return;
         }
         self.item_interaction.ctrl_directory=None;
-        let repeat_open=self.repeated_deferred_open(expected,&row.entry.file,event.click_count(),
-            SelectionModifiers{control:modifiers.control,shift:modifiers.shift,alt:modifiers.alt,command:modifiers.platform},cx);
+        let repeat_open=self.repeated_deferred_open(expected,&row.entry.file,click.click_count,click.modifiers,cx);
         if event.click_count()==1 && self.modified_folder_click(index,modifiers,cx) {return;}
-        let Some(position) = event.mouse_position() else {
-            return;
-        };
-        let selected_alone = row.selected
-            && self.tabs[self.active]
-                .view
-                .as_ref()
-                .is_some_and(|v| v.selected == 1)
-            && self.tabs[self.active]
-                .primary
-                .as_ref()
-                .is_some_and(|(id, _)| *id == row.id);
-        let timing = click_timing(scale);
-        let now = self.item_interaction.now();
-        let decision = self.item_interaction.tracker.click(
-            ItemClick {
-                key: expected,
-                mode,
-                name_hit,
-                available: row.available,
-                selected_alone,
-                modifiers: SelectionModifiers {
-                    control: modifiers.control,
-                    shift: modifiers.shift,
-                    alt: modifiers.alt,
-                    command: modifiers.platform,
-                },
-                click_count: event.click_count(),
-                time_ms: now,
-                position: [f32::from(position.x), f32::from(position.y)],
-            },
-            timing,
-        );
+        let decision = self.item_interaction.tracker.click(click, timing);
         self.item_interaction.pending = None;
         // A third native click in the same gesture must not replace the pending
         // first-click ACK receiver and discard the already accepted double-open.
@@ -553,8 +591,110 @@ mod drag_press_tests {
 
 #[cfg(test)] mod ctrl_directory_tests {
  use super::*;
- fn sample()->(ItemKey,LocatedFile){let file=LocatedFile{id:FileId{volume:1,object:2},path:"C:/owned/中文".into()};(ItemKey{ticket:Ticket{session:1,lane:Lane::Directory,generation:1},query_generation:0,row:RowId(2),file:file.id},file)}
- #[::core::prelude::v1::test]fn first_click_selects_second_opens_third_suppressed(){let(k,f)=sample();let mut p=None;assert_eq!(ctrl_directory_click(&mut p,k,f.clone(),1,0,[1.,1.],ClickTiming::default()),0);assert_eq!(ctrl_directory_click(&mut p,k,f.clone(),2,10,[1.,1.],ClickTiming::default()),1);assert_eq!(ctrl_directory_click(&mut p,k,f,3,20,[1.,1.],ClickTiming::default()),2);}
- #[::core::prelude::v1::test]fn native_second_click_without_same_identity_never_opens(){let(k,f)=sample();let mut p=None;assert_eq!(ctrl_directory_click(&mut p,k,f.clone(),2,10,[1.,1.],ClickTiming::default()),0);ctrl_directory_click(&mut p,k,f.clone(),1,20,[1.,1.],ClickTiming::default());let mut other=f;other.path="C:/owned/replaced".into();assert_eq!(ctrl_directory_click(&mut p,k,other,2,30,[1.,1.],ClickTiming::default()),0);}
- #[::core::prelude::v1::test]fn cancelled_context_or_old_timing_cannot_open(){let(k,f)=sample();let mut p=None;ctrl_directory_click(&mut p,k,f.clone(),1,0,[1.,1.],ClickTiming::default());assert_eq!(ctrl_directory_click(&mut p,k,f.clone(),2,900,[1.,1.],ClickTiming::default()),0);let mut state=State::default();state.ctrl_directory=p;state.cancel_context();assert!(state.ctrl_directory.is_none());}
+ fn sample(mode: ItemOpeningMode) -> (ItemClick, LocatedFile) {
+     let file = LocatedFile { id: FileId { volume: 1, object: 2 }, path: "C:/owned/中文".into() };
+     let ticket = Ticket { session: 1, lane: Lane::Directory, generation: 1 };
+     let click = ItemClick {
+         key: ItemKey { ticket, query_generation: 0, row: RowId(2), file: file.id },
+         mode,
+         name_hit: true,
+         available: true,
+         selected_alone: false,
+         modifiers: SelectionModifiers { control: true, ..Default::default() },
+         click_count: 1,
+         time_ms: 0,
+         position: [1., 1.],
+     };
+     (click, file)
+ }
+
+ #[::core::prelude::v1::test]
+ fn ctrl_gesture_rejects_selection_and_recursive_combinations() {
+     let ctrl = Modifiers { control: true, ..Default::default() };
+     assert!(ctrl_directory_modifiers(ctrl, ctrl));
+     assert!(ctrl_directory_modifiers(ctrl, Modifiers::default()));
+     assert!(!ctrl_directory_modifiers(Modifiers::default(), ctrl));
+     for other in [
+         Modifiers { alt: true, ..ctrl },
+         Modifiers { shift: true, ..ctrl },
+         Modifiers { platform: true, ..ctrl },
+         Modifiers { function: true, ..ctrl },
+     ] {
+         assert!(!ctrl_directory_modifiers(other, ctrl));
+         assert!(!ctrl_directory_modifiers(ctrl, other));
+     }
+ }
+
+ #[::core::prelude::v1::test]
+ fn first_click_selects_second_opens_third_suppressed() {
+     let (first, file) = sample(ItemOpeningMode::DoubleClick);
+     let mut gesture = None;
+     let timing = ClickTiming::default();
+     assert_eq!(ctrl_directory_click(&mut gesture, first, file.clone(), timing), CtrlDirectoryClick::Select);
+     let second = ItemClick { click_count: 2, time_ms: 10, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, second, file.clone(), timing), CtrlDirectoryClick::Open);
+     let third = ItemClick { click_count: 3, time_ms: 20, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, third, file, timing), CtrlDirectoryClick::Ignore);
+ }
+
+ #[::core::prelude::v1::test]
+ fn single_click_opens_across_the_item_and_native_repeats_keep_its_intent() {
+     let (first, file) = sample(ItemOpeningMode::SingleClick);
+     let outside = ItemClick { name_hit: false, ..first };
+     let mut gesture = None;
+     let timing = ClickTiming::default();
+     assert_eq!(ctrl_directory_click(&mut gesture, outside, file.clone(), timing), CtrlDirectoryClick::Open);
+     let repeat = ItemClick { click_count: 2, time_ms: 10, ..outside };
+     assert_eq!(ctrl_directory_click(&mut gesture, repeat, file.clone(), timing), CtrlDirectoryClick::Ignore);
+     let next = ItemClick { time_ms: 1000, ..outside };
+     assert_eq!(ctrl_directory_click(&mut gesture, next, file, timing), CtrlDirectoryClick::Open);
+ }
+
+ #[::core::prelude::v1::test]
+ fn name_click_opens_printed_name_and_selects_the_remaining_item() {
+     let (first, file) = sample(ItemOpeningMode::NameClick);
+     let mut gesture = None;
+     let timing = ClickTiming::default();
+     let outside = ItemClick { name_hit: false, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, outside, file.clone(), timing), CtrlDirectoryClick::Select);
+     let second = ItemClick { click_count: 2, time_ms: 10, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, second, file.clone(), timing), CtrlDirectoryClick::Select);
+     let fresh = ItemClick { time_ms: 1000, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, fresh, file.clone(), timing), CtrlDirectoryClick::Open);
+     let repeat = ItemClick { click_count: 2, time_ms: 1010, ..fresh };
+     assert_eq!(ctrl_directory_click(&mut gesture, repeat, file.clone(), timing), CtrlDirectoryClick::Ignore);
+     let outside_again = ItemClick { name_hit: false, click_count: 3, time_ms: 1020, ..fresh };
+     assert_eq!(ctrl_directory_click(&mut gesture, outside_again, file, timing), CtrlDirectoryClick::Select);
+ }
+
+ #[::core::prelude::v1::test]
+ fn native_second_click_requires_the_same_identity_and_mode() {
+     let (first, file) = sample(ItemOpeningMode::DoubleClick);
+     let mut gesture = None;
+     let timing = ClickTiming::default();
+     let second = ItemClick { click_count: 2, time_ms: 10, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, second, file.clone(), timing), CtrlDirectoryClick::Select);
+     ctrl_directory_click(&mut gesture, first, file.clone(), timing);
+     let mut replaced = file.clone();
+     replaced.path = "C:/owned/replaced".into();
+     assert_eq!(ctrl_directory_click(&mut gesture, second, replaced, timing), CtrlDirectoryClick::Select);
+     let name_open = ItemClick { mode: ItemOpeningMode::NameClick, ..first };
+     ctrl_directory_click(&mut gesture, name_open, file.clone(), timing);
+     assert_eq!(ctrl_directory_click(&mut gesture, second, file, timing), CtrlDirectoryClick::Select);
+ }
+
+ #[::core::prelude::v1::test]
+ fn cancelled_context_or_old_timing_cannot_open() {
+     let (first, file) = sample(ItemOpeningMode::DoubleClick);
+     let mut gesture = None;
+     let timing = ClickTiming::default();
+     ctrl_directory_click(&mut gesture, first, file.clone(), timing);
+     let late = ItemClick { click_count: 2, time_ms: 900, ..first };
+     assert_eq!(ctrl_directory_click(&mut gesture, late, file.clone(), timing), CtrlDirectoryClick::Select);
+     ctrl_directory_click(&mut gesture, ItemClick { time_ms: 1000, ..first }, file, timing);
+     let mut state = State::default();
+     state.ctrl_directory = gesture;
+     state.cancel_context();
+     assert!(state.ctrl_directory.is_none());
+ }
 }

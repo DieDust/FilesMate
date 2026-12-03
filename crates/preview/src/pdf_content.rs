@@ -8,6 +8,8 @@ use std::io::{self, Write};
 const MAGIC: &[u8; 8] = b"FMPDF002";
 const LIMIT: usize = 1_044_000;
 const REQUEST_LIMIT: usize = 128 * 1024;
+pub const MAX_BODY_PAGES: u32 = 6;
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,12 +17,15 @@ pub enum Operation {
     Page(u32),
     Outline,
     Find { #[serde(with = "query_wire")] query: model::Query },
+    Body { max_pages: u32 },
 }
 impl Operation {
     fn validate(&self) -> io::Result<()> {
         match self {
             Self::Page(page) if *page >= model::MAX_PAGES => Err(bad("invalid PDF page request")),
             Self::Find { query } => query.validate().map_err(|_| bad("invalid PDF search query")),
+            Self::Body { max_pages } if !(1..=MAX_BODY_PAGES).contains(max_pages) =>
+                Err(bad("invalid PDF body page budget")),
             _ => Ok(()),
         }
     }
@@ -60,9 +65,22 @@ struct Response {
     schema: u32, nonce: u64, file: LocatedFile, revision: u64, operation: Operation,
     page: Option<pdfium::PageText>, outline: Option<pdfium::Outline>,
     search: Option<pdfium::DocumentSearch>, error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<BodyText>,
 }
 #[derive(Clone, Debug)]
-pub enum Content { Page(model::PageText), Outline(model::Outline), Search(model::DocumentSearch) }
+pub enum Content { Page(model::PageText), Outline(model::Outline), Search(model::DocumentSearch), Body(BodyText) }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyText {
+    pub pages_read: u32,
+    pub text: Result<String, String>,
+}
+
+pub(crate) fn body_character(c: char) -> bool {
+    !c.is_control() || matches!(c, '\t' | '\r' | '\n')
+}
 
 fn bad(s: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, s) }
 fn modified(meta: &std::fs::Metadata) -> Option<(u64, u32)> {
@@ -84,7 +102,11 @@ pub fn read(file: &LocatedFile, revision: u64, operation: Operation, cancel: &Ca
         file: file.clone(), revision, size: meta.len(), modified: modified(&meta), operation };
     let bytes = serde_json::to_vec(&request).map_err(io::Error::other)?;
     if bytes.len() > REQUEST_LIMIT { return Err(bad("PDF request exceeds budget")) }
-    let label = if matches!(&request.operation, Operation::Find { .. }) { "PDFium document search" } else { "PDFium text/outline" };
+    let label = match &request.operation {
+        Operation::Find { .. } => "PDFium document search",
+        Operation::Body { .. } => "PDFium body text",
+        _ => "PDFium text/outline",
+    };
     let (bytes, success) = decoder::exchange(bytes, (LIMIT + 12) as u64, false, label, cancel, observe)?;
     cancelled(cancel)?;
     let content = decode_response(&bytes, &request, success)?;
@@ -101,15 +123,16 @@ fn decode_response(bytes: &[u8], request: &Request, success: bool) -> io::Result
         return Err(bad("obsolete PDF metadata response"))
     }
     if let Some(error) = response.error {
-        if response.page.is_some() || response.outline.is_some() || response.search.is_some() || error.len() > 2048 {
+        if response.page.is_some() || response.outline.is_some() || response.search.is_some()
+            || response.body.is_some() || error.len() > 2048 {
             return Err(bad("invalid PDF metadata error"))
         }
         return Err(io::Error::other(error))
     }
     if !success { return Err(bad("PDF metadata child exited unsuccessfully")) }
     let document = model::Identity { volume: request.file.id.volume, object: request.file.id.object, revision: request.revision };
-    match (&request.operation, response.page, response.outline, response.search) {
-        (Operation::Page(index), Some(p), None, None) if *index == p.page => {
+    match (&request.operation, response.page, response.outline, response.search, response.body) {
+        (Operation::Page(index), Some(p), None, None, None) if *index == p.page => {
             let page = model::PageText { document, page: p.page, pages: p.pages, width_dip: p.width_dip,
                 height_dip: p.height_dip, text: p.text, complete: p.complete,
                 glyphs: p.glyphs.into_iter().map(|g| model::Glyph { native_index: g.native_index, start: g.start,
@@ -117,14 +140,14 @@ fn decode_response(bytes: &[u8], request: &Request, success: bool) -> io::Result
             page.validate().map_err(|_| bad("invalid extracted PDF text"))?;
             Ok(Content::Page(page))
         }
-        (Operation::Outline, None, Some(o), None) => {
+        (Operation::Outline, None, Some(o), None, None) => {
             let outline = model::Outline { document, pages: o.pages, complete: o.complete,
                 nodes: o.nodes.into_iter().map(|n| model::OutlineNode { id: n.id, parent: n.parent, title: n.title,
                     destination: n.page.map(|page| model::Destination { page, x: None, y: None }) }).collect() };
             outline.validate().map_err(|_| bad("invalid PDF outline"))?;
             Ok(Content::Outline(outline))
         }
-        (Operation::Find { query }, None, None, Some(s))
+        (Operation::Find { query }, None, None, Some(s), None)
             if s.query == query.text && s.case_sensitive == (query.case == model::Case::Sensitive) => {
             let search = model::DocumentSearch { document, query: query.clone(), pages: s.pages,
                 scanned_pages: s.scanned_pages, complete: s.complete, limited: s.limited, source_complete: s.source_complete,
@@ -134,13 +157,18 @@ fn decode_response(bytes: &[u8], request: &Request, success: bool) -> io::Result
             search.validate_for(document, query).map_err(|_| bad("invalid PDF document search"))?;
             Ok(Content::Search(search))
         }
+        (Operation::Body { max_pages }, None, None, None, Some(body))
+            if (1..=*max_pages).contains(&body.pages_read) && match &body.text {
+                Ok(text) => text.len() <= MAX_BODY_BYTES && text.chars().all(body_character),
+                Err(error) => error.len() <= 2048,
+            } => Ok(Content::Body(body)),
         _ => Err(bad("incompatible PDF metadata payload")),
     }
 }
 fn rect([left, top, right, bottom]: [f32; 4]) -> model::Rect { model::Rect { left, top, right, bottom } }
 fn response_for(request: &Request) -> Response {
     Response { schema: 2, nonce: request.nonce, file: request.file.clone(), revision: request.revision,
-        operation: request.operation.clone(), page: None, outline: None, search: None, error: None }
+        operation: request.operation.clone(), page: None, outline: None, search: None, body: None, error: None }
 }
 fn encode_response(response: &mut Response) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
@@ -154,7 +182,7 @@ fn encode_response(response: &mut Response) -> io::Result<Vec<u8>> {
         bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
     }
     if bytes.len() > LIMIT {
-        response.page = None; response.outline = None; response.search = None;
+        response.page = None; response.outline = None; response.search = None; response.body = None;
         response.error = Some("PDF metadata exceeds 1 MiB response budget".into());
         bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
     }
@@ -180,6 +208,7 @@ pub(crate) fn worker(input: &[u8]) -> i32 {
             // exchange Cancel/Job boundary. The engine additionally checks its
             // fixed soft deadline while streaming; no shared-memory fiction.
             Operation::Find { query } => response.search = Some(doc.find(&query.text, query.case == model::Case::Sensitive, || false)?),
+            Operation::Body { max_pages } => response.body = Some(doc.body_text(*max_pages)),
         }
         Ok::<_, io::Error>(())
     })();

@@ -73,9 +73,12 @@ fn close(owner: u64, window: Option<AnyWindowHandle>, cx: &mut App) {
     let retired = cx.try_global::<Registry>().map(|_| ())
         .map(|_| cx.global_mut::<Registry>().retired.remove(&owner).unwrap_or_default())
         .unwrap_or_default();
+    retire_on_window(retired, window, cx);
+}
+fn retire_on_window(retired: Vec<Picture>, window: Option<AnyWindowHandle>, cx: &mut App) {
+    if retired.is_empty() { return; }
     if let Some(window) = window {
-        // A merged/closed panel can release while its native host stays alive.
-        // Defer until the host/window lease has left the release callback.
+        // The owning window can still hold an atlas even when a pane no longer renders.
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, _| {
                 for image in retired { image.retire(window); }
@@ -408,6 +411,22 @@ impl Browser {
             dispatch(owner, demand, cx);
         }
     }
+    /// Release hidden panes immediately. They cannot paint the retired queue.
+    pub(crate) fn release_hidden_view_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.suspend_view_thumbnails(cx);
+        let owner = cx.entity_id().as_u64();
+        if !cx.has_global::<Registry>() { return; }
+        let registry = cx.global_mut::<Registry>();
+        let Some(model) = registry.owners.get_mut(&owner).map(|state| &mut state.model) else { return; };
+        let before = model.bytes();
+        let images = model.take_retired();
+        let released = before.saturating_sub(model.bytes());
+        if released > 0 {
+            crate::record(serde_json::json!({"event":"hidden_pane_thumbnail_release", "bytes":released}));
+        }
+        retire_on_window(images, self.session_window, cx);
+    }
+
     pub(crate) fn flush_view_thumbnail_atlas(
         &mut self,
         window: &mut Window,

@@ -33,7 +33,7 @@ impl Browser {
 fn prospective_record(path:&Path,kind:TabKind,saved:Option<&fm_settings::SavedTab>,primary:bool,p:&fm_settings::Preferences)->Option<fm_settings::SavedTab>{
   if !matches!(kind,TabKind::Directory|TabKind::Search){return None;}
   if let Some(saved)=saved{return Some(saved.clone());}
-  Some(fm_settings::SavedTab{page_kind:if kind==TabKind::Search{fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},panes:None,
+  Some(fm_settings::SavedTab{page_kind:if kind==TabKind::Search{fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},pinned:false,panes:None,
    directory:fm_contracts::SavedRoot{id:None,path:path.to_owned()},
    options:crate::folder_view_memory::options(p,(primary && kind==TabKind::Directory).then_some(path)),
    scope:p.search_scope,depth:p.recursive_depth,recursive:Some(primary&&kind==TabKind::Directory&&p.view.default_recursive),

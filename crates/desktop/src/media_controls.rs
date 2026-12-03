@@ -10,6 +10,7 @@ mod presentation;
 mod pcm;
 #[path = "audio_waveform_worker.rs"]
 mod waveform;
+pub(crate) use waveform::change_time as file_change_time;
 #[path = "audio_waveform_mf.rs"]
 mod waveform_mf;
 #[path = "audio_preview_ui.rs"]

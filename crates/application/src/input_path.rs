@@ -1,6 +1,6 @@
 //! User-supplied filesystem path resolution. Never evaluates commands or opens content.
 use std::{ffi::OsString,path::{Path,PathBuf}};
-use fm_contracts::{LocatedFile, UiText};
+use fm_contracts::{Entry, LocatedFile, UiText};
 use crate::ReadScope;
 #[derive(Clone,Debug)]
 pub struct Target {pub directory:LocatedFile,pub selected:Option<LocatedFile>}
@@ -8,10 +8,14 @@ pub fn expand(path: &Path, base: &Path) -> Result<PathBuf, String> {
     expand_with(path, base, |name| std::env::var_os(name))
         .map_err(|error| fm_settings::localization::render(&error))
 }
+fn input_text(path: &Path) -> Result<&str, UiText> {
+    let raw = path.to_str().ok_or_else(|| UiText::message("输入路径包含无法解析的字符"))?.trim();
+    let raw = raw.strip_prefix('"').and_then(|text| text.strip_suffix('"')).unwrap_or(raw);
+    if raw.is_empty() { return Err(UiText::message("请输入文件或文件夹路径")); }
+    Ok(raw)
+}
 fn expand_with(path:&Path,base:&Path,mut lookup:impl FnMut(&str)->Option<OsString>)->Result<PathBuf,UiText>{
- let raw=path.to_str().ok_or_else(||UiText::message("输入路径包含无法解析的字符"))?.trim();
- let raw=if raw.starts_with('"')&&raw.ends_with('"')&&raw.len()>=2{&raw[1..raw.len()-1]}else{raw};
- if raw.is_empty(){return Err(UiText::message("请输入文件或文件夹路径"))}
+ let raw = input_text(path)?;
  let mut out=OsString::new();let mut rest=raw;
  while let Some(start)=rest.find('%'){
   out.push(&rest[..start]);let after=&rest[start+1..];
@@ -26,8 +30,24 @@ fn expand_with(path:&Path,base:&Path,mut lookup:impl FnMut(&str)->Option<OsStrin
  if path.is_absolute(){Ok(path)}else{Ok(base.join(path))}
 }
 pub fn resolve(path: &Path, base: &Path) -> Result<Target, UiText> {
-    let path = expand_with(path, base, |name| std::env::var_os(name))?;
-    resolve_literal(&path)
+    let scope = crate::INDEX_READ_SCOPE.get().ok_or_else(|| UiText::message("目录读取不可用"))?;
+    resolve_typed(scope, path, base, |name| std::env::var_os(name))
+}
+fn resolve_typed(
+    scope: &ReadScope, path: &Path, base: &Path, lookup: impl FnMut(&str) -> Option<OsString>,
+) -> Result<Target, UiText> {
+    let raw = input_text(path)?;
+    let literal = Path::new(raw);
+    if literal.is_absolute() && raw.contains('%') {
+        match scope.inspect(literal) {
+            Ok(entry) => return resolve_entry(scope, entry),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(inspect_error(literal, &error));
+            }
+            Err(_) => {}
+        }
+    }
+    resolve_expanded(scope, &expand_with(path, base, lookup)?)
 }
 /// For already-expanded IPC/startup paths. Values containing % are literal.
 pub fn resolve_normalized(path: &Path) -> Result<Target, String> {
@@ -62,6 +82,9 @@ fn inspect_error(path: &Path, error: &std::io::Error) -> UiText {
 }
 fn resolve_expanded(scope:&ReadScope,path:&Path)->Result<Target,UiText>{
  let entry=scope.inspect(path).map_err(|e|inspect_error(path,&e))?;
+  resolve_entry(scope, entry)
+}
+fn resolve_entry(scope: &ReadScope, entry: Entry) -> Result<Target, UiText> {
  if entry.is_link{return Err(UiText::message("此路径是链接，请使用目标文件或文件夹的实际路径"))}
  if entry.is_dir{return Ok(Target{directory:entry.file,selected:None})}
  selected_parent(scope, entry.file)
@@ -100,6 +123,14 @@ fn selected_parent(scope:&ReadScope, file:LocatedFile)->Result<Target,UiText>{
   let lookup=|n:&str|n.eq_ignore_ascii_case("APPDATA").then(||root.join("中文 AppData").into_os_string());
   let p=expand_with(Path::new("%APPDATA%/Kite/logs/main.log"),&root,lookup).unwrap();
   let target=resolve_expanded(&scope,&p).unwrap();assert_eq!(target.directory.path,logs);assert_eq!(target.selected.unwrap().path,file);
+   let literal = logs.join("report-%APPDATA%.txt");
+   std::fs::write(&literal, b"owned literal percent fixture").unwrap();
+   let target = resolve_typed(&scope, &literal, &root, |_| panic!("existing absolute path was expanded")).unwrap();
+   assert_eq!(target.selected.unwrap().path, literal);
+   let target = resolve_typed(&scope, &logs.join("%LOGNAME%"), &root, |name| {
+       (name == "LOGNAME").then(|| OsString::from("main.log"))
+   }).unwrap();
+   assert_eq!(target.selected.unwrap().path, file);
   assert!(resolve_expanded(&scope,&logs).unwrap().selected.is_none());
   assert!(chinese(&resolve_expanded(&scope,&logs.join("missing.log")).unwrap_err()).contains("路径不存在"));
   let missing_error=scope.inspect(&logs.join("missing.log")).unwrap_err();

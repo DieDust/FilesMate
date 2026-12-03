@@ -90,30 +90,33 @@ impl crate::Browser {
   let active=self.tabs[self.active].session.id;
   for tab in &mut self.tabs {if let Some(pending)=&mut tab.pending_tab_admission{pending.observed_active(active);}}
  }
- pub(crate) fn begin_verified_new_tab(&mut self,source:u64,file:LocatedFile,cx:&mut gpui::Context<Self>){
+ pub(crate) fn begin_verified_new_tab(&mut self,source:u64,input:fm_application::input_path::Target,cx:&mut gpui::Context<Self>){
+  let file=&input.directory;
   let p=&self.preferences.read(cx).prefs;
   let options=crate::folder_view_memory::options(p,Some(file.path.as_path()));
-  let saved=fm_settings::SavedTab{page_kind:fm_settings::SavedPageKind::Directory,panes:None,
-   directory:fm_contracts::SavedRoot{id:Some(file.id),path:file.path},
+  let saved=fm_settings::SavedTab{page_kind:fm_settings::SavedPageKind::Directory,pinned:false,panes:None,
+   directory:fm_contracts::SavedRoot{id:Some(file.id),path:file.path.clone()},
    options,
    scope:p.search_scope,depth:p.recursive_depth,recursive:Some(p.view.default_recursive),sleeping:false,view:None,unavailable:None,back:vec![],forward:vec![]};
-  self.begin_tab_admission(source,saved,cx);
+  if let Some(index)=self.begin_tab_admission(source,saved,cx){
+   self.restore_admitted_input(index,input);
+  }
  }
- pub(crate) fn begin_tab_admission(&mut self,source:u64,saved:fm_settings::SavedTab,cx:&mut gpui::Context<Self>){
+ pub(crate) fn begin_tab_admission(&mut self,source:u64,saved:fm_settings::SavedTab,cx:&mut gpui::Context<Self>)->Option<usize>{
   // Final allocation gate also covers clone and late native-verified NewTab.
   // The navigation dispatcher has already released its exact request intent.
-  if self.reject_embedded_new_tab(cx){return;}
+  if self.reject_embedded_new_tab(cx){return None;}
   if self.tabs.iter().any(|tab|tab.pending_tab_admission.is_some()) {
-   self.operation_error(fm_settings::localization::tr("已有新标签正在确认，请等待或取消后重试").into(),cx);return;
+   self.operation_error(fm_settings::localization::tr("已有新标签正在确认，请等待或取消后重试").into(),cx);return None;
   }
-  if self.tabs.len()>=fm_settings::TAB_LIMIT{return;}
-  let Some(source_tab)=self.tabs.iter().find(|tab|tab.session.id==source)else{return;};
-  let Some(source_ticket)=source_tab.directory_ticket else{return;};
-  let Some(root)=saved.directory.located()else{return;};
-  let Some(owner)=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))else{return;};
+  if self.tabs.len()>=fm_settings::TAB_LIMIT{return None;}
+  let source_tab=self.tabs.iter().find(|tab|tab.session.id==source)?;
+  let source_ticket=source_tab.directory_ticket?;
+  let root=saved.directory.located()?;
+  let owner=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))?;
   let source_cancel=source_tab.task.clone();let activation=self.tabs[self.active].session.id;
   self.stash_search_draft(cx);
-  let index=match self.add_tab_saved(root.path.clone(),crate::TabKind::Directory,Some(&saved),cx){Ok(i)=>i,Err(e)=>{self.operation_error(e,cx);return;}};
+  let index=match self.add_tab_saved(root.path.clone(),crate::TabKind::Directory,Some(&saved),cx){Ok(i)=>i,Err(e)=>{self.operation_error(e,cx);return None;}};
   #[cfg(feature="experimental-compact-index")]
   let target_ticket=self.tabs[index].directory_ticket.or_else(||self.tabs[index].experimental.as_ref().and_then(|p|p.proposed_ticket()));
   #[cfg(not(feature="experimental-compact-index"))]
@@ -121,13 +124,14 @@ impl crate::Browser {
   let Some(ticket)=target_ticket else {
    let mut rejected=self.tabs.remove(index);rejected.task.cancel();
    let _=self.directories.client.send(crate::DirectoryCommand::Close(rejected.session.id));
-   self.operation_error(fm_settings::localization::tr("新标签未能开始加载，原页面已保留").into(),cx);return;
+   self.operation_error(fm_settings::localization::tr("新标签未能开始加载，原页面已保留").into(),cx);return None;
   };
   let mut pending=Pending::new(crate::next(),source_ticket,ticket,self.tabs[index].query_generation,root,owner,source_cancel,Instant::now());
   pending.activation_session=activation;
   self.tabs[index].pending_tab_admission=Some(pending);
   // No activation or successful persistence until the actor confirms this exact root.
   cx.notify();
+  Some(index)
  }
  pub(crate) fn poll_tab_admissions(&mut self,cx:&mut gpui::Context<Self>){
   self.observe_admission_focus();

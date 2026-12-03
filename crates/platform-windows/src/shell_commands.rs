@@ -251,11 +251,14 @@ pub fn execute_scoped(
             }
             Ok(true)
         })();
-        match directory {
-            Ok(true) => return SystemOutcome::Navigate(source.clone()),
-            Err(e) => return SystemOutcome::Failed(e),
-            Ok(false) => {}
-        }
+        return match directory {
+            Ok(true) => SystemOutcome::Navigate(source.clone()),
+            Err(error) => SystemOutcome::Failed(error),
+            // The open STA verifies the captured identity and scope just before
+            // handing the file to Windows. Checking the same ancestors here
+            // would repeat that work on the command worker.
+            Ok(false) => handoff::execute(owner, request, scope, cancel),
+        };
     }
     let p = match prepare_scoped(request, scope, cancel) {
         Ok(p) => p,
@@ -276,13 +279,7 @@ pub fn execute_scoped(
             Err(e) => SystemOutcome::Failed(e.to_string()),
         };
     }
-    if request.command == SystemCommand::Open && p.directories[0] {
-        return SystemOutcome::Navigate(request.files[0].clone());
-    }
-    if request.command == SystemCommand::OpenWith && p.directories[0] {
-        return SystemOutcome::Failed("打开方式仅支持文件".into());
-    }
-    if matches!(request.command,SystemCommand::Open|SystemCommand::Properties) {
+    if request.command == SystemCommand::Properties {
         // Neither the GUI process nor its worker holds leases while a handler runs.
         drop(p);
         return handoff::execute(owner,request,scope,cancel);

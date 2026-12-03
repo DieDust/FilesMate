@@ -33,6 +33,7 @@ struct Notice {
     error: bool,
     expires: Option<Instant>,
     retry: bool,
+    terminal: bool,
 }
 
 fn active_items(progress: &FileOperationProgress, total: u64) -> u64 {
@@ -48,14 +49,24 @@ pub(super) fn active_transfer(progress: Option<&FileOperationProgress>) -> Optio
 pub(super) struct State {
     revision: u64,
     card: Option<Notice>,
+    previous: Option<Notice>,
     active: Option<FileRequest>,
     retry: Option<FileRequest>,
     dismissed_transfer: Option<u64>,
 }
 impl State {
     fn put(&mut self,id:u64,title:String,details:String,error:bool,seconds:Option<u64>,retry:bool){
-        self.revision=self.revision.wrapping_add(1);
-        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,error,expires:seconds.map(|n|Instant::now()+Duration::from_secs(n)),retry});
+        self.revision = self.revision.wrapping_add(1);
+        let now = Instant::now();
+        if let Some(mut previous) = self.card.take().filter(|notice|
+            notice.id != id && notice.terminal && notice.expires.is_some_and(|until| until > now))
+        {
+            previous.expires = Some(now + Duration::from_secs(8));
+            previous.retry = false;
+            self.previous = Some(previous);
+        }
+        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,error,
+            expires:seconds.map(|n|now+Duration::from_secs(n)),retry,terminal:false});
         if !retry {self.retry=None}
     }
     pub(super) fn started(&mut self,r:FileRequest){
@@ -72,8 +83,24 @@ impl State {
             self.put(crate::next(),title,details,error,Some(if error { 8 } else { 4 }), false);
         }
     }
-    pub(super) fn expire(&mut self)->bool {if self.card.as_ref().and_then(|n|n.expires).is_some_and(|t|Instant::now()>=t){self.card=None;self.retry=None;true}else{false}}
-    fn dismiss(&mut self,rev:u64){if self.card.as_ref().is_some_and(|n|n.revision==rev){self.card=None;self.retry=None;}}
+    pub(super) fn expire(&mut self) -> bool {
+        let now = Instant::now();
+        let expired = |notice: &Option<Notice>| notice.as_ref().and_then(|n| n.expires).is_some_and(|until| now >= until);
+        let current = expired(&self.card);
+        let previous = expired(&self.previous);
+        if current { self.card = None; self.retry = None; }
+        if previous { self.previous = None; }
+        current || previous
+    }
+    fn dismiss(&mut self, rev: u64) {
+        if self.card.as_ref().is_some_and(|n| n.revision == rev) {
+            self.card = None;
+            self.retry = None;
+        }
+        if self.previous.as_ref().is_some_and(|n| n.revision == rev) {
+            self.previous = None;
+        }
+    }
     pub(super) fn finish(&mut self,r:&FileReport){
         if !matches!(r.command,FileCommand::Recycle)||self.running_id()!=Some(r.operation){return}
         let request=self.active.take().unwrap();
@@ -85,8 +112,9 @@ impl State {
             let detail = if total == 1 { String::new() }
                 else { fm_settings::localization::format("{} 项", &[("0", total.to_string())]) };
             self.put(r.operation, successful().into(), detail, false, Some(4), false);
-            if total == 1 && let Some(card) = &mut self.card {
-                card.path = request.captured.sources.first().map(target);
+            if let Some(card) = &mut self.card {
+                card.terminal = true;
+                if total == 1 { card.path = request.captured.sources.first().map(target); }
             }
             return;
         }
@@ -116,7 +144,10 @@ impl State {
             }
         } else {details.push_str(unknown_hint());}
         self.put(r.operation,title,details,true,Some(14),retry);
-        if let Some(card) = &mut self.card { card.path = path; }
+        if let Some(card) = &mut self.card {
+            card.path = path;
+            card.terminal = true;
+        }
         if retry {self.retry=Some(request);}
     }
 }
@@ -126,17 +157,32 @@ impl Browser {
         if self.show_history || hub.conflict.is_some() { return div(); }
         let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
         let transfer = active_transfer(hub.file_progress.as_ref()).filter(|_| hub.busy).filter(|p|
-            show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation));
-        let n = if let Some(progress) = transfer {
+            show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation)).cloned();
+        let previous = hub.delete_feedback.previous.clone();
+        let current = if let Some(progress) = transfer.as_ref() {
             let title = if progress.kind == FileOperationKind::Copy {
                 label("正在复制", "正在複製", "Copying files", "コピー中")
             } else { label("正在移动", "正在移動", "Moving files", "移動中") };
-            Notice { revision: progress.operation, id: progress.operation, title: title.into(),
+            Some(Notice { revision: progress.operation, id: progress.operation, title: title.into(),
                 details: String::new(), path: progress.source.as_ref().map(target), error: false,
-                expires: None, retry: false }
-        } else if let Some(notice) = hub.delete_feedback.card.clone() {
-            notice
-        } else { return div(); };
+                expires: None, retry: false, terminal: false })
+        } else { hub.delete_feedback.card.clone() };
+        if previous.is_none() && current.is_none() { return div(); }
+        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
+        let mut stack = div().flex().flex_col().gap(px(self.theme.read(cx).gap));
+        if let Some(previous) = previous {
+            stack = stack.child(self.render_file_notice(previous, None, 10, width, frame, cx));
+        }
+        if let Some(current) = current {
+            stack = stack.child(self.render_file_notice(current, transfer.as_ref(), 0, width, frame, cx));
+        }
+        div().child(Self::anchor_operation_panel(window, stack, 90))
+    }
+
+    fn render_file_notice(&self, n: Notice, transfer: Option<&FileOperationProgress>,
+        offset: u64, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        let hub = self.operations.read(cx);
+        let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
         let running = hub.delete_feedback.active.as_ref().filter(|request| request.captured.id == n.id);
         let live = hub.file_progress.as_ref().filter(|progress| progress.operation == n.id);
         let total = running.map(|request| request.captured.sources.len() as u64)
@@ -159,16 +205,15 @@ impl Browser {
             .or_else(|| request.captured.sources.first())).map(target).or(n.path);
         let active = transfer.map(|progress| progress.kind).or(running.map(|_| FileOperationKind::Recycle));
         let record_kind = hub.history.as_ref().and_then(|history|
-            history.recent.iter().find(|entry| entry.report.operation == n.id))
+            history.recent.iter().find(|entry| entry.report.operation == n.id && entry.direction.is_none()))
             .map(|entry| FileOperationKind::for_command(&entry.report.command));
         let recorded = active.is_none() && record_kind.is_some() && self.file_history_visible(cx);
         let transferred = transfer.is_some();
         let identity = (if transferred { "transfer-notice-entry" } else { "delete-notice-entry" }, n.revision);
         let theme = self.theme.read(cx).clone();
         let rev = n.revision;
-        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
         let accent = if n.error { theme.danger } else { theme.accent };
-        let close = self.management_action(897623, fm_settings::localization::tr("关闭"),
+        let close = self.management_action(897623 + offset, fm_settings::localization::tr("关闭"),
             ui_catalog::Glyph::Close, true, move |host, cx| {
                 host.operations.update(cx, |hub, cx| {
                     if transferred { hub.delete_feedback.dismissed_transfer = Some(rev); }
@@ -177,7 +222,7 @@ impl Browser {
                 });
             }, cx);
         let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
-            .child(n.title.clone()),897621,1,Role::Label,n.title,None,None,frame);
+            .child(n.title.clone()),897621 + offset,1,Role::Label,n.title,None,None,frame);
         let mut body = crate::notification_card::surface(&theme, "delete-feedback", width)
             .gap(px(theme.gap * 0.8)).p(px(theme.gap * 1.3))
             .child(div().flex().items_center().gap(px(theme.gap))
@@ -195,7 +240,7 @@ impl Browser {
                 .bg(rgb(theme.border)).child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(accent)));
             body = body.child(div().w_full().min_w_0().flex().flex_col().gap(px(5.))
                 .child(semantic::element(div().font_weight(FontWeight::MEDIUM).child(count.clone()),
-                    897625, 1, Role::Label, count, None, None, frame))
+                    897625 + offset, 1, Role::Label, count, None, None, frame))
                 .child(meter));
         }
         if let Some(path) = path {
@@ -206,18 +251,18 @@ impl Browser {
                 .child(crate::ui_elided_label::label(path.clone(), theme.details_font_size,
                     crate::ui_elided_label::Elide::Middle))
                 .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into());
-            body = body.child(semantic::element(path_text, 897626, 1, Role::Label, path, None, None, frame));
+            body = body.child(semantic::element(path_text, 897626 + offset, 1, Role::Label, path, None, None, frame));
         }
         if !n.details.is_empty() {
             let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
             body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(29. + theme.gap))
                 .max_h(px(82.)).overflow_y_scroll().child(
-                    semantic::element(detail,897622,1,Role::Label,n.details,None,None,frame)));
+                    semantic::element(detail,897622 + offset,1,Role::Label,n.details,None,None,frame)));
         }
         let mut actions = div().flex().items_center().justify_end().gap(px(theme.gap));
         if n.retry{
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
-            actions=actions.child(self.settings_button(897624,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
+            actions=actions.child(self.settings_button(897624 + offset,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
                 host.operations.update(cx,|h,cx|{
                     if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() || !h.delete_feedback.card.as_ref().is_some_and(|n|n.revision==rev&&n.retry){return}
                     if let Some(mut r)=h.delete_feedback.retry.take(){
@@ -227,12 +272,32 @@ impl Browser {
             },cx));
         }
         if recorded {
-            actions=actions.child(self.settings_button(897627,fm_settings::localization::tr("history.card.view_activity"),true,|host,cx|{
-                host.toggle_operation_details(cx);
+            let operation = n.id;
+            actions=actions.child(self.settings_button(897627 + offset,fm_settings::localization::tr("history.card.view_activity"),true,move|host,cx|{
+                host.request_operation_details(Some(operation),cx);
             },cx));
         }
         if n.retry || recorded { body = body.child(actions); }
-        div().child(Self::anchor_operation_panel(window,
-            ui_style::appear_menu(identity, body, &theme, true), 90))
+        ui_style::appear_menu(identity, body, &theme, true).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn earlier_terminal_card_keeps_its_operation_when_a_new_one_starts() {
+        let mut state = State::default();
+        state.put(11, "First".into(), String::new(), false, Some(4), false);
+        state.card.as_mut().unwrap().terminal = true;
+        state.preflight(12);
+        state.put(12, "Second".into(), String::new(), false, Some(4), false);
+        let first = state.previous.as_ref().unwrap();
+        assert_eq!(first.id, 11);
+        assert_eq!(state.card.as_ref().unwrap().id, 12);
+        state.dismiss(first.revision);
+        assert!(state.previous.is_none());
+        assert_eq!(state.card.as_ref().unwrap().id, 12);
     }
 }

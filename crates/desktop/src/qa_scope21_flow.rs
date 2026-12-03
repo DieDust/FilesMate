@@ -91,7 +91,7 @@ pub(crate) fn begin(args:&[String],smoke:Option<u64>,cx:&mut App){
           let Some(row)=current.iter().find(|r|Some(&r.entry.file)==original.as_ref())else{return false;};
           let binding=QuickBinding{result:search_ui::ResultIdentity::from_view(view),
             row:row.id,file:row.entry.file.clone()};
-          s.quick_folder_capture(binding,cx);
+          s.quick_folder_capture(binding, 0, cx);
           stage=4;return false;
         }
         if stage==4 && names==narrowed && s.quick_folder.active.is_some() {

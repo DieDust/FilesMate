@@ -184,6 +184,7 @@ impl Targets {
 
 #[cfg(test)]
 mod tests {
+    use ::core::prelude::v1::test;
     use super::*;
     use std::time::Duration;
     use Column::{Created, Extension, Modified, Name, Size};

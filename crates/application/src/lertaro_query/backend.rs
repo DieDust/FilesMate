@@ -206,6 +206,17 @@ pub(super) fn native_limit() -> Option<u32> {
     state().lock().ok()?.native_limit
 }
 
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn release_idle_native_readers(now: Instant) -> usize {
+    let Ok(catalog) = state().lock() else { return 0; };
+    let readers = catalog.sources.iter().filter_map(|source| match &source.state.mode {
+        Mode::Native(Some(reader)) => Some(Arc::clone(reader)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    drop(catalog);
+    readers.iter().filter(|reader| reader.release_idle_cache(now)).count()
+}
+
 pub(super) fn native_pending() -> bool {
     state().lock().is_ok_and(|catalog| catalog.native_limit.is_some()
         && catalog.sources.iter().all(|source| matches!(source.state.mode, Mode::Unavailable)))
@@ -341,12 +352,53 @@ fn unavailable(v:&Selected){if let Ok(mut s)=state().lock(){if s.epoch!=v.epoch{
 // Four concurrent lanes and a ten-second cancellation budget (native IO may outlast it). Cancellation is propagated
 // to the existing bounded authenticated pipe transports; results keep source order.
 fn parallel<T:Send>(v:&[Selected],cancel:&Cancel,f:impl Fn(&Selected,&Cancel)->Result<T,String>+Sync)->Vec<Result<T,String>>{
- if cancel.is_cancelled(){return (0..v.len()).map(|_|Err("Query cancelled".into())).collect()}
- #[cfg(feature="experimental-native-filename-index")]
- if let [source]=v&&matches!(&source.mode,Mode::Native(Some(_))){return vec![f(source,cancel)]}
- let stop=Cancel::default();let index=std::sync::atomic::AtomicUsize::new(0);let(tx,rx)=mpsc::channel();let mut out=(0..v.len()).map(|_|None).collect::<Vec<_>>();
- std::thread::scope(|scope|{for _ in 0..v.len().min(4){let tx=tx.clone();let stop=&stop;let index=&index;let f=&f;scope.spawn(move||{loop{if stop.is_cancelled(){break}let i=index.fetch_add(1,Ordering::Relaxed);let Some(source)=v.get(i)else{break};let r=f(source,stop);if tx.send((i,r)).is_err(){break}}});}drop(tx);let end=Instant::now()+Duration::from_secs(10);let mut received=0;while received<v.len(){if cancel.is_cancelled()||Instant::now()>=end{stop.cancel();break}match rx.recv_timeout(Duration::from_millis(10)){Ok((i,r))=>{out[i]=Some(r);received+=1},Err(mpsc::RecvTimeoutError::Disconnected)=>break,Err(_)=>{}}}stop.cancel();});
- out.into_iter().map(|r|r.unwrap_or_else(||Err("Source batch cancelled or timed out".into()))).collect()
+    parallel_reduce(v, cancel, f, std::convert::identity)
+}
+
+fn parallel_reduce<T: Send, U>(
+    sources: &[Selected], cancel: &Cancel,
+    visit: impl Fn(&Selected, &Cancel) -> Result<T, String> + Sync,
+    mut reduce: impl FnMut(Result<T, String>) -> Result<U, String>,
+) -> Vec<Result<U, String>> {
+    if cancel.is_cancelled() {
+        return (0..sources.len()).map(|_| Err("Query cancelled".into())).collect();
+    }
+    #[cfg(feature = "experimental-native-filename-index")]
+    if let [source] = sources && matches!(&source.mode, Mode::Native(Some(_))) {
+        return vec![reduce(visit(source, cancel))];
+    }
+    let stop = Cancel::default();
+    let index = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = mpsc::sync_channel(0);
+    let mut results = (0..sources.len()).map(|_| None).collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        for _ in 0..sources.len().min(4) {
+            let (tx, stop, index, visit) = (tx.clone(), &stop, &index, &visit);
+            scope.spawn(move || {
+                while !stop.is_cancelled() {
+                    let i = index.fetch_add(1, Ordering::Relaxed);
+                    let Some(source) = sources.get(i) else { break; };
+                    if tx.send((i, visit(source, stop))).is_err() { break; }
+                }
+            });
+        }
+        drop(tx);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut received = 0;
+        while received < sources.len() && !cancel.is_cancelled() && Instant::now() < end {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok((i, result)) => {
+                    results[i] = Some(reduce(result));
+                    received += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        stop.cancel();
+        drop(rx); // Release lanes already sending when the query was cancelled.
+    });
+    results.into_iter().map(|result| result.unwrap_or_else(|| Err("Source batch cancelled or timed out".into()))).collect()
 }
 fn status_one(v:&Selected,cancel:&Cancel)->Result<u64,String>{current(v.epoch,&v.lease)?;if fm_platform_windows::locate(&v.c.root.path).ok().as_ref()!=Some(&v.c.root){return Err("Source root identity changed or volume is offline".into())}let r=match &v.mode{Mode::Snapshot=>super::transport::status(&v.c,cancel),Mode::Live(b)=>live_status(b,&super::live_transport::Cancel::linked(cancel.clone(),v.lease.clone())),Mode::Unavailable=>Err("Source unavailable".into()),
  #[cfg(feature="experimental-native-filename-index")]
@@ -358,6 +410,64 @@ fn statuses(cancel:&Cancel)->Result<(Vec<Selected>,Vec<super::fanout::Stamp>),St
  for _ in 0..2{let sources=active()?;let results=parallel(&sources,cancel,status_one);let mut stamps=vec![];let mut failed=false;for (v,r) in sources.iter().zip(results){match r{Ok(revision)=>stamps.push(super::fanout::Stamp{source:key(&v.c),revision,live:v.mode.mutable()}),Err(e)=>{if cancel.is_cancelled(){return Err("Query cancelled".into())}if e!="Source batch cancelled or timed out"{unavailable(v);}failed=true}}}if !failed{for v in &sources{current(v.epoch,&v.lease)?}return Ok((sources,stamps))}}
  Err("Source coverage changed; repeat the query".into())
 }
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn document_stamp(scope: Option<&IndexDirectoryScope>, cancel: &Cancel)
+    -> Result<NativeDocumentStamp, String>
+{
+    if super::broker::enabled() {
+        return match brokered(|local, remote| {
+            let mut directory = scope.cloned();
+            if let Some(scope) = &mut directory {
+                if scope.authority_epoch != local {
+                    return Err("Indexed directory source changed".into());
+                }
+                scope.authority_epoch = remote;
+            }
+            Ok(super::broker::QueryRequest::DocumentStamp { directory })
+        }, cancel)? {
+            super::broker::QueryReply::DocumentStamp(value) => Ok(value),
+            _ => Err("Invalid native document scope reply".into()),
+        };
+    }
+    let expected = epoch();
+    let directory = if let Some(scope) = scope {
+        if scope.authority_epoch != expected || super::native::directory(&scope.directory.path)? != scope.directory {
+            return Err("Indexed directory source changed".into());
+        }
+        Some(scope.directory.clone())
+    } else { None };
+    let (sources, revisions) = statuses(cancel)?;
+    let catalog = state().lock().map_err(|_| "Search catalog lock poisoned")?;
+    if catalog.native_limit.is_none() || catalog.epoch != expected || cancel.is_cancelled()
+        || sources.iter().any(|source| source.epoch != expected || source.lease.is_cancelled()
+            || !matches!(source.mode, Mode::Native(Some(_))))
+    {
+        return Err("Native document scope changed".into());
+    }
+    let mut admitted = Vec::with_capacity(sources.len());
+    for (source, revision) in sources.iter().zip(revisions) {
+        let root = &source.c.root;
+        if scope.is_some_and(|scope| scope.source_key != revision.source
+            || scope.source_revision > revision.revision || scope.directory.id.volume != root.id.volume
+            || !scope.directory.path.starts_with(&root.path))
+        {
+            continue;
+        }
+        admitted.push((root.clone(), revision.revision));
+    }
+    if admitted.is_empty() {
+        return Err("No native document source matches the current scope".into());
+    }
+    Ok(NativeDocumentStamp {
+        owner: std::process::id(),
+        created: super::live_transport::current_process_creation_time().map_err(|error| error.to_string())?,
+        authority: expected,
+        complete: catalog.native_complete,
+        sources: admitted,
+        directory,
+    })
+}
+
 pub(super)fn status(_c:&Config,cancel:&Cancel)->Result<u64,String>{
  if super::broker::enabled() {
     return match brokered(|_, _| Ok(super::broker::QueryRequest::Status), cancel)? {
@@ -422,8 +532,40 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
  // discards higher ranked rows and underfills results from uneven sources.
  let each = if native || q.directory.is_some() { q.limit } else { (q.limit as usize).div_ceil(sources.len()).max(1) as u32 };
  let per=wire::Query{limit:each,..q.clone()};
- let results=parallel(&sources,cancel,|v,stop|{let rev=before.iter().find(|s|s.source==key(&v.c)).ok_or("Source stamp absent")?.revision;if let Some(d)=&q.directory{if key(&v.c)!=d.source_key{return Ok(Some((rev,vec![],Some(0))))}if rev!=d.source_revision && (!native || rev<d.source_revision){return Err("索引已更新，请重新从结果选择范围".into())}}
- let Some((r,hits,matched))=query_one(&v.c,&per,rev,stop,intent)? else{return Ok(None)};if q.directory.is_some()&&r!=rev&&!native{return Err("目录查询世代已变更，请重新选择范围".into())}if r<rev{return Err("Source query revision regressed".into())}for hit in &hits{let path=std::path::Path::new(&hit.path);if !path.is_absolute()||path.components().any(|c|matches!(c,std::path::Component::ParentDir))||!path.starts_with(&v.c.root.path){return Err("Source returned a result outside its own verified root".into())}}Ok(Some((r,hits,matched)))});
+ #[cfg(feature = "experimental-native-filename-index")]
+ let mut top_hits = native.then(|| super::native::TopHits::new(q)).transpose()?;
+ let results = parallel_reduce(&sources, cancel, |v, stop| {
+     let source = key(&v.c);
+     let rev = before.iter().find(|stamp| stamp.source == source).ok_or("Source stamp absent")?.revision;
+     if let Some(directory) = &q.directory {
+         if source != directory.source_key { return Ok(Some((rev, Vec::new(), Some(0)))); }
+         if rev != directory.source_revision && (!native || rev < directory.source_revision) {
+             return Err("索引已更新，请重新从结果选择范围".into());
+         }
+     }
+     let Some((revision, hits, matched)) = query_one(&v.c, &per, rev, stop, intent)? else { return Ok(None); };
+     if q.directory.is_some() && revision != rev && !native {
+         return Err("目录查询世代已变更，请重新选择范围".into());
+     }
+     if revision < rev { return Err("Source query revision regressed".into()); }
+     for hit in &hits {
+         let path = std::path::Path::new(&hit.path);
+         if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+             || !path.starts_with(&v.c.root.path)
+         {
+             return Err("Source returned a result outside its own verified root".into());
+         }
+     }
+     Ok(Some((revision, hits, matched)))
+ }, |result| {
+     let Some((revision, hits, matched)) = result? else { return Ok(None); };
+     #[cfg(feature = "experimental-native-filename-index")]
+     if let Some(top) = &mut top_hits {
+         top.add(hits)?;
+         return Ok(Some((revision, Vec::new(), matched)));
+     }
+     Ok(Some((revision, hits, matched)))
+ });
  let mut groups=vec![];let mut stamps=vec![];let mut busy=Vec::new();let mut matched=Some(0usize);
  for(v,r)in sources.iter().zip(results){match r{Ok(Some((revision,hits,count)))=>{
      matched = matched.zip(count).and_then(|(total,count)| total.checked_add(count));
@@ -443,7 +585,7 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
      let token=s.history.record(stamps)?;s.history.verify(token,&now)?;token
  };
  #[cfg(feature="experimental-native-filename-index")]
- if native { return Ok((token,super::native::merge(q,groups)?,matched)); }
+ if let Some(top) = top_hits { return Ok((token, top.into_hits(), matched)); }
  Ok((token,super::fanout::merge_bounded(groups,q.limit as usize),None))
 }
 fn live_status(b:&LiveBinding,c:&super::live_transport::Cancel)->Result<u64,String>{let r=super::live_transport::exchange(b,true,1,0,0,&[],c).map_err(|e|e.to_string())?;if r.status!=0{return Err("实时后台状态不可用".into())}let v:serde_json::Value=serde_json::from_slice(&r.body).map_err(|_|"实时状态格式无效")?;if v["source_id"].as_str()!=Some(b.source_id.as_str())||v["incarnation"].as_u64()!=Some(b.incarnation)||v["connected"]!=true||v["phase"]!="observing"||v["ready"]!=true||v["continuous_observer"]!=true{return Err("实时来源尚未就绪或已断开，未退回旧索引".into())}if let Some(hint)=v.get("current_live_revision"){return hint.as_u64().ok_or_else(||"实时来源当前版本不可用，未沿用旧读样".into())}match v["live_revision_last_sample"].as_i64(){Some(-1)=>Ok(0),Some(n)if n>=0=>Ok(n as u64),_=>Err("实时版本格式无效".into())}}

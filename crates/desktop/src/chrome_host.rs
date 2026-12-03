@@ -22,6 +22,7 @@ pub struct State {
     pub(crate) breadcrumb_anchors: BTreeMap<usize, Point<Pixels>>,
     pub(crate) breadcrumb_width: Option<f32>,
     pub(crate) batch_closing_tabs: bool,
+    pub(crate) inactive_tab_close_target: Option<u64>,
     pub(crate) tab_strip_scroll: ScrollHandle,
     pub(crate) tab_strip_scroll_epoch: u64,
     pub(crate) tab_strip_reveal: Option<(u64, usize, usize, u32)>,

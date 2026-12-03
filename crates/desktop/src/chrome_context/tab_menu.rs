@@ -3,6 +3,18 @@ use super::*;
 use crate::tab_interaction::policy::CloseScope;
 
 impl Browser {
+    fn add_inactive_tab_cleanup(&self, menu: &mut Menu, idle: bool, cx: &App) {
+        if self.top_tabs_enabled(cx) {
+            menu.add(
+                56685,
+                fm_settings::localization::tr("关闭所有非活动标签页"),
+                Glyph::Close.into(),
+                idle && self.tab_scope_can_close(None, CloseScope::Inactive, cx),
+                |s, cx| s.close_tab_scope(None, CloseScope::Inactive, cx),
+            );
+        }
+    }
+
     pub(crate) fn tab_context(
         &mut self,
         session: Option<u64>,
@@ -20,11 +32,22 @@ impl Browser {
             };
             let duplicate =
                 self.tabs[index].kind == TabKind::Directory && self.saved_tab(index).is_some();
+            if self.top_tabs_enabled(cx) {
+                let pinned = self.top_tab_is_pinned(session, cx);
+                menu.add(
+                    56684,
+                    fm_settings::localization::tr(if pinned { "取消固定标签页" } else { "固定标签页" }),
+                    Glyph::Pin.into(),
+                    idle && self.tabs[index].pending_tab_admission.is_none(),
+                    move |s, cx| s.set_top_tab_pinned(session, !pinned, cx),
+                );
+                menu.separator();
+            }
             menu.add(
                 56610,
                 fm_settings::localization::tr("关闭标签页"),
                 Glyph::Close.into(),
-                idle && self.tab_scope_can_close(Some(session), CloseScope::One),
+                idle && self.tab_scope_can_close(Some(session), CloseScope::One, cx),
                 move |s, cx| s.close_named_tab(session, cx),
             );
             menu.shortcut("Ctrl+W");
@@ -38,7 +61,7 @@ impl Browser {
                 ),
                 (56615, "关闭其他标签页", Glyph::Close, CloseScope::Others),
             ] {
-                let captured = self.tab_close_plan(Some(session), scope);
+                let captured = self.tab_close_plan(Some(session), scope, cx);
                 menu.add(
                     id,
                     fm_settings::localization::tr(label),
@@ -47,7 +70,7 @@ impl Browser {
                     move |s, cx| s.close_captured_tabs(Some(session), captured.clone(), cx),
                 );
             }
-            let captured = self.tab_close_plan(None, CloseScope::All);
+            let captured = self.tab_close_plan(None, CloseScope::All, cx);
             menu.add(
                 56681,
                 fm_settings::localization::tr("关闭全部标签页"),
@@ -55,6 +78,7 @@ impl Browser {
                 idle && !captured.targets.is_empty(),
                 move |s, cx| s.close_captured_tabs(None, captured.clone(), cx),
             );
+            self.add_inactive_tab_cleanup(&mut menu, idle, cx);
             menu.separator();
             menu.add(
                 56611,
@@ -88,14 +112,6 @@ impl Browser {
                 |s, cx| s.create_home_tab(cx),
             );
             menu.shortcut("Ctrl+T");
-            let captured = self.tab_close_plan(None, CloseScope::All);
-            menu.add(
-                56681,
-                fm_settings::localization::tr("关闭全部标签页"),
-                Glyph::Close.into(),
-                idle && !captured.targets.is_empty(),
-                move |s, cx| s.close_captured_tabs(None, captured.clone(), cx),
-            );
             menu.add(
                 56614,
                 fm_settings::localization::tr("重新打开关闭的标签页"),
@@ -105,20 +121,17 @@ impl Browser {
             );
             menu.shortcut("Ctrl+Shift+T");
             menu.separator();
-            // Defer to the originating window after the menu callback releases
-            // its current borrow; do not accidentally operate another active window.
-            let handle = w.window_handle();
+            let captured = self.tab_close_plan(None, CloseScope::All, cx);
             menu.add(
-                56682,
-                crate::ui_catalog::CommandId::Maximize.spec().label,
-                Glyph::Maximize.into(),
-                true,
-                move |_, cx| {
-                    cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| window.zoom_window());
-                    });
-                },
+                56681,
+                fm_settings::localization::tr("关闭全部标签页"),
+                Glyph::Close.into(),
+                idle && !captured.targets.is_empty(),
+                move |s, cx| s.close_captured_tabs(None, captured.clone(), cx),
             );
+            self.add_inactive_tab_cleanup(&mut menu, idle, cx);
+            menu.separator();
+            // Window commands always target the same window that opened this menu.
             let handle = w.window_handle();
             menu.add(
                 56683,
@@ -128,6 +141,23 @@ impl Browser {
                 move |_, cx| {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    });
+                },
+            );
+            let (label, icon) = if w.is_maximized() {
+                ("还原窗口", Glyph::RestoreWindow)
+            } else {
+                ("最大化窗口", Glyph::Maximize)
+            };
+            let handle = w.window_handle();
+            menu.add(
+                56682,
+                fm_settings::localization::tr(label),
+                icon.into(),
+                true,
+                move |_, cx| {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| window.zoom_window());
                     });
                 },
             );

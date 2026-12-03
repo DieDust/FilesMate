@@ -80,7 +80,7 @@ impl State {
         self.scroll.set_offset(point(px(x),old.y));true
     }
     fn bind(&mut self,binding:Binding){if self.binding.as_ref().is_some_and(|old|old.session!=binding.session||old.file!=binding.file){self.reset();}self.binding=Some(WeakBinding{session:binding.session,file:binding.file,frame:Rc::downgrade(&binding.frame),parent:binding.parent});}
-    fn sync(&mut self,source:&str,size:f32,wrap:bool,viewport_width:f32,gap:f32,w:&mut Window) {
+    fn sync(&mut self,source:&str,size:f32,wrap:bool,viewport_width:f32,gap:f32,compact:bool,w:&mut Window) {
         let viewport_width=if viewport_width.is_finite(){viewport_width.max(1.)}else{1.};
         if self.source.as_ref()==source&&self.size==size&&self.wrap==wrap&&(self.layout_width-viewport_width).abs()<1.{return;}
         let changed=self.source.as_ref()!=source;let size_changed=self.size!=size;let wrap_changed=self.wrap!=wrap;
@@ -89,8 +89,8 @@ impl State {
         if changed {self.document=self.document.wrapping_add(1);self.find=Default::default();self.selection=None;self.dragging=false;self.menu=None;}
         if changed||size_changed {self.lines=policy::lines(source);self.line_widths=self.lines.iter().map(|(line,_)|policy::estimated_width(line,size)).collect();self.source=std::sync::Arc::from(source);self.size=size;}
         self.width=0.;if !wrap {for(text,_)in &self.lines{let run=TextRun{len:text.len(),font:gpui::font("Consolas"),color:rgb(0).into(),background_color:None,underline:None,strikethrough:None};let shaped=w.text_system().shape_line(text.clone().into(),px(size),&[run],None);self.width=self.width.max(f32::from(shaped.width));}}
-        let gutter=(self.lines.len().to_string().len() as f32*size*0.65+gap).max(28.);
-        let wrap_width=(viewport_width-gutter-gap*4.).max(1.);
+        let gutter=if compact {0.} else {(self.lines.len().to_string().len() as f32*size*0.65+gap).max(28.)};
+        let wrap_width=(viewport_width-gutter-gap*if compact {1.2} else {4.}).max(1.);
         self.height_prefix=policy::line_height_prefix(&self.line_widths,wrap_width,size*1.6,wrap);
         self.layout_width=viewport_width;if handles_changed{self.anchors=self.lines.iter().map(|_|ScrollAnchor::for_handle(self.vertical.clone())).collect();}self.wrap=wrap;
     }
@@ -121,18 +121,21 @@ pub(super) fn bind_rendered_find(
     (matches, focus)
 }
 
-pub(crate) fn render(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,None)}
-pub(crate) fn render_markdown239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:&[(usize,usize)])->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,Some(targets))}
-fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:Option<&[(usize,usize)]>)->Div {
-    let fill = theme.raised;
+pub(crate) fn render(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,None,false)}
+pub(crate) fn render_quick(source:&str,theme:&ThemeSnapshot,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {
+    render239(source,&[],theme,true,shared,w,cx,binding,None,true)
+}
+pub(crate) fn render_markdown239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:&[(usize,usize)])->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,Some(targets),false)}
+fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:Option<&[(usize,usize)]>,compact:bool)->Div {
+    let fill = if compact {theme.panel} else {theme.raised};
     let palette = colors::surface(theme, fill);
     let theme = &palette;
-    let inset = body_style::inset(theme);
+    let inset = if compact {0.} else {body_style::inset(theme)};
     let internet_shortcut=binding.file.path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("url"));
     let shortcut_url=internet_shortcut.then(||policy::internet_shortcut_url(source)).flatten();
     let measured_width={let state=shared.borrow();f32::from(state.vertical.bounds().size.width)};
     let viewport_width=if measured_width>1.{measured_width}else{f32::from(w.viewport_size().width) - inset * 2.};
-    {let mut state=shared.borrow_mut();state.bind(binding.clone());state.sync(source,theme.details_font_size,wrap,viewport_width,theme.gap,w);state.viewport_probe.set(viewport_width);state.active=true;
+    {let mut state=shared.borrow_mut();state.bind(binding.clone());state.sync(source,theme.details_font_size,wrap,viewport_width,theme.gap,compact,w);state.viewport_probe.set(viewport_width);state.active=true;
         if state.body_focus.is_none(){state.body_focus=Some(cx.focus_handle());}if state.open_focus.is_none(){state.open_focus=Some(cx.focus_handle());}if state.vertical_focus.is_none(){state.vertical_focus=Some(cx.focus_handle());}}
     let measured239={let mut s=shared.borrow_mut();match targets{
         None=>{s.markdown239=None;None},Some(targets)=>{
@@ -142,12 +145,14 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     }};
     find_ui::ensure(shared,theme,cx);
     let mut state=shared.borrow_mut();
-    let size=theme.details_font_size;let gutter=(state.lines.len().to_string().len() as f32*size*0.65+theme.gap).max(28.);
+    let size=theme.details_font_size;
+    let gutter=if compact {0.} else {(state.lines.len().to_string().len() as f32*size*0.65+theme.gap).max(28.)};
+    let font=if compact {crate::ui_style::font(theme)} else {gpui::font("Consolas")};
     let dark=colors::dark_surface(fill);
     let mut rows=div().min_w_full().flex().flex_col().flex_shrink_0()
         .when(wrap,|d|d.w_full()).when(!wrap,|d|d.w(px(state.width+gutter+theme.gap*5.+2.)))
-        .font_family("Consolas").text_size(px(size)).line_height(px(size*1.6)).text_color(rgb(theme.text))
-        .px(px(theme.gap*1.5)).py(px(theme.gap));
+        .font(font.clone()).text_size(px(size)).line_height(px(size*1.6)).text_color(rgb(theme.text))
+        .px(px(theme.gap*if compact {0.6} else {1.5})).py(px(theme.gap*if compact {0.45} else {1.}));
     if let Some(byte)=state.find.jump.take(){if let Some(index)=state.lines.iter().rposition(|(_,start)|*start<=byte){let target=state.height_prefix.get(index).copied().unwrap_or(0.);state.vertical.set_offset(point(px(0.),px(-target)));}}
     let line_count=state.lines.len();
     let scroll_y=(-f32::from(state.vertical.offset().y)).max(0.);
@@ -183,7 +188,7 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         let text_color=theme.text;
         let runs=segments.into_iter().map(|segment|{
             let active=segment.hit.is_some_and(|hit|state.find.active==Some(first+hit));
-            let mut font=gpui::font("Consolas");let mut color=segment.syntax.map_or_else(||rgb(text_color).into(),|index|syntax[index].1.color.unwrap_or(rgb(text_color).into()));
+            let mut font=font.clone();let mut color=segment.syntax.map_or_else(||rgb(text_color).into(),|index|syntax[index].1.color.unwrap_or(rgb(text_color).into()));
             if segment.link.is_some(){color=rgb(theme.accent).into();}
             if active{font.weight=FontWeight::SEMIBOLD;}
             if let Some(syntax_index)=segment.syntax{if syntax[syntax_index].1.font_weight==Some(FontWeight::BOLD){font.weight=FontWeight::BOLD;}if syntax[syntax_index].1.font_style==Some(FontStyle::Italic){font.style=FontStyle::Italic;}}
@@ -197,7 +202,8 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         rows=rows.child(div().id(("text-reader-line",index)).relative()
             .when_some(landmarks,|row,(model,frame,scroll,blocks)|row.child(canvas(move|bounds,_,_|{let top=f32::from(bounds.top()-scroll.bounds().top()-scroll.offset().y);model.borrow_mut().record(frame,&blocks,top);},|_,_,_,_|{}).absolute().top_0().left_0().size_full()))
             .anchor_scroll(state.anchors.get(index).cloned()).w_full().min_w_0().min_h(px(row_height)).flex().items_start().flex_shrink_0().gap(px(theme.gap))
-            .child(div().w(px(gutter)).flex_shrink_0().text_right().text_color(rgb(theme.muted)).child((index+1).to_string()))
+            .when(!compact, |d| d.child(div().w(px(gutter)).flex_shrink_0().text_right()
+                .text_color(rgb(theme.muted)).child((index+1).to_string())))
             .child(div().flex_1().min_w_0().when(wrap,|d|d.whitespace_normal()).when(!wrap,|d|d.whitespace_nowrap()).cursor_text().track_focus(&down_focus)
                 .on_mouse_down(MouseButton::Left,move|event,w,cx|{
                     w.focus(&down_focus);let byte=policy::clamp_byte(&down_text,down_layout.index_for_position(event.position).unwrap_or_else(|index|index));
@@ -215,13 +221,13 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     let menu_state = shared.clone();
     let cancel_menu = shared.clone();
     let menu_theme = theme.clone();
-    let reader = body_style::panel(div(), theme, fill)
+    let reader = (if compact { div().bg(rgb(fill)) } else { body_style::panel(div(), theme, fill) })
         .relative().min_w_0().min_h_0().w_full().flex_1().flex().flex_col().overflow_hidden()
         .track_focus(&focus)
         .capture_action(move |_: &crate::CancelTask, w, cx| {
             if selection_menu::dismiss(&cancel_menu, w, cx) { cx.stop_propagation(); }
         })
-        .on_key_down(move|e,w,cx|{if reader_key(&key_state,e,w,cx){cx.stop_propagation();}else{find_ui::key(&key_state,e,w,cx);}})
+        .on_key_down(move|e,w,cx|{if reader_key(&key_state,e,w,cx){cx.stop_propagation();}else if !compact {find_ui::key(&key_state,e,w,cx);}})
         .on_mouse_down(MouseButton::Right, move |event, w, cx| {
             selection_menu::open(&menu_state, event.position, &menu_theme, w, cx);
             cx.stop_propagation();

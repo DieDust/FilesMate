@@ -60,7 +60,7 @@ impl PreparedQuery {
         prefs:&fm_settings::Preferences)->fm_settings::SavedTab {
         let original=ViewOptions {sort:prefs.sort,grouping:prefs.view.grouping,
             show_hidden:prefs.view.show_hidden,descending:prefs.descending,..Default::default()};
-        fm_settings::SavedTab {page_kind:fm_settings::SavedPageKind::Search,panes:None,
+        fm_settings::SavedTab {page_kind:fm_settings::SavedPageKind::Search,pinned:false,panes:None,
             directory:fm_contracts::SavedRoot {id:None,path},
             options:self.page_options(saved,&original),scope:self.scope,depth:prefs.recursive_depth,
             recursive:Some(false),sleeping:false,view:None,

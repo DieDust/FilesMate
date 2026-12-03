@@ -2,11 +2,18 @@
 //! A provisional member is retried once, only after the final scan projection.
 #[path="tree_restore_gate.rs"]
 mod tree_restore_gate;
+use crate::navigation_intent::NewTabDestination;
 use fm_contracts::*;
 use std::sync::mpsc::{Receiver,TryRecvError};
 use std::time::{Duration,Instant};
 
-struct ClickedOpen { new_tab:bool, deadline:Instant, source:Cancel, task:Cancel, owner:Option<(u64,u64)> }
+struct ClickedOpen {
+    destination: Option<NewTabDestination>,
+    deadline: Instant,
+    source: Cancel,
+    task: Cancel,
+    owner: Option<(u64, u64)>,
+}
 impl ClickedOpen {
     fn live(&self,now:Instant)->bool {now<self.deadline&&!self.source.is_cancelled()&&!self.task.is_cancelled()}
 }
@@ -37,7 +44,7 @@ impl Pending {
         if !self.matches_scope(key.ticket,key.query_generation)||self.row!=key.row||self.entry.file!=*file||key.file!=file.id {return false;}
         if !self.open_requested {
             self.open_requested=true;
-            self.open=Some(ClickedOpen{new_tab:false,deadline:now+Duration::from_secs(5),source,task,owner:None});
+            self.open=Some(ClickedOpen{destination:None,deadline:now+Duration::from_secs(5),source,task,owner:None});
         }
         true
     }
@@ -135,25 +142,53 @@ impl crate::Browser {
     }
     pub(crate) fn queue_clicked_new_tab(&mut self,index:usize,key:fm_contracts::item_interaction::ItemKey,cx:&mut gpui::Context<Self>){
         if self.interaction_key(index)!=Some(key){return;}
-        // Reject before arming Open; preserve the selection ACK.
-        if self.reject_embedded_new_tab(cx){return;}
         let Some(row)=self.row(index).filter(|r|r.available&&r.entry.is_dir&&!r.entry.is_link).cloned()else{return;};
         let Some(owner)=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))else{return;};
+        let destination = crate::workspace_host::clicked_folder_tab_target(self, cx)
+            .map_or(NewTabDestination::TopLevel, NewTabDestination::Pane);
         let tab=&mut self.tabs[self.active];
         if let Some(pending)=&mut tab.click_intent {
             if pending.arm_open(key,&row.entry.file,tab.source_intent.clone(),tab.task.clone(),Instant::now()){
-                if let Some(open)=&mut pending.open{open.owner=Some(owner);open.new_tab=true;}
+                if let Some(open)=&mut pending.open {
+                    open.owner = Some(owner);
+                    open.destination = Some(destination);
+                }
             }
         }else{self.operation_error("Directory selection could not be confirmed; no new tab was created".into(),cx);}
     }
-    fn capture_clicked_new_tab(&mut self,row:RowId,file:LocatedFile,cx:&mut gpui::Context<Self>){
-        // One-shot Open was consumed; reject before capture/send/mark_new_tab.
-        if self.reject_embedded_new_tab(cx){return;}
+    fn capture_clicked_new_tab(&mut self,row:RowId,file:LocatedFile,destination:NewTabDestination,cx:&mut gpui::Context<Self>){
         let Some(owner)=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))else{return;};
         let tab=&self.tabs[self.active];let session=tab.session.id;
         let source=tab.source_intent.clone();let task=tab.task.clone();let request=crate::next();
         self.capture_action(crate::CapturedAction::System(SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:request,origin:CommandOrigin::List,session,command:SystemCommand::Open,files:vec![]},Some(row),None),cx);
-        self.operations.update(cx,|hub,_|hub.navigation_intents.mark_new_tab(session,request,file,owner,source,task));
+        self.operations.update(cx,|hub,_|hub.navigation_intents.mark_new_tab(session,request,file,owner,source,task,destination));
+    }
+    pub(crate) fn open_verified_clicked_tab(
+        &mut self, session: u64, file: LocatedFile, destination: NewTabDestination, cx: &mut gpui::Context<Self>,
+    ) {
+        let tab = &self.tabs[self.active];
+        if tab.session.id != session {
+            return;
+        }
+        match destination {
+            NewTabDestination::Pane(target) => crate::workspace_host::open_verified_folder_tab(
+                self, target, fm_application::input_path::Target { directory: file, selected: None }, cx,
+            ),
+            NewTabDestination::TopLevel => {
+                let task = tab.task.clone();
+                let selection = tab.source_intent.clone();
+                let directory = file.clone();
+                if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
+                    if !task.is_cancelled() && !selection.is_cancelled() {
+                        owner.route_verified_directory(owner.active, directory,
+                            Some(fm_settings::workspace_policy::OpenTarget::NewTab), cx);
+                    }
+                }) {
+                    return;
+                }
+                self.begin_verified_new_tab(session, fm_application::input_path::Target { directory: file, selected: None }, cx);
+            }
+        }
     }
     pub(crate) fn poll_click_intents(&mut self,cx:&mut gpui::Context<Self>)->bool {
         let mut changed=false;
@@ -179,8 +214,8 @@ impl crate::Browser {
             let settled=tab.view.as_ref().is_some_and(|v|intent.acknowledged(v.selection_revision));
             let failed_state=tab.view.as_ref().is_some_and(|v|matches!(v.state,LoadState::Cancelled|LoadState::Failed(_)));
             if valid&&!intent.failed&&!failed_state&&settled&&index==self.active {
-                if let Some(v)=&tab.view {let new_tab=intent.open.as_ref().is_some_and(|open|open.new_tab);
-                    ready=intent.take_open(v,Instant::now()).map(|(row,file)|(tab.session.id,v.ticket,v.query_generation,row,file,new_tab));}
+                if let Some(v)=&tab.view {let destination=intent.open.as_ref().and_then(|open|open.destination);
+                    ready=intent.take_open(v,Instant::now()).map(|(row,file)|(tab.session.id,v.ticket,v.query_generation,row,file,destination));}
             }
             if !valid||intent.failed||settled||failed_state||(intent.retried&&intent.deferred) {
                 if let Some(v)=&tab.view {
@@ -191,12 +226,12 @@ impl crate::Browser {
                 changed=true;
             } else {tab.click_intent=Some(intent);}
         }
-        if let Some((session,ticket,query,row,file,new_tab))=ready {
+        if let Some((session,ticket,query,row,file,destination))=ready {
             let tab=&self.tabs[self.active];
             let exact=tab.session.id==session&&tab.directory_projection_current()
                 &&tab.view.as_ref().is_some_and(|v|v.ticket==ticket&&v.query_generation==query)
                 &&tab.view.as_ref().is_some_and(|v|v.primary.as_ref().is_some_and(|(id,e)|*id==row&&e.file==file));
-            if exact {if new_tab{self.capture_clicked_new_tab(row,file,cx);}else{self.system_command(SystemCommand::Open,CommandOrigin::List,Some(row),cx);}}
+            if exact {if let Some(destination)=destination {self.capture_clicked_new_tab(row,file,destination,cx);}else{self.system_command(SystemCommand::Open,CommandOrigin::List,Some(row),cx);}}
         }
         changed
     }
@@ -364,8 +399,9 @@ impl crate::Browser {
   let (tx,rx)=std::sync::mpsc::sync_channel(1);let ticket=Ticket{session:7,lane:Lane::Directory,generation:3};
   let e=Entry{file:LocatedFile{id:FileId{volume:1,object:2},path:"C:/owned/folder".into()},name:"folder".into(),is_dir:true,is_link:false,size:0,modified_ms:1,details:EntryDetails{verification:EntryVerification::HandleVerified,created_ms:None,accessed_ms:None,attributes:None}};
   let mut p=Pending::new(ticket,0,RowId(5),e.clone(),None,rx);let key=fm_contracts::item_interaction::ItemKey{ticket,query_generation:0,row:RowId(5),file:e.file.id};
-  assert!(p.arm_open(key,&e.file,Cancel::default(),Cancel::default(),Instant::now()));p.open.as_mut().unwrap().new_tab=true;
-  assert!(!p.acknowledged(100));tx.send(Ok(Some((9,RowId(5))))).unwrap();p.receive();assert!(p.acknowledged(9));assert!(p.open.as_ref().unwrap().new_tab);
+  let destination=NewTabDestination::Pane(crate::workspace_host::FolderTabTarget{session:3,slot:1});
+  assert!(p.arm_open(key,&e.file,Cancel::default(),Cancel::default(),Instant::now()));p.open.as_mut().unwrap().destination=Some(destination);
+  assert!(!p.acknowledged(100));tx.send(Ok(Some((9,RowId(5))))).unwrap();p.receive();assert!(p.acknowledged(9));assert_eq!(p.open.as_ref().unwrap().destination,Some(destination));
  }
 }
 

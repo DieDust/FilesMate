@@ -5,7 +5,7 @@ const LEADING_WIDTH: f32 = 40.5;
 const MIN_TAB_WIDTH: f32 = 96.;
 const MAX_TAB_WIDTH: f32 = 192.;
 #[derive(Clone, Copy, Debug)]
-pub struct TabStripPlan { pub tab_width: f32, pub scroll_width: f32, pub overflow: bool }
+pub struct TabStripPlan { pub tab_width: f32, pub scroll_width: f32 }
 impl TabStripPlan {
     pub fn grouped_width(self, tabs: usize, groups: usize, panes: usize) -> f32 {
         if panes < 2 { return self.tab_width; }
@@ -21,7 +21,7 @@ pub fn adaptive_tab_plan(width: f32, count: usize, controls: f32, add: f32) -> T
     let tab_width = if count == 0 { MAX_TAB_WIDTH } else {
         (scroll_width / count as f32).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
     };
-    TabStripPlan { tab_width, scroll_width, overflow: count as f32 * tab_width > scroll_width + 0.01 }
+    TabStripPlan { tab_width, scroll_width }
 }
 pub fn adaptive_tab_input_width(face_width: f32, active: bool) -> f32 {
     face_width + if active { 0. } else { 6.75 }
@@ -29,10 +29,10 @@ pub fn adaptive_tab_input_width(face_width: f32, active: bool) -> f32 {
 #[cfg(test)] mod tests {
  use super::*;
  #[test] fn one_tab_does_not_expand_to_window_width() { assert_eq!(adaptive_tab_plan(1920.,1,108.,34.).tab_width,192.); }
- #[test] fn eight_compress_before_scroll() { let p=adaptive_tab_plan(1120.,8,108.,34.); assert!(p.tab_width<192. && p.tab_width>96.); assert!(!p.overflow); }
- #[test] fn minimum_is_readable_then_scrolls() { let p=adaptive_tab_plan(640.,8,108.,34.); assert_eq!(p.tab_width,96.); assert!(p.overflow); }
- #[test] fn many_tabs_never_eat_caption_or_controls() { for n in [8,16,32,64] {let p=adaptive_tab_plan(640.,n,108.,34.);assert_eq!(p.scroll_width,401.5);assert!(p.overflow);} }
- #[test] fn threshold_is_exact() { let width=40.5+108.+48.+34.+ACTIVE_TAB_FOOT+8.*96.;assert!(!adaptive_tab_plan(width,8,108.,34.).overflow);assert!(adaptive_tab_plan(width-1.,8,108.,34.).overflow); }
+ #[test] fn eight_compress_before_scroll() { let p=adaptive_tab_plan(1120.,8,108.,34.); assert!(p.tab_width<192. && p.tab_width>96.); assert!((8.*p.tab_width-p.scroll_width).abs()<0.01); }
+ #[test] fn minimum_is_readable_then_scrolls() { let p=adaptive_tab_plan(640.,8,108.,34.); assert_eq!(p.tab_width,96.); assert!(8.*p.tab_width>p.scroll_width); }
+ #[test] fn many_tabs_never_eat_caption_or_controls() { for n in [8,16,32,64] {let p=adaptive_tab_plan(640.,n,108.,34.);assert_eq!(p.scroll_width,401.5);assert!(n as f32*p.tab_width>p.scroll_width);} }
+ #[test] fn threshold_is_exact() { let width=40.5+108.+48.+34.+ACTIVE_TAB_FOOT+8.*96.;let fit=adaptive_tab_plan(width,8,108.,34.);let clipped=adaptive_tab_plan(width-1.,8,108.,34.);assert_eq!(8.*fit.tab_width,fit.scroll_width);assert!(8.*clipped.tab_width>clipped.scroll_width); }
  #[test] fn inactive_compensation_preserves_equal_faces_and_preview() { for width in [96.,120.,170.] { assert_eq!(adaptive_tab_input_width(width,false)-6.75,adaptive_tab_input_width(width,true)); } }
  #[test] fn embedded_controls_not_double_reserved() { assert_eq!(adaptive_tab_plan(1120.,8,0.,34.).scroll_width-adaptive_tab_plan(1120.,8,108.,34.).scroll_width,108.); }
  #[test] fn tiny_invalid_and_zero_count_stay_finite() { for w in [0.,100.,f32::NAN,f32::INFINITY] {for n in [0,1,64] {let p=adaptive_tab_plan(w,n,108.,34.);assert!(p.tab_width.is_finite()&&p.scroll_width>=0.);}} }
@@ -101,7 +101,7 @@ mod live_viewport_tests {
    let p=adaptive_tab_plan(width,count,108.,34.);
    assert!((p.scroll_width+40.5+108.+48.+34.+ACTIVE_TAB_FOOT-width).abs()<0.01);
    assert!(p.tab_width>=96. && p.tab_width<=192.);
-   if count as f32*96.>p.scroll_width {assert!(p.overflow);}
+   if count as f32*96.>p.scroll_width {assert_eq!(p.tab_width,96.);}
   }}
  }
  #[test] fn physical_scaling_does_not_apply_dpi_twice_to_logical_budget() {

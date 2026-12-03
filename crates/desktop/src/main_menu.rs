@@ -345,6 +345,9 @@ impl Browser {
             let editor = page.clone();
             b.item(id, fm_settings::localization::tr(label), Icon::SearchContent(mode), true,
                 Some(mode == current), move |host,cx| {
+                    if host.tabs[host.active].search_page.as_ref().is_none_or(|active| active.editor != editor) {
+                        return;
+                    }
                     if mode == Mode::Files {
                         editor.update(cx, |page,cx| page.choose_names(cx));
                     } else {

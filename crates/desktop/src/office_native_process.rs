@@ -76,7 +76,7 @@ fn providers(
 
 #[cfg(test)]
 mod provider_tests {
-    use super::*;
+    use super::{HANDLERS, providers};
 
     #[test]
     fn office_is_first_with_both_installed() {

@@ -305,6 +305,12 @@ fn run(
         if let Some(live) = &live {
             let status = live.status();
             if Instant::now() >= next_usage {
+                let released = lertaro_query::release_idle_native_readers();
+                if released > 0 {
+                    crate::record(serde_json::json!({
+                        "event": "native_filename_read_caches_released", "sources": released,
+                    }));
+                }
                 measured_usage = status.iter().map(|source| {
                     (source.storage.clone(), storage_usage::store_bytes(&source.storage))
                 }).collect();

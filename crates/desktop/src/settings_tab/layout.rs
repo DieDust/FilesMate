@@ -122,6 +122,30 @@ pub fn reveal_offset(current: f32, top: f32, bottom: f32, start: f32, end: f32) 
     };
     (current + delta).min(0.)
 }
+
+/// Locate a setting in context and keep tall section titles in view.
+pub(super) fn search_reveal_offset(
+    current: f32, maximum: f32, top: f32, bottom: f32, start: f32, end: f32,
+) -> f32 {
+    let inset = 14.;
+    let visible_top = top + inset;
+    let visible_bottom = bottom - inset;
+    let height = visible_bottom - visible_top;
+    if ![current, maximum, height, start, end].into_iter().all(f32::is_finite)
+        || maximum < 0. || height <= 0. || end <= start
+    {
+        return current;
+    }
+    if start >= visible_top && end <= visible_bottom {
+        return current;
+    }
+    let shift = if end - start >= height {
+        visible_top - start
+    } else {
+        (visible_top + visible_bottom - start - end) / 2.
+    };
+    (current + shift).clamp(-maximum, 0.)
+}
 pub fn preview_size(text: &str, applied: f32, min: f32, max: f32) -> f32 {
     text.trim()
         .parse::<f32>()
@@ -144,6 +168,14 @@ pub fn opacity_at(x: f32, width: f32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_focus_centers_a_hidden_row_or_aligns_a_tall_section() {
+        assert_eq!(search_reveal_offset(-40., 700., 100., 500., 240., 290.), -40.);
+        assert_eq!(search_reveal_offset(-40., 700., 100., 500., 560., 610.), -325.);
+        assert_eq!(search_reveal_offset(-40., 700., 100., 500., 580., 1000.), -506.);
+        assert_eq!(search_reveal_offset(-40., 175., 100., 500., 560., 610.), -175.);
+        assert_eq!(search_reveal_offset(-40., 700., 0., 0., 40., 60.), -40.);
+    }
     #[test]
     fn narrow_settings_keep_navigation_and_actions_inside_the_viewport() {
         for width in [320., 500., 640., 800., 1200.] {

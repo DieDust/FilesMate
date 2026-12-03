@@ -1,4 +1,6 @@
 //! Measurement shared by every command popup; no arbitrary wide root minimum.
+pub(super) const SHORTCUT_INSET: f32 = 8.;
+
 pub fn row_width(
     label: f32,
     shortcut: Option<f32>,
@@ -11,7 +13,7 @@ pub fn row_width(
     label
         + gap * 2.
         + if icons { icon_slot + gap } else { 0. }
-        + shortcut.map_or(0., |width| width + gap)
+        + shortcut.map_or(0., |width| width + gap + SHORTCUT_INSET)
         + if submenu { arrow + gap } else { 0. }
 }
 pub fn panel_width(rows: f32, root: bool, quick: bool, filter: bool, gap: f32, quick_button: f32) -> f32 {
@@ -25,7 +27,7 @@ mod tests {
     #[test]
     fn plain_leaf_does_not_reserve_shortcut_or_submenu_space() {
         assert_eq!(row_width(100., None, false, false, 6., 18., 10.), 112.);
-        assert_eq!(row_width(100., Some(50.), true, true, 6., 18., 10.), 208.);
+        assert_eq!(row_width(100., Some(50.), true, true, 6., 18., 10.), 216.);
     }
     #[test]
     fn five_approved_icons_fit_without_old_284dip_floor() {

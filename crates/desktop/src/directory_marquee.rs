@@ -68,7 +68,9 @@ fn hits(cells:&[CellHit],rect:Rect)->Result<Vec<usize>,&'static str>{
  })
 }
 impl Browser {
- pub(crate) fn directory_pointer_scoped(&self)->bool{self.is_primary&&self.tabs[self.active].kind==TabKind::Directory}
+ pub(crate) fn directory_pointer_scoped(&self)->bool {
+  self.is_primary && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search)
+ }
  pub(crate) fn directory_selection_is_fresh(&self,index:usize)->bool{
   !self.selection_intent_pending()&&self.directory_projection_current()&&self.tabs[self.active].selection_fresh.contains(&index)
  }
@@ -96,14 +98,14 @@ impl Browser {
   // Let GPUI clear every row's pending press during Capture. Row click handlers
   // only accept a release owned by that row, so a blank release cannot open it.
  }
- fn marquee_binding(&self,w:&Window)->Option<Binding>{
-  if !self.directory_projection_current(){return None;}
+ fn marquee_binding(&self,w:&Window,cx:&App)->Option<Binding>{
+  if !self.directory_pointer_scoped() || !self.directory_projection_current() || self.body_results(cx).is_some() {return None;}
   let tab=&self.tabs[self.active];let view=tab.view.as_ref()?;
-  if !self.is_primary||tab.kind!=TabKind::Directory||tab.sleeping||tab.unavailable||view.ticket.lane!=Lane::Directory||tab.directory_ticket!=Some(view.ticket)||view.query_generation!=tab.query_generation||self.naming.is_some()||self.batch_rename.is_some()||self.session_closing.is_some(){return None;}
+  if tab.sleeping||tab.unavailable||view.ticket.lane!=Lane::Directory||tab.directory_ticket!=Some(view.ticket)||view.query_generation!=tab.query_generation||self.naming.is_some()||self.batch_rename.is_some()||self.session_closing.is_some(){return None;}
   Some(Binding{ticket:view.ticket,revision:view.revision,query_generation:view.query_generation,selection_revision:view.selection_revision,session:tab.session.id,viewport:self.directory_marquee.viewport.get()?,geometry:tab.geometry,horizontal:-f32::from(tab.horizontal.offset().x),vertical:-f32::from(tab.scroll.0.borrow().base_handle.offset().y),rows:view.rows,active:w.is_window_active()})
  }
  pub(crate) fn cancel_stale_marquee(&mut self,w:&Window,cx:&mut Context<Self>){
-  let current=self.marquee_binding(w);
+  let current=self.marquee_binding(w,cx);
   if self.directory_marquee.active() {
    if let Some(binding) = current.filter(|b| b.active) {
     if self.directory_marquee.gesture.as_ref().is_some_and(|g| g.binding.same_gesture(binding)) {
@@ -156,17 +158,21 @@ impl Browser {
   self.directory_marquee.pending.as_ref().and_then(|p|self.interaction_key(index).and_then(|key|p.selected(index,&key))).unwrap_or(selected)
  }
  pub(crate) fn directory_marquee_begin_blank(&mut self,e:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>)->bool{
-  self.marquee_begin(e,w,cx)
+  // The search row already checked painted name, icon and control bounds.
+  let search_padding = self.tabs[self.active].kind == TabKind::Search;
+  self.marquee_begin(e,w,search_padding,cx)
  }
  pub(crate) fn directory_marquee_begin(&mut self,e:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>)->bool{
-  self.marquee_begin(e,w,cx)
+  self.marquee_begin(e,w,false,cx)
  }
- fn marquee_begin(&mut self,e:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>)->bool{
+ fn marquee_begin(&mut self,e:&MouseDownEvent,w:&mut Window,search_padding:bool,cx:&mut Context<Self>)->bool{
   if !self.directory_marquee.pointer.can_begin_blank(){return false;}
-  self.directory_marquee_cancel(cx);let Some(binding)=self.marquee_binding(w)else{return false;};
+  self.directory_marquee_cancel(cx);let Some(binding)=self.marquee_binding(w,cx)else{return false;};
   if cx.has_active_drag(){return false;}
   let Some(cells)=self.marquee_cells(binding)else{return false;};let point=(f32::from(e.position.x),f32::from(e.position.y));
-  if !binding.viewport.contains(&e.position)||cells.iter().any(|c|c.rect.contains(point.0,point.1)){return false;}
+  if !binding.viewport.contains(&e.position)
+      || cells.iter().any(|c|(!search_padding || !c.available) && c.rect.contains(point.0,point.1))
+  {return false;}
   self.item_interaction.cancel_context();self.cancel_inline_rename("marquee",false,cx);
   if !self.directory_marquee.pointer.blank(){return false;}
   // A bubbled item press is not a selection intent. Revoke only an admitted blank gesture.
@@ -218,7 +224,7 @@ impl Browser {
    self.directory_marquee_cancel(cx);
    return true;
   }
-  let current = self.marquee_binding(w).filter(|binding| binding.active);
+  let current = self.marquee_binding(w,cx).filter(|binding| binding.active);
   if let Some(binding) = current.filter(|binding| self.directory_marquee.gesture.as_ref()
       .is_some_and(|gesture| gesture.binding.same_gesture(*binding))) {
    self.refresh_marquee(binding, Some(e.position), cx);

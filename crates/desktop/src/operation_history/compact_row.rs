@@ -19,7 +19,51 @@ fn time_group(at: Option<u64>, today: Option<u32>) -> usize {
         None => 2,
     }
 }
+fn local_today() -> Option<u32> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .and_then(crate::columns::local_calendar_day)
+}
+
 impl HistoryPanel{
+    fn visible_receipts<'a>(&'a self, recent: &'a [HistoryEntry])
+        -> impl Iterator<Item = (usize, &'a HistoryEntry)> + 'a
+    {
+        recent.iter().rev().enumerate()
+            .filter(|(_, entry)| !self.record_hidden(entry))
+            .take(self.popup_rows)
+    }
+
+    pub(crate) fn reveal_operation(&mut self, operation: u64, cx: &mut Context<Self>) {
+        let key = (operation, 0);
+        let group = self.snapshot.as_ref().and_then(|snapshot| {
+            let entry = selection::unique(&snapshot.recent, key)?;
+            self.visible_receipts(&snapshot.recent)
+                .any(|(_, row)| selection::key(row) == key)
+                .then(|| time_group(entry.recorded_at_ms, local_today()))
+        });
+        self.pending_hide = None;
+        self.pending_reveal = None;
+        if let Some(group) = group {
+            if self.receipt_selection.key != Some(key) {
+                self.dispatch(HistoryAction::SelectReceipt(key, self.receipt_selection.snapshot_revision), cx);
+            }
+            if self.receipt_selection.key == Some(key) {
+                self.groups[group] = true;
+                self.pending_reveal = Some((key, ScrollAnchor::for_handle(self.scroll.clone())));
+                cx.notify();
+                return;
+            }
+        }
+        self.receipt_selection.clear();
+        self.selected = None;
+        self.file_page = 0;
+        self.feedback = Some("记录已变化，请重新选择。".into());
+        cx.notify();
+    }
+
     pub(crate) fn record_count(&self) -> usize {
         self.snapshot.as_ref().map_or(0, |history| history.recent.len().min(128))
             + self.settings_activity.len()
@@ -76,13 +120,9 @@ impl HistoryPanel{
                 .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child("复制、移动和重命名等文件操作会显示在这里。")));
         }
         let view=self.snapshot.as_ref().unwrap();
-        let today = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-            .and_then(crate::columns::local_calendar_day);
+        let today = local_today();
         for group in 0..3{
-            let entries=view.recent.iter().rev().enumerate().filter(|(_,e)| !self.record_hidden(e)).take(self.popup_rows).filter(|(_,e)|time_group(e.recorded_at_ms,today)==group).collect::<Vec<_>>();
+            let entries=self.visible_receipts(&view.recent).filter(|(_,e)|time_group(e.recorded_at_ms,today)==group).collect::<Vec<_>>();
             if entries.is_empty(){continue;}
             let name=tr(["history.card.group_today","history.card.group_earlier","history.card.time_unknown"][group]);let open=self.groups[group];
             rows=rows.child(div().flex().items_center().gap(px(6.)).py(px(3.))
@@ -99,28 +139,56 @@ impl HistoryPanel{
         let visible = |index| !self.hidden_records.contains_key(&(k, Some(index)));
         let summary = card_summary::filtered(entry, visible);
         let operation = title(entry);
-        let complete=!entry.report.items.is_empty()&&entry.report.items.iter().all(|i|matches!(i.state,ItemState::Complete));
-        let (_,danger)=state_label(entry);let color=if complete{if t.canvas<0x808080{0xadd4bd}else{0x008566}}else{if danger{t.danger}else{0xb77c24}};
+        let items = &entry.report.items;
+        let completed = items.iter().filter(|item| matches!(item.state, ItemState::Complete)).count();
+        let complete = completed == items.len();
+        let (state, danger) = state_label(entry);
+        let status = if items.iter().any(|item| matches!(item.state, ItemState::OutcomeUnknown(_))) {
+            fm_settings::localization::tr("结果待核对").to_owned()
+        } else if completed > 0 && !complete {
+            format!("{state} {completed}/{}", items.len())
+        } else {
+            state.to_owned()
+        };
+        let color = if complete {
+            if t.canvas < 0x808080 { 0xadd4bd } else { 0x008566 }
+        } else if danger {
+            t.danger
+        } else {
+            0xb77c24
+        };
         let dark=((t.canvas>>16)&255)*299+((t.canvas>>8)&255)*587+(t.canvas&255)*114<128000;
         let accent=if dark{t.accent}else{0x3d739f};
         let icon = operation_glyph(FileOperationKind::for_command(&entry.report.command));
+        let description = div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+            .child(div().min_w_0().flex().items_center().gap(px(6.))
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(operation))
+                .when(summary.has_filename, |line| line.child(div().flex_1().min_w_0().truncate().child(summary.name.clone()))))
+            .when(!complete, |description| description.child(
+                div().w_full().min_w_0().overflow_hidden()
+                    .text_size(px(t.details_font_size)).line_height(px((t.details_font_size * 1.25).ceil()))
+                    .text_color(rgb(color)).child(crate::ui_elided_label::label(
+                        status.clone(), t.details_font_size, crate::ui_elided_label::Elide::Tail,
+                    ).with_inherited_line_height())));
         let line=div().w_full().min_w_0().flex().items_center().gap(px(7.)).p(px(7.))
             .child(self.record_selector((k, None), 9_250_000 + index as u64, t, cx))
             .child(div().size(px(24.)).flex_none().rounded(px(crate::ui_style::Metrics::new(t).control_radius)).bg(rgba((accent<<8)|0x12)).flex().items_center().justify_center().child(crate::ui_style::glyph(icon,16.,accent)))
-            .child(div().flex_1().min_w_0().flex().items_center().gap(px(6.))
-                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(operation))
-                .when(summary.has_filename, |line| line.child(div().flex_1().min_w_0().truncate().child(summary.name.clone()))))
-            .child(crate::ui_style::glyph(if complete{Glyph::Check}else{Glyph::History},13.,color))
+            .child(description)
+            .child(crate::ui_style::glyph(if complete { Glyph::Check } else if danger { Glyph::Info } else { Glyph::History },13.,color))
             .child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(time_caption(entry.recorded_at_ms,false)))
             .child(self.disclosure(9_200_300+index as u64,&format!("{}记录 #{}：{}",if expanded{"收起"}else{"展开"},k.0,summary.name),HistoryAction::SelectReceipt(k,self.receipt_selection.snapshot_revision),expanded,t,cx));
+        let anchor = self.pending_reveal.as_ref()
+            .filter(|(target, _)| *target == k)
+            .map(|(_, anchor)| anchor.clone());
         let row=div().id(("history-compact-row",index)).w_full().min_w_0().flex_none().rounded(px(crate::ui_style::Metrics::new(t).card_radius)).border_1()
+            .anchor_scroll(anchor)
             .border_color(if expanded{rgba((accent<<8)|0x70)}else{rgba((t.border<<8)|0x60)})
             .bg(if expanded{rgba((accent<<8)|0x0a)}else{rgba(0)}).flex().flex_col().child(line)
             .when(expanded,|d|d.child(self.render_receipt_details(entry,t,cx)));
         if let Some(frame)=&self.semantic_frame{
             let caption = if summary.has_filename { format!("{operation} · {}", summary.name) } else { operation.into() };
             crate::semantic::element(row,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,
-                format!("{caption} · {}",state_label(entry).0),None,None,frame).description(Some(summary.tooltip)).into_any_element()
+                format!("{caption} · {status}"),None,None,frame).description(Some(summary.tooltip)).into_any_element()
         }else{row.into_any_element()}
     }
     fn detail_line(&self,index:usize,row:usize,label:&str,icon:Glyph,value:String,location:card_summary::Endpoint<'_>,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement{
@@ -165,6 +233,12 @@ impl HistoryPanel{
         let page = range.start / 8;
         let pages = visible.len().div_ceil(8).max(1);
         let mut details=div().id("history-receipt-details").w_full().min_w_0().flex_none().px(px(9.)).pb(px(8.)).flex().flex_col().gap(px(6.));
+        if entry.recorded_at_ms.is_some() {
+            details = details.child(
+                div().text_size(px(t.details_font_size)).text_color(rgb(t.muted))
+                    .child(time_caption(entry.recorded_at_ms, true)),
+            );
+        }
         for (index, item) in &visible[range] {
             let index = *index;
             let view=card_summary::ReceiptView::new(item,title(entry));
@@ -174,10 +248,11 @@ impl HistoryPanel{
                     .child(self.record_selector((k, Some(index)), 9_260_000 + index as u64, t, cx))
                     .child(crate::ui_style::glyph(Glyph::Document,16.,t.accent))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(view.name)))
-                .child(self.detail_line(index,0,fm_settings::localization::tr("来源"),Glyph::Folder,view.source.text(),view.source,t,cx))
-                .child(self.detail_line(index,1,fm_settings::localization::tr("目标"),Glyph::Folder,view.destination.text(),view.destination,t,cx))
-                .child(self.detail_line(index,2,fm_settings::localization::tr("结果"),Glyph::Info,result,card_summary::Endpoint::Missing,t,cx))
-                .child(self.detail_line(index,3,fm_settings::localization::tr("时间"),Glyph::Calendar,time_caption(entry.recorded_at_ms,true),card_summary::Endpoint::Missing,t,cx));
+                .when(!matches!(view.source, card_summary::Endpoint::Missing), |detail| detail
+                    .child(self.detail_line(index,0,fm_settings::localization::tr("来源"),Glyph::Folder,view.source.text(),view.source,t,cx)))
+                .when(!matches!(view.destination, card_summary::Endpoint::Missing), |detail| detail
+                    .child(self.detail_line(index,1,fm_settings::localization::tr("目标"),Glyph::Folder,view.destination.text(),view.destination,t,cx)))
+                .child(self.detail_line(index,2,fm_settings::localization::tr("结果"),Glyph::Info,result,card_summary::Endpoint::Missing,t,cx));
             details=details.child(detail);
         }
         if entry.report.items.is_empty(){details=details.child(div().text_color(rgb(t.muted)).child("没有文件明细；请核对操作结果。"));}

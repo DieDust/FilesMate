@@ -106,6 +106,11 @@ impl Browser {
                 }),
             );
         let scope = self.settings_keyboard_choices(vec![52370, 52371, 52372], scope_group.finish(scope), cx);
+        let scope = self.settings_search_reveal(super::settings_search::SEARCH_SCOPE,
+            div().id(super::settings_search::SEARCH_SCOPE).min_w_0().w_full().flex().flex_col()
+                .gap(px(d.card_gap / 2.))
+                .child(self.settings_subtitle(fm_settings::localization::tr("搜索默认范围"), cx))
+                .child(scope), cx);
 
         let history = self.settings_toggle(
             53600,
@@ -155,8 +160,10 @@ impl Browser {
             self.settings_inline_row_sized(fm_settings::localization::tr("正文命中行数"), "", inner,
                 91., picker, cx)
         } else { div() };
+        let snippet_setting = self.settings_search_reveal(super::settings_search::BODY_SNIPPETS,
+            snippet_setting.id(super::settings_search::BODY_SNIPPETS), cx);
         // The process-owned registration reports conflicts in the shared feedback surface.
-        let hotkey_settings=self.render_global_hotkey_settings(inner,frame,cx);
+        let hotkey_settings = self.render_global_hotkey_settings(inner, frame, window, cx);
         let launcher=self.settings_card("settings-search-launcher",
             fm_settings::localization::tr("快捷键与后台搜索"),width,hotkey_settings,cx);
         let advanced = self.settings_disclosure(
@@ -234,7 +241,7 @@ impl Browser {
         let management = (!disk_index).then(|| self.render_settings_index_status(width, frame, cx));
         let reset = self.settings_button(
             53630,
-            fm_settings::localization::tr("恢复本页搜索默认设置"),
+            fm_settings::localization::tr("恢复默认搜索行为"),
             true,
             |s, cx| {
                 let defaults = fm_settings::Preferences::default();
@@ -255,16 +262,19 @@ impl Browser {
             },
             cx,
         );
+        let query = query.child(
+            div().w_full().min_w_0().flex_none().flex().justify_end().child(reset),
+        );
         let rank = self.render_search_ranking(inner, cx);
         let ranking = self.settings_card("search-result-order", fm_settings::localization::tr("搜索结果排序"), width, rank, cx);
         let locations_title = fm_settings::localization::tr(if disk_index { "磁盘索引" } else { "索引位置" });
-        self.settings_stack(cx)
+        self.settings_sections(cx)
+            .gap(px(d.card_gap * 1.5))
             .child(self.settings_card("settings-index-locations", locations_title, width, locations, cx))
             .children(management)
             .child(launcher)
             .child(self.settings_card("settings-query", fm_settings::localization::tr("搜索行为"), width, query, cx))
             .child(ranking)
-            .child(div().w_full().min_w_0().flex_none().flex().justify_end().child(reset))
             .into_any_element()
     }
 }

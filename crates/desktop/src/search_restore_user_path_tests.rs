@@ -18,6 +18,7 @@ type TestResult<T = ()> = Result<T, String>;
 fn saved(root: &LocatedFile, scope: fm_settings::SearchScope, query: Option<&str>) -> SavedTab {
     SavedTab {
         page_kind: SavedPageKind::Directory, panes: None,
+        pinned: false,
         directory: SavedRoot { id: Some(root.id), path: root.path.clone() },
         options: ViewOptions { query: query.map(str::to_owned),
             search: query.map(|_| SearchSnapshot { sort: "name".into(), ..Default::default() }),

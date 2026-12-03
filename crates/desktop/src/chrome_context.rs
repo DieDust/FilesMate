@@ -292,7 +292,9 @@ impl Browser {
                             return;
                         }
                         if let Some(file) = result.filter(|file| file.id == expected.id) {
-                            s.navigate_expected_at(s.active, file.path, Some(file.id), cx);
+                            s.route_verified_directory(
+                                s.active, file, Some(fm_settings::workspace_policy::OpenTarget::CurrentTab), cx,
+                            );
                         }
                     });
                 })

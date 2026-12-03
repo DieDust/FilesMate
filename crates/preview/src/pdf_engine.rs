@@ -105,6 +105,10 @@ pub struct Document {api:Api,doc:H,source:Box<FileSource>,pub pages:u32}
 impl Drop for Document {fn drop(&mut self){unsafe{(self.api.close)(self.doc);}}}
 struct Page<'a>{doc:&'a Document,page:H}
 impl Drop for Page<'_>{fn drop(&mut self){unsafe{(self.doc.api.close_page)(self.page);}}}
+struct TextPage<'a> { api: &'a Api, handle: H, count: i32 }
+impl Drop for TextPage<'_> {
+    fn drop(&mut self) { unsafe { (self.api.close_text)(self.handle) } }
+}
 impl Document {
     pub fn open(file:&LocatedFile)->io::Result<Self>{
 
@@ -141,24 +145,48 @@ impl Document {
     }
     pub fn text(&self,index:u32)->io::Result<PageText>{
         let page=self.page(index)?;let (width_dip,height_dip)=page.size()?;
-        let text_page=unsafe{(self.api.text_page)(page.page)};
-        if text_page.is_null(){return Err(bad("PDFium text page unavailable"))}
-        struct Text<'a>(&'a Api,H);impl Drop for Text<'_>{fn drop(&mut self){unsafe{(self.0.close_text)(self.1)}}}
-        let t=Text(&self.api,text_page);let count=unsafe{(self.api.chars)(t.1)};
-        if count<0{return Err(bad("PDFium text extraction failed"))}
+        let t = page.load_text()?;
+        let count = t.count;
         let mut text=String::new();let mut glyphs=Vec::new();let mut complete=count<=8192;
         for i in 0..count.min(8192){
-            let u=unsafe{(self.api.unicode)(t.1,i)};
+            let u=unsafe{(self.api.unicode)(t.handle,i)};
             let scalar=char::from_u32(u).filter(|c|*c!='\0').unwrap_or_else(||{complete=false;'\u{fffd}'});
             let start=text.len() as u32;text.push(scalar);let end=text.len() as u32;
             let(mut l,mut r,mut b,mut top)=(0.,0.,0.,0.);
-            let rect=if unsafe{(self.api.char_box)(t.1,i,&mut l,&mut r,&mut b,&mut top)}!=0 {
+            let rect=if unsafe{(self.api.char_box)(t.handle,i,&mut l,&mut r,&mut b,&mut top)}!=0 {
                 page.box_rect(l,r,b,top)
             }else{None};
             glyphs.push(Glyph{native_index:i as u32,start,end,rect});
         }
         self.check_source()?;
         Ok(PageText{page:index,pages:self.pages,width_dip,height_dip,text,glyphs,complete})
+    }
+    /// The body reader needs the same scalars as PageText, without glyph geometry.
+    pub(crate) fn body_text(&self, max_pages: u32) -> crate::pdf_content::BodyText {
+        use crate::pdf_content::{BodyText, MAX_BODY_BYTES, body_character};
+        let mut pages_read = 1;
+        let text = (|| {
+            if self.pages > max_pages { return Err(bad("PDF text budget")); }
+            let mut text = String::new();
+            for index in 0..self.pages {
+                pages_read = index + 1;
+                let page = self.page(index)?;
+                let source = page.load_text()?;
+                if source.count > 8192 { return Err(bad("Incomplete PDF text")); }
+                if index > 0 { text.push('\n'); }
+                for native in 0..source.count {
+                    let scalar = char::from_u32(unsafe { (self.api.unicode)(source.handle, native) })
+                        .filter(|c| body_character(*c)).ok_or_else(|| bad("Incomplete PDF text"))?;
+                    if text.len() + scalar.len_utf8() > MAX_BODY_BYTES {
+                        return Err(bad("PDF text budget"));
+                    }
+                    text.push(scalar);
+                }
+                self.check_source()?;
+            }
+            Ok(text)
+        })();
+        BodyText { pages_read, text: text.map_err(|error: io::Error| error.to_string()) }
     }
     /// Literal, nonoverlapping native-character scan across the real document.
     /// Unlike text(), this streams every native character and has no 8192-char
@@ -173,17 +201,13 @@ impl Document {
         'pages: for index in 0..self.pages {
             if !guard.check()?{result.limited=true;break}
             let page=self.page(index)?;
-            let text_page=unsafe{(self.api.text_page)(page.page)};
-            if text_page.is_null(){return Err(bad("PDFium text page unavailable"))}
-            struct Text<'a>(&'a Api,H);impl Drop for Text<'_>{fn drop(&mut self){unsafe{(self.0.close_text)(self.1)}}}
-            let text=Text(&self.api,text_page);
-            let count=unsafe{(self.api.chars)(text.1)};
-            if count<0{return Err(bad("PDFium text extraction failed"))}
+            let text=page.load_text()?;
+            let count=text.count;
             let mut page_hits=Vec::new();let mut page_rectangles=0usize;
             let mut offset=0u32;let mut page_complete=true;matcher.reset();
             for native in 0..count {
                 if native%256==0&&!guard.check()?{result.limited=true;break 'pages}
-                let unicode=unsafe{(self.api.unicode)(text.1,native)};
+                let unicode=unsafe{(self.api.unicode)(text.handle,native)};
                 let decoded=char::from_u32(unicode).filter(|c|*c!='\0');
                 let scalar=decoded.unwrap_or_else(||{page_complete=false;'\u{fffd}'});
                 offset=match offset.checked_add(scalar.len_utf8() as u32){
@@ -205,7 +229,7 @@ impl Document {
                 for position in native_start..=native {
                     if !guard.check()?{result.limited=true;break 'pages}
                     let(mut l,mut r,mut b,mut top)=(0.,0.,0.,0.);
-                    let rect=if unsafe{(self.api.char_box)(text.1,position,&mut l,&mut r,&mut b,&mut top)}!=0 {
+                    let rect=if unsafe{(self.api.char_box)(text.handle,position,&mut l,&mut r,&mut b,&mut top)}!=0 {
                         page.box_rect(l,r,b,top)
                     }else{None};
                     match rect {
@@ -216,7 +240,7 @@ impl Document {
                 let mut snippet=String::new();
                 for position in (native_start-16).max(0)..count.min(native.saturating_add(49)) {
                     if !guard.check()?{result.limited=true;break 'pages}
-                    let c=char::from_u32(unsafe{(self.api.unicode)(text.1,position)})
+                    let c=char::from_u32(unsafe{(self.api.unicode)(text.handle,position)})
                         .filter(|c|*c!='\0').unwrap_or('\u{fffd}');
                     if snippet.len()+c.len_utf8()>MAX_SNIPPET_BYTES{break}
                     snippet.push(c);
@@ -266,6 +290,14 @@ impl Document {
     }
 }
 impl Page<'_>{
+    fn load_text(&self) -> io::Result<TextPage<'_>> {
+        let api = &self.doc.api;
+        let handle = unsafe { (api.text_page)(self.page) };
+        if handle.is_null() { return Err(bad("PDFium text page unavailable")); }
+        let page = TextPage { api, handle, count: unsafe { (api.chars)(handle) } };
+        if page.count < 0 { return Err(bad("PDFium text extraction failed")); }
+        Ok(page)
+    }
     fn size(&self)->io::Result<(f32,f32)>{let w=unsafe{(self.doc.api.width)(self.page)}*4./3.;let h=unsafe{(self.doc.api.height)(self.page)}*4./3.;fm_platform_windows::pdf_preview::validate_page_size(w,h)?;Ok((w,h))}
     fn box_rect(&self,l:f64,r:f64,b:f64,t:f64)->Option<[f32;4]>{
         if ![l,r,b,t].iter().all(|v|v.is_finite()){return None}

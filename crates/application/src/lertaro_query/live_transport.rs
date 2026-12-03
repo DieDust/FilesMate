@@ -9,11 +9,26 @@ impl Cancel{pub fn linked(query:fm_contracts::Cancel,lease:fm_contracts::Cancel)
  fn GetNamedPipeServerProcessId(h:*mut std::ffi::c_void,pid:*mut u32)->i32;
  fn OpenProcess(access:u32,inherit:i32,pid:u32)->*mut std::ffi::c_void;
  fn CloseHandle(h:*mut std::ffi::c_void)->i32;
+ #[cfg(feature = "experimental-native-filename-index")]
+ fn GetCurrentProcess()->*mut std::ffi::c_void;
  fn GetProcessTimes(h:*mut std::ffi::c_void,creation:*mut FileTime,exit:*mut FileTime,kernel:*mut FileTime,user:*mut FileTime)->i32;
  fn PeekNamedPipe(h:*mut std::ffi::c_void,b:*mut u8,n:u32,read:*mut u32,available:*mut u32,left:*mut u32)->i32;
 }
+fn creation_time(process: *mut std::ffi::c_void) -> io::Result<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(created.high) << 32) | u64::from(created.low))
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn current_process_creation_time() -> io::Result<u64> {
+    creation_time(unsafe { GetCurrentProcess() })
+}
+
 struct Process(*mut std::ffi::c_void);impl Drop for Process{fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
-fn verify(file:&File,b:&Binding)->io::Result<Process>{let mut pid=0;if unsafe{GetNamedPipeServerProcessId(file.as_raw_handle(),&mut pid)}==0{return Err(io::Error::last_os_error())}if pid!=b.pid{return Err(io::Error::other("live server PID mismatch"))}let p=unsafe{OpenProcess(0x1000,0,pid)};if p.is_null(){return Err(io::Error::last_os_error())}let p=Process(p);let(mut c,mut e,mut k,mut u)=(FileTime::default(),FileTime::default(),FileTime::default(),FileTime::default());if unsafe{GetProcessTimes(p.0,&mut c,&mut e,&mut k,&mut u)}==0{return Err(io::Error::last_os_error())}if ((c.high as u64)<<32|c.low as u64)!=b.creation_time{return Err(io::Error::other("live server process identity changed"))}Ok(p)}
+fn verify(file:&File,b:&Binding)->io::Result<Process>{let mut pid=0;if unsafe{GetNamedPipeServerProcessId(file.as_raw_handle(),&mut pid)}==0{return Err(io::Error::last_os_error())}if pid!=b.pid{return Err(io::Error::other("live server PID mismatch"))}let p=unsafe{OpenProcess(0x1000,0,pid)};if p.is_null(){return Err(io::Error::last_os_error())}let p=Process(p);if creation_time(p.0)?!=b.creation_time{return Err(io::Error::other("live server process identity changed"))}Ok(p)}
 struct Pipe{file:File,_process:Process,end:Instant,cancel:Cancel}
 impl Pipe{fn check(&self)->io::Result<()>{if self.cancel.stopped(){return Err(io::Error::other("live request cancelled"))}if Instant::now()>=self.end{return Err(io::Error::new(io::ErrorKind::TimedOut,"live request deadline"))}Ok(())}}
 impl Read for Pipe{fn read(&mut self,out:&mut[u8])->io::Result<usize>{if out.is_empty(){return Ok(0)}loop{self.check()?;let mut n=0;if unsafe{PeekNamedPipe(self.file.as_raw_handle(),std::ptr::null_mut(),0,std::ptr::null_mut(),&mut n,std::ptr::null_mut())}==0{return Err(io::Error::last_os_error())}if n>0{let n=(n as usize).min(out.len());return self.file.read(&mut out[..n])}std::thread::sleep(Duration::from_millis(5));}}}

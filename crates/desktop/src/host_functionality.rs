@@ -396,13 +396,16 @@ impl Browser {
             .snap_to_window_with_margin(px(10.)).child(body)).with_priority(91).into_any_element())
     }
 
-    pub(super) fn render_bookmark_bar(&self, width:f32, sidebar_width:f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_bookmark_bar(&self, width:f32, sidebar_width:f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.bookmark_strip_visible(cx) {return div().into_any_element();}
         let t = self.theme.read(cx).clone();
         let frame=self.accessibility_frame.as_ref().expect("current browser frame");
         let mut items:Vec<AnyElement>=Vec::new();
         let chrome=crate::chrome_ui::metrics(&t);
-        let mut available=(width-sidebar_width-2.*chrome.gap-68.).max(0.);
+        let gap = crate::chrome_ui::ChromeRoles::BOOKMARK_GAP;
+        let chrome_controls = crate::chrome_ui::action_min_width(&t) + 5.;
+        let mut available = (width - sidebar_width - 2. * chrome.gap - chrome_controls - gap - 6.).max(0.);
+        let slot = crate::reference_surfaces::BOOKMARK_SLOT_WIDTH;
         let prefs = &self.preferences.read(cx).prefs;
         let pins: std::rc::Rc<[fm_settings::Pin]> = prefs.navigation.references(bookmarks::Surface::Bar).into();
         let folders = crate::settings_tab::bookmarks::Folders::read(prefs);
@@ -412,18 +415,18 @@ impl Browser {
         for item in folders.items(None, &pins) {
             let pin = match item {
                 FolderItem::Folder(id, label) => {
-                    let width = crate::chrome_ui::bookmark_chip_width(label);
-                    if available < width + chrome.gap { clipped = true; break; }
-                    available -= width + chrome.gap;
+                    let desired = crate::chrome_ui::bookmark_chip_width(label, &t, window);
+                    let Some(width) = crate::chrome_ui::fit_bookmark_chip(available - gap, desired) else { clipped = true; break; };
+                    available -= width + gap;
                     items.push(self.bookmark_folder_chip(id, label, width, &t, frame, cx));
                     continue;
                 }
                 FolderItem::Bookmark(pin) => pin,
             };
-            let width=crate::chrome_ui::bookmark_chip_width(crate::known_folder_labels::pin_caption(pin));
-            let needed=width+chrome.gap+12.;
-            if available<needed {clipped=true;break;}
-            available-=needed;
+            let desired = crate::chrome_ui::bookmark_chip_width(crate::known_folder_labels::pin_caption(pin), &t, window);
+            let overhead = slot + gap * 2.;
+            let Some(width) = crate::chrome_ui::fit_bookmark_chip(available - overhead, desired) else { clipped = true; break; };
+            available -= width + overhead;
             let id=pin.id;
             let pin_drag=navigation::PinDrag {source:cx.entity_id(),surface:bookmarks::Surface::Bar,id,original:pins.clone(),
                 label:crate::known_folder_labels::pin_caption(pin).to_owned(),directory:self.reference_directory_kind(pin,cx),theme:self.theme.clone()};
@@ -460,7 +463,7 @@ impl Browser {
             items.push(self.reference_drop_item(bookmarks::Surface::Bar,Some(id),item,cx));
         }
         if !clipped {
-            items.push(self.reference_drop_slot(bookmarks::Surface::Bar,None,cx));
+            // The growing end drop target is added once, after all visible items.
             // Display verified migrated root leaves too, if they are not already
             // represented in the native Bar. Nested groups keep the actual
             // hierarchy in the overflow menu, rather than flattening it.
@@ -472,10 +475,9 @@ impl Browser {
                 has_bar_items |= !leaves.is_empty();
                 leaves.sort_by_key(|(_,b)|b.ordinal);
                 for (index,bookmark) in leaves {
-                    let width=crate::chrome_ui::bookmark_chip_width(&bookmark.label);
-                    let needed=width+chrome.gap;
-                    if available<needed {break;}
-                    available-=needed;
+                    let desired = crate::chrome_ui::bookmark_chip_width(&bookmark.label, &t, window);
+                    let Some(width) = crate::chrome_ui::fit_bookmark_chip(available - gap, desired) else { break; };
+                    available -= width + gap;
                     let id=bookmark.legacy_id.clone();
                     let run:semantic::Command=std::rc::Rc::new(move|s,cx|s.compat_bookmark_action(id.clone(),cx));
                     let mouse=run.clone();let keyboard=run.clone();
@@ -499,15 +501,16 @@ impl Browser {
         // Keep migrated hierarchy and additional bookmarks in the same drawer.
         // Empty strip can still accept a drag via the existing reference guard.
         let drop_area=div().h(px(chrome.control_height)).flex().items_center()
-            .when(has_bar_items, |d| d.w(px(16.)))
+            .when(has_bar_items, |d| d.w(px(6.)))
             .when(!has_bar_items, |d| d.px(px(chrome.gap)).text_color(rgb(t.muted))
                 .text_size(px(t.details_font_size)).child(fm_settings::localization::tr("书签栏")));
         let spacer=self.reference_drop_item(bookmarks::Surface::Bar,None,drop_area.into_any_element(),cx);
         items.push(spacer);
         let more=self.render_main_popup_button("bookmark-menu",68713,fm_settings::localization::tr("所有书签"),
             crate::chrome_ui::Icon::BookmarkOverflow,cx);
-        let controls=div().flex().items_center()
-            .child(self.render_reference_save_status("bookmark-save-status",cx)).child(more).into_any_element();
+        let controls = div().relative().flex().items_center().child(more)
+            .child(div().absolute().right(px(21.)).top(px(-6.))
+                .child(self.render_reference_save_status("bookmark-save-status", cx))).into_any_element();
         let bar = crate::chrome_ui::bookmarks(items,controls,&t).id("bookmark-reference-drop")
              .on_mouse_down(MouseButton::Right, cx.listener(|host, event: &MouseDownEvent, _, cx| {
                  host.approved_chrome.anchors.insert("bookmark-bar-menu", event.position);

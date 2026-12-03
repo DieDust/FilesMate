@@ -55,7 +55,7 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/image_wheel.rs"] pub(crate) mod image_wheel;
 #[path = "preview_ui/image_detail_host.rs"] mod image_detail_host;
 #[path = "preview_ui/information_card.rs"] mod information_card;
-pub(crate) use information_card::render as information_card_view;
+pub(crate) use information_card::{launcher as launcher_information_view, render as information_card_view};
 #[path = "preview_ui/audio_source_binding.rs"] mod audio_source_binding;
 #[path = "preview_ui/fallback_body.rs"] mod fallback_body;
 #[path = "preview_ui/fallback_model.rs"] pub(crate) mod binary_model;
@@ -64,6 +64,10 @@ use fm_application::preview_model::pdf;
 /// Arguments are command key, fallback label, checked and enabled state; no catalog is stored here.
 pub type CommandRenderer =
     std::rc::Rc<dyn Fn(&str, &str, bool, bool, &mut App) -> (String, AnyElement)>;
+pub(crate) type FollowingSelection = (
+    crate::workspace_host::selected_file::Shared,
+    std::rc::Rc<dyn Fn(&mut App)>,
+);
 /// Read-only navigation binding supplied by the owning Browser. The host rechecks the file and view.
 #[derive(Clone)]
 pub struct FileNavigation {
@@ -523,7 +527,6 @@ impl PreviewWindow {
     }
 
     fn cancel_preview(&mut self) {
-        self.navigation_load = None;
         self.database = None;
         self.default_open_error = None;
         self.folder_size.clear();
@@ -535,6 +538,7 @@ impl PreviewWindow {
         self.cancel_pdf_render();
     }
     fn cancel_pdf_render(&mut self) {
+        self.navigation_load = None;
         self.pdf_reader.cancel();
         self.pdf_text.cancel_metadata_pending();
         self.pdf_resize_task = None;
@@ -831,6 +835,7 @@ impl PreviewWindow {
         theme: Entity<ThemeSnapshot>,
         ops: Entity<OperationHub>,
         remembered_size: Option<size_memory::Record>,
+        following: Option<FollowingSelection>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|s, cx| {
@@ -1014,13 +1019,17 @@ impl PreviewWindow {
         };
         s.retention = Some(native_retention(&s.retention_owner, s.session.id));
         s.retention_owner.borrow_mut().register_native_wake(s.session.id, s.events.wake_handle());
-        let snapshot = s.selection.read(cx);
-        let count = snapshot.count;
-        let sample = snapshot.sample.clone();
-        if count > 1 {
-            s.summary(Some(file), count, sample, cx);
+        if let Some((data, return_focus)) = following {
+            s.bind_source(s.selection.clone(), data, return_focus, cx);
         } else {
-            s.capture(file, cx);
+            let snapshot = s.selection.read(cx);
+            let count = snapshot.count;
+            let sample = snapshot.sample.clone();
+            if count > 1 {
+                s.summary(Some(file), count, sample, cx);
+            } else {
+                s.capture(file, cx);
+            }
         }
         s
     }
@@ -1049,6 +1058,15 @@ impl PreviewWindow {
                     );
                 } else if let Some(file) = &selection.read(cx).file {
                     self.gallery = None;
+                    // The list notification can precede the selected-file controller.
+                    if self.shared_data.is_some() && !self.data_selection.as_ref().is_some_and(|bound|
+                        bound.file.volume == file.id.volume
+                            && bound.file.object == file.id.object && bound.file.path == file.path)
+                    {
+                        self.invalidate(UiText::message("当前选择已不可用"), cx);
+                        cx.notify();
+                        return;
+                    }
                     if self.aggregate || !self.available || *file != self.file
                         || self.pdf_page_size.is_some() && self.pdf_binding.as_ref() != Some(&self.pdf_file_binding(file, cx)) {
                         if self.file != *file { self.steady_navigation = true; }
@@ -1091,7 +1109,7 @@ impl PreviewWindow {
             self.invalidate(UiText::message("当前选择已不可用"), cx);
             return;
         }
-        if let Some(file) = source.read(cx).file.clone() { self.capture(file, cx); }
+        self.available = false;
         self.selection_changed(&source, cx);
         cx.notify();
     }
@@ -1138,7 +1156,19 @@ impl PreviewWindow {
     fn information_body(&self, theme: &ThemeSnapshot, cx: &Context<Self>) -> Div {
         let video = self.media.as_ref().map(|media| media.read(cx))
             .filter(|media| !media.audio_only()).map(|media| media.video_information());
-        let body = information_card::render(&self.file, self.information.as_ref(), &self.text, video, theme);
+        let empty = UiText::default();
+        let preview = if self.available && self.displayed.as_ref().is_some_and(|(file, _)| file == &self.file)
+            && self.pdf_binding.as_ref().is_some_and(|(_, size, modified)| {
+                self.information.as_ref().is_none_or(|info|
+                    info.size.is_none_or(|known| *size == Some(known))
+                        && *modified == Some(info.modified_ms))
+            })
+        {
+            &self.text
+        } else {
+            &empty
+        };
+        let body = information_card::render(&self.file, self.information.as_ref(), preview, video, theme);
         if !self.information_needs_fit || self.loading || video.is_some_and(|(_, loading)| loading) {
             return body;
         }
@@ -1305,7 +1335,7 @@ impl PreviewWindow {
         self.budget_snapshot = budget;
         while let Ok(event) = self.runtime.rx.try_recv() {
             match event {
-                Event::PdfContent{ticket,result} if self.pdf_text.matches(ticket)=>{
+                Event::PdfContent{ticket,result} if self.mode == PaneMode::Preview && self.pdf_text.matches(ticket)=>{
                     let is_search=matches!(&result,Ok(fm_application::PdfContent::Search(_)));
                     let operation=match &result {Ok(fm_application::PdfContent::Search(_))=>Some("Find".to_string()),_=>self.pdf_text.pending().map(|(_,op)|format!("{:?}",op))};
                     let base=self.pdf_base_bytes(&self.text,cx).saturating_sub(self.pdf_text.retention_bytes()).saturating_add(self.pdf_reader.surface.images.bytes());
@@ -1317,7 +1347,7 @@ impl PreviewWindow {
                     dirty=true;
                 }
                 Event::Preview { ticket, text, pixels, pages, page, pdf_page_size, .. }
-                    if self.pdf_reader.matches(ticket) => {
+                    if self.mode == PaneMode::Preview && self.pdf_reader.matches(ticket) => {
                     let was_spare=self.pdf_reader.speculative();
                     let background_key = self.pdf_reader.pending().map(|(_, key)| key);
                     let base = self.pdf_base_bytes(&self.text,cx); let pinned = self.pinned;
@@ -1351,7 +1381,7 @@ impl PreviewWindow {
                     pixels,
                     pages,
                     page, document, pdf_page_size, animation, catalog, image_source,
-                } if self.available && self.session.accepts(ticket) => {
+                } if self.mode == PaneMode::Preview && self.available && self.session.accepts(ticket) => {
                     if self.pdf_pending.is_some_and(|(pending_ticket, key)| pending_ticket == ticket && !self.pdf.accepts(&key)) {
                         continue;
                     }
@@ -1461,6 +1491,21 @@ impl PreviewWindow {
             cx.notify();
         }
     }
+    fn stop_loading(&mut self) {
+        self.loading = false;
+        self.loading_hint = false;
+        self.loading_task = None;
+    }
+
+    fn clear_preview_payload(&mut self, cx: &mut Context<Self>) {
+        self.displayed = None;
+        self.document = None;
+        self.catalog = None;
+        self.text.clear();
+        self.clear_image(cx);
+        if let Some(retention) = &mut self.retention { retention.clear(); }
+    }
+
     fn begin_loading(&mut self, preserve: bool, cx: &mut Context<Self>) {
         self.loading_task = None;
         self.loading = true;
@@ -1468,12 +1513,7 @@ impl PreviewWindow {
         self.animate_next = !preserve;
         self.load_generation += 1;
         if !preserve {
-            self.displayed = None;
-            self.document = None;
-            self.catalog = None;
-            self.text.clear();
-            self.clear_image(cx);
-            if let Some(retention) = &mut self.retention { retention.clear(); }
+            self.clear_preview_payload(cx);
         }
         let generation = self.load_generation;
         self.loading_task = Some(cx.spawn(async move |s, cx| {
@@ -1499,6 +1539,8 @@ impl PreviewWindow {
         record(serde_json::json!({"event":"preview_close_accepted","file":self.file,"hwnd":self.hwnd}));
         self.image_pan.borrow_mut().cancel_drag();
         self.cancel_preview();
+        self.stop_loading();
+        self.gallery = None;
         self.clear_image_detail(cx);
         self.reset_pdf(cx);
         self.session.cancel(Lane::Directory);
@@ -1529,7 +1571,11 @@ impl PreviewWindow {
         if let Some(observer)=&self.size_observer{observer.allow(false);}
         self.aggregate = true;
         self.gallery = Some(gallery::Gallery::new(primary, count, sample, cx));
-        self.load_gallery_thumbnails(cx);
+        if self.mode == PaneMode::Preview {
+            self.load_gallery_thumbnails(cx);
+        } else {
+            self.suspend_gallery_thumbnails();
+        }
         cx.notify();
     }
     fn clear_image(&mut self, cx: &mut Context<Self>) {
@@ -1572,8 +1618,10 @@ impl PreviewWindow {
     }
     /// Returns false when this fixed card must remain independent of a new Space request.
     /// Host's common preview command toggles an existing unpinned card; fixed cards keep their captured target.
-    pub fn toggle(&mut self, file: LocatedFile, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn toggle(&mut self, file: LocatedFile, return_focus: std::rc::Rc<dyn Fn(&mut App)>,
+        w: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.pinned {
+            self.set_return_focus(return_focus);
             self.close(w, cx);
             true
         } else {
@@ -1645,7 +1693,8 @@ impl PreviewWindow {
         }
         self.pdf_read_error = None;
         let binding = self.pdf_file_binding(&file, cx);
-        if self.pdf_binding.as_ref() != Some(&binding) {
+        let binding_changed = self.pdf_binding.as_ref() != Some(&binding);
+        if binding_changed {
             self.reset_pdf(cx); self.page = 0; self.pages = None;
             self.pdf_binding = Some(binding);
         }
@@ -1676,16 +1725,27 @@ impl PreviewWindow {
             .information
             .clone()
             .filter(|info| info.file == file);
-        let preserve = self
-            .displayed
-            .as_ref()
+        let preserve = !binding_changed && self.displayed.as_ref()
             .is_some_and(|(shown, page)| *shown == file && (*page == self.page || self.pdf_page_size.is_some()));
-        self.begin_loading(preserve, cx);
+        let render_content = self.mode == PaneMode::Preview;
+        if render_content {
+            self.begin_loading(preserve, cx);
+        } else {
+            self.stop_loading();
+            if !preserve {
+                self.clear_preview_payload(cx);
+            }
+        }
         if database::supports(&file.path) && !self.information.as_ref().is_some_and(|info| info.is_dir) {
-            self.open_database(file, cx);
+            self.clear_media(cx);
+            if render_content {
+                self.open_database(file, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
-        if self.pdf_page_size.is_some() { self.loading_hint = true; }
+        if render_content && self.pdf_page_size.is_some() { self.loading_hint = true; }
         let new_media = crate::media_controls::MediaView::attach(&mut self.media, Some(&file), &self.theme, cx);
         if let (Some(renderer), Some(media)) = (&self.command_renderer, &self.media) {
             media.update(cx, |media, cx| {
@@ -1705,6 +1765,10 @@ impl PreviewWindow {
             }
         }
         self.epoch += 1;
+        if !render_content {
+            cx.notify();
+            return;
+        }
         let (ticket, cancel) = self.session.begin(Lane::Preview);
         let options = fm_application::PdfPreviewOptions {
             edge: self.pdf_painting.map_or_else(|| self.pdf_viewport.map_or(1400, |viewport|
@@ -1715,8 +1779,14 @@ impl PreviewWindow {
         self.image_request_edge = options.edge;
         self.pdf_pending = self.pdf_painting.map(|painting| (ticket, self.pdf.render_key(&painting)));
         self.data_ticket = Some(ticket);
-        if let Some(data) = self.shared_preview_data() {
-            let _ = data.borrow_mut().begin(ticket, cancel.clone(), fm_application::preview_model::DataLane::CardPreview);
+        if self.shared_preview_data().is_some_and(|data| !data.borrow_mut()
+            .begin(ticket, cancel.clone(), fm_application::preview_model::DataLane::CardPreview))
+        {
+            self.cancel_preview();
+            self.stop_loading();
+            self.text = UiText::message("preview.retention_budget");
+            cx.notify();
+            return;
         }
         if self.steady_navigation {
             let wait = cx.background_executor().timer(Duration::from_millis(55));
@@ -1735,6 +1805,11 @@ impl PreviewWindow {
     }
     fn submit_capture(&mut self, file: LocatedFile, ticket: Ticket, cancel: Cancel,
         options: fm_application::PdfPreviewOptions, preserve: bool, cx: &mut Context<Self>) {
+        if self.mode != PaneMode::Preview || !self.available || self.file != file
+            || !self.session.accepts(ticket) || cancel.is_cancelled()
+        {
+            return;
+        }
         if let Err(e) = self.runtime.preview_at_with_options(file, ticket, cancel, self.page, options) {
             self.cancel_preview();
             self.loading = false;
@@ -1960,6 +2035,12 @@ impl PreviewWindow {
         record(serde_json::json!({"event":"preview_mode_accepted","file":self.file,
             "mode":if mode==PaneMode::Information {"Information"}else{"Preview"},"hwnd":self.hwnd}));
         if mode == PaneMode::Information {
+            self.cancel_pdf_render();
+            self.stop_loading();
+            self.image_resize_task = None;
+            self.suspend_database();
+            self.suspend_gallery_thumbnails();
+            if self.folder_size.running { self.folder_size.clear(); }
             self.markdown_navigation.stop_find();
             crate::office_native::NativeOffice::clear(&mut self.office,cx);
             if let Some(media) = &self.media {
@@ -1976,8 +2057,24 @@ impl PreviewWindow {
         self.information_needs_fit = mode == PaneMode::Information;
         self.auto_size_pending = true;
         self.content_height = None;
-        if mode == PaneMode::Preview { self.update_pdf_geometry(true); self.schedule_pdf_resolution(cx); }
-        else { self.pdf_resize_task = None; self.pdf_reader.cancel(); self.pdf_text.cancel(); self.discard_pdf_menu(); }
+        if mode == PaneMode::Preview {
+            if self.aggregate {
+                self.resume_gallery_thumbnails(cx);
+            } else if self.available && !self.resume_database(cx) {
+                let needs_content = self.displayed.is_none() && self.pdf_page_size.is_none();
+                let stopped_folder_size = self.folder_size.key.is_none()
+                    && self.catalog.as_ref().is_some_and(|catalog| !catalog.archive);
+                if needs_content || stopped_folder_size {
+                    self.capture(self.file.clone(), cx);
+                } else {
+                    self.update_pdf_geometry(true);
+                    self.schedule_pdf_resolution(cx);
+                }
+            }
+        } else {
+            self.pdf_text.cancel();
+            self.discard_pdf_menu();
+        }
         self.animate_next = true; self.content_revision = self.content_revision.wrapping_add(1);
         self.commands.clear();
         self.seeks.clear();
@@ -3540,7 +3637,7 @@ pub fn open(
     ops: Entity<OperationHub>,
     cx: &mut App,
 ) -> Option<WindowHandle<PreviewWindow>> {
-    open_on_display(file, selection, theme, ops, None, cx)
+    open_on_display(file, selection, theme, ops, None, None, cx)
 }
 pub(crate) fn is_epub(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("epub"))
@@ -3563,6 +3660,7 @@ pub fn open_on_display(
     theme: Entity<ThemeSnapshot>,
     ops: Entity<OperationHub>,
     display: Option<DisplayId>,
+    following: Option<FollowingSelection>,
     cx: &mut App,
 ) -> Option<WindowHandle<PreviewWindow>> {
     let display = display_target::current(cx, display);
@@ -3598,7 +3696,10 @@ pub fn open_on_display(
                 window_min_size: Some(size(px(360.), px(180.))),
                 ..Default::default()
             },
-            move |w, cx| { crate::ui_scale::observe(w, cx); cx.new(|cx| PreviewWindow::new(file, selection, theme, ops, remembered, cx)) },
+            move |w, cx| {
+                crate::ui_scale::observe(w, cx);
+                cx.new(|cx| PreviewWindow::new(file, selection, theme, ops, remembered, following, cx))
+            },
         )
         .ok()?;
     result

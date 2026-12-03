@@ -124,11 +124,101 @@ fn start_native_actor() -> Result<(), String> {
         }
         return Ok(());
     }
-    // Native dispatch is catalog-wide. A ready filesystem root is unnecessary
-    // to start accepting search tickets during the initial asynchronous scan.
-    let config = Config { compound_client: false, endpoint: String::new(), server_pid: std::process::id(),
-        root: LocatedFile { path: PathBuf::new(), id: FileId { volume: 0, object: 0 } } };
-    spawn_query_actor(config, fm_index::read_scope::ReadScope::ordinary(), None, true, Cancel::default())
+    spawn_query_actor(native_dispatch_config(), fm_index::read_scope::ReadScope::ordinary(), None, true, Cancel::default())
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+fn native_dispatch_config() -> Config {
+    // Native dispatch is catalog-wide, including while the first drives open.
+    Config { compound_client: false, endpoint: String::new(), server_pid: std::process::id(),
+        root: LocatedFile { path: PathBuf::new(), id: FileId { volume: 0, object: 0 } } }
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_document_epoch() -> Option<u64> {
+    backend::native_limit().map(|_| backend::epoch())
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn release_idle_native_readers() -> usize {
+    backend::release_idle_native_readers(Instant::now())
+}
+
+/// Exact native scope identity; shared by the local launcher and its broker clients.
+#[cfg(feature = "experimental-native-filename-index")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeDocumentStamp {
+    owner: u32,
+    created: u64,
+    authority: u64,
+    complete: bool,
+    sources: Vec<(LocatedFile, u64)>,
+    directory: Option<LocatedFile>,
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+impl NativeDocumentStamp {
+    pub fn admits(&self, file: &LocatedFile) -> bool {
+        use std::path::Component;
+        file.path.is_absolute()
+            && !file.path.components().any(|component| matches!(component, Component::ParentDir))
+            && self.sources.iter().any(|(root, _)| file.id.volume == root.id.volume
+                && file.path != root.path && file.path.starts_with(&root.path))
+            && self.directory.as_ref().is_none_or(|root| file.id.volume == root.id.volume
+                && file.path != root.path && file.path.starts_with(&root.path))
+    }
+}
+
+#[cfg(all(test, feature = "experimental-native-filename-index"))]
+mod document_scope_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn warm_scope_accepts_only_descendants_with_the_current_source_identity() {
+        let file = |volume, object, path: &str| LocatedFile {
+            id: FileId { volume, object }, path: PathBuf::from(path),
+        };
+        let directory = file(17, 9, r"C:\work\project");
+        let stamp = NativeDocumentStamp {
+            owner: 5, created: 7, authority: 2, complete: true,
+            sources: vec![(file(17, 2, r"C:\work"), 12)], directory: Some(directory.clone()),
+        };
+        assert!(stamp.admits(&file(17, 10, r"C:\work\project\日本.md")));
+        assert!(!stamp.admits(&directory));
+        assert!(!stamp.admits(&file(18, 10, r"C:\work\project\unrelated.md")));
+        assert!(!stamp.admits(&file(17, 10, r"C:\work\project-two\unrelated.md")));
+        assert!(!stamp.admits(&file(17, 10, r"C:\work\project\..\outside.md")));
+    }
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_document_stamp(scope: Option<&IndexDirectoryScope>, cancel: &Cancel)
+    -> Result<NativeDocumentStamp, String>
+{
+    backend::document_stamp(scope, cancel)
+}
+
+/// A one-shot document candidate read. Reuse the ordinary query, scope and
+/// authority checks without creating an interactive panel or paging its rows.
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_document_candidates(
+    options: &ViewOptions, cancel: &Cancel,
+) -> Option<Result<(Vec<Entry>, bool), String>> {
+    if backend::native_limit().is_none() {
+        return None;
+    }
+    Some((|| {
+        if cancel.is_cancelled() || CLIENT.get().is_none_or(|client| client.stop.is_cancelled()) {
+            return Err("搜索已取消".into());
+        }
+        if backend::native_pending() {
+            return Ok((Vec::new(), true));
+        }
+        let (_, rows, matched) = query_rows(&native_dispatch_config(), &fm_index::read_scope::ReadScope::ordinary(),
+            None, fm_index::Scope::Global, options, cancel, backend::QueryIntent::Initial)?;
+        let partial = matched != Some(rows.len()) || !backend::native_coverage_complete();
+        Ok((rows.into_iter().map(|row| row.entry).collect(), partial))
+    })())
 }
 
 #[cfg(feature = "experimental-native-filename-index")]
@@ -136,7 +226,7 @@ fn wake_native_actor() {
     if let Some(client) = CLIENT.get() { let _ = client.tx.try_send(Work::NativeChanged); }
 }
 
-enum Work{Command(Command),Parent{ticket:Ticket,qg:u64,revision:u64,file:LocatedFile,reply:SyncSender<Result<IndexDirectoryScope,String>>},Stop(SyncSender<()>),NativeChanged}
+enum Work{Command(Command),Ancestor{ticket:Ticket,qg:u64,revision:u64,file:LocatedFile,levels_up:usize,reply:SyncSender<Result<IndexDirectoryScope,String>>},Stop(SyncSender<()>),NativeChanged}
 struct Client{allow_multiple:bool,native:bool,tx:SyncSender<Work>,sessions:Mutex<HashSet<u64>>,stop:Cancel}
 static SOURCE_HEALTHY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn source_ready()->bool{SOURCE_HEALTHY.load(Ordering::Acquire)}
@@ -216,8 +306,8 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
             };
              let source_changed = matches!(&message, Ok(Work::NativeChanged));
              match message {
-                Ok(Work::Parent { ticket, qg, revision, file, reply }) => {
-                    let _ = reply.try_send(parent_for(&scope, &panels, ticket, qg, revision, &file));
+                Ok(Work::Ancestor { ticket, qg, revision, file, levels_up, reply }) => {
+                    let _ = reply.try_send(ancestor_for(&scope, &panels, ticket, qg, revision, &file, levels_up));
                 }
                 Ok(Work::Command(command)) => handle(&c, &scope, expected.as_ref(), &mut panels, command),
                  Ok(Work::NativeChanged) => {
@@ -258,18 +348,36 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
     Ok(())
 }
 pub fn shutdown_qa()->Result<(),String>{backend::shutdown();SOURCE_HEALTHY.store(false,Ordering::Release);if let Some(c)=CLIENT.get(){c.stop.cancel();let(tx,rx)=mpsc::sync_channel(1);c.tx.try_send(Work::Stop(tx)).map_err(|e|e.to_string())?;rx.recv_timeout(Duration::from_secs(10)).map_err(|e|e.to_string())?;}Ok(())}
-pub(super)fn capture_parent(ticket:Ticket,qg:u64,revision:u64,file:LocatedFile)->Result<IndexDirectoryScope,String>{
- let c=CLIENT.get().ok_or("没有可用索引")?;let(tx,rx)=mpsc::sync_channel(1);
- c.tx.try_send(Work::Parent{ticket,qg,revision,file,reply:tx}).map_err(|_|"索引繁忙，未改变范围")?;
- rx.recv_timeout(Duration::from_secs(5)).map_err(|_|"范围核验未完成，请重试")?
+pub(super) fn capture_ancestor(
+    ticket: Ticket, qg: u64, revision: u64, file: LocatedFile, levels_up: usize,
+) -> Result<IndexDirectoryScope, String> {
+    let client = CLIENT.get().ok_or("没有可用索引")?;
+    let (reply, result) = mpsc::sync_channel(1);
+    client.tx.try_send(Work::Ancestor { ticket, qg, revision, file, levels_up, reply })
+        .map_err(|_| "索引繁忙，未改变范围")?;
+    result.recv_timeout(Duration::from_secs(5)).map_err(|_| "范围核验未完成，请重试")?
 }
-fn parent_for(scope:&fm_index::read_scope::ReadScope,panels:&HashMap<u64,Panel>,ticket:Ticket,qg:u64,revision:u64,file:&LocatedFile)->Result<IndexDirectoryScope,String>{
- let p=panels.get(&ticket.session).filter(|p|p.ticket==ticket&&p.qg==qg&&p.revision==revision&&!p.stale&&!p.failed&&!p.cancel.is_cancelled()&&p.authority_epoch==backend::epoch()).ok_or("结果已变化，请重新选择")?;
- if !p.rows.iter().any(|r|r.entry.file==*file&&!r.entry.is_dir){return Err("目标不是当前索引文件结果".into())}
- if scope.inspect(&file.path).map_err(|e|e.to_string())?.file!=*file{return Err("文件已移动或替换".into())}
- let parent=scope.inspect(file.path.parent().ok_or("没有上级目录")?).map_err(|e|e.to_string())?;
- if !parent.is_dir||parent.is_link{return Err("此父目录不能用于索引范围".into())}
- backend::bind_directory(p.authority_epoch,p.host_revision,parent.file,&p.cancel)
+fn ancestor_for(
+    scope: &fm_index::read_scope::ReadScope, panels: &HashMap<u64, Panel>, ticket: Ticket,
+    qg: u64, revision: u64, file: &LocatedFile, levels_up: usize,
+) -> Result<IndexDirectoryScope, String> {
+    let panel = panels.get(&ticket.session).filter(|panel| panel.ticket == ticket && panel.qg == qg
+        && panel.revision == revision && !panel.stale && !panel.failed
+        && !panel.cancel.is_cancelled() && panel.authority_epoch == backend::epoch())
+        .ok_or("结果已变化，请重新选择")?;
+    let row = panel.rows.iter().find(|row| row.available && row.entry.file == *file)
+        .ok_or("目标不是当前索引文件结果")?;
+    let entry = scope.inspect(&file.path).map_err(|error| error.to_string())?;
+    if entry.file != *file || entry.is_dir != row.entry.is_dir || entry.is_link {
+        return Err("文件已移动或替换".into());
+    }
+    let ancestor = file.path.ancestors().skip(1).nth(levels_up).filter(|path| path.is_absolute())
+        .ok_or("没有上级目录")?;
+    let directory = scope.inspect(ancestor).map_err(|error| error.to_string())?;
+    if !directory.is_dir || directory.is_link {
+        return Err("此父目录不能用于索引范围".into());
+    }
+    backend::bind_directory(panel.authority_epoch, panel.host_revision, directory.file, &panel.cancel)
 }
 pub fn configured()->bool{CLIENT.get().is_some()}
 pub(crate) fn route(command:Command)->Result<Option<Command>,String>{let Some(c)=CLIENT.get()else{return Ok(Some(command))};let mut sessions=c.sessions.lock().map_err(|e|e.to_string())?;let (dispatch,add,remove)=match &command{Command::Search{ticket,..}=>(true,Some(ticket.session),None),Command::Directory(D::Close(id))=>(sessions.contains(id),None,Some(*id)),Command::Directory(d)=>(ticket(d).is_some_and(|t|sessions.contains(&t.session)),None,None),_=>(false,None,None)};if dispatch{c.tx.try_send(Work::Command(command)).map_err(|e|format!("搜索后台忙：{e}"))?;if let Some(id)=add{sessions.insert(id);}if let Some(id)=remove{sessions.remove(&id);}Ok(None)}else{Ok(Some(command))}}
@@ -290,6 +398,39 @@ impl Panel{
      if self.viewport_top.is_none() { return self.offset; }
      let aligned = self.viewport_anchor() / DIRECTORY_PAGE * DIRECTORY_PAGE;
      aligned.max(self.offset)
+ }
+ fn select_result_indices(
+     &mut self, revision: u64, expected_selection_revision: u64, indices: &[usize],
+     mode: SelectionMode, primary: Option<RowId>,
+ ) -> Result<(), &'static str> {
+     const PROJECTION_CHANGED: &str = "selection projection changed; retry with current rows";
+     if self.failed || self.stale || self.revision != revision || indices.len() > DIRECTORY_MARQUEE_LIMIT {
+         return Err(PROJECTION_CHANGED);
+     }
+     if self.selection_revision != expected_selection_revision {
+         return Err("rectangle selection changed before release");
+     }
+     // The projection revision fixes index-to-row identity for this query.
+     // Validate the complete input before changing any selected rows.
+     let rows = indices.iter().map(|&index| {
+         self.rows.get(index).filter(|row| index >= self.offset && row.available)
+             .map(|row| row.id).ok_or(PROJECTION_CHANGED)
+     }).collect::<Result<HashSet<_>, _>>()?;
+     match mode {
+         SelectionMode::Replace => self.selected = rows,
+         SelectionMode::Add => self.selected.extend(rows),
+         SelectionMode::Toggle => {
+             for row in rows {
+                 if !self.selected.remove(&row) {
+                     self.selected.insert(row);
+                 }
+             }
+         }
+     }
+     self.primary = primary.filter(|id| self.selected.contains(id));
+     self.selection_revision += 1;
+     self.publish();
+     Ok(())
  }
  fn view(&self)->ViewSummary{let primary=self.primary.and_then(|id|self.rows.iter().position(|r|r.id==id));ViewSummary{cache_epoch:0,selection_revision:self.selection_revision,memory_revision:0,cached_rows:self.rows.iter().enumerate().skip(self.cache_start()).take(MAX_PAGE).map(|(i,r)|{let mut r=r.clone();r.selected=self.selected.contains(&r.id);(i,r)}).collect(),metadata:Default::default(),selection_size:SelectionSize::unknown(self.selected.len()),ticket:self.ticket,revision:self.revision,query_generation:self.qg,root:RowId(0),root_file:None,rows:self.rows.len().saturating_sub(self.offset),total:self.rows.len(),selected:self.selected.len(),state:self.load_state(),issues:0,unknown:0,anchor_index:self.viewport_anchor(),preview_changed:false,primary:primary.map(|i|(self.rows[i].id,self.rows[i].entry.clone())),primary_index:primary}}
  fn load_state(&self) -> LoadState {
@@ -370,6 +511,7 @@ fn validate(scope: fm_index::Scope, options: &ViewOptions) -> Result<wire::Query
         // Filename and scope are carried as separate typed fields in Query.
         options.query = None;
         options.index_directory = None;
+        query.document_candidates = options.document_candidates;
         query.native_options = Some(options);
         return Ok(query);
     }
@@ -405,6 +547,16 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
   if p.authority_epoch!=backend::epoch(){p.fail("搜索来源已切换，旧结果不可操作，请重新搜索");reject_old_action(d,t);return}
   match d{
    D::Page{revision,start,..}if revision==p.revision&&!p.failed&&!p.stale=>p.page(start),
+   D::Select {
+       revision, selection: SelectionCommand::Indices { indices, mode, expected_selection_revision },
+       primary, ..
+   } => {
+       if let Err(message) = p.select_result_indices(revision, expected_selection_revision, &indices, mode, primary) {
+           p.emit(DirectoryUpdate::Rejected {
+               ticket: t, revision: p.revision, query_generation: p.qg, message: message.into(),
+           });
+       }
+   },
    D::Select{revision,selection,primary,..}if revision==p.revision&&!p.failed&&!p.stale=>{match selection{SelectionCommand::One{row,toggle}=>{if p.rows.iter().any(|r|r.id==row){if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Index{index,toggle}=>{if let Some(r)=p.rows.get(index){let row=r.id;if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Clear=>p.selected.clear(),_=>{p.emit(DirectoryUpdate::Error{ticket:t,message:"有限查询暂不支持全量/范围选择；未假设完整结果".into()});return}}p.primary=primary.filter(|id|p.selected.contains(id));p.selection_revision+=1;p.publish();},
    D::SelectVisibleRow{query_generation,row,expected,provisional_epoch,reply,..}=>{let result=if p.failed||p.stale||query_generation!=p.qg||provisional_epoch.is_some()||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){Err("查询行已失效".into())}else if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_err()||scope.inspect(&expected.path).ok().map(|e|e.file)!=Some(expected){p.fail("查询或文件已变化");Err("查询或文件已变化".into())}else if p.authority_epoch!=backend::epoch(){p.fail("来源已切换");Err("来源已切换".into())}else{p.selected.clear();p.selected.insert(row);p.primary=Some(row);p.selection_revision+=1;p.publish();Ok(Some((p.revision,row)))};let _=reply.try_send(result);},
    D::ToggleVisibleRow{revision,query_generation,row,expected,..}=>{if p.failed||p.stale||revision!=p.revision||query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){return}if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_ok()&&scope.inspect(&expected.path).ok().map(|e|e.file)==Some(expected)&&p.authority_epoch==backend::epoch(){if !p.selected.insert(row){p.selected.remove(&row);}p.primary=p.selected.contains(&row).then_some(row);p.selection_revision+=1;p.publish();}else{p.fail("查询行或文件已变化");}},
@@ -440,6 +592,90 @@ fn capture(c:&Config,scope:&fm_index::read_scope::ReadScope,p:&mut Panel,revisio
 #[cfg(test)]mod tests{
  use super::*;
  fn panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch(),ticket:Ticket{session:1,lane:Lane::Directory,generation:1},qg:1,revision:1,host_revision:1,matched:None,cancel:Cancel::default(),reply,rows:vec![],selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None}}
+ fn filename_marquee_panel(reply: SyncSender<DirectoryUpdate>) -> Panel {
+     let mut panel = panel(reply);
+     panel.rows = (1..=4).map(|id| {
+         let name = format!("file-{id}.txt");
+         DirectoryRow {
+             id: RowId(id), tree_lines: None, depth: 0, expanded: false,
+             available: true, selected: false, state: LoadState::Complete,
+             entry: Entry {
+                 file: LocatedFile {
+                     id: FileId { volume: 1, object: id as u64 },
+                     path: PathBuf::from(r"C:\owned").join(&name),
+                 },
+                 name, is_dir: false, is_link: false, size: 0, modified_ms: 0, details: Default::default(),
+             },
+         }
+     }).collect();
+     panel
+ }
+
+ fn submit_filename_marquee(panels: &mut HashMap<u64, Panel>, command: D) {
+     let root = LocatedFile { id: FileId { volume: 1, object: 5 }, path: PathBuf::from(r"C:\owned") };
+     let config = Config { compound_client: false, endpoint: "unused-owned-fixture".into(), server_pid: 1, root };
+     let scope = fm_index::read_scope::ReadScope::ordinary();
+     handle(&config, &scope, None, panels, Command::Directory(command));
+ }
+
+ #[test]
+ fn filename_marquee_selects_retained_results_atomically() {
+     let (reply, updates) = mpsc::sync_channel(8);
+     let panel = filename_marquee_panel(reply);
+     let ticket = panel.ticket;
+     let revision = panel.revision;
+     let mut panels = HashMap::from([(ticket.session, panel)]);
+     let selections = [
+         (vec![0, 2], SelectionMode::Replace, Some(RowId(3)), vec![0, 2]),
+         (vec![1], SelectionMode::Add, Some(RowId(2)), vec![0, 1, 2]),
+         (vec![1, 1, 3], SelectionMode::Toggle, Some(RowId(4)), vec![0, 2, 3]),
+         (vec![], SelectionMode::Replace, None, vec![]),
+     ];
+     for (version, (indices, mode, primary, expected)) in selections.into_iter().enumerate() {
+         let selection = SelectionCommand::Indices { indices, mode, expected_selection_revision: version as u64 };
+         submit_filename_marquee(&mut panels, D::Select { ticket, revision, selection, primary });
+         let DirectoryUpdate::View(view) = updates.try_recv().unwrap() else { panic!("expected selection view"); };
+         assert_eq!(view.ticket, ticket);
+         assert_eq!(view.revision, revision);
+         assert_eq!(view.selection_revision, version as u64 + 1);
+         assert_eq!(view.selected, expected.len());
+         assert_eq!(view.primary.map(|(row, _)| row), primary);
+         let DirectoryUpdate::Page { rows, .. } = updates.try_recv().unwrap() else { panic!("expected selection page"); };
+         let selected = rows.iter().enumerate().filter_map(|(i, row)| row.selected.then_some(i)).collect::<Vec<_>>();
+         assert_eq!(selected, expected);
+     }
+ }
+
+ #[test]
+ fn filename_marquee_rejects_partial_or_stale_input_without_failing_results() {
+     let (reply, updates) = mpsc::sync_channel(8);
+     let mut panel = filename_marquee_panel(reply);
+     let (ticket, revision, query_generation) = (panel.ticket, panel.revision, panel.qg);
+     panel.offset = 1;
+     panel.rows[2].available = false;
+     panel.selected.insert(RowId(2));
+     panel.primary = Some(RowId(2));
+     panel.selection_revision = 1;
+     let mut panels = HashMap::from([(ticket.session, panel)]);
+     let rejected = [
+         (revision + 1, 1, vec![1]), (revision, 0, vec![1]),
+         (revision, 1, vec![1, 0]), (revision, 1, vec![1, 2]),
+         (revision, 1, vec![1, 4]), (revision, 1, vec![1; DIRECTORY_MARQUEE_LIMIT + 1]),
+     ];
+     for (request_revision, expected_selection_revision, indices) in rejected {
+         let selection = SelectionCommand::Indices { indices, mode: SelectionMode::Replace, expected_selection_revision };
+         submit_filename_marquee(&mut panels, D::Select { ticket, revision: request_revision, selection, primary: None });
+         assert!(matches!(updates.try_recv().unwrap(),
+             DirectoryUpdate::Rejected { ticket: current, revision: data, query_generation: query, .. }
+                 if current == ticket && data == revision && query == query_generation));
+         assert!(updates.try_recv().is_err());
+         let panel = &panels[&ticket.session];
+         assert_eq!(panel.selected, HashSet::from([RowId(2)]));
+         assert_eq!(panel.primary, Some(RowId(2)));
+         assert_eq!(panel.selection_revision, 1);
+         assert!(!panel.failed);
+     }
+ }
  #[test]fn terminal_view_and_error_survive_full_mailbox(){let(tx,rx)=mpsc::sync_channel(1);let mut p=panel(tx.clone());tx.send(DirectoryUpdate::Details{ticket:p.ticket,text:"occupied".into()}).unwrap();p.fail("epoch changed");assert_eq!(p.pending.len(),2);p.fail("again");assert_eq!(p.pending.len(),2);rx.recv().unwrap();p.flush();assert!(matches!(rx.recv().unwrap(),DirectoryUpdate::View(v)if matches!(v.state,LoadState::Failed(_))));p.flush();assert!(matches!(rx.recv().unwrap(),DirectoryUpdate::Error{..}));assert!(p.pending.is_empty());}
  #[test]fn normal_name_sort_admitted_but_other_settings_not_silently_ignored(){let mut o=ViewOptions{grouping:EntryGrouping::Mixed,query:Some("fixture".into()),search:Some(SearchSnapshot::default()),..Default::default()};assert!(validate(fm_index::Scope::Global,&o).is_ok());o.search.as_mut().unwrap().ranking.smart_enabled=true;assert!(validate(fm_index::Scope::Global,&o).is_ok());o.search.as_mut().unwrap().ranking.smart_enabled=false;o.search.as_mut().unwrap().sort="size".into();assert!(validate(fm_index::Scope::Global,&o).is_err());o.search.as_mut().unwrap().sort="name".into();assert!(validate(fm_index::Scope::Subtree,&o).is_err());}
 }

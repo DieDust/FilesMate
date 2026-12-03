@@ -373,16 +373,16 @@ fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pix
 
 pub fn tab_strip(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
     t: &ThemeSnapshot) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, None, None, None, None)
+    tab_strip_body(leading, tabs, new_tab, controls, t, None, None, None)
 }
 pub fn tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement, controls: AnyElement,
     t: &ThemeSnapshot, divider: TabStripDivider) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), None, None, None)
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), None, None)
 }
 pub fn adaptive_tab_strip_in(leading: AnyElement, tabs: Vec<AnyElement>, new_tab: AnyElement,
     controls: AnyElement, t: &ThemeSnapshot, divider: TabStripDivider,
-    caption_reserve: AnyElement, scroll: &ScrollHandle, arrows: Option<(AnyElement, AnyElement)>) -> Stateful<Div> {
-    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), Some(caption_reserve), Some(scroll), arrows)
+    caption_reserve: AnyElement, scroll: &ScrollHandle) -> Stateful<Div> {
+    tab_strip_body(leading, tabs, new_tab, controls, t, Some(divider), Some(caption_reserve), Some(scroll))
 }
 fn tab_strip_body(
     leading: AnyElement,
@@ -393,13 +393,11 @@ fn tab_strip_body(
     divider: Option<TabStripDivider>,
     caption_reserve: Option<AnyElement>,
     scroll: Option<&ScrollHandle>,
-    arrows: Option<(AnyElement, AnyElement)>,
 ) -> Stateful<Div> {
     let m = super::metrics(t);
     let border = t.border;
     let top_radius = px(m.card_radius);
     let hover_radius = px(m.control_radius);
-    let (back, forward) = arrows.map_or((None, None), |(back, forward)| (Some(back), Some(forward)));
     div()
         .id("approved-titlebar").relative().w_full().min_w_0()
         .h(px(m.title_height))
@@ -431,8 +429,6 @@ fn tab_strip_body(
                 .justify_center()
                 .child(leading),
         )
-        .when_some(back, |d, arrow| d.child(div().h(px(m.tab_height)).flex_none()
-            .flex().items_center().child(arrow)))
         .child(
             div()
                 .id("approved-tabs-scroll")
@@ -448,8 +444,6 @@ fn tab_strip_body(
                 .children(tabs)
                 .when(scroll.is_some(), |d| d.child(div().w(px(tab_strip_layout::ACTIVE_TAB_FOOT)).flex_none())),
         )
-        .when_some(forward, |d, arrow| d.child(div().h(px(m.tab_height)).flex_none()
-            .flex().items_center().child(arrow)))
         // Keep + reachable even when the tab viewport scrolls.
         .child(div().w(px(m.control_height + m.gap)).flex_shrink_0()
             .h(px(m.tab_height)).flex().items_center().px(px(m.gap * 0.5)).child(new_tab))
@@ -561,12 +555,12 @@ pub fn bookmark_with_icon(id:impl Into<ElementId>,label:impl Into<SharedString>,
         .id(id)
         .h(px(m.control_height))
         .flex_shrink_0()
-        .text_size(px(super::ChromeRoles::LABEL))
-        .px(px(m.gap))
+        .font(ui_style::font(t)).text_size(px(super::ChromeRoles::LABEL))
+        .px(px(bookmark_padding(&m)))
         .rounded(px(m.control_radius))
         .flex()
         .items_center()
-        .gap(px(m.gap))
+        .gap(px(4.))
         .border_1()
         .border_color(transparent_black())
         .focus(|d| d.border_color(rgb(t.accent)).bg(ui_style::role_surface(t, ui_style::SurfaceRole::FileSelected)))
@@ -577,14 +571,38 @@ pub fn bookmark_with_icon(id:impl Into<ElementId>,label:impl Into<SharedString>,
                 ui_style::SurfaceRole::ControlHover,
             ))
         })
-        .child(icon)
-        .child(div().min_w_0().truncate().child(label.into()))
+        .child(div().flex_none().child(icon))
+        .child(div().flex_1().min_w_0().overflow_hidden().child(crate::ui_elided_label::label(
+            bookmark_label(&label.into()), super::ChromeRoles::LABEL, crate::ui_elided_label::Elide::Tail)))
 }
 
-/// Compact pinned rows with longer labels elided instead of pushing the overflow out.
-pub(crate) fn bookmark_chip_width(label:&str)->f32 {
-    let text: f32=label.chars().map(|ch|if ch.is_ascii(){7.}else{13.}).sum();
-    (text+38.).clamp(60.,144.)
+fn bookmark_padding(m: &ui_style::Metrics) -> f32 { (m.gap / 2.).max(3.) }
+
+fn bookmark_label(label: &str) -> String {
+    label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+pub(crate) fn bookmark_chip_width(label: &str, theme: &ThemeSnapshot, window: &Window) -> f32 {
+    let text = bookmark_label(label);
+    let ink = TextRun { len: text.len(), font: ui_style::font(theme), color: rgb(theme.text).into(),
+        background_color: None, underline: None, strikethrough: None };
+    let advance = window.text_system().shape_line(text.into(), px(super::ChromeRoles::LABEL), &[ink], None).width;
+    (f32::from(advance).ceil() + (super::ChromeRoles::SIDEBAR_ICON + 3.)
+        + 2. * bookmark_padding(&super::metrics(theme)) + 6.).clamp(42., 220.)
+}
+
+pub(crate) fn fit_bookmark_chip(available: f32, desired: f32) -> Option<f32> {
+    (available >= 42.).then_some(available.min(desired))
+}
+
+#[cfg(test)]
+mod bookmark_width_tests {
+    #[test]
+    fn a_final_bookmark_can_use_the_remaining_space() {
+        assert_eq!(super::fit_bookmark_chip(114., 170.), Some(114.));
+        assert_eq!(super::fit_bookmark_chip(114., 65.), Some(65.));
+        assert_eq!(super::fit_bookmark_chip(39., 90.), None);
+    }
 }
 pub fn bookmarks(items: Vec<AnyElement>, overflow: AnyElement, t: &ThemeSnapshot) -> Div {
     let m = super::metrics(t);

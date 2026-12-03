@@ -23,6 +23,81 @@ pub(super) fn track_browser(cx: &mut Context<Browser>) {
     }).detach();
 }
 impl OperationHub {
+    pub(super) fn begin_recorded_recycle(
+        &mut self,
+        command: FileCommand,
+        start: impl FnOnce(&mut Coordinator, u64) -> Result<fm_recycle_bin::RecycleTicket, Failure>,
+        cx: &mut Context<Self>,
+    ) {
+        let blocked = self.busy || self.system_pending > 0
+            || fm_platform_windows::native_drag::is_active() || self.operation_ids_exhausted
+            || self.history.as_ref().is_some_and(|history| history.outcome_unknown);
+        if blocked {
+            self.message = failure_text(&Failure::new(fm_recycle_bin::ErrorKind::Busy, "A shared operation is still running"));
+            cx.notify();
+            return;
+        }
+        let operation = next();
+        let empty = matches!(command, FileCommand::EmptyRecycleBin);
+        let receipt = match self.runtime.begin_recycle_receipt(operation, command, self.roots.clone()) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.message = error;
+                self.terminal_message = None;
+                cx.notify();
+                return;
+            }
+        };
+        let preferences = operation_preferences_host::snapshot(cx).operations;
+        self.recycle_receipt = Some((receipt, preferences));
+        match start(&mut self.recycle, operation) {
+            Ok(ticket) => {
+                self.busy = true;
+                self.progress = None;
+                self.terminal_message = None;
+                self.message = fm_settings::localization::tr(if empty {
+                    "正在执行已确认的回收站清空请求"
+                } else {
+                    "恢复所选回收站项目中"
+                }).into();
+                if empty {
+                    record(serde_json::json!({"event":"recycle_empty_started","ticket":ticket,"explicit_confirmation":true}));
+                } else {
+                    record(serde_json::json!({"event":"recycle_command_started","ticket":ticket,"restore":true}));
+                }
+                self.runtime.wake_handle().notify();
+            }
+            Err(error) => self.finish_recorded_recycle(operation, vec![empty_receipt(Some(&error))], cx),
+        }
+        cx.notify();
+    }
+
+    fn finish_recorded_recycle(&mut self, operation: u64, items: Vec<ItemReceipt>, cx: &mut Context<Self>) {
+        if self.recycle_receipt.as_ref().is_none_or(|(receipt, _)| receipt.operation() != operation) {
+            return;
+        }
+        let (receipt, preferences) = self.recycle_receipt.take().unwrap();
+        match self.runtime.finish_recycle_receipt(receipt, items) {
+            Ok((report, history)) => {
+                self.accept_operation_effects(fm_operations::preferences::Effects::from_report(&report, &preferences, Vec::new()));
+                self.accept_file_report(report, history, cx);
+            }
+            Err(error) => {
+                self.runtime.operation_finished();
+                self.busy = false;
+                self.progress = None;
+                self.terminal_message = None;
+                self.message = format!("{} · {error}", fm_settings::localization::tr("结果待核对"));
+                if let Some(history) = &mut self.history {
+                    history.outcome_unknown = true;
+                    history.can_undo = false;
+                    history.can_redo = false;
+                }
+            }
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+    }
+
     pub(super) fn pump_recycle(&mut self, cx: &mut Context<Self>) {
         let batch=self.recycle.pump();
         if let Some(mut progress)=batch.progress {
@@ -30,28 +105,19 @@ impl OperationHub {
             self.message = progress.phase.clone();
             self.progress = Some(progress);
         }
-        if batch.terminal {
-            self.busy=false;self.progress=None;
-            let items=&self.recycle.completion.items;
-            if batch.empty_terminal {
-                let status=if batch.errors.is_empty(){"系统已完成清空请求，正在刷新核对回收站。"}
-                else if batch.errors.iter().all(|e|e.kind==fm_recycle_bin::ErrorKind::Cancelled){"系统已取消清空请求，正在刷新核对实际结果。"}
-                else {"清空回收站未成功完成，正在刷新核对实际结果。"};
-                self.message=fm_settings::localization::tr(status).into();
-            } else if batch.restore_terminal {
-                let complete=items.iter().filter(|r|matches!(r.result,OperationResult::Complete{..})).count();
-                let cancelled=items.iter().filter(|r|matches!(r.result,OperationResult::Cancelled)).count();
-                self.message=fm_settings::localization::format("回收站恢复：完成 {complete}/{} · 取消 {cancelled} · 不计入撤销历史", &[("complete", format!("{}", complete)), ("0", format!("{}", items.len())), ("cancelled", format!("{}", cancelled))]);
-                if items.iter().any(|r|matches!(r.result,OperationResult::OutcomeUnknown{..})) {
-                    self.message.push_str(fm_settings::localization::tr(" · 部分结果需人工核验"));
-                }
-            } else {
-                self.message.clear();
-            }
-            for error in batch.errors.iter().take(3) {
-                if !self.message.is_empty() { self.message.push_str(" · "); }
-                self.message.push_str(&failure_text(error));
-            }
+        let receipt = batch.empty_receipt.as_ref().map(|(operation, failure)| {
+            (*operation, vec![empty_receipt(failure.as_ref())])
+        }).or_else(|| {
+            if !batch.restore_terminal { return None; }
+            let completion = &self.recycle.completion;
+            completion.ticket.map(|ticket| (ticket.operation, restore_receipts(&completion.items)))
+        });
+        if let Some((operation, items)) = receipt {
+            self.finish_recorded_recycle(operation, items, cx);
+        } else if batch.terminal {
+            self.busy = false;
+            self.progress = None;
+            self.message = batch.errors.iter().take(3).map(failure_text).collect::<Vec<_>>().join(" · ");
         }
         if !batch.directories.is_empty() || batch.outcome_unknown {
             self.changed_paths=batch.directories;
@@ -66,23 +132,72 @@ impl OperationHub {
             cx.notify();
         }
     }
-    fn begin_recycle(&mut self, session:u64, restore:bool, cx:&mut Context<Self>) {
-        if restore && (self.operation_ids_exhausted || self.history.as_ref().is_some_and(|h|h.outcome_unknown)) {
-            self.message=fm_settings::localization::tr("当前操作结果尚需核验，未执行回收站恢复").into();cx.notify();return;
+    fn begin_recycle(&mut self, session: u64, restore: bool, cx: &mut Context<Self>) {
+        if restore {
+            self.begin_recorded_recycle(FileCommand::RestoreRecycleBin,
+                |recycle, operation| recycle.restore(session, false, operation), cx);
+            return;
         }
-        let blocked=self.busy || self.system_pending>0 || fm_platform_windows::native_drag::is_active();
-        let result=if restore {self.recycle.restore(session,blocked,next())} else {self.recycle.list(session,blocked,next())};
-        match result {
-            Ok(ticket)=>{
-                self.busy=true;self.progress=None;
-                self.message=if restore {fm_settings::localization::tr("恢复所选回收站项目中").into()}else{fm_settings::localization::tr("正在读取回收站").into()};
-                record(serde_json::json!({"event":"recycle_command_started","ticket":ticket,"restore":restore}));
+        let blocked = self.busy || self.system_pending > 0 || fm_platform_windows::native_drag::is_active();
+        match self.recycle.list(session, blocked, next()) {
+            Ok(ticket) => {
+                self.busy = true;
+                self.progress = None;
+                self.message = fm_settings::localization::tr("正在读取回收站").into();
+                record(serde_json::json!({"event":"recycle_command_started","ticket":ticket,"restore":false}));
                 self.runtime.wake_handle().notify();
             }
-            Err(error)=>self.message=failure_text(&error),
+            Err(error) => self.message = failure_text(&error),
         }
         cx.notify();
     }
+}
+
+fn empty_receipt(failure: Option<&Failure>) -> ItemReceipt {
+    let state = failure.map_or(ItemState::Complete, |failure| match failure.kind {
+        fm_recycle_bin::ErrorKind::Cancelled => ItemState::Cancelled,
+        fm_recycle_bin::ErrorKind::OutcomeUnknown => ItemState::OutcomeUnknown(failure_text(failure)),
+        _ => ItemState::Failed(failure_text(failure)),
+    });
+    ItemReceipt {
+        item: 0,
+        source: None,
+        destination: None,
+        state,
+        source_removed: false,
+        undoable: false,
+    }
+}
+
+fn restore_receipts(items: &[fm_recycle_bin::RestoreItemReport]) -> Vec<ItemReceipt> {
+    if items.is_empty() {
+        return vec![empty_receipt(Some(&Failure::new(
+            fm_recycle_bin::ErrorKind::OutcomeUnknown, "Recycle service returned no restore result",
+        )))];
+    }
+    items.iter().enumerate().map(|(item, result)| {
+        let original = &result.identity.original_path;
+        let (state, path, source_removed) = match &result.result {
+            OperationResult::Complete { destination, source_removed } => {
+                (ItemState::Complete, destination, *source_removed)
+            }
+            OperationResult::Cancelled => (ItemState::Cancelled, original, false),
+            OperationResult::Failed { message, published, source_retained } => {
+                (ItemState::Failed(message.clone()), published.as_ref().unwrap_or(original), !source_retained)
+            }
+            OperationResult::OutcomeUnknown { message } => {
+                (ItemState::OutcomeUnknown(message.clone()), original, false)
+            }
+        };
+        ItemReceipt {
+            item,
+            source: None,
+            destination: Some(LocatedFile { id: result.identity.file_id, path: path.clone() }),
+            state,
+            source_removed,
+            undoable: false,
+        }
+    }).collect()
 }
 
 fn progress_text(phase: &str) -> String {

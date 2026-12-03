@@ -954,6 +954,7 @@ impl MenuView {
                                     .top_0().bottom_0())))
                         .children(item.shortcut.as_ref().map(|s| {
                             div()
+                                .ml(px(menu_geometry::SHORTCUT_INSET))
                                 .flex_shrink_0()
                                 .text_size(px(super::MenuRoles::SECONDARY))
                                 .text_color(rgb(t.muted))

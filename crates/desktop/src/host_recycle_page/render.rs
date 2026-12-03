@@ -355,7 +355,7 @@ impl Browser {
             workspace_host::resizable_sidebar(self, sidebar, chrome_sidebar_width, frame, cx)
         };
         let navigation = self.render_global_page_navigation(chrome_width, frame, w, cx);
-        let bookmarks = self.render_bookmark_bar(chrome_width, chrome_sidebar_width, cx);
+        let bookmarks = self.render_bookmark_bar(chrome_width, chrome_sidebar_width, w, cx);
         let collection = self.render_collection_panel(w, frame, cx);
         let shell = workspace_host::page_shell(self, crate::chrome_ui::ShellSlots {
             tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,

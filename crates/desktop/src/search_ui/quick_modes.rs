@@ -4,6 +4,12 @@ use crate::body_content::Hit;
 use std::{cell::Cell,path::PathBuf};
 use crate::ui_catalog::Glyph;
 
+const SEARCH_MODES: [(&str, Mode); 3] = [
+    ("mode-file", Mode::Files),
+    ("mode-content", Mode::Text),
+    ("mode-both", Mode::Both),
+];
+
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Files => "文件",
@@ -33,6 +39,8 @@ pub(crate) struct Extra {
     pub open:crate::semantic::Command,
     pub reveal:crate::semantic::Command,
     pub copy:crate::semantic::Command,
+    pub open_with:crate::semantic::Command,
+    pub properties:crate::semantic::Command,
 }
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -41,6 +49,7 @@ pub(crate) struct Projection {
     pub notice:String,
     pub completed:bool,
     pub additional:Vec<Extra>,
+    pub body_matches:usize,
     pub line_limit:usize,
 }
 #[derive(Default)]
@@ -57,26 +66,28 @@ pub(super) fn result_columns(
     excerpt: Option<AnyElement>,
     actions: Div,
 ) -> Div {
-    let icon_well = div().size(px(style.glyph_slot)).flex_none().flex().items_center()
+    let header = px((style.row - 2.).max(style.glyph_slot));
+    let icon_well = div().w(px(style.glyph_slot)).h(header).flex_none().flex().items_center()
         .justify_center().children(icon);
     div().w_full().h_full().min_w_0().flex().items_center().gap(px(style.gap))
         .child(icon_well)
         .child(div().flex_1().min_w_0().flex().flex_col()
-            .gap(px((style.gap / 4.).min(3.)))
-            .child(name).child(location).children(excerpt))
+            .child(div().h(header).min_w_0().flex_none().flex().flex_col().justify_center()
+                .gap(px((style.gap / 4.).min(2.))).child(name).child(location))
+            .children(excerpt))
         .child(actions)
 }
 pub(super) fn excerpt_height(t:&ThemeSnapshot,n:usize)->f32 {
     if n==0 {return 0.;}
     let size=ui_style::Metrics::new(t).quick_details_size;
-    4. + (t.gap.max(4.) / 4.).min(3.) + (size * 1.5).ceil() * n as f32
+    4. + (size * 1.35).ceil() * n as f32
 }
 pub(super) fn excerpt(hit:&Hit,t:&ThemeSnapshot,limit:usize)->Option<(AnyElement,usize)> {
     let n=hit.visible_line_count(limit);
     if n==0{return None;}
     let rest=hit.remaining_lines(n);
     let font_size=ui_style::Metrics::new(t).quick_details_size;
-    let line_height=(font_size*1.5).ceil();
+    let line_height=(font_size*1.35).ceil();
     let card=crate::ui_elided_label::excerpt_card(t).w_full().mt(px(2.)).flex().flex_col()
         .text_size(px(font_size)).line_height(px(line_height)).text_color(rgb(t.muted))
         .children(hit.display_lines(limit).enumerate().map(|(i,(text,ranges))|{
@@ -115,13 +126,14 @@ impl SearchPanel {
             }))
     }
     pub(crate) fn toggle_content_menu(&mut self,cx:&mut Context<Self>){
+        self.cancel_quick_path();
         self.close_popup(false,cx);
         self.content_menu.open=!self.content_menu.open;
         if self.content_menu.open {
             self.content_menu.entry.begin();
-            self.pending_focus=Some(match self.content_projection.mode{
-                Mode::Files=>"mode-file",Mode::Text=>"mode-content",Mode::Both=>"mode-combined"
-            }.into());
+            self.pending_focus = SEARCH_MODES.iter()
+                .find(|(_, mode)| *mode == self.content_projection.mode)
+                .map(|(id, _)| (*id).into());
         }
         cx.notify();
     }
@@ -130,11 +142,11 @@ impl SearchPanel {
         self.content_menu.open=false;
         let host=self.host.clone();
         cx.defer(move|cx|{if let Some(host)=host{let _=host.update(cx,|h,cx|h.set_quick_content_mode(mode,cx));}});
-        self.pending_focus=Some("field-query".into());cx.notify();
+        cx.notify();
     }
     pub(crate) fn move_mode_focus(&self,key:&str,w:&mut Window)->bool {
         if !self.content_menu.open{return false;}
-        let mut keys=vec!["mode-file","mode-content","mode-combined"];
+        let mut keys: Vec<_> = SEARCH_MODES.iter().map(|(id, _)| *id).collect();
         if self.content_projection.mode!=Mode::Files {
             keys.push("mode-pick-folder");if self.content_projection.root.is_some(){keys.push("mode-revoke");}
         }
@@ -171,25 +183,25 @@ impl SearchPanel {
         if !self.content_menu.open {return 0.;}
         let extra=if self.content_projection.mode==Mode::Files{0}
             else{1+usize::from(self.content_projection.root.is_some())};
-        let rows = (3 + extra) as f32;
+        let rows = (SEARCH_MODES.len() + extra) as f32;
         rows * mode_row_height(t) + 10. + (rows - 1.) * 2.
     }
     pub(super) fn mode_popup(&mut self,w:&mut Window,cx:&mut Context<Self>)->AnyElement {
         let t=self.theme.read(cx).clone();let current=self.content_projection.mode;
-        let mut labels=vec![mode_label(Mode::Files),mode_label(Mode::Text),mode_label(Mode::Both)];
+        let mut labels: Vec<_> = SEARCH_MODES.iter().map(|(_, mode)| mode_label(*mode)).collect();
         if current!=Mode::Files {labels.push("仅搜索指定目录…");if self.content_projection.root.is_some(){labels.push("恢复全局范围");}}
         let width=labels.into_iter().map(|label|{
             let text:SharedString=fm_settings::localization::tr(label).into();
             let run=TextRun{len:text.len(),font:ui_style::font(&t),color:rgb(t.text).into(),background_color:None,underline:None,strikethrough:None};
             f32::from(w.text_system().shape_line(text,px(t.details_font_size),&[run],None).width)
         }).fold(0_f32,f32::max).ceil()+72.;
-        let width=width.min((f32::from(w.viewport_size().width)-14.).max(1.));
+        let width=width.max(144.).min((f32::from(w.viewport_size().width)-14.).max(1.));
         let mut card=div().id("quick-content-mode-card").w(px(width)).p(px(4.)).flex().flex_col().gap(px(2.))
             .font(ui_style::font(&t)).text_size(px(t.details_font_size))
             .rounded(px(crate::ui_style::CornerRadii::new(&t).surface)).border_1().border_color(quick_hairline(&t))
             .bg(ui_style::floating_material(&t)).shadow_md().occlude();
         let row_height=mode_row_height(&t);
-        for (index, (id,mode)) in [("mode-file",Mode::Files),("mode-content",Mode::Text),("mode-combined",Mode::Both)].into_iter().enumerate(){
+        for (index, (id,mode)) in SEARCH_MODES.into_iter().enumerate(){
             let button=self.focusable_mode_button(id,Some(mode_label(mode)),Some((ModeIcon::Content(mode),false)),mode==current,
                 Rc::new(move|s,cx|s.choose_content_mode(mode,cx)),w,cx).h(px(row_height)).flex_none();
             let button = if let Some(frame) = &self.frame {
@@ -231,50 +243,67 @@ impl SearchPanel {
                 self.content_menu.entry.id("quick-mode-menu"), card, &t, false)))
             .with_priority(102).into_any_element()
     }
-    pub(super) fn body_rows(&mut self,m:Metrics,w:&mut Window,cx:&mut Context<Self>)->Vec<AnyElement>{
+    pub(super) fn body_rows(&mut self, start_slot: usize, list_width: f32, m:Metrics,w:&mut Window,cx:&mut Context<Self>)->Vec<AnyElement>{
         let t=self.theme.read(cx).clone();let mut ui=vec![];
         let style=result_style(&t,m.viewport_width).0;
         let roles=ui_style::Metrics::new(&t);
         for i in 0..self.content_projection.additional.len(){
             let row=&self.content_projection.additional[i];
             let hit=row.hit.clone();let open=row.open.clone();let reveal=row.reveal.clone();let copy=row.copy.clone();
+            let open_with = row.open_with.clone();
+            let properties = row.properties.clone();
             let focus=self.focus_handle(&format!("quick-body-{i}"),false,w,cx);let kf=focus.clone();
             let kb=open.clone();let mouse_focus=focus.clone();
             let key=format!("body:{}-{}",hit.file.id.volume,hit.file.id.object);
-            let actions=self.quick_row_actions(&key,&format!("quick-body-{i}"),&format!("body-{i}"),
-                None,false,Some(reveal),Some(copy),m,w,cx);
+            let context_key = key.clone();
+            let clicked_key = key.clone();
+            let hint = self.register_quick_result(quick_interaction::ResultRow {
+                focus: format!("quick-body-{i}"), key: key.clone(), entry: hit.entry.clone(), slot: start_slot + i,
+                open: Some(open.clone()), reveal: Some(reveal.clone()), copy: Some(copy.clone()),
+                open_with: Some(open_with), properties: Some(properties), narrow: None,
+                select: None, context: None, excerpt: Some(hit.display_lines(8).map(|(text, _)| text)
+                    .collect::<Vec<_>>().join("\n")),
+            });
+            let active = self.quick_result_active(&key, w, cx);
             let filename=hit.entry.name.clone();
+            let kind = crate::columns::type_badge(&hit.entry);
+            let (actions, _) = self.quick_row_trailing(&key, &format!("quick-body-{i}"), &format!("body-{i}"),
+                (&filename, hit.entry.is_dir, &kind), hint, active, (Some(reveal), Some(copy)), list_width, m, w, cx);
             let icon=crate::ui_icons::file_icon(&filename,hit.entry.is_dir,roles.quick_icon_size).into_any_element();
             let parent=hit.file.path.parent().map(|p|p.display().to_string()).unwrap_or_default();
             let rendered=excerpt(&hit,&t,self.content_projection.line_limit);
             let lines=rendered.as_ref().map_or(0,|(_,n)|*n);
             let name=div().min_w_0().overflow_hidden().whitespace_nowrap()
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .text_size(px(roles.quick_name_size)).line_height(px((roles.quick_name_size*1.25).ceil()))
                 .child(crate::ui_elided_label::label(filename.clone(),roles.quick_name_size,crate::ui_elided_label::Elide::Middle)
                     .with_inherited_line_height());
             let row_height=style.row+excerpt_height(&t,lines);
-            let location_cell=self.result_location(&format!("quick-body-path-{i}"),parent,false,m,cx);
+            let location_cell=self.result_location(&format!("quick-body-path-{i}"),parent,active,m,cx);
             let columns=result_columns(style,Some(icon),name,location_cell,rendered.map(|(card,_)|card),actions);
             let hovered=self.hovered_result.as_deref()==Some(&key);
             let row=div().id(("quick-body-row",i)).min_w_0().h(px(row_height)).relative()
                 .flex_none().flex().flex_col().px(px(style.row_padding()))
                 .rounded(px(roles.row_radius))
-                .when(hovered,|d|d.bg(rgb(quick_hover_ink(&t))))
-                .track_focus(&focus).tab_stop(true).focus(|s|s.bg(rgb(quick_hover_ink(&t)))).child(columns)
+                .border_1().border_color(transparent_black())
+                .when(hovered && !active, |d| d.bg(rgb(quick_hover_ink(&t))))
+                .when(active, |d| d.bg(rgb(quick_selected_ink(&t))))
+                .track_focus(&focus).tab_stop(true).focus(|s|s.border_color(rgb(t.accent))).child(columns)
+                .when(active, |d| d.child(quick_selection_mark(&t, row_height)))
                 .child(self.focus_measure(&format!("quick-body-{i}"),&self.quick_scroll,cx));
             ui.push(self.track_result_hover(row,key,cx)
+                .on_mouse_down(MouseButton::Right, cx.listener(move |s, _: &MouseDownEvent, w, cx| {
+                    s.quick_side_for(&context_key, quick_interaction::SideMode::Actions, w, cx);
+                    cx.stop_propagation();
+                }))
                 .on_click(cx.listener(move|s,e:&ClickEvent,w,cx|{if !e.is_keyboard(){w.focus(&mouse_focus);
-                    if e.click_count()>=2{s.dispatch(Action::Host(Some(open.clone())),cx);}}}))
+                    if e.click_count()>=2{s.dispatch(Action::Host(Some(open.clone())),cx);}
+                    else {s.quick_follow_clicked(&clicked_key, w, cx);}}}))
                 .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{
                     if !kf.is_focused(w)||e.keystroke.modifiers.modified(){return;}
                     let key=e.keystroke.key.as_str();
                     if key=="enter" {if !e.is_held{s.dispatch(Action::Host(Some(kb.clone())),cx);}cx.stop_propagation();}
-                    if key=="down"||key=="up" {
-                        let index=if key=="down"{i+1}else{i.saturating_sub(1)};
-                        if key=="up"&&i==0{w.focus(&s.query.read(cx).focus);}
-                        else if let Some(next)=s.controls.get(&format!("quick-body-{index}")){w.focus(next);}
-                        cx.stop_propagation();
-                    }
+                    // The parent resolves Up/Down in the displayed mixed order.
                 })).into_any_element());
         }
         ui

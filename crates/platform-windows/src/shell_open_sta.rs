@@ -164,7 +164,12 @@ fn dispatch(job: &Job) -> SystemOutcome {
     if job.phase.load(Ordering::Acquire) != QUEUED || job.cancel.is_cancelled() || STOPPING.load(Ordering::Acquire) {
         return SystemOutcome::Cancelled;
     }
-    let prepared = match prepare_scoped(&job.request, &job.scope, &job.cancel) {
+    let prepare_timing = fm_contracts::directory_timing::Span::new(
+        "shell_default_open_prepare", std::path::Path::new(""),
+    );
+    let prepared = prepare_scoped(&job.request, &job.scope, &job.cancel);
+    drop(prepare_timing);
+    let prepared = match prepared {
         Ok(prepared) if !prepared.directories[0] => prepared,
         Ok(_) => return SystemOutcome::Failed("文件类型已经变更，请重新选择。".into()),
         Err(_) if job.cancel.is_cancelled() => return SystemOutcome::Cancelled,
@@ -175,5 +180,8 @@ fn dispatch(job: &Job) -> SystemOutcome {
     {
         return SystemOutcome::Cancelled;
     }
+    let _handoff_timing = fm_contracts::directory_timing::Span::new(
+        "shell_default_open_handoff", std::path::Path::new(""),
+    );
     native_in_apartment(0, &job.request, prepared, &job.cancel)
 }

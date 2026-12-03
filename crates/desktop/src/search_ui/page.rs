@@ -84,19 +84,22 @@ impl SearchPage {
     pub(crate) fn admission_error_value(&self)->Option<String>{self.admission_error.clone()}
     pub(crate) fn revoke_body(&mut self,cx:&mut Context<Self>){self.picker_generation=self.picker_generation.wrapping_add(1);if let Some(body)=self.body.take(){body.update(cx,|view,_|view.revoke());cx.notify();}}
     pub(crate) fn choose_names(&mut self, cx: &mut Context<Self>) {
-        if self.body.is_some() {
-            let term = self.visible_query(cx).read(cx).buffer.text.clone();
-            self.revoke_body(cx);
-            self.query.update(cx, |input, cx| {
-                input.buffer.text = term;
-                let end = input.buffer.text.len();
-                input.buffer.selection = end..end;
-                input.buffer.anchor = end;
-                input.buffer.marked = None;
-                cx.notify();
-            });
-            self.submit(cx);
+        let Some(view) = &self.body else { return; };
+        let draft = view.read(cx).query_input();
+        if draft.read(cx).buffer.marked.is_some() {
+            return;
         }
+        let term = draft.read(cx).buffer.text.clone();
+        self.revoke_body(cx);
+        self.query.update(cx, |input, cx| {
+            input.buffer.text = term;
+            let end = input.buffer.text.len();
+            input.buffer.selection = end..end;
+            input.buffer.anchor = end;
+            input.buffer.marked = None;
+            cx.notify();
+        });
+        self.submit(cx);
         self.request_query_focus(cx);
     }
 
@@ -104,10 +107,14 @@ impl SearchPage {
         mode: fm_settings::search_preferences::GlobalSearchMode,
         seed: Option<String>, cx: &mut Context<Self>) {
         if seed.is_none() && let Some(body) = &self.body {
-            body.update(cx, |view, cx| view.choose_mode(mode, cx));
+            body.update(cx, |view, cx| view.choose_mode(mode, visibility, cx));
             return;
         }
-        let term = seed.unwrap_or_else(|| self.visible_query(cx).read(cx).buffer.text.trim().to_owned());
+        let query = self.visible_query(cx);
+        if seed.is_none() && query.read(cx).buffer.marked.is_some() {
+            return;
+        }
+        let term = seed.unwrap_or_else(|| query.read(cx).buffer.text.trim().to_owned());
         let Some(host) = self.body_host.clone() else { return; };
         self.revoke_body(cx);
         let (weak, theme, session) = (cx.weak_entity(), self.theme.clone(), self.session);
@@ -238,7 +245,7 @@ impl SearchPage {
         PageCandidate::new(self.session, panel.persisted_draft(cx), accepted)
     }
     pub fn title(&self, cx: &App) -> String {
-        let query = super::layout::compact(&self.query.read(cx).buffer.text);
+        let query = super::layout::compact(&self.visible_query(cx).read(cx).buffer.text);
         if query.is_empty() {
             fm_settings::localization::tr("搜索").into()
         } else {
@@ -285,9 +292,8 @@ impl SearchPage {
         window: &mut Window,
         cx: &mut App,
     ) -> semantic::Semantic {
-        if let Some(content)=page.read(cx).body.clone() {
-            let notice=content.read(cx).query_notice(cx);
-            let layout=div().size_full().min_h_0().flex().flex_col().children(notice).child(results);
+        if page.read(cx).body.is_some() {
+            let layout=div().size_full().min_h_0().flex().flex_col().child(results);
             return semantic::element(layout,55000,1,
                 fm_platform_windows::accessibility::Role::Group,"正文搜索结果",None,None,frame);
         }

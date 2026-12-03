@@ -14,17 +14,10 @@ fn available(host:&Browser, _session:u64, cx:&App)->bool {
 }
 fn execute(host:&mut Browser,session:u64,ticket:RecycleTicket,confirmation:EmptyConfirmation,cx:&mut Context<Browser>) {
     if !available(host,session,cx){return;}
-    host.operations.update(cx,move|hub,cx| {
-        let blocked=hub.busy || hub.system_pending>0 || fm_platform_windows::native_drag::is_active();
-        match hub.recycle.empty(session,ticket,blocked,next(),confirmation) {
-            Ok(ticket)=>{
-                hub.busy=true;hub.progress=None;
-                hub.message=fm_settings::localization::tr("正在执行已确认的回收站清空请求").into();
-                record(serde_json::json!({"event":"recycle_empty_started","ticket":ticket,"explicit_confirmation":true}));
-                hub.runtime.wake_handle().notify();
-            }
-            Err(error)=>hub.message=failure_text(&error),
-        }
-        cx.notify();
+    host.operations.update(cx, move |hub, cx| {
+        hub.begin_recorded_recycle(FileCommand::EmptyRecycleBin,
+            |recycle, operation| recycle.empty(session, ticket, false, operation, confirmation),
+            cx,
+        );
     });
 }

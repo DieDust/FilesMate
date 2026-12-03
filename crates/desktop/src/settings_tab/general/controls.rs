@@ -2,6 +2,7 @@ use super::super::appearance::{SettingsActionState, SettingsUi};
 use super::super::design::Design;
 use crate::{Browser, ui_catalog::Glyph, ui_style};
 use fm_platform_windows::accessibility::Role;
+use fm_settings::localization::tr;
 use fm_settings::workspace_policy::{AfterClose, OpenTarget, WorkspaceCommand, RECENT_CLOSED_MAX};
 use gpui::{prelude::*, *};
 
@@ -42,11 +43,23 @@ impl Browser {
             close.into_iter().map(|(id, v, label)| (id, label.to_owned(), policy.after_close == v, Choice::Close(v))).collect(), page.clone(), cx);
         let limit = self.general_picker(2, 53408, fm_settings::localization::tr("最近关闭记录"), &fm_settings::localization::format("{} 项", &[("0", format!("{}", policy.recent_closed_limit))]),
             (0..=RECENT_CLOSED_MAX).map(|value| (53580 + value as u64, fm_settings::localization::format("{value} 项", &[("value", format!("{}", value))]), value == policy.recent_closed_limit, Choice::Limit(value))).collect(), page, cx);
+        let title = tr("高级标签页");
+        let enabled = self.preferences.read(cx).prefs.workspace.advanced_tabs;
+        let toggle = self.settings_toggle(53414, title, enabled, |host, cx| {
+            let enabled = host.preferences.read(cx).prefs.workspace.advanced_tabs;
+            host.settings_workspace_command(WorkspaceCommand::SetAdvancedTabs(!enabled), cx);
+        }, cx);
+        let advanced = self.general_row(title,
+            tr("固定标签页、手动清理闲置标签页，并为各分栏使用独立标签页。"),
+            width, d.toggle_width, toggle, cx).id("settings-advanced-tabs");
+        let advanced = self.settings_search_reveal("settings-advanced-tabs", advanced, cx);
         div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
             .child(self.general_row(fm_settings::localization::tr("打开文件夹的位置"), "", width, action_width, picker, cx))
             .child(self.general_line(cx))
             .child(self.general_row(fm_settings::localization::tr("关闭标签页后"), "", width, action_width, after, cx))
             .child(self.general_line(cx))
             .child(self.general_row(fm_settings::localization::tr("最近关闭记录"), &fm_settings::localization::format("最多 {RECENT_CLOSED_MAX} 项；设为 0 清空最近关闭记录。", &[("RECENT_CLOSED_MAX", format!("{}", RECENT_CLOSED_MAX))]), width, action_width, limit, cx))
+            .child(self.general_line(cx))
+            .child(advanced)
     }
 }

@@ -81,6 +81,7 @@ pub struct HistoryPanel {
     hidden_records: std::collections::BTreeMap<selection::Pick, Vec<u8>>,
     pending_hide: Option<(selection::Key,u64)>,
     receipt_selection:selection::Selection,
+    pending_reveal: Option<(selection::Key, ScrollAnchor)>,
     picked_records: std::collections::BTreeMap<selection::Pick, Vec<u8>>,
     groups:[bool;3],
     scroll_focus:FocusHandle,
@@ -118,6 +119,7 @@ impl HistoryPanel {
             hidden_records: Default::default(),
             pending_hide: None,
             receipt_selection:Default::default(),
+            pending_reveal: None,
             picked_records: Default::default(),
             groups:[true;3],
             scroll_focus:cx.focus_handle(),
@@ -141,7 +143,11 @@ impl HistoryPanel {
             self.scroll_grab.set(None);
             self.time_generation=self.time_generation.wrapping_add(1);
             if reset_scroll{self.scroll.set_offset(point(px(0.),px(0.)));}
-            if !expanded { self.recovery_tools = false; self.picked_records.clear(); }
+            if !expanded {
+                self.recovery_tools = false;
+                self.picked_records.clear();
+                self.pending_reveal = None;
+            }
             if expanded{self.refresh_popup_time(self.time_generation,cx);}
             cx.notify();
         }
@@ -461,6 +467,8 @@ fn command_label(command: &FileCommand) -> &'static str {
         FileCommand::Create { .. } => fm_settings::localization::tr("新建文件"),
         FileCommand::CreateFromTemplate { format, .. } => fm_settings::localization::tr(format.label()),
         FileCommand::Recycle => fm_settings::localization::tr("移到回收站"),
+        FileCommand::RestoreRecycleBin => fm_settings::localization::tr("恢复所选"),
+        FileCommand::EmptyRecycleBin => fm_settings::localization::tr("清空回收站"),
         FileCommand::Undo => fm_settings::localization::tr("撤销"),
         FileCommand::Redo => fm_settings::localization::tr("重做"),
     }
@@ -561,9 +569,28 @@ impl HistoryPanel {
     }
 }
 impl Render for HistoryPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
-        if self.compact {return self.render_compact(&t,cx);}
+        if self.compact {
+            let contents = self.render_compact(&t, cx);
+            if let Some((key, anchor)) = self.pending_reveal.take()
+                && self.popup_open && self.receipt_selection.key == Some(key)
+            {
+                anchor.scroll_to(window, cx);
+                let panel = cx.weak_entity();
+                let focus = self.focus.clone();
+                let revision = self.receipt_selection.revision;
+                window.on_next_frame(move |window, cx| {
+                    if panel.upgrade().is_some_and(|panel| {
+                        let panel = panel.read(cx);
+                        panel.popup_open && panel.receipt_selection.page_allowed(key, revision)
+                    }) {
+                        window.focus(&focus);
+                    }
+                });
+            }
+            return contents;
+        }
         let mut face = font(t.font.clone());
         face.fallbacks = Some(FontFallbacks::from_fonts(t.fallbacks.clone()));
         face.weight = FontWeight(t.font_weight as f32);

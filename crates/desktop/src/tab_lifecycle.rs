@@ -18,6 +18,7 @@ impl Browser {
             return;
         };
         saved.sleeping = false;
+        saved.pinned = false;
         let mut closed = ClosedTab {
             saved,
             back: self.tabs[index].back.clone(),

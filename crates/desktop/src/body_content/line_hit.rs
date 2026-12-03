@@ -1,5 +1,5 @@
 //! The worker receives the entire already-indexed document; the UI gets one bounded line.
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 #[derive(Debug, Clone)]
 pub(crate) struct Excerpt {
     pub text: String,
@@ -17,7 +17,10 @@ fn safe(c:char)->char {
 pub(super) fn summarize(text:&str, term:&str)->Option<LineHit> {
     if term.is_empty() || term.chars().any(|c|safe(c)!=c){return None}
     // ASCII folding is length-preserving, matching the Body64 literal filter exactly.
-    let lower=text.to_ascii_lowercase();let needle=term.to_ascii_lowercase();
+    let fold = term.bytes().any(|byte| byte.is_ascii_alphabetic());
+    let lower = if fold { Cow::Owned(text.to_ascii_lowercase()) } else { Cow::Borrowed(text) };
+    let needle = term.to_ascii_lowercase();
+    if !lower.contains(&needle) { return None; }
     let mut result:Option<LineHit>=None;let mut offset=0;
     // A CRLF pair contributes an empty segment; never a second matching line.
     for segment in text.split_inclusive(['\r','\n']) {
@@ -38,7 +41,8 @@ pub(super) fn summarize(text:&str, term:&str)->Option<LineHit> {
         for (i,c) in raw.char_indices(){offsets.push((i,excerpt.len()));excerpt.push(safe(c));}
         offsets.push((raw.len(),excerpt.len()));
         let shown=|i:usize|offsets[offsets.binary_search_by_key(&i,|p|p.0).expect("UTF-8 match boundary")].1;
-        let marks=raw.to_ascii_lowercase().match_indices(&needle)
+        let matched = if fold { Cow::Owned(raw.to_ascii_lowercase()) } else { Cow::Borrowed(raw) };
+        let marks=matched.match_indices(&needle)
             .map(|(i,s)|shown(i)..shown(i+s.len())).collect();
         if right<line.len(){excerpt.push('…')}
         if let Some(previous)=&mut result {

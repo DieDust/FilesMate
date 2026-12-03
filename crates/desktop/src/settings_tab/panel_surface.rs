@@ -8,7 +8,7 @@ pub(crate) fn surface(theme: &ThemeSnapshot) -> Div {
     div()
         .rounded(px(ui_style::Metrics::new(theme).card_radius.min(12.)))
         .border_1()
-        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.57)))
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.42)))
         .bg(ui_style::surface(theme, theme.panel))
 }
 
@@ -32,13 +32,17 @@ pub(crate) fn group(
         .text_color(rgb(theme.text))
         .flex()
         .flex_col()
-        .gap(px(design.card_gap * 0.75))
+        .gap(px(design.card_gap))
         .p(px(geometry.padding))
         .when(!title.is_empty(), |surface| surface.child(
             div().w(px(geometry.content)).max_w_full().min_w_0().flex_none()
                 .flex().items_center().gap(px(design.card_gap * 0.75))
                 .children(icon.map(|icon| {
-                    div().flex_none().child(ui_style::glyph(icon, design.field, theme.accent))
+                    div().size(px(design.control_height - 6.)).flex_none().flex()
+                        .items_center().justify_center()
+                        .rounded(px(ui_style::CornerRadii::new(theme).row))
+                        .bg(ui_style::surface(theme, ui_style::blend(theme.selected, theme.panel, 0.56)))
+                        .child(ui_style::glyph(icon, design.field, theme.accent))
                 }))
                 .child(
                     div().flex_1().min_w_0()

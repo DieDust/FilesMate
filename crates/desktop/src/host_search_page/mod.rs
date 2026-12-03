@@ -134,9 +134,12 @@ impl Browser {
         }
     }
     pub(super) fn after_page_activation(&mut self, cx: &mut Context<Self>) {
+        self.after_page_activation_with_focus(true, cx);
+    }
+    pub(super) fn after_page_activation_with_focus(&mut self, focus_page: bool, cx: &mut Context<Self>) {
         // Activation cannot reopen a file-history popup from the source page.
         if self.tabs[self.active].kind == TabKind::Search { self.suspend_operation_details(cx); }
-        self.resume_search_editor_host(true, cx);
+        self.resume_search_editor_host(focus_page, cx);
     }
     /// A source panel may resume its remaining page without stealing the destination's focus.
     pub(crate) fn resume_search_editor_host(&mut self, focus: bool, cx: &mut Context<Self>) {
@@ -170,6 +173,7 @@ impl Browser {
         search_ui::body_ui::IndexedVisibility {
             hidden: preferences.search.hidden.iter().copied().collect(),
             show_hidden: preferences.view.show_hidden,
+            directory: self.tabs[self.active].options.index_directory.clone(),
         }
     }
     pub(super) fn open_global_search_page(&mut self, cx: &mut Context<Self>) {
@@ -340,6 +344,16 @@ impl Browser {
     pub(crate) fn clear_search_index_directory(&mut self, cx: &mut Context<Self>) {
         let index = self.active;
         if self.tabs[index].options.index_directory.take().is_none() { return; }
+        if let Some(binding) = &self.tabs[index].search_page {
+            let editor = binding.editor.clone();
+            let body = editor.read(cx).body_view();
+            if let Some(view) = body.filter(|view| view.read(cx).is_indexed()) {
+                let mode = view.read(cx).mode();
+                let visibility = self.indexed_body_visibility(cx);
+                editor.update(cx, |page, cx| page.choose_indexed_body(visibility, mode, None, cx));
+                return;
+            }
+        }
         if let Some(search) = self.tabs[index].search_draft.clone() { self.submit_search_page_at(index, search, cx); }
     }
     pub(super) fn search_page_event(&mut self, event: SearchPageEvent, cx: &mut Context<Self>) {

@@ -14,10 +14,20 @@ pub(super) use drop_zone::NativeSplit as SplitDestination;
 pub(crate) use drop_zone::{NativeSplit, can_split_drag, drop_native_tab, native_preview, native_split};
 #[path = "pane_title.rs"]
 mod title;
+#[path = "folder_tabs.rs"]
+mod folder_tabs;
+pub(crate) use folder_tabs::{Target as FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_verified_folder_tab};
+
+pub(crate) fn folder_strip_has_focus(s: &Browser, w: &Window, cx: &App) -> bool {
+    folder_tabs::strip_has_focus(s, w, cx)
+}
 pub(crate) use title::{PaneDrop, PaneTitleDrag, drop_in_native_target, drop_onto_tabs, group_labels, segment_handle};
 
 pub(crate) struct State {
     pub model: super::pane_state::State<Entity<Browser>>,
+    folder_tabs: folder_tabs::Shared,
+    folder_tabs_visible: Cell<bool>,
+    folder_strip: folder_tabs::Strip,
     pub(super) comparison: super::comparison::Shared,
     pub restore: Option<fm_settings::SavedPanes>,
     pub saved: Option<fm_settings::SavedPanes>,
@@ -48,6 +58,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             model: Default::default(),
+            folder_tabs: Default::default(),
+            folder_tabs_visible: Cell::new(false),
+            folder_strip: Default::default(),
             comparison: Default::default(),
             restore: None,
             saved: None,
@@ -86,10 +99,20 @@ impl State {
     }
 
     fn remove_peer(&mut self, slot: usize, geometry: super::pane_geometry::State) {
+        self.folder_tabs.borrow_mut().physical_slots[slot..].rotate_left(1);
+        self.model.peers.remove(slot - 1);
+        self.install_close_geometry(geometry);
+    }
+
+    fn park_peer(&mut self, slot: usize, promoted: bool, geometry: super::pane_geometry::State) {
+        self.model.park_peer(slot, promoted, &mut self.folder_tabs.borrow_mut().physical_slots);
+        self.install_close_geometry(geometry);
+    }
+
+    fn install_close_geometry(&mut self, geometry: super::pane_geometry::State) {
         let previous = self.committed_geometry();
         self.layout_ratios.insert(previous.layout, previous.ratios);
         self.model.geometry = geometry;
-        self.model.peers.remove(slot - 1);
         self.resize_grab.set(None);
         self.resize_start = None;
         self.drop_preview.borrow_mut().take();
@@ -101,6 +124,8 @@ impl State {
 #[derive(Clone)]
 pub(crate) struct Embedded {
     pub(super) pane_index: usize,
+    folder_tabs: folder_tabs::Shared,
+    folder_strip: folder_tabs::Strip,
     pub(super) owner: Rc<RefCell<Option<(WeakEntity<Browser>, u64)>>>,
     pub(super) comparison: super::comparison::Shared,
     visible: Rc<Cell<bool>>,
@@ -114,6 +139,7 @@ pub(crate) struct Embedded {
     shared_order: Rc<Cell<[usize; 4]>>,
     composer: Rc<RefCell<Option<Compose>>>,
     session_memory: bool,
+    parked_seed: Option<u64>,
 }
 impl Embedded {
     pub(crate) fn is_presented(&self)->bool {self.visible.get()}
@@ -359,15 +385,44 @@ fn close_pane(
         0
     };
     let Some(plan) = tab.panes.committed_geometry().close_plan(slot) else { return };
+    if slot == 0 && s.top_tab_is_pinned(owner_session, cx) {
+        s.operation_error(fm_settings::localization::tr("请先取消固定此标签页").into(), cx);
+        return;
+    }
+    let advanced = s.preferences.read(cx).prefs.workspace.advanced_tabs;
     if let Some(promoted) = plan.promoted {
         let Some(peer) = model.peers.get(promoted - 1).cloned() else { return };
+        folder_tabs::sync(s, index, cx);
         let target = peer.entity_id();
         let owner = cx.weak_entity();
         // The directory and search actors must be rebound with the outer host's
         // context. Enter the surviving peer first, then the owner, as in a merge.
-        cx.defer(move |cx| peer.update(cx, |peer, cx| {
-            let _ = owner.update(cx, |s, cx| promote_after_close(s, peer, target, owner_session, cx));
-        }));
+        cx.defer(move |cx| {
+            let following = peer.update(cx, |peer, cx| {
+                let close = owner.update(cx, |s, cx| promote_after_close(s, peer, target, owner_session, cx)).ok()??;
+                if close.retained {
+                    seed_parked_primary(peer, close.folder, cx);
+                }
+                Some((close.tag_scope, close.lease_start))
+            });
+            let Some((tag_scope, lease_start)) = following else { return };
+            // prepare() updates every retained child. Leave the peer's update
+            // before rebinding the reused host to its new owner and position.
+            let _ = owner.update(cx, |s, cx| {
+                s.commit_tab_close(owner_session, cx);
+                s.resume_tab(s.active, cx);
+                s.update_path(cx);
+                s.after_page_activation(cx);
+                if let Some(scope) = tag_scope {
+                    s.open_tag_pane(scope, cx);
+                }
+                finish_pane_close(s, owner_session, 0, true, cx);
+                let revision = s.preferences.read(cx).revision;
+                for (_, published) in &mut s.session_leases[lease_start..] {
+                    *published = Some(revision);
+                }
+            });
+        });
         return;
     }
     let peer = model.peers[slot - 1].clone();
@@ -376,23 +431,36 @@ fn close_pane(
         pane_close_busy(s, cx);
         return;
     }
+    folder_tabs::sync(s, index, cx);
     peer.update(cx, |peer, cx| {
         if let Some(binding) = embedded(peer) {
             binding.visible.set(false);
             binding.is_active.set(false);
         }
         close_pane_transients(peer, cx);
+        peer.release_hidden_view_thumbnails(cx);
         for tab in &mut peer.tabs {
             super::shared_inspector::suspend(tab, cx);
         }
     });
     super::pane_controls::cancel_resize(s, cx);
-    s.tabs[index].panes.remove_peer(slot, plan.geometry);
+    if advanced {
+        s.tabs[index].panes.park_peer(slot, false, plan.geometry);
+    } else {
+        s.tabs[index].panes.remove_peer(slot, plan.geometry);
+    }
     finish_pane_close(s, owner_session, slot, restore_focus, cx);
 }
 
 fn pane_close_busy(s: &mut Browser, cx: &mut Context<Browser>) {
     s.operation_error(fm_settings::localization::tr("请完成分栏中的编辑或等待操作结束后关闭").into(), cx);
+}
+
+struct PrimaryClose {
+    retained: bool,
+    folder: Option<fm_settings::SavedTab>,
+    tag_scope: Option<fm_application::tag_metadata::Scope>,
+    lease_start: usize,
 }
 
 fn promote_after_close(
@@ -401,27 +469,42 @@ fn promote_after_close(
     peer_id: EntityId,
     owner_session: u64,
     cx: &mut Context<Browser>,
-) {
+) -> Option<PrimaryClose> {
     let index = s.active;
     let tab = &s.tabs[index];
-    if tab.session.id != owner_session || s.approved_chrome.batch_closing_tabs {
-        return;
+    if tab.session.id != owner_session || s.session_closing.is_some()
+        || s.approved_chrome.batch_closing_tabs || s.top_tab_is_pinned(owner_session, cx)
+    {
+        return None;
     }
-    let Some(plan) = tab.panes.committed_geometry().close_plan(0) else { return };
-    let Some(promoted) = plan.promoted else { return };
+    let plan = tab.panes.committed_geometry().close_plan(0)?;
+    let promoted = plan.promoted?;
     let model = &tab.panes.model;
     if model.peers.get(promoted - 1).is_none_or(|pane| pane.entity_id() != peer_id) {
-        return;
+        return None;
     }
     if !super::transfer::locally_idle(s) || !super::transfer::locally_idle(peer)
         || tab.pending_tab_admission.is_some()
     {
         pane_close_busy(s, cx);
-        return;
+        return None;
     }
+    let retained = s.preferences.read(cx).prefs.workspace.advanced_tabs;
+    let folder = retained.then(|| {
+        folder_tabs::returning(s, index, 0, cx).or_else(|| s.saved_folder_tab(index))
+    }).flatten();
     let surviving_peers = model.peers.iter().enumerate()
         .filter(|(i, _)| *i + 1 != promoted).map(|(_, pane)| pane);
-    let saved = saved_layout(&plan.geometry, surviving_peers, cx);
+    let mut saved = saved_layout(&plan.geometry, surviving_peers, cx);
+    if retained && let Some(saved) = saved.as_mut() {
+        let mut folder_tabs = tab.panes.folder_tabs.borrow().clone();
+        super::pane_state::park_slot_order(
+            &mut folder_tabs.physical_slots, promoted, model.geometry.layout.count(), true,
+        );
+        if !folder_tabs.is_empty() {
+            saved.folder_tabs = Some(folder_tabs);
+        }
+    }
     let tag_scope = peer.tag_result_scope();
     let lease_start = s.session_leases.len();
     let merge = super::transfer::PaneMerge {
@@ -429,28 +512,42 @@ fn promote_after_close(
     };
     if let Err(error) = super::transfer::merge_tabs(peer, s, Some(merge), cx) {
         s.operation_error(error, cx);
-        return;
+        return None;
     }
     super::pane_controls::cancel_resize(s, cx);
     let mut panes = std::mem::take(&mut s.tabs[index].panes);
-    panes.remove_peer(promoted, plan.geometry);
+    if retained {
+        panes.park_peer(promoted, true, plan.geometry);
+    } else {
+        panes.folder_tabs.borrow_mut().physical_slots.swap(0, promoted);
+        panes.remove_peer(promoted, plan.geometry);
+    }
     panes.restore = None;
     panes.saved = None;
     panes.columns = Default::default();
     s.tabs[s.active].panes = panes;
     s.tabs[index].retire_initial_navigation();
-    s.commit_tab_close(owner_session, cx);
-    s.resume_tab(s.active, cx);
-    s.update_path(cx);
-    s.after_page_activation(cx);
-    if let Some(scope) = tag_scope {
-        s.open_tag_pane(scope, cx);
+    Some(PrimaryClose { retained, folder, tag_scope, lease_start })
+}
+
+fn seed_parked_primary(peer: &mut Browser, folder: Option<fm_settings::SavedTab>, cx: &mut Context<Browser>) {
+    let (kind, path) = folder.as_ref().map_or((TabKind::Home, PathBuf::new()), |folder| {
+        (TabKind::Directory, folder.directory.path.clone())
+    });
+    peer.active = peer.insert_tab_saved_record(path, kind, folder.as_ref(), true, cx);
+    let active = &mut peer.tabs[peer.active];
+    if let Some(folder) = folder {
+        active.sleeping = folder.directory.id.is_some();
     }
-    finish_pane_close(s, owner_session, 0, true, cx);
-    let revision = s.preferences.read(cx).revision;
-    for (_, published) in &mut s.session_leases[lease_start..] {
-        *published = Some(revision);
+    if let Some(binding) = peer.workspace.as_mut().and_then(|b| b.embedded.as_mut()) {
+        binding.visible.set(false);
+        binding.is_active.set(false);
+        binding.parked_seed = Some(active.session.id);
     }
+    peer.close_tag_page(cx);
+    close_pane_transients(peer, cx);
+    peer.release_hidden_view_thumbnails(cx);
+    peer.update_path(cx);
 }
 
 fn finish_pane_close(s: &mut Browser, session: u64, slot: usize, restore_focus: bool, cx: &mut Context<Browser>) {
@@ -584,6 +681,8 @@ fn make_peer(s: &Browser, index: usize, path: PathBuf, bound: Option<LocatedFile
         super::model::PanelId(next()),
         Embedded {
             pane_index: 0,
+            folder_tabs: s.tabs[index].panes.folder_tabs.clone(),
+            folder_strip: Default::default(),
             owner: s.tabs[index].panes.owner.clone(),
             comparison: s.tabs[index].panes.comparison.clone(),
             visible: Default::default(),
@@ -597,6 +696,7 @@ fn make_peer(s: &Browser, index: usize, path: PathBuf, bound: Option<LocatedFile
             shared_order: s.tabs[index].panes.shared_order.clone(),
             composer: Default::default(),
             session_memory: s.workspace.is_none() && s.tabs[index].kind == TabKind::Directory,
+            parked_seed: None,
         },
         capacity,
     );
@@ -684,20 +784,50 @@ fn apply_layout(s: &mut Browser, index: usize, layout: Layout,
     let home = incoming.is_none() && s.tabs[index].kind == TabKind::Home;
     let mut prepared = Vec::new();
     for _ in 0..missing {
-        let peer = match make_peer(s, index, path.clone(), bound.clone(), home, cx) {
+        let physical = s.tabs[index].panes.model.peers.len() + prepared.len() + 1;
+        let returning = incoming.is_none().then(|| folder_tabs::returning(s, index, physical, cx)).flatten();
+        let (initial_path, initial_bound, initial_home) = if returning.is_some() {
+            (PathBuf::new(), None, false)
+        } else {
+            (path.clone(), bound.clone(), home)
+        };
+        let peer = match make_peer(s, index, initial_path, initial_bound, initial_home, cx) {
             Ok(peer) => peer,
             Err(error) => { s.operation_error(error, cx); return false; }
         };
+        if let Some(saved) = returning {
+            peer.update(cx, |peer, cx| restore_initial_folder(peer, &saved, cx));
+        }
         if let Some(content) = incoming.filter(|_| folder.is_none())
             && !peer.update(cx, |peer, cx| open_initial_content(peer, content, cx)) { return false; }
+        if folder.is_some() {
+            folder_tabs::remember_opened(s, index, physical, peer.read(cx), cx);
+        }
         prepared.push(peer);
     }
     if let Some(content) = incoming.filter(|_| missing == 0) {
         let peer = s.tabs[index].panes.model.peers[layout.count() - 2].clone();
         if !peer.update(cx, |peer, cx| open_content(peer, content, cx)) { return false; }
+        if folder.is_some() {
+            folder_tabs::remember_opened(s, index, layout.count() - 1, peer.read(cx), cx);
+        }
     }
     commit_layout(s, index, layout, prepared, drop.map(|(plan, _)| plan), cx);
     true
+}
+
+fn restore_initial_folder(peer: &mut Browser, saved: &fm_settings::SavedTab, cx: &mut Context<Browser>) {
+    // An empty-path Browser is constructed with a Home placeholder. Restore
+    // a Directory tab with its navigation history before issuing the first read.
+    debug_assert!(peer.tabs.len() == 1 && peer.tabs[0].kind == TabKind::Home);
+    peer.tabs.clear();
+    let index = peer.insert_tab_saved_record(saved.directory.path.clone(), TabKind::Directory, Some(saved), true, cx);
+    peer.active = index;
+    peer.start_inserted_tab_io(index, Some(saved), cx);
+    if saved.directory.id.is_some() {
+        peer.resume_tab(index, cx);
+    }
+    peer.update_path(cx);
 }
 
 fn commit_layout(s: &mut Browser, index: usize, layout: Layout, prepared: Vec<Entity<Browser>>,
@@ -705,6 +835,7 @@ fn commit_layout(s: &mut Browser, index: usize, layout: Layout, prepared: Vec<En
 {
     let session = s.tabs[index].session.id;
     if s.tabs[index].panes.model.geometry.layout!=layout {super::pane_controls::cancel_resize(s,cx);}
+    let advanced = s.preferences.read(cx).prefs.workspace.advanced_tabs;
     let panes=&mut s.tabs[index].panes;
     let current=panes.model.geometry.layout;
     if current!=layout && !panes.restoring {
@@ -715,6 +846,9 @@ fn commit_layout(s: &mut Browser, index: usize, layout: Layout, prepared: Vec<En
     }
     let committed = panes.model.commit(layout, prepared);
     debug_assert!(committed.is_ok(), "pane count changed after preparation");
+    if advanced && drop.is_none() && !panes.restoring && layout.count() > current.count() {
+        panes.model.order_by_folder_slot(&panes.folder_tabs.borrow().physical_slots);
+    }
     if let Some(plan) = drop {
         panes.model.geometry = plan.geometry;
         let visible_peers: Vec<_> = panes.model.visible().cloned().collect();
@@ -740,6 +874,7 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
     if embedded(s).is_none() && s.tabs[s.active].pending_tab_admission.is_none() {
         if let Some(saved)=s.tabs[s.active].panes.restore.take() {
             let index=s.active;
+            *s.tabs[index].panes.folder_tabs.borrow_mut() = saved.folder_tabs.clone().unwrap_or_default();
             let layout=match saved.layout {
                 fm_settings::SavedPaneLayout::Single=>Layout::Single,
                 fm_settings::SavedPaneLayout::LeftRight=>Layout::LeftRight,
@@ -768,7 +903,8 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
                         // navigation path so old tickets and cached rows are reset.
                         match kind {
                             fm_settings::SavedPeerKind::Directory => {
-                                peer.navigate_configured(peer.active,saved.directory.path.clone(),Some(saved),false,cx);
+                                let restored = folder_tabs::restore_history(peer, &saved, cx);
+                                folder_tabs::navigate(peer, peer.active, restored, cx);
                                 if let Some(tag) = tag {
                                     use fm_application::tag_metadata::Scope;
                                     let scope = match tag {
@@ -779,6 +915,7 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
                                 }
                             }
                             fm_settings::SavedPeerKind::RecycleBin => { open_initial_content(peer, &PaneContent::RecycleBin, cx); }
+                            fm_settings::SavedPeerKind::Home => { open_initial_content(peer, &PaneContent::Home, cx); }
                             fm_settings::SavedPeerKind::Search => { open_initial_content(peer, &PaneContent::Search(Box::new(saved)), cx); }
                         }
                     });
@@ -816,9 +953,13 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
             let active=visible && peer_index+1==tab.panes.model.active_index();
             let persistent = owner_persistent && tab.kind == TabKind::Directory;
             peer.update(cx, |peer, cx| {
+                let mut parked = None;
                 let deactivated=if let Some(binding)=peer.workspace.as_mut().and_then(|b|b.embedded.as_mut()) {
                     binding.pane_index=peer_index+1;
                     binding.session_memory=persistent;
+                    if visible {
+                        parked = binding.parked_seed.take();
+                    }
                     binding.is_active.replace(active) && !active
                 }else{false};
                 if deactivated || !visible {super::pane_controls::cancel_resize(peer,cx);}
@@ -839,7 +980,14 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
                     for tab in &mut peer.tabs {super::shared_inspector::suspend(tab,cx);}
                 }
                 if hidden || rehosted {
-                    peer.suspend_view_thumbnails(cx);
+                    peer.release_hidden_view_thumbnails(cx);
+                }
+                if parked == Some(peer.tabs[peer.active].session.id) {
+                    if peer.tabs[peer.active].kind == TabKind::Home {
+                        peer.refresh_home(cx);
+                    } else {
+                        peer.resume_tab(peer.active, cx);
+                    }
                 }
                 peer.sync_directory_presentation();
                 peer.quick_preview = s.quick_preview.clone();
@@ -852,9 +1000,19 @@ pub(crate) fn prepare(s: &mut Browser, cx: &mut Context<Browser>) {
     snapshot_panes(s, cx);
 }
 pub(crate) fn snapshot_panes(s: &mut Browser, cx: &App) {
-    for tab in &mut s.tabs {
+    for i in 0..s.tabs.len() {
+        let panes = &s.tabs[i].panes;
+        if panes.restoring || panes.restore.is_some() {
+            continue;
+        }
+        folder_tabs::sync(s, i, cx);
+        let tab = &mut s.tabs[i];
         let model = &tab.panes.model;
-        if let Some(saved) = saved_layout(&model.geometry, model.visible(), cx) {
+        if let Some(mut saved) = saved_layout(&model.geometry, model.visible(), cx) {
+            let tabs = tab.panes.folder_tabs.borrow();
+            if !tabs.is_empty() {
+                saved.folder_tabs = Some(tabs.clone());
+            }
             tab.panes.saved = Some(saved);
         }
     }
@@ -885,6 +1043,7 @@ fn saved_layout<'a>(
             let kind = match peer.tabs[peer.active].kind {
                 TabKind::Search => SavedPeerKind::Search,
                 TabKind::Recycle => SavedPeerKind::RecycleBin,
+                TabKind::Home if peer.preferences.read(cx).prefs.workspace.advanced_tabs => SavedPeerKind::Home,
                 _ => SavedPeerKind::Directory,
             };
             let saved = peer.saved_tab(peer.active).or_else(|| {
@@ -892,13 +1051,15 @@ fn saved_layout<'a>(
             });
             let point = match saved {
                 Some(saved) => saved.point(),
-                // Recycle has no filesystem directory to save with its view.
-                // Keep a valid restore context for older layouts that expect a point.
-                None if kind == SavedPeerKind::RecycleBin => fm_settings::NavigationPoint {
+                // Virtual panes need a filesystem context for the ordinary peer restore shape.
+                None if matches!(kind, SavedPeerKind::RecycleBin | SavedPeerKind::Home) => fm_settings::NavigationPoint {
                     directory: fm_contracts::SavedRoot { id: None, path: peer.root.clone() },
                     options: Default::default(), scope: fm_settings::SearchScope::Directory, depth: 1,
                     recursive: Some(false), sleeping: false, view: None,
-                    unavailable: Some(fm_settings::localization::tr("回收站").into()),
+                    unavailable: Some(fm_settings::localization::tr(match kind {
+                        SavedPeerKind::RecycleBin => "回收站",
+                        _ => "主页",
+                    }).into()),
                 },
                 None => return None,
             };
@@ -916,7 +1077,7 @@ fn saved_layout<'a>(
         if points.len()==layout.count()-1 {
             if peer_kinds.iter().all(|kind| *kind == fm_settings::SavedPeerKind::Directory) { peer_kinds.clear(); }
             Some(fm_settings::SavedPanes {layout,ratios:geometry.ratios,
-                active:geometry.active.min(layout.count()-1),peers:points,order:geometry.order,peer_kinds,peer_tags})
+                active:geometry.active.min(layout.count()-1),peers:points,order:geometry.order,peer_kinds,peer_tags,folder_tabs:None})
         } else {
             None
         }
@@ -1218,7 +1379,7 @@ pub(crate) fn mount(
             tabs: div().into_any_element(),
             navigation: s.render_main_navigation(width, &frame, w, cx),
             sidebar,
-            bookmarks: s.render_bookmark_bar(width,sidebar_width,cx),
+            bookmarks: s.render_bookmark_bar(width,sidebar_width,w,cx),
             // Tool pages must retain the same reachable layout/overflow controls.
             // They can also be retained in a pane from an older session snapshot.
             toolbar: s.render_toolbar(density != chrome_ui::Density::Full,
@@ -1308,7 +1469,7 @@ fn pane_close_button(s: &Browser, cx: &mut Context<Browser>) -> AnyElement {
         visual.into_any_element()
     }
 }
-fn panel(s: &Browser, content: AnyElement, cx: &mut Context<Browser>) -> AnyElement {
+fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>) -> AnyElement {
     let (slot, order) = embedded(s).map_or_else(
         || (0, s.tabs[s.active].panes.shared_order.get()),
         |b| (b.pane_index, b.shared_order.get()),
@@ -1335,6 +1496,8 @@ fn panel(s: &Browser, content: AnyElement, cx: &mut Context<Browser>) -> AnyElem
             TabKind::Search => ui_catalog::Glyph::Search.into(),
             _ => chrome_ui::Icon::File { name: "", directory: true },
         }};
+    let advanced = folder_tabs::controls(s, &label, w, cx);
+    let has_advanced = advanced.is_some();
     let hint_theme = t.clone();
     let title_body = div().id("pane-title-handle").h_full().flex_1().min_w_0()
         .flex().items_center().gap(px(t.gap * 0.75))
@@ -1363,7 +1526,7 @@ fn panel(s: &Browser, content: AnyElement, cx: &mut Context<Browser>) -> AnyElem
                 .id("pane-directory-title")
                 .h(px(metrics.control_height))
                 .flex_shrink_0()
-                .px(px(t.gap))
+                .px(px(if has_advanced { (t.gap * 0.55).max(3.) } else { t.gap }))
                 .flex()
                 .items_center()
                 .gap(px(t.gap * 0.75))
@@ -1372,10 +1535,11 @@ fn panel(s: &Browser, content: AnyElement, cx: &mut Context<Browser>) -> AnyElem
                 .text_size(px(t.font_size))
                 .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(rgb(if active { t.text } else { t.muted }))
-                .child(title::title_handle(s, title_body, label, t.clone(), cx))
-                .when(embedded(s).is_some() && s.tabs.len() > 1, |d| {
+                .when(!has_advanced, |d| d.child(title::title_handle(s, title_body, label, t.clone(), cx)))
+                .when(!has_advanced && embedded(s).is_some() && s.tabs.len() > 1, |d| {
                     d.child(s.render_tab_picker_trigger(cx))
                 })
+                .children(advanced)
                 .children(super::comparison::control(s, cx))
                 .when(layout(s, cx) != Layout::Single, |d| d.child(pane_close_button(s, cx)))
                 .tooltip(move |_, cx| {
@@ -1406,7 +1570,7 @@ fn assemble(
 ) -> AnyElement {
     if let Some(binding) = embedded(s) {
         let composer = binding.composer.borrow_mut().take();
-        let primary = panel(s, primary, cx);
+        let primary = panel(s, primary, w, cx);
         return if let Some(compose) = composer {
             compose(slots, primary)
         } else {
@@ -1453,7 +1617,7 @@ fn assemble(
         Some(landing)
     });
     s.tabs[s.active].panes.shared_order.set(order);
-    let primary = panel(s, primary, cx);
+    let primary = panel(s, primary, w, cx);
     let active = s.tabs[s.active].panes.model.active_index();
     let peers: Vec<_> = s.tabs[s.active].panes.model.visible().cloned().collect();
     let mut panels: Vec<Option<AnyElement>> = std::iter::repeat_with(|| None)
@@ -1820,10 +1984,10 @@ pub(crate) fn cancel(s: &mut Browser, cx: &mut Context<Browser>) {
 }
 
 /// History belongs to the shared outer window, including actions from an embedded pane.
-pub(crate) fn route_operation_details(s: &mut Browser, cx: &mut Context<Browser>) -> bool {
+pub(crate) fn route_operation_details(s: &mut Browser, operation: Option<u64>, cx: &mut Context<Browser>) -> bool {
     let Some(binding) = embedded(s) else {
-        // Closing keeps the existing popup's source and always remains reachable.
-        if s.show_history { return false; }
+        // The ordinary toggle can always close its own popup.
+        if s.show_history && operation.is_none() { return false; }
         let tab = &s.tabs[s.active];
         let active = tab.panes.model.active_index();
         if active == 0 { return false; }
@@ -1834,7 +1998,7 @@ pub(crate) fn route_operation_details(s: &mut Browser, cx: &mut Context<Browser>
         if !diagnostic_source_visible(source.read(cx), cx.entity_id(), tab.session.id) {
             return true;
         }
-        s.toggle_operation_details_from(Some(source.downgrade()), cx);
+        s.operation_details_from(operation, cx);
         return true;
     };
     let source=cx.entity().downgrade();let source_binding=s.history_diagnostic_context();
@@ -1850,12 +2014,37 @@ pub(crate) fn route_operation_details(s: &mut Browser, cx: &mut Context<Browser>
                         diagnostic_source_visible(source,cx.entity_id(),session)
                             &&source.history_diagnostic_context()==source_binding
                     }){
-                        s.toggle_operation_details_from(Some(source),cx);
+                        s.operation_details_from(operation, cx);
                     }
                 }
             });
         });
     }
+    true
+}
+
+/// A peer handles Escape before the outer History panel's Browser sees it.
+pub(crate) fn close_owner_operation_details(source: &Browser, cx: &mut Context<Browser>) -> bool {
+    let Some(binding) = embedded(source) else { return false; };
+    let Some((owner, session)) = binding.owner.borrow().clone() else { return false; };
+    let Some(owner) = owner.upgrade() else { return false; };
+    let host = owner.read(cx);
+    if !host.show_history || host.tabs[host.active].session.id != session
+        || !diagnostic_source_visible(source, owner.entity_id(), session)
+    {
+        return false;
+    }
+    let source = cx.weak_entity();
+    cx.defer(move |cx| {
+        owner.update(cx, |host, cx| {
+            if host.show_history && host.tabs[host.active].session.id == session
+                && source.upgrade().is_some_and(|source|
+                    diagnostic_source_visible(source.read(cx), cx.entity_id(), session))
+            {
+                host.close_operation_details(None, cx);
+            }
+        });
+    });
     true
 }
 

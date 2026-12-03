@@ -161,7 +161,7 @@ impl Browser {
                 .child(self.view_available_control(70221, tr("继续加载"), self.tags.ready(), |host, cx| {
                     if host.tags.ready() { host.tags.append = true; host.tags.search_needed = true; cx.notify(); }
                 }, cx)))).into_any_element();
-        let bookmarks = self.render_bookmark_bar(width, sidebar_width, cx);
+        let bookmarks = self.render_bookmark_bar(width, sidebar_width, w, cx);
         let shell = workspace_host::pane_shell(self, tabs, chrome::ShellSlots {
             tabs: div().into_any_element(), navigation, sidebar, bookmarks, toolbar,
             collection: None, content, preview: None, status,

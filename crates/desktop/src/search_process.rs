@@ -146,6 +146,23 @@ pub(super) fn stop(cx: &App) {
     }
 }
 
+type QueryReplyPort = fm_settings::single_instance::profile_channel::Request;
+
+fn query_lane(name: &str, capacity: usize) -> std::io::Result<std::sync::mpsc::SyncSender<(broker::Request, QueryReplyPort)>> {
+    let (send, receive) = std::sync::mpsc::sync_channel::<(broker::Request, QueryReplyPort)>(capacity);
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        while let Ok((query, request)) = receive.recv() {
+            if request.expired() || !request.process.alive() { continue; }
+            let result = broker::serve(query, request.cancel());
+            let reply = result.map(Reply::Query).unwrap_or_else(Reply::Error);
+            let body = serde_json::to_vec(&reply);
+            drop(reply);
+            if let Ok(body) = body { let _ = request.respond(body); }
+        }
+    })?;
+    Ok(send)
+}
+
 pub(super) fn bind(profile: &Plan, part: Part) -> std::io::Result<Option<Server>> {
     let role = match part {
         Part::Combined => return Ok(None),
@@ -154,21 +171,15 @@ pub(super) fn bind(profile: &Plan, part: Part) -> std::io::Result<Option<Server>
     };
     let channel = Channel::new(profile, role)?;
     if part != Part::Launcher { return channel.serve().map(Some); }
-    let (query, requests) = std::sync::mpsc::sync_channel::<(broker::Request, fm_settings::single_instance::profile_channel::Request)>(4);
-    std::thread::Builder::new().name("fm-search-role-queries".into()).spawn(move || {
-        while let Ok((query, request)) = requests.recv() {
-            if request.expired() || !request.process.alive() { continue; }
-            let result = broker::serve(query, request.cancel());
-            let reply = result.map(Reply::Query).unwrap_or_else(Reply::Error);
-            if let Ok(body) = serde_json::to_vec(&reply) { let _ = request.respond(body); }
-        }
-    })?;
+    let interactive = query_lane("fm-search-role-queries", 4)?;
+    let documents = query_lane("fm-search-role-documents", 2)?;
     channel.serve_with(Box::new(move |request| {
         let Ok(Command::Query(body)) = serde_json::from_slice(&request.body) else { return Err(request); };
         let admitted = ATTACHED_MANAGER.lock().ok().is_some_and(|manager| manager.as_ref()
             .is_some_and(|manager| manager.alive() && manager.pid() == request.process.pid()));
         if !admitted { return Err(request); }
-        match query.try_send((body, request)) {
+        let lane = if body.is_document_discovery() { &documents } else { &interactive };
+        match lane.try_send((body, request)) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full((_, request)) | std::sync::mpsc::TrySendError::Disconnected((_, request))) => {
                 if let Ok(body) = serde_json::to_vec(&Reply::Error("Search launcher is busy".into())) {
@@ -225,6 +236,8 @@ pub(super) fn install(profile: &Plan, request: &ProfileRequest, args: &[String],
         broker::install(Arc::new(move |request, cancel| {
             let operation = match &request.query {
                 broker::QueryRequest::Status => "status",
+                #[cfg(feature = "experimental-native-filename-index")]
+                broker::QueryRequest::DocumentStamp { .. } => "document-scope",
                 broker::QueryRequest::Verify { .. } => "verify",
                 broker::QueryRequest::Directory { .. } => "scope",
                 broker::QueryRequest::Search { .. } => "search",

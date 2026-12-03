@@ -198,7 +198,7 @@ fn reusable_pin_projection(current:bool,state:Option<&LoadState>,recursive:bool,
     #[test] fn pin_reuse_needs_a_current_finished_plain_projection(){
         use super::*; let plain=ViewOptions::default(); let allowed=|current,recursive,split:bool,o:&ViewOptions,state:&LoadState|
             reusable_pin_projection(current,Some(state),recursive,split,o,&plain);
-        let mut panes=fm_settings::SavedPanes{layout:fm_settings::SavedPaneLayout::Single,ratios:[0.5,0.5],active:0,peers:vec![],order:fm_settings::DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default()};
+        let mut panes=fm_settings::SavedPanes{layout:fm_settings::SavedPaneLayout::Single,ratios:[0.5,0.5],active:0,peers:vec![],order:fm_settings::DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:Default::default(),folder_tabs:None};
         assert!(!special_saved_panes(None)); assert!(!special_saved_panes(Some(&panes)));
         panes.layout=fm_settings::SavedPaneLayout::LeftRight;assert!(special_saved_panes(Some(&panes)));
         assert!(allowed(true,false,false,&plain,&LoadState::Complete));
@@ -243,6 +243,7 @@ impl Browser {
             crate::navigation_shortcuts::ParentTarget::Home => self.open_home_page(cx),
             crate::navigation_shortcuts::ParentTarget::Directory(parent) => {
                 let child=self.parent_return_selection(self.active,&parent,false);
+                if self.open_pinned_path(self.active, &parent, child.clone(), cx) { return; }
                 // Up is new navigation, but reuses this parent's own presentation.
                 let saved=self.tabs[self.active].back.iter().rev().find(|saved|
                     saved.directory.path==parent && saved.options.query.is_none()
@@ -266,6 +267,12 @@ impl Browser {
         if child.is_some() && index == self.active { self.restore_list_focus = true; }
         self.restore_returned_child(index,child.clone());
         self.tabs[index].sibling_reveal=self.tabs[index].directory_ticket.zip(child);
+    }
+    pub(crate) fn restore_admitted_input(&mut self, index: usize, input: fm_application::input_path::Target) {
+        if input.selected.is_none() { return; }
+        #[cfg(feature="experimental-compact-index")]
+        if self.experimental_attach_input(index, &input) { return; }
+        self.restore_input_child(index, input.selected);
     }
     pub(super) fn restore_returned_child(&mut self,index:usize,child:Option<LocatedFile>){
         let Some(child)=child else{return;};
@@ -498,6 +505,15 @@ impl Browser {
         self.install_view_reference(i, saved);
     }
     pub(super) fn saved_tab(&self, i: usize) -> Option<SavedTab> {
+        self.navigation_record(i, true)
+    }
+
+    pub(crate) fn saved_folder_tab(&self, i: usize) -> Option<SavedTab> {
+        (self.tabs.get(i)?.kind == TabKind::Directory)
+            .then(|| self.navigation_record(i, false)).flatten()
+    }
+
+    fn navigation_record(&self, i: usize, include_panes: bool) -> Option<SavedTab> {
         let t = &self.tabs[i];
         if t.pending_tab_admission.is_some(){return None;}
         if !matches!(t.kind,TabKind::Directory|TabKind::Search) {
@@ -505,7 +521,8 @@ impl Browser {
         }
         Some(SavedTab {
             page_kind: if t.kind==TabKind::Search {fm_settings::SavedPageKind::Search}else{fm_settings::SavedPageKind::Directory},
-            panes: if t.kind == TabKind::Search { None } else { t.panes.saved.clone() },
+            pinned: t.top_pinned,
+            panes: (include_panes && t.kind == TabKind::Directory).then(|| t.panes.saved.clone()).flatten(),
             directory: fm_contracts::SavedRoot {
                 id: t.root_file.as_ref().map(|f| f.id).or(t.navigation_expected),
                 path: t.session.directory.clone(),
@@ -1171,6 +1188,10 @@ impl Browser {
     }
 
     pub(crate) fn navigate_input_target(&mut self,index:usize,target:fm_application::input_path::Target,cx:&mut Context<Self>){
+        if let Some(destination) = self.pinned_open_destination(index, &target.directory.path, cx) {
+            self.open_from_pinned_tab(index, destination, target, cx);
+            return;
+        }
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx)&&self.experimental_attach_input(index,&target){return;}
         let tab = &self.tabs[index];
@@ -1181,6 +1202,8 @@ impl Browser {
             && tab.options.query.is_none() && tab.options.search.is_none() && tab.options.filter.is_empty()
         {
             self.restore_input_child(index, target.selected);
+            // There is no directory-open event to drive a same-folder reveal.
+            self.poll_sibling_restore(cx);
             cx.notify();
             return;
         }

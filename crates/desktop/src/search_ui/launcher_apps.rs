@@ -82,15 +82,11 @@ pub(super) fn revalidate_open(candidate: &Candidate, cancel: &Cancel) -> Result<
     if !activatable_shortcut(candidate) || cancel.is_cancelled() {
         return Err("无法验证此应用快捷方式".into());
     }
-    // The background executor may reuse an MTA thread. ShellLink inspection
-    // needs a fresh STA, just like the catalog's discovery thread.
-    let observed = std::thread::scope(|scope| {
-        std::thread::Builder::new().name("filesmate-launcher-shortcut".into())
-            .spawn_scoped(scope, || program_catalog::recheck_start_menu_entry(
-                &candidate.entry.file.path, candidate.source, cancel))
-            .map_err(|error| error.to_string())?.join()
-            .map_err(|_| "Application shortcut verification stopped".to_owned())?
-    });
+    // The system-command worker starts with no COM apartment. The catalog
+    // opens the STA needed for ShellLink inspection on this same worker.
+    let observed = program_catalog::recheck_start_menu_entry(
+        &candidate.entry.file.path, candidate.source, cancel,
+    );
     if cancel.is_cancelled() || !observed.is_ok_and(|observed| exact_shortcut_version(candidate, &observed)) {
         return Err("应用快捷方式已变化或无法重新验证，请刷新搜索结果后重试".into());
     }
@@ -121,6 +117,35 @@ impl AppRow {
         entry.id == file.id && fm_contracts::path_key(&entry.path) == fm_contracts::path_key(&file.path)
     }
 
+    pub fn represents_squirrel_file(&self, file: &LocatedFile) -> bool {
+        if !activatable_shortcut(&self.candidate) { return false; }
+        let Some(launch) = &self.candidate.launch else { return false; };
+        if launch.target != file.id && launch.target_path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Update.exe")) {
+            let mut args = launch.arguments.split_whitespace();
+            let Some(flag) = args.next() else { return false; };
+            let Some(exe) = args.next() else { return false; };
+            let exe = exe.strip_prefix('"').and_then(|name| name.strip_suffix('"')).unwrap_or(exe);
+            if !matches!(flag, "--processStart" | "--process-start")
+                || !exe.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+                || !exe.to_ascii_lowercase().ends_with(".exe")
+                || !file.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(exe))
+            {
+                return false;
+            }
+            let Some(root) = launch.target_path.parent() else { return false; };
+            let fm_platform_windows::program_catalog::WorkingDirectory::Verified { path, .. } =
+                &launch.working_directory else { return false; };
+            let rooted_version = path.parent().is_some_and(|parent| fm_contracts::path_key(parent) == fm_contracts::path_key(root))
+                && path.file_name().and_then(|name| name.to_str()).is_some_and(squirrel_version);
+            if !rooted_version { return false; }
+            return file.path.parent().is_some_and(|parent| {
+                fm_contracts::path_key(parent) == fm_contracts::path_key(root)
+                    || fm_contracts::path_key(parent) == fm_contracts::path_key(path)
+            });
+        }
+        false
+    }
+
     pub fn precedes_file(&self, name_tier: u8) -> bool {
         match self.relevance {
             AppMatch::Exact => true,
@@ -130,6 +155,11 @@ impl AppRow {
         }
     }
 }
+fn squirrel_version(name: &str) -> bool {
+    name.strip_prefix("app-").is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit())
+        && version.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+')))
+}
+
 #[derive(Debug)]
 pub(super) struct AppSection {
     pub binding: AppBinding,
@@ -396,6 +426,26 @@ mod tests {
                 target_path:format!(r"C:\owned\target-{object}.exe").into(),
                 arguments:String::new(), working_directory:WorkingDirectory::Inherited, show_command:1, hotkey:0 }),
             aliases:vec![format!("target-{object}.exe")], hidden_parent:false,
+        }
+    }
+
+    #[test]
+    fn squirrel_shortcut_represents_only_its_installed_program() {
+        let mut candidate = sample("Discord.lnk", 1, Source::UserPrograms);
+        let launch = candidate.launch.as_mut().unwrap();
+        launch.target_path = r"C:\Apps\Discord\Update.exe".into();
+        launch.arguments = r#"--processStart "Discord.exe" --process-start-args "--hidden""#.into();
+        launch.working_directory = WorkingDirectory::Verified {
+            id: FileId { volume: 1, object: 88 },
+            path: r"C:\Apps\Discord\app-1.0.9266".into(),
+        };
+        let row = AppRow { label: "Discord".into(), candidate, relevance: AppMatch::Exact };
+        let exe = |path: &str| LocatedFile { id: FileId { volume: 1, object: 44 }, path: path.into() };
+        assert!(row.represents_squirrel_file(&exe(r"C:\Apps\Discord\Discord.exe")));
+        assert!(row.represents_squirrel_file(&exe(r"C:\Apps\Discord\app-1.0.9266\Discord.exe")));
+        for path in [r"C:\Apps\Discord\app-1.0.9266\DiscordSystemHelper.exe",
+            r"C:\Apps\Discord\app-1.0.9266\Discord.txt", r"C:\Other\Discord.exe"] {
+            assert!(!row.represents_squirrel_file(&exe(path)));
         }
     }
     fn request(text:&str) -> SavedSearch {

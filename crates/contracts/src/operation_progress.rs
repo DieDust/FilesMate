@@ -57,7 +57,7 @@ impl FileOperationKind {
         match command {
             FileCommand::Transfer(OperationKind::Copy) => Self::Copy,
             FileCommand::Transfer(OperationKind::Move) => Self::Move,
-            FileCommand::Recycle => Self::Recycle,
+            FileCommand::Recycle | FileCommand::RestoreRecycleBin | FileCommand::EmptyRecycleBin => Self::Recycle,
             FileCommand::Rename { .. } => Self::Rename,
             FileCommand::BatchRename { .. } => Self::BatchRename,
             FileCommand::Create {

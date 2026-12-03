@@ -89,7 +89,7 @@ impl Browser {
             let limit = host.preferences.read(cx).prefs.operations.history_limit;
             page.update(cx, |ui, cx| ui.operation_history_limit.reset(limit, cx));
         }, cx);
-        self.settings_stack(cx)
+        self.settings_sections(cx)
             .child(self.files_card("settings-opening", fm_settings::localization::tr("打开与重命名"), Glyph::Folder, width, opening, cx))
             .child(self.files_card("settings-file-order", fm_settings::localization::tr("排列与排序"), Glyph::Sort, width, sorting, cx))
             .child(self.files_card("settings-file-operations", fm_settings::localization::tr("文件操作"), Glyph::Copy, width, operations, cx))

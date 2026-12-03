@@ -100,8 +100,17 @@ pub fn index_parent_scope_available()->bool{lertaro_query::configured()&&lertaro
 pub fn index_parent_scope_available()->bool{false}
 /// Worker-only: resolves the exact CURRENT emitted file and its parent from the ordinary capability.
 pub fn capture_index_parent_scope(ticket:Ticket,query_generation:u64,revision:u64,file:&LocatedFile)->Result<IndexDirectoryScope,String>{
- #[cfg(all(windows,feature="lertaro-runtime"))] {return lertaro_query::capture_parent(ticket,query_generation,revision,file.clone());}
- #[allow(unreachable_code)] Err("此构建没有已验证的索引目录范围".into())
+ capture_index_ancestor_scope(ticket, query_generation, revision, file, 0)
+}
+
+/// Bind a directory that is an ancestor of a current result. Zero is its parent.
+pub fn capture_index_ancestor_scope(
+    ticket: Ticket, query_generation: u64, revision: u64, file: &LocatedFile, levels_up: usize,
+) -> Result<IndexDirectoryScope, String> {
+    #[cfg(all(windows, feature = "lertaro-runtime"))]
+    { return lertaro_query::capture_ancestor(ticket, query_generation, revision, file.clone(), levels_up); }
+    #[allow(unreachable_code)]
+    Err("此构建没有已验证的索引目录范围".into())
 }
 pub fn activation_directory(path:&std::path::Path)->Result<LocatedFile,String>{
     let scope=INDEX_READ_SCOPE.get().ok_or("Directory read capability is not configured")?;
@@ -968,6 +977,8 @@ impl Drop for Permit {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+pub type SystemPreflight = Box<dyn FnOnce(&Cancel) -> Result<(), String> + Send>;
+
 pub struct Runtime {
     tx: RuntimeEventSender,
     pub rx: Receiver<Event>,
@@ -1059,6 +1070,17 @@ impl Runtime {
         owner: isize,
         cancel: Cancel,
     ) -> Result<(), String> {
+        self.system_checked(request, roots, owner, cancel, None)
+    }
+
+    pub fn system_checked(
+        &self,
+        request: SystemRequest,
+        roots: Vec<PathBuf>,
+        owner: isize,
+        cancel: Cancel,
+        preflight: Option<SystemPreflight>,
+    ) -> Result<(), String> {
         if self.shutting_down {return Err("Application shutdown has stopped new commands".into());}
         request.validate()?;
         static SLOTS: std::sync::OnceLock<SystemSlots> = std::sync::OnceLock::new();
@@ -1071,25 +1093,32 @@ impl Runtime {
                 let _permit = permit;
                 if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("system_worker_started",std::path::Path::new(""),serde_json::json!({"request":request.id,"session":request.session}));}
                 let timing=fm_contracts::directory_timing::Span::new("system_validate_execute",std::path::Path::new(""));
-                let outcome = match request.command {
-                    SystemCommand::Explorer => {
-                        fm_platform_windows::shell_commands::features::execute_explorer_scoped(
-                            &request, &scope, &cancel,
-                        )
-                    }
-                    SystemCommand::Terminal => {
-                        fm_platform_windows::shell_commands::features::execute_terminal_scoped(
-                            &request, &scope, &cancel,
-                        )
-                    }
-                    SystemCommand::OpenWith => {
-                        fm_platform_windows::shell_commands::features::execute_open_with_scoped(
+                let check = preflight.map_or(Ok(()), |check| check(&cancel));
+                let outcome = if cancel.is_cancelled() {
+                    SystemOutcome::Cancelled
+                } else if let Err(error) = check {
+                    SystemOutcome::Failed(error)
+                } else {
+                    match request.command {
+                        SystemCommand::Explorer => {
+                            fm_platform_windows::shell_commands::features::execute_explorer_scoped(
+                                &request, &scope, &cancel,
+                            )
+                        }
+                        SystemCommand::Terminal => {
+                            fm_platform_windows::shell_commands::features::execute_terminal_scoped(
+                                &request, &scope, &cancel,
+                            )
+                        }
+                        SystemCommand::OpenWith => {
+                            fm_platform_windows::shell_commands::features::execute_open_with_scoped(
+                                owner, &request, &scope, &cancel,
+                            )
+                        }
+                        _ => fm_platform_windows::shell_commands::execute_scoped(
                             owner, &request, &scope, &cancel,
-                        )
+                        ),
                     }
-                    _ => fm_platform_windows::shell_commands::execute_scoped(
-                        owner, &request, &scope, &cancel,
-                    ),
                 };
                 // All validation leases have been released before any bounded reply wait.
                 drop(timing);
