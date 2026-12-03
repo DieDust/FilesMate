@@ -153,7 +153,7 @@ impl Browser {
                 s.functionality.insertion.borrow_mut().commit(code);
                 if directory_item {
                     if let Some(target) = before.and_then(|id| s.reference_drop_directory(surface, id, cx)) {
-                        s.drop_directory_external(paths, target.path, Some(target.id), CommandOrigin::Sidebar, cx);
+                        s.drop_directory_external(paths, target.path, Some(target.id), CommandOrigin::Sidebar, None, cx);
                     }
                 } else { s.drop_reference_external(surface, paths, before, cx); }
             }))

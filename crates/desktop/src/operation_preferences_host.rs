@@ -32,8 +32,7 @@ impl OperationHub {
             match self.operation_policy.prepare(request)? {
                 Some(admitted) => self.start_preference_request(admitted, content).map(|()| true),
                 None => {
-                    self.message =
-                        "Recycle confirmation required for the captured selection".into();
+                    self.message.clear();
                     Ok(false)
                 }
             }
@@ -59,7 +58,7 @@ impl OperationHub {
         self.conflict = None;
         self.operation_effects = None;
         self.message = if recycle { fm_settings::localization::tr("正在移到回收站").into() }
-            else { "Operation captured; preparing".into() };
+            else { String::new() };
         Ok(())
     }
     /// The caller must re-run current recycle/native Shell/native-drag admission guards.

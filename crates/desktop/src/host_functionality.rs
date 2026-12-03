@@ -749,7 +749,7 @@ impl Browser {
                     let _ = external_owner.update(cx, |host, cx| {
                         if let Some(id) = before {
                             if let Some(target) = host.reference_drop_directory(bookmarks::Surface::Bar, id, cx) {
-                                host.drop_directory_external(paths, target.path, Some(target.id), CommandOrigin::Sidebar, cx);
+                                host.drop_directory_external(paths, target.path, Some(target.id), CommandOrigin::Sidebar, None, cx);
                             }
                         } else {
                             let destination = crate::host_collection::drag::DropDestination::References {

@@ -507,6 +507,26 @@ pub(super)fn bind_directory(epoch:u64,batch:u64,directory:LocatedFile,cancel:&Ca
  }
  Ok(IndexDirectoryScope{directory,authority_epoch:epoch,source_key:key,source_revision:revision})
 }
+// Native rows already carry verified paths and metadata. Retain that single
+// representation until the aggregate result crosses the existing wire boundary.
+enum SourceRows {
+    Wire(Vec<wire::Hit>),
+    #[cfg(feature = "experimental-native-filename-index")]
+    Native(Vec<fm_contracts::Entry>),
+}
+
+impl SourceRows {
+    fn within_root(&self, root: &std::path::Path) -> bool {
+        let accepts = |path: &std::path::Path| path.is_absolute() && path.starts_with(root)
+            && !path.components().any(|part| matches!(part, std::path::Component::ParentDir));
+        match self {
+            Self::Wire(hits) => hits.iter().all(|hit| accepts(std::path::Path::new(&hit.path))),
+            #[cfg(feature = "experimental-native-filename-index")]
+            Self::Native(entries) => entries.iter().all(|entry| accepts(&entry.file.path)),
+        }
+    }
+}
+
 pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent:QueryIntent)->Result<(u64,Vec<wire::Hit>,Option<usize>),String>{
  if super::broker::enabled() {
     return match brokered(|local, remote| {
@@ -538,7 +558,7 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
      let source = key(&v.c);
      let rev = before.iter().find(|stamp| stamp.source == source).ok_or("Source stamp absent")?.revision;
      if let Some(directory) = &q.directory {
-         if source != directory.source_key { return Ok(Some((rev, Vec::new(), Some(0)))); }
+         if source != directory.source_key { return Ok(Some((rev, SourceRows::Wire(Vec::new()), Some(0)))); }
          if rev != directory.source_revision && (!native || rev < directory.source_revision) {
              return Err("索引已更新，请重新从结果选择范围".into());
          }
@@ -548,23 +568,27 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
          return Err("目录查询世代已变更，请重新选择范围".into());
      }
      if revision < rev { return Err("Source query revision regressed".into()); }
-     for hit in &hits {
-         let path = std::path::Path::new(&hit.path);
-         if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
-             || !path.starts_with(&v.c.root.path)
-         {
-             return Err("Source returned a result outside its own verified root".into());
-         }
+     if !hits.within_root(&v.c.root.path) {
+         return Err("Source returned a result outside its own verified root".into());
      }
      Ok(Some((revision, hits, matched)))
  }, |result| {
      let Some((revision, hits, matched)) = result? else { return Ok(None); };
-     #[cfg(feature = "experimental-native-filename-index")]
-     if let Some(top) = &mut top_hits {
-         top.add(hits)?;
-         return Ok(Some((revision, Vec::new(), matched)));
+     match hits {
+         SourceRows::Wire(hits) => {
+             #[cfg(feature = "experimental-native-filename-index")]
+             if top_hits.is_some() && !hits.is_empty() {
+                 return Err("Native result is missing file metadata".into());
+             }
+             Ok(Some((revision, hits, matched)))
+         }
+         #[cfg(feature = "experimental-native-filename-index")]
+         SourceRows::Native(entries) => {
+             let top = top_hits.as_mut().ok_or("Native query source changed")?;
+             top.add(entries);
+             Ok(Some((revision, Vec::new(), matched)))
+         }
      }
-     Ok(Some((revision, hits, matched)))
  });
  let mut groups=vec![];let mut stamps=vec![];let mut busy=Vec::new();let mut matched=Some(0usize);
  for(v,r)in sources.iter().zip(results){match r{Ok(Some((revision,hits,count)))=>{
@@ -590,10 +614,13 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
 }
 fn live_status(b:&LiveBinding,c:&super::live_transport::Cancel)->Result<u64,String>{let r=super::live_transport::exchange(b,true,1,0,0,&[],c).map_err(|e|e.to_string())?;if r.status!=0{return Err("实时后台状态不可用".into())}let v:serde_json::Value=serde_json::from_slice(&r.body).map_err(|_|"实时状态格式无效")?;if v["source_id"].as_str()!=Some(b.source_id.as_str())||v["incarnation"].as_u64()!=Some(b.incarnation)||v["connected"]!=true||v["phase"]!="observing"||v["ready"]!=true||v["continuous_observer"]!=true{return Err("实时来源尚未就绪或已断开，未退回旧索引".into())}if let Some(hint)=v.get("current_live_revision"){return hint.as_u64().ok_or_else(||"实时来源当前版本不可用，未沿用旧读样".into())}match v["live_revision_last_sample"].as_i64(){Some(-1)=>Ok(0),Some(n)if n>=0=>Ok(n as u64),_=>Err("实时版本格式无效".into())}}
 static QUERY:AtomicU64=AtomicU64::new(1);
-fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIntent)->Result<Option<(u64,Vec<wire::Hit>,Option<usize>)>,String>{let(mode,lease,e)=selected(c)?;let answer=match mode{
- Mode::Snapshot=>(revision,super::transport::query(c,q,revision,cancel)?,None),
+fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIntent)->Result<Option<(u64,SourceRows,Option<usize>)>,String>{let(mode,lease,e)=selected(c)?;let answer=match mode{
+ Mode::Snapshot=>(revision,SourceRows::Wire(super::transport::query(c,q,revision,cancel)?),None),
  #[cfg(feature="experimental-native-filename-index")]
- Mode::Native(source)=>source.as_ref().ok_or("Native source is broker-owned")?.query(q,cancel,&lease)?,
+ Mode::Native(source)=>{
+    let (revision, entries, matched) = source.as_ref().ok_or("Native source is broker-owned")?.query(q,cancel,&lease)?;
+    (revision, SourceRows::Native(entries), matched)
+ },
  Mode::Unavailable=>return Err("实时来源不可用，未退回旧索引".into()),
  Mode::Live(b)=>{let generation=i64::try_from(QUERY.fetch_add(1,Ordering::Relaxed)).map_err(|_|"query generation exhausted")?;let body=q.encode().map_err(|e|e.to_string())?;let linked=super::live_transport::Cancel::linked(cancel.clone(),lease.clone());
  let Some(r)=bounded_query_with_backoff(intent.backoffs(),||{
@@ -601,7 +628,7 @@ fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIn
  eprintln!("LERTARO_QUERY stage=response command=5 elapsed_ms={} status={} revision={}",started.elapsed().as_millis(),r.status,r.revision);current(e,&lease)?;Ok(r)
  },||lease.is_cancelled()||cancel.is_cancelled()||backend_epoch_changed(e),|millis|{let until=Instant::now()+std::time::Duration::from_millis(millis);while Instant::now()<until{if lease.is_cancelled()||cancel.is_cancelled()||backend_epoch_changed(e){return false}std::thread::sleep(std::time::Duration::from_millis(5));}true})? else{current(e,&lease)?;return Ok(None)};
  let (revision, hits) = decode_current_snapshot(r.status,r.revision,&r.body,q.limit,||lease.is_cancelled()||cancel.is_cancelled())?;
- (revision, hits, None)
+ (revision, SourceRows::Wire(hits), None)
 
  }
  };current(e,&lease)?;Ok(Some(answer))}

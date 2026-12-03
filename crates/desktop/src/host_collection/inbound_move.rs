@@ -8,7 +8,7 @@ pub(crate) struct PendingMove {
 
 impl Browser {
     pub(super) fn receive_native_move(&mut self,paths:&ExternalPaths,target:LocatedFile,
-        origin:CommandOrigin,cx:&mut Context<Self>) {
+        origin:CommandOrigin,row:Option<RowId>,cx:&mut Context<Self>) {
         let Some(transfer)=paths.move_transfer() else{return;};
         let Some(completion)=transfer.claim() else{return;};
         self.sync_collection(cx);
@@ -16,6 +16,7 @@ impl Browser {
         let sources=transfer.sources().iter().map(|s|LocatedFile {path:s.path.clone(),
             id:FileId{volume:s.volume,object:s.object}}).collect::<Vec<_>>();
         let request=next();let epoch=self.collection.epoch;let session=self.tabs[self.active].session.id;
+        let folder_selection = self.capture_folder_drop(request, row, &target);
         self.collection.pending=Some(request);self.collection.drop_pending=true;
         let task=cx.background_executor().spawn(async move {
             fm_application::inbound_move::capture(request,origin,sources,&target)
@@ -28,7 +29,13 @@ impl Browser {
                 if completion.cancel_requested()||s.session_closing.is_some()||s.collection.epoch!=epoch
                     ||s.collection_busy(cx)||s.tabs[s.active].session.id!=session{return;}
                 match result {
-                    Ok(intent)=>s.operations.update(cx,|hub,cx|hub.request_native_move(intent,completion,cx)),
+                    Ok(intent) => {
+                        if s.operations.update(cx, |hub, cx| hub.request_native_move(intent, completion, cx))
+                            && folder_selection.is_some()
+                        {
+                            s.pending_folder_drop = folder_selection;
+                        }
+                    },
                     Err(error)=>s.operation_error(error,cx),
                 }
                 cx.notify();
@@ -38,12 +45,14 @@ impl Browser {
 }
 
 impl OperationHub {
-    fn request_native_move(&mut self,intent:OperationIntent,completion:gpui::ExternalMoveCompletion,cx:&mut Context<Self>) {
-        if self.busy || completion.cancel_requested(){return;}
-        let id=intent.id;self.dispatch(intent.clone(),cx);
-        // Shared admission, preference policy and Runtime must all have accepted.
-        // Event processing is on this same UI thread, after this insertion.
-        if self.busy {self.inbound_moves.insert(id,PendingMove{intent,completion});}
+    fn request_native_move(&mut self, intent: OperationIntent, completion: gpui::ExternalMoveCompletion,
+        cx: &mut Context<Self>) -> bool {
+        if completion.cancel_requested() || !self.admit_file_request(intent.clone().into(), None, cx) {
+            return false;
+        }
+        // The runtime reply is processed on this UI thread after this insertion.
+        self.inbound_moves.insert(intent.id, PendingMove { intent, completion });
+        true
     }
     pub(crate) fn finish_native_move(&mut self,report:&FileReport,history:&fm_operations::coordinator::history::HistorySnapshot) {
         if let Some(pending)=self.inbound_moves.remove(&report.operation) {

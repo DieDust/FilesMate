@@ -57,7 +57,7 @@ impl ReferenceDrag {
 pub(crate) enum DropDestination {
     References { surface: fm_settings::bookmarks::Surface, before: Option<u64>, folder: Option<u64> },
     Tabs,
-    Directory { file: LocatedFile, origin: CommandOrigin },
+    Directory { file: LocatedFile, origin: CommandOrigin, row: Option<RowId> },
     Recycle { origin: CommandOrigin },
 }
 impl DropDestination {
@@ -95,7 +95,7 @@ impl Browser {
         destination: DropDestination, modifiers: Modifiers, cx: &mut Context<Self>) {
         if paths.move_transfer().is_some() {
             match destination {
-                DropDestination::Directory{file,origin}=>self.receive_native_move(paths,file,origin,cx),
+                DropDestination::Directory{file,origin,row}=>self.receive_native_move(paths,file,origin,row,cx),
                 DropDestination::References{..}|DropDestination::Tabs|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
             }
             return;
@@ -161,6 +161,10 @@ impl Browser {
             }
         }
         let request = next();
+        let folder_selection = match &destination {
+            DropDestination::Directory { file, row, .. } => self.capture_folder_drop(request, *row, file),
+            _ => None,
+        };
         let mut captured = reference.as_ref().map(|r| r.captured.files.clone());
         let (source, paths) = match incoming {
             Incoming::Internal(FileDragSource::Directory {client,ticket,revision,selection_revision,one},_) => {
@@ -292,12 +296,18 @@ impl Browser {
                             }, Err(error) => s.navigation_drop_notice(error,cx),
                         }
                     },
-                    DropDestination::Directory {file,origin} => {
+                    DropDestination::Directory {file,origin,..} => {
                         let origin=if s.accessibility_dispatch {CommandOrigin::Accessibility}else{origin};
                         match fm_application::file_drop::capture(request,origin,kind.expect("directory kind"),
                             files,&file.path,Some(file.id)) {
-                            Ok(intent) => {s.restore_list_focus=true;
-                                s.operations.update(cx,|hub,cx|hub.dispatch(intent,cx));},
+                            Ok(intent) => {
+                                s.restore_list_focus = true;
+                                if s.operations.update(cx, |hub, cx| hub.admit_file_request(intent.into(), None, cx))
+                                    && folder_selection.is_some()
+                                {
+                                    s.pending_folder_drop = folder_selection;
+                                }
+                            },
                             Err(error) => s.navigation_drop_notice(error,cx),
                         }
                     },

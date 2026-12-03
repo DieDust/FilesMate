@@ -78,8 +78,11 @@ pub(super) fn read(path:&Path,key:&str,version:u8)->io::Result<Entry> {
     if bytes.len() as u64>FILE_LIMIT||!bytes.ends_with(b"\n"){return Err(error("torn recovery record"));}
     let record:Envelope=serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&record.payload).map_err(io::Error::other)?));
-    let valid_digest=record.sha256==digest || record.sha256==format!("{:x}",Sha256::digest(
-        stamp_receipt::legacy_recovery_bytes(&record.payload).map_err(io::Error::other)?));
+    let valid_digest=record.sha256==digest
+        || record.sha256==format!("{:x}",Sha256::digest(
+            stamp_receipt::compact_v1_bytes(&record.payload).map_err(io::Error::other)?))
+        || record.sha256==format!("{:x}",Sha256::digest(
+            stamp_receipt::legacy_recovery_bytes(&record.payload).map_err(io::Error::other)?));
     let payload=record.payload;
     if payload.schema!=1||payload.version!=version||payload.entry.view.durable_key.as_deref()!=Some(key)||!valid_digest
         ||!payload.entry.valid_proof()||payload.entry.metadata_len()?>UNDO_METADATA_LIMIT {

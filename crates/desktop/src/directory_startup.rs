@@ -1,4 +1,35 @@
 use super::*;
+
+#[derive(Clone)]
+pub(super) struct InstalledRoots(std::collections::BTreeMap<String, FileId>);
+
+impl InstalledRoots {
+    /// Finished creates and transfers name exactly which trees were installed.
+    /// A failed or incomplete receipt still needs the existing recovery path.
+    pub(super) fn from_report(report: &FileReport) -> Option<Self> {
+        if !matches!(report.command, FileCommand::Create { .. } | FileCommand::CreateFromTemplate { .. } | FileCommand::Transfer(_)) {
+            return None;
+        }
+        let mut roots = std::collections::BTreeMap::new();
+        for item in &report.items {
+            match item.state {
+                ItemState::Complete => {
+                    let installed = item.destination.as_ref()?;
+                    roots.insert(fm_contracts::path_key(&installed.path), installed.id);
+                }
+                ItemState::Skipped => {}
+                _ => return None,
+            }
+        }
+        (!roots.is_empty()).then_some(Self(roots))
+    }
+
+    pub(super) fn may_replace(&self, root: &LocatedFile) -> bool {
+        self.0.get(&fm_contracts::path_key(&root.path)).is_some_and(|id| *id != root.id)
+            || root.path.ancestors().skip(1).any(|path| self.0.contains_key(&fm_contracts::path_key(path)))
+    }
+}
+
 /// Queue-only state. Never an actor admission/root identity receipt.
 /// One value per live Tab, not a separate unbounded producer queue.
 pub(super) struct Pending {pub ticket:Ticket,pub path:PathBuf,pub expected:Option<FileId>,cancel:Cancel}
@@ -68,6 +99,33 @@ impl Browser {
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[::core::prelude::v1::test]
+ fn completed_paste_rechecks_only_a_replaced_directory_or_its_descendants() {
+    let file = |object, path: &str| LocatedFile { id: FileId { volume: 1, object }, path: path.into() };
+    let installed = file(2, "C:/Target/Inserted");
+    let mut report = FileReport {
+        operation: 1,
+        command: FileCommand::Transfer(OperationKind::Copy),
+        items: vec![ItemReceipt {
+            item: 0, source: Some(file(7, "C:/Source/Inserted")), destination: Some(installed.clone()),
+            state: ItemState::Complete, source_removed: false, undoable: true,
+        }],
+        undo_depth: 1, changed: vec![file(1, "C:/Target"), installed.clone()],
+    };
+    let roots = InstalledRoots::from_report(&report).unwrap();
+    assert!(!roots.may_replace(&file(1, "C:/Target")));
+    assert!(!roots.may_replace(&file(3, "C:/Target/Inserted2")));
+    assert!(!roots.may_replace(&file(7, "C:/Source/Inserted")));
+    assert!(!roots.may_replace(&installed));
+    assert!(roots.may_replace(&file(8, "c:\\TARGET\\inserted")));
+    assert!(roots.may_replace(&file(9, "C:/Target/Inserted/Existing")));
+
+    report.items[0].state = ItemState::OutcomeUnknown("missing receipt".into());
+    assert!(InstalledRoots::from_report(&report).is_none());
+    report.items[0].state = ItemState::Complete;
+    report.items[0].destination = None;
+    assert!(InstalledRoots::from_report(&report).is_none());
+ }
  fn ticket(generation:u64)->Ticket{Ticket{session:17,lane:Lane::Directory,generation}}
  #[::core::prelude::v1::test]fn retry_requires_live_exact_generation_root_and_identity(){
   let cancel=Cancel::default();let p=Pending::new(ticket(1),"C:/own/A".into(),Some(FileId{volume:1,object:2}),cancel.clone());

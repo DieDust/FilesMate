@@ -98,22 +98,22 @@ impl Browser {
             (53432, ConflictPolicy::Ask, tr("每次询问")),
             (53470, ConflictPolicy::Skip, tr("跳过")),
             (53471, ConflictPolicy::KeepBoth, tr("保留两者")),
-            (53472, ConflictPolicy::Replace, tr("替换")),
+            (53472, ConflictPolicy::Replace, tr("operation.auto_replace")),
         ];
         let current = conflicts.iter().find(|(_, value, _)| *value == prefs.conflict).unwrap().2;
-        let conflicts = self.files_picker(54700, tr("同名文件"), current,
+        let conflict_label = tr("operation.conflict_policy");
+        let conflicts = self.files_picker(54700, conflict_label, current,
             conflicts.into_iter().map(|(id, value, label)| {
                 (id, label.to_owned(), value == prefs.conflict, FilesChoice::Conflict(value))
             }).collect(), page.clone(), cx);
-        let deletes = [
-            (53433, DeletePolicy::Recycle, tr("移入回收站")),
-            (53473, DeletePolicy::ConfirmRecycle, tr("确认后回收")),
-        ];
-        let current = deletes.iter().find(|(_, value, _)| *value == prefs.delete).unwrap().2;
-        let deletes = self.files_picker(54701, tr("删除方式"), current,
-            deletes.into_iter().map(|(id, value, label)| {
-                (id, label.to_owned(), value == prefs.delete, FilesChoice::Delete(value))
-            }).collect(), page.clone(), cx);
+        let confirm_label = tr("operation.confirm_recycle");
+        let confirm_recycle = self.settings_toggle(54701, confirm_label, prefs.delete == DeletePolicy::ConfirmRecycle,
+            |host, cx| host.preferences.update(cx, |state, cx| state.change(|prefs| {
+                prefs.operations.delete = match prefs.operations.delete {
+                    DeletePolicy::Recycle => DeletePolicy::ConfirmRecycle,
+                    DeletePolicy::ConfirmRecycle => DeletePolicy::Recycle,
+                };
+            }, cx)), cx);
         let progress = self.settings_toggle(53434, tr("显示操作进度"), prefs.show_progress,
             |host, cx| host.preferences.update(cx, |state, cx|
                 state.change(|p| p.operations.show_progress = !p.operations.show_progress, cx)), cx);
@@ -166,10 +166,10 @@ impl Browser {
         div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap / 3.))
             .when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(|bounds, _, _|
                 super::view_page::view_layout_trace("file-operation-rows", bounds)))
-            .child(self.files_row(tr("同名文件"), "", width, control_width, conflicts, cx))
+            .child(self.files_row(conflict_label, "", width, control_width, conflicts, cx))
             .child(self.files_line(cx))
-            .child(self.files_row(tr("删除方式"), tr("永久删除仍需单独确认。"),
-                width, control_width, deletes, cx))
+            .child(self.files_row(confirm_label, tr("永久删除仍需单独确认。"),
+                width, d.toggle_width, confirm_recycle, cx))
             .child(self.files_line(cx))
             .child(self.files_row(tr("显示操作进度"), "", width, d.toggle_width, progress, cx))
             .child(self.files_line(cx))

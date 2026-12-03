@@ -1,5 +1,50 @@
 use super::*;
 use crate::preferences::{DeleteApproval, Effects, Outcome, Preferences};
+use std::sync::Arc;
+
+fn same_name_roster(
+    request: &FileRequest,
+    current: &FileConflict,
+    cancel: &Cancel,
+) -> Arc<[ConflictCandidate]> {
+    let mut roster = vec![current.candidate()];
+    if matches!(request.command, FileCommand::Transfer(_)) {
+        for (item, source) in request.captured.sources.iter().enumerate().skip(current.item + 1) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let Some(name) = source.path.file_name() else { continue };
+            let target = request.captured.target.path.join(name);
+            let Ok(target_meta) = fs::symlink_metadata(&target) else { continue };
+            let Ok(existing) = platform::locate(&target) else { continue };
+            if existing.id == source.id {
+                continue;
+            }
+            let Ok(source_meta) = fs::symlink_metadata(&source.path) else { continue };
+            roster.push(ConflictCandidate {
+                item,
+                source: source.clone(),
+                existing,
+                source_directory: source_meta.is_dir(),
+                existing_directory: target_meta.is_dir(),
+            });
+        }
+    }
+    roster.into()
+}
+
+fn with_current(roster: &mut Arc<[ConflictCandidate]>, current: &FileConflict) {
+    let candidate = current.candidate();
+    match roster.binary_search_by_key(&current.item, |entry| entry.item) {
+        Ok(index) if roster[index] == candidate => {}
+        Ok(index) => Arc::make_mut(roster)[index] = candidate,
+        Err(index) => {
+            let mut updated = roster.to_vec();
+            updated.insert(index, candidate);
+            *roster = updated.into();
+        }
+    }
+}
 impl Coordinator {
     /// This is the same coordinator and durable journal; no parallel mutation queue.
     pub fn run_with_preferences(
@@ -66,6 +111,7 @@ impl Coordinator {
         }
         let previous_limit = self.active_history_limit;
         self.active_history_limit = prefs.operations.history_limit;
+        let mut roster = None;
         let mut report = self.run_with_content(
             request,
             content,
@@ -87,7 +133,14 @@ impl Coordinator {
                     progress(p)
                 }
             },
-            |c| prefs.resolve_conflict(c, &mut ask),
+            |mut conflict| {
+                if prefs.operations.conflict == crate::preferences::ConflictPolicy::Ask {
+                    let detected = roster.get_or_insert_with(|| same_name_roster(request, &conflict, cancel));
+                    with_current(detected, &conflict);
+                    conflict.roster = detected.clone();
+                }
+                prefs.resolve_conflict(conflict, &mut ask)
+            },
         );
         if let Some(control)=control {control.finish();}
         self.active_history_limit = previous_limit;

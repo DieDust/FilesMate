@@ -516,8 +516,7 @@ impl Browser {
         let content = home_content(header, body, "", "", &theme);
         let status = crate::chrome_ui::status(self.workspace_policy.home.message.clone(),
             self.render_main_recent(frame, cx), &theme);
-        semantic::element(
-            div()
+        let root = div()
                 .size_full()
                 .flex()
                 .flex_col()
@@ -543,7 +542,10 @@ impl Browser {
                     tabs: tabs.into_any_element(), navigation, sidebar,
                     bookmarks, toolbar, collection: None,
                     content: content.into_any_element(), preview: None, status: status.into_any_element(),
-                }, &theme, cx)),
+                }, &theme, cx));
+        let root = self.with_operation_decision(root, window, frame, cx);
+        semantic::element(
+            root,
             1,
             1,
             fm_platform_windows::accessibility::Role::Window,

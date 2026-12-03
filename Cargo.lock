@@ -1393,6 +1393,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "windows 0.61.3",
 ]
 
@@ -1515,9 +1516,12 @@ dependencies = [
 name = "fm-operations"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bincode",
  "fm-contracts",
  "fm-platform-windows",
  "fm-recycle-bin",
+ "miniz_oxide 0.9.1",
  "regex",
  "serde",
  "serde_json",
@@ -4474,6 +4478,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simplecss"

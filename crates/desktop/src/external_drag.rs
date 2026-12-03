@@ -50,19 +50,19 @@ impl Browser {
     }
 
     pub(crate) fn drop_directory_internal(&mut self, source: &FileDrag, target: PathBuf,
-        expected: Option<FileId>, modifiers: Modifiers, origin: CommandOrigin, cx: &mut Context<Self>) {
+        expected: Option<FileId>, modifiers: Modifiers, origin: CommandOrigin, row: Option<RowId>, cx: &mut Context<Self>) {
         match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
             Ok(intent) => self.receive_internal_drop(source,
-                host_collection::drag::DropDestination::Directory {file:intent.target,origin},modifiers,cx),
+                host_collection::drag::DropDestination::Directory {file:intent.target,origin,row},modifiers,cx),
             Err(error) => self.operation_error(error,cx),
         }
     }
 
     pub(crate) fn drop_directory_external(&mut self, paths: &ExternalPaths, target: PathBuf,
-        expected: Option<FileId>, origin: CommandOrigin, cx: &mut Context<Self>) {
+        expected: Option<FileId>, origin: CommandOrigin, row: Option<RowId>, cx: &mut Context<Self>) {
         match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
             Ok(intent) => self.receive_external_drop(paths,
-                host_collection::drag::DropDestination::Directory {file:intent.target,origin},Modifiers::default(),cx),
+                host_collection::drag::DropDestination::Directory {file:intent.target,origin,row},Modifiers::default(),cx),
             Err(error) => self.operation_error(error,cx),
         }
     }

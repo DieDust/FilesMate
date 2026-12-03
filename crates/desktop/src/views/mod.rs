@@ -936,10 +936,6 @@ impl Browser {
         }
         let e = row.entry.clone();
         let drop_directory = self.directory_projection_current() && e.is_dir && !e.is_link && row.available;
-        let internal_directory = e.file.clone();
-        let external_directory = e.file.clone();
-        let drop_hint = e.file.clone();
-        let drop_viewport = self.directory_marquee.viewport.clone();
         let selected = row.selected;
         let id = row.id;
         let Some(v) = self.tabs[self.active].view.as_ref() else {
@@ -1008,12 +1004,45 @@ impl Browser {
         if display_selected && self.preferences.read(cx).uses_explorer_dark_colors(&t) {
             t.selected = 0x505050;
         }
+        let drop_feedback = drop_directory.then(|| {
+            let viewport = self.directory_marquee.viewport.clone();
+            let folder = e.file.clone();
+            let hint = folder.clone();
+            let accent = t.accent;
+            let radius = presentation::file_row_radius(&t, g.highlight_height);
+            let highlight = move |style: StyleRefinement| {
+                style.rounded(px(radius)).border_1().border_color(rgb(accent))
+                    .bg(rgba((accent << 8) | 0x24))
+            };
+            div().absolute().left_0().top_0().size_full()
+                .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
+                    if let Some(viewport) = viewport.get() {
+                        crate::drag_destination::offer(event, window, cx, &hint, 2, event.bounds.intersect(&viewport));
+                    }
+                })
+                .drag_over::<FileDrag>(move |style, drag, window, _| {
+                    if crate::drag_destination::folder_highlight_allowed(drag, &folder, window.modifiers()) {
+                        highlight(style)
+                    } else {
+                        style
+                    }
+                })
+                .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                    if (1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&paths.paths().len()) {
+                        highlight(style)
+                    } else {
+                        style
+                    }
+                })
+        });
         semantic::element(
             presentation::row_frame(g, layout)
                 .id(("row", id.0 as u64)).group("directory-row").track_focus(&focus)
                 .child(presentation::row_highlight_with_region(index, display_selected, self.preferences.read(cx).prefs.view.alternating_rows, g, layout, &t,item_regions))
+                .children(drop_feedback)
                 .child(crate::drag_visuals::directory_item_hint(g,layout,&t,item_regions,hint,
-                    !self.directory_marquee.active() && self.file_context.menu.is_none()))
+                    !self.directory_marquee.active() && self.file_context.menu.is_none()
+                        && !self.operation_decision_open(cx)))
                 .child(crate::drag_visuals::record_directory_item_hit(item_hit, g, layout, &t,item_regions))
                 .child(content)
                 .when_some(compare, |d, mark| {
@@ -1131,31 +1160,21 @@ impl Browser {
                         crate::drag_visuals::file_drag_view(d,offset,w,cx)
                     }))
                 .when(drop_directory, |element| {
+                    let internal_directory = e.file.clone();
+                    let external_directory = e.file.clone();
                     element
-                        .on_drag_move(move |e: &DragMoveEvent<FileDrag>, w, cx| {
-                            if let Some(viewport) = drop_viewport.get() {
-                                crate::drag_destination::offer(e, w, cx, &drop_hint, 2, e.bounds.intersect(&viewport));
-                            }
-                        })
                         .on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
                             cx.stop_propagation();
-                            s.drop_files_checked(
-                                files,
-                                internal_directory.path.clone(),
-                                Some(internal_directory.id),
-                                w.modifiers(),
-                                CommandOrigin::List,
-                                cx,
+                            s.drop_directory_internal(
+                                files, internal_directory.path.clone(), Some(internal_directory.id),
+                                w.modifiers(), CommandOrigin::List, Some(id), cx,
                             )
                         }))
                         .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                             cx.stop_propagation();
-                            s.external_checked(
-                                files,
-                                external_directory.path.clone(),
-                                Some(external_directory.id),
-                                CommandOrigin::List,
-                                cx,
+                            s.drop_directory_external(
+                                files, external_directory.path.clone(), Some(external_directory.id),
+                                CommandOrigin::List, Some(id), cx,
                             )
                         }))
                 }),

@@ -46,6 +46,7 @@ struct Pending {
 struct Complete {
     schema: u16,
     artifact: BackupArtifact,
+    #[serde(with = "stamp_receipt")]
     tree: Vec<Stamp>,
 }
 #[derive(Clone, Debug)]

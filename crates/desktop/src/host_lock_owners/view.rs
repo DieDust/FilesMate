@@ -364,27 +364,23 @@ impl Browser {
         let warning = tr("lock.owner.unsaved_warning");
         let frame = self.accessibility_frame.as_ref().expect("frame before owner confirmation").clone();
         let radius = ui_style::CornerRadii::new(t);
-        let info = div().w_full().min_w_0().flex().flex_col().gap(px(2.))
+        let info = div().w_full().min_w_0().flex().flex_col().gap(px(4.))
             .child(semantic::element(div().w_full().min_w_0().whitespace_normal().font_weight(FontWeight::SEMIBOLD)
                 .child(title.clone()), 71609, 1, Role::Label, title, None, None, &frame).author_id("fm-71609".into()))
             .when_some(single_owner, |d, owner| {
                 let text = format!("{} · PID {}", owner.name(), owner.pid);
-                let hint = text.clone();
-                let theme = t.clone();
-                let body = div().id("lock-owner-confirm-target").w_full().min_w_0().h(px(line)).overflow_hidden()
-                    .child(middle_ellipsis::render(text.clone(), t))
-                    .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: theme.clone() }).into());
+                let body = crate::operation_dialog::line("lock-owner-confirm-target", text.clone(), t,
+                    crate::ui_elided_label::Elide::Middle).h(px(line)).overflow_hidden();
                 d.child(semantic::element(body, 71611, 1, Role::Label, text, None, None, &frame)
                     .author_id("fm-71611".into()))
             })
-            .child(semantic::element(div().w_full().min_w_0().whitespace_normal()
-                .text_color(rgb(t.muted)).text_size(px(t.details_font_size)).child(warning),
+            .child(semantic::element(crate::operation_dialog::subtitle(warning, t),
                 71610, 1, Role::Label, warning, None, None, &frame).author_id("fm-71610".into()));
         div().id("lock-owner-confirmation").w_full().min_w_0().flex_none().flex().flex_col().gap(px(7.))
             .p(px(padding)).rounded(px(radius.control)).bg(ui_style::surface(t, t.canvas))
             .border_1().border_color(rgb(t.border))
             .child(info)
-            .child(div().w_full().min_w_0().flex_none().flex().items_center().justify_end().gap(px(6.))
+            .child(crate::operation_dialog::actions().flex_none()
                 .child(self.lock_owner_button(71607, 71607, tr("取消"), None, None, false, true, Tone::Secondary,
                     move |host, cx| {
                         if let Some(s) = host.lock_owners.as_mut().filter(|s| s.generation == generation) {

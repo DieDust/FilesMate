@@ -8,6 +8,7 @@ async-channel = "=2.5.0"
 miniz_oxide = { version = "=0.9.1", optional = true }
 rusqlite = { workspace = true, features = ["limits"] }
 sha2 = "=0.10.9"
+similar = { version = "=3.2.1", default-features = false, features = ["std"] }
 fm-recycle-bin.workspace = true
 fm-contracts.workspace = true
 fm-preview.workspace = true

@@ -76,6 +76,12 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 pub fn write(owner: isize, files: &[LocatedFile], cut: bool) -> io::Result<u32> {
+    write_expected(owner, files, cut, None)
+}
+pub fn write_if_sequence(owner: isize, files: &[LocatedFile], cut: bool, expected: u32) -> io::Result<u32> {
+    write_expected(owner, files, cut, Some(expected))
+}
+fn write_expected(owner: isize, files: &[LocatedFile], cut: bool, expected: Option<u32>) -> io::Result<u32> {
     if files.is_empty() || files.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
         return Err(io::Error::other("clipboard capture is empty/too large"));
     }
@@ -94,6 +100,9 @@ pub fn write(owner: isize, files: &[LocatedFile], cut: bool) -> io::Result<u32> 
     let effect = effect_format();
     if effect == 0 {return Err(io::Error::other(format!("暂时无法写入复制或剪切信息，请重试。详细原因：{}",io::Error::last_os_error())));}
     let _open = open(owner)?;
+    if expected.is_some_and(|expected| sequence() != expected) {
+        return Err(io::Error::other("剪贴板已变化，未覆盖当前内容"));
+    }
     if unsafe { EmptyClipboard() } == 0 {
         return Err(io::Error::last_os_error());
     }

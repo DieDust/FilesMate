@@ -108,43 +108,73 @@ impl Browser {
         });
     }
 
+    pub(crate) fn cancel_recycle_decision(&mut self, operation: u64, cx: &mut Context<Self>) {
+        if self.operations.read(cx).operation_policy.pending_delete_operation() == Some(operation) {
+            self.cancel_settings_delete(cx);
+            self.restore_list_focus = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_recycle_confirmation(
+        &self, operation: u64, window: &Window, frame: &semantic::Frame, cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::operation_dialog::{self as dialog, Tone};
+        use fm_settings::localization::{format, tr};
+        let hub = self.operations.read(cx);
+        let pending = hub.operation_policy.pending_delete().filter(|p| p.operation == operation)?;
+        let allowed = hub.settings_delete_available();
+        let count = pending.files.len();
+        let t = self.theme.read(cx).clone();
+        let heading = format("将这 {} 个项目移入回收站？", &[("0", count.to_string())]);
+        let header = dialog::heading(heading, crate::ui_catalog::Glyph::Recycle, &t);
+        let row_height = (t.details_font_size * 1.25 + 9.).ceil().max(26.);
+        let row_frame = frame.clone();
+        let row_theme = t.clone();
+        let files = uniform_list("recycle-confirmation-files", count, move |visible, _, _| {
+            visible.map(|i| {
+                let label = pending.files[i].path.display().to_string();
+                let row = div().w_full().h(px(row_height)).px(px(8.)).flex().items_center()
+                    .when(i % 2 == 1, |row| row.bg(rgb(row_theme.canvas)))
+                    .child(dialog::line(("recycle-confirmation-path", i), label.clone(), &row_theme,
+                        crate::ui_elided_label::Elide::Directory));
+                semantic::element(row, 80000 + i as u64, 1, Role::Label, label, None, None, &row_frame)
+            }).collect::<Vec<_>>()
+        }).w_full().h(px(count.min(6) as f32 * row_height));
+        let body = div().flex().flex_col().gap(px(8.))
+            .child(dialog::subtitle(tr("operation.recycle_restore"), &t))
+            .child(div().w_full().min_w_0().overflow_hidden()
+                .border_1().border_color(rgb(t.border)).rounded(px(ui_style::Metrics::new(&t).control_radius))
+                .child(files));
+        let cancel = dialog::button(self, dialog::CANCEL_RECYCLE, tr("取消"), Tone::Quiet, true,
+            move |host, cx| host.cancel_recycle_decision(operation, cx), frame, cx);
+        let confirm = dialog::button(self, dialog::RECYCLE, tr("确认移入回收站"), Tone::Primary, allowed,
+            move |host, cx| {
+                let submitted = host.operations.update(cx, |hub, cx| {
+                    if hub.operation_policy.pending_delete_operation() != Some(operation) { return false; }
+                    if !hub.settings_delete_available() {
+                        hub.message = tr("回收站任务仍在运行，待确认操作未执行。").into();
+                        cx.notify();
+                        return false;
+                    }
+                    hub.confirm_preference_delete(operation, cx);
+                    hub.operation_policy.pending_delete_operation().is_none()
+                });
+                if submitted {
+                    host.restore_list_focus = true;
+                    cx.notify();
+                }
+            }, frame, cx);
+        let footer = dialog::actions().child(cancel).child(confirm);
+        Some(dialog::panel("recycle-confirmation-card", window, dialog::width(window, 530.), &t, header, body, footer))
+    }
+
     pub(crate) fn render_settings_operation_feedback(&self, frame: &semantic::Frame, window:&Window, cx: &mut Context<Self>) -> Div {
         if self.workspace.as_ref().is_some_and(|b|b.embedded.is_some()) { return div(); }
         let t = self.theme.read(cx).clone();
-        let hub = self.operations.read(cx);
-        let pending = hub.operation_policy.pending_delete();
-        let allowed = hub.settings_delete_available();
-
         let mut result = div().relative().w_full().min_w_0().flex_none().flex().flex_col();
         if !crate::workspace_host::panel_mode(self) {
             result=result.child(self.render_quick_hotkey_details(frame,window,cx));
-        }
-        if let Some(pending) = pending {
-            let operation = pending.operation;
-            let heading = fm_settings::localization::format("将这 {} 个项目移入回收站？", &[("0", format!("{}", pending.files.len()))]);
-            let files = div().id("settings-captured-delete-files").w_full().min_w_0().max_h(px(160.))
-                .overflow_y_scroll().children(pending.files.into_iter().enumerate().map(|(i, file)| {
-                    let label = file.path.display().to_string();
-                    semantic::element(div().w_full().min_w_0().child(crate::ui_elided_label::label(
-                        label.clone(), t.details_font_size, crate::ui_elided_label::Elide::Middle)),
-                        80000 + i as u64, 1, Role::Label, label, None, None, frame)
-                }));
-            let confirm = self.settings_button(53476, fm_settings::localization::tr("确认移入回收站"), allowed, move |host, cx| {
-                host.operations.update(cx, |hub, cx| {
-                    // Recheck every live host gate, including native Shell/drag and uncertain outcomes.
-                    if !hub.settings_delete_available() {
-                        hub.message = fm_settings::localization::tr("回收站任务仍在运行，待确认操作未执行。").into();
-                        cx.notify();
-                        return;
-                    }
-                    hub.confirm_preference_delete(operation, cx);
-                });
-            }, cx);
-            let cancel = self.settings_button(53477, fm_settings::localization::tr("取消"), true, |host, cx| host.cancel_settings_delete(cx), cx);
-            result = result.child(div().w_full().min_w_0().px_3().py_2().flex().flex_col().gap_2()
-                .bg(ui_style::surface(&t, t.panel)).border_t_1().border_color(rgb(t.border))
-                .child(semantic::element(div().child(heading.clone()), 53478, 1, Role::Label, heading, None, None, frame))
-                .child(files).child(div().flex().flex_wrap().gap_2().child(cancel).child(confirm)));
         }
         // Running transfers and recycle requests use the floating progress card.
         let standalone = !self.is_primary && !matches!(self.tabs[self.active].kind, TabKind::Home | TabKind::Recycle);

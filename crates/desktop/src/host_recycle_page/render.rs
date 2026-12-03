@@ -384,6 +384,7 @@ impl Browser {
             .capture_any_mouse_up(cx.listener(|s, e: &MouseUpEvent, _, _| {if e.button == MouseButton::Left {s.scroll_drag = None;}}))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, _| s.scroll_drag = None))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.operation_decision_open(cx) { return; }
                 if s.page_global_search_focused(w, cx) || s.path_input.read(cx).focus.is_focused(w) { return; }
                 if e.keystroke.modifiers.control && e.keystroke.key == "enter" {
                     let session = s.tabs[s.active].session.id;
@@ -392,6 +393,7 @@ impl Browser {
                     cx.stop_propagation();
                 } else if s.recycle_key(&e.keystroke.key, e.keystroke.modifiers, cx) { cx.stop_propagation(); }
             })).child(shell).children(self.render_listing_filter(frame, cx));
+        let root = self.with_operation_decision(root, w, frame, cx);
         semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
             "FilesMate", None, None, frame).root(workspace_host::pane_native_bridge(self)).into_any_element()
     }

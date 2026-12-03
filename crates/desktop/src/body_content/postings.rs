@@ -4,7 +4,7 @@ use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib
 use rusqlite::{Connection, OptionalExtension, params, types::{ToSqlOutput, ValueRef}};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt::Write,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -41,21 +41,23 @@ const PACK_MIN: usize = 1024;
 
 pub(super) struct Store(Connection);
 
-pub(super) struct IndexedVersion {
-    path: String,
-    size: u64,
-    modified: u64,
-    retry_after: i64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachedVersion {
+    Indexed,
+    Skipped,
 }
 
-impl IndexedVersion {
-    pub(super) fn was_skipped(&self) -> bool { self.retry_after > 0 }
-
-    pub(super) fn covers(&self, entry: &Entry, now: i64) -> bool {
-        entry.file.path.to_str() == Some(self.path.as_str())
-            && entry.size == self.size && entry.modified_ms == self.modified
-            && (self.retry_after == 0 || self.retry_after > now)
+fn cached_version(row: &rusqlite::Row<'_>, column: usize, entry: &Entry, at: i64)
+    -> rusqlite::Result<Option<CachedVersion>> {
+    let (Some(path), ValueRef::Text(stored)) = (entry.file.path.to_str(), row.get_ref(column)?) else {
+        return Ok(None);
+    };
+    if path.as_bytes() != stored || row.get::<_, i64>(column + 1)? != entry.size as i64
+        || row.get::<_, i64>(column + 2)? != entry.modified_ms as i64 {
+        return Ok(None);
     }
+    let retry: i64 = row.get(column + 3)?;
+    Ok((retry == 0 || retry > at).then_some(if retry > 0 { CachedVersion::Skipped } else { CachedVersion::Indexed }))
 }
 
 pub(super) struct Extracted {
@@ -166,16 +168,46 @@ impl Store {
         Ok(true)
     }
 
-    pub(super) fn versions(&self) -> rusqlite::Result<HashMap<FileId, IndexedVersion>> {
-        let mut statement = self.0.prepare(
-            "SELECT volume,object,path,size,modified,retry_after FROM documents",
+    pub(super) fn visit_versions<'a>(&self, entries: &'a [Entry], now: i64,
+        mut visit: impl FnMut(&'a Entry, Option<CachedVersion>)) -> rusqlite::Result<()> {
+        if entries.is_empty() { return Ok(()); }
+        let read = self.0.unchecked_transaction()?;
+        // Random lookups keep small scopes independent of historical index
+        // size. When candidates cover most of the store, a single sequential
+        // scan is faster and retains only compact candidate positions in RAM.
+        let cutoff = i64::try_from(entries.len().saturating_mul(2)).unwrap_or(i64::MAX);
+        let sparse: bool = read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents LIMIT 1 OFFSET ?1)", [cutoff], |row| row.get(0),
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((FileId { volume: row.get::<_, i64>(0)? as u64, object: row.get::<_, i64>(1)? as u64 },
-                IndexedVersion { path: row.get(2)?, size: row.get::<_, i64>(3)? as u64,
-                    modified: row.get::<_, i64>(4)? as u64, retry_after: row.get(5)? }))
-        })?;
-        rows.collect()
+        if sparse {
+            let mut statement = read.prepare(
+                "SELECT path,size,modified,retry_after FROM documents WHERE volume=?1 AND object=?2",
+            )?;
+            for entry in entries {
+                let id = entry.file.id;
+                let version = statement.query_row(params![id.volume as i64, id.object as i64],
+                    |row| cached_version(row, 0, entry, now)).optional()?.flatten();
+                visit(entry, version);
+            }
+        } else {
+            let pair = |entry: &Entry| (entry.file.id.volume as i64, entry.file.id.object as i64);
+            let mut positions: Vec<_> = entries.iter().enumerate().map(|(index, entry)| (pair(entry), index)).collect();
+            positions.sort_unstable();
+            let mut versions = vec![None; entries.len()];
+            let mut statement = read.prepare("SELECT volume,object,path,size,modified,retry_after FROM documents")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = (row.get(0)?, row.get(1)?);
+                let start = positions.partition_point(|(other, _)| *other < id);
+                for &(_, index) in positions[start..].iter().take_while(|(other, _)| *other == id) {
+                    versions[index] = cached_version(row, 2, &entries[index], now)?;
+                }
+            }
+            for (entry, version) in entries.iter().zip(versions) {
+                visit(entry, version);
+            }
+        }
+        read.commit()
     }
 
     pub(super) fn write(&mut self, docs: &[Extracted]) -> rusqlite::Result<()> {
@@ -290,6 +322,46 @@ impl Match<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_version_lookup_preserves_identity_metadata_and_retry_time() -> rusqlite::Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        let mut entry = Entry {
+            file: fm_contracts::LocatedFile { id: FileId { volume: 1, object: u64::MAX }, path: r"C:\test\note.txt".into() },
+            name: "note.txt".into(), is_dir: false, size: 100, modified_ms: 5,
+            is_link: false, details: Default::default(),
+        };
+        let mut candidates = Vec::new();
+        db.0.execute(r"INSERT INTO documents VALUES(1,1,-1,'C:\test\note.txt',100,5,5,'indexed',0)", [])?;
+        candidates.push(entry.clone());
+        db.0.execute(r"INSERT INTO documents VALUES(2,1,2,'C:\test\note.txt',100,5,5,NULL,60)", [])?;
+        entry.file.id.object = 2;
+        candidates.push(entry.clone());
+        db.0.execute(r"INSERT INTO documents VALUES(3,1,3,'C:\test\note.txt',100,5,5,NULL,50)", [])?;
+        entry.file.id.object = 3;
+        candidates.push(entry.clone());
+        entry.file.id.object = u64::MAX;
+        entry.size += 1;
+        candidates.push(entry.clone());
+        entry.size -= 1;
+        entry.modified_ms += 1;
+        candidates.push(entry.clone());
+        entry.modified_ms -= 1;
+        entry.file.path = r"C:\test\moved.txt".into();
+        candidates.push(entry);
+        let verify = || -> rusqlite::Result<()> {
+            let mut versions = Vec::new();
+            db.visit_versions(&candidates, 50, |_, version| versions.push(version))?;
+            assert_eq!(versions, [Some(CachedVersion::Indexed), Some(CachedVersion::Skipped), None, None, None, None]);
+            Ok(())
+        };
+        verify()?;
+        for id in 4..20 {
+            db.0.execute("INSERT INTO documents VALUES(?1,2,?1,'unused',0,0,0,NULL,0)", [id])?;
+        }
+        verify()?;
+        Ok(())
+    }
 
     #[test]
     fn a_materialized_scope_requires_the_exact_stamp_and_keeps_a_bounded_history() -> rusqlite::Result<()> {

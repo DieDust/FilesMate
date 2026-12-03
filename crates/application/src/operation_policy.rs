@@ -60,6 +60,9 @@ impl Gate {
             files: p.request.captured.sources.clone(),
         })
     }
+    pub fn pending_delete_operation(&self) -> Option<u64> {
+        self.pending.as_ref().map(|p| p.request.captured.id)
+    }
     /// Integration calls only from the affirmative action for this exact displayed operation.
     pub fn confirm_delete(&mut self, operation: u64) -> Result<Admitted, String> {
         if self

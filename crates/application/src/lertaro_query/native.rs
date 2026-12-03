@@ -123,7 +123,7 @@ impl Source {
     }
 
     pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
-        -> Result<(u64, Vec<wire::Hit>, Option<usize>), String>
+        -> Result<(u64, Vec<Entry>, Option<usize>), String>
     {
         let _timing = fm_contracts::directory_timing::Span::new("native_filename_query", &self.root.path);
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
@@ -326,7 +326,7 @@ impl Source {
             return Err("Query cancelled".into());
         }
         Ok((revision + pending_revision,
-            hits.into_sorted_vec().into_iter().map(|hit| from_entry(hit.entry)).collect(),
+            hits.into_sorted_vec().into_iter().map(|hit| hit.entry).collect(),
             (complete && inspected_all && pending.as_ref().is_none_or(|view| view.complete)).then_some(matched)))
     }
 }
@@ -480,16 +480,13 @@ impl TopHits {
         Ok(Self { limit: query.limit as usize, order: Box::new(order), entries: Vec::new() })
     }
 
-    pub(super) fn add(&mut self, hits: Vec<wire::Hit>) -> Result<(), String> {
-        if hits.is_empty() { return Ok(()); }
-        if hits.iter().any(|hit| hit.native_entry.is_none()) {
-            return Err("Native result is missing file metadata".into());
-        }
+    pub(super) fn add(&mut self, hits: Vec<Entry>) {
+        if hits.is_empty() { return; }
         // Each source already uses this same ordering. Keep only the best
         // unique results so a slow source cannot leave all prior rows resident.
         let capacity = self.limit.min(self.entries.len() + hits.len());
         let mut prior = std::mem::take(&mut self.entries).into_iter().peekable();
-        let mut incoming = hits.into_iter().map(|hit| hit.native_entry.expect("checked metadata")).peekable();
+        let mut incoming = hits.into_iter().peekable();
         let mut merged = Vec::with_capacity(capacity);
         let mut unique = HashSet::with_capacity(capacity);
         while merged.len() < self.limit {
@@ -505,7 +502,6 @@ impl TopHits {
             }
         }
         self.entries = merged;
-        Ok(())
     }
 
     pub(super) fn into_hits(self) -> Vec<wire::Hit> {
@@ -550,7 +546,7 @@ fn native_candidates_are_filtered_before_the_cap_and_keep_the_verified_scope() {
     let (revision, hits, matched) = source.query(&query, &active, &active).unwrap();
     assert_eq!(matched, Some(1));
     assert_eq!(hits.len(), 1);
-    let entry = hits[0].native_entry.as_ref().unwrap();
+    let entry = &hits[0];
     assert_eq!(entry.name, "规划 PLAN-large.txt");
     assert_eq!(entry.size, 2048);
     assert_eq!(entry.file, fm_platform_windows::locate(&entry.file.path).unwrap());
@@ -617,8 +613,7 @@ fn native_batches_keep_live_metadata_ranking_and_exact_counts() {
     assert_eq!(revision, query.directory.unwrap().source_revision);
     assert_eq!(matched, Some(61));
     assert_eq!(hits.len(), 52);
-    for (hit, index) in hits.iter().zip((105..=156).rev()) {
-        let entry = hit.native_entry.as_ref().unwrap();
+    for (entry, index) in hits.iter().zip((105..=156).rev()) {
         assert_eq!(entry.name, format!("Report-{index:03}.TXT"));
         assert_eq!(entry.size, (2048 + index) as u64);
         assert_eq!(entry.file, fm_platform_windows::locate(&entry.file.path).unwrap());

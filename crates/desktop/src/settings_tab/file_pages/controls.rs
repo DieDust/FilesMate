@@ -5,7 +5,7 @@ use super::super::{
     filter_sort_binding::Section,
 };
 use crate::{Browser, ui_catalog::Glyph, ui_style};
-use fm_contracts::{EntryGrouping, SortKey, operation_preferences::{ConflictPolicy, DeletePolicy}};
+use fm_contracts::{EntryGrouping, SortKey, operation_preferences::ConflictPolicy};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::tr;
 use gpui::{prelude::*, *};
@@ -14,7 +14,6 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 pub(crate) enum FilesChoice {
     Conflict(ConflictPolicy),
-    Delete(DeletePolicy),
     Group(EntryGrouping),
     Sort(SortKey),
     Descending(bool),
@@ -23,7 +22,6 @@ impl FilesChoice {
     fn apply(self, p: &mut fm_settings::Preferences) {
         match self {
             Self::Conflict(value) => p.operations.conflict = value,
-            Self::Delete(value) => p.operations.delete = value,
             Self::Group(value) => p.view.grouping = value,
             Self::Sort(value) => p.sort = value,
             Self::Descending(value) => p.descending = value,

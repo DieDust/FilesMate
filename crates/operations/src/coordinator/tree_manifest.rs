@@ -3,6 +3,7 @@ use super::*;
 use std::{
     io::{Seek, SeekFrom},
     os::windows::fs::MetadataExt,
+    sync::atomic::AtomicUsize,
     thread,
 };
 
@@ -48,10 +49,12 @@ impl Reader {
         recycle: bool,
     ) -> io::Result<Vec<Stamp>> {
         check(cancel)?;
+        let budget = AtomicUsize::new(0);
         let read = ReadTree {
             root,
             cancel,
             recycle,
+            budget: &budget,
         };
         let root_facts = match owned {
             Some(handle) => platform::verify(root).and_then(|()| source_snapshot::read(handle)),
@@ -62,25 +65,17 @@ impl Reader {
             return Err(error("source identity changed while reading"));
         }
         check_attributes(root_facts.attributes)?;
+        read.reserve_path(&root.path)?;
         let mut queue = VecDeque::from([Node {
             path: root.path.clone(),
             directory: root_facts.attributes & DIRECTORY != 0,
         }]);
         let mut files = Vec::new();
         let mut stamps = Vec::new();
-        let mut path_budget = 0usize;
         let mut hash_buffer = Vec::new();
         let mut small_files = owned.is_none();
         while let Some(node) = queue.pop_front() {
             check(cancel)?;
-            use std::os::windows::ffi::OsStrExt;
-            path_budget =
-                path_budget.saturating_add(node.path.as_os_str().encode_wide().count() * 4 + 256);
-            if path_budget > TREE_PATH_MEMORY_LIMIT {
-                return Err(error(
-                    "tree path/metadata budget reached; original retained, no truncation",
-                ));
-            }
             if node.directory {
                 let handle;
                 let directory = if node.path == root.path
@@ -104,11 +99,15 @@ impl Reader {
                             "tree exceeds 65536-entry safety budget; nothing silently truncated",
                         ));
                     }
-                    let meta = entry.metadata().map_err(|e| read.named(&entry.path(), e))?;
+                    let path = entry.path();
+                    // Count queued paths before retaining them. A wide directory
+                    // cannot build an unbounded queue before its first child is read.
+                    read.reserve_path(&path)?;
+                    let meta = entry.metadata().map_err(|e| read.named(&path, e))?;
                     check_attributes(meta.file_attributes())?;
                     small_files &= meta.len() <= MAX_PARALLEL_FILE_BYTES || meta.is_dir();
                     queue.push_back(Node {
-                        path: entry.path(),
+                        path,
                         directory: meta.is_dir(),
                     });
                 }
@@ -149,9 +148,27 @@ struct ReadTree<'a> {
     root: &'a LocatedFile,
     cancel: &'a Cancel,
     recycle: bool,
+    budget: &'a AtomicUsize,
 }
 
 impl ReadTree<'_> {
+    fn reserve(self, bytes: usize) -> io::Result<()> {
+        self.budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= TREE_PATH_MEMORY_LIMIT)
+            })
+            .map(|_| ())
+            .map_err(|_| error("tree path/metadata budget reached; original retained, no truncation"))
+    }
+
+    fn reserve_path(self, path: &Path) -> io::Result<()> {
+        let absolute = path.as_os_str().as_encoded_bytes().len();
+        let relative = path.strip_prefix(&self.root.path).map_err(io::Error::other)?;
+        // A queued Node and the completed Stamp can briefly own the absolute
+        // path together. The retained relative name is charged separately.
+        self.reserve(absolute.saturating_mul(2).saturating_add(relative.as_os_str().as_encoded_bytes().len()).saturating_add(256))
+    }
+
     fn named(self, path: &Path, e: io::Error) -> io::Error {
         if self.recycle && matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
             io::Error::new(e.kind(), format!("{}: {}", path.display(), e))
@@ -216,6 +233,12 @@ impl ReadTree<'_> {
             fingerprint(&mut handle, self.cancel, buffer)?
         };
         let streams = streams::stamp(handle, &file, self.cancel, buffer)?;
+        let stream_bytes = streams.iter().fold(0usize, |total, stream| {
+            total.saturating_add(size_of::<streams::StreamStamp>()).saturating_add(stream.name.len().saturating_mul(2))
+        });
+        if stream_bytes != 0 {
+            self.reserve(stream_bytes)?;
+        }
         if !node.directory {
             let after = handle.metadata()?;
             if after.len() != facts.bytes || after.last_write_time() != facts.modified_100ns {

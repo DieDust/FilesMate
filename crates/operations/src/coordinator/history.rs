@@ -243,6 +243,8 @@ fn read_state_mode(file: &mut File, prepared: bool) -> io::Result<(RecoveryRevie
             // exact typed encoding as well; never waive the checksum on migration.
             let matches = record["sha256"].as_str() == Some(&digest)
                 || record["sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(
+                    stamp_receipt::compact_v1_bytes(&candidate).map_err(io::Error::other)?)))
+                || record["sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(
                     stamp_receipt::legacy_recovery_bytes(&candidate).map_err(io::Error::other)?)))
                 || record["sha256"].as_str() == Some(&format!("{:x}", Sha256::digest(
                     stamp_receipt::legacy_bytes(&candidate).map_err(io::Error::other)?)));

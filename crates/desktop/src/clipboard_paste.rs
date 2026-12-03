@@ -70,7 +70,7 @@ impl Browser {
     pub(super) fn clipboard_selection_owns_create(&self, hub: &crate::OperationHub) -> bool {
         self.workspace_policy.pasted.as_ref().is_some_and(|paste| {
             paste.auto_rename && paste.matches(&self.tabs[self.active])
-                && hub.completed_creates.back().is_some_and(|receipt| {
+                && hub.operation_completions.back().is_some_and(|receipt| {
                     receipt.operation == paste.operation && receipt.destination.is_some()
                 })
         })
@@ -163,7 +163,7 @@ impl Browser {
         }
         if matches!(paste.phase, Phase::Creating) {
             let hub = self.operations.read(cx);
-            let Some(receipt) = hub.completed_creates.iter().find(|receipt| receipt.operation == paste.operation) else {
+            let Some(receipt) = hub.operation_completions.iter().find(|receipt| receipt.operation == paste.operation) else {
                 self.workspace_policy.pasted = Some(paste);
                 return;
             };

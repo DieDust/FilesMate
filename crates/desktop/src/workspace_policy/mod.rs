@@ -386,7 +386,7 @@ impl Browser {
     pub(crate) fn sync_inline_rename(&mut self, cx: &mut Context<Self>) {
         if let Some((session,path,operation))=self.workspace_policy.pending_created.clone() {
             let tab=&mut self.tabs[self.active];
-            let completed=self.operations.read(cx).completed_creates.iter()
+            let completed=self.operations.read(cx).operation_completions.iter()
                 .find(|receipt| receipt.operation == operation).map(|receipt| receipt.complete);
             if tab.session.id!=session || path.parent()!=Some(tab.session.directory.as_path()) || completed==Some(false) {
                 self.workspace_policy.pending_created=None;

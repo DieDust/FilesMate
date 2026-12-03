@@ -166,7 +166,7 @@ impl Browser {
             tabs: div().into_any_element(), navigation, sidebar, bookmarks, toolbar,
             collection: None, content, preview: None, status,
         }, w, cx);
-        semantic::element(div().size_full().flex().flex_col().bg(ui_style::surface(&t, t.canvas))
+        let root = div().size_full().flex().flex_col().bg(ui_style::surface(&t, t.canvas))
             .font(ui_style::font(&t)).text_color(rgb(t.text)).text_size(px(t.font_size)).track_focus(&self.focus)
             .key_context("TagPage")
             .on_action(cx.listener(|host, _: &CancelTask, _, cx| {
@@ -177,7 +177,9 @@ impl Browser {
             .on_action(cx.listener(|host, _: &CloseTab, _, cx| host.close_active_tab(cx)))
             .on_action(cx.listener(|host, _: &OpenSettings, _, cx| host.open_settings(cx)))
             .child(shell).child(self.render_settings_operation_feedback(frame, w, cx))
-            .children(self.render_tag_selection_card(frame, w, cx)),
+            .children(self.render_tag_selection_card(frame, w, cx));
+        let root = self.with_operation_decision(root, w, frame, cx);
+        semantic::element(root,
             1, 1, Role::Window, label, None, None, frame).root(workspace_host::pane_native_bridge(self)).into_any_element()
     }
 

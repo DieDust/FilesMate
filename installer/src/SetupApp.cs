@@ -995,6 +995,16 @@ namespace FilesMate.Setup
                 expectedInstalledTable="6de373b70bf59f231318f1a38bd2b9c279ed58780d1f49bdf172c051ea16beef";
                 hasTrayExit = true;
             }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish279") {
+                expectedTable="e65abd24d7769822738be693bd82a33109d7a003b0550815db56c56c458fa1e5";
+                expectedInstalledTable="5cb36b4c1a68e5cc5792ff8879630ebf3aee98dcfd35c023139d7f9f272b746f";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261204.polish280") {
+                expectedTable="fde99d6a7ca864fe07db5fd717071228f955c06026145b7a7c036b685d8cd14c";
+                expectedInstalledTable="57f8252d801427ddeb7271c772807e790349178685f92bac4cf5cde2ed59b0ce";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

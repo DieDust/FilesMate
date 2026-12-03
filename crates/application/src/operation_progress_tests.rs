@@ -167,6 +167,8 @@ fn progress_data_conflicts_paths_and_control_capabilities() {
         source: r.captured.sources[0].clone(),
         existing: file(100, "target/已存在.txt"),
         directory: false,
+        comparison: None,
+        roster: Default::default(),
     });
     let s = t.snapshot();
     assert_eq!(s.status, FileProgressStatus::WaitingForConflict);

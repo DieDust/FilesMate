@@ -23,6 +23,8 @@ struct Offer {
 enum Target<'a> { Folder(&'a LocatedFile), Recycle }
 enum StoredTarget { Folder(LocatedFile), Recycle }
 
+const INVALID: &str = "drag.destination.invalid";
+
 impl Hint {
     pub(crate) fn capture(&self, sources: Vec<LocatedFile>) {
         let mut state = self.0.borrow_mut();
@@ -47,9 +49,13 @@ impl Hint {
             }
             StoredTarget::Recycle => Some(tr(if recycle_allowed(modifiers) && count > 0 {
                 "移到回收站"
-            } else { "drag.destination.invalid" }).to_owned()),
+            } else { INVALID }).to_owned()),
         }
     }
+}
+
+pub(crate) fn folder_highlight_allowed(drag: &FileDrag, folder: &LocatedFile, modifiers: Modifiers) -> bool {
+    drag.claim.valid() && operation(&drag.destination.0.borrow().sources, drag.count, folder, modifiers) != INVALID
 }
 
 fn operation(
@@ -63,23 +69,23 @@ fn operation(
         || modifiers.alt
         || modifiers.control && modifiers.shift
     {
-        return "drag.destination.invalid";
+        return INVALID;
     }
-    let complete = files.len() == count;
-    if complete {
+    if !files.is_empty() {
         let target = fm_contracts::path_key(&folder.path);
+        let ancestors: Vec<_> = folder.path.ancestors().skip(1).map(fm_contracts::path_key).collect();
         if files.iter().any(|file| {
             file.id == folder.id
                 || file
                     .path
                     .parent()
                     .is_some_and(|parent| fm_contracts::path_key(parent) == target)
-                || folder.path.ancestors().skip(1).any(|parent| {
-                    fm_contracts::path_key(parent) == fm_contracts::path_key(&file.path)
-                })
+                || ancestors.contains(&fm_contracts::path_key(&file.path))
         }) {
-            return "drag.destination.invalid";
+            return INVALID;
         }
+    }
+    if files.len() == count {
         return match transfer_kind(
             DropModifiers {
                 control: modifiers.control,
@@ -91,7 +97,7 @@ fn operation(
         ) {
             Ok(OperationKind::Move) => "drag.destination.move",
             Ok(OperationKind::Copy) => "drag.destination.copy",
-            _ => "drag.destination.invalid",
+            _ => INVALID,
         };
     }
     if modifiers.control {
@@ -218,5 +224,17 @@ mod tests {
             operation(&files, 2, &local, Modifiers::default()),
             "drag.destination.drop"
         );
+    }
+
+    #[test]
+    fn previews_reject_known_invalid_folder_drops_even_with_offscreen_sources() {
+        let parent = file(2, 2, r"D:\source");
+        let descendant = file(2, 3, r"D:\source\project");
+        let elsewhere = file(3, 4, r"E:\projects");
+        assert_eq!(operation(std::slice::from_ref(&parent), 3, &parent, Modifiers::default()), INVALID);
+        assert_eq!(operation(std::slice::from_ref(&parent), 3, &descendant, Modifiers::default()), INVALID);
+        assert_eq!(operation(&[], 0, &elsewhere, Modifiers::default()), INVALID);
+        assert_eq!(operation(&[], 2, &elsewhere, Modifiers { alt: true, ..Default::default() }), INVALID);
+        assert_eq!(operation(&[], 2, &elsewhere, Modifiers::default()), "drag.destination.drop");
     }
 }

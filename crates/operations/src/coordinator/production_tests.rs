@@ -398,6 +398,56 @@ fn production_tree_receipt_handles_4096_files_and_legacy_restart() {
 }
 
 #[test]
+fn production_keyboard_pastes_large_directory_and_preserves_history() {
+    use std::os::windows::ffi::OsStrExt;
+
+    const FILES: usize = 16_000;
+    let mut fixture = Fixture::new();
+    let source = fixture.root.join("src/project");
+    let target = fixture.root.join("dst");
+    let letter_count = 222usize.saturating_sub(source.as_os_str().encode_wide().count() + 16);
+    let nested = "n".repeat(letter_count.max(16));
+    let branch = source.join(&nested);
+    fs::create_dir_all(&branch).unwrap();
+    for i in 0..FILES {
+        fs::write(branch.join(format!("item-{i:05}.txt")), (i as u64).to_le_bytes()).unwrap();
+    }
+    let first = branch.join("item-00000.txt");
+    let last = branch.join("item-15999.txt");
+    let previous_path_charge = FILES * (last.as_os_str().encode_wide().count() * 4 + 256);
+    assert!(previous_path_charge > 16 * 1024 * 1024);
+    fs::write(branch.join("item-00000.txt:details"), b"owned named data").unwrap();
+
+    let mut request = fixture.request(FileCommand::Transfer(OperationKind::Copy), &[source.clone()], &target);
+    request.captured.origin = CommandOrigin::Keyboard;
+    let report = fixture.run(&request);
+    if !matches!(report.items.as_slice(), [item] if matches!(item.state, ItemState::Complete)) {
+        assert_eq!(fs::read(&first).unwrap(), 0u64.to_le_bytes());
+        assert_eq!(fs::read(&last).unwrap(), ((FILES - 1) as u64).to_le_bytes());
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        panic!("keyboard directory paste did not complete: {report:?}");
+    }
+    assert!(report.items[0].undoable);
+    assert!(!report.items[0].source_removed);
+    let copied = target.join("project").join(&nested);
+    assert_eq!(fs::read_dir(&copied).unwrap().count(), FILES);
+    assert_eq!(fs::read(copied.join("item-00000.txt:details")).unwrap(), b"owned named data");
+    for i in 0..FILES {
+        assert_eq!(fs::read(copied.join(format!("item-{i:05}.txt"))).unwrap(), (i as u64).to_le_bytes());
+    }
+
+    let journal = fixture.c().journal_path.clone();
+    fixture.coordinator = None;
+    fixture.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &journal).unwrap());
+    complete(&fixture.history(FileCommand::Undo));
+    assert!(!copied.exists());
+    assert_eq!(fs::read(&last).unwrap(), ((FILES - 1) as u64).to_le_bytes());
+    complete(&fixture.history(FileCommand::Redo));
+    assert_eq!(fs::read_dir(&copied).unwrap().count(), FILES);
+    assert_eq!(fs::read(copied.join("item-00000.txt:details")).unwrap(), b"owned named data");
+}
+
+#[test]
 fn production_legacy_stamp_checkpoint_remains_verified_and_tampering_rejected() {
     let mut f=Fixture::new();let source=f.root.join("src/old.txt");fs::write(&source,b"legacy").unwrap();
     let target=f.root.join("dst");let r=f.request(FileCommand::Transfer(OperationKind::Copy),&[source],&target);complete(&f.run(&r));

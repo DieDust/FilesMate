@@ -106,6 +106,7 @@ impl Coordinator {
                 item,
                 &staged,
                 name.as_ref(),
+                &stamp,
                 bytes.len() as u64,
                 metadata,
                 cancel,

@@ -319,29 +319,27 @@ fn extraction_order(entry: &Entry) -> usize {
     document_extension(entry).map(|(rank, _)| rank).unwrap_or(usize::MAX)
 }
 
-fn pending_entries<'a>(entries: &'a [Entry], versions: &mut HashMap<FileId, postings::IndexedVersion>,
-    job: &Refresh) -> Vec<&'a Entry>
+fn pending_entries<'a>(entries: &'a [Entry], db: &postings::Store,
+    job: &Refresh) -> Result<Vec<&'a Entry>, String>
 {
     let mut pending = Vec::new();
     let mut skipped = 0;
     let mut covered = 0;
-    let now = postings::now();
-    for entry in entries {
-        let Some((_, extension)) = document_extension(entry) else { continue; };
-        if let Some(record) = versions.remove(&entry.file.id).filter(|record| record.covers(entry, now)) {
-            if record.was_skipped() { skipped += 1; } else { covered += 1; }
-        } else if entry.size > formats::source_limit(extension) {
-            skipped += 1;
-        } else {
-            pending.push(entry);
+    db.visit_versions(entries, postings::now(), |entry, version| {
+        let Some((_, extension)) = document_extension(entry) else { return; };
+        match version {
+            Some(postings::CachedVersion::Indexed) => covered += 1,
+            Some(postings::CachedVersion::Skipped) => skipped += 1,
+            None if entry.size > formats::source_limit(extension) => skipped += 1,
+            None => pending.push(entry),
         }
-    }
+    }).map_err(index_error)?;
     job.revise(|state| {
         state.covered += covered;
         state.skipped += skipped;
         state.remaining += pending.len();
     });
-    pending
+    Ok(pending)
 }
 
 fn record_candidates(phase: &str, count: usize, partial: bool, started: Instant) {
@@ -395,11 +393,10 @@ fn refresh(query: &Query, source: u64, job: &Refresh, probe: ScopeProbe) -> Resu
             None
         };
         let writer = writer_lease(&dir, source, limit)?;
-        let mut versions = db.versions().map_err(index_error)?;
-        let mut pending = pending_entries(&entries, &mut versions, job);
+        let mut pending = pending_entries(&entries, &db, job)?;
         let mut bytes = 0;
         let mut first_commit = true;
-        let mut write_batch = |pending: &mut &[&Entry], byte_limit: u64| -> Result<bool, String> {
+        let mut write_batch = |db: &mut postings::Store, pending: &mut &[&Entry], byte_limit: u64| -> Result<bool, String> {
             let Some(first) = pending.first() else { return Ok(false); };
             check_source(source)?;
             if Instant::now() >= limit || bytes >= byte_limit { return Ok(false); }
@@ -461,7 +458,7 @@ fn refresh(query: &Query, source: u64, job: &Refresh, probe: ScopeProbe) -> Resu
             let overlap_limit = MAX_SOURCE_BYTES.saturating_sub(reserve);
             let mut next = pending.as_slice();
             while !expansion.is_finished() && Instant::now() < scan_limit
-                && write_batch(&mut next, overlap_limit).inspect_err(|_| cancel.cancel())? {}
+                && write_batch(&mut db, &mut next, overlap_limit).inspect_err(|_| cancel.cancel())? {}
             let consumed = pending.len() - next.len();
             pending.drain(..consumed);
             expansion.join().map_err(|_| "正文候选补扫已中断".to_owned())??
@@ -476,12 +473,11 @@ fn refresh(query: &Query, source: u64, job: &Refresh, probe: ScopeProbe) -> Resu
                 state.total += additional.len();
                 state.partial = incomplete;
             });
-            pending.extend(pending_entries(&additional, &mut versions, job));
+            pending.extend(pending_entries(&additional, &db, job)?);
             pending.sort_by_key(|entry| extraction_order(entry));
         }
-        drop(versions);
         let mut pending = pending.as_slice();
-        while write_batch(&mut pending, MAX_SOURCE_BYTES)? {}
+        while write_batch(&mut db, &mut pending, MAX_SOURCE_BYTES)? {}
         if !pending.is_empty() {
             job.revise(|state| state.partial = true);
         }

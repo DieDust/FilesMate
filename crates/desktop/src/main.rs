@@ -10,6 +10,7 @@ mod native_search_runtime;
 #[cfg(all(test,windows,feature="lertaro-qa"))]
 mod lertaro_searchpage_gpui_tests;
 mod conflict_card;
+mod conflict_text;
 use std::time::Instant;
 mod alphabet_rail;
 mod footer_icon_zoom;
@@ -21,6 +22,7 @@ mod chrome;
 mod hidden_files;
 mod hidden_visibility;
 mod operation_feedback_model;
+mod operation_dialog;
 mod delete_feedback;
 mod notification_card;
 mod operation_wake;
@@ -46,6 +48,7 @@ mod directory_cancel_policy;
 mod interaction_policy;
 mod drag_visuals;
 mod drag_destination;
+mod folder_drop_selection;
 mod diagnostic_trace;
 mod diagnostics;
 mod interaction_timing;
@@ -62,6 +65,7 @@ mod host_chrome;
 mod breadcrumb_navigation;
 mod navigation_shortcuts;
 mod clipboard_paste;
+mod clipboard_transfer;
 mod paste_destination;
 mod navigation_intent;
 mod chrome_ui;
@@ -257,10 +261,12 @@ struct OperationHub {
     history_pending: Option<u64>,
     journals: Vec<operation_history::JournalReview>,
     clipboard: Option<(u32, Vec<LocatedFile>, bool)>,
+    file_clipboard_transfer: clipboard_transfer::State,
     cut_paste: Option<(u64, u32, isize)>,
     locations: std::collections::VecDeque<(u64, Vec<fm_application::LocationChange>)>,
     changed_paths: Vec<PathBuf>,
-    completed_creates: std::collections::VecDeque<clipboard_paste::Completion>,
+    operation_completions: std::collections::VecDeque<clipboard_paste::Completion>,
+    completed_installs: Option<(u64, directory_startup::InstalledRoots)>,
     resync_required: bool,
     search_usage: fm_query::ranking::OpenTracker,
     system_pending: usize,
@@ -283,19 +289,25 @@ impl OperationHub {
         }
         record(serde_json::json!({"event":"file_operation_terminal","report":report}));
         self.finish_native_move(&report,&history);
-        self.completed_creates.push_back(clipboard_paste::Completion::from_report(&report));
-        while self.completed_creates.len()>16 {self.completed_creates.pop_front();}
-        if let Some((id,seq,owner))=self.cut_paste.take() {
-            if id==report.operation && !report.items.is_empty() && report.items.iter().all(|r|matches!(r.state,ItemState::Complete)&&r.source_removed) {
-                let _=fm_platform_windows::file_clipboard::clear_if_sequence(owner,seq);
-                self.clipboard=None;
-            }
-        }
+        self.operation_completions.push_back(clipboard_paste::Completion::from_report(&report));
+        while self.operation_completions.len()>16 {self.operation_completions.pop_front();}
+        self.finish_cut_paste(&report);
         self.busy=false;self.conflict=None;self.runtime.operation_finished();self.undo_depth=report.undo_depth;
         if operation_history::recycle_view_changed(&report) {
             self.recycle.invalidate();
         }
-        if !report.changed.is_empty(){self.changed_paths=report.changed.iter().map(|f|f.path.clone()).collect();self.resync_required=report.items.iter().any(|r|matches!(r.state,ItemState::OutcomeUnknown(_)));self.revision+=1;let changes=fm_application::history_location_changes(&report, &history);host_collection::reconcile_receipts(&changes,cx);self.locations.push_back((self.revision,changes));while self.locations.len()>8{self.locations.pop_front();}}
+        if !report.changed.is_empty() {
+            self.changed_paths = report.changed.iter().map(|f| f.path.clone()).collect();
+            self.resync_required = report.items.iter().any(|r| matches!(r.state, ItemState::OutcomeUnknown(_)));
+            self.revision += 1;
+            self.completed_installs = if history.outcome_unknown { None } else {
+                directory_startup::InstalledRoots::from_report(&report).map(|roots| (self.revision, roots))
+            };
+            let changes = fm_application::history_location_changes(&report, &history);
+            host_collection::reconcile_receipts(&changes, cx);
+            self.locations.push_back((self.revision, changes));
+            while self.locations.len() > 8 { self.locations.pop_front(); }
+        }
         let complete=report.items.iter().filter(|r|matches!(r.state,ItemState::Complete)).count();
         let cancelled=report.items.iter().filter(|r|matches!(r.state,ItemState::Cancelled)).count();
         let skipped=report.items.iter().filter(|r|matches!(r.state,ItemState::Skipped)).count();
@@ -441,10 +453,12 @@ impl OperationHub {
             history_pending: None,
             journals: vec![],
             clipboard: None,
+            file_clipboard_transfer: Default::default(),
             cut_paste: None,
             locations: Default::default(),
             changed_paths: Vec::new(),
-            completed_creates: Default::default(),
+            operation_completions: Default::default(),
+            completed_installs: None,
             resync_required: false,
             search_usage: Default::default(),
             system_pending: 0,
@@ -540,10 +554,11 @@ impl OperationHub {
     }
     fn decide(&mut self, choice: ConflictChoice, cx: &mut Context<Self>) {
         if self.conflict.is_some() {
-            match self.runtime.resolve_conflict(choice) {
-                Ok(()) => self.conflict = None,
-                Err(e) => self.message = e,
-            };
+            if let Err(error) = self.runtime.resolve_conflict(choice) {
+                record(serde_json::json!({"event":"file_conflict_decision_expired","error":error}));
+                self.message = fm_settings::localization::tr("conflict.decision_expired").into();
+            }
+            self.conflict = None;
         }
         cx.notify();
     }
@@ -560,6 +575,7 @@ enum CapturedAction {
     NativeDrag(external_drag::CaptureBinding),
     Execute(FileRequest),
     Clipboard(bool),
+    ClipboardCapture(clipboard_transfer::Capture),
     System(SystemRequest, Option<RowId>, Option<fm_query::ranking::OpenContext>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -976,9 +992,12 @@ struct Browser {
     directory_marquee: directory_marquee::State,
     recycle_input: host_recycle_page::interaction::State,
     pending_operations: std::collections::HashMap<u64, CapturedAction>,
+    waiting_file_paste: Option<clipboard_transfer::WaitingPaste>,
     pending_drag_claims: std::collections::HashMap<u64,host_collection::bridge::DropClaim>,
+    pending_folder_drop: Option<folder_drop_selection::Pending>,
     operation_target_picker: Option<Task<()>>,
     conflict_card: conflict_card::State,
+    operation_dialog: Option<operation_dialog::Decision>,
     naming: Option<FileRequest>,
     restore_list_focus: bool,
     name_input: Entity<input::Input>,
@@ -1335,6 +1354,11 @@ impl Browser {
         cx.observe(&operations, |s, hub, cx| {
             let rev = hub.read(cx).revision;
             if rev != s.seen_revision {
+                let installations = if rev == s.seen_revision.wrapping_add(1) && !hub.read(cx).resync_required {
+                    hub.read(cx).completed_installs.as_ref()
+                        .filter(|(revision, _)| *revision == rev)
+                        .map(|(_, roots)| roots.clone())
+                } else { None };
                 let changes: Vec<fm_application::LocationChange> = hub
                     .read(cx)
                     .locations
@@ -1361,7 +1385,9 @@ impl Browser {
                 if s.directories.client.locations(changes.clone()).is_err() {
                     let _ = s.directories.client.invalidate();
                 }
-                if !changes.is_empty() || hub.read(cx).resync_required
+                if let Some(installations) = &installations {
+                    s.rebind_roots_matching(changes, None, Some(installations), cx);
+                } else if !changes.is_empty() || hub.read(cx).resync_required
                     || !s.clipboard_selection_owns_create(hub.read(cx))
                 {
                     s.rebind_roots(changes, cx);
@@ -1502,9 +1528,12 @@ impl Browser {
             directory_marquee: Default::default(),
             recycle_input: Default::default(),
             pending_operations: Default::default(),
+            waiting_file_paste: None,
             pending_drag_claims: Default::default(),
+            pending_folder_drop: None,
             operation_target_picker: None,
             conflict_card: Default::default(),
+            operation_dialog: None,
             naming: None,
             restore_list_focus: false,
             name_input,
@@ -2046,6 +2075,48 @@ impl Browser {
         self.rebind_roots_for(changes,None,cx);
     }
     fn rebind_roots_for(&mut self,changes:Vec<fm_application::LocationChange>,only:Option<usize>,cx:&mut Context<Self>) {
+        self.rebind_roots_matching(changes, only, None, cx);
+    }
+    fn rebind_roots_matching(
+        &mut self,
+        changes: Vec<fm_application::LocationChange>,
+        only: Option<usize>,
+        installations: Option<&directory_startup::InstalledRoots>,
+        cx: &mut Context<Self>,
+    ) {
+        // Ordinary child changes are handled by the live directory watcher.
+        // Keep explicit Refresh and unknown receipts conservative.
+        let affected = |file: &LocatedFile| {
+            installations.map_or(changes.is_empty(), |installs| installs.may_replace(file))
+                || changes.iter().any(|change| change.source.id == file.id || {
+                    let root = file.path.components().collect::<Vec<_>>();
+                    let source = change.source.path.components().collect::<Vec<_>>();
+                    root.len() >= source.len() && root.iter().zip(&source).all(|(a, b)| {
+                        a.as_os_str().to_string_lossy().to_lowercase()
+                            == b.as_os_str().to_string_lossy().to_lowercase()
+                    })
+                })
+        };
+        // A search actor or an unfinished/cancelled watcher can still require
+        // the former refresh even when no root was replaced.
+        let affected_tab = |tab: &Tab| tab.root_file.as_ref().is_some_and(|file| {
+            affected(file) || installations.is_some() && changes.is_empty()
+                && (tab.kind != TabKind::Directory
+                    || tab.options.query.is_some()
+                    || tab.options.search.is_some()
+                    || !tab.directory_projection_current()
+                    || tab.task.is_cancelled()
+                    || !matches!(tab.session.state, LoadState::Complete | LoadState::Empty | LoadState::Loading))
+        });
+        if installations.is_some()
+            && !self.tabs.iter().any(affected_tab)
+            && !(self.is_primary
+                && [fm_settings::bookmarks::Surface::Sidebar, fm_settings::bookmarks::Surface::Bar]
+                    .into_iter().any(|surface| self.preferences.read(cx).prefs.navigation.references(surface)
+                        .iter().any(|pin| affected(&pin.directory))))
+        {
+            return;
+        }
         // Retry unknown/offline object types when the user refreshes/rebinds.
         self.functionality.reference_kinds.borrow_mut().clear();
         self.flush_memory_anchors(cx);
@@ -2057,20 +2128,8 @@ impl Browser {
                 .map(|binding|(tab.session.id,binding))).collect::<std::collections::BTreeMap<_,_>>()
         } else {std::collections::BTreeMap::new()};
         self.functionality.size_refresh_display.retain(|session,_|self.tabs.iter().any(|t|t.session.id==*session));
-        // Child membership is reconciled by the directory watcher. Only a root
-        // itself (or its ancestor) changing location needs a new identity ticket.
-        // Keep explicit Refresh / unknown-outcome resync conservative.
-        let affected = |file: &LocatedFile| changes.is_empty() || changes.iter().any(|change| {
-            change.source.id == file.id || {
-                let root = file.path.components().collect::<Vec<_>>();
-                let source = change.source.path.components().collect::<Vec<_>>();
-                root.len() >= source.len() && root.iter().zip(&source).all(|(a, b)|
-                    a.as_os_str().to_string_lossy().to_lowercase()
-                        == b.as_os_str().to_string_lossy().to_lowercase())
-            }
-        });
         if only.is_none_or(|index| index == self.active)
-            && self.tabs.get(self.active).and_then(|tab| tab.root_file.as_ref()).is_some_and(affected) {
+            && self.tabs.get(self.active).is_some_and(affected_tab) {
             self.suspend_view_thumbnails(cx);
         }
         let mut requests = Vec::new();
@@ -2095,8 +2154,8 @@ impl Browser {
         }
         for (index,t) in self.tabs.iter_mut().enumerate().filter(|(index,_)|only.is_none_or(|target|target==*index)) {
             let _=index;
+            if !affected_tab(t) { continue; }
             if let Some(file) = t.root_file.clone() {
-                if !affected(&file) { continue; }
                 let (ticket, _) = t.session.begin(Lane::Directory);
                 self.functionality.size_refresh_display.remove(&t.session.id);
                 if let Some(binding)=size_refresh_before.get(&t.session.id) {
@@ -2603,6 +2662,8 @@ impl Browser {
         self.poll_history_viewport(cx);
         self.poll_sibling_reveal(cx);
         self.poll_clipboard_rename(cx);
+        self.poll_folder_drop_selection(cx);
+        self.poll_waiting_file_paste(cx);
         self.poll_tab_admissions(cx);
         if dirty {
             let file = self.tabs[self.active]
@@ -2742,10 +2803,12 @@ impl Browser {
                                     self.operations.update(cx, |h, cx| h.request(request, cx));
                                 }
                             }
-                            CapturedAction::Clipboard(cut) => self.write_captured_clipboard(files,cut,cx),
+                            CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Ok(files), cx),
+                            CapturedAction::Clipboard(_) => {}
                         },
                         Err(e) => {
                             match action {
+                                CapturedAction::ClipboardCapture(capture) => self.finish_file_clipboard(capture, Err(e), cx),
                                 CapturedAction::System(request,_,_)=>{
                                     self.operations.update(cx,|hub,_|hub.navigation_intents.failed_new_tab(request.session,request.id));
                                     if !self.is_primary && request.command == SystemCommand::Open {
@@ -3825,15 +3888,9 @@ impl Browser {
         self.workspace_policy.cancel_rename();
         self.tabs[self.active].defer_restored_media = false;
         if self.modified_folder_click(index,modifiers,cx) {return;}
-        self.selection_intent_started();
-        self.accessibility_epoch += 1;
-        let t = &mut self.tabs[self.active];
-        let Some(v) = &t.view else {
-            return;
-        };
         let selection = if modifiers.shift {
             SelectionCommand::RangeFrom {
-                anchor: t.anchor.unwrap_or(row.id),
+                anchor: self.tabs[self.active].anchor.unwrap_or(row.id),
                 end: index,
                 additive: modifiers.control,
             }
@@ -3843,24 +3900,48 @@ impl Browser {
                 toggle: modifiers.control,
             }
         };
-        let command=if t.kind==TabKind::Directory&&t.options.query.is_none()&&t.options.search.is_none()&&!modifiers.shift&&!modifiers.control&&row.entry.file.id.volume!=0&&row.entry.file.id.object!=0 {
-            let(reply,rx)=std::sync::mpsc::sync_channel(1);
-            t.click_intent=Some(directory_click_intent::Pending::new(v.ticket,v.query_generation,row.id,row.entry.clone(),t.provisional_epoch,rx));
-            DirectoryCommand::SelectVisibleRow{ticket:v.ticket,query_generation:v.query_generation,row:row.id,expected:row.entry.file.clone(),provisional_epoch:t.provisional_epoch,reply}
-        } else {DirectoryCommand::Select{ticket:v.ticket,revision:v.revision,selection,primary:Some(row.id)}};
-        if let Err(e) = t.send_directory_command(&self.directories.client, command, cx) {
-            t.click_intent=None;
-            t.preview = e.into();
+        self.commit_row_selection(row.id, row.entry, selection, cx);
+    }
+    fn commit_row_selection(
+        &mut self,
+        row: RowId,
+        entry: Entry,
+        selection: SelectionCommand,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection_intent_started();
+        self.accessibility_epoch += 1;
+        let tab = &mut self.tabs[self.active];
+        let Some(view) = &tab.view else { return; };
+        let keep_anchor = matches!(selection, SelectionCommand::RangeFrom { .. });
+        let stable = tab.kind == TabKind::Directory && tab.options.query.is_none()
+            && tab.options.search.is_none() && matches!(selection, SelectionCommand::One { toggle: false, .. })
+            && entry.file.id.volume != 0 && entry.file.id.object != 0;
+        let command = if stable {
+            let (reply, receive) = std::sync::mpsc::sync_channel(1);
+            tab.click_intent = Some(directory_click_intent::Pending::new(
+                view.ticket, view.query_generation, row, entry.clone(), tab.provisional_epoch, receive,
+            ));
+            DirectoryCommand::SelectVisibleRow {
+                ticket: view.ticket, query_generation: view.query_generation, row, expected: entry.file.clone(),
+                provisional_epoch: tab.provisional_epoch, reply,
+            }
+        } else {
+            DirectoryCommand::Select { ticket: view.ticket, revision: view.revision, selection, primary: Some(row) }
+        };
+        if let Err(error) = tab.send_directory_command(&self.directories.client, command, cx) {
+            tab.click_intent = None;
+            tab.preview = error.into();
             return;
         }
-        t.note_memory_selection_queued();
-        t.selection_fresh.clear();
-        t.keep_anchor = modifiers.shift;
-        if !modifiers.shift {
-            t.anchor = Some(row.id);
+        tab.note_memory_selection_queued();
+        tab.selection_fresh.clear();
+        tab.keep_anchor = keep_anchor;
+        if !keep_anchor {
+            tab.anchor = Some(row);
         }
-        t.primary = Some((row.id, row.entry.file.clone()));
-        t.panes.inspector_entry = Some(row.entry.clone());
+        tab.primary = Some((row, entry.file.clone()));
+        tab.panes.inspector_entry = Some(entry);
         cx.notify();
     }
     fn operation_error(&self, message: String, cx: &mut Context<Self>) {
@@ -3883,6 +3964,10 @@ impl Browser {
         }
     }
     fn capture_action_inner(&mut self, action: CapturedAction, cx: &mut Context<Self>) {
+        if let CapturedAction::Clipboard(cut) = action {
+            self.capture_file_clipboard(cut, cx);
+            return;
+        }
         let recycle = matches!(&action,CapturedAction::Execute(r) if matches!(r.command, FileCommand::Recycle));
         if !self.directory_projection_current() {
             if recycle { self.operation_error(fm_settings::localization::tr("列表尚未就绪，未移到回收站").into(),cx); }
@@ -4056,6 +4141,10 @@ impl Browser {
         }
     }
     fn paste_files(&mut self, cx: &mut Context<Self>) {
+        self.waiting_file_paste = None;
+        self.paste_files_sequence(None, cx);
+    }
+    fn paste_files_sequence(&mut self, expected_sequence: Option<u32>, cx: &mut Context<Self>) {
         // Open is asynchronous: its capture and native validation can still be
         // pending while session.directory names the previous folder. Never
         // silently dispatch a transfer to that stale destination.
@@ -4067,21 +4156,29 @@ impl Browser {
         let target = crate::paste_destination::ready_target(
             &tab.session.directory,
             tab.kind == TabKind::Directory && tab.directory_projection_current(),
-            capture_pending || hub.navigation_intents.blocked(tab.session.id), hub.system_pending != 0,
+            capture_pending || hub.navigation_intents.blocked(tab.session.id),
+            hub.system_cancellations.values().any(|(session, _)| *session == tab.session.id),
             hub.system_navigations.iter().any(|(_, session, _, _)| *session == tab.session.id),
-        ).map(std::path::Path::to_path_buf);
-        let Some(target) = target else {
+        ).and_then(|path| {
+            let view = tab.view.as_ref()?;
+            let root = view.root_file.as_ref().filter(|root| root.path == path)?;
+            Some((root.clone(), view.ticket))
+        });
+        let Some((target, ticket)) = target else {
             self.operation_error("文件夹尚未就绪，粘贴未执行。请等待目录加载完成后重试。".into(), cx);
             return;
         };
+        if expected_sequence.is_none() && self.wait_for_file_clipboard(&target, ticket, cx) {
+            return;
+        }
         use fm_platform_windows::file_clipboard::DirectoryPaste;
         let clipboard = match fm_platform_windows::file_clipboard::read_for_paste(self.native_handle) {
-            Ok(Some(DirectoryPaste::Files(files))) => files,
-            Ok(Some(content)) => {
-                self.create_from_clipboard(&target, content, cx);
+            Ok(Some(DirectoryPaste::Files(files))) if expected_sequence.is_none_or(|expected| expected == files.sequence) => files,
+            Ok(Some(content)) if expected_sequence.is_none() => {
+                self.create_from_clipboard(&target.path, content, cx);
                 return;
             }
-            Ok(None) => {
+            Ok(_) => {
                 self.operation_error(fm_settings::localization::tr("context.reason.clipboard").into(), cx);
                 return;
             }
@@ -4095,7 +4192,8 @@ impl Browser {
             .read(cx)
             .clipboard
             .as_ref()
-            .filter(|(seq, _, _)| *seq == clipboard.sequence)
+            .filter(|(seq, files, cut)| *seq == clipboard.sequence && *cut == clipboard.cut
+                && files.iter().map(|file| &file.path).eq(clipboard.paths.iter()))
             .map(|(_, files, _)| files.clone());
         let files = match own {
             Some(files) => Ok(files),
@@ -4117,21 +4215,16 @@ impl Browser {
         } else {
             OperationKind::Copy
         };
-        match Runtime::capture(next(), CommandOrigin::Keyboard, kind, files, &target) {
-            Ok(intent) => {
+        match Runtime::capture(next(), CommandOrigin::Keyboard, kind, files, &target.path) {
+            Ok(intent) if intent.target == target => {
                 let id = intent.id;
                 self.operations.update(cx, |h, cx| {
-                    if h.busy {
-                        h.message = fm_settings::localization::tr("已有活动操作").into();
-                        cx.notify();
-                        return;
-                    }
-                    if clipboard.cut {
+                    if h.admit_file_request(intent.into(), None, cx) && clipboard.cut {
                         h.cut_paste = Some((id, clipboard.sequence, self.native_handle));
                     }
-                    h.dispatch(intent, cx);
                 });
             }
+            Ok(_) => self.operation_error("目标文件夹已变化，请重新粘贴".into(), cx),
             Err(e) => self.operation_error(e, cx),
         }
     }
@@ -4298,7 +4391,7 @@ impl Browser {
         &mut self, source: &FileDrag, target: PathBuf, expected: Option<FileId>,
         modifiers: Modifiers, origin: CommandOrigin, cx: &mut Context<Self>,
     ) {
-        self.drop_directory_internal(source,target,expected,modifiers,origin,cx);
+        self.drop_directory_internal(source,target,expected,modifiers,origin,None,cx);
     }
     fn drag_operation_checked(
         &mut self,
@@ -4360,7 +4453,7 @@ impl Browser {
         &mut self, paths: &ExternalPaths, target: PathBuf, expected: Option<FileId>,
         origin: CommandOrigin, cx: &mut Context<Self>,
     ) {
-        self.drop_directory_external(paths,target,expected,origin,cx);
+        self.drop_directory_external(paths,target,expected,origin,None,cx);
     }
     fn cancel_active_operation(&mut self, cx: &mut Context<Self>) {
         // File-operation controls must leave the directory actor's capture token
@@ -4415,7 +4508,8 @@ impl Browser {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(c)=self.operations.read(cx).conflict.clone(){self.decide_conflict_card(&c,ConflictChoice::Cancel,cx);return;}
+        if self.dismiss_operation_decision(cx) { return; }
+        if self.waiting_file_paste.take().is_some() { return; }
         self.pending_tree_left234=None;
         self.cancel_native_drag_capture();
         if self.functionality.toolbar_inline_edit{self.close_toolbar_editor(cx);return;}
@@ -4580,16 +4674,18 @@ impl Browser {
         let state = self.chrome_action_state(id, cx);
         let enabled = state.enabled;
         let checked = state.checked;
-        // Retaining a verified old viewport is a short navigation transition,
-        // not permission to create in either its old root or the pending target.
+        // Preserve the primary action's surface during temporary disablement.
+        // The command and accessibility route still use the authoritative gate.
         let tab = &self.tabs[self.active];
         let pending_new = self.is_primary && id == "toolbar-new-folder" && !enabled
             && tab.kind == TabKind::Directory && !tab.sleeping && !tab.unavailable && !tab.relocating
-            && tab.navigation_frame.as_ref().is_some_and(|frame| tab.view.as_ref()
-                .and_then(|view| view.root_file.as_ref()).is_some_and(|root| root.path == frame.source))
             && { let hub = self.operations.read(cx);
-                !hub.busy && !hub.operation_ids_exhausted
-                    && !hub.history.as_ref().is_some_and(|history| history.outcome_unknown) };
+                !hub.operation_ids_exhausted
+                    && !hub.history.as_ref().is_some_and(|history| history.outcome_unknown)
+                    && tab.view.as_ref().and_then(|view| view.root_file.as_ref()).is_some_and(|root| {
+                        (hub.busy && root.path == tab.session.directory)
+                            || tab.navigation_frame.as_ref().is_some_and(|frame| root.path == frame.source)
+                    }) };
         let command = ui_catalog::from_action_key(id);
         let toggled = matches!(
             command,
@@ -4793,7 +4889,7 @@ impl Browser {
                 continue;
             }
             let route = route.unwrap();
-            if self.operations.read(cx).conflict.is_some()&&!conflict_card::permits_route(&route){continue;}
+            if !self.permits_operation_decision_route(&route, cx) { continue; }
             let action = item.request.action;
             if action == Action::Focus { self.focus_visibility.keyboard.set(true); }
             record(
@@ -5187,7 +5283,6 @@ impl Render for Browser {
         frame.borrow_mut().focus_visibility = Some(self.focus_visibility.clone());
         self.history_panel.update(cx,|panel,_|panel.semantic_frame=Some(frame.clone()));
         let context_popup = self.render_file_context(w, &frame, cx);
-        host_recycle_page::empty_entry::consume(self, w, cx);
         let chrome_popup = self.render_chrome_overlay(&frame, w, cx);
         self.accessibility_frame = Some(frame.clone());
         let lock_owners_popup = self.render_lock_owners(w,cx);
@@ -5221,10 +5316,17 @@ impl Render for Browser {
         });
         if !self.is_primary {
             if self.quick_presentation.hidden() { return div().size_full().into_any_element(); }
-            return div().size_full().flex().flex_col()
+            let decision = self.operation_decision_open(cx);
+            let overlay = self.render_operation_decision(w, &frame, cx);
+            return div().size_full().relative().flex().flex_col()
+                .when(decision, conflict_card::isolate_navigation)
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    s.operation_decision_key(e, w, cx);
+                }))
                 .child(div().flex_1().min_h_0().child(self.render_quick_search(&frame, w, cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
-                .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
+                .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100)))
+                .children(overlay).into_any_element();
         }
         let viewport_width = workspace_host::pane_chrome_width(self,w);
         let panel_width = workspace_host::pane_viewport_width(self,w,cx);
@@ -5579,7 +5681,7 @@ impl Render for Browser {
             }, &t, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
-            let page=semantic::element(div().size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
+            let root=div().size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
                 .on_action(cx.listener(|s,_:&NewTab,_,cx|s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s,_:&NewFileWindow,_,cx|workspace_host::open_from_browser(s,false,cx)))
                 .on_action(cx.listener(|s,_:&SplitWorkspace,_,cx|workspace_host::request_split(s,cx)))
@@ -5595,8 +5697,9 @@ impl Render for Browser {
                 .on_action(cx.listener(|s,_:&ReopenClosedTab,_,cx|s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s,_:&SleepTab,_,cx|s.sleep_active_tab(cx)))
                 .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
-                .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if s.font_picker_key(&e.keystroke.key,e.is_held,cx){cx.stop_propagation();return;}if matches!(e.keystroke.key.as_str(),"pagedown"|"pageup"){let (category,scroll)=s.settings_category_scroll(cx);let old=scroll.offset();let maximum=scroll.max_offset();let next=(old.y+px(if e.keystroke.key=="pagedown"{-200.}else{200.})).clamp(-maximum.height,px(0.));scroll.set_offset(point(old.x.clamp(-maximum.width,px(0.)),next));record(serde_json::json!({"event":"settings_scroll","category":category,"y":f32::from(scroll.offset().y)}));cx.notify();}}))
+                .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if s.operation_decision_open(cx){return;}if s.font_picker_key(&e.keystroke.key,e.is_held,cx){cx.stop_propagation();return;}if matches!(e.keystroke.key.as_str(),"pagedown"|"pageup"){let (category,scroll)=s.settings_category_scroll(cx);let old=scroll.offset();let maximum=scroll.max_offset();let next=(old.y+px(if e.keystroke.key=="pagedown"{-200.}else{200.})).clamp(-maximum.height,px(0.));scroll.set_offset(point(old.x.clamp(-maximum.width,px(0.)),next));record(serde_json::json!({"event":"settings_scroll","category":category,"y":f32::from(scroll.offset().y)}));cx.notify();}}))
                 .capture_key_down(cx.listener(|s, e:&KeyDownEvent, _, cx| {
+                    if s.operation_decision_open(cx) { return; }
                     let key = e.keystroke.key.as_str();
                     let mods = e.keystroke.modifiers;
                     if let Some(page) = s.active_settings_presentation() {
@@ -5608,7 +5711,10 @@ impl Render for Browser {
                         cx.stop_propagation();
                     }
                 }))
-                .child(shell).child(feedback).children(font_popup).when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))),1,1,fm_platform_windows::accessibility::Role::Window,"FilesMate",None,None,&frame).root(workspace_host::pane_native_bridge(self)).into_any_element();
+                .child(shell).child(feedback).children(font_popup).when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100)));
+            let root = self.with_operation_decision(root, w, &frame, cx);
+            let page = semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
+                "FilesMate", None, None, &frame).root(workspace_host::pane_native_bridge(self)).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         let sidebar = self.render_main_sidebar(density, viewport_width, &frame, cx);
@@ -6235,6 +6341,10 @@ impl Render for Browser {
             content: content.into_any_element(), preview: inspector,
             status: semantic::element(status_bar,69640,1,fm_platform_windows::accessibility::Role::Label,state,None,None,&frame).into_any_element(),
         }, w, cx);
+        let operation_decision = self.operation_decision_open(cx);
+        let operation_overlay = self.render_operation_decision(w, &frame, cx);
+        let isolate_file_actions = operation_decision || self.tags.mode == host_tags::Mode::Selection
+            || self.tags.inline_definition || self.properties.is_some();
         semantic::element(
             div()
                 .size_full()
@@ -6246,8 +6356,8 @@ impl Render for Browser {
                 .font(ui_style::font(&t))
                 .text_size(px(t.font_size))
                 .track_focus(&self.focus)
-                .key_context(host_tags::keyboard::root_context(self.tags.mode == host_tags::Mode::Selection || self.tags.inline_definition || self.properties.is_some() || self.operations.read(cx).conflict.is_some()))
-                .when(self.tags.mode == host_tags::Mode::Selection || self.tags.inline_definition || self.properties.is_some() || self.operations.read(cx).conflict.is_some(), host_tags::keyboard::isolate_file_actions)
+                .key_context(host_tags::keyboard::root_context(isolate_file_actions))
+                .when(isolate_file_actions, host_tags::keyboard::isolate_file_actions)
                 .on_drag_move(cx.listener(|s, e: &DragMoveEvent<FileDrag>, w, cx| {
                     s.external_drag_move(e, w, cx)
                 }))
@@ -6265,7 +6375,7 @@ impl Render for Browser {
                     MouseButton::Left,
                     cx.listener(|s, _, _, _| { s.scroll_drag = None; s.preview_resize = None; }),
                 )
-                .when(self.operations.read(cx).conflict.is_some(),conflict_card::isolate_navigation)
+                .when(operation_decision,conflict_card::isolate_navigation)
                 .on_action(cx.listener(|s, _: &NewTab, _, cx| s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s, _: &NewFileWindow, _, cx| workspace_host::open_from_browser(s, false, cx)))
                 .on_action(cx.listener(|s, _: &SplitWorkspace, _, cx| workspace_host::request_split(s, cx)))
@@ -6297,7 +6407,7 @@ impl Render for Browser {
                 }))
                 .on_action(cx.listener(|s, _: &Refresh, _, cx| s.refresh_active(cx)))
                 .on_action(cx.listener(|s, _: &CancelTask, window, cx| {
-                    if let Some(c)=s.operations.read(cx).conflict.clone(){s.decide_conflict_card(&c,ConflictChoice::Cancel,cx);cx.stop_propagation();return;}
+                    if s.dismiss_operation_decision(cx) { cx.stop_propagation(); return; }
                     if s.tags.mode == host_tags::Mode::Selection || s.tags.inline_definition {
                         s.close_tag_page(cx);cx.stop_propagation();return;
                     }
@@ -6365,6 +6475,7 @@ impl Render for Browser {
                     }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    if s.operation_decision_open(cx) { return; }
                     let mods = e.keystroke.modifiers;
                     if e.keystroke.key == "p" && mods.control && mods.shift && !mods.alt && !mods.platform
                         && s.operations.read(cx).conflict.is_none()
@@ -6395,7 +6506,7 @@ impl Render for Browser {
                      }
                 }))
                 .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    if s.conflict_card_key(e,w,cx){return;}
+                    if s.operation_decision_key(e,w,cx){return;}
                     // Keep Tab traversal before the card's file-list isolation.
                     if chrome_ui::route_tab(e,w,cx) { return; }
                     // Card controls and Input have already handled their keys.
@@ -6478,7 +6589,7 @@ impl Render for Browser {
                 .when_some(properties_popup, |root, panel| root.child(deferred(panel).with_priority(111)))
                 .when_some(directory_feedback_popup, |root, panel| root.child(deferred(panel).with_priority(115)))
                 .when_some(chrome_popup, |root, menu| root.child(deferred(menu).with_priority(100)))
-                .when_some(self.render_conflict_card(w,&frame,cx),|root,card|root.child(deferred(card).with_priority(140))),
+                .children(operation_overlay),
             1,
             1,
             fm_platform_windows::accessibility::Role::Window,

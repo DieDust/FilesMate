@@ -14,6 +14,11 @@ mod archive_preview;
 mod additional_images;
 mod markdown_images;
 mod text_formats;
+
+/// Decode a complete plain-text sample using the same encoding rules as preview.
+pub fn decode_plain_text(bytes: &[u8]) -> Option<String> {
+    text_formats::readable(bytes, false)
+}
 mod image_decode;
 pub mod image_region;
 mod image_animation;

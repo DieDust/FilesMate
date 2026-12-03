@@ -121,6 +121,72 @@ pub struct FileConflict {
     pub source: LocatedFile,
     pub existing: LocatedFile,
     pub directory: bool,
+    /// Transient comparison of the source and destination proofs for this decision.
+    #[serde(skip)]
+    pub comparison: Option<std::sync::Arc<ConflictComparison>>,
+    /// Same-name objects discovered for this transfer. Retained only during the decision.
+    #[serde(skip)]
+    pub roster: std::sync::Arc<[ConflictCandidate]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictCandidate {
+    pub item: usize,
+    pub source: LocatedFile,
+    pub existing: LocatedFile,
+    pub source_directory: bool,
+    pub existing_directory: bool,
+}
+
+impl FileConflict {
+    pub fn candidate(&self) -> ConflictCandidate {
+        ConflictCandidate {
+            item: self.item,
+            source: self.source.clone(),
+            existing: self.existing.clone(),
+            source_directory: self
+                .comparison
+                .as_ref()
+                .is_some_and(|proof| proof.source.directory),
+            existing_directory: self.directory,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictComparison {
+    pub source: ConflictObject,
+    pub generated_source: bool,
+    pub existing: ConflictObject,
+    pub added: usize,
+    pub modified: usize,
+    pub removed: usize,
+    /// Ordered by effect, then relative path. An empty path refers to the root.
+    pub changes: Vec<ConflictChange>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ConflictObject {
+    pub directory: bool,
+    pub bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictEffect {
+    Added,
+    Content,
+    Timestamp,
+    KindChanged,
+    Removed,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictChange {
+    pub path: PathBuf,
+    pub effect: ConflictEffect,
+    /// Incoming type for added and modified items, existing type for removals.
+    pub directory: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ItemState {

@@ -154,7 +154,7 @@ impl State {
 impl Browser {
     pub(crate) fn render_delete_feedback(&self,frame:&semantic::Frame,window:&Window,cx:&mut Context<Self>)->Div {
         let hub = self.operations.read(cx);
-        if self.show_history || hub.conflict.is_some() { return div(); }
+        if self.show_history || self.operation_decision_open(cx) { return div(); }
         let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
         let transfer = active_transfer(hub.file_progress.as_ref()).filter(|_| hub.busy).filter(|p|
             show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation)).cloned();
@@ -199,7 +199,8 @@ impl Browser {
                     .filter(|_| total > 0 && done < total)
                     .map_or(item_ratio, |current| (done as f32 + current) / total as f32)
             });
-            (done, total, item_ratio.max(fraction).clamp(0., 1.))
+            let items = live.filter(|p| p.counters_reliable && total > 1).map(|p| p.items);
+            (done, total, item_ratio.max(fraction).clamp(0., 1.), items)
         });
         let path = running.and_then(|request| live.and_then(|progress| progress.source.as_ref())
             .or_else(|| request.captured.sources.first())).map(target).or(n.path);
@@ -232,7 +233,7 @@ impl Browser {
                         active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
                     }, 15., accent)))
                 .child(title).child(close));
-        if let Some((done, total, ratio)) = progress {
+        if let Some((done, total, ratio, items)) = progress {
             let count = label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
                 "{done}/{total} items processed", "{done}/{total} 件処理済み")
                 .replace("{done}", &done.to_string()).replace("{total}", &total.to_string());
@@ -241,16 +242,13 @@ impl Browser {
             body = body.child(div().w_full().min_w_0().flex().flex_col().gap(px(5.))
                 .child(semantic::element(div().font_weight(FontWeight::MEDIUM).child(count.clone()),
                     897625 + offset, 1, Role::Label, count, None, None, frame))
+                .when_some(items, |d, items|
+                    d.child(crate::operation_dialog::subtitle(crate::operation_dialog::batch_status(items), &theme)))
                 .child(meter));
         }
         if let Some(path) = path {
-            let hint = path.clone();
-            let hint_theme = theme.clone();
-            let path_text = div().id("recycle-current-path").w_full().min_w_0().overflow_hidden()
-                .text_color(rgb(theme.muted))
-                .child(crate::ui_elided_label::label(path.clone(), theme.details_font_size,
-                    crate::ui_elided_label::Elide::Middle))
-                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into());
+            let path_text = crate::operation_dialog::line("recycle-current-path", path.clone(), &theme,
+                crate::ui_elided_label::Elide::Directory).text_color(rgb(theme.muted)).overflow_hidden();
             body = body.child(semantic::element(path_text, 897626 + offset, 1, Role::Label, path, None, None, frame));
         }
         if !n.details.is_empty() {

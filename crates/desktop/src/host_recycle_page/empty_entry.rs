@@ -8,8 +8,16 @@ pub(crate) struct Route {
     pub available: fn(&Browser, u64, &App) -> bool,
     pub execute: fn(&mut Browser, u64, RecycleTicket, EmptyConfirmation, &mut Context<Browser>),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pending {
+    session: u64,
+    ticket: RecycleTicket,
+    revision: u64,
+    window: Option<AnyWindowHandle>,
+}
+
 #[derive(Default)]
-struct Registry { route: Option<Route>, revision: u64, pending: Option<(u64, RecycleTicket)> }
+struct Registry { route: Option<Route>, revision: u64, pending: Option<Pending> }
 impl Global for Registry {}
 
 /// Install only after the shared service owns busy/cancel/terminal/refresh handling.
@@ -37,33 +45,88 @@ fn explain_if_blocked(host:&Browser,session:u64,ticket:Option<RecycleTicket>,cx:
 }
 pub(super) fn request(host: &mut Browser, session: u64, ticket: Option<RecycleTicket>, cx: &mut Context<Browser>) {
     if explain_if_blocked(host, session, ticket, cx) {return;}
-    cx.global_mut::<Registry>().pending = ticket.map(|ticket| (session, ticket));
+    let registry = cx.global_mut::<Registry>();
+    registry.pending = ticket.map(|ticket| Pending {
+        session, ticket, revision: registry.revision, window: host.session_window,
+    });
+    crate::workspace_host::route_outer_page(host, cx, |_, cx| cx.notify());
     cx.notify();
 }
-pub(crate) fn consume(host: &mut Browser, window: &mut Window, cx: &mut Context<Browser>) {
-    let Some((session, ticket)) = cx.try_global::<Registry>().and_then(|r| r.pending)
-        .filter(|(session, _)| host.tabs[host.active].session.id == *session) else {return;};
-    let registry = cx.global_mut::<Registry>(); registry.pending = None;
-    let revision = registry.revision;
-    if explain_if_blocked(host, session, Some(ticket), cx) {return;}
-    use crate::chrome_ui::model::{Item, Model};
-    use std::collections::BTreeMap;
-    let mut commands = BTreeMap::<u64, semantic::Command>::new();
-    // Cancel is the first focusable action. Enter never defaults to permanent deletion.
-    commands.insert(56531, std::rc::Rc::new(|host, cx| {host.operation_error(fm_settings::localization::tr("已取消清空回收站，未执行删除。").into(),cx);}));
-    commands.insert(56532, std::rc::Rc::new(move |host, cx| {
-        if explain_if_blocked(host, session, Some(ticket), cx) {return;}
-        let Some(route) = cx.try_global::<Registry>().filter(|r| r.revision == revision).and_then(|r| r.route) else {host.operation_error(fm_settings::localization::tr("清空确认已失效，请重新确认。").into(),cx);return;};
-        let Ok(token) = EmptyConfirmation::after_explicit_user_confirmation(EmptyScope::CurrentUserAllDrives, true) else {return;};
-        // The consumed token is created only by this current, explicit menu action.
-        (route.execute)(host, session, ticket, token, cx);
-    }));
-    let incomplete=host.operations.read(cx).recycle.page(session).is_some_and(|p|matches!(p.load,LoadState::Partial(_)));
-    let warning=if incomplete {"列表不完整，数量未知。仍将永久清空当前用户所有驱动器的回收站，包括未显示的项目，无法撤销。"} else {"永久清空当前用户所有驱动器的回收站，无法撤销。"};
-    let confirm_label=if incomplete {"数量未知，仍确认永久清空所有驱动器"} else {"确认永久清空（所有驱动器）"};
-    host.open_chrome_menu(Model::plain(vec![
-        Item::heading(fm_settings::localization::tr(warning)),
-        Item::command(56531, fm_settings::localization::tr("取消")),
-        Item::command(56532, fm_settings::localization::tr(confirm_label)),
-    ]), BTreeMap::new(), commands, host.main_menu_anchor("recycle-empty", cx), window, cx);
+
+fn session_host<'a>(host: &'a Browser, session: u64, cx: &'a App) -> Option<&'a Browser> {
+    let matches = |host: &Browser| host.tabs[host.active].kind == TabKind::Recycle
+        && host.tabs[host.active].session.id == session;
+    if matches(host) { return Some(host); }
+    host.tabs[host.active].panes.model.visible().map(|peer| peer.read(cx)).find(|peer| matches(peer))
+}
+
+pub(crate) fn pending(host: &Browser, cx: &App) -> Option<Pending> {
+    cx.try_global::<Registry>().and_then(|registry| registry.pending).filter(|pending| {
+        pending.window == host.session_window
+            && host.operations.read(cx).recycle.page(pending.session).is_some()
+            && session_host(host, pending.session, cx).is_some()
+    })
+}
+
+fn confirmation_blocked(host: &Browser, expected: Pending, cx: &App) -> Option<&'static str> {
+    if pending(host, cx) != Some(expected) {
+        return Some("清空确认已失效，请重新确认。");
+    }
+    let Some(origin) = session_host(host, expected.session, cx) else {
+        return Some("回收站页面已变化，请重新打开后再试。");
+    };
+    blocked_reason(origin, expected.session, Some(expected.ticket), cx)
+}
+
+pub(crate) fn confirmation_available(host: &Browser, expected: Pending, cx: &App) -> bool {
+    confirmation_blocked(host, expected, cx).is_none()
+}
+
+pub(crate) fn decide(host: &mut Browser, expected: Pending, confirm: bool, cx: &mut Context<Browser>) {
+    use fm_settings::localization::tr;
+    if pending(host, cx) != Some(expected) { return; }
+    if confirm && let Some(reason) = confirmation_blocked(host, expected, cx) {
+        host.operation_error(tr(reason).into(), cx);
+        return;
+    }
+    let registry = cx.global_mut::<Registry>();
+    registry.pending = None;
+    let route = registry.route.filter(|_| registry.revision == expected.revision);
+    if confirm {
+        if let Some(route) = route
+            && let Ok(token) = EmptyConfirmation::after_explicit_user_confirmation(EmptyScope::CurrentUserAllDrives, true)
+        {
+            (route.execute)(host, expected.session, expected.ticket, token, cx);
+        }
+    } else {
+        host.operation_error(tr("已取消清空回收站，未执行删除。").into(), cx);
+    }
+    host.restore_list_focus = true;
+    cx.notify();
+}
+
+pub(crate) fn render(
+    host: &Browser, expected: Pending, window: &Window, frame: &semantic::Frame, cx: &mut Context<Browser>,
+) -> Option<AnyElement> {
+    use crate::operation_dialog::{self as dialog, Tone};
+    use fm_settings::localization::tr;
+    let theme = host.theme.read(cx).clone();
+    let hub = host.operations.read(cx);
+    let page = hub.recycle.page(expected.session)?;
+    let incomplete = matches!(page.load, LoadState::Partial(_));
+    let warning = tr(if incomplete {
+        "列表不完整，数量未知。仍将永久清空当前用户所有驱动器的回收站，包括未显示的项目，无法撤销。"
+    } else {
+        "永久清空当前用户所有驱动器的回收站，无法撤销。"
+    });
+    let blocked = confirmation_blocked(host, expected, cx);
+    let body = div().flex().flex_col().gap(px(5.)).child(dialog::subtitle(warning, &theme))
+        .when_some(blocked, |body, reason| body.child(dialog::subtitle(tr(reason), &theme)));
+    let header = dialog::heading(tr("operation.empty_title"), ui_catalog::Glyph::Recycle, &theme);
+    let cancel = dialog::button(host, dialog::CANCEL_EMPTY, tr("取消"), Tone::Quiet, true,
+        move |host, cx| decide(host, expected, false, cx), frame, cx);
+    let clear = dialog::button(host, dialog::EMPTY, tr("operation.empty_confirm"), Tone::Danger, blocked.is_none(),
+        move |host, cx| decide(host, expected, true, cx), frame, cx);
+    Some(dialog::panel("empty-recycle-confirmation", window, dialog::width(window, 490.),
+        &theme, header, body, dialog::actions().child(cancel).child(clear)))
 }

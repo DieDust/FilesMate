@@ -150,7 +150,7 @@ pub(crate) fn route(
     }
     if let Some((peer, epoch, local)) = a.routes.get(&item.request.target_node).cloned() {
         // A primary modal must not route actions into an obscured peer pane.
-        if s.operations.read(cx).conflict.is_some(){return true;}
+        if s.operation_decision_open(cx) { return true; }
         let mut request = Request {
             epoch,
             request: item.request.clone(),

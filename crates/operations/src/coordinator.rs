@@ -26,6 +26,8 @@ mod copy_stage;
 mod identity_move;
 mod pinned_file;
 mod tree_manifest;
+mod conflict_comparison;
+pub use conflict_comparison::preview_conflict;
 mod direct_recycle;
 #[cfg(test)]
 mod recovery_restart_tests;
@@ -54,8 +56,8 @@ mod history_tests;
 const UNDO_LIMIT: usize = 32;
 const RETAIN_LIMIT: u64 = 256 * 1024 * 1024;
 const TREE_METADATA_LIMIT: usize = 2 * 1024 * 1024;
-// In-memory paths are not the durable receipt encoding. Bound both separately.
-const TREE_PATH_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+// The working manifest and the durable receipt have separate memory limits.
+const TREE_PATH_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const UNDO_METADATA_LIMIT: usize = 16 * 1024 * 1024;
 const WINDOWS_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 static IDS: AtomicU64 = AtomicU64::new(1);
@@ -674,6 +676,7 @@ impl Coordinator {
         item: usize,
         source: &LocatedFile,
         name: &std::ffi::OsStr,
+        initial: &[Stamp],
         reserved: u64,
         reserved_metadata: usize,
         cancel: &Cancel,
@@ -706,12 +709,16 @@ impl Coordinator {
         }
         self.sample(&existing)?;
         let existing_stamp = manifest(&existing, cancel)?;
+        let mut comparison = conflict_comparison::compare(initial, &existing_stamp, cancel)?;
+        comparison.generated_source = matches!(request.command, FileCommand::CreateFromTemplate { .. });
         let choice = conflict(FileConflict {
             operation: request.captured.id,
             item,
             source: source.clone(),
-            directory: fs::symlink_metadata(&path)?.is_dir(),
+            directory: comparison.existing.directory,
             existing: existing.clone(),
+            comparison: Some(std::sync::Arc::new(comparison)),
+            roster: Default::default(),
         });
         // Cancel is a batch control decision, not permission to mutate the
         // conflicting object. Honor it even if that object changed meanwhile.
@@ -955,6 +962,7 @@ impl Coordinator {
                     item,
                     source,
                     &name,
+                    &initial,
                     bytes,
                     metadata.saturating_mul(2),
                     cancel,
