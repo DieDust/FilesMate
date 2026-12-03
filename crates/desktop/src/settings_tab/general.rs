@@ -55,6 +55,16 @@ impl Browser {
         let control = self.settings_visual_action(id, title, Role::Button, SettingsActionState::Checked(false), false, body, |_, _| {}, cx);
         self.general_row(title, detail, width, if dropdown { d.control_height * (200. / 38.) } else { (self.settings_text_width(value, d.field, FontWeight::NORMAL, window, cx) + 18.).max(d.field * 4. + d.card_padding * 2.) }, control, cx)
     }
+    fn startup_row(&self, title: &str, title_column: Option<f32>, controls: impl IntoElement, cx: &App) -> Div {
+        let design = self.settings_design(cx);
+        div().w_full().min_w_0().flex().py(px(design.row_padding / 2.))
+            .when(title_column.is_some(), |row| row.items_center().gap(px(design.column_gap)))
+            .when(title_column.is_none(), |row| row.flex_col().gap(px(design.card_gap / 2.)))
+            .child(self.settings_subtitle(title, cx).flex_none()
+                .when_some(title_column, |label, width| label.w(px(width))))
+            .child(div().min_w_0().flex_1().child(controls))
+    }
+
     pub(crate) fn render_settings_general(&self, width: f32, page: Entity<SettingsUi>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
@@ -69,11 +79,15 @@ impl Browser {
         let startup_labels = ["主页", "恢复上次会话", "指定文件夹"]
             .map(fm_settings::localization::tr);
         let startup_width = self.settings_choice_row_width(&startup_labels, window, cx);
+        let [opening_title, home_title, pin_title] =
+            ["启动时打开", "主页", "侧栏固定文件夹"].map(fm_settings::localization::tr);
+        let title_width = [opening_title, home_title, pin_title].into_iter()
+            .map(|title| self.settings_text_width(title, d.field, FontWeight::SEMIBOLD, window, cx))
+            .fold(0., f32::max);
+        let title_column = (inner >= title_width + d.column_gap + startup_width).then_some(title_width);
         let group = ui_style::ChoiceGroup::new("settings-startup-target", selected.map(|i| 53400 + i), &t);
-        let startup_inline = !d.content_row(inner, startup_width).stacked;
-        let mut choices = div().w_full().min_w_0().flex().gap(px(d.card_gap / 2.))
-            .when(startup_inline, |row| row.justify_end())
-            .when(!startup_inline, |row| row.flex_wrap());
+        let mut choices = div().w_full().min_w_0().flex().flex_wrap().items_center()
+            .gap(px(d.card_gap / 2.));
         for (index, label) in startup_labels.into_iter().enumerate() {
             let active = selected == Some(index as u64);
             let enabled = !(index == 2 && picking);
@@ -90,22 +104,25 @@ impl Browser {
                 }, cx)));
         }
         let actions = self.settings_keyboard_choices(vec![53400, 53401, 53402], group.finish(choices), cx);
-        let startup_opening = self.general_row(fm_settings::localization::tr("启动时打开"), "",
-            inner, startup_width, actions.into_any_element(), cx).id(STARTUP_OPENING_REVEAL);
-        let mut startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
-            .child(self.settings_search_reveal(STARTUP_OPENING_REVEAL, startup_opening, cx));
+        let mut opening_controls = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap / 2.))
+            .child(actions);
         if let Some(StartupTarget::Directory(path)) = &prefs.workspace.startup {
-            startup = startup.child(div().w_full().min_w_0().text_size(px(d.description)).text_color(rgb(t.muted))
-                .truncate().child(fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))])));
+            let detail = fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))]);
+            opening_controls = opening_controls.child(self.settings_note(&detail, cx).truncate());
         }
+        let startup_opening = self.startup_row(opening_title, title_column, opening_controls, cx)
+            .id(STARTUP_OPENING_REVEAL);
         // HOME_COMPONENT_CONTROLS_ATTACH_POINT: one adapter, real Home keys and writer.
-        let home = div().id(HOME_SWITCHES_REVEAL).min_w_0().flex().flex_col().gap(px(d.card_gap / 2.))
-            .child(self.settings_subtitle(fm_settings::localization::tr("主页"), cx))
-            .child(self.settings_home_switches(inner, &prefs, window, cx));
-        let startup = startup.child(self.general_line(cx))
+        let home_controls = self.settings_home_switches(&prefs, cx);
+        let home = self.startup_row(home_title, title_column, home_controls, cx).id(HOME_SWITCHES_REVEAL);
+        let pin_controls = self.settings_default_pin_switches(&prefs, &page, cx);
+        let startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col()
+            .gap(px(d.card_gap / 2.))
+            .child(self.settings_search_reveal(STARTUP_OPENING_REVEAL, startup_opening, cx))
+            .child(self.general_line(cx))
             .child(self.settings_search_reveal(HOME_SWITCHES_REVEAL, home, cx))
             .child(self.general_line(cx))
-            .child(self.settings_default_pin_switches(inner, &prefs, &page, window, cx));
+            .child(self.startup_row(pin_title, title_column, pin_controls, cx));
         let (background,tray_action) = self.general_runtime_controls(inner,inner,page.clone(),window,cx);
         let tray = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
             .child(background).child(self.general_line(cx)).child(tray_action);

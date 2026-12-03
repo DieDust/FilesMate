@@ -28,7 +28,7 @@ impl Browser {
         page.update(cx, |state, _| state.default_pin_lookup = Some(task));
     }
 
-    pub(super) fn settings_home_switches(&self, width: f32, prefs: &Preferences, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_home_switches(&self, prefs: &Preferences, cx: &mut Context<Self>) -> Div {
         let switches = Component::ALL.into_iter().enumerate().map(|(index, component)| {
             let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
                 let visible = host.preferences.read(cx).prefs.workspace.home.visible(component);
@@ -36,12 +36,11 @@ impl Browser {
             });
             ((1u64 << 43) + 62700 + index as u64, tr(component.label()), prefs.workspace.home.visible(component), true, run)
         });
-        self.settings_inline_switches(width, switches, window, cx)
+        self.settings_inline_switches(switches, cx)
     }
 
-    pub(super) fn settings_default_pin_switches(&self, width: f32, prefs: &Preferences,
-        page: &Entity<SettingsUi>, window: &Window, cx: &mut Context<Self>) -> Div {
-        let design = self.settings_design(cx);
+    pub(super) fn settings_default_pin_switches(&self, prefs: &Preferences,
+        page: &Entity<SettingsUi>, cx: &mut Context<Self>) -> Div {
         let locations = page.read(cx).default_pin_locations.clone();
         let writable = self.preferences.read(cx).sidebar_writable();
         let switches = DefaultPinnedFolder::ALL.into_iter().enumerate().map(|(index, folder)| {
@@ -54,33 +53,20 @@ impl Browser {
             });
             ((1u64 << 43) + 62725 + index as u64, tr(folder.label()), pinned, available, run)
         });
-        let row = self.settings_inline_switches(width, switches, window, cx);
-        div().w_full().min_w_0().flex().flex_col().gap(px(design.card_gap / 2.))
-            .child(self.settings_subtitle(tr("侧栏固定文件夹"), cx))
-            .child(row)
+        self.settings_inline_switches(switches, cx)
     }
 
-    fn settings_inline_switches(&self, width: f32,
+    fn settings_inline_switches(&self,
         controls: impl IntoIterator<Item = (u64, &'static str, bool, bool, semantic::Command)>,
-        window: &Window, cx: &mut Context<Self>) -> Div {
-        let d = self.settings_design(cx);
-        let width = width.max(0.);
-        let gap = d.column_gap;
-        let controls = controls.into_iter().collect::<Vec<_>>();
-        let widest = controls.iter()
-            .map(|(_, title, _, _, _)| self.settings_text_width(title, d.field, FontWeight::NORMAL, window, cx))
-            .fold(0., f32::max);
-        let minimum = (widest + d.toggle_width + d.card_gap).max(112.);
-        let columns = (((width + gap) / (minimum + gap)) as usize).clamp(1, controls.len().max(1));
-        let cell = ((width - (columns - 1) as f32 * gap) / columns as f32).min(minimum + 28.);
-        div().w(px(width)).min_w_0().flex_none().flex().flex_wrap().items_start()
-            .gap_x(px(gap)).gap_y(px(d.card_gap / 2.))
-            .children(controls.into_iter().map(|(id, title, checked, enabled, run)| {
-                let toggle = self.settings_toggle_available(id, title, checked, enabled, move |host, cx| run(host, cx), cx);
-                div().w(px(cell)).max_w_full().min_w_0()
-                    .min_h(px(d.control_height)).flex_none().flex().items_center().gap(px(d.card_gap))
-                    .child(div().flex_1().min_w_0().text_size(px(d.field)).line_height(relative(1.35)).child(title))
-                    .child(div().w(px(d.toggle_width)).flex_none().child(toggle))
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let design = self.settings_design(cx);
+        div().w_full().min_w_0().flex().flex_wrap().items_center()
+            .gap_x(px(design.column_gap / 2.)).gap_y(px(design.card_gap / 2.))
+            .children(controls.into_iter().map(|(id, label, checked, enabled, run)| {
+                div().max_w_full().min_w_0().flex_none().child(
+                    self.settings_labeled_toggle(id, label, checked, enabled, move |host, cx| run(host, cx), cx),
+                )
             }))
     }
 }
