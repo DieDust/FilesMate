@@ -52,7 +52,7 @@ FilesMate runs on **Windows 11 x64**.
 - **Installer** · Run the Windows x64 `.exe` attached to the release.
 - **Portable** · Extract `*-Portable-x64.zip` to a writable folder and open `filesmate-rust.exe`. Settings and the search index stay in the adjacent `FilesMateData` folder.
 
-[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261202.polish270.md#english)
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261203.polish279.md#english)
 
 ## Credits
 
