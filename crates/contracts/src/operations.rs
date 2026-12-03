@@ -25,8 +25,16 @@ pub enum FileCommand {
         format: NewFileFormat,
     },
     Recycle,
+    /// Recorded results from the Recycle Bin service. These commands cannot run as FileRequests.
+    RestoreRecycleBin,
+    EmptyRecycleBin,
     Undo,
     Redo,
+}
+impl FileCommand {
+    pub fn is_recycle_receipt(&self) -> bool {
+        matches!(self, Self::RestoreRecycleBin | Self::EmptyRecycleBin)
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenameCase {

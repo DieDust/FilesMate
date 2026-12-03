@@ -1,7 +1,7 @@
 use super::*;
 use fm_settings::search_preferences::GlobalSearchMode as Mode;
 use crate::body_content::{Hit, Session as ContentSession, Update};
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
 
 pub(crate) fn preferred_mode(default: Mode, _cx: &App) -> Mode {
     #[cfg(all(windows, feature = "lertaro-runtime"))]
@@ -21,7 +21,11 @@ pub(crate) struct QuickContent {
     rows: Vec<Hit>,
     notice: String,
     global_cancel: Option<Cancel>,
+    requested: Option<crate::body_content::indexed::Query>,
+    authority: Option<u64>,
+    folder_pending: bool,
     completed: bool,
+    names_trace: Option<(u64, Instant)>,
 }
 impl Drop for QuickContent {
     fn drop(&mut self) {
@@ -33,6 +37,9 @@ impl QuickContent {
         self.ticket=self.ticket.wrapping_add(1);
         if let Some(cancel)=self.global_cancel.take(){cancel.cancel();}
         self.completed=false;
+        self.folder_pending=false;
+        self.requested = None;
+        self.names_trace = None;
         self.rows.clear(); self.term.clear(); self.notice.clear();
     }
     pub(super) fn revoke(&mut self) {
@@ -44,7 +51,8 @@ impl QuickContent {
         self.edit();self.term=term.trim().to_owned();
         if self.mode==Mode::Files || self.term.is_empty(){return;}
         if let Some(session)=&self.session {
-            self.notice=if session.query(self.ticket,self.term.clone()) {"正在查询正文…"}else{"正文会话已结束"}.into();
+            self.folder_pending = session.query(self.ticket, self.term.clone());
+            self.notice=if self.folder_pending {"正在查询正文…"}else{"正文会话已结束"}.into();
         }
     }
     fn drain(&mut self)->bool {
@@ -52,16 +60,17 @@ impl QuickContent {
         let mut changed=false;
         while let Ok(update)=session.rx.try_recv() {
             match update {
-                Update::Changed=>{self.rows.clear();self.completed=false;self.notice="目录已变更".into();}
+                Update::Changed=>{self.rows.clear();self.completed=false;self.folder_pending=false;self.notice="目录已变更".into();}
                 Update::Ready(..)=>continue,
                 Update::Rows(ticket,rows) if ticket==self.ticket=>{
                     let epoch=session.epoch.load(Ordering::Acquire);
                     self.rows=rows.into_iter().filter(|r|r.epoch==epoch&&!r.snippet_matches.is_empty()).collect();
                     self.completed=true;
+                    self.folder_pending=false;
                     self.notice.clear();
                 }
                 Update::Rows(..)=>continue,
-                Update::Error(error)=>{self.rows.clear();self.completed=false;self.notice=error;}
+                Update::Error(error)=>{self.rows.clear();self.completed=false;self.folder_pending=false;self.notice=error;}
             }
             changed=true;
         }
@@ -72,49 +81,103 @@ impl QuickContent {
         match self.root.as_deref() {
             Some(root)=>hit.file.path.parent()==Some(root)
                 && self.session.as_ref().is_some_and(|v|v.epoch.load(Ordering::Acquire)==hit.epoch),
-            None=>self.completed && hit.epoch==self.ticket,
+            None=>hit.epoch==self.ticket,
+        }
+    }
+    pub(crate) fn start_names_trace(&mut self, generation: u64, started: Instant) {
+        self.names_trace = Some((generation, started));
+    }
+
+    pub(crate) fn names_applied(&mut self, generation: u64, rows: usize) {
+        if let Some((requested, started)) = self.names_trace
+            && requested == generation && rows > 0
+        {
+            self.names_trace = None;
+            search_ui::body_progress::record_first_batch("quick", "names", generation, started, rows);
         }
     }
 }
 impl Browser {
-    pub(crate) fn submit_quick_content(&mut self,saved:&fm_query::suggestions::SavedSearch,cx:&mut Context<Self>) {
-        let c=&mut self.quick_folder.content;
-        c.submit(&saved.query.text);
-        if c.mode==Mode::Files || c.term.is_empty() || c.root.is_some(){return;}
+    pub(crate) fn submit_quick_content(&mut self, saved: &fm_query::suggestions::SavedSearch,
+        cx: &mut Context<Self>) {
+        let c = &mut self.quick_folder.content;
+        if c.mode == Mode::Files {
+            c.edit();
+            return;
+        }
+        if c.root.is_some() {
+            if c.term != saved.query.text.trim() || !(c.completed || c.folder_pending) {
+                c.submit(&saved.query.text);
+                cx.notify();
+            }
+            return;
+        }
         let flags=saved.query.flags;
         if saved.query.has_conditions() || saved.category_id!="All" || flags.match_case
             || flags.match_path || flags.regex || flags.extended {
+            c.edit();
             c.notice="全局正文支持词语或短语。请先清除额外的文件筛选条件。".into();
+            cx.notify();
             return;
         }
-        let term=match crate::body_content::literal(&c.term) {
+        let term=match crate::body_content::literal(saved.query.text.trim()) {
             Ok(term)=>term,
-            Err(message)=>{c.notice=message;return;}
+            Err(message)=>{c.edit();c.notice=message;cx.notify();return;}
         };
         let preferences=&self.preferences.read(cx).prefs;
-        let query=crate::body_content::indexed::Query {
-            term, ticket:c.ticket, scope:self.quick_folder.active.clone(),
+        let mut query=crate::body_content::indexed::Query {
+            term, ticket:0, scope:self.quick_folder.active.clone(),
             hidden:preferences.search.hidden.iter().copied().collect(),
             show_hidden:preferences.view.show_hidden,
         };
+        let authority = crate::body_content::indexed::source_epoch();
+        if c.authority == authority && c.requested.as_ref().is_some_and(|prior| prior.same_request(&query))
+            && (c.completed || c.global_cancel.is_some())
+        {
+            return;
+        }
+        c.submit(&saved.query.text);
+        if query.term.is_empty() {
+            crate::body_content::indexed::preload(&query);
+            cx.notify();
+            return;
+        }
+        c.requested = Some(query.clone());
+        c.authority = authority;
         let ticket=c.ticket;
+        query.ticket = ticket;
         let cancel=Cancel::default();
         c.global_cancel=Some(cancel.clone());
-        c.notice="正在读取当前索引范围内的文档正文…".into();
-        let task=cx.background_executor().spawn(async move {
-            crate::body_content::indexed::search(query,&cancel)
-        });
+        c.notice="正在查询正文索引…".into();
+        let started = Instant::now();
+        let updates = search_ui::body_progress::start(query, cancel.clone(), cx.background_executor());
         cx.spawn(async move|host,cx|{
-            let result=task.await;
-            let _=host.update(cx,|host,cx|{
-                let c=&mut host.quick_folder.content;
-                if c.ticket!=ticket || c.root.is_some() || c.global_cancel.take().is_none(){return;}
-                match result {
-                     Ok(result)=>{c.rows=result.hits;c.notice=result.notice;c.completed=true;}
-                    Err(error)=>c.notice=error,
-                }
-                cx.notify();
-            });
+            let mut first = true;
+            while let Ok(update) = updates.recv().await {
+                if cancel.is_cancelled() { return; }
+                let keep = host.update(cx, |host, cx| {
+                    let c = &mut host.quick_folder.content;
+                    if c.ticket != ticket || c.root.is_some() || c.global_cancel.is_none() { return false; }
+                    match update {
+                        search_ui::body_progress::Update::Rows(rows) => {
+                            let count = rows.len();
+                            c.rows.extend(rows);
+                            if std::mem::take(&mut first) {
+                                search_ui::body_progress::record_first_batch("quick", "body", ticket, started, count);
+                            }
+                        }
+                        search_ui::body_progress::Update::Progress(status) => c.notice = status,
+                        search_ui::body_progress::Update::Finished(result) => {
+                            c.global_cancel.take();
+                            c.completed = result.is_ok();
+                            c.notice = result.unwrap_or_else(|error| error);
+                        }
+                    }
+                    cx.notify();
+                    c.global_cancel.is_some()
+                }).unwrap_or(false);
+                if !keep { return; }
+            }
         }).detach();
         cx.notify();
     }
@@ -129,11 +192,14 @@ impl Browser {
             self.preferences.update(cx,|prefs,cx|prefs.change(|p|p.search.global_mode=mode,cx));
             if self.preferences.read(cx).prefs.search.global_mode!=mode {return;}
         }
-        let c=&mut self.quick_folder.content;
-        if mode==Mode::Files {c.revoke();} else {c.edit();}
-        c.mode=mode;
+        let content = &mut self.quick_folder.content;
+        content.mode = mode;
+        if mode == Mode::Files {
+            content.edit();
+        }
         self.cancel_search_only(cx);
-        self.search_panel.update(cx,|p,cx|p.submit(cx));cx.notify();
+        self.search_panel.update(cx, |panel, cx| panel.submit_mode_change(cx));
+        cx.notify();
     }
     pub(crate) fn pick_quick_content_root(&mut self,cx:&mut Context<Self>){
         if self.is_primary || !self.quick_presentation.interactive() || self.quick_folder.content.mode==Mode::Files
@@ -212,6 +278,7 @@ impl Browser {
                 && (preferences.view.show_hidden || hit.entry.details.attributes.is_none_or(|a|a&2==0))
                 && unique.insert(hit.file.id) {by_id.insert(hit.file.id,hit);}
         }
+        out.body_matches = by_id.len();
         if c.mode==Mode::Both {
             for row in names {
                 if row.open.is_some(){if let Some(hit)=by_id.remove(&row.file.id){row.excerpt=Some(hit.clone());}}
@@ -222,7 +289,9 @@ impl Browser {
             out.additional.push(search_ui::quick_modes::Extra{hit:hit.clone(),
                 open:self.quick_content_action(hit,SystemCommand::Open),
                 reveal:self.quick_content_action(hit,SystemCommand::Reveal),
-                copy:self.quick_content_action(hit,SystemCommand::CopyPath)});
+                copy:self.quick_content_action(hit,SystemCommand::CopyPath),
+                 open_with:self.quick_content_action(hit,SystemCommand::OpenWith),
+                 properties:self.quick_content_action(hit,SystemCommand::Properties)});
         }
         out
     }

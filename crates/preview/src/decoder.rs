@@ -40,7 +40,7 @@ fn acquire_kind(cancel: &Cancel, thumbnail: bool) -> io::Result<Permit> {
             return Ok(Permit(thumbnail));
         }
         if started.elapsed() >= Duration::from_millis(250) {
-            return Err(io::Error::other("原生解码预算暂满（最多两个任务）"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "原生解码预算暂满（最多两个任务）"));
         }
         thread::park_timeout(Duration::from_millis(10));
     }

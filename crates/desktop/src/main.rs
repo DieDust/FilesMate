@@ -239,6 +239,7 @@ struct OperationHub {
     shell: host_context_menu::Hub,
     runtime: Runtime,
     recycle: host_recycle_page::Coordinator,
+    recycle_receipt: Option<(fm_operations::coordinator::history::RecycleReceipt, fm_contracts::operation_preferences::OperationPreferences)>,
     roots: Vec<PathBuf>,
     user_operations: bool,
     message: String,
@@ -269,6 +270,53 @@ struct OperationHub {
     system_navigations: std::collections::VecDeque<(u64, u64, LocatedFile, bool)>,
 }
 impl OperationHub {
+    fn accept_file_report(
+        &mut self,
+        report: FileReport,
+        history: fm_operations::coordinator::history::HistorySnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.progress=None;
+        match history.next_operation_id {
+            Some(next_id) if next_id < i64::MAX as u64 => { IDS.fetch_max(next_id, Ordering::Relaxed); },
+            _ => self.operation_ids_exhausted = true,
+        }
+        record(serde_json::json!({"event":"file_operation_terminal","report":report}));
+        self.finish_native_move(&report,&history);
+        self.completed_creates.push_back(clipboard_paste::Completion::from_report(&report));
+        while self.completed_creates.len()>16 {self.completed_creates.pop_front();}
+        if let Some((id,seq,owner))=self.cut_paste.take() {
+            if id==report.operation && !report.items.is_empty() && report.items.iter().all(|r|matches!(r.state,ItemState::Complete)&&r.source_removed) {
+                let _=fm_platform_windows::file_clipboard::clear_if_sequence(owner,seq);
+                self.clipboard=None;
+            }
+        }
+        self.busy=false;self.conflict=None;self.runtime.operation_finished();self.undo_depth=report.undo_depth;
+        if operation_history::recycle_view_changed(&report) {
+            self.recycle.invalidate();
+        }
+        if !report.changed.is_empty(){self.changed_paths=report.changed.iter().map(|f|f.path.clone()).collect();self.resync_required=report.items.iter().any(|r|matches!(r.state,ItemState::OutcomeUnknown(_)));self.revision+=1;let changes=fm_application::history_location_changes(&report, &history);host_collection::reconcile_receipts(&changes,cx);self.locations.push_back((self.revision,changes));while self.locations.len()>8{self.locations.pop_front();}}
+        let complete=report.items.iter().filter(|r|matches!(r.state,ItemState::Complete)).count();
+        let cancelled=report.items.iter().filter(|r|matches!(r.state,ItemState::Cancelled)).count();
+        let skipped=report.items.iter().filter(|r|matches!(r.state,ItemState::Skipped)).count();
+        let errors=if matches!(report.command,FileCommand::Recycle) {
+            operation_feedback_model::recycle_error_details(&report).join(" · ")
+        } else { report.items.iter().filter_map(|r|match &r.state {ItemState::Failed(e)|ItemState::OutcomeUnknown(e)=>Some(e.as_str()),_=>None}).take(3).collect::<Vec<_>>().join(" · ") };
+        self.message=fm_settings::localization::format("完成 {complete} / {} · 跳过 {skipped} · 取消 {cancelled} · 可撤销 {}{}", &[("complete", format!("{}", complete)), ("0", format!("{}", report.items.len())), ("skipped", format!("{}", skipped)), ("cancelled", format!("{}", cancelled)), ("1", format!("{}", report.undo_depth)), ("2", format!("{}", if errors.is_empty(){String::new()}else{format!(" · {errors}")}))]);
+        let attention=self.operation_effects.as_ref().filter(|e|e.operation==report.operation).map(|e|e.attention.iter().filter(|notice|!errors.contains(notice.as_str())
+            && !operation_feedback_model::recycle_attention_is_localized(&report,notice)).cloned().collect::<Vec<_>>().join(" · ")).unwrap_or_default();
+        // Admission failures can have no new durable history row.
+        // Keep their exact error visible instead of substituting
+        // an older history summary as if this operation completed.
+        if attention.is_empty() && errors.is_empty() { self.terminal_message=Some(self.message.clone()); }
+        else {
+            if !attention.is_empty() { self.message=format!("{} · {attention}",self.message); }
+            self.terminal_message=None;
+        }
+        self.delete_feedback.finish(&report);
+        self.history = Some(history);
+    }
+
     fn new(roots: Vec<PathBuf>, user_operations: bool, cx: &mut Context<Self>) -> Self {
         let preferences = shared_preferences::entity(cx);
         cx.observe(&preferences, |s, _, cx| s.sync_operation_preferences(cx)).detach();
@@ -311,8 +359,15 @@ impl OperationHub {
                             if open && matches!(&report.outcome,SystemOutcome::Failed(_)|SystemOutcome::Cancelled) {
                                 s.navigation_intents.failed_new_tab(report.request.session,report.request.id);
                             }
-                            if open && let SystemOutcome::Failed(error) = &report.outcome {
-                                host_search::report_quick_open_result(report.request.session, report.request.id, Err(error.clone()), cx);
+                            if open {
+                                let error = match &report.outcome {
+                                    SystemOutcome::Failed(error) => Some(error.clone()),
+                                    SystemOutcome::Cancelled => Some(fm_settings::localization::tr("已取消").into()),
+                                    _ => None,
+                                };
+                                if let Some(error) = error {
+                                    host_search::report_quick_open_result(report.request.session, report.request.id, Err(error), cx);
+                                }
                             }
                             s.accept_search_open(&report, cx);
                             s.accept_home_open(&report, cx);
@@ -345,47 +400,7 @@ impl OperationHub {
                             } else {continue;}
                         },
                         Event::OperationEffects(effects) => s.accept_operation_effects(effects),
-                        Event::FileOperation { report, history }=>{
-                            s.progress=None;
-                            match history.next_operation_id {
-                                Some(next_id) if next_id < i64::MAX as u64 => { IDS.fetch_max(next_id, Ordering::Relaxed); },
-                                _ => s.operation_ids_exhausted = true,
-                            }
-                            record(serde_json::json!({"event":"file_operation_terminal","report":report}));
-                            s.finish_native_move(&report,&history);
-                            s.completed_creates.push_back(clipboard_paste::Completion::from_report(&report));
-                            while s.completed_creates.len()>16 {s.completed_creates.pop_front();}
-                            if let Some((id,seq,owner))=s.cut_paste.take() {
-                                if id==report.operation && !report.items.is_empty() && report.items.iter().all(|r|matches!(r.state,ItemState::Complete)&&r.source_removed) {
-                                    let _=fm_platform_windows::file_clipboard::clear_if_sequence(owner,seq);
-                                    s.clipboard=None;
-                                }
-                            }
-                            s.busy=false;s.conflict=None;s.runtime.operation_finished();s.undo_depth=report.undo_depth;
-                            if operation_history::recycle_view_changed(&report) {
-                                s.recycle.invalidate();
-                            }
-                            if !report.changed.is_empty(){s.changed_paths=report.changed.iter().map(|f|f.path.clone()).collect();s.resync_required=report.items.iter().any(|r|matches!(r.state,ItemState::OutcomeUnknown(_)));s.revision+=1;let changes=fm_application::history_location_changes(&report, &history);host_collection::reconcile_receipts(&changes,cx);s.locations.push_back((s.revision,changes));while s.locations.len()>8{s.locations.pop_front();}}
-                            let complete=report.items.iter().filter(|r|matches!(r.state,ItemState::Complete)).count();
-                            let cancelled=report.items.iter().filter(|r|matches!(r.state,ItemState::Cancelled)).count();
-                            let skipped=report.items.iter().filter(|r|matches!(r.state,ItemState::Skipped)).count();
-                            let errors=if matches!(report.command,FileCommand::Recycle) {
-                                operation_feedback_model::recycle_error_details(&report).join(" · ")
-                            } else { report.items.iter().filter_map(|r|match &r.state {ItemState::Failed(e)|ItemState::OutcomeUnknown(e)=>Some(e.as_str()),_=>None}).take(3).collect::<Vec<_>>().join(" · ") };
-                            s.message=fm_settings::localization::format("完成 {complete} / {} · 跳过 {skipped} · 取消 {cancelled} · 可撤销 {}{}", &[("complete", format!("{}", complete)), ("0", format!("{}", report.items.len())), ("skipped", format!("{}", skipped)), ("cancelled", format!("{}", cancelled)), ("1", format!("{}", report.undo_depth)), ("2", format!("{}", if errors.is_empty(){String::new()}else{format!(" · {errors}")}))]);
-                            let attention=s.operation_effects.as_ref().map(|e|e.attention.iter().filter(|notice|!errors.contains(notice.as_str())
-                                && !operation_feedback_model::recycle_attention_is_localized(&report,notice)).cloned().collect::<Vec<_>>().join(" · ")).unwrap_or_default();
-                            // Admission failures can have no new durable history row.
-                            // Keep their exact error visible instead of substituting
-                            // an older history summary as if this operation completed.
-                            if attention.is_empty() && errors.is_empty() { s.terminal_message=Some(s.message.clone()); }
-                            else {
-                                if !attention.is_empty() { s.message=format!("{} · {attention}",s.message); }
-                                s.terminal_message=None;
-                            }
-                            s.delete_feedback.finish(&report);
-                            s.history = Some(history);
-                        }
+                        Event::FileOperation { report, history } => s.accept_file_report(report, history, cx),
                         _=>{}
                     }
                     dirty=true;
@@ -408,6 +423,7 @@ impl OperationHub {
             shell: Default::default(),
             runtime,
             recycle,
+            recycle_receipt: None,
             roots,
             user_operations,
             message: if user_operations { fm_settings::localization::tr("已就绪 · 操作仅针对您选择并确认的文件和目标") } else { fm_settings::localization::tr("隔离测试 · 仅允许显式样本根内操作") }.into(),
@@ -439,6 +455,16 @@ impl OperationHub {
         }
     }
     fn system(&mut self, request: SystemRequest, owner: isize, cx: &mut Context<Self>) {
+        self.system_with_preflight(request, owner, None, cx);
+    }
+
+    fn system_with_preflight(
+        &mut self,
+        request: SystemRequest,
+        owner: isize,
+        preflight: Option<(Cancel, fm_application::SystemPreflight)>,
+        cx: &mut Context<Self>,
+    ) {
         let _timing=fm_contracts::directory_timing::Span::new("ui_system_dispatch",std::path::Path::new(""));
         if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_system_queued",std::path::Path::new(""),serde_json::json!({"request":request.id,"session":request.session}));}
         if request.command == SystemCommand::Open {
@@ -461,10 +487,10 @@ impl OperationHub {
         let id = request.id;
         let session = request.session;
         let opening = request.command == SystemCommand::Open;
-        let cancel = Cancel::default();
+        let (cancel, preflight) = preflight.map(|(cancel, check)| (cancel, Some(check))).unwrap_or_default();
         match self
             .runtime
-            .system(request, self.roots.clone(), owner, cancel.clone())
+            .system_checked(request, self.roots.clone(), owner, cancel.clone(), preflight)
         {
             Ok(()) => {
                 self.system_cancellations.insert(id, (session, cancel));
@@ -583,6 +609,8 @@ struct Tab {
     experimental: Option<experimental_browser::TabRoute>,
     pending_directory_startup: Option<directory_startup::Pending>,
     pending_tab_admission: Option<tab_admission::Pending>,
+    top_pinned: bool,
+    last_top_activity: Instant,
     panes: workspace_host::PaneState,
     home_pane_return_session: Option<u64>,
     workspace_settings: Option<workspace_host::SettingsState>,
@@ -1200,7 +1228,7 @@ impl Browser {
                     let remember = matches!(event, search_ui::SearchEvent::Submit(_));
                     if !s.is_primary {
                         if !s.quick_presentation.interactive() { return; }
-                        s.submit_quick_content(saved,cx);
+                        s.submit_quick_content(saved, cx);
                         if s.quick_folder.content.mode==fm_settings::search_preferences::GlobalSearchMode::Text {
                             if remember { s.remember_search(saved, true, cx); }
                             s.search_panel.update(cx, |panel,_| panel.retire_app_query());
@@ -1213,7 +1241,13 @@ impl Browser {
                     }
                     if s.is_primary && s.search_panel.read(cx).is_folder_filter() {
                         s.request_instant_main_filter(saved.clone(),cx);
-                    } else {s.submit_search_request(saved.clone(), remember, cx)}
+                    } else {
+                        let started = (!s.is_primary).then(std::time::Instant::now);
+                        s.submit_search_request(saved.clone(), remember, cx);
+                        if let Some(started) = started {
+                            s.quick_folder.content.start_names_trace(s.tabs[s.active].query_generation, started);
+                        }
+                    }
                 }
                 search_ui::SearchEvent::Sort(saved) => s.submit_search_sort(s.active, saved.clone(), cx),
                 search_ui::SearchEvent::Cancel => {
@@ -1225,6 +1259,7 @@ impl Browser {
                 }
                 search_ui::SearchEvent::Edited => {
                     if !s.is_primary {
+                        workspace_host::set_launcher_inspector(s, false, cx);
                         s.quick_folder.content.edit();
                         s.quick_folder.cancel_path();
                     }
@@ -1567,6 +1602,8 @@ impl Browser {
             experimental: None,
             pending_directory_startup: None,
             pending_tab_admission: None,
+            top_pinned: saved.is_some_and(|tab| tab.pinned),
+            last_top_activity: Instant::now(),
             panes: Default::default(),
             home_pane_return_session: None,
             workspace_settings: None,
@@ -1742,6 +1779,9 @@ impl Browser {
         cx.notify();
     }
     pub(crate) fn activate_page_host(&mut self, session: u64, cx: &mut Context<Self>) -> bool {
+        self.activate_page_host_with_focus(session, true, cx)
+    }
+    fn activate_page_host_with_focus(&mut self, session: u64, focus_page: bool, cx: &mut Context<Self>) -> bool {
         if self.tabs.get(self.active).map(|t|t.session.id)!=Some(session){self.pending_tree_left234=None;}
         let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else { return false; };
         if self.tabs[index].pending_tab_admission.is_some(){
@@ -1764,10 +1804,10 @@ impl Browser {
             // Retire old navigation transients before the new page installs
             // its active editor and pending focus, not on its first render.
             self.sync_navigation_popups(cx);
-            self.after_page_activation(cx);
+            self.after_page_activation_with_focus(focus_page, cx);
             self.accessibility_epoch += 1;
         }
-        self.restore_list_focus = self.tabs[index].kind.has_address();
+        self.restore_list_focus = focus_page && self.tabs[index].kind.has_address();
         cx.notify();
         true
     }
@@ -1857,7 +1897,7 @@ impl Browser {
     fn refresh_active(&mut self, cx: &mut Context<Self>) {
         if self.tabs[self.active].kind == TabKind::Search {
             if let Some(body) = self.body_results(cx) {
-                body.update(cx, |view,cx| view.submit_visible(cx));
+                body.update(cx, |view,cx| view.refresh_visible(cx));
             } else {
                 self.active_search_panel(cx).update(cx, |panel,cx|panel.submit(cx));
             }
@@ -2098,7 +2138,9 @@ impl Browser {
         cx.notify();
     }
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.navigate_at(self.active, path, cx);
+        if !self.open_pinned_path(self.active, &path, None, cx) {
+            self.navigate_at(self.active, path, cx);
+        }
     }
     fn navigate_at(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
         self.navigate_expected_at(index, path, None, cx);
@@ -2303,11 +2345,11 @@ impl Browser {
             if !self.operations.read(cx).navigation_intents.current(session, id) { continue; }
             if let Some(index) = self.tabs.iter().position(|t| t.session.id == session) {
                 let owner=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()));
-                let new_tab=self.operations.read(cx).navigation_intents.new_tab_destination(session,id,&file,owner);
+                let destination=self.operations.read(cx).navigation_intents.new_tab_destination(session,id,&file,owner);
                 self.operations.update(cx, |h, _| h.navigation_intents.navigated(session));
-                let Ok(new_tab)=new_tab else{continue;};
-                if new_tab {
-                    if self.tabs[self.active].session.id==session {self.begin_verified_new_tab(session,file,cx);}
+                let Ok(destination)=destination else{continue;};
+                if let Some(destination)=destination {
+                    self.open_verified_clicked_tab(session,file,destination,cx);
                     continue;
                 }
                 record(
@@ -2933,6 +2975,9 @@ impl Browser {
                     if v.update_cached_rows(t.view.as_ref(), &mut t.cache) {
                         t.pending_pages.clear();
                     }
+                    if !self.is_primary {
+                        self.quick_folder.content.names_applied(v.query_generation, v.cached_rows.len());
+                    }
                     if t.restored_viewport.as_ref().is_some_and(|restore|
                         !restore.matches(&v,t.cache.get(&restore.index).map(|row|row.id))) {t.restored_viewport=None;}
                     // Read the actual handle: input may have scrolled since the
@@ -3292,7 +3337,7 @@ impl Browser {
         let return_focus = preview_return_focus(self.session_window, cx.entity().downgrade());
         if let Some(handle) = preview_handle {
             if handle
-                .update(cx, |s, w, cx| { s.bind_source(self.preview_selection.clone(), self.selected_file.clone(), return_focus.clone(), cx); s.toggle(file.clone(), w, cx) })
+                .update(cx, |s, w, cx| s.toggle(file.clone(), return_focus.clone(), w, cx))
                 .is_ok_and(|handled| handled)
             {
                 return;
@@ -3304,6 +3349,7 @@ impl Browser {
             self.theme.clone(),
             self.operations.clone(),
             self.display,
+            Some((self.selected_file.clone(), return_focus)),
             cx,
         );
         *self.quick_preview.borrow_mut() = preview_handle;
@@ -3311,7 +3357,6 @@ impl Browser {
             let renderer = host_chrome::preview_command_renderer(self.theme.clone());
             let quick_owner = (!self.is_primary).then(||cx.entity().downgrade());
             let _ = handle.update(cx, |card, window, cx| {
-                card.bind_source(self.preview_selection.clone(), self.selected_file.clone(), return_focus, cx);
                 card.set_command_renderer(renderer, cx);
                 card.register_following(self.quick_preview.clone(), handle);
                 if let Some(owner) = quick_owner {
@@ -3460,7 +3505,7 @@ impl Browser {
                 directory_click_intent::sibling_scope(&tab.session.directory,&file.path));
             if let Some(parent)=parent {
                 let selected=tab.primary.as_ref().map(|(_,file)|file.clone());
-                self.navigate(parent,cx);
+                self.navigate_at(self.active,parent,cx);
                 let tab=&mut self.tabs[self.active];
                 tab.sibling_restore=tab.directory_ticket.zip(selected);
             } else if !self.request_expansion(None,Expansion::Collapse,cx) {return false;}
@@ -4375,6 +4420,7 @@ impl Browser {
         self.cancel_native_drag_capture();
         if self.functionality.toolbar_inline_edit{self.close_toolbar_editor(cx);return;}
         if self.show_history{self.close_operation_details(None,cx);return;}
+        if workspace_host::close_owner_operation_details(self, cx) { return; }
         if self.directory_marquee_cancel(cx) {return;}
         if self.cancel_inline_rename("escape", true, cx) { return; }
         if self.operations.read(cx).busy || self.operations.read(cx).system_pending > 0 {
@@ -4467,7 +4513,11 @@ impl Browser {
     }
     fn open_search(&self, cx: &mut Context<Self>) {
         let at=fm_platform_windows::quick_hotkey::placement::Invocation::capture(self.native_handle);
-        cx.defer(move|cx|quick_hotkey::open_at(at,cx));
+        cx.defer(move |cx| {
+            #[cfg(all(windows, feature = "lertaro-runtime"))]
+            if search_process::request_launcher(cx) { return; }
+            quick_hotkey::open_at(at, cx);
+        });
     }
     fn button(
         &self,
@@ -5086,8 +5136,13 @@ impl Render for Browser {
             self.window_title.sync(title, w);
         }
         self.tick_sidebar_motion(w,cx);
-        workspace_host::sync_inspector(self,cx);
+        if self.is_primary { workspace_host::sync_inspector(self,cx); }
         self.sync_navigation_popups(cx);
+        // Changing a folder tab dismisses the old directory's popups. Keep
+        // subsequent keys on the tab strip when it initiated the navigation.
+        if self.restore_list_focus && workspace_host::folder_strip_has_focus(self, w, cx) {
+            self.restore_list_focus = false;
+        }
         if std::mem::take(&mut self.functionality.toolbar_focus_editor) {w.focus(&self.semantic_focus(56530,cx));}
         if std::mem::take(&mut self.functionality.toolbar_focus_label) {
             if let Some((_,input))=&self.functionality.label_edit {w.focus(&input.read(cx).focus);}
@@ -5251,6 +5306,7 @@ impl Render for Browser {
                 });
             });
         }
+        let advanced_tabs = self.top_tabs_enabled(cx);
         let tab_items = self.tabs.iter().enumerate().map(|(i, tab)| {
                         let is_directory = tab.kind == TabKind::Directory;
                         let target = tab.session.directory.clone();
@@ -5260,7 +5316,8 @@ impl Render for Browser {
                         let active = i == self.active;
                         let sleeping = tab.sleeping;
                         let pane_labels = workspace_host::group_labels(tab, cx);
-                        let focus = self.semantic_focus(100 + i as u64, cx);
+                        let focus = self.semantic_focus(100 + i as u64, cx).tab_stop(active);
+                        let key_focus = focus.clone();
                         let label = if tab.pending_tab_admission.is_some(){format!("{} · {}",tab.page_label(cx),fm_settings::localization::tr("正在确认（可关闭取消）"))}else{tab.page_label(cx)};
                         let label = if sleeping {
                             fm_settings::localization::format("[休眠] {label}", &[("label", format!("{}", label))])
@@ -5295,9 +5352,20 @@ impl Render for Browser {
                             chrome_ui::Icon::PaneLayout(tab.panes.model.geometry.layout.diagram())
                                 .render(&t, 14., if active { t.accent } else { t.muted }).into_any_element()
                         };
-                        let close = if pane_labels.is_empty() {
+                        let pinned = advanced_tabs && tab.top_pinned;
+                        let close = if pinned {
+                            div().size(px(chrome_ui::ChromeRoles::TAB_CLOSE_SLOT)).flex_shrink_0()
+                                .flex().items_center().justify_center()
+                                .child(ui_style::glyph(ui_catalog::Glyph::Pin, 12., t.accent))
+                                .into_any_element()
+                        } else if pane_labels.is_empty() {
                             self.render_tab_close(tab_session, 58000 + i as u64, &frame, cx)
                         } else { div().into_any_element() };
+                        let accessible_label = if pinned {
+                            format!("{} · {label}", fm_settings::localization::tr("已固定"))
+                        } else {
+                            label.clone()
+                        };
                         let decorate = |index, segment| {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, t.clone(), &frame, cx)
                         };
@@ -5345,8 +5413,14 @@ impl Render for Browser {
                                 .on_drop(cx.listener(move |s, d: &workspace_host::PaneTitleDrag, _, cx| {
                                     workspace_host::drop_onto_tabs(s, d, Some(tab_session), cx)
                                 }))
-                                .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
-                                    if event.standard_click() { s.activate_page_host(tab_session, cx); }
+                                .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                                    if event.standard_click() { s.activate_top_tab_from_strip(tab_session, window, cx); }
+                                    cx.stop_propagation();
+                                }))
+                                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                                    if !key_focus.is_focused(window) || event.keystroke.modifiers.modified() { return; }
+                                    let Some(direction) = tab_interaction::policy::keyboard_tab_direction(&event.keystroke.key) else { return; };
+                                    s.step_top_tab_from_strip(tab_session, direction, window, cx);
                                     cx.stop_propagation();
                                 }))
                                 .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
@@ -5387,7 +5461,7 @@ impl Render for Browser {
                             100 + i as u64,
                             1,
                             fm_platform_windows::accessibility::Role::Tab,
-                            label,
+                            accessible_label,
                             Some(semantic::Route::Button { key: "activate-tab", run: std::rc::Rc::new(move |s, cx| {
                                 s.activate_page_host(tab_session, cx);
                             }) }),
@@ -5442,16 +5516,14 @@ impl Render for Browser {
         let owns_caption = self.workspace.as_ref().is_none_or(|binding| binding.embedded.is_none());
         // Own hitbox excludes ancestor tab/file drop targets from this caption region.
         let caption_reserve = div().id("tab-strip-caption-drag").size_full().occlude()
-            .when(owns_caption, |d| d.window_control_area(WindowControlArea::Drag));
-        let tab_arrows = tab_plan.overflow.then(|| (
-            self.icon_button_with_glyph("tab-scroll-back", fm_settings::localization::tr("tabs.scroll_back"),
-                ui_catalog::Glyph::PreviousFile, |s, cx| s.scroll_tab_strip(false, cx), cx),
-            self.icon_button_with_glyph("tab-scroll-forward", fm_settings::localization::tr("tabs.scroll_forward"),
-                ui_catalog::Glyph::NextFile, |s, cx| s.scroll_tab_strip(true, cx), cx),
-        ));
+            .when(owns_caption, |d| d.window_control_area(WindowControlArea::Drag))
+            .on_mouse_up(MouseButton::Right, cx.listener(|s, event: &MouseUpEvent, window, cx| {
+                s.tab_context(None, event.position, window, cx);
+                cx.stop_propagation();
+            }));
         let tabs = chrome_ui::adaptive_tab_strip_in(self.render_tab_picker_trigger(cx), tab_items,
             new_tab, controls, &t, tab_divider, caption_reserve.into_any_element(),
-            &self.approved_chrome.tab_strip_scroll, tab_arrows)
+            &self.approved_chrome.tab_strip_scroll)
             .on_scroll_wheel(cx.listener(|s, _, _, _| {
                 // A user wheel gesture wins over a pending automatic reveal.
                 s.approved_chrome.tab_strip_scroll_epoch = s.approved_chrome.tab_strip_scroll_epoch.wrapping_add(1);
@@ -5502,7 +5574,7 @@ impl Render for Browser {
             let status = chrome_ui::status("", self.render_main_recent(&frame, cx), &t).into_any_element();
             let shell = workspace_host::page_shell(self, chrome_ui::ShellSlots {
                 tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
-                bookmarks: self.render_bookmark_bar(viewport_width, sidebar_width, cx),
+                bookmarks: self.render_bookmark_bar(viewport_width, sidebar_width, w, cx),
                 toolbar: div().into_any_element(), collection: None, content: body, preview: None, status,
             }, &t, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
@@ -5519,7 +5591,7 @@ impl Render for Browser {
                 .on_action(cx.listener(|s,_:&OpenSettings,_,cx|s.open_settings(cx)))
                 .on_action(cx.listener(|s,_:&CloseTab,_,cx|s.close_active_tab(cx)))
                 .on_action(cx.listener(|s,_:&FocusAddress,w,cx|s.focus_address(w,cx)))
-                .on_action(cx.listener(|s,_:&NewSearch,w,cx|{s.close_font_picker(cx);w.focus(&s.settings_query.read(cx).focus)}))
+                .on_action(cx.listener(|s,_:&NewSearch,w,cx|{s.focus_settings_search(w,cx)}))
                 .on_action(cx.listener(|s,_:&ReopenClosedTab,_,cx|s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s,_:&SleepTab,_,cx|s.sleep_active_tab(cx)))
                 .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
@@ -5527,6 +5599,10 @@ impl Render for Browser {
                 .capture_key_down(cx.listener(|s, e:&KeyDownEvent, _, cx| {
                     let key = e.keystroke.key.as_str();
                     let mods = e.keystroke.modifiers;
+                    if let Some(page) = s.active_settings_presentation() {
+                        let handler = page.read(cx).list_shortcut.clone();
+                        if let Some(handler) = handler { handler(e, cx); }
+                    }
                     if mods.control && !mods.alt && !mods.platform && matches!(key, "z" | "y") {
                         if !e.is_held { s.step_preferences(mods.shift || key == "y", cx); }
                         cx.stop_propagation();
@@ -5586,9 +5662,7 @@ impl Render for Browser {
                 }),
             }
         });
-        let header = if body_view.is_some() && self.tabs[self.active].geometry.kind == views::LayoutKind::Details {
-            self.render_search_empty_header(cx)
-        } else {self.render_view_header_with_search(search_header, &frame, cx)};
+        let header = self.render_view_header_with_search(search_header, &frame, cx);
         let drop_root_external = if page_search || !self.directory_projection_current() { None } else { self.tabs[self.active].root_file.clone() };
         let drop_root_internal = drop_root_external.clone();
         let drop_root_hint = drop_root_external.clone();
@@ -5647,7 +5721,9 @@ impl Render for Browser {
                         }else{s.open_view_menu_at(e.position,cx);}
                         cx.stop_propagation();
                     }))
-                    .on_drag_move(move |e: &DragMoveEvent<FileDrag>, w, cx| {
+                    // Search results have no root directory drop target; a
+                    // verified folder result keeps its own row-level handler.
+                    .when(!page_search, |surface| surface.on_drag_move(move |e: &DragMoveEvent<FileDrag>, w, cx| {
                         if let Some(folder) = &drop_root_hint {
                             drag_destination::offer(e, w, cx, folder, 0, e.bounds);
                         }
@@ -5678,7 +5754,7 @@ impl Render for Browser {
                         } else {
                             s.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx)
                         }
-                    })),
+                    }))),
             )
             ;
         // Local search belongs to this Browser's pane, including while another
@@ -6123,6 +6199,13 @@ impl Render for Browser {
             .child(if self.batch_rename.is_some() { self.render_batch(&frame, content_width, w, cx) } else { body })
             .when(self.view_menu.open, |d| d.child(self.render_view_menu(w, cx)));
         let search_details=self.search_status_details_button(&frame,cx);
+        let mut state = state;
+        if let Some(notice) = self.body_results(cx).as_ref().map(|body| body.read(cx).query_notice())
+            && !notice.is_empty()
+        {
+            state.push_str(" · ");
+            state.push_str(notice);
+        }
         let state = if let Some((_, message)) = &self.functionality.navigation_drop_notice {
             format!("{state} · {message}")
         } else { state };
@@ -6147,7 +6230,7 @@ impl Render for Browser {
             });
         let shell = workspace_host::pane_shell(self,tabs,chrome_ui::ShellSlots {
             tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
-            bookmarks: self.render_bookmark_bar(viewport_width,sidebar_width,cx), toolbar: top,
+            bookmarks: self.render_bookmark_bar(viewport_width,sidebar_width,w,cx), toolbar: top,
             collection: Some(collection.into_any_element()),
             content: content.into_any_element(), preview: inspector,
             status: semantic::element(status_bar,69640,1,fm_platform_windows::accessibility::Role::Label,state,None,None,&frame).into_any_element(),
@@ -6447,12 +6530,27 @@ fn open_browser(
                 cx,
             )
         });
+    // A diagnostic launcher can use a normal HWND for Windows accessibility replay.
+    #[cfg(feature = "internal-diagnostics")]
+    let search_popup = search && !std::env::var_os("FILESMATE_QA_LAUNCHER_VISIBLE").is_some_and(|flag| {
+        if flag != "owned-fixture" { return false; }
+        let args: Vec<String> = std::env::args().collect();
+        let settings = value(&args, "--settings-dir").map(PathBuf::from);
+        let data = value(&args, "--data-dir").map(PathBuf::from);
+        settings.zip(data).is_some_and(|(settings, data)| {
+            let root = settings.parent();
+            root == data.parent()
+                && root.and_then(std::path::Path::file_name).is_some_and(|name| name == "launcher-keyboard-fixture")
+        })
+    });
+    #[cfg(not(feature = "internal-diagnostics"))]
+    let search_popup = search;
     let result = cx.open_window(
         WindowOptions {
             #[cfg(windows)]
             host_native_children: !search,
             display_id: display,
-            kind: if search { WindowKind::PopUp } else { WindowKind::Normal },
+            kind: if search_popup { WindowKind::PopUp } else { WindowKind::Normal },
             is_resizable: true,
             is_minimizable: !search,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -6845,7 +6943,7 @@ fn main() {
         Ok(path) => path,
         Err(error) => startup_error::exit("Index output path", &error, &exe),
     };
-    let mut owned_outputs = ["lifecycle","directories-v2","metadata-v1","search-v4"]
+    let mut owned_outputs = ["lifecycle","directories-v2","metadata-v1","search-v4",body_content::indexed::INDEX_DIRECTORY]
         .into_iter().map(|name|data_dir.join(name)).collect::<Vec<_>>();
     owned_outputs.push(index_output.clone());
     #[cfg(feature="experimental-compact-index")]

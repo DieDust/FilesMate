@@ -45,6 +45,7 @@ impl Fixture {
         loaded.snapshot.preferences.navigation.initialized = true;
         loaded.snapshot.preferences.navigation.tabs = vec![SavedTab {
             page_kind: SavedPageKind::Directory, panes: None,
+            pinned: false,
             directory: memory.root.clone().into(), options: memory.options.clone(),
             scope: SearchScope::Directory, depth: 1, recursive: Some(false), sleeping: false,
             view: Some(reference.clone()), unavailable: None, back: vec![], forward: vec![],

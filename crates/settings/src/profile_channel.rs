@@ -251,7 +251,8 @@ impl Channel {
                         if end == body.len() { client.phase = Phase::Sent; }
                         true
                     }
-                    Err(error) if error.raw_os_error() == Some(232) => true,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(232) => true,
                     Err(_) => false,
                 }
             }

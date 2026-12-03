@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+async-channel = "=2.5.0"
+miniz_oxide = { version = "=0.9.1", optional = true }
 rusqlite = { workspace = true, features = ["limits"] }
 sha2 = "=0.10.9"
 fm-recycle-bin.workspace = true
@@ -27,7 +29,7 @@ windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Access
 internal-diagnostics = ["fm-contracts/internal-diagnostics"]
 lertaro-runtime = ["fm-application/lertaro-runtime", "experimental-compact-index"]
 lertaro-qa = ["internal-diagnostics", "lertaro-runtime", "fm-application/lertaro-qa"]
-experimental-native-filename-index = ["lertaro-runtime", "fm-application/experimental-native-filename-index"]
+experimental-native-filename-index = ["lertaro-runtime", "fm-application/experimental-native-filename-index", "dep:miniz_oxide"]
 native-search-default = ["experimental-native-filename-index"]
 m14-replay = ["internal-diagnostics"]
 c-folder-cover-v4 = []

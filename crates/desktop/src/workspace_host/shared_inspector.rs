@@ -49,9 +49,27 @@ pub(crate) fn toggle(s: &mut Browser, cx: &mut Context<Browser>) {
     s.accessibility_epoch += 1;
     cx.notify();
 }
-pub(crate) fn mode(s: &Browser, mode: preview_window::PaneMode) {
+pub(crate) fn set_launcher_open(s: &mut Browser, open: bool, cx: &mut Context<Browser>) {
     let state = settings(s);
     let mut value = state.get();
+    if value.open == open { return; }
+    value.open = open;
+    state.set(value);
+    if !open { sync(s, cx); }
+}
+
+pub(crate) fn sync_launcher(s: &mut Browser, open: bool, cx: &mut Context<Browser>) {
+    let was_open = settings(s).get().open;
+    set_launcher_open(s, open, cx);
+    if open || !was_open { sync(s, cx); }
+}
+
+pub(crate) fn mode(s: &mut Browser, mode: preview_window::PaneMode, cx: &mut App) {
+    let state = settings(s);
+    let mut value = state.get();
+    if value.mode != mode && mode == preview_window::PaneMode::Information {
+        super::inspector_pdf::suspend(&mut s.tabs[s.active], cx);
+    }
     value.mode = mode;
     state.set(value);
 }
@@ -121,7 +139,8 @@ pub(crate) fn accepts(tab: &mut Tab, ticket: Ticket) -> bool {
     tab.panes.inspector_request.complete(
         ticket,
         tab.primary.as_ref().map(|(_, file)| file),
-        !tab.sleeping && tab.session.accepts(ticket),
+        tab.preview_mode == preview_window::PaneMode::Preview
+            && !tab.sleeping && tab.session.accepts(ticket),
     )
 }
 /// Refresh only a changed selected file. Selection and captured metadata originate in
@@ -131,23 +150,35 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
     if active(s) { super::selected_file::sync_active(s, cx); }
     let value = settings(s).get();
     s.preview_sidebar = value.open; s.preview_width = value.width;
-    let is_active = active(s);
-    let live = value.open && is_active && value.mode == preview_window::PaneMode::Preview;
-    if !value.open || !is_active { s.preview_resize = None; }
+    let visible = show(s);
+    if !visible { s.preview_resize = None; }
     for (index, tab) in s.tabs.iter_mut().enumerate() {
-        if index != s.active || !live || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
+        if index != s.active || !visible || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
             suspend(tab, cx);
         }
     }
     let tab = &mut s.tabs[s.active];
     tab.preview_mode = value.mode;
-    if !live || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
+    if !visible || tab.sleeping || tab.unavailable || tab.navigation_frame.is_some() {
         s.selected_file.borrow_mut().inspector_images.clear(cx);
         return;
     }
     let entry = tab.panes.inspector_entry.clone().filter(|entry| {
         tab.primary.as_ref().is_some_and(|(_, file)| entry.file == *file)
     });
+    if value.mode == preview_window::PaneMode::Information {
+        if tab.panes.inspector_request.ticket().is_some() {
+            super::inspector_pdf::suspend(tab, cx);
+        }
+        s.selected_file.borrow_mut().inspector_images.clear(cx);
+        let file = entry.as_ref().filter(|entry| !entry.is_dir).map(|entry| &entry.file);
+        if media_controls::MediaView::attach(&mut tab.media, file, &s.theme, cx) {
+            if let Some(media) = &tab.media {
+                media.update(cx, |media, cx| media.pause_for_information(cx));
+            }
+        }
+        return;
+    }
     let Some(entry) = entry else {
         suspend(tab, cx); tab.panes.inspector_request.clear();
         media_controls::MediaView::attach(&mut tab.media, None, &s.theme, cx);
@@ -164,13 +195,8 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
             && tab.panes.inspector_request.ticket().is_some_and(|ticket| tab.session.accepts(ticket));
     let office_entry = (!entry.is_dir && crate::office_native::eligible(&entry.file.path)).then(|| entry.clone());
     if !current {
-        let media_changed = media_controls::MediaView::attach(
+        media_controls::MediaView::attach(
             &mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
-        if media_changed && tab.preview_mode == preview_window::PaneMode::Information {
-            if let Some(media) = &tab.media {
-                media.update(cx, |media, cx| media.pause_for_information(cx));
-            }
-        }
         super::inspector_pdf::request(s, entry, cx);
     }
     crate::office_native::NativeOffice::attach(&mut s.tabs[s.active].inspector_pdf.office,
@@ -182,6 +208,16 @@ pub(crate) fn render(
     frame: &semantic::Frame,
     cx: &mut Context<Browser>,
 ) -> Option<AnyElement> {
+    render_inner(s, None, w, frame, cx)
+}
+
+pub(crate) fn render_launcher(s: &mut Browser, width: f32, w: &mut Window,
+    frame: &semantic::Frame, cx: &mut Context<Browser>) -> Option<AnyElement> {
+    render_inner(s, Some(width), w, frame, cx)
+}
+
+fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
+    frame: &semantic::Frame, cx: &mut Context<Browser>) -> Option<AnyElement> {
     s.selected_file.borrow().markdown_navigation.reader.borrow_mut().active=false;
     if !show(s) {
         s.selected_file.borrow().markdown_navigation.stop_find();
@@ -189,14 +225,16 @@ pub(crate) fn render(
     }
     let t = s.theme.read(cx).clone();
     let metrics = chrome_ui::metrics(&t);
-    let preview_width = width(s, w, cx);
+    let preview_width = launcher_width.unwrap_or_else(|| width(s, w, cx));
+    let compact = launcher_width.is_some();
+    let inset = t.gap * if compact { 0.7 } else { 1.5 };
     let preview_body_height = s.preview_body_height.get().max(metrics.control_height * 4.);
     let preview_height_cell = s.preview_body_height.clone();
     let preview_height_owner = cx.entity().downgrade();
     let pdf_controls = if s.tabs[s.active].preview_mode == preview_window::PaneMode::Preview {
         super::inspector_pdf::controls(s, w, frame, cx)
     } else { None };
-    let pdf_body = super::inspector_pdf::body(s,(preview_width-t.gap*3.).max(0.),frame,cx);
+    let pdf_body = super::inspector_pdf::body(s,(preview_width-2.*inset).max(0.),frame,cx);
     let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,frame,cx));
     let overlay = s.menu || s.view_menu.open || s.approved_chrome.has_popup() || s.file_context.menu.is_some()
         || s.naming.is_some() || s.batch_rename.is_some() || s.lock_owners.is_some() || s.tag_selection_visible();
@@ -251,9 +289,11 @@ pub(crate) fn render(
     let preview_information_view =
         if preview_mode == preview_window::PaneMode::Information || folder {
             tab.primary.as_ref().map(|(_, file)| {
-                if preview_mode == preview_window::PaneMode::Information {
-                    let video = tab.media.as_ref().map(|media| media.read(cx))
-                        .filter(|media| !media.audio_only()).map(|media| media.video_information());
+                let video = tab.media.as_ref().map(|media| media.read(cx))
+                    .filter(|media| !media.audio_only()).map(|media| media.video_information());
+                if compact {
+                    preview_window::launcher_information_view(file, preview_information.as_ref(), &tab.preview, video, &t)
+                } else if preview_mode == preview_window::PaneMode::Information {
                     preview_window::information_card_view(file, preview_information.as_ref(), &tab.preview, video, &t)
                 } else { preview_window::information_view(file, preview_information.as_ref(), &t) }
             })
@@ -283,7 +323,7 @@ pub(crate) fn render(
     };
     let content_only = tab.primary.as_ref().is_some_and(|(_, file)| preview_window::is_epub(&file.path) || crate::office_native::eligible(&file.path));
     let document_mode = if content_only { fm_application::preview_model::markdown::Mode::Rendered } else { s.selected_file.borrow().document_mode() };
-    let wrap=settings(s).get().wrap;
+    let wrap=compact || settings(s).get().wrap;
     let document = if !office_showing && preview_mode == preview_window::PaneMode::Preview && tab.inspector_pdf.admitted {
         s.selected_file.borrow().current().and_then(|selected| {
             let matches = tab.primary.as_ref().is_some_and(|(_, file)|
@@ -318,13 +358,13 @@ pub(crate) fn render(
     let reader=s.selected_file.borrow().markdown_navigation.reader.clone();
     let reader_route_file=tab.primary.as_ref().map(|(_,f)|f.clone());
     let markdown_reading = document.is_some() && !is_code && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
-    let find_available = text_reading || markdown_reading && !office_showing;
+    let find_available = !compact && (text_reading || markdown_reading && !office_showing);
     let find_reader = if markdown_reading { s.selected_file.borrow().markdown_navigation.rendered_reader.clone() } else { reader.clone() };
     let reader_find = find_reader.clone();
     let reader_cancel = find_reader.clone();
     let reader_navigation = find_reader.clone();
 
-    let markdown_width = (preview_width - t.gap * 3.).max(0.);
+    let markdown_width = (preview_width - 2. * inset).max(0.);
     let document_toolbar = preview_window::markdown_view::layout::toolbar(preview_window::text_reader::find_model::toolbar_budget(markdown_width,t.gap,false), preview_window::common_header::metrics(&t).mode_font, t.gap);
     let header_name = tab.primary.as_ref().map(|(_,file)|file.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .unwrap_or_else(||fm_settings::localization::tr("预览").to_owned());
@@ -334,6 +374,7 @@ pub(crate) fn render(
         Some(if document_mode==fm_application::preview_model::markdown::Mode::Rendered {54021} else {54022}), &t)
         .transparent_segments(preview_window::common_header::metrics(&t).mode_height*0.5);
     let panel = inspector_panel(preview_width, &t)
+                .when(compact, |d| d.mr_0().mb_0().p(px(inset)).gap(px(t.gap * 0.6)))
                 // A real scoped action wins before Browser's global Ctrl+F.
                 // Keep the Inspector's buttons out of the TextInput context.
                 .when(find_available,|d|d.key_context("PreviewTextReader"))
@@ -345,7 +386,12 @@ pub(crate) fn render(
                 .on_action(move|_:&CancelTask,w,cx|{
                     if find_available && preview_window::text_reader::find_ui::native(&reader_cancel,
                         preview_window::text_reader::find_ui::Kind::Close,
-                        fm_platform_windows::accessibility::Action::Click,None,w,cx) {cx.stop_propagation();}
+                        fm_platform_windows::accessibility::Action::Click,None,w,cx) {
+                        cx.stop_propagation();
+                    } else if launcher_width.is_some() {
+                        // Return Escape to the launcher when there is no find UI to dismiss.
+                        cx.propagate();
+                    }
                 })
                 .on_key_down(move |event, w, cx| {
                     if find_available && event.keystroke.key == "f3" {
@@ -386,14 +432,14 @@ pub(crate) fn render(
                     Some(&sidebar_command_renderer),
                     cx,
                 ))
-                    .when(!s.menu, |d| d.child(s.icon_button_with_glyph(
+                    .when(!s.menu && launcher_width.is_none(), |d| d.child(s.icon_button_with_glyph(
                         "system-open", fm_settings::localization::tr("打开"), ui_catalog::Glyph::Open,
                         |s, cx| s.system_command(SystemCommand::Open, CommandOrigin::Toolbar, None, cx), cx,
                     )))
-                    .child(s.icon_button("preview", fm_settings::localization::tr("预览 · Space"),
-                        |s, cx| s.preview_popup(cx), cx))
+                    .when(launcher_width.is_none(), |d| d.child(s.icon_button(
+                        "preview", fm_settings::localization::tr("预览 · Space"), |s, cx| s.preview_popup(cx), cx)))
                 )
-                .when(!content_only && (document.is_some() || text_reading),|d|d.child(div().id("inspector-document-toolbar").w_full().min_w_0().flex().items_center().gap(px(t.gap*0.5))
+                .when(!compact && !content_only && (document.is_some() || text_reading),|d|d.child(div().id("inspector-document-toolbar").w_full().min_w_0().flex().items_center().gap(px(t.gap*0.5))
                     // Both modes keep exactly the same measured choice geometry.
                     // Appearance of the left reader tools must not snap selection motion.
                     .h(px(preview_window::common_header::metrics(&t).toolbar_height))
@@ -476,7 +522,12 @@ pub(crate) fn render(
                                                 .child(semantic::element(preview_window::text_reader::render(preview_window::binary_model::display_hex(hex),&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63}),
                                                     134,63,fm_platform_windows::accessibility::Role::Label,hex.clone(),None,None,&frame))
                                         } else if let Some(document) = &document { preview_window::markdown_view::render_with_options(document,document_mode,&t,&markdown_images,&s.selected_file.borrow().markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,63,preview_session,reader_route_file.as_ref().unwrap()) }
-                                        else if text_reading {preview_window::text_reader::render(&preview,&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63})}
+                                        else if text_reading {
+                                             let binding = preview_window::text_reader::Binding { session: preview_session,
+                                                 file: reader_route_file.clone().unwrap(), frame: frame.clone(), parent: 63 };
+                                             if compact { preview_window::text_reader::render_quick(&preview, &t, &reader, w, cx, binding) }
+                                             else { preview_window::text_reader::render(&preview, &[], &t, wrap, &reader, w, cx, binding) }
+                                         }
                                         else { preview_window::preview_text(&preview, preview_has_visual, &t) }
                                     }),
                                     63,
@@ -502,7 +553,11 @@ pub(crate) fn render(
                     d.child(preview_window::text_reader::rail(reader.clone(),id,semantic::Route::TextScroll{session:preview_session,file:reader_route_file.clone().unwrap(),generation,state:reader.clone()},focus,&frame,&t,
                         Rc::new(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());})))
                 });
-    Some(with_width_divider(s, w, frame, &t, preview_width, panel, cx))
+    Some(if launcher_width.is_some() {
+        panel.into_any_element()
+    } else {
+        with_width_divider(s, w, frame, &t, preview_width, panel, cx)
+    })
 }
 
 fn inspector_panel(width: f32, theme: &ThemeSnapshot) -> Stateful<Div> {

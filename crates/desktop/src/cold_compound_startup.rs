@@ -59,6 +59,7 @@ pub(super) fn start_with_stop(authority:&Path,record:&SourceRecord,head_path:&Pa
 
 #[cfg(test)]mod tests {
  use super::*;
+ use std::fs::OpenOptions;
  fn fixture()->(PathBuf,SourceRecord,Head,serde_json::Value){
   let dir=std::env::temp_dir().join(format!("fm-cold04-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir(&dir).unwrap();
   let mut d:serde_json::Value=serde_json::from_str(include_str!("fixtures/v2.json")).unwrap();let g=d["generation"].as_str().unwrap().to_owned();

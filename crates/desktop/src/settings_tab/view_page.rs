@@ -13,6 +13,7 @@ use gpui::{prelude::*, *};
 const EXAMPLE_INSET: f32 = 4.;
 const EXAMPLE_ROWS: usize = 3;
 const DETAIL_EXAMPLES: [usize; 2] = [0, 2];
+pub(super) const ALPHABET_SPLIT: &str = "settings-alphabet-split";
 
 impl Browser {
     pub(crate) fn toggle_alternating_rows(&mut self, cx: &mut Context<Self>) {
@@ -67,22 +68,42 @@ impl Browser {
         let stripes = self.settings_toggle(53985, stripe_label, p.view.alternating_rows,
             Self::toggle_alternating_rows, cx);
         let alphabet_title = fm_settings::localization::tr("字母定位");
-        let alphabet_modes = AlphabetDisplay::ALL.into_iter().enumerate().map(|(index, mode)| SettingsPickerOption {
-            id: 717_120 + index as u64,
-            title: mode.label().into(),
-            selected: mode == p.view.alphabet,
-            enabled: true,
-            run: std::rc::Rc::new(move |host, cx| host.preferences.update(cx, |state, cx| {
-                state.change(|p| p.view.alphabet = mode, cx);
-            })),
-        }).collect();
-        let alphabet_picker = self.settings_picker(717_119, alphabet_title, p.view.alphabet.label(),
+        let current_alphabet = p.view.alphabet_enabled.then_some(p.view.alphabet);
+        let mode_label = |mode: Option<AlphabetDisplay>| {
+            mode.map_or_else(|| tr("alphabet.display.off"), AlphabetDisplay::label)
+        };
+        let alphabet_modes = AlphabetDisplay::ALL.into_iter().map(Some).chain(std::iter::once(None))
+            .enumerate().map(|(index, mode)| SettingsPickerOption {
+                id: 717_120 + index as u64,
+                title: mode_label(mode).into(),
+                selected: mode == current_alphabet,
+                enabled: true,
+                run: std::rc::Rc::new(move |host, cx| host.preferences.update(cx, |state, cx| {
+                    state.change(|p| {
+                        p.view.alphabet_enabled = mode.is_some();
+                        if let Some(mode) = mode {
+                            p.view.alphabet = mode;
+                        }
+                    }, cx);
+                })),
+            }).collect();
+        let alphabet_picker = self.settings_picker(717_119, alphabet_title, mode_label(current_alphabet),
             alphabet_modes, page.clone(), cx);
+        let alphabet = self.settings_inline_row_sized(alphabet_title, tr("按名称排序时可用"),
+            inner, 158., alphabet_picker, cx).id(super::settings_search::ALPHABET);
+        let split_title = tr("alphabet.hide_in_split");
+        let split_toggle = self.settings_toggle(717_124, split_title, p.view.alphabet_hide_in_split,
+            |host, cx| host.preferences.update(cx, |state, cx| {
+                state.change(|p| p.view.alphabet_hide_in_split = !p.view.alphabet_hide_in_split, cx);
+            }), cx);
+        let alphabet_split = self.settings_inline_row_sized(split_title, "", inner, d.toggle_width,
+            split_toggle, cx).id(ALPHABET_SPLIT);
         let other_view = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap / 2.))
             .child(self.settings_inline_row_sized(stripe_label, "", inner, d.toggle_width, stripes, cx))
             .child(self.settings_divider(cx))
-            .child(self.settings_inline_row_sized(alphabet_title, tr("按名称排序时可用"),
-                inner, 158., alphabet_picker, cx));
+            .child(self.settings_search_reveal(super::settings_search::ALPHABET, alphabet, cx))
+            .child(self.settings_divider(cx))
+            .child(self.settings_search_reveal(ALPHABET_SPLIT, alphabet_split, cx));
         let tree_guide_label = tr("view.tree_guides");
         let tree_guides = self.settings_toggle(53988, tree_guide_label, p.view.tree_guides, |host, cx| {
             host.preferences.update(cx, |state, cx| {
@@ -111,6 +132,8 @@ impl Browser {
             || p.view.list_zoom != defaults.view.list_zoom
             || p.view.alternating_rows != defaults.view.alternating_rows
             || p.view.alphabet != defaults.view.alphabet
+            || p.view.alphabet_enabled != defaults.view.alphabet_enabled
+            || p.view.alphabet_hide_in_split != defaults.view.alphabet_hide_in_split
             || p.view.auto_name_width != defaults.view.auto_name_width
             || p.view.column_widths != defaults.view.column_widths
             || p.view.column_order_customized != defaults.view.column_order_customized
@@ -138,6 +161,8 @@ impl Browser {
                             p.view.list_zoom = defaults.view.list_zoom;
                             p.view.alternating_rows = defaults.view.alternating_rows;
                             p.view.alphabet = defaults.view.alphabet;
+                            p.view.alphabet_enabled = defaults.view.alphabet_enabled;
+                            p.view.alphabet_hide_in_split = defaults.view.alphabet_hide_in_split;
                             p.view.auto_name_width = defaults.view.auto_name_width;
                             p.view.column_widths = defaults.view.column_widths;
                             p.view.column_order_customized = defaults.view.column_order_customized;
@@ -168,7 +193,7 @@ impl Browser {
                     |bounds, _, _| view_layout_trace("reference-default-card", vec![bounds]), |_, _, _, _| {},
                 ).absolute().left(px(0.)).top(px(0.)).size_full())))
             .child(
-                self.settings_stack(cx).mt(px(d.card_gap))
+                self.settings_sections(cx).mt(px(d.section_gap))
                     .child(self.settings_card_with_icon(
                         "settings-recursive",
                         fm_settings::localization::tr("递归视图"),
@@ -190,10 +215,10 @@ impl Browser {
                     )),
             )
             .child(self.settings_card("settings-other-view", fm_settings::localization::tr("其他显示方式"), width, other_view, cx)
-                .mt(px(d.card_gap)))
+                .mt(px(d.section_gap)))
             .child(self.settings_card("settings-quick-preview", tr("快速预览"), width, quick_preview, cx)
-                .mt(px(d.card_gap)))
-            .child(div().w(px(width)).min_w_0().mt(px(d.card_gap)).child(file_list))
+                .mt(px(d.section_gap)))
+            .child(div().w(px(width)).min_w_0().mt(px(d.section_gap)).child(file_list))
             // The footer must retain its natural control height in the
             // stacked layout; otherwise its shrinking flex box can disappear
             // from the scroll extent while the control still paints below it.

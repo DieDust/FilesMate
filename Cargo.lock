@@ -1374,6 +1374,7 @@ dependencies = [
 name = "filesmate-rust"
 version = "0.1.0"
 dependencies = [
+ "async-channel 2.5.0",
  "fm-application",
  "fm-contracts",
  "fm-index",
@@ -1385,6 +1386,7 @@ dependencies = [
  "fm-settings",
  "gpui",
  "image",
+ "miniz_oxide 0.9.1",
  "notify",
  "raw-window-handle",
  "rusqlite",

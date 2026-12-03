@@ -97,8 +97,19 @@ fn query_from_options(options: &ViewOptions) -> SearchQuery {
 impl OperationHub {
     pub(super) fn system_with_search_usage(&mut self, request: SystemRequest, owner: isize,
         context: Option<OpenContext>, cx: &mut Context<Self>) {
+        self.system_with_checked_search_usage(request, owner, context, None, cx);
+    }
+
+    pub(super) fn system_with_checked_search_usage(
+        &mut self,
+        request: SystemRequest,
+        owner: isize,
+        context: Option<OpenContext>,
+        preflight: Option<(fm_contracts::Cancel, fm_application::SystemPreflight)>,
+        cx: &mut Context<Self>,
+    ) {
         let captured = request.clone();
-        self.system(request, owner, cx);
+        self.system_with_preflight(request, owner, preflight, cx);
         if self.system_cancellations.contains_key(&captured.id) {
             if let Some(context) = context { self.search_usage.capture(&captured, context); }
         }

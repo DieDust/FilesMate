@@ -61,6 +61,56 @@ mod tests {
         (root,c,file)
     }
     #[test]
+    fn recycle_receipts_preserve_undo_and_survive_restart() {
+        let (root, mut coordinator, file) = fixture();
+        let before = coordinator.history_snapshot();
+
+        let restored = coordinator.begin_recycle_receipt(2, FileCommand::RestoreRecycleBin).unwrap();
+        assert!(coordinator.history_snapshot().outcome_unknown);
+        let items = vec![
+            ItemReceipt { item: 0, source: None, destination: Some(file), state: ItemState::Complete,
+                source_removed: true, undoable: false },
+            ItemReceipt { item: 1, source: None, destination: None,
+                state: ItemState::Failed("Another original path is occupied".into()),
+                source_removed: false, undoable: false },
+        ];
+        let report = coordinator.finish_recycle_receipt(restored, items).unwrap();
+        assert_eq!(report.operation, 2);
+        assert_eq!(report.undo_depth, before.undo.len());
+        assert_eq!(report.items.len(), 2);
+        assert!(matches!(report.items[0].state, ItemState::Complete));
+        assert!(matches!(report.items[1].state, ItemState::Failed(_)));
+        assert!(coordinator.begin_recycle_receipt(2, FileCommand::EmptyRecycleBin).is_err());
+
+        let emptied = coordinator.begin_recycle_receipt(3, FileCommand::EmptyRecycleBin).unwrap();
+        let report = coordinator.finish_recycle_receipt(emptied, vec![ItemReceipt {
+            item: 0, source: None, destination: None, state: ItemState::Cancelled,
+            source_removed: false, undoable: false,
+        }]).unwrap();
+        assert!(matches!(report.items[0].state, ItemState::Cancelled));
+        drop(coordinator);
+
+        let resumed = Coordinator::resume(vec![root.clone()], &root.join("history.jsonl")).unwrap();
+        let history = resumed.history_snapshot();
+        assert!(history.can_undo && !history.outcome_unknown);
+        assert_eq!(history.undo.len(), before.undo.len());
+        assert_eq!(history.next_operation_id, Some(4));
+        assert!(matches!(history.recent[1].report.command, FileCommand::RestoreRecycleBin));
+        assert!(matches!(history.recent[2].report.command, FileCommand::EmptyRecycleBin));
+    }
+
+    #[test]
+    fn interrupted_recycle_receipt_cannot_resume_as_confirmed() {
+        let (root, mut coordinator, _) = fixture();
+        let receipt = coordinator.begin_recycle_receipt(2, FileCommand::EmptyRecycleBin).unwrap();
+        assert_eq!(receipt.operation(), 2);
+        drop(coordinator);
+        let review = Coordinator::review_journal(&root.join("history.jsonl")).unwrap();
+        assert_eq!(review.status, history::RecoveryStatus::OutcomeUnknown);
+        assert!(Coordinator::resume(vec![root.clone()], &root.join("history.jsonl")).is_err());
+    }
+
+    #[test]
     fn external_cancel_retains_exact_undo_receipts_and_durable_ready_state() {
         let (root,mut c,file)=fixture();let before=c.history_snapshot();
         assert!(c.prepare_external(2,&[file.clone()]).unwrap().outcome_unknown);

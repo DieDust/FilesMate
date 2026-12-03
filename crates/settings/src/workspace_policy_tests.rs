@@ -5,6 +5,7 @@ use fm_contracts::{FileId, SavedRoot, ViewOptions, item_interaction::ItemOpening
 fn saved(path: PathBuf) -> SavedTab {
     SavedTab {
         page_kind: crate::SavedPageKind::Directory,
+        pinned: false,
         panes: None,
         directory: SavedRoot {
             id: Some(FileId {
@@ -189,6 +190,28 @@ fn workspace_commands_validate_atomically_and_trim_only_history_references() {
     )))
     .unwrap();
 }
+#[test]
+fn advanced_tabs_default_off_and_round_trip_through_workspace_settings() {
+    let mut preferences = Preferences::default();
+    preferences.workspace = serde_json::from_value(serde_json::json!({
+        "navigation": {"after_close": "left"}
+    })).unwrap();
+    assert!(!preferences.workspace.advanced_tabs);
+
+    preferences.workspace_command(WorkspaceCommand::SetAdvancedTabs(true)).unwrap();
+    assert_eq!(preferences.workspace.navigation.after_close, AfterClose::Left);
+    let saved = serde_json::to_value(&preferences).unwrap();
+    let mut loaded: Preferences = serde_json::from_value(saved).unwrap();
+    assert!(loaded.workspace.advanced_tabs);
+    loaded.workspace_command(WorkspaceCommand::SetAdvancedTabs(false)).unwrap();
+    assert!(!loaded.workspace.advanced_tabs);
+    assert_eq!(loaded.workspace.navigation.after_close, AfterClose::Left);
+
+    loaded.workspace_command(WorkspaceCommand::SetAdvancedTabs(true)).unwrap();
+    loaded.workspace_command(WorkspaceCommand::Reset).unwrap();
+    assert!(!loaded.workspace.advanced_tabs);
+}
+
 #[test]
 fn generic_open_respects_policy_and_explicit_commands_preserve_intent() {
     for preference in [

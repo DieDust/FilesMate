@@ -49,6 +49,31 @@ impl<T> State<T> {
     pub fn visible(&self) -> impl Iterator<Item = &T> {
         self.peers.iter().take(self.geometry.layout.count() - 1)
     }
+
+    /// Park the closed peer immediately after the remaining visible panes.
+    /// When a peer takes over the primary host, its old host now parks the
+    /// former primary's logical folder slot.
+    pub fn park_peer(&mut self, slot: usize, promoted: bool, physical_slots: &mut [usize; 4]) {
+        let visible = self.geometry.layout.count();
+        park_slot_order(physical_slots, slot, visible, promoted);
+        self.peers[slot - 1..visible - 1].rotate_left(1);
+    }
+
+    pub fn order_by_folder_slot(&mut self, physical_slots: &[usize; 4]) {
+        self.geometry.order[..self.geometry.layout.count()].sort_unstable_by_key(|&p| physical_slots[p]);
+    }
+}
+
+pub(super) fn park_slot_order(
+    physical_slots: &mut [usize; 4],
+    slot: usize,
+    visible: usize,
+    promoted: bool,
+) {
+    if promoted {
+        physical_slots.swap(0, slot);
+    }
+    physical_slots[slot..visible].rotate_left(1);
 }
 /// A resize belongs to the tab and layout that supplied its painted control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,5 +246,57 @@ mod tests {
         assert!(state.commit(Layout::LeftOneRightTwo, vec![]).is_err());
         assert_eq!(state.geometry.layout, Layout::LeftRight);
         assert_eq!(state.peers, vec![3]);
+    }
+
+    #[test]
+    fn closing_the_primary_parks_its_slot_for_the_next_expansion() {
+        for layout in [Layout::LeftRight, Layout::ThreeColumns, Layout::FourGrid] {
+            for promoted in 1..layout.count() {
+                let mut state = State::default();
+                let mut logical = [0, 1, 2, 3];
+                state.commit(Layout::FourGrid, vec![1, 2, 3]).unwrap();
+                // Cover the case where another peer is already parked.
+                state.commit(layout, vec![]).unwrap();
+                state.geometry.active = promoted;
+                let plan = state.geometry.close_plan(0).unwrap();
+                assert_eq!(plan.promoted, Some(promoted));
+
+                // The promoted directory is now the primary. Its emptied peer
+                // host has taken the parked former primary's data.
+                state.peers[promoted - 1] = 0;
+                state.park_peer(promoted, true, &mut logical);
+                state.geometry = plan.geometry;
+                assert_eq!(logical[0], promoted);
+                assert_eq!(logical[layout.count() - 1], 0);
+                assert_eq!(state.peers, logical[1..]);
+                assert_eq!(state.visible().count(), layout.count() - 2);
+
+                assert_eq!(state.missing(layout), 0);
+                state.commit(layout, vec![]).unwrap();
+                state.order_by_folder_slot(&logical);
+                assert_eq!(state.geometry.order[..layout.count()].iter()
+                    .map(|&p| logical[p]).collect::<Vec<_>>(), (0..layout.count()).collect::<Vec<_>>());
+                assert_eq!(state.active_index(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_right_peer_keeps_its_host_and_the_previously_parked_hosts() {
+        let mut state = State::default();
+        let mut logical = [0, 1, 2, 3];
+        state.commit(Layout::FourGrid, vec![1, 2, 3]).unwrap();
+        state.commit(Layout::ThreeColumns, vec![]).unwrap();
+        let plan = state.geometry.close_plan(1).unwrap();
+        assert!(plan.promoted.is_none());
+        state.park_peer(1, false, &mut logical);
+        state.geometry = plan.geometry;
+        assert_eq!(logical, [0, 2, 1, 3]);
+        assert_eq!(state.peers, [2, 1, 3]);
+        assert_eq!(state.visible().copied().collect::<Vec<_>>(), vec![2]);
+
+        state.commit(Layout::ThreeColumns, vec![]).unwrap();
+        state.order_by_folder_slot(&logical);
+        assert_eq!(state.geometry.order, [0, 2, 1, 3]);
     }
 }

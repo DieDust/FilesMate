@@ -502,7 +502,7 @@ impl Browser {
         } else {
             div().into_any_element()
         };
-        let bookmarks = self.render_bookmark_bar(width, chrome_sidebar_width, cx);
+        let bookmarks = self.render_bookmark_bar(width, chrome_sidebar_width, window, cx);
         let header = self.render_home_header(owner, generation, frame, cx);
         let (quick, lower) = self.render_home_sections(available, tile_width, owner, generation, frame, window, cx);
         let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),

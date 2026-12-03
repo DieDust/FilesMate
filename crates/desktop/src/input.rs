@@ -482,7 +482,7 @@ impl Render for Input {
             } else {
                 0.
             }))
-            .when(!matches!(self.role, InputRole::QuickQuery | InputRole::ChromeField)
+            .when(!matches!(self.role, InputRole::QuickQuery | InputRole::ChromeField | InputRole::SettingsQuery)
                 && (self.role != InputRole::PreviewFind || self.chrome), |d| d.bg(crate::ui_style::surface(&t, t.panel)))
             .when(self.chrome && self.role != InputRole::ChromeField, |d| d.border_1()
                 .border_color(rgb(if self.role == InputRole::PreviewFind && self.focus.is_focused(w) { t.accent } else { t.border })))

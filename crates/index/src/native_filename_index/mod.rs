@@ -187,6 +187,11 @@ impl Snapshot {
         Ok(state(&self.0)?.revision)
     }
 
+    pub fn release_read_cache(&self) -> Result<()> {
+        self.0.release_memory()?;
+        Ok(())
+    }
+
     pub fn search(&self, text: &str, limit: usize) -> Result<Vec<Match>> {
         if text.trim().is_empty() {
             return Ok(Vec::new());

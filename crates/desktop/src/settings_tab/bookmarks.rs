@@ -283,8 +283,24 @@ impl Browser {
         }
     }
 
+    fn managed_bookmark_drag_icon(
+        &self, icon: AnyElement, page: &Entity<SettingsUi>, key: BookmarkKey,
+        node: u64, title: &str, writable: bool, cx: &App,
+    ) -> AnyElement {
+        if !writable { return icon; }
+        let theme = self.theme.read(cx).clone();
+        let page = page.clone();
+        let source = div().id(("managed-bookmark-drag-icon", node)).flex_none()
+            .cursor(CursorStyle::OpenHand).child(icon)
+            .on_drag(BookmarkDrag { key, title: title.to_owned(), theme }, move |drag, offset, _, cx| {
+                page.update(cx, |ui, cx| { ui.bookmark_drag_key = Some(drag.key); cx.notify(); });
+                cx.new(|_| BookmarkPreview { offset, drag: drag.clone() })
+            });
+        super::list_selection::control(source).into_any_element()
+    }
+
     fn managed_bookmark_drop_target(&self, row: Stateful<Div>, page: &Entity<SettingsUi>, target: BookmarkDropRow,
-        title: &str, writable: bool, scroll: &ScrollHandle, pointer: Point<Pixels>, cx: &mut Context<Self>) -> Stateful<Div> {
+        writable: bool, scroll: &ScrollHandle, pointer: Point<Pixels>, cx: &mut Context<Self>) -> Stateful<Div> {
         let row = row.flex_none();
         if !writable { return row; }
         let theme = self.theme.read(cx).clone();
@@ -293,7 +309,6 @@ impl Browser {
         } else {
             None
         };
-        let drag_page = page.clone();
         let scroll = scroll.clone();
         row.relative()
             .when(marker == Some(FolderDrop::Into), |row| row.bg(rgb(theme.hover)))
@@ -301,10 +316,6 @@ impl Browser {
                 row.child(div().absolute().left(px(8.)).right(px(8.)).h(px(2.)).rounded_full()
                     .bg(rgb(theme.accent)).when(place == FolderDrop::Before, |d| d.top_0())
                     .when(place == FolderDrop::After, |d| d.bottom_0()))
-            })
-            .on_drag(BookmarkDrag { key: target.key, title: title.to_owned(), theme }, move |drag, offset, _, cx| {
-                drag_page.update(cx, |ui, cx| { ui.bookmark_drag_key = Some(drag.key); cx.notify(); });
-                cx.new(|_| BookmarkPreview { offset, drag: drag.clone() })
             })
             .on_drop(cx.listener(move |host, drag: &BookmarkDrag, window, cx| {
                 if let Some(placement) = target.placement(&scroll, drag.key, window.mouse_position()) {
@@ -622,9 +633,8 @@ impl Browser {
             Folders::read(&self.preferences.read(cx).prefs).ancestry(id));
         div().id(("bookmark-tree-row", node)).min_w_0().w_full().flex().items_center().flex_none()
             .pl(px((depth as f32 * 13.).min(78.)))
-            .when_some(trailing, |d, disclosure| d.child(disclosure))
-            .when(branch.is_none(), |d| d.child(div().w(px(28.)).flex_none()))
             .child(div().flex_1().min_w_0().child(target))
+            .children(trailing)
             .on_mouse_down(MouseButton::Right, cx.listener(move |host, e: &MouseDownEvent, w, cx| {
                 host.bookmark_management_menu(MenuTarget::Category(value), context.clone(), e.position, w, cx);
                 cx.stop_propagation();
@@ -712,6 +722,10 @@ impl Browser {
             FolderItem::Bookmark(pin) => matches_filter(&query, crate::known_folder_labels::pin_caption(pin), &pin.directory.path.to_string_lossy()),
         });
         let keys = items.iter().map(FolderItem::key).collect::<BTreeSet<_>>();
+        let list = super::list_selection::List::new(page.clone(), keys.clone(),
+            |ui| (&mut ui.bookmark_marquee, &mut ui.bookmark_selection), writable);
+        let editing = folder_edit.is_some() || page.read(cx).bookmark_edit.is_some()
+            || filter.read(cx).buffer.marked.is_some();
         let selected = keys.intersection(&selection).copied().collect::<BTreeSet<_>>();
         let count = keys.len();
         let selected_count = selected.len();
@@ -797,8 +811,8 @@ impl Browser {
                 host.bookmark_management_menu(MenuTarget::Background(group), results_background.clone(), e.position, window, cx);
                 cx.stop_propagation();
             }))
-            .when_some(folder_edit, |panel, edit| panel.child(div().flex_none()
-                .child(self.bookmark_folder_form(edit, &page, &folders, writable, inner, w, frame, cx))));
+            .when_some(folder_edit, |panel, edit| panel.child(super::list_selection::control(
+                self.bookmark_folder_form(edit, &page, &folders, writable, inner, w, frame, cx))));
 
         let dragging = cx.has_active_drag();
         if page.read(cx).bookmark_drag_key.is_some() {
@@ -826,11 +840,15 @@ impl Browser {
                     let context = page.clone();
                     let value = Group::Folder(id);
                     let node = (1u64 << 43) + 4_200_000 + id;
-                    let mark = self.bookmark_row_checkbox(node + 1_000_001, name, key, checked, writable, &page, cx);
+                    let mark = super::list_selection::control(
+                        self.bookmark_row_checkbox(node + 1_000_001, name, key, checked, writable, &page, cx));
+                    let icon = self.managed_bookmark_drag_icon(
+                        Icon::BookmarkFolder.render(&theme, 19., theme.accent).into_any_element(),
+                        &page, key, node, name, writable, cx);
                     let label = div().w_full().min_w_0().flex().items_center().gap(px(design.card_gap / 2.))
                         .px(px(5.)).py(px(2.)).min_h(px(design.control_height))
                         .rounded(px(ui_style::CornerRadii::new(&theme).row))
-                        .child(Icon::BookmarkFolder.render(&theme, 19., theme.accent))
+                        .child(icon)
                         .child(div().flex_1().min_w_0().child(crate::ui_elided_label::label(
                             name.to_owned(), design.field, crate::ui_elided_label::Elide::Tail)))
                         .child(ui_style::glyph(Glyph::ChevronRight, 13., theme.muted));
@@ -843,8 +861,8 @@ impl Browser {
                             cx.stop_propagation();
                         }));
                     let target = BookmarkDropRow { key, index, ancestors: folders.ancestry(id) };
-                    results = results.child(self.managed_bookmark_drop_target(
-                        row, &page, target, name, writable, results_scroll, pointer, cx));
+                    results = results.child(list.row(key, self.managed_bookmark_drop_target(
+                        row, &page, target, writable, results_scroll, pointer, cx)));
                     continue;
                 }
                 FolderItem::Bookmark(pin) => pin,
@@ -856,11 +874,14 @@ impl Browser {
             let path = bookmark.directory.path.to_string_lossy().into_owned();
             let caption = crate::known_folder_labels::pin_caption(bookmark);
             let checked = selection.contains(&key);
-            let mark = self.bookmark_row_checkbox(node + 8, caption, key, checked, writable, &page, cx);
+            let mark = super::list_selection::control(
+                self.bookmark_row_checkbox(node + 8, caption, key, checked, writable, &page, cx));
+            let icon = self.reference_icon(bookmark, cx);
+            let icon = self.managed_bookmark_drag_icon(icon, &page, key, node, caption, writable, cx);
             let path_hint=path.clone();
             let tooltip=theme.clone();
             let mut header=div().id(("managed-bookmark-path",node)).min_w_0().flex_1().flex().items_center().gap(px(design.card_gap / 2.))
-                .child(self.reference_icon(bookmark,cx))
+                .child(icon)
                 .child(self.management_row_text(caption, &path, cx))
                 .tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:path_hint.clone(),theme:tooltip.clone()}).into());
             let mut row = self.settings_management_row(checked, cx).flex().flex_col().gap(px(4.));
@@ -885,7 +906,7 @@ impl Browser {
                         self.settings_management_button(node+7,cancel_label,Action::Secondary,true,move|s,cx|s.finish_bookmark_name(&cancel,false,cx),cx)),
                 ], cx);
                 row = row.child(div().flex().items_center().child(mark).child(header))
-                    .child(fields.id(("managed-bookmark-edit",node))
+                    .child(super::list_selection::control(fields.id(("managed-bookmark-edit",node))
                     .capture_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx| {
                         if !keyboard.read(cx).focus.is_focused(w) || keyboard.read(cx).buffer.marked.is_some()
                             || e.keystroke.modifiers.modified() || e.is_held { return; }
@@ -895,7 +916,7 @@ impl Browser {
                             _=>return,
                         }
                         cx.stop_propagation();
-                    })));
+                    }))));
             } else {
                 let focus=self.semantic_focus(node,cx);
                 let can_open=bookmark.unavailable.is_none();
@@ -922,8 +943,8 @@ impl Browser {
                     cx.stop_propagation();
                 }));
             let target = BookmarkDropRow { key, index, ancestors };
-            results = results.child(self.managed_bookmark_drop_target(
-                row, &page, target, caption, writable, results_scroll, pointer, cx));
+            results = results.child(list.row(key, self.managed_bookmark_drop_target(
+                row, &page, target, writable, results_scroll, pointer, cx)));
         }
         if count == 0 {
             let label = if !query.is_empty() { tr("没有匹配的书签") }
@@ -943,7 +964,9 @@ impl Browser {
         let heading = match group { Group::All => tr("全部书签"), Group::Bar => tr("书签栏"),
             Group::Folder(id)=>folders.names.get(&id).map_or(tr("书签文件夹"),String::as_str) };
         let heading = self.settings_management_header(inner, self.settings_management_title(heading, cx), selection_tools, cx);
-        let results = self.settings_collection_card("managed-bookmarks", heading, cx).child(results);
+        let results = self.settings_collection_card("managed-bookmarks", heading, cx)
+            .child(list.viewport(results, results_scroll, &theme));
+        list.bind_shortcuts(editing, cx);
         div().w(px(width)).max_w_full().min_w_0().min_h_0().flex_1().flex().flex_col().gap(px(design.card_gap))
             .child(toolbar.flex_none())
             .child(self.settings_collection_panes(rail_width, groups, results, cx)).into_any_element()

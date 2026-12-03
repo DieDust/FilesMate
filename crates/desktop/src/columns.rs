@@ -228,11 +228,14 @@ impl Layout {
     /// The result table is the directory table plus its containing-folder column.
     /// No persistence or extra per-row allocation: preserve unrelated column choices.
     pub fn for_search(directory:&[Column],view:&fm_settings::view_preferences::ViewPreferences,viewport:f32,gap:f32)->Self {
-        let missing=!directory.contains(&Column::Name);
-        let prefix=[Column::Name,Column::Location].into_iter().take(if missing{2}else{0});
-        let columns=prefix.chain(directory.iter().copied()
-            .filter(|c|*c!=Column::Location && fm_query::ordering::SortColumn::from_id(c.id()).is_some())
-            .flat_map(|c|[Some(c),(c==Column::Name).then_some(Column::Location)].into_iter().flatten()));
+        let missing_name = !directory.contains(&Column::Name);
+        let missing_location = !directory.contains(&Column::Location);
+        let prefix = [Column::Name, Column::Location].into_iter().take(usize::from(missing_name) * 2);
+        let columns = prefix.chain(directory.iter().copied()
+            .filter(|c| (*c == Column::Location && !missing_name)
+                || (*c != Column::Location && fm_query::ordering::SortColumn::from_id(c.id()).is_some()))
+            .flat_map(|c| [Some(c), (missing_location && c == Column::Name).then_some(Column::Location)]
+                .into_iter().flatten()));
         let mut layout=Self::from_iter(columns,view,viewport,gap);
         // Use the ordinary metadata widths, keeping a real address column rather than
         // shrinking it as if the common parent were already shown in an address bar.
@@ -526,16 +529,16 @@ mod snapshot_display_tests {
     #[test] fn ordinary_defaults_plus_address_immediately_after_name() {
         let p=ViewPreferences::default();let d=Layout::new(column_defaults::DIRECTORY,&p,820.,8.);
         let s=Layout::for_search(column_defaults::DIRECTORY,&p,820.,8.);
-        assert_eq!(ids(&s),column_defaults::LEGACY);
+        assert_eq!(&ids(&s)[..2], &[Column::Name, Column::Location]);
         assert_eq!(ids(&s).into_iter().filter(|c|*c!=Column::Location).collect::<Vec<_>>(),ids(&d));
-        assert!(s.cells.iter().find(|c|c.0==Column::Name).unwrap().1>=Layout::new(column_defaults::LEGACY,&p,820.,8.).cells[0].1);
+        assert!(s.cells.iter().find(|c|c.0==Column::Name).unwrap().1>=d.cells[0].1);
     }
     #[test] fn local_column_choices_survive_search_without_mutation() {
         let mut p=ViewPreferences::default();p.set_width(Column::Location,233.);
         let ordinary=[Column::Size,Column::Location,Column::Name,Column::Tags];
         let s=Layout::for_search(&ordinary,&p,640.,8.);
-        assert_eq!(ids(&s),[Column::Size,Column::Name,Column::Location,Column::Tags]);
-        assert_eq!(s.cells[2].1,233.);assert_eq!(ordinary[1],Column::Location);
+        assert_eq!(ids(&s),ordinary);
+        assert_eq!(s.cells[1].1,233.);
     }
     #[test] fn a_missing_name_is_repaired_before_address_with_no_duplicate_address() {
         let s=Layout::for_search(&[Column::Location,Column::Type,Column::Location],&Default::default(),600.,8.);

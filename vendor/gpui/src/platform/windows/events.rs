@@ -1568,6 +1568,17 @@ fn parse_normal_key(
             modifiers.shift,
             modifiers.alt,
         );
+        // Keep text input and modified shortcuts on the existing path while
+        // allowing focused controls to distinguish the directional keypad keys.
+        if !modifiers.modified() {
+            match vkey {
+                VK_NUMPAD2 => return Some("numpad2".into()),
+                VK_NUMPAD4 => return Some("numpad4".into()),
+                VK_NUMPAD6 => return Some("numpad6".into()),
+                VK_NUMPAD8 => return Some("numpad8".into()),
+                _ => {}
+            }
+        }
         get_keystroke_key(vkey, scan_code as u32, &mut modifiers)
     })?;
     Some(Keystroke {

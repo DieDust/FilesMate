@@ -321,6 +321,18 @@ pub fn appear_menu<E: IntoElement + Styled + 'static>(
         }).into_any_element()
 }
 
+/// A settings destination owns its entry ID; changes within the page never restart it.
+pub fn appear_page<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>, body: E, t: &ThemeSnapshot,
+) -> AnyElement {
+    let duration = motion_duration(t, MotionRole::Selection);
+    if duration.is_zero() { return body.into_any_element(); }
+    body.with_animation(id, Animation::new(duration), |element, progress| {
+        let remaining = (1. - progress).powi(3);
+        element.opacity(1. - 0.18 * remaining).top(px(4. * remaining))
+    }).into_any_element()
+}
+
 pub fn appear<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,
     body: E,

@@ -76,7 +76,7 @@ pub enum EntryGrouping {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexDirectoryScope {pub directory:LocatedFile,pub authority_epoch:u64,pub source_key:String,pub source_revision:u64}
 
-pub const DOCUMENT_CANDIDATE_LIMIT: usize = 1_000;
+pub const DOCUMENT_CANDIDATE_LIMIT: usize = 4_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewOptions {

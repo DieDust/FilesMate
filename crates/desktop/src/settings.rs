@@ -199,9 +199,19 @@ impl Browser {
                 .child(guide).into_any_element();
         }
         let preview_viewport = size(px(viewport_width), window.viewport_size().height);
-        settings_ui.update(cx, |ui, _| ui.preview_viewport = preview_viewport);
+        settings_ui.update(cx, |ui, _| {
+            ui.preview_viewport = preview_viewport;
+            ui.list_shortcut = None;
+        });
         let (category, scroll) = self.settings_category_scroll(cx);
         let category = Category::from_index(category).destination();
+        let entry = settings_ui.update(cx, |ui, _| {
+            if ui.page_category != Some(category.index()) {
+                ui.page_category = Some(category.index());
+                ui.page_entry.begin();
+            }
+            ui.page_entry.id("settings-page-entry")
+        });
         let collection = matches!(category, Category::Bookmarks | Category::History);
         let measured = if collection {
             design.page_with_content_limit(viewport_width, viewport_width)
@@ -225,6 +235,7 @@ impl Browser {
             .h_full()
             .flex()
             .flex_col()
+            .bg(crate::ui_style::surface(&t, t.sidebar))
             .border_r_1()
             .border_color(rgb(crate::ui_style::blend(t.border, t.panel, 0.57)))
             .px(px(if measured.compact { 3. } else { 8. }))
@@ -238,6 +249,7 @@ impl Browser {
                 .flex()
                 .flex_col()
                 .gap(px(design.card_gap / 3.))
+                .pb(px(layout.padding))
                 .children(
                     Category::NAVIGATION
                     .into_iter()
@@ -264,7 +276,12 @@ impl Browser {
                             layout.compact_navigation,
                             (layout.navigation_width - if measured.compact { 6. } else { 16. } - 1.).max(0.),
                             move |s, cx| {
-                                settings_ui.update(cx, |ui, _| { ui.pending_reveal = None; ui.dismiss_picker(false); ui.search_index.maintenance_action = None; });
+                                settings_ui.update(cx, |ui, _| {
+                                    ui.pending_reveal = None;
+                                    ui.settings_search.cancel_reveal();
+                                    ui.dismiss_picker(false);
+                                    ui.search_index.maintenance_action = None;
+                                });
                                 s.close_settings_skin_editors(cx);
                                 s.set_settings_category(destination.index(), cx);
                             },
@@ -273,30 +290,48 @@ impl Browser {
                     }),
                 ),
         ), cx).flex_1().min_h_0().flex().flex_col());
+        let title = category.title();
+        let title_width = self.settings_text_width(title, design.heading, FontWeight::SEMIBOLD, window, cx) + 12.;
+        let search_width = (layout.content_width * 0.42).clamp(224., 312.).min(layout.content_width);
+        let inline_header = title_width + search_width + design.column_gap <= layout.content_width;
+        let title_id = crate::settings_tab::settings_search::PAGE_HEADING;
+        let heading = self.settings_heading(title, "", cx)
+            .min_h(px(design.control_height)).justify_center().px(px(6.))
+            .w(px(if inline_header { title_width } else { layout.content_width }))
+            .id(title_id);
+        let heading = self.settings_search_reveal(title_id, heading, cx);
+        let header_content = div().w(px(layout.content_width)).max_w_full().min_w_0()
+            .flex().flex_col().gap(px(design.card_gap / 2.))
+            .when(category == Category::FilterSort, |body| {
+                let back = self.settings_button(74780, Category::Files.title(), true,
+                    |host, cx| host.set_settings_category(Category::Files.index(), cx), cx);
+                body.child(div().flex().items_center().gap(px(design.card_gap / 2.))
+                    .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Back, design.field, t.muted))
+                    .child(back))
+            })
+            .child(div().w_full().min_w_0().flex().gap(px(design.column_gap))
+                .when(inline_header, |header| header.items_center().justify_between())
+                .when(!inline_header, |header| header.flex_col().gap(px(design.card_gap)))
+                .child(heading)
+                .child(self.render_settings_search(
+                    if inline_header { search_width } else { layout.content_width },
+                    settings_ui.clone(), frame, window, cx,
+                )));
+        let mut header = Some(div().id("settings-page-header").min_w_0().w_full().flex_none()
+            .flex().justify_center().px(px(layout.padding)).pt(px(layout.padding)).pb(px(14.))
+            .border_b_1().border_color(rgb(crate::ui_style::blend(t.border, t.canvas, 0.50)))
+            .bg(crate::ui_style::surface(&t, t.canvas))
+            .child(header_content));
         let mut content = div()
             .w(px(layout.content_width))
             .max_w(px(layout.content_width))
             .flex_shrink_0()
             .min_w_0()
             .flex()
-            .flex_col()
-            .when(category == Category::FilterSort, |body| {
-                let back = self.settings_button(74780, Category::Files.title(), true,
-                    |host, cx| host.set_settings_category(Category::Files.index(), cx), cx);
-                body.child(div().flex().items_center().gap(px(design.card_gap / 2.))
-                    .pb(px(design.card_gap / 2.))
-                    .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Back, design.field, t.muted))
-                    .child(back))
-            })
-            .child(div().w_full().min_w_0().flex().flex_wrap().items_start().justify_between()
-                .gap(px(design.card_gap)).pb(px(design.card_gap * 1.5))
-                .child(self.settings_heading(category.title(), "", cx).h(px(design.control_height))
-                    .w_auto().flex_shrink_0().justify_center())
-                .child(div().id("settings-content-search").w(px(layout.content_width.min(224.)))
-                    .min_w_0().max_h(px(170.)).overflow_y_scroll()
-                    .child(self.render_settings_search(frame, cx))));
+            .flex_col();
         if let Some(editor) = self.render_settings_skin_editor(settings_ui.clone(), viewport_width,
             layout.content_width, frame, cx) {
+            header = None;
             content = div().w(px(layout.content_width)).max_w_full().min_w_0().child(editor);
         } else {
             content = match category {
@@ -360,8 +395,8 @@ impl Browser {
             .px(px(layout.padding))
             .pt(px(layout.padding))
             .pb(px(layout.padding))
-            .child(content);
-        div()
+            .child(crate::ui_style::appear_page(entry, content, &t));
+        div().id("settings-surface")
             .relative()
             .flex_1()
             .min_h_0()
@@ -369,6 +404,7 @@ impl Browser {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .bg(crate::ui_style::surface(&t, t.canvas))
             .child(
                 div()
                     .flex_1()
@@ -377,7 +413,7 @@ impl Browser {
                     .flex()
                     .child(navigation)
                     .child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
-                        .child(content).children(actions)),
+                        .children(header).child(content).children(actions)),
             )
             .children(self.render_release_card(settings_ui, window, cx))
             .into_any_element()

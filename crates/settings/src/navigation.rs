@@ -3,6 +3,10 @@ use fm_contracts::{LocatedFile, ViewOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[path = "pane_folder_tabs.rs"]
+mod pane_folder_tabs;
+pub use pane_folder_tabs::{SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs};
+
 pub const PIN_LIMIT: usize = 32;
 /// Legacy serialized schemas 1..=16 accepted at most eight logical tabs.
 pub const LEGACY_TAB_LIMIT: usize = 8;
@@ -65,6 +69,8 @@ impl SavedPageKind { fn is_directory(&self)->bool { *self==Self::Directory } }
 pub struct SavedTab {
     #[serde(default, skip_serializing_if="SavedPageKind::is_directory")]
     pub page_kind: SavedPageKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// Optional in older profiles; peer points never recursively contain pane layouts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panes: Option<SavedPanes>,
@@ -137,7 +143,7 @@ mod pane_order {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SavedPeerKind { #[default] Directory, RecycleBin, Search }
+pub enum SavedPeerKind { #[default] Directory, RecycleBin, Search, Home }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +165,8 @@ pub struct SavedPanes {
     /// An older version can restore these peers as ordinary directories.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_tags: BTreeMap<usize, SavedTagScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_tabs: Option<SavedPaneFolderTabs>,
 }
 impl SavedPanes {
     fn validate(&self) -> Result<(),String> {
@@ -183,6 +191,9 @@ impl SavedPanes {
                 return Err("Saved tag scope has an invalid peer, identifier or color".into());
             }
         }
+        if let Some(folder_tabs) = &self.folder_tabs {
+            folder_tabs.validate()?;
+        }
         Ok(())
     }
 }
@@ -202,6 +213,7 @@ impl SavedTab {
     pub fn from_point(p: NavigationPoint) -> Self {
         Self {
             page_kind: SavedPageKind::Directory,
+            pinned: false,
             panes: None,
             directory: p.directory,
             options: p.options,
@@ -353,6 +365,7 @@ mod recursive_presentation_tests {
     fn recursive_state_roundtrips_history_and_distinguishes_legacy_sessions() {
         let mut tab = SavedTab {
             page_kind: SavedPageKind::Directory,
+            pinned: false,
             panes: None,
             directory: fm_contracts::SavedRoot { id: None, path: std::env::temp_dir() },
             options: ViewOptions::default(), scope: SearchScope::Directory, depth: 1,
@@ -386,6 +399,10 @@ impl Navigation {
                     keys.insert(key);
                 }
             }
+            keys.extend(tab.panes.iter()
+                .filter_map(|panes| panes.folder_tabs.as_ref())
+                .flat_map(SavedPaneFolderTabs::points)
+                .filter_map(|point| point.view.as_ref()?.key.clone()));
         }
         keys
     }
@@ -401,7 +418,7 @@ mod pane_persistence_tests {
     }
     fn panes()->SavedPanes {
         SavedPanes {layout:SavedPaneLayout::LeftOneRightTwo,ratios:[0.37,0.61],active:2,
-            peers:vec![point("peer-a"),point("peer-b")],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:BTreeMap::new()}
+            peers:vec![point("peer-a"),point("peer-b")],order:DEFAULT_PANE_ORDER,peer_kinds:vec![],peer_tags:BTreeMap::new(),folder_tabs:None}
     }
     #[test]
     fn layouts_ratios_active_peer_and_paths_roundtrip_with_legacy_default() {
@@ -465,6 +482,21 @@ mod search_page_persistence_tests {
         let decoded:Navigation=serde_json::from_slice(&serde_json::to_vec(&nav).unwrap()).unwrap();
         assert_eq!(decoded.tabs[0],tab);assert_eq!(decoded.tabs[0].page_kind,SavedPageKind::Search);
     }
+
+    #[test]
+    fn top_pin_roundtrips_and_legacy_tabs_default_to_unpinned() {
+        let mut tab = saved();
+        let legacy = serde_json::to_value(&tab).unwrap();
+        assert!(legacy.get("pinned").is_none());
+        assert!(!serde_json::from_value::<SavedTab>(legacy).unwrap().pinned);
+
+        tab.pinned = true;
+        let restored: SavedTab = serde_json::from_slice(&serde_json::to_vec(&tab).unwrap()).unwrap();
+        assert!(restored.pinned);
+        assert!(!restored.navigation_only().pinned);
+        assert!(!SavedTab::from_point(restored.point()).pinned);
+    }
+
     #[test]
     fn corrupt_search_page_cannot_silently_restore_as_a_directory(){
         let mut tab=saved();tab.page_kind=SavedPageKind::Search;

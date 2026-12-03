@@ -72,6 +72,8 @@ impl Browser {
             .child(special).child(div().min_w_0().max_w_full().flex_none().child(apply));
         let help_theme = self.theme.read(cx).clone();
         let help = tr(MODIFIER_UNAVAILABLE).to_owned();
+        let normal = self.settings_content_row(normal_label, "", width, input_width, normal.into_any_element(), cx)
+            .id(super::settings_search::RECURSIVE_DEPTH);
         div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(gap))
             .child(self.settings_content_row(modifier_label, "", width, 156., modifier, cx)
                 .id("recursive-depth-modifier")
@@ -79,7 +81,7 @@ impl Browser {
                     text: help.clone(), theme: help_theme.clone(),
                 }).into()))
             .child(self.settings_divider(cx))
-            .child(self.settings_content_row(normal_label, "", width, input_width, normal.into_any_element(), cx))
+            .child(self.settings_search_reveal(super::settings_search::RECURSIVE_DEPTH, normal, cx))
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(modified_label, tr("0 = 全部层级"),
                 width, depth_width, special.into_any_element(), cx))

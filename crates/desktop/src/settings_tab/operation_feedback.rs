@@ -30,17 +30,30 @@ impl Browser {
         feedback
     }
     pub(crate) fn toggle_operation_details(&mut self,cx:&mut Context<Self>) {
-        if crate::workspace_host::route_operation_details(self,cx) { return; }
-        self.toggle_operation_details_from(None,cx);
+        self.request_operation_details(None, cx);
     }
-    pub(crate) fn toggle_operation_details_from(&mut self,source:Option<WeakEntity<Self>>,cx:&mut Context<Self>) {
+    pub(crate) fn request_operation_details(&mut self, operation: Option<u64>, cx: &mut Context<Self>) {
+        if crate::workspace_host::route_operation_details(self, operation, cx) { return; }
+        self.operation_details_from(operation, cx);
+    }
+    pub(crate) fn operation_details_from(&mut self, operation: Option<u64>, cx: &mut Context<Self>) {
         if !self.file_history_visible(cx) { self.suspend_operation_details(cx); return; }
-        if self.show_history{self.close_operation_details(None,cx);return;}
-        self.show_history=true;
-        let _ = source; // Directory diagnostics now belong to Settings / General.
-        let details=self.show_history.then(||self.compact_operation_feedback(cx).details).flatten();
-        self.history_panel.update(cx,|panel,cx|panel.feedback(details,cx));
-        self.history_panel.update(cx,|panel,cx|panel.configure_popup(self.show_history,cx));
+        if self.show_history && operation.is_none() {
+            self.close_operation_details(None, cx);
+            return;
+        }
+        self.show_history = true;
+        if operation.is_some() {
+            self.sync_history_panel(cx);
+        }
+        let details = operation.is_none().then(|| self.compact_operation_feedback(cx).details).flatten();
+        self.history_panel.update(cx, |panel, cx| {
+            panel.feedback(details, cx);
+            panel.configure_popup(true, cx);
+            if let Some(operation) = operation {
+                panel.reveal_operation(operation, cx);
+            }
+        });
         self.accessibility_epoch+=1;cx.notify();
     }
     /// Close presentation on search/page transitions without acknowledging an
@@ -53,8 +66,10 @@ impl Browser {
     }
     pub(crate) fn close_operation_details(&mut self,notice:Option<u64>,cx:&mut Context<Self>) {
         let notice=notice.or_else(||self.show_history.then(||self.operation_notification(cx)).flatten());
+        if self.show_history && self.tabs[self.active].kind.has_address() {
+            self.restore_list_focus = true;
+        }
         self.show_history=false;
-
         self.history_panel.update(cx,|panel,cx|panel.configure_popup(false,cx));
         if let Some(id)=notice {self.operations.update(cx,|h,cx|{if h.operation_effects.as_ref().is_some_and(|e|e.operation==id){h.take_operation_notification();cx.notify();}});}
         self.accessibility_epoch+=1;cx.notify();

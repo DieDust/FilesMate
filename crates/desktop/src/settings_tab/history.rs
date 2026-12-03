@@ -185,6 +185,8 @@ impl Browser {
         let dates = self.settings_collection_card("history-period-list",
             self.settings_management_title(tr("日期与时段"), cx), cx).child(rail);
         let keys = visits.iter().map(|(r, _, _)| VisitKey::from(r)).collect::<BTreeSet<_>>();
+        let list = super::list_selection::List::new(page.clone(), keys.clone(),
+            |ui| (&mut ui.history_marquee, &mut ui.history_selection), writable);
         let selected = keys.intersection(&selection).cloned().collect::<BTreeSet<_>>();
         let selected_count = selected.len();
         let all_selected = !keys.is_empty() && keys.len() == selected_count;
@@ -226,9 +228,10 @@ impl Browser {
             let key = VisitKey::from(&record);
             let checked = selection.contains(&key);
             let hit = page.clone();
+            let selection_key = key.clone();
             let choose = self.library_checkbox(85200 + index as u64, &format!("{} {label}", tr("选中")), checked, writable, move |_, cx| {
                 hit.update(cx, |ui, cx| {
-                    if !ui.history_selection.remove(&key) { ui.history_selection.insert(key.clone()); }
+                    if !ui.history_selection.remove(&selection_key) { ui.history_selection.insert(selection_key.clone()); }
                     cx.notify();
                 });
             }, cx);
@@ -256,14 +259,15 @@ impl Browser {
                 .border_1().border_color(if checked { rgba((theme.accent << 8) | 0x70).into() } else { transparent_black() })
                 .hover(|row| row.bg(ui_style::command_hover_surface(&theme, checked)))
                 .when(checked, |row| row.bg(ui_style::role_surface(&theme, ui_style::SurfaceRole::FileSelected)))
-                .child(choose)
+                .child(super::list_selection::control(choose))
                 .child(div().w(px(design.field * 3.4)).flex_none().text_size(px(design.description))
                     .text_color(rgb(theme.muted)).child(time))
                 .child(div().min_w_0().flex_1().child(action));
-            rows = rows.child(self.with_recent_file_actions(row, node, 998_000 + 2 * index as u64,
+            rows = rows.child(list.row(key, self.with_recent_file_actions(row, node, 998_000 + 2 * index as u64,
                 design.control_height, context, window, frame, cx)
-                .child(self.management_action(85300 + index as u64,tr("删除记录"),Glyph::Close,writable,
-                    move |host, cx| host.remove_history(&removal, &remove, cx), cx)));
+                .child(super::list_selection::control(self.management_action(
+                    85300 + index as u64, tr("删除记录"), Glyph::Close, writable,
+                    move |host, cx| host.remove_history(&removal, &remove, cx), cx)))));
         }
         if total == 0 { rows = rows.child(div().py(px(design.card_gap * 1.5))
             .child(self.settings_note(tr(if count == 0 && query.is_empty() && range == HistoryRange::All {
@@ -273,7 +277,9 @@ impl Browser {
         let heading = self.settings_management_header(inner,
             self.settings_management_title(tr("访问记录"), cx), selection_tools, cx);
         let results = self.settings_collection_card("history-visits", heading, cx)
-            .child(self.settings_collection_scroll("history-visits-scroll", results_scroll).child(rows));
+            .child(list.viewport(self.settings_collection_scroll("history-visits-scroll", results_scroll).child(rows),
+                results_scroll, &theme));
+        list.bind_shortcuts(filter.read(cx).buffer.marked.is_some(), cx);
         div().w(px(width)).max_w_full().min_w_0().min_h_0().flex_1().flex().flex_col().gap(px(design.card_gap))
             .child(controls)
             .child(self.settings_collection_panes(rail_width, dates, results, cx)).into_any_element()

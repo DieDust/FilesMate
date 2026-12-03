@@ -1,6 +1,7 @@
 //! Policy adapters only. Existing actors, session snapshots and window hosts do the work.
 pub(crate) mod cloud;
 pub(crate) mod home;
+mod pinned_open;
 pub(crate) mod recent_files;
 use crate::*;
 use fm_settings::workspace_policy::{
@@ -208,6 +209,7 @@ impl Browser {
         let p = &self.preferences.read(cx).prefs;
         let saved = fm_settings::SavedTab {
             page_kind: fm_settings::SavedPageKind::Directory,
+            pinned: false,
         panes: None,
             directory: SavedRoot {
                 id: Some(file.id),
@@ -244,6 +246,15 @@ impl Browser {
         }
         let policy = self.preferences.read(cx).prefs.workspace.navigation;
         let destination = policy.open_destination(explicit, self.tabs[index].kind == TabKind::Directory);
+        if destination == OpenTarget::CurrentTab
+            && let Some(target) = self.pinned_open_destination(index, &file.path, cx)
+        {
+            self.open_from_pinned_tab(index, target, fm_application::input_path::Target {
+                directory: file,
+                selected: None,
+            }, cx);
+            return;
+        }
         if explicit.is_none() && self.reuse_open_directory(index, &file, destination, cx) { return; }
         match destination {
             OpenTarget::CurrentTab => {
@@ -281,12 +292,21 @@ impl Browser {
             if self.workspace_policy.inline_rename.is_some() { self.naming = None; }
             self.workspace_policy.cancel_rename();
         }
-        let live: Vec<_> = self.tabs.iter().map(|tab| tab.session.id).collect();
-        if let Some(tab) = self.tabs.get(self.active) {
-            self.workspace_policy
-                .activation
-                .activated(tab.session.id, &live);
+        let Some(active) = self.tabs.get(self.active).map(|tab| tab.session.id) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let history = &mut self.workspace_policy.activation;
+        // A long visit is active until the user leaves it. Refresh both sides
+        // here so all switches use the same clock, including sleep and transfer.
+        if let Some(previous) = history.latest().filter(|id| *id != active) {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session.id == previous) {
+                tab.last_top_activity = now;
+            }
         }
+        self.tabs[self.active].last_top_activity = now;
+        let live: Vec<_> = self.tabs.iter().map(|tab| tab.session.id).collect();
+        history.activated(active, &live);
     }
     pub(crate) fn policy_after_close(&self, index: usize, cx: &App) -> usize {
         let ids: Vec<_> = self.tabs.iter().map(|tab| tab.session.id).collect();

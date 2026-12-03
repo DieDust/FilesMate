@@ -65,16 +65,21 @@ impl Browser {
         window: &Window, cx: &mut Context<Self>) -> Div {
         let d = self.settings_design(cx);
         let width = width.max(0.);
-        let label_gap = d.card_gap;
+        let gap = d.column_gap;
+        let controls = controls.into_iter().collect::<Vec<_>>();
+        let widest = controls.iter()
+            .map(|(_, title, _, _, _)| self.settings_text_width(title, d.field, FontWeight::NORMAL, window, cx))
+            .fold(0., f32::max);
+        let minimum = (widest + d.toggle_width + d.card_gap).max(112.);
+        let columns = (((width + gap) / (minimum + gap)) as usize).clamp(1, controls.len().max(1));
+        let cell = ((width - (columns - 1) as f32 * gap) / columns as f32).min(minimum + 28.);
         div().w(px(width)).min_w_0().flex_none().flex().flex_wrap().items_start()
-            .gap_x(px(d.column_gap * 1.5)).gap_y(px(d.card_gap / 2.))
+            .gap_x(px(gap)).gap_y(px(d.card_gap / 2.))
             .children(controls.into_iter().map(|(id, title, checked, enabled, run)| {
-                let label_width = self.settings_text_width(title, d.field, FontWeight::NORMAL, window, cx)
-                    .min((width - d.toggle_width - label_gap).max(0.));
                 let toggle = self.settings_toggle_available(id, title, checked, enabled, move |host, cx| run(host, cx), cx);
-                div().w(px(label_width + label_gap + d.toggle_width)).max_w_full().min_w_0()
-                    .min_h(px(d.control_height)).flex_none().flex().items_center().gap(px(label_gap))
-                    .child(div().w(px(label_width)).min_w_0().text_size(px(d.field)).truncate().child(title))
+                div().w(px(cell)).max_w_full().min_w_0()
+                    .min_h(px(d.control_height)).flex_none().flex().items_center().gap(px(d.card_gap))
+                    .child(div().flex_1().min_w_0().text_size(px(d.field)).line_height(relative(1.35)).child(title))
                     .child(div().w(px(d.toggle_width)).flex_none().child(toggle))
             }))
     }

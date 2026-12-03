@@ -18,13 +18,19 @@ const INSPECTION_BATCH: usize = 128;
 const EARLY_INSPECTIONS: usize = 8;
 const INSPECTION_LANE_MIN: usize = 32;
 const EXTRA_INSPECTION_LANES: usize = 3;
+const READ_CACHE_IDLE: Duration = Duration::from_secs(30);
 static INSPECTION_LANES: AtomicUsize = AtomicUsize::new(EXTRA_INSPECTION_LANES);
 
 pub(super) struct Source {
-    snapshot: Mutex<Option<Snapshot>>,
+    reader: Mutex<Reader>,
     root: LocatedFile,
     storage: PathBuf,
     changes: Option<LiveChanges>,
+}
+
+struct Reader {
+    snapshot: Option<Snapshot>,
+    last_query: Option<Instant>,
 }
 
 enum ReadView<'a> {
@@ -74,7 +80,9 @@ impl Source {
             server_pid: std::process::id(),
             root: root.clone(),
         };
-        Ok((config, Self { snapshot: Mutex::new(snapshot), root, storage: storage.to_owned(), changes }))
+        Ok((config, Self {
+            reader: Mutex::new(Reader { snapshot, last_query: None }), root, storage: storage.to_owned(), changes,
+        }))
     }
 
     pub(super) fn storage(&self) -> &Path { &self.storage }
@@ -92,8 +100,17 @@ impl Source {
         if self.changes.as_ref().and_then(LiveChanges::memory_baseline).is_some() {
             return Ok(pending);
         }
-        let mut snapshot = self.snapshot.lock().map_err(|_| "Native index read lock poisoned")?;
-        ReadView::Durable(self.durable(&mut snapshot)?).revision().map(|revision| revision + pending)
+        let mut reader = self.reader.lock().map_err(|_| "Native index read lock poisoned")?;
+        ReadView::Durable(self.durable(&mut reader.snapshot)?).revision().map(|revision| revision + pending)
+    }
+
+    pub(super) fn release_idle_cache(&self, now: Instant) -> bool {
+        let Ok(mut reader) = self.reader.try_lock() else { return false; };
+        if !reader.last_query.is_some_and(|last| now.saturating_duration_since(last) >= READ_CACHE_IDLE) {
+            return false;
+        }
+        reader.last_query = None;
+        reader.snapshot.as_ref().is_some_and(|snapshot| snapshot.release_read_cache().is_ok())
     }
 
     fn durable<'a>(&self, slot: &'a mut Option<Snapshot>) -> Result<&'a Snapshot, String> {
@@ -112,7 +129,8 @@ impl Source {
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
         let search = options.search.as_ref().ok_or("Native search filters are absent")?;
         search.validate()?;
-        if !(1..=1000).contains(&query.limit)
+        let max_limit = if query.document_candidates { fm_contracts::DOCUMENT_CANDIDATE_LIMIT as u32 } else { 1000 };
+        if !(1..=max_limit).contains(&query.limit)
             || options.filter.encode_utf16().count() > 2048 || options.filter.contains('\0')
         {
             return Err("Unsupported native search order or query budget".into());
@@ -128,11 +146,22 @@ impl Source {
         // Take the in-memory view before opening the SQLite read transaction,
         // so a concurrent commit can at most present the same path twice.
         let pending = self.changes.as_ref().map(LiveChanges::view);
-        let mut durable = self.snapshot.lock().map_err(|_| "Native index read lock poisoned")?;
-        let snapshot = if let Some(seed) = pending.as_ref().and_then(|view| view.memory.as_deref()) {
+        let memory = pending.as_ref().and_then(|view| view.memory.as_deref());
+        // Candidate expansion can hold a read transaction through thousands
+        // of handle checks. Keep the foreground read connection available.
+        let mut foreground = if memory.is_none() && !query.document_candidates {
+            let mut reader = self.reader.lock().map_err(|_| "Native index read lock poisoned")?;
+            reader.last_query = Some(Instant::now());
+            Some(reader)
+        } else {
+            None
+        };
+        let mut candidates = None;
+        let snapshot = if let Some(seed) = memory {
             ReadView::Memory(seed)
         } else {
-            ReadView::Durable(self.durable(&mut durable)?)
+            let cached = foreground.as_mut().map(|reader| &mut reader.snapshot);
+            ReadView::Durable(self.durable(cached.unwrap_or(&mut candidates))?)
         };
         let pending_revision = pending.as_ref().map_or(0, |view| view.revision);
         let revision = snapshot.revision()? + pending_revision;
@@ -147,7 +176,15 @@ impl Source {
         // Apps is populated by the launcher's existing registered application catalog.
         if category.builtin == Some(Builtin::Applications) { return Ok((revision, Vec::new(), Some(0))); }
         let prepared = search_query(query, options)?;
-        let (needle, predicate) = native_entry_plan(&prepared, &category)?;
+        let (mut needle, predicate) = native_entry_plan(&prepared, &category)?;
+        // The literal dot can make extension-only postings much smaller.
+        // The existing predicate still enforces the actual suffix and kind.
+        if let Some(extension) = prepared.text.strip_prefix("ext:")
+            && !extension.is_empty() && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && needle.eq_ignore_ascii_case(extension)
+        {
+            needle.insert(0, '.');
+        }
         let order = native_entry_order(options, &prepared)?;
         let filter = options.filter.to_lowercase();
         let hidden: HashSet<_> = search.hidden.iter().copied().collect();
@@ -430,17 +467,50 @@ impl PartialEq for Ranked<'_> {
 }
 impl Eq for Ranked<'_> {}
 
-pub(super) fn merge(query: &wire::Query, groups: Vec<Vec<wire::Hit>>) -> Result<Vec<wire::Hit>, String> {
-    let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
-    let order = native_entry_order(options, &search_query(query, options)?)?;
-    let mut entries = groups.into_iter().flatten()
-        .map(|hit| hit.native_entry.ok_or("Native result is missing file metadata"))
-        .collect::<Result<Vec<_>,_>>()?;
-    entries.sort_unstable_by(order);
-    let mut unique = std::collections::HashSet::new();
-    let hits = entries.into_iter().filter(|entry| unique.insert((entry.file.id, entry.file.path.clone())))
-        .take(query.limit as usize).map(from_entry).collect();
-    Ok(hits)
+pub(super) struct TopHits {
+    limit: usize,
+    order: Box<dyn Fn(&Entry, &Entry) -> Ordering>,
+    entries: Vec<Entry>,
+}
+
+impl TopHits {
+    pub(super) fn new(query: &wire::Query) -> Result<Self, String> {
+        let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
+        let order = native_entry_order(options, &search_query(query, options)?)?;
+        Ok(Self { limit: query.limit as usize, order: Box::new(order), entries: Vec::new() })
+    }
+
+    pub(super) fn add(&mut self, hits: Vec<wire::Hit>) -> Result<(), String> {
+        if hits.is_empty() { return Ok(()); }
+        if hits.iter().any(|hit| hit.native_entry.is_none()) {
+            return Err("Native result is missing file metadata".into());
+        }
+        // Each source already uses this same ordering. Keep only the best
+        // unique results so a slow source cannot leave all prior rows resident.
+        let capacity = self.limit.min(self.entries.len() + hits.len());
+        let mut prior = std::mem::take(&mut self.entries).into_iter().peekable();
+        let mut incoming = hits.into_iter().map(|hit| hit.native_entry.expect("checked metadata")).peekable();
+        let mut merged = Vec::with_capacity(capacity);
+        let mut unique = HashSet::with_capacity(capacity);
+        while merged.len() < self.limit {
+            let next = match (prior.peek(), incoming.peek()) {
+                (Some(left), Some(right)) if (self.order)(left, right).is_gt() => incoming.next(),
+                (Some(_), _) => prior.next(),
+                (None, Some(_)) => incoming.next(),
+                (None, None) => break,
+            };
+            let entry = next.expect("selected a nonempty source");
+            if unique.insert((entry.file.id, entry.file.path.clone())) {
+                merged.push(entry);
+            }
+        }
+        self.entries = merged;
+        Ok(())
+    }
+
+    pub(super) fn into_hits(self) -> Vec<wire::Hit> {
+        self.entries.into_iter().map(from_entry).collect()
+    }
 }
 
 pub(super) fn directory(path: &Path) -> Result<LocatedFile, String> {

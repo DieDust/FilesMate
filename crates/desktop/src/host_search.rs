@@ -148,9 +148,26 @@ impl Browser {
 
     fn finish_quick_open(&mut self, session: u64, id: u64, result: Result<(), String>, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
-        if tab.session.id != session || !self.quick_presentation.interactive()
-            || !tab.directory_ticket.is_some_and(|ticket| self.quick_folder.open_request == Some((id, ticket, tab.query_generation)))
-        {
+        if tab.session.id != session || !self.quick_presentation.interactive() { return; }
+        if self.search_panel.read(cx).matches_app_launch(id) {
+            match result {
+                Ok(()) => {
+                    let duration = if quick_foreground() == self.native_handle {
+                        ui_style::motion_duration(self.theme.read(cx), ui_style::MotionRole::Popup)
+                            .min(Duration::from_millis(48))
+                    } else {
+                        Duration::ZERO
+                    };
+                    self.quick_dismiss_with_duration(false, duration, cx);
+                }
+                Err(error) => self.search_panel.update(cx, |panel, cx| {
+                    panel.finish_app_launch(id, cx);
+                    panel.path_error(error, cx);
+                }),
+            }
+            return;
+        }
+        if !tab.directory_ticket.is_some_and(|ticket| self.quick_folder.open_request == Some((id, ticket, tab.query_generation))) {
             return;
         }
         self.quick_folder.open_request = None;
@@ -160,13 +177,12 @@ impl Browser {
         }
     }
 
-    fn quick_folder_capture(&mut self,bound:QuickBinding,cx:&mut Context<Self>) {
+    fn quick_folder_capture(&mut self, bound: QuickBinding, levels_up: usize, cx: &mut Context<Self>) {
         if self.is_primary || !self.quick_bound(&bound)
             || self.search_panel.read(cx).composing(cx) {return;}
         let Some(saved)=self.quick_committed_query(cx) else{return;};
         let t=&self.tabs[self.active];
         let Some(view)=t.view.as_ref() else{return;};
-        if view.primary.as_ref().is_none_or(|(_,entry)|entry.file!=bound.file) {return;}
         let ticket=view.ticket;let generation=t.query_generation;let revision=view.revision;
         let token=self.quick_folder.next();
         self.quick_folder.pending=Some(token);
@@ -175,7 +191,7 @@ impl Browser {
         cx.notify(); // immediately guards Enter, reveal/copy, menus, and row commands.
         let file=bound.file.clone();
         let task=cx.background_executor().spawn(async move {
-            fm_application::capture_index_parent_scope(ticket,generation,revision,&file)
+            fm_application::capture_index_ancestor_scope(ticket, generation, revision, &file, levels_up)
         });
         cx.spawn(async move |owner,cx|{
             let result=task.await;
@@ -185,13 +201,22 @@ impl Browser {
                     || s.quick_committed_query(cx).as_ref()!=Some(&saved) {cx.notify();return;}
                 let scope=match result {
                     Ok(scope)=>scope,
-                    Err(error)=>{s.operation_error(error,cx);cx.notify();return;}
+                    Err(error) => {
+                        s.search_panel.update(cx, |panel, cx| panel.path_error(error, cx));
+                        cx.notify();
+                        return;
+                    }
                 };
                 if s.quick_folder.active.as_ref().is_some_and(|old|old.directory==scope.directory
                     && old.authority_epoch==scope.authority_epoch){cx.notify();return;}
                 if s.quick_folder.active.is_none() {
                     s.quick_folder.global_pick=Some((saved,bound.file.clone()));
                 }
+                record(serde_json::json!({
+                    "event": "quick_folder_scope_applied",
+                    "directory": scope.directory.path,
+                    "levels_up": levels_up,
+                }));
                 s.quick_folder.active=Some(scope);
                 s.quick_folder_replace_query(cx);
             });
@@ -280,7 +305,7 @@ impl Browser {
         self.quick_folder.content.mode = preferred_quick_mode(
             self.preferences.read(cx).prefs.search.global_mode, cx);
         let needs_resume = self.quick_presentation.hidden();
-        self.quick_transition = None;
+        let interrupted_dismissal = self.quick_transition.take().is_some();
         self.quick_blur = None;
         let theme = self.theme.read(cx);
         let duration = if theme.reduce_motion { Duration::ZERO } else {
@@ -288,6 +313,7 @@ impl Browser {
         };
         if self.quick_presentation.show(Instant::now(), duration).is_none() { return; }
         self.search_panel.update(cx, |panel, cx| {
+            if interrupted_dismissal { panel.clear_app_launch(cx); }
             if needs_resume { panel.resume_quick(cx); } else { panel.set_active(true, cx); }
         });
         cx.notify();
@@ -306,6 +332,7 @@ impl Browser {
                 s.quick_blur = None;
                 w.set_ime_sensitive_topmost(s.quick_presentation.interactive());
             } else {
+                s.search_panel.update(cx, |panel, _| panel.cancel_quick_path());
                 w.set_ime_sensitive_topmost(false);
                 s.schedule_quick_blur(cx);
             }
@@ -474,6 +501,7 @@ impl Browser {
         self.quick_folder.cancel_path();
         self.quick_folder.handoff = None;
         self.quick_folder.open_request = None;
+        workspace_host::set_launcher_inspector(self, false, cx);
         self.close_file_context(cx);
         // Presentation cancellation keeps the Browser/actor alive, including any
         // already captured file operation. Real window/app close retains its guards.
@@ -485,7 +513,11 @@ impl Browser {
                 let return_focus = restore && quick_foreground() == s.native_handle;
                 let hidden = fm_platform_windows::tray::hide_owned_window(s.native_handle);
                 record(serde_json::json!({"event":"quick_hidden","hwnd":s.native_handle,"hidden":hidden}));
-                if !hidden { s.quick_show(cx); return; }
+                if !hidden {
+                    s.search_panel.update(cx, |panel, cx| panel.clear_app_launch(cx));
+                    s.quick_show(cx);
+                    return;
+                }
                 s.quick_folder.content.revoke();
                 s.search_panel.update(cx, |panel, cx| {
                     panel.content_menu.open = false;
@@ -735,15 +767,24 @@ impl Browser {
                 };
                 let interaction_key = self.interaction_key(index);
                 let context_binding=binding.clone();
+                let selection_binding = binding.clone();
                 rows.push(search_ui::QuickRow {
                     file: file.clone(), actor_index: index, is_dir:row.entry.is_dir,excerpt:None,
-                    narrow:(available && selected && file.path.parent().is_some()
-                        && fm_application::index_parent_scope_available())
-                        .then(||{
-                            let binding=binding.clone();
-                            std::rc::Rc::new(move|s:&mut Browser,cx:&mut Context<Browser>|
-                                s.quick_folder_capture(binding.clone(),cx)) as semantic::Command
-                        }),
+                    entry: row.entry.clone(),
+                    select: available.then(|| std::rc::Rc::new(move |host: &mut Browser, cx: &mut Context<Browser>| {
+                        if host.quick_bound(&selection_binding)
+                            && host.tabs[host.active].primary.as_ref().is_none_or(|(id, file)|
+                                *id != selection_binding.row || *file != selection_binding.file)
+                        {
+                            host.select_model(index, Modifiers::default(), cx);
+                        }
+                    }) as semantic::Command),
+                    narrow: (available && !row.entry.is_link && file.path.parent().is_some()
+                        && fm_application::index_parent_scope_available()).then(|| {
+                        let binding = binding.clone();
+                        std::rc::Rc::new(move |levels_up, host: &mut Browser, cx: &mut Context<Browser>|
+                            host.quick_folder_capture(binding.clone(), levels_up, cx)) as search_ui::QuickFolder
+                    }),
                     context:available.then(||std::rc::Rc::new(move |position,window:&mut Window,host:&mut Browser,cx:&mut Context<Browser>|{
                         if host.quick_bound(&context_binding) {if let Some(key)=interaction_key {host.open_file_context(index,key,position,window,cx);}}
                     }) as search_ui::QuickContext),
@@ -778,6 +819,8 @@ impl Browser {
                     open: available.then(|| action(SystemCommand::Open)),
                     reveal: available.then(|| action(SystemCommand::Reveal)),
                     copy_path: available.then(|| action(SystemCommand::CopyPath)),
+                    open_with: (available && !row.entry.is_dir).then(|| action(SystemCommand::OpenWith)),
+                    properties: available.then(|| action(SystemCommand::Properties)),
                 });
             }
         }
@@ -806,7 +849,7 @@ impl Browser {
         }
         self.search_panel.update(cx,|p,_|p.content_projection=projection);
         let error = match &self.tabs[self.active].session.state {
-            LoadState::Failed(message) if !body_only => Some(message.as_str()), _ => None,
+            LoadState::Failed(message) if !body_only => Some(message.clone()), _ => None,
         };
         let trace = serde_json::json!({"event":"quick_result_status","hwnd":self.native_handle,
             "total":result_status.total,"presented":result_status.presented,"loading":result_status.loading,
@@ -830,12 +873,21 @@ impl Browser {
             let hidden = p.hidden.clone();
             self.search_panel.update(cx, |panel,_| panel.set_app_privacy(include, &hidden));
         }
+        let requested = self.search_panel.read(cx).launcher_preview_file(cx);
+        let file = requested.filter(|file| current && self.tabs[self.active].primary.as_ref()
+            .is_some_and(|(_, primary)| primary == file));
+        let viewport_width = f32::from(w.viewport_size().width);
+        let preview_width = search_ui::quick_interaction::pane_width(viewport_width - 2.5 * theme.gap - 2., theme.gap);
+        workspace_host::sync_launcher_inspector(self, file.is_some() && preview_width >= 80., cx);
+        let inspector = file.and_then(|file| workspace_host::render_launcher_inspector(self, preview_width, w, frame, cx)
+            .map(|body| (file, body)));
         let card = search_ui::SearchPanel::render_quick_card_with_status(
             &self.search_panel,
             frame,
             rows,
             &result_status,
-            error,
+            error.as_deref(),
+            inspector,
             w,
             cx,
         );
@@ -864,8 +916,10 @@ impl Browser {
                         s.capture_action(CapturedAction::Clipboard(false), cx);
                     }
                 }))
-                .on_action(cx.listener(|s, _: &CancelTask, _, cx| {
-                    if !s.dismiss_context_popup(cx) && !s.search_panel.update(cx, |p, cx| p.dismiss_popup(cx)) { s.quick_close(cx); }
+                .on_action(cx.listener(|s, _: &CancelTask, w, cx| {
+                    if !s.dismiss_context_popup(cx)
+                        && !s.search_panel.update(cx, |p, cx| p.dismiss_popup(cx) || p.quick_back(w, cx))
+                    { s.quick_close(cx); }
                     cx.stop_propagation();
                 }))
                 .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {

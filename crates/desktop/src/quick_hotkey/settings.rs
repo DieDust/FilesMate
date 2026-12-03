@@ -231,9 +231,12 @@ impl Browser {
         let category=crate::settings_tab::category::Category::SearchIndex.index();
         self.open_settings_category(category,cx);
     }
-    pub(crate) fn render_global_hotkey_settings(&self,width:f32,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
+    pub(crate) fn render_global_hotkey_settings(
+        &self, width: f32, frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::settings_tab::management::Action;
         use fm_settings::localization::tr;
-        let d=self.settings_design(cx);
+        let d = self.settings_design(cx);
         let input=self.pref_hotkey.clone();
         input.update(cx,|input,_| {input.role=input::InputRole::SettingsOverviewControl;input.settings_overview_metrics=Some((d.field,d.control_height));});
         let field=semantic::element(input.clone(),53643,1,fm_platform_windows::accessibility::Role::TextInput,tr("settings.search.hotkey.label"),
@@ -248,18 +251,36 @@ impl Browser {
         let available=editable && is_enabled;
         let toggle=self.settings_toggle_available(53642,tr("全局搜索快捷键"),is_enabled,editable,
             |host,cx|host.toggle_global_hotkey(cx),cx);
-        let apply=self.settings_button(53644,tr("settings.search.hotkey.apply"),available,|s,cx|s.apply_global_hotkey(cx),cx);
-        let reset=self.settings_button(53646,tr("settings.search.hotkey.reset"),available,|s,cx| {
-            s.pref_hotkey.update(cx,|input,cx| {input.buffer.text=fm_settings::global_hotkey::DEFAULT.into();input.buffer.marked=None;cx.notify();});
+        let save_label = tr("settings.search.hotkey.apply");
+        let reset_label = tr("settings.search.hotkey.reset");
+        let alternative_label = tr("settings.search.hotkey.alternative");
+        let draft_changed = input.read(cx).buffer.text != self.preferences.read(cx).prefs.search.global_hotkey;
+        let save_role = Action::primary_when(draft_changed);
+        let control_width = |label, role| self.settings_management_button_width(label, role, window, cx);
+        let save_width = control_width(save_label, save_role);
+        let reset_width = control_width(reset_label, Action::Secondary);
+        let alternative_width = control_width(alternative_label, Action::Secondary);
+        let open_label = tr("打开搜索窗口");
+        let open_width = self.settings_text_width(open_label, d.field, FontWeight::NORMAL, window, cx)
+            + d.card_padding * 2. + 4.;
+        let apply = self.settings_management_button(53644, save_label, save_role, available,
+            |s, cx| s.apply_global_hotkey(cx), cx);
+        let reset = self.settings_management_button(53646, reset_label, Action::Secondary, available, |s, cx| {
+            s.pref_hotkey.update(cx, |input, cx| {
+                input.buffer.text = fm_settings::global_hotkey::DEFAULT.into();
+                input.buffer.marked = None;
+                cx.notify();
+            });
             s.apply_global_hotkey(cx);
-        },cx);
-        let alternative=self.settings_button(53647,tr("settings.search.hotkey.alternative"),available,|s,cx|s.use_alternative_hotkey(cx),cx);
+        }, cx);
+        let alternative = self.settings_management_button(53647, alternative_label, Action::Secondary, available,
+            |s, cx| s.use_alternative_hotkey(cx), cx);
         let status=status_text(cx);
         let resident=self.preferences.read(cx).prefs.search.keep_launcher_after_close;
         let keep=self.settings_toggle(53649,tr("settings.search.launcher.keep"),resident,|host,cx|{
             host.preferences.update(cx,|s,cx|s.change(|p|p.search.keep_launcher_after_close=!p.search.keep_launcher_after_close,cx));
         },cx);
-        let open=self.settings_search_command("search-window",tr("打开搜索窗口"),|s,cx|s.open_search(cx),cx);
+        let open = self.settings_search_command("search-window", open_label, |s, cx| s.open_search(cx), cx);
         let rules=tr("settings.search.hotkey.rules").to_owned();
         let hint=rules.clone();let theme=self.theme.read(cx).clone();
         let help=semantic::element(div().id("global-hotkey-help").size(px(d.control_height)).flex_none()
@@ -277,15 +298,33 @@ impl Browser {
                 .child(semantic::element(self.settings_note(&status,cx),53645,1,
                     fm_platform_windows::accessibility::Role::Label,status,None,None,frame)))
             .child(div().flex_none().child(toggle));
-        let shortcut=div().w_full().min_w_0().flex_none()
-            .flex().flex_col().gap(px(d.card_gap/2.))
+        let group_width = |controls: &[(f32, AnyElement)]| {
+            (controls.iter().map(|(width, _)| *width).sum::<f32>()
+                + d.card_gap * 0.75 * controls.len().saturating_sub(1) as f32).min(width)
+        };
+        let editor = is_enabled.then(|| {
+            let controls = [
+                (196., field.into_any_element()),
+                (save_width, apply),
+                (d.control_height, help.into_any_element()),
+            ];
+            self.settings_management_flow(group_width(&controls), controls, cx)
+        });
+        let mut tools = Vec::with_capacity(3);
+        if is_enabled {
+            tools.extend([(alternative_width, alternative), (reset_width, reset)]);
+        }
+        tools.push((open_width, open));
+        let tools = self.settings_management_flow(group_width(&tools), tools, cx);
+        let controls = div().w_full().min_w_0().flex_none().flex().flex_wrap()
+            .items_start().gap(px(d.column_gap))
+            .when(is_enabled, |row| row.justify_between())
+            .children(editor)
+            .child(tools);
+        let shortcut = div().w_full().min_w_0().flex_none().flex().flex_col()
+            .gap(px(d.card_gap))
             .child(status_row)
-            .child(div().w(px(width)).max_w_full().min_w_0().flex_none()
-                .flex().flex_wrap().items_center().gap(px(d.card_gap/2.))
-                .when(is_enabled, |body| body
-                    .child(div().w(px(196_f32.min(width))).min_w_0().flex_none().child(field))
-                    .child(help).child(apply).child(alternative).child(reset))
-                .child(open));
+            .child(controls);
         let launcher=self.settings_content_row(tr("settings.search.launcher.keep"),
             tr("settings.search.launcher.keep_help"),width,d.toggle_width,keep,cx);
 

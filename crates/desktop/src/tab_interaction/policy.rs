@@ -1,9 +1,21 @@
-//! Identity-only tab policy. No paths, directory state, rendering, timers or IO.
+//! Tab close policy. The caller supplies tab identities and the activity clock.
+use std::time::{Duration, Instant};
+
+pub(crate) fn keyboard_tab_direction(key: &str) -> Option<isize> {
+    match key {
+        "left" | "up" | "numpad4" | "numpad8" => Some(-1),
+        "right" | "down" | "numpad6" | "numpad2" => Some(1),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub session: u64,
     pub navigable: bool,
     pub home: bool,
+    pub pinned: bool,
+    pub inactive: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseScope {
@@ -12,34 +24,44 @@ pub enum CloseScope {
     Right,
     Others,
     All,
+    Inactive,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClosePlan {
+    pub scope: CloseScope,
     /// Rightmost first, captured exactly once. Never recompute after a reorder.
     pub targets: Vec<u64>,
     pub retained_home: Option<u64>,
     pub needs_home: bool,
 }
+pub fn inactive_for_cleanup(active: bool, last_activity: Instant, now: Instant) -> bool {
+    const INACTIVE_LIMIT: Duration = Duration::from_secs(5 * 60);
+    !active && now.saturating_duration_since(last_activity) >= INACTIVE_LIMIT
+}
+
 pub fn close_plan(tabs: &[Tab], anchor: Option<u64>, scope: CloseScope) -> ClosePlan {
     let empty = || ClosePlan {
+        scope,
         targets: vec![],
         retained_home: None,
         needs_home: false,
     };
     let at = anchor.and_then(|id| tabs.iter().position(|tab| tab.session == id));
-    if tabs.is_empty() || (scope != CloseScope::All && at.is_none()) {
+    if tabs.is_empty() || (!matches!(scope, CloseScope::All | CloseScope::Inactive) && at.is_none()) {
         return empty();
     }
     let mut targets = tabs
         .iter()
         .enumerate()
         .rev()
-        .filter(|(index, _)| match scope {
+        .filter(|(_, tab)| !tab.pinned)
+        .filter(|(index, tab)| match scope {
             CloseScope::One => Some(*index) == at,
             CloseScope::Left => *index < at.unwrap(),
             CloseScope::Right => *index > at.unwrap(),
             CloseScope::Others => Some(*index) != at,
             CloseScope::All => true,
+            CloseScope::Inactive => tab.inactive,
         })
         .map(|(_, tab)| tab.session)
         .collect::<Vec<_>>();
@@ -56,6 +78,7 @@ pub fn close_plan(tabs: &[Tab], anchor: Option<u64>, scope: CloseScope) -> Close
     }
     let needs_home = !targets.is_empty() && !has_navigable_survivor && retained_home.is_none();
     ClosePlan {
+        scope,
         targets,
         retained_home,
         needs_home,
@@ -110,11 +133,26 @@ pub fn batch_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_arrows_and_directional_keypad_keys_switch_tabs() {
+        for key in ["left", "up", "numpad4", "numpad8"] {
+            assert_eq!(keyboard_tab_direction(key), Some(-1));
+        }
+        for key in ["right", "down", "numpad6", "numpad2"] {
+            assert_eq!(keyboard_tab_direction(key), Some(1));
+        }
+        for key in ["2", "4", "6", "8", "numpad5", "tab", "space"] {
+            assert_eq!(keyboard_tab_direction(key), None);
+        }
+    }
+
     fn directory(session: u64) -> Tab {
         Tab {
             session,
             navigable: true,
             home: false,
+            pinned: false,
+            inactive: false,
         }
     }
     fn home(session: u64) -> Tab {
@@ -122,6 +160,8 @@ mod tests {
             session,
             navigable: true,
             home: true,
+            pinned: false,
+            inactive: false,
         }
     }
     fn other(session: u64) -> Tab {
@@ -129,6 +169,8 @@ mod tests {
             session,
             navigable: false,
             home: false,
+            pinned: false,
+            inactive: false,
         }
     }
     #[test]
@@ -196,6 +238,41 @@ mod tests {
             vec![3]
         );
     }
+    #[test]
+    fn pinned_identity_survives_every_close_scope_and_needs_no_recovery_home() {
+        let tabs = [
+            directory(10),
+            Tab { pinned: true, inactive: true, ..directory(20) },
+            Tab { inactive: true, ..directory(30) },
+        ];
+        for (scope, anchor) in [
+            (CloseScope::One, Some(20)),
+            (CloseScope::Left, Some(30)),
+            (CloseScope::Right, Some(10)),
+            (CloseScope::Others, Some(30)),
+            (CloseScope::All, None),
+            (CloseScope::Inactive, None),
+        ] {
+            let plan = close_plan(&tabs, anchor, scope);
+            assert!(!plan.targets.contains(&20), "{scope:?}");
+            assert!(!plan.needs_home);
+        }
+        assert_eq!(close_plan(&tabs, None, CloseScope::All).targets, vec![30, 10]);
+        assert_eq!(close_plan(&tabs, None, CloseScope::Inactive).targets, vec![30]);
+    }
+
+    #[test]
+    fn inactive_cleanup_uses_five_minutes_of_background_time() {
+        let last = Instant::now();
+        assert!(!inactive_for_cleanup(false, last, last + Duration::from_millis(299_999)));
+        assert!(inactive_for_cleanup(false, last, last + Duration::from_secs(300)));
+        assert!(!inactive_for_cleanup(true, last, last + Duration::from_secs(300)));
+
+        let now = last + Duration::from_secs(600);
+        assert!(inactive_for_cleanup(false, last, now));
+        assert!(!inactive_for_cleanup(false, now, now));
+    }
+
     #[test]
     fn closing_middle_or_background_tab_selects_the_right_identity() {
         let tabs = [10, 20, 30, 40];

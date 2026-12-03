@@ -190,6 +190,9 @@ fn reserve(name: &[u16], security: &Local) -> io::Result<Handle> {
 fn write(pipe: H, bytes: &[u8]) -> io::Result<()> {
     let mut n=0;
     if unsafe {WriteFile(pipe,bytes.as_ptr(),bytes.len() as u32,&mut n,ptr::null_mut())}==0 {return Err(io::Error::last_os_error());}
+    // A message-mode PIPE_NOWAIT write can succeed with zero bytes when
+    // the previous frame still occupies the outbound buffer.
+    if n == 0 && !bytes.is_empty() { return Err(io::ErrorKind::WouldBlock.into()); }
     if n as usize!=bytes.len() {return Err(bad("Incomplete activation message"));}
     Ok(())
 }

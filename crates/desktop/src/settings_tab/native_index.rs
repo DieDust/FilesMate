@@ -148,10 +148,7 @@ impl Browser {
                 semantic::element(self.native_index_path("native-index-storage-path", path.clone(), true, cx),
                     STORAGE_PATH, 1, Role::Label, path, None, None, frame)
             }));
-        let location = self.settings_management_header(width, address,
-            vec![(open_width, open_location), (change_width, choose_location)], cx);
-        // Usage takes the full width on its own row. Putting it after the title
-        // inside a wrapping flex row can give the text a zero-width measure.
+        // The measured header reserves a stable text lane for the path and usage.
         let summary_theme = self.theme.read(cx).clone();
         let usage_row = self.settings_note(&usage, cx).id("native-index-usage")
             .w_full().min_w_0().flex_none().overflow_hidden()
@@ -160,9 +157,10 @@ impl Browser {
                 theme: summary_theme.clone(),
             }).into());
         let usage = semantic::element(usage_row, STORAGE_USAGE, 1, Role::Label, usage, None, None, frame);
-        div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+        let location = self.settings_management_header(width, address.child(usage),
+            vec![(open_width, open_location), (change_width, choose_location)], cx);
+        div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
             .child(location)
-            .child(usage)
             .child(self.settings_divider(cx))
             .child(scope)
             .when(!status.is_empty(), |body| body.child(self.settings_note(status, cx)))
@@ -243,13 +241,14 @@ impl Browser {
                 LivePhase::Retrying => "建立失败 · 等待重试",
             })
         };
-        let mut details = vec![label.to_owned()];
+        let mut status = vec![label.to_owned()];
         if let Some(percent) = journal.and_then(|progress| progress.percent()) {
-            details.push(localized("变更日志已处理 {percent}%", &[("percent", percent.to_string())]));
+            status.push(localized("变更日志已处理 {percent}%", &[("percent", percent.to_string())]));
         }
         if let Some(total) = source.indexed_entries {
-            details.push(localized("索引共 {count} 项", &[("count", total.to_string())]));
+            status.push(localized("索引共 {count} 项", &[("count", total.to_string())]));
         }
+        let mut details = Vec::new();
         let counters = if gap_recovery && source.entries == 0 {
             None
         } else if scanning {
@@ -271,17 +270,21 @@ impl Browser {
             }
         }
         let name = display(&source.root);
+        let status = status.join(" · ");
+        details.push(source_usage(source, scanning));
         let detail = details.join(" · ");
-        let size_label = source_usage(source, scanning);
         let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying);
-        let mut accessible_label = format!("{name} · {detail} · {size_label}");
+        let mut accessible_label = format!("{name} · {status} · {detail}");
         if let Some(error) = error_detail {
             accessible_label.push_str(" · ");
             accessible_label.push_str(error);
         }
+        let theme = self.theme.read(cx);
         let progress = semantic::element(div().w(px(layout.label)).max_w_full().min_w_0().flex_none().flex().flex_col()
-            .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), false, cx))
-            .child(self.settings_note(&format!("{detail} · {size_label}"), cx))
+            .gap(px(d.card_gap / 4.))
+            .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), true, cx))
+            .child(self.settings_note(&status, cx).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.text)))
+            .child(self.settings_note(&detail, cx))
             .children(error_detail.map(|error| self.settings_note(error, cx))), CONTROL + 128 + index as u64,
             1, fm_platform_windows::accessibility::Role::Label, accessible_label, None, None, frame);
         let root = source.root.clone();

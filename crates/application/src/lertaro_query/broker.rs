@@ -5,6 +5,8 @@ use std::sync::{Arc, OnceLock};
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum QueryRequest {
     Status,
+    #[cfg(feature = "experimental-native-filename-index")]
+    DocumentStamp { directory: Option<IndexDirectoryScope> },
     Verify { revision: u64 },
     Directory { revision: u64, directory: LocatedFile },
     Search { query: wire::Query, revision: u64, refresh: bool },
@@ -13,6 +15,8 @@ pub enum QueryRequest {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum QueryReply {
     Status(u64),
+    #[cfg(feature = "experimental-native-filename-index")]
+    DocumentStamp(super::NativeDocumentStamp),
     Verified,
     Directory(IndexDirectoryScope),
     Search { revision: u64, hits: Vec<wire::Hit>,
@@ -24,6 +28,18 @@ pub struct Request {
     pub owner: u32,
     pub authority: u64,
     pub query: QueryRequest,
+}
+
+impl Request {
+    /// Body discovery has its own bounded queue and does not delay ordinary filename queries.
+    pub fn is_document_discovery(&self) -> bool {
+        match &self.query {
+            #[cfg(feature = "experimental-native-filename-index")]
+            QueryRequest::DocumentStamp { .. } => true,
+            QueryRequest::Search { query, .. } => query.document_candidates,
+            _ => false,
+        }
+    }
 }
 
 type Bridge = dyn Fn(Request, &Cancel) -> Result<QueryReply, String> + Send + Sync;
@@ -50,6 +66,11 @@ pub fn serve(request: Request, cancel: &Cancel) -> Result<QueryReply, String> {
     let config = endpoint.config;
     let result = match request.query {
         QueryRequest::Status => backend::status(&config, cancel).map(QueryReply::Status),
+        #[cfg(feature = "experimental-native-filename-index")]
+        QueryRequest::DocumentStamp { directory } if native =>
+            backend::document_stamp(directory.as_ref(), cancel).map(QueryReply::DocumentStamp),
+        #[cfg(feature = "experimental-native-filename-index")]
+        QueryRequest::DocumentStamp { .. } => Err("Native document scope is unavailable".into()),
         QueryRequest::Verify { revision } => {
             backend::verify_display_batch(&config, revision, cancel).map(|()| QueryReply::Verified)
         }

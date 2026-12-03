@@ -202,13 +202,15 @@ impl Browser {
 
     pub(crate) fn alphabet_eligible(&self, cx: &App) -> bool {
         let Some(tab) = self.tabs.get(self.active) else { return false; };
-        let available = matches!(tab.kind, TabKind::Directory | TabKind::Search)
+        let available = self.preferences.read(cx).prefs.view.alphabet_allowed(workspace_host::panel_mode(self))
+            && matches!(tab.kind, TabKind::Directory | TabKind::Search)
             && tab.view.as_ref().is_some_and(|view| view.rows > 0)
             && !self.inline_create_visible() && self.body_results(cx).is_none()
             && !matches!(self.tags.mode, host_tags::Mode::Results(_) | host_tags::Mode::Manage);
         if !available {
             tab.alphabet.close();
             tab.alphabet.projection.set(None);
+            tab.alphabet.toolbar_bounds.set(None);
         }
         available
     }
@@ -227,6 +229,9 @@ impl Browser {
     }
 
     fn read_alphabet_positions(&self, projection: Projection, rail: Rc<Rail>, cx: &mut Context<Self>) {
+        if self.alphabet_projection(cx) != Some(projection) || rail.projection.get() != Some(projection) {
+            return;
+        }
         let tab = &self.tabs[self.active];
         let Some(view) = tab.view.as_ref() else { return; };
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -442,7 +447,7 @@ impl Browser {
 
     fn key_alphabet(&mut self, rail: &Rc<Rail>, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform || event.is_held { return; }
+        if mods.control || mods.alt || mods.platform || event.is_held || !self.alphabet_eligible(cx) { return; }
         let key = event.keystroke.key.as_str();
         let active = rail.grid_open.get() || rail.edge_open.get() || rail.mode.get() == AlphabetDisplay::Always;
         match key {
@@ -537,10 +542,11 @@ impl Browser {
                 .bg(rgb(floating)).flex().flex_col().items_center().justify_center().gap(px(4.))
                 .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.accent))
                 .child("A").child(div().h(px(10.)).w(px(1.)).rounded_full().bg(rgb(theme.border))).child("Z")
-                .on_hover(cx.listener(move |_, over: &bool, _, cx| {
-                    if *over { hover.show_edge(); cx.notify(); }
+                .on_hover(cx.listener(move |host, over: &bool, _, cx| {
+                    if *over && host.alphabet_eligible(cx) { hover.show_edge(); cx.notify(); }
                 }))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(move |host, event: &MouseDownEvent, window, cx| {
+                    if !host.alphabet_eligible(cx) { return; }
                     window.focus(&mouse_focus);
                     press.show_edge();
                     press.gesture.set(Some(Scrub { start: event.position, moved: false, raw: None, target: None }));
@@ -549,8 +555,8 @@ impl Browser {
                 }));
             overlay = overlay.child(semantic::element(edge, LETTER_NODE - 1, 1,
                 fm_platform_windows::accessibility::Role::Button, fm_settings::localization::tr("展开字母定位"),
-                Some(semantic::Route::Button {key: "alphabet-edge", run: Rc::new(move |_, cx| {
-                    key.show_edge(); cx.notify();
+                Some(semantic::Route::Button {key: "alphabet-edge", run: Rc::new(move |host, cx| {
+                    if host.alphabet_eligible(cx) { key.show_edge(); cx.notify(); }
                 })}), Some(focus), frame).expanded(false));
         }
         let scope_options = projection.filter(|_| show_edge)

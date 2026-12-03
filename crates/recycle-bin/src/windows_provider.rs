@@ -575,8 +575,14 @@ impl Provider for WindowsProvider {
 
 // The injectable call is exercised only with mocks in tests, never the real bin.
 fn confirmed_empty(cancel:&Cancel,run:impl FnOnce()->Result<(),Failure>)->Result<(),Failure> {
-    if cancel.is_cancelled(){return Err(Failure::new(ErrorKind::Cancelled,"Cancelled before emptying"));}
-    run()
+    if cancel.is_cancelled() {
+        return Err(Failure::new(ErrorKind::Cancelled, "Cancelled before emptying"));
+    }
+    run().map_err(|mut failure| {
+        // Shell may have removed part of the bin before returning an error.
+        failure.kind = ErrorKind::OutcomeUnknown;
+        failure
+    })
 }
 
 /// Pin destination ancestry against rename and reject redirected destinations.

@@ -58,6 +58,7 @@ pub struct WorkspacePreferences {
     /// A UI selection always stores Some, including explicit Restore.
     pub startup: Option<StartupTarget>,
     pub navigation: NavigationPolicy,
+    pub advanced_tabs: bool,
     pub home: home::HomePreferences,
 }
 #[derive(Clone, Debug)]
@@ -66,6 +67,7 @@ pub enum WorkspaceCommand {
     SetOpenTarget(OpenTarget),
     SetAfterClose(AfterClose),
     SetRecentClosedLimit(usize),
+    SetAdvancedTabs(bool),
     SetHomeComponent(home::Component, bool),
     Reset,
 }
@@ -92,6 +94,7 @@ impl WorkspacePreferences {
             WorkspaceCommand::SetRecentClosedLimit(value) => {
                 next.navigation.recent_closed_limit = value
             }
+            WorkspaceCommand::SetAdvancedTabs(enabled) => next.advanced_tabs = enabled,
             WorkspaceCommand::SetHomeComponent(component, visible) => next.home.set_visible(component, visible),
             WorkspaceCommand::Reset => {
                 let mut home = next.home.clone();
@@ -299,6 +302,10 @@ pub struct ActivationHistory {
     order: Vec<u64>,
 }
 impl ActivationHistory {
+    pub fn latest(&self) -> Option<u64> {
+        self.order.last().copied()
+    }
+
     pub fn activated(&mut self, id: u64, live: &[u64]) {
         self.order.retain(|item| live.contains(item) && *item != id);
         if live.contains(&id) {

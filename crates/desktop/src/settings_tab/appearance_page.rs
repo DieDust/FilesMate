@@ -44,7 +44,8 @@ impl Browser {
             (52361, Some(Skin::Dark), fm_settings::localization::tr("深色")),
             (53800, None, fm_settings::localization::tr("跟随系统")),
         ];
-        let mode_swatch_width = d.control_height * 1.25;
+        let theme_width = d.theme_tile(li);
+        let mode_swatch_width = (theme_width * 0.31).clamp(28., 44.);
         let policy = self.preferences.read(cx).theme_policy();
         let selected = match policy {
             ThemePolicy::Fixed(Skin::Light) => 52360,
@@ -65,8 +66,7 @@ impl Browser {
             } else { None };
             let target = skin.map_or(ThemePolicy::System, ThemePolicy::Fixed);
             let label_width = self.settings_text_width(label, d.field, FontWeight::SEMIBOLD, window, cx);
-            let theme_width = (mode_swatch_width + label_width + d.card_gap * 3. + 2.).min(li);
-            let show_swatch = theme_width >= mode_swatch_width + label_width + d.card_gap * 2. + 2.;
+            let show_swatch = theme_width >= mode_swatch_width + label_width + d.card_gap * 1.5 + 2.;
             let swatch = show_swatch.then(|| scene::palette(&preview, dark.as_ref(), mode_swatch_width, d));
             let body = self.appearance_option(
                 theme_width, policy == target, true, label, swatch, cx,
@@ -133,11 +133,13 @@ impl Browser {
         }
         let scale_control = self.settings_keyboard_choices((58760..58764).collect(), scale_choices, cx)
             .into_any_element();
+        let scale_anchor = super::settings_search::APPLICATION_SCALE;
         let application_scale = self.settings_inline_row_sized(
             fm_settings::localization::tr("ui.scale.title"),
             fm_settings::localization::tr("缩放快捷键 · Ctrl+Alt+0 重置"),
             li, scale_width, scale_control, cx,
-        );
+        ).id(scale_anchor);
+        let application_scale = self.settings_search_reveal(scale_anchor, application_scale, cx);
         let font_fields = self.settings_font_fields(li, frame, cx);
         let icons = self.appearance_icon_samples(li, window, cx);
         let accent = div().w_full().min_w_0().flex().flex_row().flex_wrap().items_center()
@@ -160,6 +162,8 @@ impl Browser {
         let motion = self.settings_toggle(52363, fm_settings::localization::tr("减少动态效果"), p.reduce_motion,
             |s, cx| { s.preferences.update(cx, |state, cx| state.change(|p| p.reduce_motion = !p.reduce_motion, cx)); }, cx);
         let animations = self.settings_inline_row_sized(fm_settings::localization::tr("减少动态效果"), "", li, d.toggle_width, motion, cx);
+        let animations = self.settings_search_reveal(super::settings_search::REDUCE_MOTION,
+            animations.id(super::settings_search::REDUCE_MOTION), cx);
         let reset = self.settings_button(53845, fm_settings::localization::tr("恢复字体与效果默认值"), true, |s, cx| {
             let defaults = fm_settings::Preferences::default();
             s.close_font_picker(cx);
@@ -174,16 +178,15 @@ impl Browser {
         let interface = div().w_full().min_w_0().flex().flex_col().gap(px(gap / 2.))
             .child(application_scale)
             .child(self.settings_divider(cx))
-            .child(font_fields)
-            .child(self.settings_divider(cx))
             .child(icons)
             .child(self.settings_divider(cx))
             .child(animations);
         let dismiss = state.clone();
-        self.settings_stack(cx).id("settings-appearance-body")
-            .child(self.settings_card("settings-appearance", fm_settings::localization::tr("主题"), width, settings, cx))
-            .child(self.settings_card("settings-interface", fm_settings::localization::tr("界面"), width, interface, cx))
-            .child(self.settings_card("settings-material", fm_settings::localization::tr("窗口材质"), width, opacity, cx))
+        self.settings_sections(cx).id("settings-appearance-body")
+            .child(self.settings_card_with_icon("settings-appearance", tr("主题"), Some(crate::ui_catalog::Glyph::Theme), width, settings, cx))
+            .child(self.settings_card_with_icon("settings-interface", tr("界面"), Some(crate::ui_catalog::Glyph::View), width, interface, cx))
+            .child(self.settings_card("settings-font", tr("字体与字号"), width, font_fields, cx))
+            .child(self.settings_card_with_icon("settings-material", tr("窗口材质"), Some(crate::ui_catalog::Glyph::Settings), width, opacity, cx))
             .child(div().w_full().min_w_0().flex().justify_end().child(reset))
             .on_click(cx.listener(move |_, _, _, cx| dismiss.update(cx, |ui, cx| { ui.dismiss_picker(false); cx.notify(); })))
             .into_any_element()
@@ -205,8 +208,8 @@ impl Browser {
             })
             .text_size(px(d.field)).child(label.to_owned());
         ui_style::choice_group_card(t, ui_style::ChoiceCardState { selected, enabled })
-            .w(px(width.max(0.))).max_w_full().min_w_0().min_h(px(d.control_height)).flex_none()
-            .px(px(d.card_gap / 2.)).rounded(px(m.control_radius)).flex().flex_row().items_center()
+            .w(px(width.max(0.))).max_w_full().min_w_0().min_h(px(d.control_height + d.card_gap)).flex_none()
+            .px(px(d.card_gap * 0.65)).rounded(px(m.control_radius)).flex().flex_row().items_center()
             .gap(px(d.card_gap / 2.)).children(scene).child(title)
     }
 

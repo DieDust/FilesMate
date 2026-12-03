@@ -14,7 +14,7 @@ impl Browser {
             .child(
                 div()
                     .text_size(px(design.heading))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(t.text))
                     .line_height(relative(1.3))
                     .child(title.to_owned()),

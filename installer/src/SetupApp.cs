@@ -956,6 +956,45 @@ namespace FilesMate.Setup
                 expectedInstalledTable="de6ff4a5c8bf13ca7890eb4c72b85f494d8bb5293534d92b70547da8a1040600";
                 hasTrayExit = true;
             }
+            else if(owner.Version=="0.1.0-test-beta.20261202.polish270") {
+                expectedTable="34888e14a55bd07b762154fb5bb66879a55be9bca6ba2ffb4ad5ceb83b0c4000";
+                expectedInstalledTable="ac21cba1ff183eb029aa0f982d0808f2812df2c47efa4dd5f2e4c5d088e53773";
+                additionalTables = new[] {
+                    "162c935e1b638ae0f03a412caa45caabcda1d3d098a4e00d3607a84a3355c4ec",
+                    "d32c3430aa415f26b54913523e8dfb3cbe1e3d67d9d4e5432b3307e48332f516"
+                };
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish272") {
+                expectedTable="45ef42f4985aa35c5c5990670d4d54f4ab8f210f7d208c2b3d520d373b31cb99";
+                expectedInstalledTable="777f787b017ead5c56343848959f2ab174c040c80ef8270ee79a941a88dac6d3";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish273") {
+                expectedTable="aa025623ff87ed0ce64c523d2c99b97b0bade02b449e23e1573215af1e3dd558";
+                expectedInstalledTable="72d03857cea9a51210a52dfb988d1ea1a9f9fd105f57668aaabe9176662310f6";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish274") {
+                expectedTable="feae63c8225c7e40e32092df93815f89d487191baeeaad5e7d61e025dcf5e0c2";
+                expectedInstalledTable="bb479181209b90ac2f5cb2de1affaf14d0f5f8852d58ea7510effde8808f9b14";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish275") {
+                expectedTable="dd8a0939a8feaf47186b5277a297516d35c4923b124c88db622b8ebef993452c";
+                expectedInstalledTable="c0710ef61d305ec8d789771fc65948c1ca677d06b8df3b99d993e1e5de08903f";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish276") {
+                expectedTable="71323bcdb518e2932371db5b8a10a282952af2efd0b72ea1cfb4db80d9739341";
+                expectedInstalledTable="27ba0ca668ba97df579df7f7ffd5868e04699e004d2ef345db5fb11707e518c1";
+                hasTrayExit = true;
+            }
+            else if(owner.Version=="0.1.0-test-beta.20261203.polish277") {
+                expectedTable="02c8183857f333912e36f830e0704610011649e63b1adcd7486abe03ec3c4917";
+                expectedInstalledTable="6de373b70bf59f231318f1a38bd2b9c279ed58780d1f49bdf172c051ea16beef";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

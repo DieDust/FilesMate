@@ -326,6 +326,8 @@ impl Browser {
             view_menu: Default::default(),
             approved_chrome: Default::default(),
             file_context: Default::default(),
+            file_context_layout: Default::default(),
+            recent_actions_hover: None,
             directory_feedback: Default::default(),
             tags: Default::default(),
             profile_compat: Default::default(),

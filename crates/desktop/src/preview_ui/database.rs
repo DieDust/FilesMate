@@ -159,7 +159,24 @@ fn sample(db: &Connection, table: &str) -> rusqlite::Result<Sample> {
 }
 
 impl PreviewWindow {
+    pub(super) fn suspend_database(&self) {
+        if let Some(database) = &self.database { database.cancel.cancel(); }
+    }
+
+    pub(super) fn resume_database(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(database) = &self.database else { return false; };
+        if database.status == "preview.db.loading" && database.sample.is_none() {
+            if let Some(table) = database.active {
+                self.read_table(table, cx);
+            } else {
+                self.open_database(self.file.clone(), cx);
+            }
+        }
+        true
+    }
+
     pub(super) fn open_database(&mut self, file: LocatedFile, cx: &mut Context<Self>) {
+        if self.mode != PaneMode::Preview { return; }
         let cancel = Cancel::default();
         self.loading = false;
         self.loading_hint = false;
@@ -173,6 +190,7 @@ impl PreviewWindow {
             let result = task.await;
             if cancel.is_cancelled() { return; }
             let _ = preview.update(cx, |s, cx| {
+                if s.mode != PaneMode::Preview { return; }
                 let Some(database) = &mut s.database else { return };
                 match result {
                     Ok(tables) => {
@@ -190,6 +208,7 @@ impl PreviewWindow {
     }
 
     pub(super) fn read_table(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.mode != PaneMode::Preview { return; }
         let Some(database) = &mut self.database else { return };
         let Some(table) = database.tables.names.get(index).cloned() else { return };
         database.cancel.cancel();
@@ -208,6 +227,7 @@ impl PreviewWindow {
             let result = task.await;
             if cancel.is_cancelled() { return; }
             let _ = preview.update(cx, |s, cx| {
+                if s.mode != PaneMode::Preview { return; }
                 if let Some(database) = &mut s.database {
                     match result {
                         Ok(data) => database.sample = Some(data),

@@ -29,20 +29,6 @@ pub(super) fn tab_width(label: &str, theme: &ThemeSnapshot, window: &Window) -> 
 }
 
 impl Browser {
-    pub(super) fn scroll_tab_strip(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let scroll = &self.approved_chrome.tab_strip_scroll;
-        let span = (scroll.bounds().size.width * 0.75).max(px(96.));
-        let offset = scroll.offset();
-        let next = (offset.x + if forward { -span } else { span })
-            .clamp(-scroll.max_offset().width, px(0.));
-        if next != offset.x {
-            self.approved_chrome.tab_strip_scroll_epoch =
-                self.approved_chrome.tab_strip_scroll_epoch.wrapping_add(1);
-            scroll.set_offset(point(next, offset.y));
-            cx.notify();
-        }
-    }
-
     pub(super) fn window_control(
         &mut self,
         area: WindowControlArea,
@@ -461,7 +447,7 @@ impl Browser {
         mode: preview_window::PaneMode,
         cx: &mut Context<Self>,
     ) {
-        workspace_host::set_inspector_mode(self,mode);
+        workspace_host::set_inspector_mode(self, mode, cx);
         let tab = &mut self.tabs[self.active];
         if tab.preview_mode == mode {
             return;

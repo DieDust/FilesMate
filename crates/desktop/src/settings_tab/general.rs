@@ -4,6 +4,7 @@ mod scene;
 mod runtime;
 mod home_components;
 use super::appearance::{SettingsActionState, SettingsUi};
+use super::settings_search::{HOME_SWITCHES_REVEAL, STARTUP_OPENING_REVEAL};
 use crate::{Browser, ui_catalog::Glyph, ui_style};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::workspace_policy::{StartupTarget, WorkspaceCommand};
@@ -89,17 +90,20 @@ impl Browser {
                 }, cx)));
         }
         let actions = self.settings_keyboard_choices(vec![53400, 53401, 53402], group.finish(choices), cx);
+        let startup_opening = self.general_row(fm_settings::localization::tr("启动时打开"), "",
+            inner, startup_width, actions.into_any_element(), cx).id(STARTUP_OPENING_REVEAL);
         let mut startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
-            .child(self.general_row(fm_settings::localization::tr("启动时打开"), "",
-                inner, startup_width, actions.into_any_element(), cx));
+            .child(self.settings_search_reveal(STARTUP_OPENING_REVEAL, startup_opening, cx));
         if let Some(StartupTarget::Directory(path)) = &prefs.workspace.startup {
             startup = startup.child(div().w_full().min_w_0().text_size(px(d.description)).text_color(rgb(t.muted))
                 .truncate().child(fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))])));
         }
         // HOME_COMPONENT_CONTROLS_ATTACH_POINT: one adapter, real Home keys and writer.
-        let startup = startup.child(self.general_line(cx))
+        let home = div().id(HOME_SWITCHES_REVEAL).min_w_0().flex().flex_col().gap(px(d.card_gap / 2.))
             .child(self.settings_subtitle(fm_settings::localization::tr("主页"), cx))
-            .child(self.settings_home_switches(inner, &prefs, window, cx))
+            .child(self.settings_home_switches(inner, &prefs, window, cx));
+        let startup = startup.child(self.general_line(cx))
+            .child(self.settings_search_reveal(HOME_SWITCHES_REVEAL, home, cx))
             .child(self.general_line(cx))
             .child(self.settings_default_pin_switches(inner, &prefs, &page, window, cx));
         let (background,tray_action) = self.general_runtime_controls(inner,inner,page.clone(),window,cx);
@@ -157,11 +161,11 @@ impl Browser {
             .child(self.render_system_toggles(inner,cx))
             .child(self.settings_content_row(tr("硬件渲染"),&rendering,inner,d.toggle_width,hardware,cx));
         let dismiss_page = page.clone();
-        self.settings_stack(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
+        self.settings_sections(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                 |bounds, _, _| general_layout_trace("body", bounds)))
             .id("settings-general-body")
             .child(self.general_card("settings-startup", fm_settings::localization::tr("启动与主页"), Glyph::Open, width, startup, cx))
-            .child(self.settings_stack(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
+            .child(self.settings_sections(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(
                     |bounds, _, _| general_layout_trace("middle-cards", bounds)))
                 .child(self.general_card("settings-window", fm_settings::localization::tr("窗口与标签页"), Glyph::View, width, window_controls, cx))
                 .child(self.general_card("settings-tray", fm_settings::localization::tr("托盘与后台"), Glyph::Pin, width, tray, cx)))

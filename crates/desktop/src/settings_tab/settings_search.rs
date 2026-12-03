@@ -1,0 +1,435 @@
+//! Settings-local search with typed destinations and an anchored results list.
+use super::{appearance::{SettingsActionState, SettingsUi}, category::Category};
+use crate::{Browser, semantic, ui_catalog::Glyph, ui_style};
+use fm_platform_windows::accessibility::Role;
+use fm_settings::localization::tr;
+use gpui::{prelude::*, *};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Destination {
+    category: Category,
+    card: Option<&'static str>,
+    control: Option<u64>,
+}
+
+#[derive(Clone)]
+struct Reveal {
+    destination: Destination,
+    focus: FocusHandle,
+    phase: RevealPhase,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RevealPhase {
+    Position,
+    Focus,
+    Active,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    selection: Option<(String, usize)>,
+    dismissed: Option<String>,
+    reveal: Option<Reveal>,
+    scroll: ScrollHandle,
+}
+
+impl State {
+    pub(crate) fn cancel_reveal(&mut self) {
+        self.reveal = None;
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    id: u64,
+    title: String,
+    words: &'static str,
+    destination: Destination,
+}
+
+pub(super) const STARTUP_OPENING_REVEAL: &str = "settings-startup-opening";
+pub(super) const HOME_SWITCHES_REVEAL: &str = "settings-home-switches";
+pub(crate) const PAGE_HEADING: &str = "settings-page-title";
+pub(super) const SEARCH_SCOPE: &str = "settings-search-scope";
+pub(super) const BODY_SNIPPETS: &str = "settings-body-snippets";
+pub(super) const REDUCE_MOTION: &str = "settings-reduce-motion";
+pub(super) const APPLICATION_SCALE: &str = "settings-application-scale";
+pub(super) const ALPHABET: &str = "settings-alphabet";
+pub(super) const RECURSIVE_DEPTH: &str = "settings-recursive-depth";
+
+const SETTINGS: [(&str, &str, Category, &str, Option<u64>); 20] = [
+    ("恢复上次会话", "恢复 启动 标签页 会话 startup restore tabs session", Category::General, STARTUP_OPENING_REVEAL, Some(53401)),
+    ("软件更新", "版本 更新日志 自动更新 自动检查 GitHub updates release notes", Category::General, "settings-software-update", Some(897641)),
+    ("主题与皮肤", "浅色 深色 森林 theme dark light skin", Category::Appearance, "settings-appearance", None),
+    ("字体与字号", "字体 字号 文字 名称 详情 font size", Category::Appearance, "settings-font", None),
+    ("减少动态效果", "动效 动画 减少动态 motion animation reduce", Category::Appearance, REDUCE_MOTION, Some(52363)),
+    ("窗口材质", "背景 透明度 opacity material", Category::Appearance, "settings-material", None),
+    ("排序", "升序 降序 名称 大小 修改 类型 sort order", Category::Files, "settings-file-order", None),
+    ("配置备份", "备份 保存 backup config save", Category::Files, "settings-config-backup", None),
+    ("搜索默认范围", "搜索 默认 范围 当前 子树 全局 search scope", Category::SearchIndex, SEARCH_SCOPE, None),
+    ("正文命中行数", "正文 内容 索引 摘要 文本 snippets content body", Category::SearchIndex, BODY_SNIPPETS, Some(56871)),
+    ("递归默认层数", "深度 层数 展开 recursive depth", Category::ViewPreview, RECURSIVE_DEPTH, Some(533)),
+    ("字母定位", "字母索引 字母表 拼音 首字母 关闭字母定位 alphabet letter index", Category::ViewPreview, ALPHABET, Some(717_119)),
+    ("alphabet.hide_in_split", "字母定位 字母索引 字母表 分窗 分栏 alphabet split panes", Category::ViewPreview, super::view_page::ALPHABET_SPLIT, Some(717_124)),
+    ("快速预览", "空格 space preview quicklook", Category::ViewPreview, "settings-quick-preview", Some(53989)),
+    ("详情与搜索结果列", "列 详情 结果 位置 创建 扩展 属性 路径 columns", Category::ViewPreview, "settings-column-order", None),
+    ("高级标签页", "固定标签页 锁定标签页 非活动标签页 二级标签页 分栏标签页 advanced tabs pin inactive panes", Category::General, "settings-advanced-tabs", Some(53414)),
+    ("启动时打开", "启动 啟動 起動 打开指定文件夹 恢复上次会话 startup launch open at startup", Category::General, STARTUP_OPENING_REVEAL, None),
+    ("启动与主页", "启动 啟動 起動 主页 首页 startup launch home", Category::General, "settings-startup", None),
+    ("指定文件夹", "启动目录 启动文件夹 啟動資料夾 startup directory specific folder", Category::General, STARTUP_OPENING_REVEAL, Some(53402)),
+    ("ui.scale.title", "缩放 应用缩放 显示比例 scale display zoom", Category::Appearance, APPLICATION_SCALE, Some(58760)),
+];
+
+fn results(query: &str) -> Vec<Item> {
+    if query.is_empty() || query.chars().count() > 256 { return Vec::new(); }
+    let pages = Category::NAVIGATION.into_iter().map(|category| Item {
+        id: 61100 + category.index() as u64,
+        title: category.title().into(),
+        words: match category {
+            Category::Bookmarks => "bookmarks favorites 收藏夹 收藏 書籤",
+            Category::Tags => "管理标签 分类 标签颜色 tags labels",
+            Category::History => "操作记录 history",
+            Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
+            _ => "",
+        },
+        destination: Destination { category, card: None, control: None },
+    }).chain(std::iter::once(Item {
+        id: 61119,
+        title: Category::FilterSort.title().into(),
+        words: "筛选与排序 过滤 类别 扩展名 filter category extension sort",
+        destination: Destination { category: Category::FilterSort, card: None, control: None },
+    }));
+    let settings = SETTINGS.into_iter().enumerate().map(|(i, (title, words, category, card, control))| Item {
+        id: 61120 + i as u64,
+        title: tr(title).into(),
+        words,
+        destination: Destination { category, card: Some(card), control },
+    });
+    let home = fm_settings::workspace_policy::home::Component::ALL.into_iter().enumerate().map(|(i, component)| Item {
+        id: 61140 + i as u64,
+        title: format!("{} / {}", tr("主页"), tr(component.label())),
+        words: match component {
+            fm_settings::workspace_policy::home::Component::Bookmarks =>
+                "首页 主页 显示 书签 書籤 home component bookmarks favourites favorites",
+            _ => "首页 主页 显示 home component",
+        },
+        destination: Destination {
+            category: Category::General, card: Some(HOME_SWITCHES_REVEAL),
+            control: Some((1u64 << 43) + 62700 + i as u64),
+        },
+    });
+    let mut found: Vec<_> = pages.chain(settings).chain(home).filter_map(|item| {
+        let title = item.title.to_lowercase();
+        let words = item.words.to_lowercase();
+        if !query.split_whitespace().all(|word| title.contains(word) || words.contains(word)) {
+            return None;
+        }
+        let rank = if title == query { 0 } else if title.starts_with(query) { 1 }
+            else if title.contains(query) { 2 } else { 3 };
+        Some((rank, item))
+    }).collect();
+    found.sort_by_key(|(rank, item)| (*rank, item.id));
+    found.into_iter().map(|(_, item)| item).collect()
+}
+
+impl Browser {
+    pub(crate) fn focus_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_font_picker(cx);
+        if let Some(page) = self.active_settings_presentation() {
+            page.update(cx, |ui, _| ui.settings_search.dismissed = None);
+        }
+        window.focus(&self.settings_query.read(cx).focus);
+        cx.notify();
+    }
+
+    fn clear_settings_search(&mut self, cx: &mut Context<Self>) {
+        self.settings_query.update(cx, |input, cx| {
+            input.buffer = Default::default();
+            cx.notify();
+        });
+        if let Some(page) = self.active_settings_presentation() {
+            page.update(cx, |ui, _| {
+                ui.settings_search.dismissed = None;
+                ui.settings_search.selection = None;
+                ui.settings_search.scroll = ScrollHandle::new();
+            });
+        }
+    }
+
+    fn open_settings_result(&mut self, destination: Destination, query: &str, cx: &mut Context<Self>) {
+        let input = self.settings_query.read(cx);
+        if input.buffer.marked.is_some() || input.buffer.text.trim().to_lowercase() != query { return; }
+        self.jump_to_settings(destination, cx);
+    }
+
+    pub(crate) fn settings_jump(&mut self, category: usize, cx: &mut Context<Self>) {
+        self.jump_to_settings(Destination { category: Category::from_index(category), card: None, control: None }, cx);
+    }
+
+    fn jump_to_settings(&mut self, destination: Destination, cx: &mut Context<Self>) {
+        self.close_settings_skin_editors(cx);
+        self.clear_settings_search(cx);
+        let destination = Destination { category: destination.category.destination(), ..destination };
+        let category = destination.category.index();
+        self.set_settings_category(category, cx);
+        if destination.card.is_none() {
+            self.settings_scroll(category, cx).set_offset(point(px(0.), px(0.)));
+        }
+        if let Some(page) = self.active_settings_presentation() {
+            let focus = cx.focus_handle().tab_stop(false);
+            page.update(cx, |ui, cx| {
+                ui.dismiss_picker(false);
+                ui.pending_reveal = None;
+                ui.settings_search.reveal = Some(Reveal { destination, focus, phase: RevealPhase::Position });
+                ui.input = super::appearance::SettingsInput::Keyboard;
+                cx.notify();
+            });
+        }
+        self.restore_list_focus = false;
+        crate::record(serde_json::json!({"event":"settings_search_jump","category":category,"card":destination.card}));
+        cx.notify();
+    }
+
+    pub(crate) fn settings_search_reveal(&self, card: &'static str, panel: Stateful<Div>, cx: &App) -> Stateful<Div> {
+        let Some(page) = self.active_settings_presentation() else { return panel; };
+        let Some(reveal) = page.read(cx).settings_search.reveal.as_ref().filter(|reveal|
+            reveal.destination.card.unwrap_or(PAGE_HEADING) == card
+                && self.settings_category(cx) == reveal.destination.category.index()).cloned()
+        else { return panel; };
+        let target = reveal.destination;
+        let scroll = self.settings_scroll(target.category.index(), cx);
+        let frame = self.accessibility_frame.clone();
+        let focus = reveal.focus.clone();
+        let outline = focus.clone();
+        let theme = self.theme.read(cx);
+        let accent = theme.focus;
+        let radius = ui_style::CornerRadii::new(theme).row;
+        panel.track_focus(&focus).tab_stop(false).relative().child(canvas(move |bounds, window, cx| {
+            if reveal.phase == RevealPhase::Active { return; }
+            let old = scroll.offset();
+            let viewport = scroll.bounds();
+            let offset = super::layout::search_reveal_offset(
+                f32::from(old.y), f32::from(scroll.max_offset().height),
+                f32::from(viewport.top()), f32::from(viewport.bottom()),
+                f32::from(bounds.top()), f32::from(bounds.bottom()));
+            let page = page.clone();
+            let scroll = scroll.clone();
+            let frame = frame.clone();
+            let group_focus = reveal.focus.clone();
+            let phase = reveal.phase;
+            window.defer(cx, move |window, cx| {
+                // Offscreen controls publish their focus handles after the
+                // scrolled frame. Keep the target pending until that frame.
+                let reposition = phase == RevealPhase::Position && target.card.is_some()
+                    && scroll.offset() == old && (old.y - px(offset)).abs() > px(0.5);
+                let active = page.update(cx, |ui, cx| {
+                    if ui.page_category != Some(target.category.index()) { return false; }
+                    let Some(reveal) = ui.settings_search.reveal.as_mut()
+                        .filter(|active| active.phase == phase && active.focus == group_focus)
+                    else { return false; };
+                    reveal.phase = if reposition { RevealPhase::Focus } else { RevealPhase::Active };
+                    cx.notify();
+                    true
+                });
+                if !active { return; }
+                if reposition {
+                    scroll.set_offset(point(old.x, px(offset)));
+                    return;
+                }
+                let control_focus = target.control.and_then(|id| {
+                    let frame = frame.as_ref()?.borrow();
+                    let id = fm_platform_windows::accessibility::NodeId(id);
+                    frame.routes.contains_key(&id).then(|| frame.focus_handles.get(&id).cloned()).flatten()
+                });
+                let focused_control = control_focus.is_some();
+                window.focus(&control_focus.unwrap_or(group_focus));
+                crate::record(serde_json::json!({"event":"settings_search_focus","category":target.category.index(),
+                    "anchor":card,"control":target.control.filter(|_| focused_control),"scroll_y":f32::from(scroll.offset().y)}));
+            });
+        }, move |bounds, (), window, cx| {
+            if outline.contains_focused(window, cx) {
+                let bounds = Bounds::from_corners(
+                    point(bounds.left() - px(5.), bounds.top()),
+                    point(bounds.right() + px(5.), bounds.bottom()),
+                );
+                window.paint_quad(quad(bounds, px(radius), rgba((accent << 8) | 0x0b),
+                    px(1.), rgb(accent), BorderStyle::Solid));
+            }
+        }).absolute().top_0().left_0().size_full())
+    }
+
+    pub(crate) fn render_settings_search(&self, width: f32, page: Entity<SettingsUi>, frame: &semantic::Frame,
+        window: &Window, cx: &mut Context<Self>) -> AnyElement
+    {
+        let theme = self.theme.read(cx).clone();
+        let layout = self.settings_design(cx);
+        let input = self.settings_query.read(cx);
+        let query = input.buffer.text.trim().to_lowercase();
+        let composing = input.buffer.marked.is_some();
+        let focus = input.focus.clone();
+        let focused = focus.is_focused(window);
+        let active = &page.read(cx).settings_search;
+        let scroll = active.scroll.clone();
+        let open = !composing && !query.is_empty() && active.dismissed.as_deref() != Some(query.as_str());
+        let hits = if open { results(&query) } else { Vec::new() };
+        let selected = active.selection.as_ref().filter(|(q, _)| *q == query).map_or(0, |(_, i)| *i)
+            .min(hits.len().saturating_sub(1));
+        let height = layout.control_height + 2.;
+        let field = semantic::element(self.settings_query.clone(), 920, 1, Role::TextInput, tr("搜索设置"),
+            Some(semantic::Route::InputEntity(self.settings_query.clone())), Some(focus.clone()), frame)
+            .value(input.buffer.text.clone()).focus_outline(false);
+        let pointer = focus.clone();
+        let reveal = page.clone();
+        let mut bar = div().id("settings-search-field").w_full().min_w_0().h(px(height))
+            .rounded(px(ui_style::CornerRadii::new(&theme).control))
+            .border_1().border_color(rgb(if focused { theme.focus } else { theme.border }))
+            .bg(ui_style::surface(&theme, theme.panel)).flex().items_center().gap(px(6.)).px(px(8.))
+            .child(ui_style::glyph(Glyph::Search, ui_style::Typography::ICON, theme.muted))
+            .child(div().min_w_0().flex_1().child(field))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !pointer.is_focused(window) { window.focus(&pointer); }
+                reveal.update(cx, |ui, cx| { ui.settings_search.dismissed = None; cx.notify(); });
+            });
+        if !query.is_empty() {
+            bar = bar.child(self.settings_visual_action(61160, tr("清除搜索"), Role::Button,
+                SettingsActionState::Checked(false), !composing,
+                div().size(px(20.)).flex().items_center().justify_center()
+                    .child(ui_style::glyph(Glyph::Close, 12., theme.muted)),
+                |host, cx| host.clear_settings_search(cx), cx));
+        }
+
+        let panel_padding = 5.;
+        let row_padding = 8.;
+        let arrow_size = 12.;
+        let arrow_gap = 8.;
+        let row_width = (width - 2. * (panel_padding + 1.)).max(0.);
+        let row_content = (row_width - 2. * row_padding).max(0.);
+        let show_arrow = row_content >= arrow_size + arrow_gap + 4. * layout.field;
+        let text_width = if show_arrow { row_content - arrow_size - arrow_gap } else { row_content };
+        let mut matches = div().id("settings-search-results").w(px(width)).min_w_0()
+            .max_h(px(278.)).overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(2.)).p(px(panel_padding))
+            .rounded(px(ui_style::CornerRadii::new(&theme).surface)).border_1().border_color(rgb(theme.border))
+            .bg(ui_style::floating_material(&theme)).shadow_md().occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        if hits.is_empty() {
+            matches = matches.child(div().px(px(8.)).py(px(6.)).text_size(px(layout.description)).text_color(rgb(theme.muted))
+                .child(if query.chars().count() > 256 { tr("设置关键词最多256字") } else { tr("没有匹配的设置") }));
+        }
+        for (index, item) in hits.iter().enumerate() {
+            let item_query = query.clone();
+            let destination = item.destination;
+            let category = destination.category.navigation_destination().title();
+            // Wrapped text needs a definite width before GPUI measures the scroll contents.
+            let text = div().w(px(text_width)).min_w_0().flex_none().flex().flex_col()
+                .whitespace_normal().overflow_hidden().line_height(relative(1.25)).gap(px(1.))
+                .child(div().w(px(text_width)).min_w_0().text_size(px(layout.field))
+                    .text_color(rgb(theme.text)).child(item.title.clone()))
+                .child(div().w(px(text_width)).min_w_0().text_size(px(layout.description))
+                    .text_color(rgb(theme.muted)).child(category));
+            let row = div().w(px(row_width)).min_w_0().min_h(px(layout.control_height))
+                .px(px(row_padding)).py(px(4.)).rounded(px(ui_style::CornerRadii::new(&theme).row))
+                .when(index == selected, |d| d.bg(ui_style::surface(&theme, theme.selected)))
+                .flex().items_center().gap(px(arrow_gap)).child(text)
+                .when(show_arrow, |row| row.child(div().w(px(arrow_size)).flex_none()
+                    .child(ui_style::glyph(Glyph::ChevronRight, arrow_size, theme.muted))));
+            let action = self.settings_visual_action(item.id, &item.title, Role::Button,
+                SettingsActionState::Checked(false), true, row,
+                move |host, cx| host.open_settings_result(destination, &item_query, cx), cx);
+            let tooltip_theme = theme.clone();
+            let tooltip = (text_width < 6. * layout.field).then(|| format!("{}\n{category}", item.title));
+            matches = matches.child(div().id(("settings-search-result", item.id))
+                .w(px(row_width)).flex_none().child(action)
+                .when_some(tooltip, |row, text| row.tooltip(move |_, cx| {
+                    cx.new(|_| ui_style::Hint { text: text.clone(), theme: tooltip_theme.clone() }).into()
+                })));
+        }
+
+        let targets = hits.into_iter().map(|item| item.destination).collect::<Vec<_>>();
+        let key_page = page.clone();
+        let outside = page.clone();
+        let hide_query = query.clone();
+        let search = div().id("settings-search").relative().w(px(width)).min_w_0().child(bar)
+            .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                if !focus.is_focused(window) || composing || event.keystroke.modifiers.modified() || !open { return; }
+                match event.keystroke.key.as_str() {
+                    "up" | "down" if !targets.is_empty() => {
+                        let next = if event.keystroke.key == "down" { (selected + 1).min(targets.len() - 1) }
+                            else { selected.saturating_sub(1) };
+                        key_page.update(cx, |ui, cx| { ui.settings_search.selection = Some((query.clone(), next)); cx.notify(); });
+                        scroll.scroll_to_item(next);
+                    }
+                    "enter" if !event.is_held => {
+                        if let Some(&target) = targets.get(selected) { host.open_settings_result(target, &query, cx); }
+                    }
+                    "escape" => {
+                        key_page.update(cx, |ui, cx| { ui.settings_search.dismissed = Some(query.clone()); cx.notify(); });
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }));
+        if !open { return search.into_any_element(); }
+        let anchor = std::rc::Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let input_bounds = anchor.clone();
+        let matches = matches.on_mouse_down_out(move |event: &MouseDownEvent, _, cx| {
+            if !anchor.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                outside.update(cx, |ui, cx| {
+                    ui.settings_search.dismissed = Some(hide_query.clone());
+                    cx.notify();
+                });
+            }
+        });
+        search.child(canvas(move |bounds, _, _| input_bounds.set(Some(bounds)), |_, _, _, _| {})
+            .absolute().top_0().left_0().size_full())
+            .child(div().absolute().top_0().left_0().child(deferred(anchored()
+                .snap_to_window_with_margin(px(8.)).anchor(Corner::TopLeft)
+                .offset(point(px(0.), px(height + 5.))).child(matches)).with_priority(94)))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn bookmark_management_ranks_ahead_of_the_home_visibility_switch() {
+        let hits = results("bookmarks");
+        assert_eq!(hits.first().unwrap().destination.category, Category::Bookmarks);
+        assert!(hits.first().unwrap().destination.card.is_none());
+        let home = hits.iter().find(|item| item.destination.category == Category::General).unwrap();
+        assert_eq!(home.destination.card, Some(HOME_SWITCHES_REVEAL));
+    }
+
+    #[test]
+    fn control_hits_keep_the_page_and_real_card_destination() {
+        let hits = results("animation");
+        assert_eq!(hits[0].destination, Destination {
+            category: Category::Appearance, card: Some(REDUCE_MOTION), control: Some(52363),
+        });
+        assert!(results("paperclipintherain").is_empty());
+    }
+
+    #[test]
+    fn startup_search_lists_the_visible_group_and_actual_control() {
+        let general = results("启动").into_iter()
+            .filter(|item| item.destination.category == Category::General)
+            .map(|item| item.destination.card)
+            .collect::<Vec<_>>();
+        assert!(general.contains(&Some("settings-startup")));
+        assert!(general.contains(&Some(STARTUP_OPENING_REVEAL)));
+        let open = results("open at startup");
+        assert_eq!(open[0].destination.card, Some(STARTUP_OPENING_REVEAL));
+    }
+
+    #[test]
+    fn advanced_tabs_search_reveals_the_exact_toggle() {
+        for query in ["pin tabs", "二级标签页"] {
+            assert_eq!(results(query)[0].destination, Destination {
+                category: Category::General, card: Some("settings-advanced-tabs"), control: Some(53414),
+            });
+        }
+    }
+}

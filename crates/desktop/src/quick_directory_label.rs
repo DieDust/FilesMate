@@ -54,12 +54,13 @@ pub(crate) fn middle<F: FnMut(&str) -> bool>(prefix: &str, value: &str, mut fits
 /// Restore as many nearest parent components as the actually measured glyph width permits.
 pub(super) fn shortened<F: FnMut(&str) -> bool>(path: &str, mut fits: F) -> String {
     let end = root_end(path);
-    if end == 0 || end == path.len() {
+    if end == 0 {
         return middle("", path, fits);
     }
     let (root, rest) = path.split_at(end);
+    if rest.is_empty() { return root.to_owned(); }
     let parts: Vec<_> = rest.trim_end_matches('\\').split('\\').filter(|s| !s.is_empty()).collect();
-    let Some(&leaf) = parts.last() else { return middle("", path, fits); };
+    let Some(&leaf) = parts.last() else { return root.to_owned(); };
     if parts.len() > 1 {
         let make = |n: usize| format!("{root}…\\{}", parts[parts.len()-n..].join("\\"));
         if fits(&make(1)) {
@@ -73,7 +74,7 @@ pub(super) fn shortened<F: FnMut(&str) -> bool>(path: &str, mut fits: F) -> Stri
     }
     let clipped = middle(root, leaf, &mut fits);
     if !clipped.is_empty() { return clipped; }
-    middle("", path, fits)
+    root.to_owned()
 }
 
 #[cfg(test)]
@@ -96,6 +97,8 @@ mod tests {
         assert_eq!(at(r"\\?\D:\工程\第七版\附件", 7), r"D:\…\附件");
         assert_eq!(at(r"\\?\UNC\资料机\团队\风格稿\留档\图片", 14), r"\\资料机\团队\…\图片");
         assert_eq!(at(r"E:\", 20), r"E:\");
+        assert_eq!(at(r"C:\Users\Name\AppData\Discord", 4), r"C:\…");
+        assert_eq!(at(r"C:\Users\Name\AppData\Discord", 3), r"C:\");
         assert_eq!(at(r"\\资料机\团队", 20), r"\\资料机\团队");
         assert_eq!(display(r"\\?\Volume{a}\"), r"\\?\Volume{a}\");
         assert_eq!(at(r"D:\甲乙丙丁戊己庚辛壬癸", 7), r"D:\甲…壬癸");

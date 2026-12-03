@@ -5,7 +5,7 @@ use crate::*;
 use fm_settings::bookmarks::Surface;
 use crate::navigation_drop::{ReferenceDropPreview,reference_incoming_preview,reference_target_open};
 
-const BOOKMARK_SLOT_WIDTH: f32 = 7.;
+pub(crate) const BOOKMARK_SLOT_WIDTH: f32 = 7.;
 
 impl Browser {
     pub(crate) fn reference_drop_slot(&self, surface: Surface, before: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
@@ -113,7 +113,7 @@ impl Browser {
             .drag_over::<navigation::PinDrag>(move|s,d,_,cx|preview_style(s,pin(d,cx),accent,muted))
             .drag_over::<FileDrag>(move|s,d,_,cx|preview_style(s,file(d,cx),accent,muted))
             .drag_over::<ExternalPaths>(move|s,d,_,cx|preview_style(s,external(d,cx),accent,muted))
-            .on_drag_move::<navigation::PinDrag>(move |event, _, cx| {
+            .on_drag_move::<navigation::PinDrag>(move |event, window, cx| {
                 let drag = event.drag(cx);
                 let local = drag.source == source_window && drag.surface == surface;
                 let admitted = local && event.bounds.contains(&event.event.position)
@@ -125,7 +125,7 @@ impl Browser {
                 if horizontal && !order.contains(&drag.id) { order.push(drag.id); }
                 let pitch = if horizontal {
                     moving_state.borrow().reference_extent(code, drag.id)
-                        .unwrap_or_else(|| chrome_ui::bookmark_chip_width(&drag.label))
+                        .unwrap_or_else(|| chrome_ui::bookmark_chip_width(&drag.label, &motion_theme, window))
                         + BOOKMARK_SLOT_WIDTH + 2. * chrome_ui::ChromeRoles::BOOKMARK_GAP
                 } else { crate::navigation_drop::pin_row_pitch(&motion_theme) };
                 let changed = moving_state.borrow_mut().hover_order(zone, drag.id, &order,

@@ -70,8 +70,6 @@ pub fn node(id: &str) -> u64 {
         "sleep-tab" => 931,
         "transfer-tab" => 932,
         "new-tab" => 900,
-        "tab-scroll-back" => 67798,
-        "tab-scroll-forward" => 67799,
         "filter-menu" => 68714,
         "folder-size-menu" => 68711,
         "new-file-window" => 933,

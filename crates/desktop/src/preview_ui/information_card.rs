@@ -35,6 +35,36 @@ fn rows(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText)-
     rows.push((tr("位置"),file.path.display().to_string()));
     rows
 }
+pub(crate) fn launcher(file: &LocatedFile, information: Option<&FileInformation>, preview: &UiText,
+    video: Option<(Option<&MediaStatus>, bool)>, theme: &ThemeSnapshot) -> Div {
+    let tr = fm_settings::localization::tr;
+    let mut fields = rows(file, information, preview);
+    let (_, full_path) = fields.pop().expect("location");
+    if let Some((Some(video), _)) = video {
+        fields.insert(1, (tr("preview.info.video.resolution"), format!("{} × {}", video.width, video.height)));
+        if video.duration_ms > 0 {
+            fields.insert(2, (tr("preview.info.video.duration"), crate::media_controls::clock(video.duration_ms)));
+        }
+    }
+    let gap = theme.gap;
+    let font = theme.details_font_size;
+    let location = file.path.parent().unwrap_or(&file.path).display().to_string();
+    let tip_theme = theme.clone();
+    div().w_full().min_w_0().flex().flex_col().gap(px(gap * 0.65))
+        .font(crate::ui_style::font(theme)).text_size(px(font)).text_color(rgb(theme.text))
+        .child(div().id("quick-information-location").min_w_0().w_full().flex().flex_col()
+            .gap(px(3.)).pb(px(gap * 0.55)).border_b_1().border_color(rgb(theme.border))
+            .tooltip(move |_,cx| cx.new(|_| crate::ui_style::Hint { text: full_path.clone(), theme: tip_theme.clone() }).into())
+            .child(div().text_color(rgb(theme.muted)).child(tr("位置")))
+            .child(crate::ui_elided_label::label(location, font, crate::ui_elided_label::Elide::Directory)))
+        .child(div().w_full().min_w_0().flex().flex_col().children(fields.into_iter().map(|(label, value)| {
+            div().w_full().min_w_0().flex().items_start().gap(px(gap * 0.65)).py(px(3.))
+                .child(div().w(px((font * 6.3).clamp(60., 100.))).max_w(relative(0.42))
+                    .flex_none().text_color(rgb(theme.muted)).child(label))
+                .child(div().min_w_0().flex_1().whitespace_normal().font_weight(FontWeight::MEDIUM).child(value))
+        })))
+}
+
 pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,preview:&UiText,
     video: Option<(Option<&MediaStatus>, bool)>, theme:&ThemeSnapshot)->Div {
     let palette = colors::surface(theme, theme.raised);

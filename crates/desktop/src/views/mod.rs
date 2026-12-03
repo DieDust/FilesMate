@@ -25,6 +25,7 @@ pub mod menu;
 pub mod menu_layout;
 pub mod navigation;
 mod body_results;
+pub(crate) mod body_selection;
 pub mod ui_layout;
 use crate::{
     Browser, CommandOrigin, FileDrag, columns, semantic, ui_catalog::Glyph, ui_style,
@@ -335,10 +336,11 @@ impl Browser {
             return div().h(px(0.)).flex_shrink_0().into_any_element();
         }
         let active = &self.tabs[self.active];
-        let result_table = active.kind == crate::TabKind::Search;
+        let body_projection = self.body_results(cx).is_some();
+        let result_table = active.kind == crate::TabKind::Search || body_projection;
         self.render_details_header(&self.view_columns(cx),
-            search.filter(|_| active.options.query.is_some()), result_table,
-            active.options.query.is_none(), true, frame, cx)
+            search.filter(|_| !body_projection && active.options.query.is_some()), result_table,
+            !body_projection && active.options.query.is_none(), true, frame, cx)
     }
 
     pub(crate) fn render_tag_result_header(&self, layout: &columns::Layout,
@@ -966,13 +968,20 @@ impl Browser {
         let editing_name=self.inline_rename_matches(&e);
         let item_hit = crate::item_interaction::NameHit::default();
         let control_hit = crate::item_interaction::NameHit::default();
+        let search_icon: crate::item_interaction::NameHit = if self.tabs[self.active].kind == crate::TabKind::Search {
+            Default::default()
+        } else {
+            item_hit.clone()
+        };
         let item_regions=presentation::item_regions(g,layout,&t,&self.view_details_metrics(&t,cx),row.depth);
-        let press_name = name_hit.clone(); let press_item = item_hit.clone();
+        let press_name = name_hit.clone(); let press_item = search_icon.clone();
         let press_control = control_hit.clone();
         let context_name = name_hit.clone(); let context_item = item_hit.clone();
         let context_control = control_hit.clone();
         self.register_directory_item_hits(index,expected,name_hit.clone(),item_hit.clone());
-        let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), item_hit.clone(), control_hit, false, None, None, false, cx);
+        // On search rows, a painted name or icon can originate a file drag.
+        // The full body remains a selection hit region, even where it is blank.
+        let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), search_icon, control_hit, false, None, None, false, cx);
         let display_selected = self.directory_marquee_selected(index, selected);
         let icon_view = g.kind == LayoutKind::Icons;
         let inset_left = if icon_view { 2. } else { layout.left };

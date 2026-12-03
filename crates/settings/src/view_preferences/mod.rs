@@ -115,6 +115,8 @@ pub struct ViewPreferences {
     /// Tint alternating rows in the Details presentation.
     pub alternating_rows: bool,
     pub alphabet: AlphabetDisplay,
+    pub alphabet_enabled: bool,
+    pub alphabet_hide_in_split: bool,
     pub auto_name_width: bool,
     pub column_widths: Vec<ColumnWidth>,
     /// Distinguish an intentional legacy-shaped order from an untouched old default.
@@ -135,6 +137,8 @@ impl Default for ViewPreferences {
             grouping: EntryGrouping::FoldersFirst,
             alternating_rows: false,
             alphabet: AlphabetDisplay::Automatic,
+            alphabet_enabled: true,
+            alphabet_hide_in_split: false,
             auto_name_width: true,
             column_widths: Vec::new(),
             column_order_customized: false,
@@ -172,6 +176,10 @@ pub fn default_width(column: Column) -> f32 {
     }
 }
 impl ViewPreferences {
+    pub fn alphabet_allowed(&self, in_split_view: bool) -> bool {
+        self.alphabet_enabled && !(in_split_view && self.alphabet_hide_in_split)
+    }
+
     /// TypeCards is a switchable presentation: closing it restores the last normal layout.
     pub fn set_type_cards(&mut self, enabled: bool) {
         if enabled && self.mode != ViewMode::TypeCards {
@@ -240,6 +248,30 @@ pub fn move_column(columns: &mut [Column], column: Column, forward: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alphabet_settings_keep_legacy_modes_and_split_preferences() {
+        let legacy: ViewPreferences = serde_json::from_str(r#"{"alphabet":"Manual"}"#).unwrap();
+        assert_eq!(legacy.alphabet, AlphabetDisplay::Manual);
+        assert!(legacy.alphabet_allowed(false));
+        assert!(legacy.alphabet_allowed(true));
+
+        let mut saved = ViewPreferences {
+            alphabet: AlphabetDisplay::Always,
+            alphabet_enabled: false,
+            alphabet_hide_in_split: true,
+            ..Default::default()
+        };
+        let serialized = serde_json::to_string(&saved).unwrap();
+        assert_eq!(serde_json::from_str::<ViewPreferences>(&serialized).unwrap(), saved);
+        assert!(!saved.alphabet_allowed(false));
+        assert!(!saved.alphabet_allowed(true));
+
+        saved.alphabet_enabled = true;
+        assert_eq!(saved.alphabet, AlphabetDisplay::Always);
+        assert!(!saved.alphabet_allowed(true));
+        assert!(saved.alphabet_allowed(false));
+    }
+
     #[test]
     fn width_and_zoom_reject_invalid_persisted_values() {
         let mut p = ViewPreferences::default();

@@ -12,8 +12,11 @@ mod quick_filter_ui;
 mod layout;
 mod page;
 pub(crate) mod body_ui;
+pub(crate) mod body_progress;
 mod page_state;
 mod quick_navigation;
+pub(crate) mod quick_interaction;
+mod quick_path_click;
 mod quick_scrollbar;
 mod compact;
 mod launcher_apps;
@@ -28,6 +31,7 @@ mod quick_choice_motion;
 mod shell_shape;
 pub(crate) mod inline_details;
 use crate::input::{Input, Submitted};
+use crate::semantic;
 use crate::ui_catalog::{self, CommandId, CommandState};
 use crate::ui_style;
 use fm_contracts::ThemeSnapshot;
@@ -41,6 +45,8 @@ use fm_query::{
 };
 use fm_settings::{SearchScope, search_preferences::SearchPreferences};
 use gpui::{prelude::*, *};
+#[cfg(test)]
+use ::core::prelude::v1::test;
 pub use layout::{Flyout, Surface};
 pub(crate) const QUICK_FILE_LIMIT: usize = 50;
 use layout::{Metrics, QueryGate, format_selected};
@@ -65,6 +71,7 @@ pub enum SearchEvent {
 /// File actions are captured by the host. This component never resolves paths or performs writes.
 pub type QuickClick = Rc<dyn Fn(&ClickEvent, bool, f32, &mut crate::Browser, &mut Context<crate::Browser>)>;
 pub type QuickContext = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut crate::Browser, &mut Context<crate::Browser>)>;
+pub type QuickFolder = Rc<dyn Fn(usize, &mut crate::Browser, &mut Context<crate::Browser>)>;
 pub(crate) struct InlinePrimary {
     pub primary_id: fm_contracts::RowId,
     pub primary_file: fm_contracts::LocatedFile,
@@ -76,10 +83,24 @@ pub(crate) struct InlinePrimary {
     pub kind: String,
     pub parent: String,
 }
+struct AppLaunch {
+    request: u64,
+    token: launcher_apps::AppToken,
+    cancel: fm_contracts::Cancel,
+}
+
+impl Drop for AppLaunch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 pub struct QuickRow {
     pub(crate) file: fm_contracts::LocatedFile,
     pub(crate) actor_index: usize,
     pub(crate) is_dir: bool,
+    pub(crate) entry: fm_contracts::Entry,
+    pub(crate) select: Option<crate::semantic::Command>,
     pub(crate) excerpt: Option<crate::body_content::Hit>,
     pub title_matches: Vec<std::ops::Range<usize>>,
     pub context: Option<QuickContext>,
@@ -87,7 +108,7 @@ pub struct QuickRow {
     pub title: String,
     pub location: String,
     /// Only a host-validated, currently accepted result may expose this action.
-    pub narrow: Option<crate::semantic::Command>,
+    pub narrow: Option<QuickFolder>,
     pub kind: String,
     pub selected: bool,
     pub icon: Option<AnyElement>,
@@ -96,6 +117,8 @@ pub struct QuickRow {
     pub open: Option<crate::semantic::Command>,
     pub reveal: Option<crate::semantic::Command>,
     pub copy_path: Option<crate::semantic::Command>,
+    pub open_with: Option<crate::semantic::Command>,
+    pub properties: Option<crate::semantic::Command>,
 }
 /// Short path label + full tooltip; only the authoritative host supplies it.
 #[derive(Clone)]
@@ -166,7 +189,7 @@ pub struct SearchPanel {
     committed: Option<SavedSearch>,
     matching_defaults: Flags,
     app_worker: launcher_apps::Worker,
-    app_launch_pending: bool,
+    app_launch: Option<AppLaunch>,
     app_epoch: u64,
     app_saved: Option<SavedSearch>,
     app_poll: Option<Task<()>>,
@@ -237,6 +260,7 @@ pub struct SearchPanel {
     quick_filter_scroll: ScrollHandle,
     quick_navigation: quick_navigation::QuickNavigation<(fm_contracts::Ticket, u64)>,
     quick_actor_order: Vec<usize>,
+    quick_interaction: quick_interaction::Interaction,
     focused_control: Option<String>,
     hovered_result: Option<String>,
     quick_page_size: usize,
@@ -306,6 +330,7 @@ impl SearchPanel {
         subscriptions.push(cx.observe(&query, |s, _, cx| s.query_changed(cx)));
         subscriptions.push(cx.subscribe(&query, |panel, _, event: &crate::input::EditMenuChanged, cx| {
             if event.0 {
+                panel.cancel_quick_path();
                 panel.cancel_popup(false, cx);
                 panel.content_menu.open = false;
                 panel.quick_context = None;
@@ -319,7 +344,7 @@ impl SearchPanel {
             committed: None,
             matching_defaults: Flags::default(),
             app_worker: launcher_apps::Worker::default(),
-            app_launch_pending: false,
+            app_launch: None,
             app_epoch: 0,
             app_saved: None,
             app_poll: None,
@@ -389,6 +414,7 @@ impl SearchPanel {
             quick_filter_scroll: ScrollHandle::new(),
             quick_navigation: Default::default(),
             quick_actor_order: Vec::new(),
+            quick_interaction: Default::default(),
             focused_control: None,
             hovered_result: None,
             quick_page_size: 1,
@@ -488,7 +514,7 @@ impl SearchPanel {
         cx: &mut App,
     ) -> crate::semantic::Semantic {
         // Compatibility for the supplied shared adapter: never parse its summary.
-        Self::quick_card(panel, frame, rows, summary, None, None, w, cx)
+        Self::quick_card(panel, frame, rows, summary, None, None, None, w, cx)
     }
     pub(crate) fn render_quick_card_with_status(
         panel: &Entity<Self>,
@@ -496,6 +522,7 @@ impl SearchPanel {
         rows: Vec<QuickRow>,
         status: &crate::host_search::QuickResultStatus,
         error: Option<&str>,
+        inspector: Option<(fm_contracts::LocatedFile, AnyElement)>,
         w: &mut Window,
         cx: &mut App,
     ) -> crate::semantic::Semantic {
@@ -506,6 +533,7 @@ impl SearchPanel {
             &status.label(),
             Some(status),
             error,
+            inspector,
             w,
             cx,
         )
@@ -517,6 +545,7 @@ impl SearchPanel {
         summary: &str,
         status: Option<&crate::host_search::QuickResultStatus>,
         error: Option<&str>,
+        inspector: Option<(fm_contracts::LocatedFile, AnyElement)>,
         w: &mut Window,
         cx: &mut App,
     ) -> crate::semantic::Semantic {
@@ -576,13 +605,15 @@ impl SearchPanel {
                 for (index, app) in apps.rows.iter().enumerate() {
                     let mirror = rows.iter().position(|row| row.open.is_some() && app.mirrors(&row.file));
                     if let Some(position) = mirror {
-                        if apps.open_token(index).is_some() {
-                            app_rows.push((index, Some(rows.remove(position))));
-                        }
+                        if apps.open_token(index).is_none() { continue; }
+                        app_rows.push((index, Some(rows.remove(position))));
                     } else if separate_count < layout::QUICK_APP_SLOTS {
                         app_rows.push((index, None));
                         separate_count += 1;
+                    } else {
+                        continue;
                     }
+                    rows.retain(|row| !app.represents_squirrel_file(&row.file));
                 }
             }
             let presented = rows.len();
@@ -591,7 +622,7 @@ impl SearchPanel {
             let body_notice=(!s.content_projection.notice.is_empty() && show_results
                 && s.content_projection.mode!=fm_settings::search_preferences::GlobalSearchMode::Files)
                 .then(||s.content_projection.notice.clone());
-            let body_notice_height=body_notice.as_ref().map_or(0., |_| (roles.quick_details_size*1.4).ceil()*2.+m.gap);
+            let body_notice_height = body_notice.as_ref().map_or(0., |_| (roles.quick_details_size * 1.4).ceil() + m.gap / 2.);
             let summary_height = s.quick_summary_height(m, cx) + body_notice_height;
             let app_position = app_rows.first().zip(apps.as_ref()).map_or(presented,
                 |(&(index, _), apps)| s.registered_app_position(&apps.rows[index], &rows, &draft, cx));
@@ -621,6 +652,20 @@ impl SearchPanel {
                 }
                 state.map(|state| QuickFeedback::files(state, has_app_matches, error))
             });
+            let file_count = status.filter(|_| accepted).map(|status| {
+                let total = status.total.max(indexed_count);
+                if status.partial { format!("{total}+") } else { total.to_string() }
+            });
+            let combined_count = (show_results
+                && s.content_projection.mode == fm_settings::search_preferences::GlobalSearchMode::Both
+                && (s.content_projection.completed || s.content_projection.body_matches > 0)).then(|| {
+                let body = s.content_projection.body_matches.to_string();
+                match &file_count {
+                    Some(files) => fm_settings::localization::format(
+                        "文件 {} · 正文 {}", &[("0", files.clone()), ("1", body)]),
+                    None => fm_settings::localization::format("正文 {}", &[("0", body)]),
+                }
+            });
             s.quick_result_summary = if let Some(feedback) = &feedback {
                 feedback.title.clone()
             } else if status.is_some() && !show_results {
@@ -628,6 +673,8 @@ impl SearchPanel {
             } else if body_only {
                 body_notice.clone().unwrap_or_else(|| fm_settings::localization::format(
                     "{} 个结果", &[("0", extra_count.to_string())]))
+            } else if let Some(count) = &combined_count {
+                count.clone()
             } else {
                 summary.to_owned()
             };
@@ -657,7 +704,7 @@ impl SearchPanel {
                 && s.history_enabled && !s.history.entries().is_empty();
             let footer_has_content = feedback.is_some() || has_app_matches || footer_history
                 || (accepted && indexed_count > 0)
-                || (body_only && s.content_projection.completed && extra_count > 0);
+                || (extra_count > 0 && (s.content_projection.completed || combined_count.is_some()));
             let show_footer = show_more || (footer_has_content && !typed_path && s.popup.is_none()
                 && height_budget >= style.chrome_height() + header_extras + min_results + style.footer_height());
             let footer_height = if show_footer { style.footer_height() } else { 0. };
@@ -681,6 +728,8 @@ impl SearchPanel {
                 + usize::from(has_app_matches && app_position < compact::VISIBLE_ROWS)
                 + usize::from(extra_count > 0 && presented + app_count < compact::VISIBLE_ROWS);
             let heading_space = visible_headings as f32 * section_height;
+            let interaction_query = (results_visible && !closing && s.popup.is_none()).then_some(draft);
+            let side_open = s.quick_interaction.query == interaction_query && s.quick_side_open(cx);
             let mut extent = compact::Extent::for_content(style, limit, extras, content_height, heading_space);
             let viewport_height=f32::from(w.viewport_size().height);
             let sizing=quick_window::native_sizing(w);
@@ -700,6 +749,10 @@ impl SearchPanel {
                 extent.fit_manual(style, viewport_height, extras);
             } else if pending_files && s.popup.is_none() && viewport_height > extent.window_height {
                 extent.fit_manual(style, viewport_height.min(limit), extras);
+            }
+            if side_open && !sizing {
+                let minimum = style.chrome_height() + extras + s.quick_side_min_height(&t);
+                extent.fit_manual(style, extent.window_height.max(minimum.min(limit)), extras);
             }
             let overlay_height = s.quick_mode_menu_height(&t).max(s.query.read(cx).edit_menu_height(cx));
             if overlay_height > 0. && !sizing && !s.quick_size_frozen {
@@ -762,10 +815,46 @@ impl SearchPanel {
             let reveal = query.and_then(|query| s.quick_navigation.consume(
                 query, status.and_then(|v| v.primary_index), complete, available,
             ));
+            let body_width = m.viewport_width - 2. * style.inset() - 2.;
+            let details_scale = (roles.quick_details_size / 12.).max(1.);
+            let fit = inline_details::split(body_width,
+                extent.result_height.min((viewport_height - style.chrome_height()).max(0.)), details_scale);
+            let chip = s.quick_folder_chip.as_ref().map(|chip|
+                s.quick_chip_width(chip, m, w, cx).unwrap_or(m.control));
+            s.quick_details_slot=inline_details::header_slot(body_width, body_width-2.*style.row_padding(),
+                m.control,chip,m.gap/2.,details_scale);
+            s.quick_details_fit = if ready && query.is_some() && s.popup.is_none()
+                && !s.host_menu_requested && s.quick_context.is_none() && s.quick_details_slot.is_some()
+                { fit } else { None };
+            let details_view = s.quick_details_view.filter(|v|
+                query == Some((v.query.ticket, v.query.generation))
+                    && status.and_then(|x| x.revision) == Some(v.revision));
+            s.quick_details_fit = s.quick_details_fit.filter(|_| details_view.is_some());
+            let details_fit = s.quick_details_fit;
+            let details_control_enabled = details_view.is_some_and(|view|
+                s.quick_details_primary.is_some() || s.quick_details.is_open_for(view.query));
+            if (details_fit.is_none() || !details_control_enabled)
+                && s.controls.get("quick-inline-details").is_some_and(|focus| focus.is_focused(w)) {
+                w.focus(&s.query.read(cx).focus);
+            }
+            let side_width = quick_interaction::pane_width(body_width, m.gap);
+            let list_width = if side_open {
+                body_width - side_width - m.gap
+            } else if let (Some(view), Some(split)) = (details_view, details_fit)
+                && s.quick_details.is_open_for(view.query)
+            {
+                split.list
+            } else {
+                body_width
+            };
+            let list_width = list_width - if extent.scroll_limit > 0. { 12. } else { 0. };
             let mut headings = sections.iter().copied().enumerate().peekable();
             let mut scroll_slots = [None; QUICK_FILE_LIMIT];
             let mut child_slot = 0;
             s.quick_actor_order.clear();
+            let path_result = query.filter(|_| ready).zip(status.and_then(|v| v.revision))
+                .map(|((ticket, query_generation), revision)| ResultIdentity { ticket, query_generation, revision });
+            s.quick_interaction.begin_projection(interaction_query, path_result);
             if !advanced {
                 let mut files = rows.into_iter();
                 let mut app_rows = app_rows.into_iter();
@@ -783,9 +872,9 @@ impl SearchPanel {
                                 let i = row.actor_index;
                                 scroll_slots[i] = Some(child_slot);
                                 s.quick_actor_order.push(i);
-                                s.render_indexed_quick_row(row, m, w, cx)
+                                s.render_indexed_quick_row(row, child_slot, list_width, m, w, cx)
                             } else {
-                                let line = s.render_app_row(apps, app_index, app_slot, style, m, w, cx);
+                                let line = s.render_app_row(apps, app_index, app_slot, child_slot, list_width, style, m, w, cx);
                                 app_slot += 1;
                                 line
                             };
@@ -801,13 +890,13 @@ impl SearchPanel {
                     }
                     scroll_slots[row.actor_index] = Some(child_slot);
                     s.quick_actor_order.push(row.actor_index);
-                    results = results.child(s.render_indexed_quick_row(row, m, w, cx));
+                    results = results.child(s.render_indexed_quick_row(row, child_slot, list_width, m, w, cx));
                     child_slot += 1;
                 }
             }
             if !advanced && extra_count > 0 {
                 results = results.child(quick_section(result_layout::Section::Contents, 5, style, &t, frame))
-                    .children(s.body_rows(m, w, cx));
+                    .children(s.body_rows(child_slot + 1, list_width, m, w, cx));
             }
             if let Some(reveal) = reveal {
                 let index = reveal.index;
@@ -829,19 +918,21 @@ impl SearchPanel {
                     .px(px(style.row_padding())).flex().items_center().child(feedback.render(&t, frame)));
             }
             let footer = show_footer.then(|| {
-                let count = if body_only && s.content_projection.completed && extra_count > 0 {
-                    Some(extra_count.to_string())
-                } else if accepted && indexed_count > 0 {
-                    status.map(|v| if v.partial { format!("{}+", v.total.max(indexed_count)) }
-                        else { v.total.max(indexed_count).to_string() })
-                } else { None };
+                let count = combined_count.or_else(|| {
+                    let count = if body_only && s.content_projection.completed && extra_count > 0 {
+                        Some(extra_count.to_string())
+                    } else {
+                        file_count.filter(|_| indexed_count > 0)
+                    };
+                    count.map(|count| fm_settings::localization::format("{} 个结果", &[("0", count)]))
+                });
                 let mut left = div().min_w_0().flex_1().flex().items_center().gap(px(style.gap));
                 if let Some(feedback) = &feedback {
                     left = left.child(feedback.render(&t, frame));
                 }
                 if let Some(count) = count.filter(|_| feedback.is_none() || m.viewport_width >= 580.) {
                     left = left.child(div().min_w_0().truncate().text_color(rgb(quick_detail_ink(&t,false)))
-                        .child(fm_settings::localization::format("{} 个结果", &[("0", count)])));
+                        .child(count));
                 } else if feedback.is_none() && has_app_matches {
                     left = left.child(div().min_w_0().truncate().text_color(rgb(quick_detail_ink(&t,false)))
                         .child(fm_settings::localization::tr("应用程序")));
@@ -868,6 +959,15 @@ impl SearchPanel {
                     .text_color(rgb(quick_detail_ink(&t, false)));
                 if !composing && action.is_none() && !show_results && !s.content_menu.open && m.viewport_width >= 360. {
                     hints = hints.child(quick_keycap("Esc", &t)).child(fm_settings::localization::tr("关闭"));
+                } else if results_visible && m.viewport_width >= 580. {
+                    let list_active = s.quick_list_active(w, cx);
+                    hints = if s.quick_actions_open(cx) {
+                        hints.child(quick_keycap("←", &t)).child(fm_settings::localization::tr("返回"))
+                    } else {
+                        hints.when(!list_active, |d| d.child(quick_keycap("↓", &t)))
+                            .child(quick_keycap("Space", &t)).child(fm_settings::localization::tr("预览"))
+                            .when(list_active, |d| d.child(quick_keycap("→", &t)).child(fm_settings::localization::tr("操作")))
+                    };
                 }
                 // Center within the full band below the divider, including the shell's bottom inset.
                 div().id("quick-results-continuation").relative().h(px(footer_height + shell_padding)).flex_none()
@@ -876,34 +976,25 @@ impl SearchPanel {
                     .flex().items_center().gap(px(style.gap)).text_size(px(roles.quick_details_size))
                     .line_height(relative(1.25))
                     .child(left)
-                    .when(action.is_none() || m.viewport_width >= 620., |bar| bar.child(hints))
+                    .when(action.is_none() || m.viewport_width >= 580., |bar| bar.child(hints))
                     .children(action)
             });
             // Fit only inside today's already-laid-out body. Neither the
             // native resize path nor Extent/Page rows depend on details.
-            let body_width = m.viewport_width - 2. * style.inset() - 2.;
-            let details_scale = (roles.quick_details_size / 12.).max(1.);
-            let fit = inline_details::split(body_width,
-                extent.result_height.min((viewport_height - style.chrome_height()).max(0.)), details_scale);
-            let chip=s.quick_folder_chip.as_ref().map(|_|scope_hint::chip_width(m.viewport_width,m.control).unwrap_or(m.control));
-            s.quick_details_slot=inline_details::header_slot(body_width, body_width-2.*style.row_padding(),
-                m.control,chip,m.gap/2.,details_scale);
-            s.quick_details_fit = if ready && query.is_some() && s.popup.is_none()
-                && !s.host_menu_requested && s.quick_context.is_none() && s.quick_details_slot.is_some()
-                { fit } else { None };
-            let details_view = s.quick_details_view.filter(|v|
-                query == Some((v.query.ticket, v.query.generation))
-                    && status.and_then(|x| x.revision) == Some(v.revision));
-            s.quick_details_fit = s.quick_details_fit.filter(|_| details_view.is_some());
-            let details_fit = s.quick_details_fit;
-            let details_control_enabled = details_view.is_some_and(|view|
-                s.quick_details_primary.is_some() || s.quick_details.is_open_for(view.query));
-            if (details_fit.is_none() || !details_control_enabled)
-                && s.controls.get("quick-inline-details").is_some_and(|focus| focus.is_focused(w)) {
-                w.focus(&s.query.read(cx).focus);
-            }
-            let result_body = match (details_view, details_fit) {
-                (Some(view), Some(split)) if s.quick_details.is_open_for(view.query) => {
+            let actions_open = s.quick_actions_open(cx);
+            let side = s.quick_side_body(side_width, extent.result_height, inspector, w, cx)
+                .map(|pane| quick_enter(if actions_open { "quick-actions-entry" } else { "quick-preview-entry" },
+                    div().h(px(extent.result_height)).min_w_0().min_h_0()
+                        .when(actions_open, |d| d.w_full())
+                        .when(!actions_open, |d| d.w(px(side_width)).flex_none())
+                        .child(pane), &t, 2.));
+            let result_body = match (side, details_view, details_fit) {
+                (Some(side), _, _) if actions_open => side,
+                (Some(side), _, _) => div().w_full().h(px(extent.result_height)).min_w_0()
+                    .flex().gap(px(m.gap))
+                    .child(div().relative().min_w_0().flex_1().child(results).children(rail))
+                    .child(side).into_any_element(),
+                (None, Some(view), Some(split)) if s.quick_details.is_open_for(view.query) => {
                     let primary = s.quick_details_primary.as_ref();
                     let text = s.quick_details.details(Some(view), Some(split),
                         primary.map(|p| (&p.primary_id, &p.primary_file)),
@@ -940,6 +1031,10 @@ impl SearchPanel {
             div()
                 .relative()
                 .id("quick-search-card")
+                .capture_key_down(cx.listener(|s, event, w, cx| {
+                    s.cancel_quick_path();
+                    s.quick_keyboard(event, w, cx);
+                }))
                 .w_full()
                 .h(px(extent.window_height))
                 .when(extent.card_height > extent.window_height, |card| card.overflow_y_scroll())
@@ -955,6 +1050,7 @@ impl SearchPanel {
                 .text_color(rgb(t.text))
                 .text_size(px(t.details_font_size))
                 .font(ui_style::font(&t))
+                .child(s.quick_path_input(cx))
                 .child(div().flex_shrink_0().px(px(style.inset())).child(panel.clone()))
                 .children(body_notice.map(|message| div().flex_none().h(px(body_notice_height))
                     .mx(px(style.inset()+style.row_padding())).flex().items_center().text_color(rgb(t.muted))
@@ -1003,9 +1099,16 @@ impl SearchPanel {
         )
     }
     pub(crate) fn set_host_menu_requested(&mut self,requested:bool,cx:&mut Context<Self>){
-        if self.host_menu_requested!=requested { self.host_menu_requested=requested;self.hovered_result=None;cx.notify(); }
+        if self.host_menu_requested!=requested {
+            self.cancel_quick_path();
+            self.host_menu_requested=requested;self.hovered_result=None;cx.notify();
+        }
     }
     pub(crate) fn set_quick_folder_chip(&mut self, chip: Option<QuickFolderChip>) {
+        if self.quick_folder_chip.as_ref().map(|chip| &chip.full_path)
+            != chip.as_ref().map(|chip| &chip.full_path) {
+            self.cancel_quick_path();
+        }
         self.quick_folder_chip=chip;
     }
     pub fn quick_actions(
@@ -1029,6 +1132,7 @@ impl SearchPanel {
     }
     /// Call on tab/window surface changes, including hidden/settings/directory surfaces.
     pub(crate) fn toggle_host_popup(&mut self,kind:Flyout,bounds:Option<Bounds<Pixels>>,cx:&mut Context<Self>) {
+        self.cancel_quick_path();
         if layout::trigger_owns_popup(self.surface,kind,self.popup){self.cancel_popup(false,cx);return;}
         self.open_popup(kind,cx);self.popup_host_anchor=bounds.map(|bounds|(kind,bounds));
     }
@@ -1036,6 +1140,7 @@ impl SearchPanel {
         if self.popup_host_anchor.is_some_and(|(owner,_)|owner==kind){self.popup_host_anchor=Some((kind,bounds));}
     }
     pub(crate) fn dismiss_transient(&mut self,cx:&mut Context<Self>) {
+        self.cancel_quick_path();
         self.query.update(cx, |input, cx| input.close_edit_menu(cx));
         self.cancel_popup(false,cx);self.quick_context=None;self.calendar=None;
         self.debounce=None;self.gate.invalidate();self.busy=false;
@@ -1079,6 +1184,7 @@ impl SearchPanel {
     pub(crate) fn retire_app_query(&mut self) {
         self.app_epoch = self.app_epoch.wrapping_add(1);
         self.app_saved = None;
+        self.app_launch = None;
     }
     pub(crate) fn accept_app_query(
         &mut self, saved: &SavedSearch, include: bool,
@@ -1150,50 +1256,78 @@ impl SearchPanel {
             .unwrap_or(files.len())
     }
 
-    fn open_quick_app(&mut self, token:launcher_apps::AppToken,cx:&mut Context<Self>) {
-        if self.app_launch_pending || self.composing(cx) {return;}
-        let Some(host)=self.host.clone() else{return;};
-        let Some(candidate)=self.fresh_app_section(cx)
-            .and_then(|apps|apps.open_candidate(&token).cloned()) else{return;};
-        self.app_launch_pending=true;
-        let expected_panel=cx.entity().entity_id();
-        let task=cx.background_executor().spawn(async move {
-            launcher_apps::revalidate_open(&candidate,&fm_contracts::Cancel::default())
-        });
-        cx.spawn(async move|panel,cx|{
-            let verified=task.await;
-            let current=panel.update(cx,|p,cx|{
-                p.app_launch_pending=false;
-                cx.notify();
-                let available=p.active && !p.composing(cx) && p.fresh_app_section(cx)
-                    .is_some_and(|section|section.open_candidate(&token).is_some());
-                if !available { return None; }
-                let saved = p.app_saved.as_ref()?;
-                Some((p.app_privacy.1.clone(), saved.query.clone()))
+    pub(crate) fn matches_app_launch(&self, request: u64) -> bool {
+        self.app_launch.as_ref().is_some_and(|launch| launch.request == request)
+    }
+
+    pub(crate) fn clear_app_launch(&mut self, cx: &mut Context<Self>) {
+        if self.app_launch.take().is_some() { cx.notify(); }
+    }
+
+    pub(crate) fn finish_app_launch(&mut self, request: u64, cx: &mut Context<Self>) -> bool {
+        let matches = self.matches_app_launch(request);
+        if matches { self.clear_app_launch(cx); }
+        matches
+    }
+
+    fn open_quick_app(&mut self, token: launcher_apps::AppToken, cx: &mut Context<Self>) {
+        if self.app_launch.is_some() || self.composing(cx) { return; }
+        let Some(host) = self.host.clone() else { return; };
+        let Some(candidate) = self.fresh_app_section(cx)
+            .and_then(|apps| apps.open_candidate(&token).cloned()) else { return; };
+        let request = crate::next();
+        let cancel = fm_contracts::Cancel::default();
+        self.app_launch = Some(AppLaunch { request, token: token.clone(), cancel: cancel.clone() });
+        crate::record(serde_json::json!({
+            "event": "quick_app_launch_started", "request": request, "file": candidate.entry.file,
+        }));
+        cx.notify();
+        let expected_panel = cx.entity().entity_id();
+        let panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            let current = panel.update(cx, |panel, cx| {
+                if panel.app_launch.as_ref().is_none_or(|launch| launch.request != request) {
+                    return None;
+                }
+                let available = panel.fresh_app_section(cx)
+                    .is_some_and(|section| section.open_candidate(&token).is_some());
+                if !available {
+                    panel.finish_app_launch(request, cx);
+                    return None;
+                }
+                Some((panel.app_privacy.1.clone(), panel.app_saved.as_ref()?.query.clone()))
             }).ok().flatten();
             let Some((hidden, query)) = current else { return; };
-            let _=host.update(cx,|host,cx|{
+            let file = candidate.entry.file.clone();
+            let _ = host.update(cx, |host, cx| {
+                let preferences = &host.preferences.read(cx).prefs.search;
                 if host.is_primary || !host.quick_presentation.interactive()
-                    || host.search_panel.entity_id()!=expected_panel {return;}
-                let preferences=&host.preferences.read(cx).prefs.search;
-                if !preferences.include_executables || preferences.hidden!=hidden {return;}
-                match verified {
-                    Ok(file)=>{
-                        let request=fm_contracts::SystemRequest {
-                            schema:fm_contracts::SYSTEM_COMMAND_SCHEMA,id:crate::next(),
-                            session:host.tabs[host.active].session.id,
-                            origin:fm_contracts::CommandOrigin::List,
-                            command:fm_contracts::SystemCommand::Open,files:vec![file],
-                        };
-                        let usage = preferences.open_context(&query);
-                        host.operations.update(cx, |ops, cx|
-                            ops.system_with_search_usage(request, host.native_handle, usage, cx));
-                    }
-                    Err(error)=>host.operation_error(error,cx),
+                    || host.search_panel.entity_id() != expected_panel
+                    || !preferences.include_executables || preferences.hidden != hidden
+                {
+                    let _ = panel.update(cx, |panel, cx| panel.finish_app_launch(request, cx));
+                    return;
                 }
+                let session = host.tabs[host.active].session.id;
+                let usage = preferences.open_context(&query);
+                let command = fm_contracts::SystemRequest {
+                    schema: fm_contracts::SYSTEM_COMMAND_SCHEMA, id: request, session,
+                    origin: fm_contracts::CommandOrigin::List,
+                    command: fm_contracts::SystemCommand::Open, files: vec![file],
+                };
+                let check: fm_application::SystemPreflight = Box::new(move |cancel| {
+                    launcher_apps::revalidate_open(&candidate, cancel).map(drop)
+                });
+                host.operations.update(cx, |ops, cx| {
+                    ops.system_with_checked_search_usage(
+                        command, host.native_handle, usage, Some((cancel, check)), cx,
+                    );
+                    if !ops.system_cancellations.contains_key(&request) {
+                        crate::host_search::report_quick_open_result(session, request, Err(ops.message.clone()), cx);
+                    }
+                });
             });
-        }).detach();
-        cx.notify();
+        });
     }
 
     fn app_shortcut_action(&self, token: launcher_apps::ShortcutRevealToken,
@@ -1219,7 +1353,7 @@ impl SearchPanel {
     }
 
     fn render_app_row(&mut self, apps: &launcher_apps::AppSection, catalog_index: usize, i: usize,
-        style: compact::Style, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        slot: usize, list_width: f32, style: compact::Style, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let roles = ui_style::Metrics::new(&t);
         let frame = self.frame.clone();
@@ -1239,38 +1373,64 @@ impl SearchPanel {
         let label = row.label.clone();
         let row_key = format!("registered-app-{}-{}", row.candidate.entry.file.id.volume, row.candidate.entry.file.id.object);
         let label_key = format!("quick-app-label-{i}");
+        let active = self.quick_result_active(&row_key, w, cx);
         let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
         let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let location = self.result_location(
-            &format!("quick-app-location-{i}"), parent, false, m, cx);
+            &format!("quick-app-location-{i}"), parent, active, m, cx);
         let name = div().min_w_0().truncate().line_height(px((roles.quick_name_size * 1.25).ceil()))
-            .text_size(px(roles.quick_name_size)).child(crate::ui_elided_label::label(
+            .text_size(px(roles.quick_name_size)).when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .child(crate::ui_elided_label::label(
                 label.clone(), roles.quick_name_size, crate::ui_elided_label::Elide::Middle)
                 .with_inherited_line_height());
         let token = apps.shortcut_reveal_token(catalog_index);
         let reveal = token.clone().map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::Reveal, cx));
         let copy = token.map(|token| self.app_shortcut_action(token, fm_contracts::SystemCommand::CopyPath, cx));
-        let actions = self.quick_row_actions(&row_key, &label_key, &format!("app-{i}"),
-            None, false, reveal.clone(), copy.clone(), m, w, cx);
-        let context_title=label.clone();
+        let context_key = row_key.clone();
         let context_token=apps.open_token(catalog_index);
         let context_panel=cx.weak_entity();
+        let launch = self.app_launch.as_ref().filter(|launch| context_token.as_ref() == Some(&launch.token))
+            .map(|launch| launch.request);
         let context_open=context_token.map(|token| Rc::new(move |_:&mut crate::Browser,cx:&mut Context<crate::Browser>|{
             let _=context_panel.update(cx,|panel,cx|panel.open_quick_app(token.clone(),cx));
         }) as crate::semantic::Command);
+        let hint = self.register_quick_result(quick_interaction::ResultRow {
+            focus: label_key.clone(), key: row_key.clone(), entry: row.candidate.entry.clone(), slot,
+            open: context_open.clone(),
+            reveal: reveal.clone(), copy: copy.clone(), open_with: None, properties: None, narrow: None,
+            select: None, context: None, excerpt: None,
+        });
+        let opening_label = fm_settings::localization::tr("launcher.opening_app");
+        let app_type = fm_settings::localization::tr("quick.result.app");
+        let (actions, _) = self.quick_row_trailing(&row_key, &label_key, &format!("app-{i}"),
+            ("application.exe", false, app_type), hint, active, (reveal, copy), list_width, m, w, cx);
+        let name = if let Some(request) = launch {
+            let feedback = div().min_w_0().truncate().text_size(px(roles.quick_details_size))
+                .text_color(rgb(t.accent)).child(opening_label);
+            div().min_w_0().flex().items_center().gap(px(6.))
+                .child(div().flex_1().min_w_0().child(name))
+                .child(quick_enter(("quick-app-opening", request), feedback, &t, 0.))
+        } else { name };
         let columns = quick_modes::result_columns(
             style, Some(icon(&row.candidate)), name, location, None, actions);
-        let focus = self.focus_handle(&label_key, self.app_launch_pending, w, cx);
-        let can_open = !self.app_launch_pending && apps.open_token(catalog_index).is_some();
+        let focus = self.focus_handle(&label_key, false, w, cx);
+        let can_open = apps.open_token(catalog_index).is_some();
+        let opening_tint = launch.map(|request| {
+            let tint = div().size_full().rounded(px(roles.row_radius))
+                .bg(rgb(quick_selected_ink(&t)));
+            div().absolute().inset_0().child(quick_enter(("quick-app-press", request), tint, &t, 0.))
+        });
         let mut line = self.track_result_hover(div().id(SharedString::from(label_key.clone())), row_key, cx)
-            .h(px(style.row)).flex_shrink_0().min_w_0().flex().flex_col().px(px(style.row_padding()))
+            .relative().h(px(style.row)).flex_shrink_0().min_w_0().flex().flex_col().px(px(style.row_padding()))
             .rounded(px(roles.row_radius)).track_focus(&focus).tab_stop(can_open)
-            .hover(|row| row.bg(rgb(quick_hover_ink(&t)))).focus(|row| row.bg(rgb(quick_hover_ink(&t))))
-            .child(columns);
-        line=line.on_mouse_down(MouseButton::Right,cx.listener(move |panel,event:&MouseDownEvent,_,cx|{
-            panel.quick_context=Some((event.position,context_title.clone(),
-                vec![(CommandId::Open,context_open.clone()),(CommandId::Reveal,reveal.clone()),(CommandId::CopyPath,copy.clone())]));
-            cx.notify();
+            .border_1().border_color(transparent_black())
+            .hover(|row| row.bg(rgb(if active { quick_selected_ink(&t) } else { quick_hover_ink(&t) })))
+            .focus(|row| row.border_color(rgb(t.accent)))
+            .when(active, |row| row.bg(rgb(quick_selected_ink(&t))))
+            .children(opening_tint).child(columns)
+            .when(active, |row| row.child(quick_selection_mark(&t, style.row)));
+        line = line.on_mouse_down(MouseButton::Right, cx.listener(move |panel, _: &MouseDownEvent, w, cx| {
+            panel.quick_side_for(&context_key, quick_interaction::SideMode::Actions, w, cx);
             cx.stop_propagation();
         }));
         let mut route = None;
@@ -1291,7 +1451,7 @@ impl SearchPanel {
                 }))
                 .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, w, cx| {
                     if key_focus.is_focused(w) && !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        && event.keystroke.key == "enter" {
                         if !event.is_held { panel.dispatch(Action::Host(Some(keyboard.clone())), cx); }
                         cx.stop_propagation();
                     }
@@ -1302,11 +1462,14 @@ impl SearchPanel {
             (Some(frame), Some(id)) => crate::semantic::element(line, id, 54100,
                 if route.is_some() { fm_platform_windows::accessibility::Role::Button }
                 else { fm_platform_windows::accessibility::Role::Label },
-                label, route, Some(focus), frame).description(Some(path)).disabled(self.app_launch_pending).into_any_element(),
+                label, route, Some(focus), frame).focus_outline(false).selected(active).description(Some(if launch.is_some() {
+                    format!("{path} · {opening_label}")
+                } else { path })).into_any_element(),
             _ => line.into_any_element(),
         }
     }
     pub(crate) fn freeze_quick_size(&mut self, frozen: bool) {
+        if frozen { self.cancel_quick_path(); }
         self.quick_size_frozen = frozen;
     }
 
@@ -1324,6 +1487,7 @@ impl SearchPanel {
             self.quick_details_fit = None;
             self.quick_details_slot = None;
             self.quick_navigation.deactivate();
+            self.quick_interaction.reset();
             self.clear_quick_focus_scroll();
             self.cancel_popup(false, cx);
             self.quick_context = None;
@@ -1588,6 +1752,12 @@ impl SearchPanel {
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         self.submit_query(true,cx);
     }
+    pub(crate) fn submit_mode_change(&mut self, cx: &mut Context<Self>) {
+        self.quick_interaction.reset();
+        self.submit_query(false, cx);
+        self.pending_focus = Some("field-query".into());
+        cx.notify();
+    }
     /// The same validation/publication path, with a retained popup for radio changes.
     fn submit_query(&mut self, close_popup: bool, cx: &mut Context<Self>) {
         if self.composing(cx) || self.typed_quick_path(cx) {
@@ -1658,6 +1828,7 @@ impl SearchPanel {
         let previous=self.gate.revision();
         let ticket=self.gate.observe(&signature,marked);
         if self.gate.revision()==previous {return;}
+        self.quick_interaction.reset();
         self.retire_app_query();
         self.debounce=None;
         let address = self.typed_quick_path(cx);
@@ -1861,6 +2032,7 @@ impl SearchPanel {
         });
     }
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.cancel_quick_path();
         match action {
             Action::StartScopedBody => {
                 if !self.active || self.composing(cx) {return;}
@@ -2665,7 +2837,12 @@ impl SearchPanel {
             .flex_shrink_0()
             .flex()
             .items_center();
-        input_row = input_row.child(div().flex_1().min_w_0().h_full().flex().child(element));
+        input_row = input_row
+            .when(key == "field-query" && self.surface == Surface::Quick, |row| row
+                .capture_any_mouse_down(cx.listener(|panel, event: &MouseDownEvent, _, cx| {
+                    if event.button == MouseButton::Left { panel.return_to_quick_editing(cx); }
+                })))
+            .child(div().flex_1().min_w_0().h_full().flex().child(element));
         if let Some(endpoint) = date_endpoint {
             let calendar_key = if endpoint == 0 {
                 "calendar-start"
@@ -2727,17 +2904,7 @@ impl SearchPanel {
                         Action::Submit, false, Kind::Icon, false, None, m, w, cx)));
         }
         row = row.child(div().flex_1().min_w_0().flex().flex_col().child(query));
-        if quick {
-            if !self.content_projection.additional.is_empty() {
-                let control=self.query.read(cx).focus.clone();
-                row=row.capture_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{
-                    if e.keystroke.key=="down" && !e.keystroke.modifiers.modified() && control.is_focused(w)
-                        && !s.composing(cx) && s.content_projection.mode==fm_settings::search_preferences::GlobalSearchMode::Text {
-                        if let Some(focus)=s.controls.get("quick-body-0"){w.focus(focus);cx.stop_propagation();}
-                    }
-                }));
-            }
-        } else if self.surface==Surface::Local && self.local_scope_owner.is_some() {
+        if !quick && self.surface==Surface::Local && self.local_scope_owner.is_some() {
             let label=if self.surface==Surface::Local {"搜本目录正文"} else if self.quick_folder_chip.is_some() {"搜范围正文"} else {"搜正文…"};
             row=row.child(self.button("search-scoped-body",label,Action::StartScopedBody,false,Kind::Quiet,false,None,m,w,cx));
         }
@@ -2770,9 +2937,11 @@ impl SearchPanel {
                     Action::ClearQuery, false, Kind::Icon, false, None, m, w, cx));
             }
             if let Some(chip)=self.quick_folder_chip.clone() {
-                let width=scope_hint::chip_width(m.viewport_width,m.control);
-                row=row.child(self.quick_path_control("quick-clear-folder",
-                    width.map(|_|chip.label), chip.full_path, chip.clear, width, true, false, m, w, cx));
+                let width = self.quick_chip_width(&chip, m, w, cx);
+                let key = "quick-clear-folder";
+                row = row.child(self.quick_path_control(key, layout::native_id(key, None).unwrap(),
+                    width.map(|_| chip.label), chip.full_path, chip.clear,
+                    width.unwrap_or(m.control), true, false, None, m, w, cx));
             }
             row = row.child(div().flex_none().flex().items_center().gap(px(2.))
                 .rounded(px(ui_style::Metrics::new(&t).control_radius))
@@ -3410,11 +3579,17 @@ impl SearchPanel {
         body
     }
 
-    /// A button-shaped location/title is offered only when the host provides
-    /// a real action. Normal row Enter and IME composition never route here.
-    fn quick_path_control(&mut self, key:&str, label:Option<String>, full_path:String,
-        run:crate::semantic::Command, width:Option<f32>, clear:bool, selected:bool,
-        m:Metrics, w:&mut Window, cx:&mut Context<Self>) -> AnyElement {
+    fn quick_chip_width(&self, chip: &QuickFolderChip, m: Metrics, w: &Window, cx: &App) -> Option<f32> {
+        let theme = self.theme.read(cx);
+        let size = ui_style::Metrics::new(theme).quick_details_size;
+        let width = scope_hint::text_width(&chip.label, size, theme, w);
+        scope_hint::fitted_chip_width(m.viewport_width, m.control, width, m.gap)
+    }
+
+    fn quick_path_control(&mut self, key: &str, native_id: u64, label: Option<String>, full_path: String,
+        run: crate::semantic::Command, width: f32, clear: bool, selected: bool,
+        path: Option<(quick_interaction::PathTarget, usize)>,
+        m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme=self.theme.read(cx).clone();
         let hint_theme=theme.clone();
         let hover_theme=theme.clone();
@@ -3422,25 +3597,29 @@ impl SearchPanel {
         let verb=if clear {fm_settings::localization::tr("清除目录范围")} else {
             fm_settings::localization::tr("仅在此文件夹中搜索（含子文件夹）")};
         let accessible_name=format!("{verb}：{full_path}");
-        let tooltip=format!("{verb}
-{full_path}");
+        let tooltip = full_path.clone();
         let focus=self.focus_handle(key,false,w,cx);
         let key_focus=focus.clone();
         let click=run.clone(); let keyboard=run.clone(); let native=run.clone();
         let mut control=div().id(SharedString::from(key.to_owned()))
             .min_w_0().h(px(if clear {(m.control*0.80).max(22.)} else {result_layout::parent_height(roles.quick_details_size)})).flex().items_center().gap(px(m.gap/2.))
-            .when(clear, |d| d.px(px(m.gap/2.)))
-            .cursor_pointer().rounded(px(roles.control_radius))
-            .track_focus(&focus).tab_stop(true)
-            .when_some(width,|d,width|d.w(px(width)).max_w(px(width)).flex_shrink_0())
-            .when(!clear && width.is_none(), |d| d.w_full().max_w_full())
+            .px(px(if clear { m.gap / 2. } else { 2. }))
+            .when(clear && label.is_none(), |d| d.justify_center())
+            .cursor_pointer().rounded(px(if clear { roles.control_radius } else { roles.row_radius }))
+            .track_focus(&focus).tab_stop(clear || selected)
+            .w(px(width)).max_w(px(width))
+            .flex_shrink_0()
             .when(clear, |d|d.bg(ui_style::role_surface(&theme,ui_style::SurfaceRole::ControlHover)))
             .hover(move|s|s.bg(ui_style::role_surface(&hover_theme,ui_style::SurfaceRole::ControlHover)))
             .focus(|s|s.bg(rgb(quick_hover_ink(&theme))))
             .active(|s|s.bg(rgb(quick_pressed_ink(&theme))))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
-            .on_click(cx.listener(move |s,e:&ClickEvent,_,cx|{
-                if !e.is_keyboard()&&!s.composing(cx){s.dispatch(Action::Host(Some(click.clone())),cx);}
+            .on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
+                if let Some((target, depth)) = &path {
+                    s.quick_path_click(target, *depth, e, w, cx);
+                } else if clear && !e.is_keyboard() && !s.composing(cx) {
+                    s.dispatch(Action::Host(Some(click.clone())),cx);
+                }
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move |s,e:&KeyDownEvent,w,cx|{
@@ -3450,24 +3629,23 @@ impl SearchPanel {
                     cx.stop_propagation();
                 }
             }))
-            .when(context_visibility::show_row_hint(self.host_menu_requested)
-                && quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size), |d|
-                d.tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:tooltip.clone(),theme:hint_theme.clone()}).into()));
+            .when(clear && context_visibility::show_row_hint(self.host_menu_requested), |d|
+                d.tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: tooltip.clone(), theme: hint_theme.clone() }).into()));
         if let Some(label)=label {
             control=control.child(div().min_w_0().flex_1().overflow_hidden()
                 .line_height(px((roles.quick_details_size*1.25).ceil()))
                 .text_size(px(roles.quick_details_size))
                 .text_color(rgb(if clear {theme.text} else {quick_detail_ink(&theme,selected)}))
-                .child(crate::ui_elided_label::label(label,roles.quick_details_size,
-                    if clear {crate::ui_elided_label::Elide::Tail}else{crate::ui_elided_label::Elide::Directory}).with_inherited_line_height()));
+                .child(crate::ui_elided_label::label(label, roles.quick_details_size,
+                    crate::ui_elided_label::Elide::Tail).with_inherited_line_height()));
         }
         if clear {
             control=control.child(div().flex_shrink_0()
                 .child(ui_style::glyph(ui_catalog::Glyph::Close,11.,theme.muted)));
         }
-        if let (Some(frame),Some(id))=(&self.frame,layout::native_id(key,None)) {
+        if let Some(frame) = &self.frame {
             let weak=cx.weak_entity();
-            return crate::semantic::element(control,id,54100,fm_platform_windows::accessibility::Role::Button,
+            return crate::semantic::element(control,native_id,54100,fm_platform_windows::accessibility::Role::Button,
                 accessible_name,Some(crate::semantic::Route::Button{key:"quick-folder-scope",
                     run:Rc::new(move |_,cx|{let _=weak.update(cx,|s,cx|{
                         if !s.composing(cx){s.dispatch(Action::Host(Some(native.clone())),cx);}
@@ -3475,6 +3653,61 @@ impl SearchPanel {
         }
         control.into_any_element()
     }
+    fn quick_result_path(&mut self, index: usize, parent: &std::path::Path, run: QuickFolder,
+        target: quick_interaction::PathTarget,
+        available: f32, selected: bool, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.read(cx).clone();
+        let size = ui_style::Metrics::new(&theme).quick_details_size;
+        let parts = scope_hint::path_parts(parent);
+        let widths: Vec<_> = parts.iter().map(|part|
+            scope_hint::text_width(&part.label, size, &theme, w) + 4.).collect();
+        let slash = scope_hint::text_width("\\", size, &theme, w);
+        let ellipsis = scope_hint::text_width("…", size, &theme, w);
+        let tail = scope_hint::suffix_start(&widths, slash, ellipsis, available);
+        let command = |depth| -> crate::semantic::Command {
+            let run = run.clone();
+            Rc::new(move |host, cx| run(depth, host, cx))
+        };
+        let clicked = target.clone();
+        let separator = |text: &'static str| div().flex_none().child(text);
+        let mut path = div().id(("quick-result-location", index)).w_full().min_w_0()
+            .h(px(result_layout::parent_height(size))).flex().items_center().overflow_hidden()
+            .text_size(px(size)).text_color(rgb(quick_detail_ink(&theme, selected)))
+            .line_height(px((size * 1.25).ceil())).cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                s.quick_path_click(&clicked, 0, event, w, cx);
+                cx.stop_propagation();
+            }));
+        let mut room = available;
+        for (position, (part, width)) in parts.into_iter().zip(widths).enumerate() {
+            if position > 0 && position < tail { continue; }
+            if position > 0 {
+                if room <= slash { break; }
+                path = path.child(separator("\\"));
+                room -= slash;
+            }
+            if position == tail && tail > 1 {
+                if room <= ellipsis + slash { break; }
+                path = path.child(separator("…")).child(separator("\\"));
+                room -= ellipsis + slash;
+            }
+            let width = if position == 0 { width } else { width.min(room.max(0.)) };
+            room -= width;
+            let (key, id) = if part.levels_up == 0 {
+                let key = format!("quick-narrow-folder-{index}");
+                let id = layout::native_id(&key, None).unwrap();
+                (key, id)
+            } else {
+                (format!("quick-location-{index}-{}", part.levels_up),
+                    100_000_000 + ((index as u64) << 16) + part.levels_up as u64)
+            };
+            path = path.child(self.quick_path_control(&key, id, Some(part.label), part.full_path,
+                command(part.levels_up), width, false, selected, Some((target.clone(), part.levels_up)), m, w, cx));
+        }
+        path.into_any_element()
+    }
+
     fn track_result_hover(&self, row: Stateful<Div>, key: String, cx: &mut Context<Self>) -> Stateful<Div> {
         row.on_hover(cx.listener(move |s, hovering: &bool, _, cx| {
             if *hovering {
@@ -3489,36 +3722,88 @@ impl SearchPanel {
         }))
     }
 
-    fn quick_row_actions(&mut self, row: &str, row_focus: &str, suffix: &str, kind: Option<&str>, selected: bool,
-        reveal: Option<crate::semantic::Command>, copy: Option<crate::semantic::Command>,
-        m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn quick_row_trailing(&mut self, row: &str, row_focus: &str, suffix: &str,
+        (filename, directory, kind): (&str, bool, &str), hint: Option<&'static str>, selected: bool,
+        (reveal, copy): (Option<semantic::Command>, Option<semantic::Command>),
+        list_width: f32, m: Metrics, w: &mut Window, cx: &mut Context<Self>) -> (Div, f32) {
+        let t = self.theme.read(cx).clone();
+        let size = ui_style::Metrics::new(&t).quick_details_size;
+        let gap = (m.gap * 0.5).clamp(4., 7.);
+        let type_limit = (size * 3.65 + 10.).ceil();
+        let action_width = if list_width >= 451. + type_limit {
+            2. * m.control + gap
+        } else {
+            0.
+        };
         let reveal_key = format!("quick-reveal-{suffix}");
         let copy_key = format!("quick-copy-path-{suffix}");
-        let show = !self.host_menu_requested && (selected || self.hovered_result.as_deref() == Some(row)
-            || [row_focus, reveal_key.as_str(), copy_key.as_str()].iter().any(|key|
-                self.controls.get(*key).is_some_and(|focus| focus.is_focused(w))));
-        let available = self.host.is_some();
-        let mut actions = div().flex_none().flex().items_center().gap(px(m.gap / 2.))
-            .w(px(m.control * 2. + m.gap / 2.));
-        if show {
-            let t = self.theme.read(cx).clone();
-            let mut controls = row_action_capsule(&t, m.gap / 2.);
-            for (key, label, command) in [
-                (reveal_key, "打开所在位置", reveal),
-                (copy_key, "复制完整路径", copy),
-            ] {
-                let disabled = command.is_none() || !available;
-                controls = controls.child(self.button(&key, fm_settings::localization::tr(label),
-                    Action::Host(command), false, Kind::Icon, disabled, None, m, w, cx));
+        let show = action_width > 0. && !self.host_menu_requested
+            && (selected || self.hovered_result.as_deref() == Some(row)
+                || [row_focus, reveal_key.as_str(), copy_key.as_str()].iter().any(|key|
+                    self.controls.get(*key).is_some_and(|focus| focus.is_focused(w))));
+        let mut trailing = div().flex_none().flex().items_center().gap(px(gap));
+        if action_width > 0. {
+            let mut lane = div().flex_none().w(px(action_width)).flex().justify_end();
+            if show && (reveal.is_some() || copy.is_some()) {
+                let available = self.host.is_some();
+                let mut controls = row_action_capsule(&t, gap);
+                for (key, label, command) in [
+                    (reveal_key, "打开所在位置", reveal),
+                    (copy_key, "复制完整路径", copy),
+                ] {
+                    if command.is_some() {
+                        controls = controls.child(self.button(&key, fm_settings::localization::tr(label),
+                            Action::Host(command), false, Kind::Icon, !available, None, m, w, cx));
+                    }
+                }
+                lane = lane.child(controls);
             }
-            actions = actions.child(quick_enter(SharedString::from(format!("quick-actions-{suffix}")), controls, &t, 2.));
-        } else if let Some(kind) = kind.filter(|_| m.viewport_width >= 490.) {
-            let theme = self.theme.read(cx);
-            actions = actions.justify_end().child(div().min_w_0().truncate()
-                .text_size(px(ui_style::Metrics::new(theme).quick_details_size))
-                .text_color(rgb(quick_detail_ink(theme, false))).child(kind.to_owned()));
+            trailing = trailing.child(lane);
         }
-        actions
+        use crate::ui_elided_label::{Elide, label};
+
+        let measure = |text: &str, font_size: f32, weight: FontWeight| {
+            let mut font = w.text_style().font();
+            font.weight = weight;
+            let run = TextRun { len: text.len(), font, color: rgb(t.text).into(),
+                background_color: None, underline: None, strikethrough: None };
+            f32::from(w.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width)
+                .ceil()
+        };
+        let height = (size * 1.35).ceil().max(17.);
+        let badge_size = size * 0.90;
+        let badge_pad = 4.;
+        let badge_width = (measure(kind, badge_size, w.text_style().font().weight) + 2. * badge_pad)
+            .clamp(height, type_limit);
+        let (fill, ink) = ui_style::type_badge_palette(&t, filename, directory, true);
+        trailing = trailing.child(div().w(px(badge_width)).h(px(height)).px(px(badge_pad))
+            .flex_none().flex().items_center().rounded_full().bg(ui_style::surface(&t, fill))
+            .line_height(px(height)).text_color(rgb(ink))
+            .child(label(kind.to_owned(), badge_size, Elide::Tail)
+                .with_inherited_line_height().align_center_ink()));
+        let mut used_width = badge_width;
+        if action_width > 0. {
+            used_width += action_width + gap;
+        }
+        if let Some(hint) = hint {
+            let key_size = size * 0.86;
+            let key_pad = 3.;
+            let is_return = hint == "↵";
+            let key_width = if is_return { height } else {
+                (measure(hint, key_size, FontWeight::MEDIUM) + 2. * key_pad + 2.).max(height)
+            };
+            let key = quick_keycap_shell(&t).w(px(key_width)).h(px(height));
+            let key = if is_return {
+                key.child(quick_return_mark(key_size, quick_detail_ink(&t, false)))
+            } else {
+                key.px(px(key_pad)).line_height(px(height - 2.))
+                    .child(label(hint, key_size, Elide::Tail)
+                        .with_inherited_line_height().align_center_ink())
+            };
+            trailing = trailing.child(key);
+            used_width += key_width + gap;
+        }
+        (trailing, used_width)
     }
 
     fn result_location(&self, key: &str, full: String, selected: bool,
@@ -3542,18 +3827,20 @@ impl SearchPanel {
             .into_any_element()
     }
 
-    fn render_indexed_quick_row(&mut self, row: QuickRow, m: Metrics, w: &mut Window,
+    fn render_indexed_quick_row(&mut self, row: QuickRow, slot: usize, list_width: f32, m: Metrics, w: &mut Window,
         cx: &mut Context<Self>) -> AnyElement {
         let excerpt = row.excerpt.as_ref().and_then(|hit| {
             quick_modes::excerpt(hit, self.theme.read(cx), self.content_projection.line_limit)
         });
-        self.quick_row(row.actor_index, row, excerpt, m, w, cx)
+        self.quick_row(row.actor_index, row, slot, list_width, excerpt, m, w, cx)
     }
 
     fn quick_row(
         &mut self,
         index: usize,
         row: QuickRow,
+        slot: usize,
+        list_width: f32,
         excerpt: Option<(AnyElement,usize)>,
         m: Metrics,
         w: &mut Window,
@@ -3572,11 +3859,13 @@ impl SearchPanel {
         let keyboard_open = open.clone();
         let mouse_click = row.click.clone();
         let name_hit = crate::item_interaction::NameHit::default();
-        let mouse_context=row.context.clone();
-        let keyboard_context=row.context.clone();
+        let context_key = row.key.clone();
+        let clicked_key = row.key.clone();
         let keyboard_focus = focus.clone();
         let hovered = self.hovered_result.as_ref() == Some(&row.key);
         let row_surface = div().id(SharedString::from(format!("quick-row-{}", row.key)));
+        let selected = self.quick_result_active(&row.key, w, cx)
+            || (!self.quick_list_active(w, cx) && row.selected);
         let row_height=style.row+quick_modes::excerpt_height(&t,excerpt.as_ref().map_or(0,|(_,n)|*n));
         let mut content = self.track_result_hover(row_surface, row.key.clone(), cx)
             .track_focus(&focus)
@@ -3590,8 +3879,8 @@ impl SearchPanel {
             .rounded(px(roles.row_radius))
             .border_1()
             .border_color(transparent_black())
-            .when(hovered && !row.selected, |d| d.bg(rgb(quick_hover_ink(&t))))
-            .when(row.selected, |d| {
+            .when(hovered && !selected, |d| d.bg(rgb(quick_hover_ink(&t))))
+            .when(selected, |d| {
                 d.bg(rgb(quick_selected_ink(&t)))
             })
             .text_color(rgb(if row.open.is_some() && self.host.is_some() {
@@ -3603,21 +3892,32 @@ impl SearchPanel {
         // Launcher hierarchy: filename first, directly actionable directory below.
         // The same two-line geometry owns paint, scroll and keyboard page sizes.
         let name=div().min_w_0().truncate().line_height(px((roles.quick_name_size*1.25).ceil())).text_size(px(roles.quick_name_size))
-            .when(row.selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(
+            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(
             crate::ui_elided_label::label(row.title.clone(),roles.quick_name_size,
                 crate::ui_elided_label::Elide::Middle).with_inherited_line_height()
                 .with_search_matches(row.title_matches,rgb(t.accent).into()).with_name_hit(name_hit.clone(),row.title.len()));
-        let narrow=row.narrow.clone().filter(|_|row.open.is_some() && self.host.is_some());
-        let parent=if let Some(run)=narrow {
-            let folder_label = crate::ui_elided_label::directory_label::display(&row.location);
-            self.quick_path_control(&format!("quick-narrow-folder-{index}"),Some(folder_label),
-                row.location.clone(),run,None,false,row.selected,m,w,cx)
+        let narrow = row.narrow.filter(|_| row.open.is_some() && self.host.is_some());
+        let hint = self.register_quick_result(quick_interaction::ResultRow {
+            focus: format!("quick-result-{index}"), key: row.key.clone(), entry: row.entry.clone(), slot,
+            open: open.clone(), reveal: row.reveal.clone(), copy: row.copy_path.clone(),
+            open_with: row.open_with, properties: row.properties, narrow: narrow.clone(),
+            select: row.select, context: row.context, excerpt: None,
+        });
+        let app = row.kind == fm_settings::localization::tr("应用程序");
+        let (filename, kind) = if app {
+            ("application.exe", fm_settings::localization::tr("quick.result.app"))
+        } else { (row.entry.name.as_str(), row.kind.as_str()) };
+        let (actions, trailing_width) = self.quick_row_trailing(&row.key, &format!("quick-result-{index}"),
+            &index.to_string(), (filename, row.entry.is_dir, kind), hint, selected && open.is_some(),
+            (row.reveal, row.copy_path), list_width, m, w, cx);
+        let path_width = (list_width - 2. * style.row_padding() - 2. - style.glyph_slot - 2. * style.gap
+            - trailing_width).max(0.);
+        let parent = if let Some(((run, folder), target)) = narrow.zip(row.file.path.parent())
+            .zip(self.quick_interaction.path_target(&row.key, w)) {
+            self.quick_result_path(index, folder, run, target, path_width, selected, m, w, cx)
         } else {
-            self.result_location(&format!("quick-path-{index}"), row.location.clone(), row.selected, m, cx)
+            self.result_location(&format!("quick-path-{index}"), row.location.clone(), selected, m, cx)
         };
-        let selected = row.selected;
-        let actions = self.quick_row_actions(&row.key, &format!("quick-result-{index}"),
-            &index.to_string(), Some(&row.kind), selected && open.is_some(), row.reveal, row.copy_path, m,w,cx);
         let columns = quick_modes::result_columns(
             style, row.icon, name, parent, excerpt.map(|(card, _)| card), actions);
         content = content.relative().child(columns)
@@ -3641,47 +3941,18 @@ impl SearchPanel {
                         if !event.is_held {s.dispatch(Action::Host(keyboard_open.clone()),cx);}
                         cx.stop_propagation();return;
                     }
-                    if keyboard_focus.is_focused(w) && event.keystroke.key == "space"
-                        && !modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform
-                    {
-                        if let Some(host) = &s.host {
-                            let _ = host.update(cx, |host, cx| host.route_preview_trigger(
-                                fm_contracts::item_interaction::PreviewTrigger::Space {
-                                    held: event.is_held, modified: false, text_input: false,
-                                }, cx));
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if keyboard_focus.is_focused(w)
-                        && (event.keystroke.key == "menu"
-
-                            || event.keystroke.key == "f10" && event.keystroke.modifiers.shift)
-                    {
-                        s.cancel_popup(false, cx);
-                        if let (Some(context),Some(host))=(&keyboard_context,&s.host) {
-                            let position=point(px(m.gap),px(m.control*2.+m.gap*4.));
-                            let _=host.update(cx,|host,cx|context(position,w,host,cx));
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
                 }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, event: &MouseDownEvent, w, cx| {
-                        s.cancel_popup(false, cx);
-                        if let (Some(context),Some(host))=(&mouse_context,&s.host) {
-                            let _=host.update(cx,|host,cx|context(event.position,w,host,cx));
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    }),
-                )
+                .on_mouse_down(MouseButton::Right, cx.listener(move |s, _: &MouseDownEvent, w, cx| {
+                    s.quick_side_for(&context_key, quick_interaction::SideMode::Actions, w, cx);
+                    cx.stop_propagation();
+                }))
                 .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                     // Enter/Space key-up also generates a default Click. Only
                     // key-down owns keyboard activation; mouse routing stays intact.
                     if event.is_keyboard() {cx.stop_propagation();return;}
+                    if event.click_count() == 1 && !event.modifiers().modified() {
+                        s.quick_follow_clicked(&clicked_key, w, cx);
+                    }
                     if let (Some(click), Some(host)) = (&mouse_click, &s.host) {
                         let name = crate::item_interaction::name_contains(&name_hit, event.mouse_position());
                         let _ = host.update(cx, |host, cx| click(event, name, w.scale_factor(), host, cx));
@@ -3705,7 +3976,7 @@ impl SearchPanel {
             )
             // Keep the full unelided path and type available to assistive technology.
             .description(Some(format!("{} · {}",row.kind,row.location)))
-            // Selection belongs to the host model; this node is the Open action.
+            .focus_outline(false).selected(selected)
             .disabled(row.open.is_none() || self.host.is_none())
             .into_any_element()
         } else {
@@ -4173,11 +4444,32 @@ fn quick_selection_mark(t: &ThemeSnapshot, row_height: f32) -> Div {
     div().absolute().left(px(1.)).top(px((row_height - height) / 2.))
         .w(px(2.)).h(px(height)).rounded(px(1.)).bg(rgb(ink))
 }
-fn quick_keycap(label: &'static str, t: &ThemeSnapshot) -> Div {
-    div().flex_none().min_w(px(20.)).h(px((t.details_font_size * 1.5).ceil().max(20.)))
-        .px(px(4.)).flex().items_center().justify_center()
+fn quick_return_mark(size: f32, ink: u32) -> impl IntoElement {
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let at = |x: f32, y: f32| point(bounds.left() + px(size * x), bounds.top() + px(size * y));
+        let mut mark = PathBuilder::stroke(px((size * 0.11).max(1.)));
+        mark.move_to(at(0.82, 0.18));
+        mark.line_to(at(0.82, 0.56));
+        mark.line_to(at(0.20, 0.56));
+        mark.move_to(at(0.44, 0.32));
+        mark.line_to(at(0.20, 0.56));
+        mark.line_to(at(0.44, 0.80));
+        if let Ok(mark) = mark.build() {
+            window.paint_path(mark, rgb(ink));
+        }
+    }).size(px(size)).flex_none()
+}
+
+fn quick_keycap_shell(t: &ThemeSnapshot) -> Div {
+    div().flex_none().flex().items_center().justify_center()
         .rounded(px(4.)).border_1().border_color(rgb(t.border))
-        .bg(rgb(quick_query_well(t))).child(label)
+        .bg(rgb(quick_query_well(t))).text_color(rgb(quick_detail_ink(t, false)))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn quick_keycap(label: &'static str, t: &ThemeSnapshot) -> Div {
+    quick_keycap_shell(t).min_w(px(20.)).h(px((t.details_font_size * 1.5).ceil().max(20.)))
+        .px(px(4.)).child(label)
 }
 fn quick_detail_ink(t:&ThemeSnapshot,selected:bool)->u32 {
     let (base,hover)=if selected {

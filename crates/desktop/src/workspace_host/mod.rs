@@ -14,6 +14,8 @@ mod pane_state;
 mod pane_accessibility;
 mod tab_panes;
 pub(crate) use tab_panes::diagnostic_source_visible;
+pub(crate) use tab_panes::folder_strip_has_focus;
+pub(crate) use tab_panes::{FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_verified_folder_tab};
 pub(crate) use tab_panes::{SidebarDestination, SidebarDrag};
 #[cfg(windows)]
 pub(crate) use tab_panes::{NativeSplit, can_split_drag, drop_native_tab, native_preview, native_split};
@@ -33,7 +35,9 @@ pub(crate) use inspector_pdf::text_result as inspector_text_result;
 pub(crate) use inspector_pdf::{State as InspectorPdf, result as inspector_result, submit as submit_inspector_pdf};
 pub(crate) use shared_inspector::{sync as sync_inspector, toggle as toggle_inspector,
     mode as set_inspector_mode, resize as resize_inspector, accepts as accept_inspector,
-    render as render_inspector, footprint as inspector_footprint};
+    render as render_inspector, footprint as inspector_footprint,
+    render_launcher as render_launcher_inspector, set_launcher_open as set_launcher_inspector,
+    sync_launcher as sync_launcher_inspector};
 mod column_layout;
 mod column_reorder_motion;
 mod pane_controls;
@@ -43,7 +47,7 @@ pub(crate) use tab_panes::{State as PaneState,request_layout,sidebar_motion,layo
     shell as pane_shell,page_shell,panel_mode,chrome_width as pane_chrome_width,activate_focused as activate_focused_pane,restore_focus as restore_active_pane_focus,
     fit_content_geometry,pane_breadcrumb_width,cycle_pane_key,
     native_bridge as pane_native_bridge,idle as panes_idle,can_close_tab as can_close_panes,
-    cancel as cancel_panes,route_operation_details,route_outer_page,session_memory_enabled,persist_owner as persist_pane_owner,
+    cancel as cancel_panes,route_operation_details,close_owner_operation_details,route_outer_page,session_memory_enabled,persist_owner as persist_pane_owner,
     snapshot_panes,can_move_layout_to_page,move_layout_to_page,memory_ready as pane_memory_ready,close_idle as panes_close_idle};
 pub(crate) use pane_controls::{cancel_resize as cancel_width_resize,sidebar_resizing};
 pub(crate) use tab_panes::cancel_resize as cancel_pane_resize;

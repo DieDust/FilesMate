@@ -1,4 +1,5 @@
 use super::page::SearchPage;
+use super::body_progress;
 use crate::{
     Browser, body_content as body,
     input::{Input, Submitted},
@@ -9,14 +10,21 @@ use fm_contracts::{
 };
 use fm_settings::search_preferences::GlobalSearchMode as Mode;
 use gpui::{prelude::*, *};
-use std::{collections::HashSet, path::PathBuf, rc::Rc, sync::atomic::Ordering, time::Duration};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, rc::Rc, sync::atomic::Ordering, time::{Duration, Instant}};
 
 #[path="body_scroll.rs"]
 pub(crate) mod body_scroll;
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct IndexedVisibility {
     pub hidden: HashSet<fm_contracts::FileId>,
     pub show_hidden: bool,
+    pub directory: Option<fm_contracts::IndexDirectoryScope>,
+}
+impl IndexedVisibility {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.show_hidden == other.show_hidden && self.hidden == other.hidden
+            && body::indexed::same_directory_scope(self.directory.as_ref(), other.directory.as_ref())
+    }
 }
 enum Scope {
     Folder { root: PathBuf, worker: body::Session },
@@ -36,11 +44,24 @@ pub(crate) struct ContentView {
     term: String,
     focus_once: bool,
     ticket: u64,
+    body_accepted: bool,
+    authority: Option<u64>,
+    names_request: Option<fm_contracts::Cancel>,
     hits: Vec<body::Hit>,
-    selected: Option<fm_contracts::FileId>,
+    hit_positions: HashMap<fm_contracts::FileId, usize>,
+    folder_names: Vec<body::Hit>,
+    pub(crate) selection: crate::views::body_selection::Selection,
     status: String,
     _subscriptions: Vec<Subscription>,
     _events: Option<Task<()>>,
+}
+impl Drop for ContentView {
+    fn drop(&mut self) {
+        self.cancel_names();
+        if let Scope::Indexed { pending: Some(cancel), .. } = &self.scope {
+            cancel.cancel();
+        }
+    }
 }
 impl ContentView {
     pub(super) fn new(
@@ -80,12 +101,12 @@ impl ContentView {
             if q.read(cx).buffer.marked.is_some() { return; }
             let term = q.read(cx).buffer.text.trim().to_string();
             if term != s.term {
-                s.submit(term, cx);
+                s.submit(term, true, cx);
             }
         });
         let submit = cx.subscribe(&query, |s, q, _: &Submitted, cx| {
             if q.read(cx).buffer.marked.is_none() {
-                s.submit(q.read(cx).buffer.text.trim().to_string(), cx);
+                s.submit_visible(cx);
             }
         });
         let events = (!indexed).then(|| cx.spawn(async move |v, cx| {
@@ -111,8 +132,13 @@ impl ContentView {
             term: String::new(),
             focus_once: true,
             ticket: 0,
+            body_accepted: false,
+            authority: None,
+            names_request: None,
             hits: vec![],
-            selected: None,
+            hit_positions: HashMap::new(),
+            folder_names: vec![],
+            selection: Default::default(),
             status: String::new(),
             _subscriptions: vec![edit, submit],
             _events: events,
@@ -123,9 +149,10 @@ impl ContentView {
             i.buffer.text=term.clone();i.buffer.marked=None;i.buffer.selection=term.len()..term.len();
             i.buffer.anchor=term.len();cx.notify();
         });
-        self.submit(term,cx);
+        if !self.reuses(&term) { self.submit(term,false,cx); }
     }
     pub(super) fn revoke(&mut self) {
+        self.cancel_names();
         match &mut self.scope {
             Scope::Folder { worker, .. } => worker.revoke(),
             Scope::Indexed { pending, .. } => {
@@ -133,33 +160,88 @@ impl ContentView {
             }
         }
         self.hits.clear();
+        self.hit_positions.clear();
+        self.folder_names.clear();
+        self.body_accepted = false;
+        self.selection.clear();
         self.ticket += 1;
     }
-    pub(super) fn result_counts(&self) -> (usize, usize) {
-        (self.hits().len(), usize::from(self.selected_index().is_some()))
+    pub(crate) fn result_counts(&self) -> (usize, usize) {
+        let hits = self.hits();
+        (hits.len(), hits.iter().filter(|hit| self.selection.contains(hit.file.id)).count())
     }
 
     fn return_to_filename(page:&WeakEntity<SearchPage>, owner:&WeakEntity<Self>, cx:&mut App) {
         let Some(view)=owner.upgrade() else{return};
         let _=page.update(cx,|p,cx| {
             if p.body_view().as_ref()==Some(&view){
-                p.revoke_body(cx);
-                p.request_query_focus(cx);
+                p.choose_names(cx);
             }
         });
     }
     pub(crate) fn is_indexed(&self) -> bool { matches!(&self.scope, Scope::Indexed { .. }) }
     pub(crate) fn mode(&self) -> Mode { self.mode }
-    pub(super) fn choose_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.request_input_focus(cx);
-        if self.mode == mode || self.query.read(cx).buffer.marked.is_some() { return; }
+    pub(super) fn choose_mode(&mut self, mode: Mode, visibility: IndexedVisibility, cx: &mut Context<Self>) {
+        if self.query.read(cx).buffer.marked.is_some() {
+            return;
+        }
+        let changed_scope = match &mut self.scope {
+            Scope::Indexed { visibility: current, .. } => {
+                let changed = !current.same_scope(&visibility) || self.authority != body::indexed::source_epoch();
+                *current = visibility;
+                changed
+            }
+            _ => false,
+        };
+        if self.mode == mode && !changed_scope {
+            return;
+        }
         self.mode = mode;
         let label = query_label(self.is_indexed(), mode);
         self.query.update(cx, |input, cx| {
             input.set_placeholder(label);
             cx.notify();
         });
-        self.submit_visible(cx);
+        if changed_scope {
+            self.refresh_visible(cx);
+        } else if mode == Mode::Both {
+            if self.is_indexed() {
+                self.request_indexed_names(false, cx);
+            } else {
+                self.merge_hits(self.folder_names.clone());
+                cx.notify();
+            }
+        } else {
+            self.cancel_names();
+            self.hits.retain(|hit| !hit.snippet_matches.is_empty());
+            self.hits.shrink_to_fit();
+            self.reindex_hits();
+            self.selection.retain(self.hits.iter().map(|hit| hit.file.id));
+            cx.notify();
+        }
+    }
+    fn reuses(&self, term: &str) -> bool {
+        self.body_accepted && self.term == term
+            && (!self.is_indexed() || self.authority == body::indexed::source_epoch())
+    }
+
+    fn reindex_hits(&mut self) {
+        self.hit_positions = self.hits.iter().enumerate().map(|(index, hit)| (hit.file.id, index)).collect();
+    }
+
+    fn merge_hits(&mut self, rows: Vec<body::Hit>) {
+        for hit in rows {
+            match self.hit_positions.entry(hit.file.id) {
+                std::collections::hash_map::Entry::Occupied(found) => {
+                    let current = &mut self.hits[*found.get()];
+                    if !hit.snippet_matches.is_empty() { *current = hit; }
+                }
+                std::collections::hash_map::Entry::Vacant(found) => {
+                    found.insert(self.hits.len());
+                    self.hits.push(hit);
+                }
+            }
+        }
     }
     fn epoch(&self) -> u64 {
         match &self.scope {
@@ -179,27 +261,44 @@ impl ContentView {
         &self.hits
     }
     pub(crate) fn selected_index(&self) -> Option<usize> {
-        let selected = self.selected.as_ref()?;
-        self.hits().iter().position(|hit| &hit.file.id == selected)
+        let hits = self.hits();
+        self.selection.primary().and_then(|id| hits.iter().position(|hit| hit.file.id == id))
+            .or_else(|| hits.iter().position(|hit| self.selection.contains(hit.file.id)))
     }
-    pub(crate) fn choose_row(&mut self, ticket: u64, hit: &body::Hit, cx: &mut Context<Self>) -> bool {
-        if self.ticket != ticket || self.epoch() != hit.epoch ||
-            !self.hits.iter().any(|row| row.file == hit.file) { return false; }
-        self.selected = Some(hit.file.id.clone());
+    pub(crate) fn choose_row(
+        &mut self, ticket: u64, hit: &body::Hit, modifiers: Modifiers, cx: &mut Context<Self>,
+    ) -> bool {
+        if self.ticket != ticket || self.epoch() != hit.epoch
+            || !self.hits.iter().any(|row| row.file == hit.file)
+        {
+            return false;
+        }
+        let order = if modifiers.shift || modifiers.control {
+            self.hits().iter().map(|hit| hit.file.id).collect()
+        } else {
+            Vec::new()
+        };
+        self.selection.pick(hit.file.id, &order, modifiers);
         cx.notify();
         true
     }
 
-    fn submit(&mut self, term: String, cx: &mut Context<Self>) {
+    fn submit(&mut self, term: String, debounce: bool, cx: &mut Context<Self>) {
+        self.cancel_names();
         self.ticket += 1;
         self.term = term;
+        self.body_accepted = false;
+        self.authority = self.is_indexed().then(body::indexed::source_epoch).flatten();
         self.scroll.reset();
         self.hits.clear();
-        self.selected = None;
+        self.hit_positions.clear();
+        self.folder_names.clear();
+        self.selection.clear();
         self.status = if self.term.is_empty(){String::new()}else{"正在查询…".into()};
         match &mut self.scope {
             Scope::Folder { worker, .. } => {
-                if !worker.query(self.ticket,self.term.clone()) {
+                self.body_accepted = worker.query(self.ticket, self.term.clone());
+                if !self.body_accepted {
                     self.status="当前搜索范围不可用，请重新选择目录".into();
                 }
             }
@@ -211,83 +310,138 @@ impl ContentView {
                     Err(message) => { self.status=message; cx.notify(); return; }
                 };
                 let query = body::indexed::Query {
-                    term, ticket: self.ticket, scope: None,
+                    term, ticket: self.ticket, scope: visibility.directory.clone(),
                     hidden: visibility.hidden.clone(), show_hidden: visibility.show_hidden,
                 };
                 let cancel = fm_contracts::Cancel::default();
                 *pending = Some(cancel.clone());
-                Self::search_indexed(query, cancel, self.mode == Mode::Both, cx);
+                self.body_accepted = true;
+                Self::search_indexed(query, cancel, debounce, cx);
+                if self.mode == Mode::Both {
+                    self.request_indexed_names(debounce, cx);
+                }
             }
         }
         cx.notify();
     }
 
-    fn search_indexed(query: body::indexed::Query, cancel: fm_contracts::Cancel, include_names: bool,
-        cx: &mut Context<Self>) {
+    fn cancel_names(&mut self) {
+        if let Some(cancel) = self.names_request.take() {
+            cancel.cancel();
+        }
+    }
+
+    fn request_indexed_names(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let Scope::Indexed { visibility, .. } = &self.scope else { return; };
+        let Ok(term) = body::literal(&self.term) else { return; };
+        if term.is_empty() {
+            return;
+        }
+        let query = body::indexed::Query {
+            term, ticket: self.ticket, scope: visibility.directory.clone(),
+            hidden: visibility.hidden.clone(), show_hidden: visibility.show_hidden,
+        };
+        let cancel = fm_contracts::Cancel::default();
+        self.names_request = Some(cancel.clone());
         let background = cx.background_executor().clone();
+        let started = Instant::now();
         cx.spawn(async move |view, cx| {
-            Timer::after(Duration::from_millis(180)).await;
+            if debounce { Timer::after(Duration::from_millis(180)).await; }
             if cancel.is_cancelled() { return; }
             let ticket = query.ticket;
-            if include_names {
-                let (name_query, name_cancel) = (query.clone(), cancel.clone());
-                let names = background.spawn(async move { body::indexed::names(&name_query, &name_cancel) }).await;
+            let batches = body_progress::start_names(query, cancel.clone(), &background);
+            let mut first = true;
+            while let Ok(rows) = batches.recv().await {
                 if cancel.is_cancelled() { return; }
-                let _ = view.update(cx, |view, cx| {
-                    if view.ticket == ticket {
-                        view.hits = names.unwrap_or_default();
-                        view.status = "正在搜索正文…".into();
-                        cx.notify();
+                let keep = view.update(cx, |page, cx| {
+                    if page.ticket != ticket || page.mode != Mode::Both { return false; }
+                    let count = rows.len();
+                    page.merge_hits(rows);
+                    if std::mem::take(&mut first) {
+                        body_progress::record_first_batch("main", "names", ticket, started, count);
                     }
-                });
+                    cx.notify();
+                    true
+                }).unwrap_or(false);
+                if !keep { return; }
             }
-            let content_cancel = cancel.clone();
-            let result = background.spawn(async move { body::indexed::search(query,&content_cancel) }).await;
             if cancel.is_cancelled() { return; }
-            let _ = view.update(cx, |view, cx| {
-                if view.ticket != ticket { return; }
-                let Scope::Indexed { pending, .. } = &mut view.scope else { return; };
-                pending.take();
-                match result {
-                    Ok(result) => {
-                        let mut positions: std::collections::HashMap<_,_> = view.hits.iter().enumerate()
-                            .map(|(i, hit)| (hit.file.id, i)).collect();
-                        for hit in result.hits {
-                            let count = view.hits.len();
-                            match positions.entry(hit.file.id) {
-                                std::collections::hash_map::Entry::Occupied(index) => view.hits[*index.get()] = hit,
-                                std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(count); view.hits.push(hit); }
-                            }
-                        }
-                        view.status = result.notice;
-                    }
-                    Err(error) => view.status = error,
-                }
-                cx.notify();
+            let _ = view.update(cx, |page, cx| {
+                if page.ticket == ticket { page.names_request.take(); }
             });
         }).detach();
     }
+
+    fn search_indexed(query: body::indexed::Query, cancel: fm_contracts::Cancel,
+        debounce: bool, cx: &mut Context<Self>) {
+        let background = cx.background_executor().clone();
+        let started = Instant::now();
+        cx.spawn(async move |view, cx| {
+            if debounce { Timer::after(Duration::from_millis(180)).await; }
+            if cancel.is_cancelled() { return; }
+            let ticket = query.ticket;
+            let updates = body_progress::start(query, cancel.clone(), &background);
+            let mut first = true;
+            while let Ok(update) = updates.recv().await {
+                if cancel.is_cancelled() { return; }
+                let keep = view.update(cx, |view, cx| {
+                    if view.ticket != ticket { return false; }
+                    if !matches!(&view.scope, Scope::Indexed { pending: Some(_), .. }) { return false; }
+                    match update {
+                        body_progress::Update::Rows(rows) => {
+                            let count = rows.len();
+                            view.merge_hits(rows);
+                            if std::mem::take(&mut first) {
+                                body_progress::record_first_batch("main", "body", ticket, started, count);
+                            }
+                        }
+                        body_progress::Update::Progress(status) => view.status = status,
+                        body_progress::Update::Finished(result) => {
+                            if let Scope::Indexed { pending, .. } = &mut view.scope { pending.take(); }
+                            view.body_accepted = result.is_ok();
+                            view.status = result.unwrap_or_else(|error| error);
+                            cx.notify();
+                            return false;
+                        }
+                    }
+                    cx.notify();
+                    true
+                }).unwrap_or(false);
+                if !keep { return; }
+            }
+        }).detach();
+    }
     fn drain(&mut self, cx: &mut Context<Self>) {
-        let Scope::Folder { worker, .. } = &self.scope else { return; };
-        while let Ok(msg) = worker.rx.try_recv() {
+        loop {
+            let Scope::Folder { worker, .. } = &self.scope else { return; };
+            let Ok(msg) = worker.rx.try_recv() else { return; };
             match msg {
                 body::Update::Changed => {
                     self.hits.clear();
-                    self.selected = None;
+                    self.hit_positions.clear();
+                    self.folder_names.clear();
+                    self.body_accepted = false;
+                    self.selection.clear();
                     self.status = "目录已变更，按回车重新检索".into();
                 }
                 body::Update::Ready(..) => {}
                 body::Update::Rows(t, rows) if t == self.ticket => {
                     let epoch = self.epoch();
+                    self.folder_names = rows.iter().filter(|hit| hit.epoch == epoch && hit.snippet_matches.is_empty()).cloned().collect();
                     self.hits = rows.into_iter().filter(|h| h.epoch == epoch
                         && (self.mode == Mode::Both || !h.snippet_matches.is_empty())).collect();
+                    self.reindex_hits();
+                    self.body_accepted = true;
                     // Count and selection are already in the owning browser's normal results footer.
                     self.status.clear();
                 }
                 body::Update::Rows(..) => continue,
                 body::Update::Error(e) => {
                     self.hits.clear();
-                    self.selected = None;
+                    self.hit_positions.clear();
+                    self.folder_names.clear();
+                    self.body_accepted = false;
+                    self.selection.clear();
                     self.status = e;
                 }
             }
@@ -348,17 +502,19 @@ impl ContentView {
     }
 }
 impl ContentView {
-    pub(super) fn query_notice(&self, cx: &App) -> Option<AnyElement> {
-        if self.status.is_empty() { return None; }
-        let t=self.theme.read(cx);
-        Some(div().min_w_0().px(px(t.gap)).text_color(rgb(t.muted)).child(self.status.clone()).into_any_element())
-    }
+    pub(crate) fn query_notice(&self) -> &str { &self.status }
     pub(crate) fn query_input(&self) -> Entity<Input> {self.query.clone()}
     pub(crate) fn request_input_focus(&mut self,cx:&mut Context<Self>) {self.focus_once=true;cx.notify();}
     pub(crate) fn submit_visible(&mut self,cx:&mut Context<Self>) {
         if self.query.read(cx).buffer.marked.is_none() {
+            let term = self.query.read(cx).buffer.text.trim().to_owned();
+            if !self.reuses(&term) { self.submit(term, false, cx); }
+        }
+    }
+    pub(crate) fn refresh_visible(&mut self,cx:&mut Context<Self>) {
+        if self.query.read(cx).buffer.marked.is_none() {
             let term=self.query.read(cx).buffer.text.trim().to_owned();
-            self.submit(term,cx);
+            self.submit(term,false,cx);
         }
     }
     pub(crate) fn leave(view:&Entity<Self>,cx:&mut App) {

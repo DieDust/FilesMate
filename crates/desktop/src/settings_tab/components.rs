@@ -127,8 +127,8 @@ impl Browser {
         let design = self.settings_design(cx);
         let row_height = design.navigation_height;
         let icon_size = ui_style::Typography::ICON;
-        let padding = if compact { 3. } else { design.card_padding };
-        let gap = design.card_gap;
+        let padding = if compact { 3. } else { 10. };
+        let gap = 9.;
         let label_width = (width - padding * 2. - gap - icon_size - 2.).max(0.);
         let body = ui_style::choice_group_card(&t, ui_style::ChoiceCardState { selected, enabled: true })
             .w(px(width)).min_w_0().min_h(px(row_height)).flex_none()
@@ -143,8 +143,16 @@ impl Browser {
                 .text_size(px(ui_style::Typography::NAVIGATION * design.text_scale)).line_height(relative(1.35))
                 .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .child(label.to_owned())));
-        self.settings_visual_action(id, label, Role::RadioButton,
-            SettingsActionState::Checked(selected), true, body, action, cx)
+        let choice = self.settings_visual_action(id, label, Role::RadioButton,
+            SettingsActionState::Checked(selected), true, body, action, cx);
+        if compact {
+            let label = label.to_owned();
+            div().id(("settings-navigation-hint", id)).child(choice)
+                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: label.clone(), theme: t.clone() }).into())
+                .into_any_element()
+        } else {
+            choice
+        }
     }
 
     pub(crate) fn settings_card(
@@ -163,11 +171,16 @@ impl Browser {
             .gap(px(self.settings_design(cx).card_gap))
     }
 
+    pub(crate) fn settings_sections(&self, cx: &App) -> Div {
+        self.settings_stack(cx).gap(px(self.settings_design(cx).section_gap))
+    }
+
     pub(crate) fn settings_card_with_icon(&self, id: &'static str, title: &str, icon: Option<crate::ui_catalog::Glyph>, width: f32,
         body: impl IntoElement, cx: &App) -> Stateful<Div> {
         let t = self.theme.read(cx);
         let d = self.settings_design(cx);
-        self.settings_focus_events(panel_surface::group(id,title,icon,width,body,t,d),cx)
+        let panel = panel_surface::group(id, title, icon, width, body, t, d);
+        self.settings_focus_events(self.settings_search_reveal(id, panel, cx), cx)
     }
 
     pub(crate) fn selection_tile_content_width(&self, width: f32) -> f32 { (width - 26.).max(0.) }
@@ -212,9 +225,9 @@ impl Browser {
         div().w(px(width.max(0.))).max_w_full().min_w_0().flex_none().flex()
             .when(row.stacked,|body|body.flex_col()).when(!row.stacked,|body|body.items_center())
             .gap(px(if row.stacked { d.card_gap / 2. } else { row.gap }))
-            .py(px(2.))
-            .child(div().w(px(row.label)).min_w_0().flex_none().flex().flex_col().gap(px(2.))
-                .child(self.settings_subtitle(title,cx).w(px(row.label)).min_w_0().flex_none().font_weight(FontWeight::NORMAL))
+            .py(px(d.row_padding))
+            .child(div().w(px(row.label)).min_w_0().flex_none().flex().flex_col().gap(px(3.))
+                .child(self.settings_subtitle(title,cx).w(px(row.label)).min_w_0().flex_none().font_weight(FontWeight::MEDIUM))
                 .when(!detail.is_empty(), |body| body.child(
                     self.settings_note(detail,cx).w(px(row.label.min(540.))).min_w_0().flex_none()
                 )))
@@ -267,7 +280,7 @@ impl Browser {
 
     pub(crate) fn settings_divider(&self, cx: &App) -> Div {
         let theme = self.theme.read(cx);
-        div().w_full().h(px(1.)).flex_none().bg(rgb(ui_style::blend(theme.border, theme.panel, 0.52)))
+        div().w_full().h(px(1.)).flex_none().bg(rgb(ui_style::blend(theme.border, theme.panel, 0.60)))
     }
 }
 

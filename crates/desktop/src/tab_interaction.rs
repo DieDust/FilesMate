@@ -14,20 +14,111 @@ use std::{
 };
 
 impl Browser {
-    pub(crate) fn tab_close_plan(&self, anchor: Option<u64>, scope: CloseScope) -> ClosePlan {
-        let tabs = self
-            .tabs
-            .iter()
-            .map(|tab| policy::Tab {
-                session: tab.session.id,
-                navigable: matches!(tab.kind, TabKind::Directory | TabKind::Home),
-                home: tab.kind == TabKind::Home,
+    pub(super) fn activate_top_tab_from_strip(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activate_page_host_with_focus(session, false, cx) {
+            window.focus(&self.semantic_focus(100 + self.active as u64, cx));
+        }
+    }
+
+    pub(super) fn step_top_tab_from_strip(
+        &mut self, session: u64, direction: isize, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else { return; };
+        let next = if direction < 0 {
+            self.tabs[..index].iter().rfind(|tab| tab.pending_tab_admission.is_none())
+        } else {
+            self.tabs[index + 1..].iter().find(|tab| tab.pending_tab_admission.is_none())
+        };
+        if let Some(session) = next.map(|tab| tab.session.id) {
+            self.activate_top_tab_from_strip(session, window, cx);
+        }
+    }
+
+    pub(crate) fn top_tabs_enabled(&self, cx: &App) -> bool {
+        self.is_primary
+            && self.workspace.as_ref().is_none_or(|binding| binding.embedded.is_none())
+            && self.preferences.read(cx).prefs.workspace.advanced_tabs
+    }
+
+    pub(crate) fn top_tab_is_pinned(&self, session: u64, cx: &App) -> bool {
+        self.top_tabs_enabled(cx)
+            && self.tabs.iter().any(|tab| tab.session.id == session && tab.top_pinned)
+    }
+
+    pub(super) fn set_top_tab_pinned(&mut self, session: u64, pinned: bool, cx: &mut Context<Self>) {
+        if !self.top_tabs_enabled(cx)
+            || self.approved_chrome.batch_closing_tabs
+            || self.pending_tab_close.is_some()
+            || self.session_closing.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session.id == session) else {
+            return;
+        };
+        if tab.pending_tab_admission.is_some() || tab.top_pinned == pinned {
+            return;
+        }
+        tab.top_pinned = pinned;
+        self.accessibility_epoch += 1;
+        self.persist_workspace(cx);
+        cx.notify();
+    }
+
+    fn inactive_top_tab(&self, index: usize, now: Instant) -> bool {
+        let tab = &self.tabs[index];
+        tab.pending_tab_admission.is_none()
+            && policy::inactive_for_cleanup(index == self.active, tab.last_top_activity, now)
+    }
+
+    fn can_cleanup_top_tab(&self, session: u64, cx: &App) -> bool {
+        self.top_tabs_enabled(cx)
+            && self.tabs.iter().position(|tab| tab.session.id == session).is_some_and(|index| {
+                !self.tabs[index].top_pinned && self.inactive_top_tab(index, Instant::now())
             })
-            .collect::<Vec<_>>();
+    }
+
+    fn skip_inactive_tab_close(&mut self, session: u64, cx: &mut Context<Self>) -> bool {
+        if self.approved_chrome.inactive_tab_close_target != Some(session)
+            || self.can_cleanup_top_tab(session, cx)
+        {
+            return false;
+        }
+        self.abandon_inactive_tab_close_wait(cx);
+        true
+    }
+
+    fn abandon_inactive_tab_close_wait(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.approved_chrome.inactive_tab_close_target else { return; };
+        if self.pending_tab_close.is_some_and(|(pending, _)| pending == session) {
+            self.pending_tab_close = None;
+        }
+        let waiting = fm_settings::localization::tr("正在保存该标签的最新视图，确认后关闭");
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session.id == session)
+            .filter(|tab| tab.memory_notice == waiting)
+        {
+            tab.memory_notice.clear();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn tab_close_plan(
+        &self, anchor: Option<u64>, scope: CloseScope, cx: &App,
+    ) -> ClosePlan {
+        let advanced = self.top_tabs_enabled(cx);
+        let now = Instant::now();
+        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| policy::Tab {
+            session: tab.session.id,
+            navigable: matches!(tab.kind, TabKind::Directory | TabKind::Home),
+            home: tab.kind == TabKind::Home,
+            pinned: advanced && tab.top_pinned,
+            inactive: advanced && scope == CloseScope::Inactive && self.inactive_top_tab(index, now),
+        }).collect::<Vec<_>>();
         policy::close_plan(&tabs, anchor, scope)
     }
-    pub(crate) fn tab_scope_can_close(&self, anchor: Option<u64>, scope: CloseScope) -> bool {
-        !self.tab_close_plan(anchor, scope).targets.is_empty()
+
+    pub(crate) fn tab_scope_can_close(&self, anchor: Option<u64>, scope: CloseScope, cx: &App) -> bool {
+        !self.tab_close_plan(anchor, scope, cx).targets.is_empty()
     }
     fn append_home_tab(&mut self, cx: &mut Context<Self>) -> Result<u64,String> {
         // Home has no directory path or directory actor demand. During last-tab
@@ -81,10 +172,11 @@ impl Browser {
             self.operation_error(fm_settings::localization::tr("目录身份尚未就绪，未复制标签；请等待加载完成后重试").into(),cx);
             return;
         }
-        let Some(saved) = self.saved_tab(index) else {
+        let Some(mut saved) = self.saved_tab(index) else {
             return;
         };
-        self.begin_tab_admission(session,saved,cx);
+        saved.pinned = false;
+        let _ = self.begin_tab_admission(session,saved,cx);
     }
     pub(crate) fn request_tab_close(&mut self, session: u64, cx: &mut Context<Self>) {
         if self.session_closing.is_some() {
@@ -93,6 +185,10 @@ impl Browser {
         let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
             return;
         };
+        if self.top_tab_is_pinned(session, cx) {
+            self.operation_error(fm_settings::localization::tr("请先取消固定此标签页").into(), cx);
+            return;
+        }
         if let Some(pending)=&mut self.tabs[index].pending_tab_admission {
             pending.cancel_requested=true;self.poll_tab_admissions(cx);return;
         }
@@ -100,7 +196,7 @@ impl Browser {
             self.operation_error(fm_settings::localization::tr("请完成分栏中的编辑或等待操作结束后关闭").into(),cx);
             return;
         }
-        if !self.tab_scope_can_close(Some(session), CloseScope::One) {
+        if !self.tab_scope_can_close(Some(session), CloseScope::One, cx) {
             return;
         }
         if let Some((pending, _)) = self.pending_tab_close {
@@ -139,6 +235,9 @@ impl Browser {
         self.commit_tab_close(session, cx);
     }
     pub(crate) fn commit_tab_close(&mut self, session: u64, cx: &mut Context<Self>) {
+        if self.skip_inactive_tab_close(session, cx) || self.top_tab_is_pinned(session, cx) {
+            return;
+        }
         let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
             return;
         };
@@ -146,7 +245,7 @@ impl Browser {
             self.operation_error(fm_settings::localization::tr("请完成分栏中的编辑或等待操作结束后关闭").into(),cx);
             return;
         }
-        let plan = self.tab_close_plan(Some(session), CloseScope::One);
+        let plan = self.tab_close_plan(Some(session), CloseScope::One, cx);
         if plan.targets.is_empty() {
             return;
         }
@@ -226,7 +325,7 @@ impl Browser {
         scope: CloseScope,
         cx: &mut Context<Self>,
     ) {
-        let plan = self.tab_close_plan(anchor, scope);
+        let plan = self.tab_close_plan(anchor, scope, cx);
         self.close_captured_tabs(anchor, plan, cx);
     }
     pub(crate) fn close_captured_tabs(
@@ -251,36 +350,45 @@ impl Browser {
         // a full eight-tab batch within its visible limit while saves are pending.
         let home = plan.retained_home;
         let active = self.tabs[self.active].session.id;
-        if plan.targets.contains(&active) {
+        if plan.scope != CloseScope::Inactive && plan.targets.contains(&active) {
             if let Some(keeper) = anchor.filter(|id| !plan.targets.contains(id)).or(home) {
                 self.activate_page_host(keeper, cx);
             }
         }
         self.approved_chrome.batch_closing_tabs = true;
+        let inactive_only = plan.scope == CloseScope::Inactive;
         cx.spawn(async move |host, cx| {
             let mut ui_slice=Instant::now();
             'batch: for target in plan.targets {
-                let started = host
-                    .update(cx, |s, cx| {
-                        if s.session_closing.is_some()
-                            || s.pending_tab_close.is_some()
-                            || s.failed_tab_close == Some(target)
-                        {
-                            return false;
-                        }
-                        if s.tabs.iter().any(|tab| tab.session.id == target) {
-                            s.request_tab_close(target, cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !started {
+                let Some(started) = host.update(cx, |s, cx| {
+                    if !s.tabs.iter().any(|tab| tab.session.id == target)
+                        || s.top_tab_is_pinned(target, cx)
+                        || (inactive_only && !s.can_cleanup_top_tab(target, cx))
+                    {
+                        return Some(false);
+                    }
+                    if s.session_closing.is_some()
+                        || s.pending_tab_close.is_some()
+                        || s.failed_tab_close == Some(target)
+                    {
+                        return None;
+                    }
+                    s.approved_chrome.inactive_tab_close_target = inactive_only.then_some(target);
+                    s.request_tab_close(target, cx);
+                    Some(true)
+                }).ok().flatten() else {
                     break;
+                };
+                if !started {
+                    continue;
                 }
                 let deadline = Instant::now() + Duration::from_secs(6);
                 loop {
                     let progress = host
-                        .update(cx, |s, _| {
+                        .update(cx, |s, cx| {
+                            if s.skip_inactive_tab_close(target, cx) {
+                                return BatchProgress::Advance;
+                            }
                             let live = s.tabs.iter().map(|tab| tab.session.id).collect::<Vec<_>>();
                             policy::batch_progress(
                                 target,
@@ -302,7 +410,9 @@ impl Browser {
                 if ui_slice.elapsed()>=Duration::from_millis(8){Timer::after(Duration::from_millis(1)).await;ui_slice=Instant::now();}
             }
             let _ = host.update(cx, |s, cx| {
+                s.abandon_inactive_tab_close_wait(cx);
                 s.approved_chrome.batch_closing_tabs = false;
+                s.approved_chrome.inactive_tab_close_target = None;
                 cx.notify();
             });
         })

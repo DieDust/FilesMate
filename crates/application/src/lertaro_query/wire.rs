@@ -12,12 +12,17 @@ pub struct Query {
     #[cfg(feature = "experimental-native-filename-index")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_options: Option<fm_contracts::ViewOptions>,
+    #[cfg(feature = "experimental-native-filename-index")]
+    #[serde(default)]
+    pub(super) document_candidates: bool,
 }
 impl Query {
     pub(super) fn filename(text: String, limit: u32, directory: Option<fm_contracts::IndexDirectoryScope>) -> Self {
         Self { text, limit, exact: true, directory,
             #[cfg(feature = "experimental-native-filename-index")]
             native_options: None,
+            #[cfg(feature = "experimental-native-filename-index")]
+            document_candidates: false,
         }
     }
 }

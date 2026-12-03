@@ -1,10 +1,14 @@
 //! Bounded, single-directory ContentSearch worker. The filename actor never constructs this object.
 mod line_hit;
 #[path = "body_content/formats.rs"] mod formats;
+#[path = "body_content/cache.rs"] mod cache;
+#[cfg(feature = "experimental-native-filename-index")]
+#[path = "body_content/postings.rs"] mod postings;
 #[path = "body_content/indexed.rs"]
 pub(crate) mod indexed;
 use fm_contracts::{Cancel, LocatedFile};
 use rusqlite::{Connection, params};
+use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
@@ -35,7 +39,7 @@ unsafe extern "system" {
     fn FindNextChangeNotification(handle: isize) -> i32;
     fn FindCloseChangeNotification(handle: isize) -> i32;
     fn WaitForSingleObject(handle: isize, timeout: u32) -> u32;
-    fn GetFileInformationByHandle(h: isize, info: *mut [u32; 13]) -> i32;
+    fn GetFileInformationByHandle(h: isize, info: *mut BY_HANDLE_FILE_INFORMATION) -> i32;
 }
 struct Watch(isize);
 impl Watch {
@@ -165,7 +169,8 @@ fn scope(root: &Path) -> Result<Vec<File>, String> {
     hold_directory(root, false)
 }
 fn hold_directory(root: &Path, allow_volume_root: bool) -> Result<Vec<File>, String> {
-    if !matches!(root.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
+    if !matches!(root.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
         || !root.is_absolute()
         || (!allow_volume_root && root.parent().is_none())
         || root
@@ -195,9 +200,13 @@ fn hold_directory(root: &Path, allow_volume_root: bool) -> Result<Vec<File>, Str
 fn final_path(f: &File) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let h = f.as_raw_handle() as isize;
-    let count = unsafe { GetFinalPathNameByHandleW(h, std::ptr::null_mut(), 0, 0) };
+    let mut buffer = [0u16; 512];
+    let count = unsafe { GetFinalPathNameByHandleW(h, buffer.as_mut_ptr(), buffer.len() as u32, 0) };
     if count == 0 || count > 32768 {
         return Err(io::Error::last_os_error());
+    }
+    if (count as usize) < buffer.len() {
+        return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count as usize])));
     }
     let mut name = vec![0u16; count as usize];
     let len = unsafe { GetFinalPathNameByHandleW(h, name.as_mut_ptr(), count, 0) };
@@ -209,19 +218,22 @@ fn final_path(f: &File) -> io::Result<PathBuf> {
     )))
 }
 fn plain(path: &Path) -> io::Result<File> {
+    plain_with_information(path).map(|(file, _)| file)
+}
+fn plain_with_information(path: &Path) -> io::Result<(File, BY_HANDLE_FILE_INFORMATION)> {
     let f = OpenOptions::new()
         .read(true)
         .share_mode(1)
         .custom_flags(0x00200000)
         .open(path)?;
-    let mut i = [0u32; 13];
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as isize, &mut i) } == 0 {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as isize, &mut information) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if i[0] & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x400000) != 0 || i[10] != 1 {
+    if information.dwFileAttributes & (0x400 | 0x10 | 0x1000 | 0x40000 | 0x400000) != 0 || information.nNumberOfLinks != 1 {
         return Err(io::Error::other("不是单链接的本地常规文件"));
     }
-    Ok(f)
+    Ok((f, information))
 }
 pub fn current(file: &LocatedFile) -> bool {
     let Some(parent) = file.path.parent() else {

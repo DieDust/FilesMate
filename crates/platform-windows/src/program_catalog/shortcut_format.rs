@@ -25,11 +25,14 @@ fn items(b:&[u8])->Option<Vec<usize>> {
         b.get(at..at.checked_add(size)?)?;result.push(at);at+=size;
     }
 }
-fn property_store(b: &[u8], registered: bool) -> Option<([u8; 16], bool, bool)> {
+fn property_store(b: &[u8], registered: bool) -> Option<(Option<[u8; 16]>, bool, bool)> {
     let mut at=8;let mut volume=None;let mut scalar=false;let mut application_id=false;
     loop {
         let size=u32_at(b,at)? as usize;
-        if size==0 {return (at+4==b.len()).then_some((volume?,scalar,application_id));}
+        if size == 0 {
+            let valid = at + 4 == b.len() && (volume.is_some() || registered && application_id && !scalar);
+            return valid.then_some((volume, scalar, application_id));
+        }
         let s=b.get(at..at.checked_add(size)?)?;
         if size<28 || u32_at(s,4)?!=0x53505331 {return None;}
         if s.get(8..24)?==VOLUME && volume.is_none() {
@@ -65,7 +68,8 @@ fn property_store(b: &[u8], registered: bool) -> Option<([u8; 16], bool, bool)> 
 }
 #[cfg(test)]
 fn property(b: &[u8]) -> Option<([u8; 16], bool)> {
-    property_store(b, false).map(|(volume, scalar, _)| (volume, scalar))
+    let (volume, scalar, _) = property_store(b, false)?;
+    Some((volume?, scalar))
 }
 fn local_info(b:&[u8])->Option<PathBuf> {
     let header=u32_at(b,4)? as usize;
@@ -148,6 +152,7 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
         if flags&bit!=0 {let size=u16_at(bytes,at)? as usize;at=at.checked_add(2+size*if flags&128!=0 {2}else{1})?;bytes.get(..at)?;}
     }
     let mut volume=None;let mut tracker=false;let mut scalar=false;let mut app_id=false;
+    let mut properties_seen = false;
     let mut special=None;let mut known=None;
     loop {
         let size=u32_at(bytes,at)? as usize;
@@ -155,7 +160,13 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
         let b=bytes.get(at..at.checked_add(size)?)?;
         match u32_at(b,4)? {
             0xa0000003 if size==96 && !tracker => tracker=true,
-            0xa0000009 if volume.is_none() => {let (v,s,a)=property_store(b, registered)?;volume=Some(v);scalar=s;app_id=a;},
+            0xa0000009 if !properties_seen => {
+                let (v, s, a) = property_store(b, registered)?;
+                volume = v;
+                scalar = s;
+                app_id = a;
+                properties_seen = true;
+            },
             0xa0000005 if size==16 && special.is_none() => {
                 let id=u32_at(b,8)?;
                 if id!=5 && !(registered && id==u32::MAX) { return None; }
@@ -199,6 +210,26 @@ pub(super) fn parse_shortcut(bytes:&[u8], registered: bool)->Option<Parsed<'_>> 
 mod tests {
     use super::*;
     fn put(b:&mut [u8],at:usize,v:u32) {b[at..at+4].copy_from_slice(&v.to_le_bytes());}
+
+    #[test]
+    fn registered_app_id_can_be_read_without_a_volume_property() {
+        let text: Vec<u16> = "com.squirrel.Discord.Discord".encode_utf16().chain(Some(0)).collect();
+        let size = 45 + text.len() * 2;
+        let mut app = vec![0u8; size];
+        put(&mut app, 0, size as u32);
+        put(&mut app, 4, 0x53505331);
+        app[8..24].copy_from_slice(&APP_MODEL);
+        put(&mut app, 24, size as u32 - 28);
+        put(&mut app, 28, 5);
+        app[33] = 31;
+        put(&mut app, 37, text.len() as u32);
+        for (i, ch) in text.iter().enumerate() {
+            app[41 + 2 * i..43 + 2 * i].copy_from_slice(&ch.to_le_bytes());
+        }
+        let block = store(&[app]);
+        assert_eq!(property_store(&block, true), Some((None, false, true)));
+        assert!(property_store(&block, false).is_none());
+    }
     fn volume()->Vec<u8> {
         let mut b=vec![0;57];put(&mut b,0,57);put(&mut b,4,0x53505331);
         b[8..24].copy_from_slice(&VOLUME);put(&mut b,24,29);put(&mut b,28,104);b[33]=72;b
@@ -246,7 +277,7 @@ mod tests {
         put(&mut application_id, 24, 25);
         let store_data = store(&[application_id.clone(), volume()]);
         assert!(property_store(&store_data, false).is_none());
-        assert_eq!(property_store(&store_data, true), Some(([0;16], false, true)));
+        assert_eq!(property_store(&store_data, true), Some((Some([0;16]), false, true)));
         application_id[47] = 1;
         assert!(property_store(&store(&[application_id,volume()]), true).is_none());
     }
