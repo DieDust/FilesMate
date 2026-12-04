@@ -32,9 +32,15 @@ impl InstalledRoots {
 
 /// Queue-only state. Never an actor admission/root identity receipt.
 /// One value per live Tab, not a separate unbounded producer queue.
-pub(super) struct Pending {pub ticket:Ticket,pub path:PathBuf,pub expected:Option<FileId>,cancel:Cancel}
+pub(super) struct Pending {
+    pub ticket: Ticket,
+    pub path: PathBuf,
+    pub expected: Option<FileId>,
+    pub focus: Option<fm_application::FileFocus>,
+    cancel: Cancel,
+}
 impl Pending {
- pub(super) fn new(ticket:Ticket,path:PathBuf,expected:Option<FileId>,cancel:Cancel)->Self{Self{ticket,path,expected,cancel}}
+ pub(super) fn new(ticket:Ticket,path:PathBuf,expected:Option<FileId>,cancel:Cancel)->Self{Self{ticket,path,expected,focus:None,cancel}}
  fn matches(&self,ticket:Option<Ticket>,path:&std::path::Path,expected:Option<FileId>,closing:bool)->bool{
   !closing&&!self.cancel.is_cancelled()&&ticket==Some(self.ticket)&&path==self.path&&expected==self.expected
  }
@@ -85,8 +91,8 @@ impl Browser {
    pending.cancel.cancel();t.directory_ticket=None;
    self.reload(index,cx);return;
   }
-  match self.directories.client.open_configured(pending.ticket,pending.path.clone(),pending.expected,
-    pending.cancel.clone(),self.directories.reply.clone(),t.query_generation,t.options.clone()){
+  match self.directories.client.open_focused(pending.ticket,pending.path.clone(),pending.expected,
+    pending.cancel.clone(),self.directories.reply.clone(),t.query_generation,t.options.clone(),pending.focus.clone()){
    Ok(true)=>{cx.notify();},
    Ok(false)=>{t.pending_directory_startup=Some(pending);},
    Err(error)=>{

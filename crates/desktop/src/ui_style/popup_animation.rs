@@ -13,6 +13,31 @@ impl PopupAnimation {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SubmenuOpenings {
+    clock: PopupAnimation,
+    visible: Vec<(u64, Option<PopupAnimation>)>,
+}
+
+impl SubmenuOpenings {
+    pub(crate) fn entry(&mut self, depth: usize, owner: u64, animate: bool) -> Option<PopupAnimation> {
+        if let Some(&(previous, entry)) = self.visible.get(depth) {
+            if previous == owner {
+                return entry;
+            }
+        }
+        self.retain_depth(depth);
+        self.clock.begin();
+        let entry = animate.then_some(self.clock);
+        self.visible.push((owner, entry));
+        entry
+    }
+
+    pub(crate) fn retain_depth(&mut self, depth: usize) {
+        self.visible.truncate(depth);
+    }
+}
+
 /// A bounded, one-shot secondary-surface entry. The movement settles ahead of the fade.
 pub fn entry_sample(progress: f32, above_anchor: bool) -> (f32, f32) {
     let p = if progress.is_finite() { progress.clamp(0., 1.) } else { 1. };
@@ -38,5 +63,20 @@ pub fn entry_sample(progress: f32, above_anchor: bool) -> (f32, f32) {
         let mut state=PopupAnimation::default(); state.begin();
         let first=state.id("popup"); assert_eq!(first,state.id("popup"));
         state.begin(); assert_ne!(first,state.id("popup"));
+    }
+
+    #[test]
+    fn submenu_entry_is_bound_to_a_visible_branch() {
+        let mut menus = SubmenuOpenings::default();
+        let id = |entry: Option<PopupAnimation>| entry.map(|value| value.id("submenu"));
+        let parent = id(menus.entry(0, 10, true));
+        let child = id(menus.entry(1, 20, true));
+        assert_eq!(id(menus.entry(0, 10, false)), parent);
+        assert_eq!(id(menus.entry(1, 20, true)), child);
+        assert!(menus.entry(0, 11, false).is_none());
+        assert!(menus.entry(0, 11, true).is_none());
+        assert_ne!(id(menus.entry(1, 20, true)), child);
+        menus.retain_depth(0);
+        assert_ne!(id(menus.entry(0, 10, true)), parent);
     }
 }

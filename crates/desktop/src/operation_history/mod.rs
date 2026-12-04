@@ -1,6 +1,7 @@
 //! Passive history surface; all writes remain in the shared OperationHub.
 use fm_contracts::{
-    FileCommand, FileOperationKind, FileReport, ItemState, LocatedFile, OperationKind, OperationProgress, ThemeSnapshot,
+    FileCommand, FileOperationKind, FileOperationProgress, FileProgressStatus, FileReport, ItemState,
+    LocatedFile, OperationKind, OperationProgress, ThemeSnapshot,
 };
 use fm_operations::coordinator::history::{
     HistoryDirection, HistoryEntry, HistorySnapshot, RecoveryReview, RecoveryStatus,
@@ -30,6 +31,7 @@ pub enum HistoryAction {
     UndoOperation(u64),
     RedoOperation(u64),
     RedoSettings(u64),
+    UndoWorkspace(WorkspaceKey),
     Cancel,
     Open(LocatedFile),
     Locate(LocatedFile),
@@ -52,6 +54,27 @@ pub struct JournalReview {
     pub path: PathBuf,
     pub review: RecoveryReview,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceKey {
+    DeletedTag(i64),
+    ClosedTab(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceRecord {
+    pub key: WorkspaceKey,
+    pub subject: String,
+    pub at_ms: Option<u64>,
+    pub restored: bool,
+    pub can_undo: bool,
+}
+
+pub(crate) fn recorded_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 #[derive(Clone)]
 pub(crate) struct SettingsActivity {
     edit: u64,
@@ -60,13 +83,13 @@ pub(crate) struct SettingsActivity {
 }
 impl SettingsActivity {
     pub(crate) fn new(edit: u64, redo: bool) -> Self {
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let at = recorded_now();
         Self { edit, redo, at }
     }
 }
 
 pub struct HistoryPanel {
+    pub(crate) workspace_records: Vec<WorkspaceRecord>,
     pub(crate) settings_activity: std::collections::VecDeque<SettingsActivity>,
     pub(crate) settings_redo: Option<u64>,
     theme: Entity<ThemeSnapshot>,
@@ -90,8 +113,10 @@ pub struct HistoryPanel {
     compact: bool,
     popup_rows: usize,
     active_operation:bool,
+    live_progress: Option<FileOperationProgress>,
     recovery_tools:bool,
     popup_open:bool,
+    focus_on_open: bool,
     time_generation:u64,
     pub(crate) semantic_frame: Option<crate::semantic::Frame>,
 }
@@ -105,6 +130,7 @@ impl HistoryPanel {
     pub fn new(theme: Entity<ThemeSnapshot>, cx: &mut Context<Self>) -> Self {
         cx.observe(&theme, |_, _, cx| cx.notify()).detach();
         Self {
+            workspace_records: Vec::new(),
             settings_activity: Default::default(),
             settings_redo: None,
             theme,
@@ -128,19 +154,25 @@ impl HistoryPanel {
             compact: true,
             popup_rows: 1,
             active_operation:false,
+            live_progress: None,
             recovery_tools:false,
             popup_open:false,
+            focus_on_open: false,
             time_generation:0,
             semantic_frame: None,
         }
     }
     pub(crate) fn popup_scroll(&self) -> ScrollHandle { self.scroll.clone() }
+    pub(crate) fn popup_entry_id(&self) -> (&'static str, u64) {
+        ("operation-history-entry", self.time_generation)
+    }
     pub(crate) fn configure_popup(&mut self,expanded:bool,cx:&mut Context<Self>) {
         let changed=self.popup_open!=expanded;
         let reset_scroll=popup_scroll::should_reset_on_open(self.popup_open,expanded);
         self.popup_open=expanded;self.compact=true;self.popup_rows=if expanded{128}else{1};
         if changed{
             self.scroll_grab.set(None);
+            self.focus_on_open = expanded;
             self.time_generation=self.time_generation.wrapping_add(1);
             if reset_scroll{self.scroll.set_offset(point(px(0.),px(0.)));}
             if !expanded {
@@ -207,7 +239,7 @@ impl HistoryPanel {
             HistoryAction::ToggleRecoveryTools => { self.recovery_tools = !self.recovery_tools; cx.notify(); return; }
             HistoryAction::SelectReceipt(key, revision) => {
                 if !self.snapshot.as_ref().is_some_and(|s| self.receipt_selection.toggle_at(&s.recent, key, revision)) {
-                    self.feedback = Some("记录已变化，请重新选择。".into());
+                    self.feedback = Some(fm_settings::localization::tr("history.card.changed").into());
                 }
                 self.selected = self.receipt_selection.key.map(|key| key.0);
                 self.file_page = 0;
@@ -224,7 +256,7 @@ impl HistoryPanel {
                         let size = self.picked_records.values().map(Vec::len).sum::<usize>();
                         if size.saturating_add(content.len()) <= 1024 * 1024 {
                             self.picked_records.insert(pick, content);
-                        } else { self.feedback = Some("已选记录过多，请分批隐藏。".into()); }
+                        } else { self.feedback = Some(fm_settings::localization::tr("history.card.too_many_selected").into()); }
                     }
                 }
                 cx.notify();
@@ -267,6 +299,7 @@ impl HistoryPanel {
             HistoryAction::UndoOperation(id) => self.snapshot.as_ref().and_then(|s|undo_target(s,self.busy))==Some(*id),
             HistoryAction::RedoOperation(id) => self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy))==Some(*id),
             HistoryAction::RedoSettings(edit) => self.settings_redo == Some(*edit),
+            HistoryAction::UndoWorkspace(key) => self.workspace_records.iter().any(|row| row.key == *key && row.can_undo),
             HistoryAction::Redo => self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy)).is_some(),
             HistoryAction::Cancel => self.busy,
             HistoryAction::ResumeJournal(path) => {
@@ -358,7 +391,8 @@ impl HistoryPanel {
                 .border_0().bg(rgba(0)).text_color(rgb(t.accent))
                 .text_size(px(t.details_font_size)).flex().items_center().justify_center()
                 .hover(|d|d.bg(crate::ui_style::surface(t,t.hover))))
-            .when(matches!(&action,HistoryAction::UndoOperation(_)),|d|d.border_1().border_color(rgb(t.danger)).text_color(rgb(t.danger)));
+            .when(matches!(&action, HistoryAction::UndoOperation(_) | HistoryAction::RedoOperation(_)),
+                |d| d.border_1().border_color(rgb(t.border)));
         if let Some(frame)=&self.semantic_frame {
             let target=cx.entity().downgrade();
             let run:crate::semantic::Command=std::rc::Rc::new(move|_,cx|{let _=target.update(cx,|panel,cx|panel.dispatch(action.clone(),cx));});
@@ -482,6 +516,9 @@ fn title(entry: &HistoryEntry) -> &'static str {
 }
 fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     let items = &entry.report.items;
+    if items.is_empty() {
+        return (fm_settings::localization::tr("history.card.no_details"), false);
+    }
     if items
         .iter()
         .any(|i| matches!(i.state, ItemState::OutcomeUnknown(_)))
@@ -518,19 +555,46 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    fn running_row(&self, t: &ThemeSnapshot, cx: &mut Context<Self>) -> Div {
+        use fm_settings::localization::tr;
+        let progress = self.live_progress.as_ref();
+        let title = tr(match progress.map(|progress| progress.status) {
+            Some(FileProgressStatus::Paused) => "已暂停",
+            Some(FileProgressStatus::WaitingForConflict) => "history.card.waiting_conflict",
+            Some(FileProgressStatus::CancelRequested) => "history.card.cancelling",
+            _ => "操作进行中…",
+        });
+        let percent = progress.and_then(|progress| progress.percentage).map(|percent| percent.value.min(100));
+        let icon = progress.map_or(crate::ui_catalog::Glyph::History, |progress| operation_glyph(progress.kind));
+        let source = progress.and_then(|progress| progress.source.as_ref())
+            .and_then(|source| source.path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        let cancellable = progress.is_none_or(|progress| progress.controls.cancel.supported);
+        div().w_full().min_w_0().flex().flex_col().gap(px(5.)).p(px(t.gap))
+            .rounded(px(crate::ui_style::Metrics::new(t).row_radius))
+            .bg(crate::ui_style::role_surface(t, crate::ui_style::SurfaceRole::ControlHover))
+            .child(div().flex().items_center().gap(px(t.gap))
+                .child(crate::ui_style::glyph(icon, 15., t.accent))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .when_some(percent, |row, value| row.child(div().text_size(px(t.details_font_size)).child(format!("{value}%"))))
+                .child(self.row_action(9_200_050, tr("取消操作"), HistoryAction::Cancel, cancellable, t, cx)))
+            .when_some(source, |row, source| row.child(div().min_w_0().truncate().text_size(px(t.details_font_size))
+                .text_color(rgb(t.muted)).child(source)))
+            .when_some(percent, |row, value| row.child(div().w_full().h(px(3.)).rounded_full().bg(rgb(t.border))
+                .child(div().w(relative(f32::from(value) / 100.)).h_full().rounded_full().bg(rgb(t.accent)))))
+    }
+
     fn render_compact(&self,t:&ThemeSnapshot,cx:&mut Context<Self>)->AnyElement {
+        use fm_settings::localization::{format, tr};
         let rows=self.render_groups(t,cx);
-        let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.)).track_focus(&self.focus)
+        let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.))
             .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
-            .when(self.active_operation,|d|d.child(div().flex().items_center().gap(px(t.gap))
-                .child(div().flex_1().text_color(rgb(t.muted)).child(fm_settings::localization::tr("操作进行中…")))
-                .child(self.row_action(9_200_050,fm_settings::localization::tr("取消操作"),HistoryAction::Cancel,true,t,cx))))
+            .when(self.active_operation, |d| d.child(self.running_row(t, cx)))
             .when(!self.picked_records.is_empty(), |panel| panel.child(div().flex().items_center().gap(px(6.))
-                .child(div().flex_1().child(format!("已选 {} 项", self.picked_records.len())))
-                .child(self.row_action(9_720_011, "取消选择", HistoryAction::ClearPickedRecords, true, t, cx))
-                .child(self.row_action(9_720_012, "隐藏所选记录", HistoryAction::HidePickedRecords, true, t, cx))))
+                .child(div().flex_1().child(format("history.card.selection_count", &[("count", self.picked_records.len().to_string())])))
+                .child(self.row_action(9_720_011, tr("history.card.clear_selection"), HistoryAction::ClearPickedRecords, true, t, cx))
+                .child(self.row_action(9_720_012, tr("history.card.hide_selected"), HistoryAction::HidePickedRecords, true, t, cx))))
             .child(rows);
-        if !self.hidden_records.is_empty(){root=root.child(self.row_action(9_720_010,"显示隐藏记录",HistoryAction::RestoreHidden,true,t,cx));}
+        if !self.hidden_records.is_empty(){root=root.child(self.row_action(9_720_010,tr("history.card.show_hidden"),HistoryAction::RestoreHidden,true,t,cx));}
         let interrupted = self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown)
             || self.journals.iter().any(|j| j.review.snapshot.as_ref()
                 .is_some_and(|s| s.outcome_unknown || !s.shell_recovery.is_empty()));
@@ -572,6 +636,9 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
         if self.compact {
+            if std::mem::take(&mut self.focus_on_open) && window.is_window_active() {
+                window.focus(&self.focus);
+            }
             let contents = self.render_compact(&t, cx);
             if let Some((key, anchor)) = self.pending_reveal.take()
                 && self.popup_open && self.receipt_selection.key == Some(key)

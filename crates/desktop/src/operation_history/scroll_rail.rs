@@ -11,6 +11,15 @@ impl HistoryPanel{
 pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:&ThemeSnapshot,cx:&mut App)->AnyElement{
     let p=panel.read(cx);let handle=p.scroll.clone();let generation=p.time_generation;let focus=p.scroll_focus.clone();
     let maximum=f32::from(handle.max_offset().height).max(0.);let value=(-f32::from(handle.offset().y)).clamp(0.,maximum);
+    if maximum <= 0.5 {
+        let owner = panel.downgrade();
+        return canvas(|_, _, _| {}, move |_, _, _, cx| {
+            if handle.max_offset().height > px(0.5) {
+                let owner = owner.clone();
+                cx.defer(move |cx| { let _ = owner.update(cx, |_, cx| cx.notify()); });
+            }
+        }).absolute().size_full().into_any_element();
+    }
     let bounds=Rc::new(Cell::new(Bounds::<Pixels>::default()));let measured=bounds.clone();let pressed=bounds.clone();
     let grab=p.scroll_grab.clone();let paint_grab=grab.clone();let press_grab=grab.clone();
     let paint_handle=handle.clone();let press_handle=handle.clone();let key_handle=handle.clone();
@@ -44,5 +53,7 @@ pub(crate) fn render(panel:Entity<HistoryPanel>,frame:&crate::semantic::Frame,t:
             let value=match e.keystroke.key.as_str(){"up"=>old-32.,"down"=>old+32.,"home"=>0.,"end"=>max,_=>return};
             let _=key_panel.update(cx,|p,cx|{if p.popup_open_for(generation){p.set_scroll(value as f64,cx);}});cx.stop_propagation();
         });
-    crate::semantic::element(rail,9_200_070,1,fm_platform_windows::accessibility::Role::Slider,"操作记录垂直滚动条",Some(crate::semantic::Route::HistoryScroll{generation,panel:route_panel}),Some(focus),frame).numeric(value as f64,0.,maximum as f64).into_any_element()
+    crate::semantic::element(rail,9_200_070,1,fm_platform_windows::accessibility::Role::Slider,
+        fm_settings::localization::tr("history.card.scrollbar"),Some(crate::semantic::Route::HistoryScroll{generation,panel:route_panel}),Some(focus),frame)
+        .numeric(value as f64,0.,maximum as f64).into_any_element()
 }

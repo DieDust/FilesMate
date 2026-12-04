@@ -153,7 +153,8 @@ impl Controller {
         if !matches!(command, commands::Command::Create { .. } | commands::Command::Update { .. }
             | commands::Command::Delete { .. } | commands::Command::Reorder { .. }
             | commands::Command::SaveDefinition { .. } | commands::Command::SaveType { .. }
-            | commands::Command::MoveTags { .. } | commands::Command::DeleteTags { .. })
+            | commands::Command::MoveTags { .. } | commands::Command::DeleteTags { .. }
+            | commands::Command::RestoreDeletedTags { .. })
         { return Err("Not a tag catalog command".into()); }
         let revision = self.catalog.as_ref().ok_or("Load tag catalog first")?.revision;
         self.submit(Kind::Mutation, revision, command)

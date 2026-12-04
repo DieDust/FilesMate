@@ -1133,8 +1133,15 @@ impl SearchPanel {
     /// Call on tab/window surface changes, including hidden/settings/directory surfaces.
     pub(crate) fn toggle_host_popup(&mut self,kind:Flyout,bounds:Option<Bounds<Pixels>>,cx:&mut Context<Self>) {
         self.cancel_quick_path();
-        if layout::trigger_owns_popup(self.surface,kind,self.popup){self.cancel_popup(false,cx);return;}
+        if self.popup_trigger_open(kind){self.cancel_popup(false,cx);return;}
         self.open_popup(kind,cx);self.popup_host_anchor=bounds.map(|bounds|(kind,bounds));
+        self.popup_return_focus = Some(format!("search-trigger-{}", kind.key()));
+    }
+    pub(crate) fn popup_trigger_open(&self, kind: Flyout) -> bool {
+        layout::trigger_owns_popup(self.surface, kind, self.popup)
+    }
+    pub(crate) fn bind_host_popup_focus(&mut self, kind: Flyout, focus: FocusHandle) {
+        self.controls.insert(format!("search-trigger-{}", kind.key()), focus);
     }
     pub(crate) fn update_host_popup_anchor(&mut self,kind:Flyout,bounds:Bounds<Pixels>){
         if self.popup_host_anchor.is_some_and(|(owner,_)|owner==kind){self.popup_host_anchor=Some((kind,bounds));}
@@ -1247,12 +1254,20 @@ impl SearchPanel {
                 fm_query::ranking::literal_name_tier(&query, &file.title, file.is_dir)))
                 .unwrap_or(files.len());
         }
+        use crate::search_order_bridge::{self, Effective};
+        let effective = search_order_bridge::read_effective(prefs);
+        let Effective::Valid(current) = &effective else { return files.len(); };
+        if current.mirror_conflict() {
+            return files.len();
+        }
+        if current.order.is_empty() {
+            return if current.lane == crate::compat_order::Lane::Legacy { 0 } else { files.len() };
+        }
         let rank = crate::host_search_page::result_ranking(&prefs.search, true, true);
-        let priority = &rank.type_priority;
-        let order = crate::search_order_bridge::displayed_order(prefs);
-        let app_rank = order.iter().position(|key| *key == crate::search_order_bridge::REGISTERED_APPS)
-            .unwrap_or(priority.len());
-        files.iter().position(|file| usize::from(fm_index::type_rank(&file.title, file.is_dir, priority)) >= app_rank)
+        let order = search_order_bridge::displayed_order_for(&effective);
+        let app_rank = order.iter().position(|key| key == crate::search_order_bridge::REGISTERED_APPS)
+            .unwrap_or(rank.priority_count());
+        files.iter().position(|file| usize::from(fm_index::type_rank(&file.title, file.is_dir, &rank)) >= app_rank)
             .unwrap_or(files.len())
     }
 
@@ -2455,7 +2470,7 @@ impl SearchPanel {
         } else if key == "quick-filter-reset" {
             fm_settings::localization::tr("清除全部筛选").to_owned()
         } else { label.clone() };
-        let tooltip = command.as_ref().map(|p| p.tooltip()).unwrap_or_else(|| accessible_label.clone());
+        let tooltip = command.as_ref().map(|p| p.tooltip(cx)).unwrap_or_else(|| accessible_label.clone());
         let tooltip_theme = t.clone();
         let quick_feedback = self.surface == Surface::Quick && kind == Kind::Icon
             && !disabled && (quick_icon_action(key) || matches!(key, "search-submit" | "search-trigger-matching"));
@@ -4044,7 +4059,10 @@ impl SearchPanel {
             cx.notify();
             true
         } else if self.popup.is_some() {
-            self.cancel_popup(true, cx);
+            let submenu_closed = self.command_popup.as_ref().is_some_and(|popup| {
+                popup.menu.update(cx, |menu, cx| menu.escape_submenu(cx))
+            });
+            if !submenu_closed { self.cancel_popup(true, cx); }
             true
         } else {
             false

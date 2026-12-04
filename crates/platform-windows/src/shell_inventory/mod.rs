@@ -11,6 +11,8 @@ mod registry;
 mod attribution;
 #[cfg(windows)]
 pub(crate) use attribution::command_sources;
+#[cfg(windows)]
+pub use attribution::static_file_commands;
 
 const MAX_RECORDS: usize = 1024;
 const MAX_CHILDREN: usize = 256;

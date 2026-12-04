@@ -36,6 +36,8 @@ struct Gesture {
     start: (f32, f32),
     pointer: (f32, f32),
     scrolled: bool,
+    dragged: bool,
+    parent_click_count: Option<usize>,
     depths: BTreeMap<usize, u32>,
     mode: SelectionMode,
     cells: Vec<CellHit>,
@@ -49,7 +51,7 @@ impl Gesture {
 #[derive(Clone)]
 struct PaintedRow {key:fm_contracts::item_interaction::ItemKey,name:crate::item_interaction::NameHit,item:crate::item_interaction::NameHit}
 #[derive(Default)]
-pub(crate) struct State {pub viewport:Cell<Option<Bounds<Pixels>>>,gesture:Option<Gesture>,pending:Option<feedback::Pending<Binding,fm_contracts::item_interaction::ItemKey>>,painted:std::collections::BTreeMap<usize,PaintedRow>,pointer:input::Pointer<fm_contracts::item_interaction::ItemKey>}
+pub(crate) struct State {pub viewport:Cell<Option<Bounds<Pixels>>>,gesture:Option<Gesture>,pending:Option<feedback::Pending<Binding,fm_contracts::item_interaction::ItemKey>>,painted:std::collections::BTreeMap<usize,PaintedRow>,pointer:input::Pointer<fm_contracts::item_interaction::ItemKey>,previous_blank_click:Option<Ticket>}
 impl State {
  pub fn active(&self)->bool{self.gesture.is_some()}
  pub(crate) fn selection_pending(&self)->bool{self.pending.is_some()}
@@ -78,16 +80,20 @@ impl Browser {
  pub(crate) fn register_directory_item_hits(&mut self,index:usize,key:Option<fm_contracts::item_interaction::ItemKey>,name:crate::item_interaction::NameHit,item:crate::item_interaction::NameHit){
   if let Some(key)=key {self.directory_marquee.painted.insert(index,PaintedRow{key,name,item});}
  }
- pub(crate) fn directory_pointer_down(&mut self,cx:&mut Context<Self>){
+ pub(crate) fn directory_pointer_down(&mut self,e:&MouseDownEvent,cx:&mut Context<Self>){
   if !self.directory_pointer_scoped(){return;}
   // A new press alone does not replace selection. Preserve the admitted
   // selection's ack barrier so it cannot arm a drag from stale one/group bits.
   if self.directory_marquee.cancel_gesture_only(){record(serde_json::json!({"event":"directory_marquee_cancelled"}));cx.notify();}
   self.directory_marquee.pointer.reset();
+  if e.click_count != 2 || e.modifiers.modified() {
+   self.directory_marquee.previous_blank_click = None;
+  }
  }
  pub(crate) fn directory_pointer_item(&mut self,key:Option<fm_contracts::item_interaction::ItemKey>){
   if !self.directory_pointer_scoped(){return;}
   if let Some(key)=key {self.directory_marquee.pointer.item(key);}
+  self.directory_marquee.previous_blank_click = None;
  }
  pub(crate) fn directory_pointer_click(&self,key:fm_contracts::item_interaction::ItemKey)->bool{
   !self.directory_pointer_scoped()||self.directory_marquee.pointer.accepts_click(key)
@@ -128,16 +134,17 @@ impl Browser {
   // A paint-only pending ack must not swallow Escape's real cancel route.
   active
  }
- fn marquee_cells(&self,b:Binding)->Option<Vec<CellHit>>{
+ fn marquee_cells(&self,b:Binding,cx:&App)->Option<Vec<CellHit>>{
   let g=b.geometry;let v=b.viewport;let left=f32::from(v.origin.x);let top=f32::from(v.origin.y);let width=f32::from(v.size.width);let height=f32::from(v.size.height);
   if width<=0.||height<=0.||g.band_height<=0.||g.item_width<=0.{return None;}
   let first=(b.vertical.max(0.)/g.band_height).floor() as usize;let end=((b.vertical+height).max(0.)/g.band_height).ceil() as usize;
   let columns=if g.kind==views::LayoutKind::List {let stride=g.item_width+g.gap;(b.horizontal.max(0.)/stride).floor()as usize..(((b.horizontal+width).max(0.)/stride).ceil()as usize).min(g.column_count(b.rows))}else{0..g.columns};
   let mut cells=Vec::new();let clip=Rect{x:left,y:top,w:width,h:height};
+  let row_width=if g.kind==views::LayoutKind::Details{self.view_columns(cx).column_end()}else{g.item_width};
   for band in first..end.min(g.bands(b.rows)){for column in columns.clone(){
    let index=if g.kind==views::LayoutKind::List{column.checked_mul(g.list_rows)?.checked_add(band)?}else{band.checked_mul(g.columns)?.checked_add(column)?};if index>=b.rows{continue;}
-   let x=if g.kind==views::LayoutKind::Details{left}else{left+column as f32*(g.item_width+g.gap)-b.horizontal};
-   let rect=Rect{x,y:top+band as f32*g.band_height-b.vertical,w:if g.kind==views::LayoutKind::Details{width}else{g.item_width},h:if g.kind==views::LayoutKind::Icons{g.highlight_height}else{g.band_height}};
+   let x=left+column as f32*(g.item_width+g.gap)-b.horizontal;
+   let rect=Rect{x,y:top+band as f32*g.band_height-b.vertical,w:row_width,h:if g.kind==views::LayoutKind::Icons{g.highlight_height}else{g.band_height}};
    if !rect.intersects(clip){continue;}if cells.len()>=DIRECTORY_MARQUEE_LIMIT*4{return None;}
    let painted=self.directory_marquee.painted.get(&index).filter(|p|self.tabs[self.active].cache.get(&index).is_some_and(|r|r.available)&&self.interaction_key(index)==Some(p.key));
    let regions=painted.map(|p|{let mut regions=p.name.borrow().clone();regions.extend(p.item.borrow().iter().copied());regions}).unwrap_or_default();
@@ -169,7 +176,7 @@ impl Browser {
   if !self.directory_marquee.pointer.can_begin_blank(){return false;}
   self.directory_marquee_cancel(cx);let Some(binding)=self.marquee_binding(w,cx)else{return false;};
   if cx.has_active_drag(){return false;}
-  let Some(cells)=self.marquee_cells(binding)else{return false;};let point=(f32::from(e.position.x),f32::from(e.position.y));
+  let Some(cells)=self.marquee_cells(binding,cx)else{return false;};let point=(f32::from(e.position.x),f32::from(e.position.y));
   if !binding.viewport.contains(&e.position)
       || cells.iter().any(|c|(!search_padding || !c.available) && c.rect.contains(point.0,point.1))
   {return false;}
@@ -177,8 +184,11 @@ impl Browser {
   if !self.directory_marquee.pointer.blank(){return false;}
   // A bubbled item press is not a selection intent. Revoke only an admitted blank gesture.
   self.selection_intent_started();
+  let parent_click_count = (matches!(e.click_count, 1 | 2) && !e.modifiers.modified()
+      && self.blank_parent_available(cx)).then_some(e.click_count);
   self.directory_marquee.gesture=Some(Gesture {
-   binding, start: binding.content_point(point), pointer: point, scrolled: false,
+   binding, start: binding.content_point(point), pointer: point, scrolled: false, dragged: false,
+   parent_click_count,
    depths: BTreeMap::new(), mode: if e.modifiers.control { SelectionMode::Toggle }
     else if e.modifiers.shift { SelectionMode::Add } else { SelectionMode::Replace },
    cells, preview: None,
@@ -201,8 +211,10 @@ impl Browser {
    }
   }
   let rect = gesture.content_rect();
-  gesture.preview = if rect.w < 3. && rect.h < 3. { None }
-   else { self.marquee_hits(&gesture, cx).ok().map(|indices| indices.into_iter().collect()) };
+  let in_drag = rect.w >= 3. || rect.h >= 3.;
+  gesture.dragged |= in_drag;
+  gesture.preview = if in_drag { self.marquee_hits(&gesture, cx).ok().map(|indices| indices.into_iter().collect()) }
+   else { None };
   self.directory_marquee.gesture = Some(gesture);
  }
 
@@ -239,6 +251,11 @@ impl Browser {
   self.cancel_stale_marquee(w,cx);
   let Some(mut gesture) = self.directory_marquee.gesture.take() else { return true; };
   gesture.pointer = gesture.binding.pointer(e.position);
+  if self.blank_parent_click(&gesture, e, cx) {
+   self.navigate_parent(cx);
+   cx.notify();
+   return true;
+  }
   let indices = self.marquee_hits(&gesture, cx);
   match indices {
    Ok(indices)=>{
@@ -263,6 +280,31 @@ impl Browser {
    }
    Err(error)=>self.operation_error(fm_settings::localization::tr(error).into(),cx),
   }cx.notify();true
+ }
+ fn blank_parent_available(&self, cx: &App) -> bool {
+  let tab = &self.tabs[self.active];
+  tab.kind == TabKind::Directory && tab.options.query.is_none() && tab.options.search.is_none()
+   && self.preferences.read(cx).prefs.opening.double_click_blank_parent
+   && !self.approved_chrome.has_popup() && !self.file_context_requested()
+   && !self.view_menu.open && !self.operation_decision_open(cx)
+ }
+
+ fn blank_parent_click(&mut self, gesture: &Gesture, event: &MouseUpEvent, cx: &App) -> bool {
+  let previous = self.directory_marquee.previous_blank_click.take();
+  let rect = gesture.content_rect();
+  let (x, y) = gesture.pointer;
+  if gesture.dragged || gesture.scrolled || rect.w >= 3. || rect.h >= 3.
+   || !gesture.binding.viewport.contains(&event.position) || event.modifiers.modified()
+   || !self.blank_parent_available(cx) || gesture.cells.iter().any(|cell| cell.rect.contains(x, y))
+  {
+   return false;
+  }
+  match gesture.parent_click_count {
+   Some(1) => self.directory_marquee.previous_blank_click = Some(gesture.binding.ticket),
+   Some(2) => return previous == Some(gesture.binding.ticket),
+   _ => {}
+  }
+  false
  }
  pub(crate) fn render_directory_marquee(&self,cx:&App)->AnyElement{
   let Some(gesture)=self.directory_marquee.gesture.as_ref()else{return div().into_any_element();};

@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+mod deletion_history;
+pub use deletion_history::TagDeletion;
+
 const APPLICATION_ID: i64 = 0x464d5447;
 pub const TAG_LIMIT: usize = 256;
 pub const TYPE_LIMIT: usize = 64;
@@ -45,6 +48,7 @@ pub struct Snapshot {
     pub tags: Vec<Tag>,
     pub types: Vec<TagType>,
     pub type_by_tag: BTreeMap<i64, i64>,
+    pub deletions: Vec<TagDeletion>,
 }
 impl Snapshot {
     pub fn tag_type(&self, tag: i64) -> Option<i64> {
@@ -237,6 +241,7 @@ impl Store {
             ).map_err(error)?;
             tx.commit().map_err(error)?;
         }
+        deletion_history::ensure_schema(&db)?;
         Ok(Self { db, path })
     }
     pub fn path(&self) -> &Path {
@@ -293,8 +298,9 @@ impl Store {
         let type_by_tag = tx.prepare("SELECT tag_id,type_id FROM tag_type_binding")
             .map_err(error)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(error)?.collect::<rusqlite::Result<BTreeMap<_, _>>>().map_err(error)?;
+        let deletions = deletion_history::read(&tx)?;
         tx.commit().map_err(error)?;
-        Ok(Snapshot { revision, tags, types, type_by_tag })
+        Ok(Snapshot { revision, tags, types, type_by_tag, deletions })
     }
     pub fn create(
         &mut self,
@@ -456,16 +462,11 @@ impl Store {
     pub fn delete_tags(&mut self, ids: &[i64], expected: u64, cancel: &Cancel) -> Result<Change<()>> {
         validate_tag_ids(ids)?;
         self.write(expected, cancel, |tx| {
-            let mut changed = false;
-            for id in ids {
-                cancelled(cancel)?;
-                changed |= tx.execute("DELETE FROM tag WHERE id=?1", [id]).map_err(error)? > 0;
-            }
-            if changed {
-                tx.execute("DELETE FROM file WHERE NOT EXISTS(SELECT 1 FROM assignment WHERE file_key=file.identity)", []).map_err(error)?;
-            }
-            Ok(((), changed))
+            deletion_history::archive(tx, ids, cancel).map(|changed| ((), changed))
         })
+    }
+    pub fn restore_deleted_tags(&mut self, id: i64, expected: u64, cancel: &Cancel) -> Result<Change<()>> {
+        self.write(expected, cancel, |tx| deletion_history::restore(tx, id).map(|()| ((), true)))
     }
     pub fn reorder(&mut self, ids: &[i64], expected: u64, cancel: &Cancel) -> Result<Change<()>> {
         if ids.len() > TAG_LIMIT || ids.iter().collect::<HashSet<_>>().len() != ids.len() {

@@ -5,6 +5,10 @@ pub(super) fn address_selection(has_address: bool, input_busy: bool, text: &str)
     (has_address && !input_busy).then_some(0..text.len())
 }
 
+pub(super) fn context_menu_key(key: &str, shift: bool, other_modifiers: bool) -> bool {
+    !other_modifiers && if shift { key == "f10" } else { matches!(key, "apps" | "menu") }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ParentTarget { Stay, Home, Directory(PathBuf) }
 
@@ -31,6 +35,16 @@ mod tests {
     fn address_command_does_not_interrupt_inline_name_edit_or_pages_without_an_address() {
         assert_eq!(address_selection(true, true, "new name.txt"), None);
         assert_eq!(address_selection(false, false, ""), None);
+    }
+
+    #[test]
+    fn only_the_menu_key_and_shift_f10_open_context_menus() {
+        assert!(context_menu_key("apps", false, false));
+        assert!(context_menu_key("menu", false, false));
+        assert!(context_menu_key("f10", true, false));
+        assert!(!context_menu_key("f10", false, false));
+        assert!(!context_menu_key("f10", true, true));
+        assert!(!context_menu_key("menu", true, false));
     }
 
     #[test]

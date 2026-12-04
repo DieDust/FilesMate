@@ -262,7 +262,12 @@ pub(super) fn zone(s: &Browser, cx: &Context<Browser>) -> Option<AnyElement> {
             update_preview(s, session, plan, false, cx);
         }))
         .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<PinDrag>, _, cx| {
-            let plan = pin_directory(s, e.drag(cx), cx).and_then(|_| current_plan(s, session, e.bounds, e.event.position));
+            let position = e.event.position;
+            let plan = if folder_tabs::at_position(s, position, cx).is_some() {
+                None
+            } else {
+                pin_directory(s, e.drag(cx), cx).and_then(|_| current_plan(s, session, e.bounds, position))
+            };
             update_preview(s, session, plan, false, cx);
         }))
         .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<SidebarDrag>, _, cx| {
@@ -278,6 +283,11 @@ pub(super) fn zone(s: &Browser, cx: &Context<Browser>) -> Option<AnyElement> {
         .can_drop(move |drag, w, cx| {
             let Some(host) = owner.upgrade() else { return false; };
             let s = host.read(cx);
+            if let Some(pin) = drag.downcast_ref::<PinDrag>()
+                && folder_tabs::at_position(s, w.mouse_position(), cx).is_some()
+            {
+                return pin_directory(s, pin, cx).is_some();
+            }
             current_plan(s, session, allow.get(), w.mouse_position()).is_some() && (
                 drag.downcast_ref::<TabDrag>().is_some_and(|drag| tab_index(s, drag, owner.entity_id()).is_some())
                     || drag.downcast_ref::<PinDrag>().is_some_and(|drag| pin_directory(s, drag, cx).is_some())
@@ -295,7 +305,12 @@ pub(super) fn zone(s: &Browser, cx: &Context<Browser>) -> Option<AnyElement> {
             }
         }))
         .on_drop(cx.listener(move |s, drag: &PinDrag, w, cx| {
-            let Some(plan) = current_plan(s, session, area.get(), w.mouse_position()) else { return; };
+            let position = w.mouse_position();
+            if let Some(target) = folder_tabs::at_position(s, position, cx) {
+                folder_tabs::accept_reference(s, target, drag, cx);
+                return;
+            }
+            let Some(plan) = current_plan(s, session, area.get(), position) else { return; };
             if let Some(file) = pin_directory(s, drag, cx) { submit(s, session, plan, PaneContent::Folder(file), cx); }
         }))
         .on_drop(cx.listener(move |s, drag: &SidebarDrag, w, cx| {

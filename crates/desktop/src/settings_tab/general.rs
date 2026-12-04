@@ -3,6 +3,7 @@ mod controls;
 mod scene;
 mod runtime;
 mod home_components;
+pub(super) use controls::TabTitleLimit;
 use super::appearance::{SettingsActionState, SettingsUi};
 use super::settings_search::{HOME_SWITCHES_REVEAL, STARTUP_OPENING_REVEAL};
 use crate::{Browser, ui_catalog::Glyph, ui_style};

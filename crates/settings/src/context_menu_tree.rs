@@ -128,7 +128,8 @@ pub fn indexed_default_tree(catalog:&BTreeSet<String>)->Result<MenuTree,Error> {
     }
     let more=t.add(Kind::Group("更多操作".into()),None,catalog)?;
     for key in catalog.iter().filter(|k|!matches!(k.as_str(),"system-open"|"system-copy-path"|"system-reveal"|"system-preview"|NATIVE_ESCAPE)){
-        t.add(Kind::Command(key.clone()),Some(more),catalog)?;
+        let id=t.add(Kind::Command(key.clone()),Some(more),catalog)?;
+        if key==super::SEARCH_COMMANDS {t.hide(id,catalog)?;}
     }
     if catalog.contains(NATIVE_ESCAPE){t.add(Kind::Command(NATIVE_ESCAPE.into()),None,catalog)?;}
     Ok(t)
@@ -142,10 +143,12 @@ pub fn default_tree(catalog:&BTreeSet<String>)->Result<MenuTree,Error> {
     }
     let more=t.add(Kind::Group("更多操作".into()),None,catalog)?;
     for key in catalog {
-        if key==NATIVE_ESCAPE||key=="system-properties"||t.nodes.iter().any(|n|matches!(&n.kind,Kind::Command(k)if k==key)){continue;}
-        t.add(Kind::Command(key.clone()),Some(more),catalog)?;
+        if matches!(key.as_str(), NATIVE_ESCAPE|"system-properties"|super::COMPRESS_COPY)
+            || t.nodes.iter().any(|n|matches!(&n.kind,Kind::Command(k)if k==key)){continue;}
+        let id=t.add(Kind::Command(key.clone()),Some(more),catalog)?;
+        if key==super::SEARCH_COMMANDS {t.hide(id,catalog)?;}
     }
-    for key in ["system-properties",NATIVE_ESCAPE] {
+    for key in ["system-properties",super::COMPRESS_COPY,NATIVE_ESCAPE] {
         if catalog.contains(key){t.add(Kind::Command(key.into()),None,catalog)?;}
     }
     Ok(t)

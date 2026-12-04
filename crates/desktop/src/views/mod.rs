@@ -259,6 +259,7 @@ impl Browser {
             tab.geometry = geometry;
             if let Some(restore)=&mut tab.restored_viewport {restore.applied(geometry);}
         }
+        self.reveal_focused_file();
     }
     pub(super) fn view_columns(&self, cx: &App) -> columns::Layout {
         let p = &self.preferences.read(cx).prefs;
@@ -646,7 +647,6 @@ impl Browser {
                 .items_center()
                 .gap(px(layout.gap))
                 .pl(px(layout.left))
-                .pr(px(layout.right))
                 .children(layout.cells.iter().copied().map(|(column, width)| {
                     let (value, tag_color) = if column == fm_settings::Column::Name {
                         let label = if status.is_empty() { display_name.to_owned() }
@@ -972,11 +972,17 @@ impl Browser {
         let item_regions=presentation::item_regions(g,layout,&t,&self.view_details_metrics(&t,cx),row.depth);
         let press_name = name_hit.clone(); let press_item = search_icon.clone();
         let press_control = control_hit.clone();
+        let middle_name = name_hit.clone();
+        let middle_item = search_icon.clone();
+        let middle_control = control_hit.clone();
         let context_name = name_hit.clone(); let context_item = item_hit.clone();
         let context_control = control_hit.clone();
+        let warm_name = name_hit.clone();
+        let warm_item = item_hit.clone();
+        let warm_control = control_hit.clone();
         self.register_directory_item_hits(index,expected,name_hit.clone(),item_hit.clone());
         // On search rows, a painted name or icon can originate a file drag.
-        // The full body remains a selection hit region, even where it is blank.
+        // The row ends at the last Details column. The viewport owns any space after it.
         let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), search_icon, control_hit, false, None, None, false, cx);
         let display_selected = self.directory_marquee_selected(index, selected);
         let icon_view = g.kind == LayoutKind::Icons;
@@ -1038,7 +1044,7 @@ impl Browser {
         semantic::element(
             presentation::row_frame(g, layout)
                 .id(("row", id.0 as u64)).group("directory-row").track_focus(&focus)
-                .child(presentation::row_highlight_with_region(index, display_selected, self.preferences.read(cx).prefs.view.alternating_rows, g, layout, &t,item_regions))
+                .child(presentation::row_highlight_with_region(index, display_selected, false, g, layout, &t,item_regions))
                 .children(drop_feedback)
                 .child(crate::drag_visuals::directory_item_hint(g,layout,&t,item_regions,hint,
                     !self.directory_marquee.active() && self.file_context.menu.is_none()
@@ -1097,6 +1103,32 @@ impl Browser {
                         w.focus(&click_focus);
                     }),
                 )
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |host, event: &MouseDownEvent, _, cx| {
+                    if editing_name { return; }
+                    let position = Some(event.position);
+                    let name = crate::item_interaction::name_contains(&middle_name, position);
+                    let item = crate::item_interaction::name_contains(&middle_item, position);
+                    let control = crate::item_interaction::name_contains(&middle_control, position);
+                    if matches!(control_policy::press_target(name, item, control), control_policy::PressTarget::Item)
+                        && let Some(key) = expected
+                        && host.open_middle_clicked_folder(index, key, event, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_move(cx.listener(move |host, event: &MouseMoveEvent, window, cx| {
+                    if !editing_name && event.pressed_button.is_none() && window.is_window_active()
+                        && let Some(key) = expected
+                    {
+                        let position = Some(event.position);
+                        let name = crate::item_interaction::name_contains(&warm_name, position);
+                        let item = crate::item_interaction::name_contains(&warm_item, position);
+                        let control = crate::item_interaction::name_contains(&warm_control, position);
+                        if control_policy::context_targets_item(name, item, control) {
+                            host.prepare_file_context_for_pointer(index, key, cx);
+                        }
+                    }
+                }))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                     // The painted row includes gutters; only actual item/control pixels
                     // own a file menu. Blank space bubbles to the directory menu.
@@ -1207,7 +1239,7 @@ impl Browser {
         let columns = geometry.column_count(rows);
         let stride = geometry.item_width + geometry.gap;
         let row_width = if geometry.kind == LayoutKind::Details {
-            layout.content_width.max(geometry.item_width)
+            layout.column_end()
         } else {
             geometry.item_width
         };
@@ -1296,6 +1328,8 @@ impl Browser {
                     DIRECTORY_PAGE, DIRECTORY_UI_PAGES);
                 s.request_range(source, cx);
                 let layout = s.view_columns(cx);
+                let theme = s.view_presentation_theme(cx);
+                let alternating = s.preferences.read(cx).prefs.view.alternating_rows;
                 let frame = s
                     .accessibility_frame
                     .as_ref()
@@ -1330,14 +1364,20 @@ impl Browser {
                                 );
                             }
                         }
-                        div()
+                        let row = div()
                             .id(("view-band", band))
                             .h(px(g.band_height))
                             .w_full()
                             .flex()
                             .gap(px(g.gap))
-                            .children(items)
-                            .into_any_element()
+                            .children(items);
+                        // The stripe fills the table viewport; the child row's
+                        // hitbox still ends at its last column.
+                        if g.kind == LayoutKind::Details {
+                            presentation::details_band(row, band, alternating, &theme).into_any_element()
+                        } else {
+                            row.into_any_element()
+                        }
                     })
                     .collect::<Vec<_>>()
             }),
@@ -1383,7 +1423,7 @@ impl Browser {
                     window.request_animation_frame();
                 }
             }).absolute().size_full())
-            .capture_any_mouse_down(cx.listener(|s,e:&MouseDownEvent,_,cx|{if e.button==MouseButton::Left{s.tabs[s.active].take_viewport_control("viewport-pointer");s.directory_pointer_down(cx);}}))
+            .capture_any_mouse_down(cx.listener(|s,e:&MouseDownEvent,_,cx|{if e.button==MouseButton::Left{s.tabs[s.active].take_viewport_control("viewport-pointer");s.directory_pointer_down(e,cx);}}))
             .on_mouse_down(MouseButton::Left,cx.listener(|s,e:&MouseDownEvent,w,cx|{if s.directory_marquee_begin(e,w,cx){cx.stop_propagation();}}))
             .capture_any_mouse_up(cx.listener(|s,e:&MouseUpEvent,w,cx|s.directory_pointer_up(e,w,cx)))
             .on_mouse_up_out(MouseButton::Left,cx.listener(|s,e:&MouseUpEvent,w,cx|{if s.directory_marquee_finish(e,w,cx){cx.stop_propagation();}}))

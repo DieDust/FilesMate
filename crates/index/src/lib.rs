@@ -2844,6 +2844,7 @@ DirectoryCommand::FolderSizeValidatePending {binding,..} | DirectoryCommand::Fol
                             | DirectoryCommand::Page { ticket, .. }
                             | DirectoryCommand::Anchor { ticket, .. }
                             | DirectoryCommand::Select { ticket, .. }
+                            | DirectoryCommand::FocusFile { ticket, .. }
                             | DirectoryCommand::AlphabetJump { ticket, .. } | DirectoryCommand::Diagnostics { ticket, .. }
                             | DirectoryCommand::Details { ticket, .. }
                             | DirectoryCommand::Capture { ticket, .. }

@@ -196,9 +196,12 @@ fn take_cached_page<T>(page: &mut [Option<T>]) -> Option<Vec<T>> {
     Some(page.iter_mut().filter_map(Option::take).collect())
 }
 
-pub(crate) fn names(query: &Query, cancel: &Cancel) -> Result<Vec<Hit>, String> {
+pub(crate) fn names(query: &Query, ranking: fm_contracts::SearchRanking, cancel: &Cancel) -> Result<Vec<Hit>, String> {
     if cancel.is_cancelled() { return Err("文件名搜索已取消".into()); }
-    let options = query_options(query, &query.term);
+    let mut options = query_options(query, &query.term);
+    if let Some(snapshot) = options.search.as_mut() {
+        snapshot.ranking = ranking;
+    }
     let entries = collect_rows(query, options, Instant::now() + BUDGET, cancel)?.entries;
     Ok(entries.into_iter().map(|entry| Hit {
         file: entry.file.clone(), entry, snippet: String::new(), snippet_matches: Vec::new(),

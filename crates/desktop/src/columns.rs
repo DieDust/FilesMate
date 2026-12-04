@@ -159,6 +159,10 @@ pub struct Layout {
     pub right: f32,
 }
 impl Layout {
+    pub fn column_end(&self) -> f32 {
+        self.content_width - self.right
+    }
+
     /// A temporary display projection for untouched ordinary multi-pane defaults.
     /// The host scopes this to Details panes; explicit settings and live resize
     /// previews are deliberately excluded even when their values equal defaults.

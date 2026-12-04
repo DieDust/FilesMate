@@ -20,6 +20,7 @@ pub struct State {
     pub open:bool,
     pub focus:FocusHandle,
     pub focus_pending:bool,
+    entry: ui_style::PopupAnimation,
     pub scroll:UniformListScrollHandle,
     pub gesture:Option<(Marquee,Point<Pixels>)>,
     drag_plan: RefCell<Option<drag::DragPlan>>,
@@ -37,7 +38,12 @@ impl Drop for State {fn drop(&mut self){if let Some((_,cancel))=&self.visual_pen
 impl State {
     pub fn new(focus:FocusHandle)->Self {
         Self {controller:Controller::new(Collection::default()).expect("valid empty collection"),open:false,
-            focus,focus_pending:false,scroll:Default::default(),gesture:None,drag_plan:Default::default(),bounds:None,epoch:1,pending:None,drop_pending:false,session:None,visual:BTreeMap::new(),visual_revision:None,visual_pending:None,menu_request:None,menu_bounds:Default::default(),menu_nonce:None,menu_target:None,menu_popup:None,rail_bounds:Default::default(),rail_grab:Default::default()}
+            focus,focus_pending:false,entry:Default::default(),scroll:Default::default(),gesture:None,drag_plan:Default::default(),bounds:None,epoch:1,pending:None,drop_pending:false,session:None,visual:BTreeMap::new(),visual_revision:None,visual_pending:None,menu_request:None,menu_bounds:Default::default(),menu_nonce:None,menu_target:None,menu_popup:None,rail_bounds:Default::default(),rail_grab:Default::default()}
+    }
+    pub(crate) fn set_open(&mut self, open: bool, focus: bool) {
+        if open && !self.open { self.entry.begin(); }
+        self.open = open;
+        self.focus_pending = focus;
     }
     pub fn order(&self)->Vec<u64>{self.controller.persisted().items.iter().map(|i|i.id).collect()}
     fn invalidate(&mut self){self.rail_grab.set(None);if let Some((_,cancel))=&self.visual_pending{cancel.cancel();}self.menu_nonce=None;self.menu_request=None;self.gesture=None;self.epoch=self.epoch.checked_add(1).expect("Collection host epoch exhausted");}
@@ -73,11 +79,17 @@ impl Browser {
             self.collection_dismiss_menu();
             self.collection.invalidate();self.collection.session=session;
         }
-        if !self.collection_available() {self.collection_dismiss_menu();self.collection.open=false;self.collection.gesture=None;}
+        if !self.collection_available() {self.collection_dismiss_menu();self.collection.set_open(false, false);self.collection.gesture=None;}
     }
     pub(super) fn toggle_collection(&mut self,cx:&mut Context<Self>) {
-        self.sync_collection(cx);self.collection_dismiss_menu();self.collection.invalidate();self.collection.open=!self.collection.open;
-        self.collection.focus_pending=self.collection.open;cx.notify();
+        self.sync_collection(cx);
+        self.set_collection_popup(!self.collection.open, cx);
+    }
+    fn set_collection_popup(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.collection_dismiss_menu();
+        self.collection.invalidate();
+        self.collection.set_open(open, true);
+        cx.notify();
     }
     fn collection_target(&self)->Option<Target> {
         let tab=&self.tabs[self.active];let view=tab.view.as_ref()?;
@@ -127,7 +139,7 @@ impl Browser {
         }
         let mut next=self.preferences.read(cx).prefs.collection.clone();
         match next.command(revision,Command::Add(files)) {
-            Ok(_)=>{if self.collection_commit(revision,next,cx){self.collection.open=true;self.collection.focus_pending=true;}}
+            Ok(_)=>{if self.collection_commit(revision,next,cx){self.collection.set_open(true, true);}}
             Err(error)=>self.operation_error(error,cx),
         }
     }

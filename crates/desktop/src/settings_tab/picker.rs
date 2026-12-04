@@ -3,6 +3,15 @@ use super::{appearance::{SettingsActionState, SettingsUi}, components::SettingsP
 use crate::{Browser, semantic, ui_catalog::Glyph, ui_style};
 use fm_platform_windows::accessibility::Role;
 use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc};
+
+const PICKER_EDGE: f32 = 8.;
+const PICKER_GAP: f32 = 5.;
+
+fn picker_placement(before: f32, after: f32, ideal: f32) -> (bool, f32) {
+    let above = after < ideal && before > after;
+    (above, (if above { before } else { after }).clamp(0., ideal))
+}
 
 impl Browser {
     /// All settings picker values share ordinary UI text, including the font
@@ -52,13 +61,17 @@ impl Browser {
         let generation = ui.picker_generation;
         let viewport = ui.preview_viewport;
         let scroll = ui.picker_scroll.clone();
-        let maximum_height = if compact { (row_height + row_gap) * options.len().max(1) as f32 } else { (row_height * 7. + 8.).min(280.) };
-        let (above, room) = ui.picker_anchor.map_or((false, maximum_height), |anchor| {
-            let before = f32::from(anchor.top()) - 15.;
-            let after = f32::from(viewport.height - anchor.bottom()) - 15.;
-            if after < maximum_height && before > after { (true, before) } else { (false, after) }
+        let count = options.len().max(1) as f32;
+        let content = row_height * count + row_gap * (count - 1.);
+        let maximum_height = if compact { content } else { content.min(row_height * 7. + row_gap * 6.).min(280.) };
+        let decoration = inset * 2. + 2.;
+        let placement = ui.picker_anchor.map(|anchor| {
+            let margin = PICKER_EDGE + PICKER_GAP + decoration;
+            picker_placement(f32::from(anchor.top()) - margin,
+                f32::from(viewport.height - anchor.bottom()) - margin, maximum_height)
         });
-        let height = room.clamp(row_height, maximum_height);
+        let ready = open && placement.is_some();
+        let (above, height) = placement.unwrap_or((false, maximum_height));
         let initial = options.iter().find(|o| o.selected && o.enabled).or_else(|| options.iter().find(|o| o.enabled)).map(|o| o.id);
         let longest = options.iter().map(|o| o.title.chars().count()).max().unwrap_or(0);
         let width = if compact { (longest as f32 * d.field + 33.).max(94.) }
@@ -66,6 +79,8 @@ impl Browser {
                 .min((f32::from(viewport.width) - 16.).max(184.)) };
         let hint = current.to_owned(); let hint_theme = t.clone();
         let trigger_page = page.clone();
+        let trigger_bounds = Rc::new(Cell::new(None));
+        let click_bounds = trigger_bounds.clone();
         let trigger = self.settings_visual_action(id, &format!("{label}：{current}"), Role::Button, SettingsActionState::Expanded(open), true,
             div().w_full().min_w_0().h(px(d.control_height)).px(px(d.card_gap)).rounded(px(crate::ui_style::CornerRadii::new(&t).control)).border_1().border_color(rgb(t.border))
                 .bg(ui_style::surface(&t, t.panel)).flex().items_center().gap(px(d.card_gap / 2.))
@@ -79,7 +94,7 @@ impl Browser {
                 host.close_font_picker(cx);
                 trigger_page.update(cx, |ui, cx| {
                     if ui.picker_open == Some(id) { ui.dismiss_picker(true); }
-                    else { ui.picker_generation = ui.picker_generation.wrapping_add(1); ui.picker_open = Some(id); ui.picker_focus = initial; ui.picker_anchor = None; ui.picker_scroll = ScrollHandle::new(); }
+                    else { ui.picker_generation = ui.picker_generation.wrapping_add(1); ui.picker_open = Some(id); ui.picker_focus = initial; ui.picker_anchor = click_bounds.get(); ui.picker_scroll = ScrollHandle::new(); }
                     cx.notify();
                 });
             }, cx);
@@ -87,7 +102,7 @@ impl Browser {
         let mut focus_handles = vec![(id, self.semantic_focus(id, cx))];
         let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(row_gap));
         let mut keys = Vec::new();
-        if open {
+        if ready {
             for (index, option) in options.into_iter().enumerate() {
                 let option_id = option.id; let option_focus = self.semantic_focus(option_id, cx);
                 focus_handles.push((option_id, option_focus.clone()));
@@ -95,7 +110,7 @@ impl Browser {
                 let weak = page.downgrade(); let run = option.run;
                 let hint = option.title.clone(); let hint_theme = t.clone();
                 let row = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected: option.selected, enabled: option.enabled })
-                    .w_full().min_w_0().min_h(px(row_height)).px(px(8.)).py(px(if compact { 1. } else { 4. })).rounded(px(crate::ui_style::CornerRadii::new(&t).row)).flex().items_center().gap(px(8.))
+                    .w_full().min_w_0().h(px(row_height)).flex_none().px(px(8.)).rounded(px(crate::ui_style::CornerRadii::new(&t).row)).flex().items_center().gap(px(8.))
                     .font_weight(FontWeight::NORMAL).text_color(rgb(if option.enabled { t.text } else { t.disabled }))
                     .child(self.settings_picker_value(option.title.clone(), crate::ui_elided_label::Elide::Tail, cx)
                         .id("settings-picker-option-text")
@@ -134,12 +149,15 @@ impl Browser {
                     host.close_settings_picker(outside.clone(), cx);
                 }
             }));
-        let initial_index = open.then(|| initial.and_then(|target| focus_handles.iter().skip(1).position(|(key, _)| *key == target))).flatten();
+        let initial_index = ready.then(|| initial.and_then(|target| focus_handles.iter().skip(1).position(|(key, _)| *key == target))).flatten();
         let body = div().id(("settings-picker", id)).relative().w_full().min_w_0().child(trigger)
             .child(canvas(move |bounds, window, cx| {
+                trigger_bounds.set(Some(bounds));
+                if restore.read(cx).picker_open != Some(id) { return; }
                 if restore.read(cx).picker_open == Some(id) && restore.read(cx).picker_anchor != Some(bounds) {
                     restore.update(cx, |ui, cx| { ui.picker_anchor = Some(bounds); cx.notify(); });
                 }
+                if !ready { return; }
                 if let Some(target) = restore.read(cx).picker_focus {
                     if let Some((_, focus)) = focus_handles.iter().find(|(key, _)| *key == target) {
                         restore.update(cx, |ui, _| ui.picker_focus = None);
@@ -151,13 +169,25 @@ impl Browser {
                     }
                 }
             }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-            .when(open, |body| body.child(div().absolute().top_0().left_0().child(deferred(anchored().snap_to_window_with_margin(px(8.))
+            .when(ready, |body| body.child(div().absolute().top_0().left_0().child(deferred(anchored().snap_to_window_with_margin(px(PICKER_EDGE))
                 .anchor(if above { Corner::BottomLeft } else { Corner::TopLeft })
-                .offset(point(px(0.), px(if above { -5. } else { d.control_height + 5. })))
+                .offset(point(px(0.), px(if above { -PICKER_GAP } else { d.control_height + PICKER_GAP })))
                 .child(options)).with_priority(90))))
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && owner.read(cx).picker_open == Some(id) { host.close_settings_picker(owner.clone(), cx); cx.stop_propagation(); }
             }));
         body.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::picker_placement;
+
+    #[test]
+    fn small_lists_fit_below_and_tall_lists_use_the_larger_side() {
+        assert_eq!(picker_placement(240., 90., 79.), (false, 79.));
+        assert_eq!(picker_placement(152., 90., 162.), (true, 152.));
+        assert_eq!(picker_placement(55., 90., 162.), (false, 90.));
     }
 }

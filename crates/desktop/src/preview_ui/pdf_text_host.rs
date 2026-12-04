@@ -1452,10 +1452,9 @@ impl Controller {
         div()
             .relative()
             .size_full()
-            .cursor_text()
             .on_mouse_down(MouseButton::Left, move |event, w, cx| {
                 if let Some((document, page, byte)) =
-                    glyph_at(&down_weak, down_bounds.get(), event.position, rotation)
+                    glyph_at(&down_weak, down_bounds.get(), event.position, rotation, true)
                 {
                     down(
                         Action::Start {
@@ -1472,7 +1471,7 @@ impl Controller {
             .on_mouse_move(move |event, w, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     if let Some((document, page, byte)) =
-                        glyph_at(&move_weak, move_bounds.get(), event.position, rotation)
+                        glyph_at(&move_weak, move_bounds.get(), event.position, rotation, false)
                     {
                         moved(
                             Action::Extend {
@@ -1780,6 +1779,7 @@ fn glyph_at(
     bounds: Option<Bounds<Pixels>>,
     position: gpui::Point<Pixels>,
     rotation: u16,
+    start: bool,
 ) -> Option<(model::Identity, u32, u32)> {
     let page = page.upgrade()?;
     let bounds = bounds?;
@@ -1799,6 +1799,14 @@ fn glyph_at(
         270 => model::Point { x: 1. - y, y: x },
         _ => return None,
     };
+    if start {
+        let (mut x_padding, mut y_padding) = (3. / width, 3. / height);
+        if matches!(rotation, 90 | 270) { (x_padding, y_padding) = (y_padding, x_padding); }
+        if !bounds.contains(&position) || !page.glyphs.iter().filter_map(|glyph| glyph.rect).any(|rect| {
+            point.x >= rect.left - x_padding && point.x <= rect.right + x_padding
+                && point.y >= rect.top - y_padding && point.y <= rect.bottom + y_padding
+        }) { return None; }
+    }
     page.hit_test(point)
         .ok()
         .flatten()

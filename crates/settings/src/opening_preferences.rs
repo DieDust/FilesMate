@@ -9,6 +9,7 @@ pub struct OpeningPreferences {
     pub folders: ItemOpeningMode,
     pub slow_rename: bool,
     pub preserve_extension: bool,
+    pub double_click_blank_parent: bool,
 }
 impl Default for OpeningPreferences {
     fn default() -> Self {
@@ -17,6 +18,7 @@ impl Default for OpeningPreferences {
             folders: ItemOpeningMode::DoubleClick,
             slow_rename: true,
             preserve_extension: true,
+            double_click_blank_parent: true,
         }
     }
 }
@@ -68,6 +70,7 @@ impl OpeningPreferences {
             folders,
             slow_rename,
             preserve_extension,
+            ..*self
         };
         Ok(())
     }

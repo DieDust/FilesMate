@@ -75,12 +75,9 @@ impl Browser {
             let visibility = if visible { tr("从侧栏隐藏") } else { tr("在侧栏显示") };
             menu.add(56680, visibility, Glyph::Hidden.into(), self.preferences.read(cx).sidebar_writable(),
                 move |host, cx| host.set_tag_sidebar_visible(id, !visible, cx));
-            if let Some((revision, name)) = self.tag_removal_target(id) {
-                menu.items.push(Item::submenu(56677, tr("删除标签"), vec![
-                    Item::command(56678, format!("确认删除「{name}」")),
-                ]));
-                menu.icons.insert(56677, Glyph::Recycle.into());
-                menu.commands.insert(56678, Rc::new(move |host, cx| host.delete_catalog_tags(vec![id], revision, cx)));
+            if let Some(revision) = self.tag_removal_revision(id) {
+                menu.add(56677, tr("删除标签"), Glyph::Recycle.into(), true,
+                    move |host, cx| host.delete_catalog_tags(vec![id], revision, cx));
             }
             menu.separator();
         }

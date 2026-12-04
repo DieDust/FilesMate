@@ -56,7 +56,7 @@ pub(crate) fn bounds(g:Geometry,row:Rect,clip:Rect,left:f32,right:f32,details_in
     let (x,end)=match g.kind {
         // `left` is the actual content/icon start, including recursive indentation.
         // The decorative selection surface is wider and is not an input target.
-        LayoutKind::Details=>(row.x+left,(row.x+row.w).min(clip.x+clip.w)-details_inset),
+        LayoutKind::Details=>(row.x+left,(row.x+row.w).min(clip.x+clip.w-details_inset)),
         LayoutKind::Icons=>(row.x+4.,row.x+row.w-4.),
         _=>(row.x+left,row.x+row.w-right),
     };
@@ -100,6 +100,18 @@ pub(crate) fn bounds(g:Geometry,row:Rect,clip:Rect,left:f32,right:f32,details_in
         let body=bounds(g,rect(-100.,100.,900.,28.),rect(0.,100.,400.,480.),12.,12.,6.).unwrap();
         assert_eq!(body,rect(0.,101.,394.,26.));
         assert!(body.contains(3.,110.));assert!(!body.contains(397.,110.));
+    }
+    #[test]fn details_body_ends_at_the_last_column_even_with_room_to_the_right(){
+        let g=Geometry::new(LayoutKind::Details,1200.,28.,13.,8.,48.,100);
+        let clip=rect(80.,100.,1200.,480.);
+        for row in [rect(80.,100.,680.,28.),rect(-40.,100.,680.,28.)] {
+            let item=regions(g,row,clip,Spec::new(24.),16.,6.);
+            let hit=|x|item.iter().any(|r|r.contains(x,110.));
+            let end=row.x+row.w;
+            assert!(hit(end-1.));
+            assert!(!hit(end)&&!hit(end+20.));
+            assert!(!item.iter().any(|r|r.contains(end-1.,row.y+row.h-0.5)));
+        }
     }
     #[test]fn left_of_icon_is_blank_but_short_names_keep_their_right_side(){
         for kind in [LayoutKind::Details,LayoutKind::List,LayoutKind::TypeCards]{

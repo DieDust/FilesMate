@@ -3,7 +3,7 @@ use fm_operations::coordinator::{
     Coordinator,
     history::{HistorySnapshot, RecoveryReview, RecoveryStatus},
 };
-use operation_history::HistoryAction;
+use operation_history::{HistoryAction, WorkspaceKey, WorkspaceRecord};
 fn empty_history() -> HistorySnapshot {
     HistorySnapshot {
         checks: Default::default(),
@@ -26,11 +26,7 @@ impl OperationHub {
             FileCommand::Redo => operation_history::redo_target(s, false).is_some(),
             _ => false,
         });
-        if !self.settings_delete_available() || self.operation_policy.pending_delete().is_some() || !enabled {
-            self.message = "History action is unavailable".into();
-            cx.notify();
-            return;
-        }
+        if !self.settings_delete_available() || self.operation_policy.pending_delete().is_some() || !enabled { return; }
         let owned_history = fm_application::owned_history_directory();
         let Some(root) = (if self.user_operations { Some(&owned_history) } else { self.roots.first() }) else {
             return;
@@ -175,12 +171,60 @@ impl OperationHub {
     }
 }
 impl Browser {
+    fn workspace_history(&self) -> Vec<WorkspaceRecord> {
+        let tabs_can_reopen = self.tabs.len() < fm_settings::TAB_LIMIT && self.session_closing.is_none();
+        let tags_are_idle = self.tag_history_idle();
+        self.tag_deletions().iter().map(|deletion| WorkspaceRecord {
+            key: WorkspaceKey::DeletedTag(deletion.id),
+            subject: if deletion.count == 1 { deletion.name.clone() } else {
+                fm_settings::localization::format("history.workspace.tag_count", &[("count", deletion.count.to_string())])
+            },
+            at_ms: Some(deletion.at_ms),
+            restored: deletion.restored,
+            can_undo: tags_are_idle && !deletion.restored,
+        }).chain(self.closed_tabs.iter().rev().map(|tab| WorkspaceRecord {
+            key: WorkspaceKey::ClosedTab(tab.id),
+            subject: tab.title.clone(),
+            at_ms: tab.at_ms,
+            restored: tab.restored,
+            can_undo: tabs_can_reopen && !tab.restored,
+        })).collect()
+    }
+
+    pub(super) fn recent_undo_action(&self, cx: &App) -> Option<HistoryAction> {
+        if self.tag_deletion_pending() || self.session_closing.is_some() { return None; }
+        let hub = self.operations.read(cx);
+        let history = hub.history.as_ref();
+        let busy = !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some();
+        let file = history.and_then(|view| operation_history::undo_target(view, busy))
+            .map(|id| (id, history.and_then(|view| view.recent.iter().rev()
+                .find(|entry| entry.report.operation == id)).and_then(|entry| entry.recorded_at_ms)));
+        let deleted = self.tag_deletions().iter().find(|tag| !tag.restored)
+            .map(|tag| (WorkspaceKey::DeletedTag(tag.id), Some(tag.at_ms), self.tag_history_idle()));
+        let closed = self.closed_tabs.iter().rev().find(|tab| !tab.restored)
+            .map(|tab| (WorkspaceKey::ClosedTab(tab.id), tab.at_ms, self.tabs.len() < fm_settings::TAB_LIMIT));
+        let workspace = [deleted, closed].into_iter().flatten().max_by_key(|(_, at, _)| *at);
+        match (workspace, file) {
+            (Some((key, time, available)), file) if file.is_none_or(|(_, at)| time >= at) =>
+                available.then_some(HistoryAction::UndoWorkspace(key)),
+            (_, Some((id, _))) => Some(HistoryAction::UndoOperation(id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn undo_recent(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.recent_undo_action(cx) { self.history_action(action, cx); }
+    }
+
     pub(super) fn sync_history_panel(&mut self, cx: &mut Context<Self>) {
         let owner=cx.entity_id().as_u64();let visible=self.show_history;
         self.operations.update(cx,|hub,_|hub.runtime.set_history_checks_visible(owner,visible));
         let hub = self.operations.read(cx);
         let settings_redo = self.preferences.read(cx).settings_history_target(true);
-        if self.seen_history_revision == hub.history_ui_revision && self.history_panel.read(cx).settings_redo == settings_redo {
+        let workspace_records = self.workspace_history();
+        let panel = self.history_panel.read(cx);
+        if self.seen_history_revision == hub.history_ui_revision && panel.settings_redo == settings_redo
+            && panel.workspace_records == workspace_records {
             return;
         }
         self.seen_history_revision = hub.history_ui_revision;
@@ -191,13 +235,16 @@ impl Browser {
         let expanded=self.show_history;
         let active_operation=hub.busy;
         let progress = prefs.operations.show_progress.then(|| hub.progress.clone()).flatten();
+        let live_progress = hub.file_progress.as_ref()
+            .filter(|progress| prefs.operations.show_progress && !progress.status.terminal()).cloned();
         let journals = hub.journals.clone();
         let settings_activity = hub.settings_activity.clone();
         self.history_panel.update(cx, |panel, cx| {
+            panel.workspace_records = workspace_records;
             panel.settings_activity = settings_activity;
             panel.settings_redo = settings_redo;
             panel.configure_popup(expanded,cx);
-            panel.active_operation(active_operation);
+            panel.active_operation(active_operation, live_progress);
             panel.update(snapshot, busy, progress, journals, cx)
         });
     }
@@ -210,9 +257,9 @@ impl Browser {
                     self.step_preferences(true, cx);
                 }
             }
-            HistoryAction::Undo => self
-                .operations
-                .update(cx, |h, cx| h.history_command(FileCommand::Undo, cx)),
+            HistoryAction::UndoWorkspace(WorkspaceKey::DeletedTag(event)) => self.undo_tag_deletion(event, cx),
+            HistoryAction::UndoWorkspace(WorkspaceKey::ClosedTab(id)) => self.reopen_history_tab(id, cx),
+            HistoryAction::Undo => self.undo_recent(cx),
             HistoryAction::Redo => self
                 .operations
                 .update(cx, |h, cx| h.history_command(FileCommand::Redo, cx)),

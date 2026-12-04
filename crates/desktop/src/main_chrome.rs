@@ -19,7 +19,66 @@ struct PageSearchInput {
     _subscriptions: [Subscription; 2],
 }
 
+pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
+    root.on_action(cx.listener(|host, _: &FocusViewSearch, window, cx| {
+        if host.workspace_shortcuts_available(cx) { host.focus_view_search(window, cx); }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &TogglePreviewSidebar, _, cx| {
+        if host.workspace_shortcuts_available(cx)
+            && matches!(host.tabs[host.active].kind, TabKind::Directory | TabKind::Search)
+        {
+            workspace_host::toggle_inspector(host, cx);
+        }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &NextTopTab, _, cx| {
+        if host.workspace_shortcuts_available(cx) { host.cycle_top_tab(false, cx); }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &PreviousTopTab, _, cx| {
+        if host.workspace_shortcuts_available(cx) { host.cycle_top_tab(true, cx); }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &UndoFiles, _, cx| {
+        if host.tabs[host.active].kind == TabKind::Settings
+            && !host.tag_deletion_pending()
+            && host.preferences.read(cx).settings_history_target(false).is_some()
+            && !matches!(host.recent_undo_action(cx), Some(operation_history::HistoryAction::UndoWorkspace(_)))
+        {
+            host.step_preferences(false, cx);
+        } else { host.undo_recent(cx); }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &RedoFiles, _, cx| {
+        if host.tabs[host.active].kind == TabKind::Settings && host.preferences.read(cx).settings_history_target(true).is_some() {
+            host.step_preferences(true, cx);
+        } else { host.operations.update(cx, |h, cx| h.history_command(FileCommand::Redo, cx)); }
+        cx.stop_propagation();
+    }))
+    .on_modifiers_changed(|_, window, cx| {
+        if cx.has_active_drag() { window.refresh(); }
+    })
+}
+
 impl Browser {
+    fn workspace_shortcuts_available(&self, cx: &App) -> bool {
+        self.session_closing.is_none() && !self.operation_decision_open(cx) && !cx.has_active_drag()
+            && self.properties.is_none() && self.naming.is_none() && self.batch_rename.is_none()
+            && !self.file_context_requested() && !self.approved_chrome.has_popup()
+            && self.path_input.read(cx).buffer.marked.is_none()
+            && self.query_input.read(cx).buffer.marked.is_none()
+    }
+
+    fn focus_view_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs[self.active].kind {
+            TabKind::Directory => window.focus(&self.query_input.read(cx).focus),
+            TabKind::Search => self.focus_address(window, cx),
+            TabKind::Settings => self.focus_settings_search(window, cx),
+            TabKind::Home | TabKind::Recycle => self.focus_page_global_search(window, cx),
+        }
+    }
+
     pub(crate) fn workspace_split_enabled(&self)->bool {
         self.is_primary && self.session_closing.is_none() && (workspace_host::panel_mode(self)
             || self.workspace_tools_enabled()
@@ -323,8 +382,6 @@ impl Browser {
     pub(crate) fn render_search_page_navigation(&self,width:f32,frame:&semantic::Frame,w:&mut Window,cx:&mut Context<Self>)->AnyElement {
         use fm_settings::search_preferences::GlobalSearchMode as Mode;
         let theme=self.theme.read(cx).clone();let panel=self.active_search_panel(cx);
-        let return_focus=self.semantic_focus(68714,cx);
-        panel.update(cx,|panel,_|panel.bind_filter_return_focus(return_focus));
         let tab = &self.tabs[self.active];
         let page = tab.search_page.as_ref().map(|binding| &binding.editor);
         let body = page.and_then(|page| page.read(cx).body_view());
@@ -541,7 +598,8 @@ impl Browser {
                     if !e.is_held{keyboard(s,cx);}cx.stop_propagation();
                 }
             })),node,1,fm_platform_windows::accessibility::Role::Button,
-            fm_settings::localization::tr("操作记录").to_owned(),Some(semantic::Route::Button{key:"operation-history",run}),Some(focus),frame).into_any_element();
+            fm_settings::localization::tr("操作记录").to_owned(),Some(semantic::Route::Button{key:"operation-history",run}),Some(focus),frame)
+            .expanded(self.show_history).into_any_element();
         div().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
             .when_some(visible_feedback,|d,label|d.child(semantic::element(
                 div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),

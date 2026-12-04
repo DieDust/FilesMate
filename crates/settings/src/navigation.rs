@@ -5,13 +5,28 @@ use std::collections::BTreeMap;
 
 #[path = "pane_folder_tabs.rs"]
 mod pane_folder_tabs;
-pub use pane_folder_tabs::{SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs};
+pub use pane_folder_tabs::{PaneFolderPins, SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs, same_pane_folder};
 
 pub const PIN_LIMIT: usize = 32;
 /// Legacy serialized schemas 1..=16 accepted at most eight logical tabs.
 pub const LEGACY_TAB_LIMIT: usize = 8;
 /// Current bounded resident experiment; legacy schemas remain capped at eight.
 pub const TAB_LIMIT: usize = fm_contracts::DIRECTORY_PANELS;
+
+/// A drop on a tab takes its position. A drop on the trailing space goes last.
+pub fn tab_move_indices<T>(
+    tabs: &[T],
+    source: u64,
+    target: Option<u64>,
+    identity: impl Fn(&T) -> u64,
+) -> Option<(usize, usize)> {
+    let from = tabs.iter().position(|tab| identity(tab) == source)?;
+    let to = match target {
+        Some(target) => tabs.iter().position(|tab| identity(tab) == target)?,
+        None => tabs.len() - 1,
+    };
+    (from != to).then_some((from, to))
+}
 pub const HISTORY_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +259,9 @@ pub struct Navigation {
     pub active: usize,
     pub restore: bool,
     pub closed: Vec<SavedTab>,
+    /// Folder locations explicitly pinned to the four logical split-pane slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_folder_pins: Option<PaneFolderPins>,
 }
 impl Default for Navigation {
     fn default() -> Self {
@@ -255,6 +273,7 @@ impl Default for Navigation {
             active: 0,
             restore: true,
             closed: vec![],
+            pane_folder_pins: None,
         }
     }
 }
@@ -276,6 +295,9 @@ impl Navigation {
     pub fn validate_for_schema(&self, schema: u16) -> Result<(), String> {
         if !(1..=crate::SCHEMA).contains(&schema) {
             return Err("Unsupported navigation schema".into());
+        }
+        if let Some(pins) = &self.pane_folder_pins {
+            pins.validate()?;
         }
         if schema >= 17 && self.tabs.len() > TAB_LIMIT {
             return Err(format!("Navigation exceeds current bounded tab limit ({TAB_LIMIT})"));

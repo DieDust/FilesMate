@@ -6,7 +6,10 @@ mod extension_policy;
 mod compact;
 mod customization;
 mod pinned;
+mod registered;
+mod warm;
 pub(crate) use customization::LayoutCache;
+pub(crate) use warm::WarmMenu;
 pub use hub::Hub;
 use crate::*;
 use crate::ui_catalog::Glyph;
@@ -19,9 +22,17 @@ pub const ID_BASE:u64=55000;
 const REVEAL_ID:u64=56800; const PREVIEW_ID:u64=56801;
 const COPY_UNAVAILABLE_PATH_ID:u64=56802;
 const SEARCH_MENU_ID: u64 = 56803;
+const COMPRESS_ID: u64 = 56804;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
+const FIRST_MENU_WAIT: Duration = Duration::from_millis(95);
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtensionPlacement {
+    Configured,
+    DeferredGroup,
+}
 
 struct FullMenuRequest {
     deadline: Instant,
@@ -63,7 +74,6 @@ struct PresentationStamp {
     native: Option<(u64, usize)>,
     native_error: Option<String>,
     full_menu_failed: bool,
-    open_pin: Option<u64>,
 }
 
 #[derive(Default)]
@@ -83,18 +93,27 @@ pub struct State {
     pub binding:Option<Binding>,
     files:Vec<LocatedFile>,
     roots:Option<mpsc::Receiver<Result<Vec<LocatedFile>,String>>>,
+    roots_cancel: Option<Cancel>,
     native_probe_started: bool,
+    opened_at: Option<Instant>,
+    first_menu_deadline: Option<Instant>,
+    extension_placement: Option<ExtensionPlacement>,
     extension_deadline: Option<Instant>,
     extension_timed_out: bool,
     full_menu: Option<FullMenuRequest>,
     full_menu_failed: bool,
     properties_pending:Option<mpsc::Receiver<Result<(),String>>>,
+    compression_probe: Option<mpsc::Receiver<bool>>,
+    compression_supported: bool,
+    registered_pins_probe: Option<registered::LayoutProbe>,
+    registered_pin_selection: Option<registered::Selection>,
     native_error:Option<String>,
     properties:Option<Result<(),String>>,
     pub menu:Option<Entity<MenuView>>,
     model:Option<MenuModel>,
     pending_command:Option<(Binding,MenuCommand)>,
     pending_target:Option<PendingTarget>,
+    pending_compression:Option<Binding>,
     presentation_stamp: Option<PresentationStamp>,
     anchor:Point<Pixels>,
     screen:Option<(i32,i32)>,
@@ -150,10 +169,14 @@ impl Browser {
         anchor:Point<Pixels>,window:&mut Window,cx:&mut Context<Self>) {
         if self.interaction_key(index)!=Some(expected) {return;}
         let Some(row)=self.row(index).cloned() else{return;};
+        self.prepare_file_context_for_pointer(index, expected, cx);
         self.close_file_context(cx);
         self.close_chrome_menu();
         self.close_view_menu(cx);self.menu=false;self.item_interaction.cancel_context();
         self.file_context.generation=next();
+        let now = Instant::now();
+        self.file_context.opened_at = Some(now);
+        self.file_context.first_menu_deadline=Some(now+FIRST_MENU_WAIT);
         self.file_context.pinned = self.file_context_layout.get(
             &self.preferences.read(cx).prefs.context_menu).pinned();
         self.file_context.capture_deadline=Some(Instant::now()+Duration::from_secs(3));
@@ -167,9 +190,12 @@ impl Browser {
         if !row.available {
             // No selection/FS probe is needed to copy already rendered text;
             // never open a Shell helper or obtain mutation authority here.
+            self.file_context_warm.clear();
             self.show_copy_only_file_context(cx);
             return;
         }
+        self.file_context_warm.expedite();
+        self.poll_file_context_warmth(cx);
         if !row.selected {
             let Some(v)=self.tabs[self.active].view.as_ref() else{return;};
             self.file_context.pending=Some(PendingSelection{ticket:v.ticket,query:v.query_generation,revision:v.revision,
@@ -183,7 +209,10 @@ impl Browser {
     pub(crate) fn keyboard_file_context(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let Some(index)=self.tabs[self.active].view.as_ref().and_then(|v|v.primary_index) else{return;};
         let Some(key)=self.interaction_key(index) else{return;};
-        self.open_file_context(index,key,point(px(120.),px(150.)),window,cx);
+        let node = self.semantic_row_id(self.tabs[self.active].session.id, key.row);
+        let anchor = self.accessibility_frame.as_ref().and_then(|frame| semantic::menu_anchor(frame, node, window))
+            .unwrap_or(point(px(120.), px(150.)));
+        self.open_file_context(index, key, anchor, window, cx);
     }
     fn capture_file_context(&mut self,cx:&mut Context<Self>) {
         if self.pending_operations.len() >= 4 {
@@ -205,10 +234,56 @@ impl Browser {
         self.file_context.capture_pending=false;
         self.file_context.capture_deadline=None;
         self.file_context.capture_retry=None;
+        let mut possible = Vec::new();
+        let tab = &self.tabs[self.active];
+        let view = tab.view.as_ref().unwrap();
+        self.file_context.compression_supported = files.iter().filter(|file|
+            crate::file_compression::supported(&file.path)
+        ).any(|file| {
+            let entry = view.primary.as_ref().map(|(_, entry)| entry)
+                .filter(|entry| &entry.file == file)
+                .or_else(|| tab.cache.values().find(|row| row.available && row.selected && &row.entry.file == file)
+                    .map(|row| &row.entry));
+            match entry {
+                Some(entry) => !entry.is_dir,
+                None => { possible.push(file.path.clone()); false }
+            }
+        });
+        if !self.file_context.compression_supported && !possible.is_empty() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if std::thread::Builder::new().name("fm-menu-file-types".into()).spawn(move || {
+                let _ = tx.send(possible.iter().any(|path| std::fs::metadata(path).is_ok_and(|info| info.is_file())));
+            }).is_ok() {
+                self.file_context.compression_probe = Some(rx);
+            }
+        }
         self.file_context.files=files;
-        let direct = self.preferences.read(cx).prefs.context_menu.third_party
-            == fm_contracts::context_menu::ThirdPartyMode::Direct;
-        self.file_context.pinned.requested |= direct;
+        self.prepare_registered_pins();
+        // Saved menu placement supplies order only. Resolve native entries
+        // asynchronously on the confirmed selection, even in grouped mode.
+        self.file_context.pinned.requested = !self.file_context.files.is_empty();
+        if let Some(prepared) = self.file_context_warm.take(binding, &self.file_context.files) {
+            match prepared {
+                warm::Prepared::Roots(roots, cancel) => {
+                    self.file_context.roots = Some(roots);
+                    self.file_context.roots_cancel = Some(cancel);
+                    self.file_context.native_probe_started = true;
+                }
+                warm::Prepared::Native(controller) => {
+                    let owner = cx.entity().downgrade();
+                    let files = self.file_context.files.clone();
+                    self.file_context.native_probe_started = self.operations.update(cx, |hub, cx| {
+                        if !hub.shell.controller.is_stopped() || hub.shell.reservation.is_some() { return false; }
+                        hub.shell = Hub { controller, owner: Some(owner), files, ..Hub::default() };
+                        cx.notify();
+                        true
+                    });
+                }
+            }
+        }
+        if self.can_prepare_projected_menu(cx) {
+            self.start_file_context_native_probe(cx);
+        }
         let hub = self.operations.read(cx);
         let scope = hub.runtime.system_scope(hub.roots.clone());
         let files = self.file_context.files.clone();
@@ -230,9 +305,11 @@ impl Browser {
         let scope = hub.runtime.system_scope(hub.roots.clone());
         let files = self.file_context.files.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        let cancel = Cancel::default();
+        self.file_context.roots_cancel = Some(cancel.clone());
         match std::thread::Builder::new().name("fm-menu-capture-roots".into()).spawn(move || {
             let result = fm_platform_windows::shell_menu::capture_roots_scoped(
-                &files, &scope, &Cancel::default());
+                &files, &scope, &cancel);
             let _ = tx.send(result);
         }) {
             Ok(_) => self.file_context.roots = Some(rx),
@@ -240,6 +317,14 @@ impl Browser {
         }
         record(serde_json::json!({"event":"file_context_native_prepare",
             "menu_generation":self.file_context.generation,"launcher":!self.is_primary}));
+    }
+    fn can_prepare_projected_menu(&self, cx: &Context<Self>) -> bool {
+        self.file_context.pinned.requested && !self.file_context.native_probe_started
+            && self.file_context.native_error.is_none()
+            && self.file_context(cx).is_some_and(|current| !current.selection_pending && !current.selected_unavailable)
+            && self.file_context_selection_matches(cx)
+            && self.operations.read(cx).shell.controller.is_stopped()
+            && self.operations.read(cx).shell.reservation.is_none()
     }
     fn file_context_selection_matches(&self,cx:&Context<Self>)->bool {
         self.file_context.selection.as_ref().is_some_and(|stamp|
@@ -370,6 +455,7 @@ impl Browser {
         let owner=cx.entity_id().as_u64();
         self.operations.update(cx,|h,cx|h.close_shell_owner(owner,cx));
         self.pending_operations.retain(|_,a|!matches!(a,CapturedAction::ContextMenu(_)|CapturedAction::ContextMenuAuthorize{..}));
+        if let Some(cancel) = self.file_context.roots_cancel.take() { cancel.cancel(); }
         self.file_context=State::default();
         self.accessibility_epoch=self.accessibility_epoch.wrapping_add(1);
         self.restore_list_focus=true;
@@ -467,6 +553,8 @@ impl Browser {
         if self.is_primary || !self.quick_projection_current() || state.menu.is_none()
             || state.authorization_capture.is_some() || state.authorization_verified.is_some()
             || state.pending_command.is_some() || state.pending_target.is_some()
+            || state.pending_compression.is_some()
+            || state.registered_pin_selection.is_some()
             || state.full_menu.is_some()
             || previous.ticket != current.ticket || previous.query_generation != current.query_generation
         {
@@ -489,10 +577,7 @@ impl Browser {
         let owner = cx.entity_id().as_u64();
         self.operations.update(cx, |hub, cx| hub.close_shell_owner(owner, cx));
         self.pending_operations.retain(|_, action| !matches!(action, CapturedAction::ContextMenu(_)));
-        let open_pin = self.file_context_open_branch(cx);
-        let mut pinned = self.file_context_layout.get(&self.preferences.read(cx).prefs.context_menu).pinned();
-        pinned.restore_open_pin(&self.file_context.pinned, open_pin);
-        let preserved_submenu = pinned.requested;
+        let pinned = self.file_context_layout.get(&self.preferences.read(cx).prefs.context_menu).pinned();
         let state = &mut self.file_context;
         state.files.clear();
         state.roots = None;
@@ -514,19 +599,12 @@ impl Browser {
                     fm_settings::localization::tr("context.reason.pending"), cx));
             }
             record(serde_json::json!({"event":"launcher_menu_selection_restarted",
-                "revision":current.revision,"menu_generation":current.menu_generation,
-                "preserved_submenu":preserved_submenu}));
+                "revision":current.revision,"menu_generation":current.menu_generation}));
         } else {
             self.capture_file_context(cx);
             self.refresh_file_context(cx);
         }
         true
-    }
-
-    fn file_context_open_branch(&self, cx: &Context<Self>) -> Option<u64> {
-        let menu = self.file_context.menu.as_ref()?.read(cx);
-        if !menu.open { return None; }
-        menu.model.items.get(*menu.navigation.branch.first()?).map(|item| item.id)
     }
 
     fn poll_file_context_extension(&mut self, current: MenuContext, cx: &mut Context<Self>) {
@@ -562,13 +640,6 @@ impl Browser {
             pinned::awaits_extension(branch).then_some(branch.id)
         });
         let Some(branch) = loading else { return; };
-        if !self.file_context.pinned.requested {
-            self.file_context.pinned.requested = true;
-            self.file_context.extension_deadline = Some(now + EXTENSION_WAIT);
-            record(serde_json::json!({"event":"file_context_extension_requested",
-                "menu_generation":self.file_context.generation,"submenu":true}));
-            return;
-        }
         let id = match self.file_context.pinned.routes.get(&branch) {
             Some(pinned::Route::Expand(id)) => *id,
             _ => branch,
@@ -666,6 +737,7 @@ impl Browser {
     }
 
     pub(crate) fn poll_file_context(&mut self,cx:&mut Context<Self>) {
+        self.poll_file_context_warmth(cx);
         if self.poll_reference_shell(cx){return;}
         if let Some(copy)=self.file_context.copy_only.as_ref() {
             if !self.copy_only_target_current(copy){self.close_file_context(cx);}
@@ -749,6 +821,22 @@ impl Browser {
             }
             return;
         }
+        if let Some(binding) = self.file_context.pending_compression {
+            if self.operations.read(cx).shell.controller.is_stopped() {
+                if !lifecycle::same_selection(binding, current.binding) || !self.context_compression_ready(current, cx) {
+                    self.close_file_context(cx);
+                    return;
+                }
+                let files = std::mem::take(&mut self.file_context.files);
+                self.close_file_context(cx);
+                let Some(window) = self.session_window else { return; };
+                let theme = self.theme.clone();
+                App::defer(cx, move |cx| {
+                    let _ = cx.update_window(window, |_, window, cx| crate::file_compression::start_batch(files, theme, window, cx));
+                });
+            }
+            return;
+        }
         if self.file_context.pending_command.is_some() {
             if self.operations.read(cx).shell.controller.is_stopped() {
                 let (previous,command)=self.file_context.pending_command.take().unwrap();
@@ -775,6 +863,18 @@ impl Browser {
             self.file_context.properties_pending=None;
             self.file_context.properties=Some(properties);
         }
+        if let Some(applicable) = self.file_context.compression_probe.as_ref().and_then(|probe| match probe.try_recv() {
+            Ok(value) => Some(value),
+            Err(mpsc::TryRecvError::Disconnected) => Some(false),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }) {
+            self.file_context.compression_probe = None;
+            // The first root frame establishes the row positions under the pointer.
+            if self.file_context.first_menu_deadline.is_some() {
+                self.file_context.compression_supported = applicable;
+            }
+        }
+        self.poll_registered_pins();
         let popup_only = self.file_context.full_menu.is_some();
         let preparing = self.file_context.full_menu.as_ref().map_or(
             self.file_context.pinned.requested && self.file_context.native_error.is_none(),
@@ -796,6 +896,7 @@ impl Browser {
         } else { None };
         if let Some(roots)=roots {
             self.file_context.roots=None;
+            self.file_context.roots_cancel=None;
             let result=roots.and_then(|roots|{
                 let helper=helper_path()?;
                 let files=self.file_context.files.clone();
@@ -828,6 +929,10 @@ impl Browser {
         }
         if self.file_context.full_menu.is_some() {
             self.poll_full_file_menu(current, cx);
+            return;
+        }
+        if self.file_context.registered_pin_selection.is_some() {
+            self.poll_registered_pin_selection(current, cx);
             return;
         }
         let phase=self.operations.read(cx).shell.controller.phase().clone();
@@ -868,7 +973,7 @@ impl Browser {
                 _=>{}
             }
         }
-        if self.file_context.menu.is_some() {
+        if self.file_context.menu.is_some() || self.file_context.first_menu_deadline.is_some() {
             self.refresh_file_context(cx);
         }
         self.poll_file_context_extension(current, cx);
@@ -910,13 +1015,20 @@ impl Browser {
         if !self.tabs[self.active].primary.as_ref().is_some_and(|(id,file)|id==row&&file==captured){return None;}
         Some((*row,captured.clone()))
     }
+    fn context_compression_ready(&self, current: MenuContext, cx: &Context<Self>) -> bool {
+        !current.selection_pending && !current.selected_unavailable
+            && current.selected == self.file_context.files.len()
+            && self.file_context_selection_matches(cx)
+            && self.file_context.compression_supported
+            && (current.selected != 1 || self.context_single_target(cx).is_some())
+    }
     fn refresh_file_context(&mut self,cx:&mut Context<Self>) {
         if self.file_context.copy_only.is_some() || self.file_context.full_menu.is_some() { return; }
         // Publish the initial menu only after the actor confirms the clicked
         // selection. Otherwise its empty-selection skeleton gets retained by
         // incremental menu reconciliation, appending Open after Properties.
         // Capture/capability checks still disable commands until authorized.
-        if self.file_context.pending.is_some() { return; }
+        if self.file_context.pending.is_some() || self.file_context.capture_pending { return; }
         let Some(current)=self.file_context(cx) else{return;};
         let h = self.operations.read(cx);
         let controller = &h.shell.controller;
@@ -934,7 +1046,25 @@ impl Browser {
             None
         }.or_else(|| self.file_context.native_error.clone());
         let snapshot = controller.snapshot().filter(|_| native_matches && shell_failure.is_none());
-        let open_pin = self.file_context_open_branch(cx).filter(|&id| self.file_context.pinned.contains(id));
+        let first_presentation = self.file_context.first_menu_deadline;
+        if let Some(deadline) = first_presentation {
+            if Instant::now() < deadline && (snapshot.is_none() && shell_failure.is_none()
+                || self.file_context.compression_probe.is_some()
+                || self.file_context.registered_pins_probe.is_some()) {
+                return;
+            }
+            // The chosen placement stays fixed until this menu closes.
+            self.file_context.extension_placement = Some(if snapshot.is_some() {
+                ExtensionPlacement::Configured
+            } else {
+                ExtensionPlacement::DeferredGroup
+            });
+            self.file_context.first_menu_deadline = None;
+            record(serde_json::json!({"event":"file_context_first_presentation",
+                "menu_generation":self.file_context.generation,"native_ready":snapshot.is_some(),
+                "elapsed_ms":self.file_context.opened_at.map(|start| start.elapsed().as_millis())}));
+        }
+        let deferred_extensions = self.file_context.extension_placement == Some(ExtensionPlacement::DeferredGroup);
         let recursive = self.recursive_context_folder(cx);
         let mut stamp = PresentationStamp {
             context: current,
@@ -946,7 +1076,6 @@ impl Browser {
             native: snapshot.map(|value| (value.token, controller.branches().len())),
             native_error: shell_failure.clone(),
             full_menu_failed: self.file_context.full_menu_failed,
-            open_pin,
         };
         if self.file_context.presentation_stamp.as_ref() == Some(&stamp) { return; }
         let shell_snapshot = snapshot.cloned();
@@ -1006,7 +1135,11 @@ impl Browser {
         };
         let quick: [Item;5]=std::array::from_fn(|i|{
             let mut command=item(&model.rows[i]);
-            command.shortcut=Some(["Ctrl+X","Ctrl+C","Ctrl+V","Delete","F2"][i].into());
+            use crate::shortcuts::{Command, current_label};
+            command.shortcut = match [Some(Command::Cut), Some(Command::Copy), Some(Command::Paste), None, Some(Command::Rename)][i] {
+                Some(action) => current_label(action, cx),
+                None => Some("Delete".into()),
+            };
             if i==3 {command.label=fm_settings::localization::tr("移入回收站").into();}
             command
         });
@@ -1020,7 +1153,7 @@ impl Browser {
         let mut shell_seen=std::collections::BTreeSet::new();
         let mut shell_rows = shell_snapshot.as_ref().map(|snapshot| {
             let entries = snapshot.items.iter().enumerate()
-                .filter(|(_, entry)| !entry.separator && !entry.label.trim().is_empty()
+                .filter(|(_, entry)| entry.enabled && !entry.separator && !entry.label.trim().is_empty()
                     && presentation.visible(&entry.label))
                 .filter(|(_, entry)| !(current.selected == 1 && !entry.submenu &&
                     entry.canonical_verb.as_deref().is_some_and(|verb| verb.eq_ignore_ascii_case("open"))))
@@ -1046,7 +1179,7 @@ impl Browser {
             "context.compact.extension_failed"
         }));
         self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs,
-            shell_snapshot.is_some(), failure, open_pin);
+            shell_snapshot.is_some() || shell_failure.is_some(), !current.mutation_blocked);
         let raster_icons = extension_policy::shell_row_icons(shell_snapshot.as_ref(), &shell_branches, &shell_rows,
             &self.file_context.pinned, &native_keys, &prefs.prefs);
         let inline_extensions = presentation.third_party == fm_contracts::context_menu::ThirdPartyMode::Direct;
@@ -1069,21 +1202,38 @@ impl Browser {
             captured_model.items.push(Item::command(id,label).enabled(target_ready)
                 .disabled_reason((!target_ready).then(||"请选择一个可访问的文件或文件夹".into())));
         }
+        if current.selected > 0 {
+            captured_model.items.push(Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
+            shell_lazy.insert(SEARCH_MENU_ID);
+        }
+        if self.context_compression_ready(current, cx) {
+            let label = fm_settings::localization::tr(if current.selected > 1 {
+                "compression.batch_command"
+            } else { "compression.command" });
+            captured_model.items.push(Item::command(COMPRESS_ID, label));
+        }
         let layout = self.file_context_layout.get(presentation);
-        let extension_status = shell_snapshot.is_none().then(|| {
+        let extension_status = (shell_snapshot.is_none() && !deferred_extensions).then(|| {
             failure.map(Item::heading).unwrap_or_else(pinned::loading_heading)
         });
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extension_status.as_ref());
-        let at = view_model.items.len().saturating_sub(1);
-        view_model.items.insert(at, Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
-        shell_lazy.insert(SEARCH_MENU_ID);
+        if deferred_extensions {
+            customization::place_deferred_extensions(&mut view_model, &native_keys, &self.file_context.pinned, if let Some(failure) = failure {
+                Item::heading(failure)
+            } else if shell_snapshot.is_some() {
+                Item::heading(fm_settings::localization::tr("context.compact.extensions_empty"))
+            } else {
+                pinned::loading_heading()
+            });
+        }
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
             view_model.items.insert(last, Item::heading(
                 fm_settings::localization::tr("context.compact.full_menu_failed")));
         }
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
+        icons.insert(COMPRESS_ID, Glyph::Files.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
             (MenuCommand::Copy,chrome_ui::Icon::Shared(Glyph::Copy)),
@@ -1150,15 +1300,30 @@ impl Browser {
             self.close_file_context(cx);
             return;
         }
+        if self.select_registered_pin(id, cx) {
+            return;
+        }
         let id = match self.file_context.pinned.routes.get(&id).copied() {
             Some(pinned::Route::Command(native)) => native,
             Some(pinned::Route::Expand(_)) => return,
             None => id,
         };
+        if id == COMPRESS_ID {
+            let Some(current) = self.file_context(cx) else { return; };
+            if !self.context_compression_ready(current, cx) { return; }
+            self.file_context.pending_compression = Some(current.binding);
+            self.file_context.menu = None;
+            self.file_context.model = None;
+            self.file_context.roots = None;
+            self.operations.update(cx, |hub, cx| hub.close_shell_owner(current.binding.owner, cx));
+            cx.notify();
+            return;
+        }
         if matches!(id,REVEAL_ID|PREVIEW_ID) {
             let Some((row,file))=self.context_single_target(cx)else{self.close_file_context(cx);return;};
             let Some(current)=self.file_context(cx)else{return;};
-            self.file_context.pending_target=Some(PendingTarget{binding:current.binding,row,file,action:if id==REVEAL_ID{TargetAction::Reveal}else{TargetAction::Preview}});
+            let action=if id == REVEAL_ID { TargetAction::Reveal } else { TargetAction::Preview };
+            self.file_context.pending_target=Some(PendingTarget{binding:current.binding,row,file,action});
             self.file_context.menu=None;self.file_context.model=None;self.file_context.roots=None;
             self.operations.update(cx,|h,cx|h.close_shell_owner(current.binding.owner,cx));cx.notify();return;
         }

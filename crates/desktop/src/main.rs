@@ -29,8 +29,10 @@ mod operation_wake;
 mod recursive_defaults;
 mod tree_disclosure;
 mod directory_click_intent;
+mod directory_focus;
 mod tab_admission;
 mod columns;
+mod file_compression;
 mod directory_read_status;
 mod directory_scan_progress;
 mod external_drag;
@@ -124,6 +126,7 @@ mod settings;
 mod ui_scale;
 mod window_title;
 mod settings_tab;
+mod shortcuts;
 mod shared_preferences;
 mod pane_commands;
 #[cfg(feature="experimental-compact-index")]
@@ -227,6 +230,10 @@ actions!(
         ForwardDirectory,
         ParentDirectory,
         FocusAddress,
+        FocusViewSearch,
+        TogglePreviewSidebar,
+        NextTopTab,
+        PreviousTopTab,
         PinCurrent,
         ShiftTabLeft,
         ShiftTabRight
@@ -562,9 +569,6 @@ impl OperationHub {
         }
         cx.notify();
     }
-    fn undo(&mut self, cx: &mut Context<Self>) {
-        self.history_command(FileCommand::Undo, cx);
-    }
 }
 enum CapturedAction {
     Properties(host_properties::PendingCapture),
@@ -646,6 +650,7 @@ struct Tab {
     sibling_restore: Option<(Ticket,LocatedFile)>,
     sibling_restore_ack: Option<(Ticket,u64)>,
     sibling_restore_wait_view: bool,
+    pending_file_reveal: Option<(Ticket, fm_application::FileFocus)>,
     sleeping: bool,
     view_reference: Option<fm_settings::ViewReference>,
     memory_pending: Option<session_memory::Pending>,
@@ -766,6 +771,7 @@ impl Tab {
     }
     fn take_viewport_control(&mut self, reason: &'static str) {
         self.history_viewport = None;
+        self.pending_file_reveal = None;
         if let Some(intent)=&mut self.sort_viewport {intent.retired=true;intent.publication=None;}
         self.hidden_visibility.release_anchor();
         if self.directory_projection_current() {
@@ -925,6 +931,7 @@ struct Browser {
     view_menu: views::menu::MenuState,
     approved_chrome: chrome_host::State,
     file_context: host_context_menu::State,
+    file_context_warm: host_context_menu::WarmMenu,
     file_context_layout: host_context_menu::LayoutCache,
     recent_actions_hover: Option<(u64, u64)>,
     directory_feedback: host_directory_feedback::State,
@@ -932,13 +939,13 @@ struct Browser {
     profile_compat: host_profile_compat::Host,
     preview_sidebar: bool,
     sidebar_state: sidebar::State,
-    preview_width: f32,
-    preview_resize: Option<(Pixels, f32)>,
+    preview_resize: Option<workspace_host::InspectorResize>,
     preview_body_height: std::rc::Rc<std::cell::Cell<f32>>,
     inspector_pdf_page: Entity<input::Input>,
     preview_mode_focus: [FocusHandle; 2],
     history_panel: Entity<operation_history::HistoryPanel>,
     show_history: bool,
+    restore_history_focus: bool,
     seen_history_revision: u64,
     pending_tab_transfer: Option<tab_transfer::Pending>,
     batch_rename: Option<batch_rename::Form>,
@@ -1352,6 +1359,8 @@ impl Browser {
         cx.observe(&q, |_, _, cx| cx.notify()).detach();
         cx.observe(&p, |_, _, cx| cx.notify()).detach();
         cx.observe(&operations, |s, hub, cx| {
+            s.poll_operation_focus(cx);
+            s.poll_folder_drop_selection(cx);
             let rev = hub.read(cx).revision;
             if rev != s.seen_revision {
                 let installations = if rev == s.seen_revision.wrapping_add(1) && !hub.read(cx).resync_required {
@@ -1461,6 +1470,7 @@ impl Browser {
             view_menu: Default::default(),
             approved_chrome: Default::default(),
             file_context: Default::default(),
+            file_context_warm: Default::default(),
             file_context_layout: Default::default(),
             recent_actions_hover: None,
             directory_feedback: Default::default(),
@@ -1468,13 +1478,13 @@ impl Browser {
             profile_compat: Default::default(),
             preview_sidebar: false,
             sidebar_state: Default::default(),
-            preview_width: 280.,
             preview_resize: None,
             preview_body_height: Default::default(),
             inspector_pdf_page,
             preview_mode_focus: [cx.focus_handle(), cx.focus_handle()],
             history_panel,
             show_history: false,
+            restore_history_focus: false,
             seen_history_revision: 0,
             pending_tab_transfer: None,
             batch_rename: None,
@@ -1653,6 +1663,7 @@ impl Browser {
             sibling_restore: None,
             sibling_restore_ack: None,
             sibling_restore_wait_view: false,
+            pending_file_reveal: None,
             sleeping: false,
             view_reference: None,
             memory_pending: None,
@@ -1950,6 +1961,9 @@ impl Browser {
         self.reload_mode(index, true, cx);
     }
     fn reload_mode(&mut self, index: usize, rescan: bool, cx: &mut Context<Self>) {
+        self.reload_with_focus(index, rescan, None, cx);
+    }
+    fn reload_with_focus(&mut self, index: usize, rescan: bool, child: Option<LocatedFile>, cx: &mut Context<Self>) {
         if self.tabs[index].kind == TabKind::Search && self.tabs[index].search_draft.as_ref()
             .is_some_and(|saved| search_ui::quick_scope::idle(true, saved)) {
             return;
@@ -2048,10 +2062,20 @@ impl Browser {
         let result = if was_open {
             self.directories.client.send(DirectoryCommand::Refresh {ticket,cancel})
         } else {
-            let pending=directory_startup::Pending::new(ticket,t.session.directory.clone(),
+            let mut pending=directory_startup::Pending::new(ticket,t.session.directory.clone(),
                 t.navigation_expected.or_else(||t.root_file.as_ref().map(|r|r.id)),cancel.clone());
-            match self.directories.client.open_configured(ticket,pending.path.clone(),pending.expected,
-                cancel,self.directories.reply.clone(),t.query_generation,t.options.clone()) {
+            if let Some(child) = child.filter(|_| directory_focus::ordinary(t)) {
+                let viewport = t.return_viewports.iter().rfind(|saved| saved.root.path == t.session.directory)
+                    .map(|saved| fm_application::FocusViewport {
+                        root: saved.root.clone(), anchor: saved.anchor.clone(), top: saved.top,
+                    });
+                let focus = fm_application::FileFocus::new(child.clone(), t.source_intent.clone(), viewport);
+                t.pending_file_reveal = Some((ticket, focus.clone()));
+                t.sibling_restore = Some((ticket, child));
+                pending.focus = Some(focus);
+            }
+            match self.directories.client.open_focused(ticket,pending.path.clone(),pending.expected,
+                cancel,self.directories.reply.clone(),t.query_generation,t.options.clone(),pending.focus.clone()) {
                 Ok(true)=>Ok(()),
                 Ok(false)=>{t.pending_directory_startup=Some(pending);Ok(())},
                 Err(error)=>Err(error),
@@ -2212,7 +2236,7 @@ impl Browser {
         }
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) {self.experimental_navigate(index,path,expected,None,true,cx);return;}
-        self.navigate_configured_with_identity(index, path, None, true, expected, cx);
+        self.navigate_configured_with_identity(index, path, None, true, expected, None, cx);
     }
     fn navigate_configured(
         &mut self,
@@ -2224,11 +2248,11 @@ impl Browser {
     ) {
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) && !self.experimental_adopting(index) {self.experimental_navigate(index,path,None,saved,remember,cx);return;}
-        self.navigate_configured_with_identity(index,path,saved,remember,None,cx);
+        self.navigate_configured_with_identity(index,path,saved,remember,None,None,cx);
     }
     // A verified pin binds identity before constructing its pending history and before actor admission.
     fn navigate_configured_with_identity(&mut self,index:usize,path:PathBuf,saved:Option<fm_settings::SavedTab>,
-        remember:bool,expected:Option<FileId>,cx:&mut Context<Self>) {
+        remember:bool,expected:Option<FileId>,child:Option<LocatedFile>,cx:&mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         let experimental_adopting=self.experimental_adopting(index);
         let _timing=fm_contracts::directory_timing::Span::new("ui_navigation_prepare",&path);
@@ -2306,6 +2330,9 @@ impl Browser {
         // Retire the previous request even if the target is sleeping and reload
         // returns early; queued results must not commit against the new cursor.
         tab.click_intent=None;
+        tab.source_intent.cancel();
+        tab.source_intent = Cancel::default();
+        tab.pending_file_reveal = None;
         tab.sibling_reveal=None;
         tab.history_viewport = None;
         tab.sibling_restore=None;tab.sibling_restore_ack=None;tab.sibling_restore_wait_view=false;
@@ -2374,7 +2401,7 @@ impl Browser {
             point.unavailable = navigation::pending_root_notice(point.directory.id.is_some(), saved.as_ref().and_then(|saved|saved.unavailable.as_deref()));
             point
         });
-        self.reload(index, cx);
+        self.reload_with_focus(index, true, child, cx);
         if index == self.active {
             self.update_path(cx);
         }
@@ -2662,6 +2689,7 @@ impl Browser {
         self.poll_history_viewport(cx);
         self.poll_sibling_reveal(cx);
         self.poll_clipboard_rename(cx);
+        self.poll_operation_focus(cx);
         self.poll_folder_drop_selection(cx);
         self.poll_waiting_file_paste(cx);
         self.poll_tab_admissions(cx);
@@ -2925,6 +2953,11 @@ impl Browser {
                 }
                 DirectoryUpdate::ProvisionalRows{revision,query_generation,provisional_epoch,root,rows,total_seen,..} => {
                     if query_generation!=t.query_generation||rows.is_empty(){continue;}
+                    if t.navigation_frame.is_some() && t.pending_file_reveal.as_ref()
+                        .is_some_and(|(owner, focus)| *owner == ticket && focus.is_live())
+                    {
+                        continue;
+                    }
                     let Some(view)=t.view.as_mut()else{continue;};
                     if view.ticket!=ticket||view.revision!=revision||view.query_generation!=query_generation
                         ||view.root_file.as_ref()!=Some(&root){continue;}
@@ -3015,6 +3048,12 @@ impl Browser {
                         });
                     }
                     if let Some(frame) = frame {
+                        if t.pending_file_reveal.as_ref().is_some_and(|(owner, focus)| *owner == ticket
+                            && v.primary.as_ref().is_some_and(|(_, entry)| entry.file == focus.file))
+                            && let Some(saved) = t.return_viewports.iter().rfind(|saved| Some(&saved.root) == v.root_file.as_ref())
+                        {
+                            t.fractional_offset = saved.ratio * t.geometry.band_height;
+                        }
                         record(serde_json::json!({"event":"directory_navigation_committed","ticket":ticket,
                             "source":frame.source,"target":t.session.directory,"rows":v.rows,"state":v.state}));
                     }
@@ -3254,7 +3293,7 @@ impl Browser {
                 |DirectoryCommand::Compare{ticket,..}
                 |DirectoryCommand::Refresh{ticket,..}|DirectoryCommand::Options{ticket,..}|DirectoryCommand::ExpandObserved{ticket,..}
                 |DirectoryCommand::Expand{ticket,..}|DirectoryCommand::Page{ticket,..}|DirectoryCommand::Anchor{ticket,..}
-                |DirectoryCommand::Select{ticket,..}|DirectoryCommand::SelectVisibleRow{ticket,..}|DirectoryCommand::ToggleVisibleRow{ticket,..}
+                |DirectoryCommand::Select{ticket,..}|DirectoryCommand::FocusFile{ticket,..}|DirectoryCommand::SelectVisibleRow{ticket,..}|DirectoryCommand::ToggleVisibleRow{ticket,..}
                 |DirectoryCommand::Details{ticket,..}|DirectoryCommand::CaptureMemory{ticket,..}|DirectoryCommand::RestoreMemory{ticket,..}
                 |DirectoryCommand::RestoreSelectionMemory{ticket,..}|DirectoryCommand::Capture{ticket,..}|DirectoryCommand::CaptureOpenDirectory{ticket,..}
                 |DirectoryCommand::CaptureSelection{ticket,..}=>Some(*ticket),
@@ -3391,6 +3430,9 @@ impl Browser {
         });
     }
     fn preview_popup(&mut self, cx: &mut Context<Self>) {
+        self.preview_popup_mode(false, cx);
+    }
+    pub(crate) fn preview_popup_mode(&mut self, fullscreen: bool, cx: &mut Context<Self>) {
         if !self.is_primary && !self.quick_projection_current() { return; }
         let Some((_, file)) = &self.tabs[self.active].primary else {
             return;
@@ -3400,7 +3442,15 @@ impl Browser {
         let return_focus = preview_return_focus(self.session_window, cx.entity().downgrade());
         if let Some(handle) = preview_handle {
             if handle
-                .update(cx, |s, w, cx| s.toggle(file.clone(), return_focus.clone(), w, cx))
+                .update(cx, |s, w, cx| {
+                    if fullscreen {
+                        if s.present(file.clone(), w, cx) {
+                            s.set_return_focus(return_focus.clone());
+                            s.enter_pdf_fullscreen(w, cx);
+                            true
+                        } else { false }
+                    } else { s.toggle(file.clone(), return_focus.clone(), w, cx) }
+                })
                 .is_ok_and(|handled| handled)
             {
                 return;
@@ -3422,6 +3472,7 @@ impl Browser {
             let _ = handle.update(cx, |card, window, cx| {
                 card.set_command_renderer(renderer, cx);
                 card.register_following(self.quick_preview.clone(), handle);
+                if fullscreen { card.enter_pdf_fullscreen(window, cx); }
                 if let Some(owner) = quick_owner {
                     cx.observe_window_activation(window, move |_, window, cx| {
                         if !window.is_window_active() {
@@ -4120,15 +4171,18 @@ impl Browser {
             return;
         }
         if let Some(mut request) = self.naming.take() {
-            let created=self.workspace_policy.inline_create.as_ref().map(|(session,path)|
-                (*session,path.join(&self.name_input.read(cx).buffer.text),request.captured.id));
+            let name = self.name_input.read(cx).buffer.text.clone();
+            let pending_focus = (self.workspace_policy.inline_create.is_some()
+                || self.workspace_policy.inline_rename.is_some()).then(|| {
+                directory_focus::OperationFocus::capture(&self.tabs[self.active],
+                    request.captured.id, request.captured.target.path.join(&name))
+            }).flatten();
             self.workspace_policy.cancel_rename();
-            self.workspace_policy.pending_created=created;
+            self.workspace_policy.pending_operation_focus = pending_focus;
             self.name_input.update(cx, |input, _| {
                 input.role = input::InputRole::Standard;
                 input.inline_name_size = None;
             });
-            let name = self.name_input.read(cx).buffer.text.clone();
             match &mut request.command {
                 FileCommand::Rename { name: current }
                 | FileCommand::Create { name: current, .. }
@@ -4674,6 +4728,8 @@ impl Browser {
         let state = self.chrome_action_state(id, cx);
         let enabled = state.enabled;
         let checked = state.checked;
+        let expansion = self.toolbar_menu_expanded(id, cx);
+        let active = checked || expansion == Some(true);
         // Preserve the primary action's surface during temporary disablement.
         // The command and accessibility route still use the authoritative gate.
         let tab = &self.tabs[self.active];
@@ -4737,7 +4793,7 @@ impl Browser {
             "split-workspace"=>fm_settings::localization::tr("切换分栏").to_owned(),
             "preview-pane"=>fm_settings::localization::tr("在当前窗口显示文件预览与详细信息，可与空格弹出预览同时使用。").to_owned(),
             "folder-size-menu"=>self.folder_size_toggle_label(),
-            _=>presentation.as_ref().map(|p|p.tooltip()).unwrap_or_else(||label.to_owned()),
+            _=>presentation.as_ref().map(|p|p.tooltip(cx)).unwrap_or_else(||label.to_owned()),
         };
         let tooltip_owner=cx.entity().downgrade();
         let tooltip_theme = self.theme.read(cx).clone();
@@ -4770,7 +4826,7 @@ impl Browser {
                 chrome_ui::sidebar_heading_action(id,ui_catalog::Glyph::Add,label,t)
             } else {
                 chrome_ui::toolbar_action_face(id, label.to_owned(), icon,
-                    toolbar_item.icon_visible(), show_label, enabled, checked, pending_new, t)
+                    toolbar_item.icon_visible(), show_label, enabled, active, pending_new, t)
 
             }
         } else {
@@ -4786,7 +4842,7 @@ impl Browser {
                 .items_center()
                 .justify_center()
                 .rounded(px(metrics.control_radius))
-                .bg(crate::ui_style::surface(&t, if checked {
+                .bg(crate::ui_style::surface(&t, if active {
                     t.selected
                 } else if show_label || id == "new-tab" {
                     t.raised
@@ -4794,7 +4850,7 @@ impl Browser {
                     t.canvas
                 }))
                 .when(enabled, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(ui_style::command_hover_surface(&t, checked)))
+                    d.cursor_pointer().hover(|s| s.bg(ui_style::command_hover_surface(&t, active)))
                 })
                 .when(sidebar, |d| ui_style::sidebar_row(d, &t).justify_start()
                     .bg(ui_style::surface(&t, t.canvas))).child(content)
@@ -4824,7 +4880,7 @@ impl Browser {
                         && matches!(e.keystroke.key.as_str(), "enter" | "space")
                     {
                         cx.stop_propagation();
-                        if !e.is_held || (id!="folder-size-menu" && !id.starts_with("conflict-") && !id.starts_with("recycle-")) {key(s, cx);}
+                        if !e.is_held || (expansion.is_none() && id!="folder-size-menu" && !id.starts_with("conflict-") && !id.starts_with("recycle-")) {key(s, cx);}
                     }
                 })),
             node_id,
@@ -4842,6 +4898,7 @@ impl Browser {
         .disabled(!enabled)
         .focus_on_accent(self.is_primary && id=="toolbar-new-folder" && enabled)
         .when(toggled || radio, |element| element.checked(checked))
+        .when_some(expansion, |element, expanded| element.expanded(expanded))
         .into_any_element()
     }
     fn semantic_focus(&self, id: u64, cx: &mut Context<Self>) -> FocusHandle {
@@ -4973,7 +5030,9 @@ impl Browser {
                     let picker_expanded = self.font_picker.open.is_some_and(|kind| kind.id() == target.0);
                     let picker_action = key == "settings-font-picker" && (
                         action == Action::Expand && !picker_expanded || action == Action::Collapse && picker_expanded);
-                    let disclosure_expanded = matches!(key, "settings-disclosure" | "search-disclosure" | "receipt-disclosure" | "diagnostic-disclosure").then(|| {
+                    let disclosure_expanded = (matches!(key, "settings-disclosure" | "search-disclosure"
+                        | "receipt-disclosure" | "diagnostic-disclosure" | "sidebar-disclosure" | "operation-history")
+                        || self.toolbar_menu_expanded(key, cx).is_some()).then(|| {
                         self.accessibility_frame.as_ref().and_then(|f| {
                             f.borrow().nodes.get(&target).and_then(|(node, _)| node.is_expanded())
                         })
@@ -5222,6 +5281,12 @@ impl Render for Browser {
         self.sync_directory_presentation();
         // Restore this tab's remembered pane before interpreting focus left by
         // the previous tab as a new pane activation.
+        if std::mem::take(&mut self.restore_history_focus) && !self.show_history
+            && self.file_history_visible(cx) && self.history_panel.read(cx).focus_handle(cx).contains_focused(w, cx)
+        {
+            let trigger = self.semantic_focus(button_ids::node("operation-history"), cx);
+            w.focus(&trigger);
+        }
         if std::mem::take(&mut self.restore_list_focus) {
             workspace_host::restore_active_pane_focus(self,w,cx);
         }
@@ -5373,19 +5438,51 @@ impl Render for Browser {
         // Caption space is independent of the scrolling, compressible tabs.
         let tab_metrics = chrome_ui::metrics(&t);
         let has_window_controls = self.workspace.as_ref().is_none_or(|b| b.ordinary_chrome && b.embedded.is_none());
-        let tab_plan = chrome_ui::adaptive_tab_plan(viewport_width, self.tabs.len(),
+        let tab_plan = chrome_ui::adaptive_tab_plan(viewport_width,
             if has_window_controls { 108. } else { 0. }, tab_metrics.control_height + tab_metrics.gap);
-        let grouped_tabs = self.tabs.iter().filter(|tab|
-            tab.panes.model.geometry.layout.count() > 1).count();
-        let tab_widths = self.tabs.iter().map(|tab| {
-            let panes = &tab.panes.model;
-            let count = panes.geometry.layout.count().min(1 + panes.peers.len());
-            (tab.session.id, tab_plan.grouped_width(self.tabs.len(), grouped_tabs, count))
-        }).chain(std::iter::once((0, tab_metrics.control_height + tab_metrics.gap))).collect::<Vec<_>>();
+        let title_limit = self.preferences.read(cx).prefs.workspace.tab_title_limit;
+        let mut tab_font = chrome_ui::tab_caption_font(&t);
+        // Size for the selected weight up front so switching never resizes a title.
+        tab_font.weight = FontWeight::MEDIUM;
+        let measure = |caption: &str| ui_elided_label::tab_title_width(caption,
+            chrome_ui::TAB_TITLE_SIZE, tab_font.clone(), rgb(t.text).into(), w).ceil();
+        let mut presentations = self.tabs.iter().map(|tab| {
+            let pane_labels = workspace_host::group_labels(tab, cx);
+            let mut label = tab.page_label(cx);
+            if tab.pending_tab_admission.is_some() {
+                label = format!("{} · {}", label, fm_settings::localization::tr("正在确认（可关闭取消）"));
+            }
+            if tab.sleeping {
+                label = fm_settings::localization::format("[休眠] {label}", &[("label", label)]);
+            }
+            let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
+            let pane_titles = pane_labels.iter().map(|(name, selected)|
+                (ui_elided_label::limit_tab_title(name, title_limit).into_owned(), *selected)
+            ).collect::<Vec<_>>();
+            let width = if pane_titles.is_empty() {
+                chrome_ui::tab_caption_width(measure(&display))
+            } else {
+                label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
+                let segments = pane_titles.iter().map(|(name, _)| measure(name) + 10.).sum::<f32>();
+                let pin = if tab.top_pinned { chrome_ui::ChromeRoles::TAB_CLOSE_SLOT } else { 0. };
+                segments + 50. + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
+            };
+            (label, display, pane_labels, pane_titles, width)
+        }).collect::<Vec<_>>();
+        let fitted = tab_plan.fit(presentations.iter().map(|(_, _, _, panes, width)| (*width, panes.len())));
+        for ((_, _, _, _, width), fitted_width) in presentations.iter_mut().zip(fitted) {
+            *width = fitted_width;
+        }
+        let tab_widths = self.tabs.iter().zip(&presentations)
+            .map(|(tab, (_, _, _, _, width))| (tab.session.id, *width))
+            .chain(std::iter::once((0, tab_metrics.control_height + tab_metrics.gap))).collect::<Vec<_>>();
         self.functionality.insertion.borrow_mut().begin_tabs_with_widths(&tab_widths, Instant::now());
         let reveal_key = (self.tabs[self.active].session.id, self.active, self.tabs.len(), viewport_width.to_bits());
-        if self.approved_chrome.tab_strip_reveal != Some(reveal_key) {
+        let reveal_extent = tab_widths.iter().take(self.active + 1).map(|(_, width)| width).sum::<f32>();
+        if self.approved_chrome.tab_strip_reveal != Some(reveal_key)
+            || self.approved_chrome.tab_strip_reveal_extent != reveal_extent {
             self.approved_chrome.tab_strip_reveal = Some(reveal_key);
+            self.approved_chrome.tab_strip_reveal_extent = reveal_extent;
             // GPUI prepaint computes child bounds before refreshing viewport bounds.
             // Defer once to the completed frame; never force scrolling every render.
             let epoch = self.approved_chrome.tab_strip_scroll_epoch;
@@ -5395,13 +5492,16 @@ impl Render for Browser {
                 let actual_window_width_bits = f32::from(window.viewport_size().width).to_bits();
                 let _ = owner.update(cx, |s, cx| {
                     if workspace_host::pane_chrome_width(s, window).to_bits() == reveal_key.3
+                        && s.approved_chrome.tab_strip_reveal_extent == reveal_extent
                         && s.active == reveal_key.1 && s.tabs.len() == reveal_key.2
                         && s.tabs.get(s.active).is_some_and(|tab| tab.session.id == reveal_key.0)
                         && chrome_ui::tab_reveal_is_current(s.approved_chrome.tab_strip_reveal,
                             reveal_key, s.approved_chrome.tab_strip_scroll_epoch, epoch,
                             actual_window_width_bits, window_width_bits) {
-                        // The last logical tab owns one more trailing paint slot.
-                        let reveal_index = if reveal_key.1+1 == reveal_key.2 { reveal_key.2 } else { reveal_key.1 };
+                        // Reveal the end gutters with the first and last tabs.
+                        let reveal_index = if reveal_key.1 == 0 { 0 }
+                            else if reveal_key.1 + 1 == reveal_key.2 { reveal_key.2 + 1 }
+                            else { reveal_key.1 + 1 };
                         s.approved_chrome.tab_strip_scroll.scroll_to_item(reveal_index);
                         cx.notify();
                     }
@@ -5409,33 +5509,24 @@ impl Render for Browser {
             });
         }
         let advanced_tabs = self.top_tabs_enabled(cx);
-        let tab_items = self.tabs.iter().enumerate().map(|(i, tab)| {
+        let tab_items = self.tabs.iter().zip(presentations).enumerate().map(|(i, (tab, presentation))| {
                         let is_directory = tab.kind == TabKind::Directory;
                         let target = tab.session.directory.clone();
                         let target_id = tab.root_file.as_ref().map(|f| f.id);
                         let tab_session = tab.session.id;
                         let for_internal = target.clone();
                         let active = i == self.active;
-                        let sleeping = tab.sleeping;
-                        let pane_labels = workspace_host::group_labels(tab, cx);
+                        let (label, display, pane_labels, pane_titles, face_width) = presentation;
                         let focus = self.semantic_focus(100 + i as u64, cx).tab_stop(active);
                         let key_focus = focus.clone();
-                        let label = if tab.pending_tab_admission.is_some(){format!("{} · {}",tab.page_label(cx),fm_settings::localization::tr("正在确认（可关闭取消）"))}else{tab.page_label(cx)};
-                        let label = if sleeping {
-                            fm_settings::localization::format("[休眠] {label}", &[("label", format!("{}", label))])
-                        } else {
-                            label
-                        };
-                        let label = if pane_labels.is_empty() { label } else {
-                            pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ")
-                        };
                         // Compensate the legacy inactive-face inset: equal actual widths,
                         // with the same allocation also used by the drag preview.
-                        let face_width = tab_plan.grouped_width(self.tabs.len(), grouped_tabs, pane_labels.len());
                         let tab_width = chrome_ui::adaptive_tab_input_width(face_width, active);
                         let drive_letter = is_directory.then(|| chrome_ui::drive_identity::root_letter(&target)).flatten();
                         let drag_preview = navigation::TabDragPreview {
-                            label: label.clone(), kind: tab.kind, drive_letter, active, width: tab_width,
+                            label: if pane_titles.is_empty() { display.clone() } else {
+                                pane_titles.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ")
+                            }, kind: tab.kind, drive_letter, active, width: tab_width,
                             show_separator: i + 1 != self.active, theme: t.clone(),pick_x:0.,
                             #[cfg(windows)]
                             pick_y: 0.,
@@ -5471,11 +5562,14 @@ impl Render for Browser {
                         let decorate = |index, segment| {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, t.clone(), &frame, cx)
                         };
+                        let title_hint = label.clone();
+                        let hint_theme = t.clone();
                         let item=semantic::element(
                             {let face=
-                            chrome_ui::tab_on_surface_with_segments(("tab", tab_session), label.clone(),
+                            chrome_ui::tab_on_surface_with_segments(("tab", tab_session), display,
                                 icon, close,
-                                active, tab_width, &t, t.panel, face_divider, i + 1 != self.active, &pane_labels, Some(&decorate))
+                                active, tab_width, &t, t.panel, face_divider, i + 1 != self.active, &pane_titles, Some(&decorate))
+                                .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: title_hint.clone(), theme: hint_theme.clone() }).into())
                                 .when(source_placeholder, |d| {
                                     let lifted = self.functionality.insertion.borrow().source_lifted(2,tab_session);
                                     d.opacity(if lifted { 0. } else { 0.35 })
@@ -5573,51 +5667,39 @@ impl Render for Browser {
                         .selected(active).into_any_element();
                         self.motion_tab_target(Some(tab_session),item,w,cx)
         }).collect::<Vec<_>>();
-        let drop_accent=t.accent;
         // The expanding slot accepts file drops, but its blank remainder must
         // not occlude the caption hitbox. Only the + button is a client target.
         // The insertion wrapper measures an auto-height face. A percentage
         // height here cannot provide that face with a definite cross size, so
         // the + may bottom-align at its button height rather than center on tabs.
-        let new_tab = div().id("new-tab-hit-area").w_full()
-            .h(px(tab_metrics.tab_height)).flex().items_center()
-            .on_drop(cx.listener(|s, d: &workspace_host::PaneTitleDrag, _, cx| {
-                workspace_host::drop_onto_tabs(s, d, None, cx)
-            }))
-            .drag_over::<FileDrag>(move |d,_,_,_|d.bg(rgb(drop_accent)))
-            .drag_over::<ExternalPaths>(move |d,_,_,_|d.bg(rgb(drop_accent)))
-            .on_drop(cx.listener(|s,files:&FileDrag,_,cx| {
-                cx.stop_propagation();s.drop_tabs_internal(files,cx);
-            }))
-            .on_drop(cx.listener(|s,files:&ExternalPaths,_,cx| {
-                cx.stop_propagation();s.drop_tabs_external(files,cx);
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
-                s.tab_context(None, event.position, window, cx); cx.stop_propagation();
-            }))
-            .child(div().id("new-tab-button-hit-area").occlude().flex_shrink_0()
-                // Occlusion also excludes ancestor drop/menu hitboxes, so keep
-                // the existing add-slot routes on this client target itself.
-                .drag_over::<FileDrag>(move |d,_,_,_|d.bg(rgb(drop_accent)))
-                .drag_over::<ExternalPaths>(move |d,_,_,_|d.bg(rgb(drop_accent)))
+        let add_button = self.tab_folder_drop_target(
+            div().id("new-tab-button-hit-area").occlude().flex_shrink_0()
                 .on_drop(cx.listener(|s, d: &workspace_host::PaneTitleDrag, _, cx| {
                     workspace_host::drop_onto_tabs(s, d, None, cx)
-                }))
-                .on_drop(cx.listener(|s,files:&FileDrag,_,cx| {
-                    cx.stop_propagation();s.drop_tabs_internal(files,cx);
-                }))
-                .on_drop(cx.listener(|s,files:&ExternalPaths,_,cx| {
-                    cx.stop_propagation();s.drop_tabs_external(files,cx);
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
                     s.tab_context(None, event.position, window, cx); cx.stop_propagation();
                 }))
-                .child(self.icon_button("new-tab", "＋", |s, cx| s.new_navigation_tab(cx), cx)));
+                .child(self.icon_button("new-tab", "＋", |s, cx| s.new_navigation_tab(cx), cx)),
+            None, cx,
+        );
+        let new_tab = self.tab_folder_drop_target(div().id("new-tab-hit-area").w_full()
+            .h(px(tab_metrics.tab_height)).flex().items_center()
+            .on_drop(cx.listener(|s, d: &workspace_host::PaneTitleDrag, _, cx| {
+                workspace_host::drop_onto_tabs(s, d, None, cx)
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                s.tab_context(None, event.position, window, cx); cx.stop_propagation();
+            }))
+            .child(add_button), None, cx);
         let controls = if has_window_controls { self.render_window_controls(&frame, cx) } else { div().into_any_element() };
         let new_tab=self.motion_tab_target(None,new_tab.into_any_element(),w,cx);
         let owns_caption = self.workspace.as_ref().is_none_or(|binding| binding.embedded.is_none());
+        let wheel_switches = owns_caption && self.preferences.read(cx).prefs.workspace.wheel_switches_tabs;
         // Own hitbox excludes ancestor tab/file drop targets from this caption region.
-        let caption_reserve = div().id("tab-strip-caption-drag").size_full().occlude()
+        let caption_reserve = div().id("tab-strip-caption-drag").size_full()
+            .when(wheel_switches, |d| d.block_mouse_except_scroll())
+            .when(!wheel_switches, |d| d.occlude())
             .when(owns_caption, |d| d.window_control_area(WindowControlArea::Drag))
             .on_mouse_up(MouseButton::Right, cx.listener(|s, event: &MouseUpEvent, window, cx| {
                 s.tab_context(None, event.position, window, cx);
@@ -5626,6 +5708,7 @@ impl Render for Browser {
         let tabs = chrome_ui::adaptive_tab_strip_in(self.render_tab_picker_trigger(cx), tab_items,
             new_tab, controls, &t, tab_divider, caption_reserve.into_any_element(),
             &self.approved_chrome.tab_strip_scroll)
+            .when(wheel_switches, |d| d.capture_scroll_wheel(cx.listener(Self::wheel_top_tab_from_strip)))
             .on_scroll_wheel(cx.listener(|s, _, _, _| {
                 // A user wheel gesture wins over a pending automatic reveal.
                 s.approved_chrome.tab_strip_scroll_epoch = s.approved_chrome.tab_strip_scroll_epoch.wrapping_add(1);
@@ -5678,18 +5761,18 @@ impl Render for Browser {
                 tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
                 bookmarks: self.render_bookmark_bar(viewport_width, sidebar_width, w, cx),
                 toolbar: div().into_any_element(), collection: None, content: body, preview: None, status,
-            }, &t, cx);
+            }, &t, w, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
-            let root=div().size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
+            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
                 .on_action(cx.listener(|s,_:&NewTab,_,cx|s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s,_:&NewFileWindow,_,cx|workspace_host::open_from_browser(s,false,cx)))
                 .on_action(cx.listener(|s,_:&SplitWorkspace,_,cx|workspace_host::request_split(s,cx)))
                 .on_action(cx.listener(|s,_:&BackDirectory,_,cx|s.history(false,cx)))
                 .on_action(cx.listener(|s,_:&ForwardDirectory,_,cx|s.history(true,cx)))
                 .on_action(cx.listener(|s,_:&PinCurrent,_,cx|s.pin_current(cx)))
-                .on_action(cx.listener(|s,_:&ShiftTabLeft,_,cx|s.shift_tab(false,cx)))
-                .on_action(cx.listener(|s,_:&ShiftTabRight,_,cx|s.shift_tab(true,cx)))
+                .on_action(cx.listener(|s,_:&ShiftTabLeft,w,cx|s.shift_tab_from_focus(false,w,cx)))
+                .on_action(cx.listener(|s,_:&ShiftTabRight,w,cx|s.shift_tab_from_focus(true,w,cx)))
                 .on_action(cx.listener(|s,_:&OpenSettings,_,cx|s.open_settings(cx)))
                 .on_action(cx.listener(|s,_:&CloseTab,_,cx|s.close_active_tab(cx)))
                 .on_action(cx.listener(|s,_:&FocusAddress,w,cx|s.focus_address(w,cx)))
@@ -5706,8 +5789,8 @@ impl Render for Browser {
                         let handler = page.read(cx).list_shortcut.clone();
                         if let Some(handler) = handler { handler(e, cx); }
                     }
-                    if mods.control && !mods.alt && !mods.platform && matches!(key, "z" | "y") {
-                        if !e.is_held { s.step_preferences(mods.shift || key == "y", cx); }
+                    if mods.control && mods.shift && !mods.alt && !mods.platform && key == "z" {
+                        if !e.is_held { s.step_preferences(true, cx); }
                         cx.stop_propagation();
                     }
                 }))
@@ -6098,7 +6181,7 @@ impl Render for Browser {
                                         .child(self.button(
                                             "undo",
                                             &fm_settings::localization::format("撤销 ({undo_depth})", &[("undo_depth", format!("{}", undo_depth))]),
-                                            |s, cx| s.operations.update(cx, |h, cx| h.undo(cx)),
+                                            |s, cx| s.undo_recent(cx),
                                             cx,
                                         )),
                                 )
@@ -6346,7 +6429,7 @@ impl Render for Browser {
         let isolate_file_actions = operation_decision || self.tags.mode == host_tags::Mode::Selection
             || self.tags.inline_definition || self.properties.is_some();
         semantic::element(
-            div()
+            main_chrome::workspace_actions(div(), cx)
                 .size_full()
                 .relative()
                 .flex()
@@ -6361,8 +6444,8 @@ impl Render for Browser {
                 .on_drag_move(cx.listener(|s, e: &DragMoveEvent<FileDrag>, w, cx| {
                     s.external_drag_move(e, w, cx)
                 }))
-                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                    if workspace_host::resize_inspector(s,e,cx) {return;}
+                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+                    if workspace_host::resize_inspector(s,e,w,cx) {return;}
                     if e.pressed_button == Some(MouseButton::Left) {
                         s.drag_scroll(e.position.y, cx)
                     } else { s.scroll_drag = None }
@@ -6386,8 +6469,8 @@ impl Render for Browser {
                 .on_action(cx.listener(|s, _: &ParentDirectory, _, cx| s.navigate_parent(cx)))
                 .on_action(cx.listener(|s, _: &FocusAddress, w, cx| s.focus_address(w, cx)))
                 .on_action(cx.listener(|s, _: &PinCurrent, _, cx| s.pin_current(cx)))
-                .on_action(cx.listener(|s, _: &ShiftTabLeft, _, cx| s.shift_tab(false, cx)))
-                .on_action(cx.listener(|s, _: &ShiftTabRight, _, cx| s.shift_tab(true, cx)))
+                .on_action(cx.listener(|s, _: &ShiftTabLeft, w, cx| s.shift_tab_from_focus(false, w, cx)))
+                .on_action(cx.listener(|s, _: &ShiftTabRight, w, cx| s.shift_tab_from_focus(true, w, cx)))
                 .on_action(cx.listener(|s, _: &OpenSettings, _, cx| s.open_settings(cx)))
                 .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close_active_tab(cx)))
                 .on_action(cx.listener(|s, _: &OpenSelected, _, cx| {
@@ -6408,6 +6491,11 @@ impl Render for Browser {
                 .on_action(cx.listener(|s, _: &Refresh, _, cx| s.refresh_active(cx)))
                 .on_action(cx.listener(|s, _: &CancelTask, window, cx| {
                     if s.dismiss_operation_decision(cx) { cx.stop_propagation(); return; }
+                    if s.show_history && s.history_panel.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                        s.close_operation_details(None, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.tags.mode == host_tags::Mode::Selection || s.tags.inline_definition {
                         s.close_tag_page(cx);cx.stop_propagation();return;
                     }
@@ -6455,13 +6543,6 @@ impl Render for Browser {
                     s.selected_command(FileCommand::Recycle, CommandOrigin::Keyboard, cx)
                 }))
                 .on_action(cx.listener(|s, _: &NewFolder, _, cx| s.new_item(true, cx)))
-                .on_action(cx.listener(|s, _: &RedoFiles, _, cx| {
-                    s.operations
-                        .update(cx, |h, cx| h.history_command(FileCommand::Redo, cx))
-                }))
-                .on_action(cx.listener(|s, _: &UndoFiles, _, cx| {
-                    s.operations.update(cx, |h, cx| h.undo(cx))
-                }))
                 .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, _| {
                     if let Some(paste) = &mut s.workspace_policy.pasted { paste.cancel_rename(); }
                     s.item_interaction.pointer_down();
@@ -6493,7 +6574,7 @@ impl Render for Browser {
                     if !matches!(e.keystroke.key.as_str(), "control" | "shift" | "alt" | "cmd" | "super" | "meta") {
                         s.cancel_native_drag_capture();
                      }
-                     if e.keystroke.key=="space"&&!e.keystroke.modifiers.modified()
+                     if shortcuts::matching(shortcuts::Command::QuickPreview, &e.keystroke, cx)
                          && matches!(s.tabs[s.active].kind,TabKind::Directory|TabKind::Search)
                          && !s.file_context_requested() && !s.view_menu.open && !s.approved_chrome.has_popup()
                          && s.properties.is_none() && s.naming.is_none() && s.batch_rename.is_none()
@@ -6519,8 +6600,12 @@ impl Render for Browser {
                         cx.stop_propagation();
                         return;
                     }
-                    if e.keystroke.key == "f10" && e.keystroke.modifiers.shift || matches!(e.keystroke.key.as_str(),"apps"|"menu") {
-                        s.keyboard_file_context(w,cx);cx.stop_propagation();return;
+                    let modifiers = e.keystroke.modifiers;
+                    if navigation_shortcuts::context_menu_key(&e.keystroke.key, modifiers.shift,
+                        modifiers.control || modifiers.alt || modifiers.platform) {
+                        if !e.is_held { s.keyboard_file_context(w, cx); }
+                        cx.stop_propagation();
+                        return;
                     }
                     let list_focused = s.focus.is_focused(w)
                         || s.accessibility_focus.borrow().iter().any(|(id, focus)| {
@@ -6534,9 +6619,7 @@ impl Render for Browser {
                         if !e.is_held {s.system_command(SystemCommand::Open, CommandOrigin::Keyboard, None, cx);}
                         cx.stop_propagation();
                     }
-                    let modifiers = e.keystroke.modifiers;
-                    if list_focused && e.keystroke.key == "space"
-                        && !modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform
+                    if list_focused && shortcuts::matching(shortcuts::Command::QuickPreview, &e.keystroke, cx)
                     {
                         s.route_preview_trigger(fm_contracts::item_interaction::PreviewTrigger::Space {
                             held: e.is_held, modified: false, text_input: false,
@@ -6791,6 +6874,23 @@ fn preview_return_focus(owner: Option<gpui::AnyWindowHandle>, source: gpui::Weak
 }
 
 mod body_content;
+fn fixed_keys() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-alt-0", ResetApplicationScale, None),
+        KeyBinding::new("ctrl-n", NewFileWindow, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-alt-2", SplitWorkspace, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-d", PinCurrent, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-shift-left", ShiftTabLeft, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-shift-right", ShiftTabRight, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("Browser")),
+        KeyBinding::new("escape", CancelTask, Some("Browser")),
+        KeyBinding::new("ctrl-f", NewSearch, Some("Browser && !QuickSearch && !TextInput && !PreviewTextReader")),
+        KeyBinding::new("ctrl-f", FindPreviewText, Some("PreviewTextReader")),
+        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some("Browser && !TextInput")),
+        KeyBinding::new("ctrl-alt-w", SleepTab, Some("Browser && !TextInput")),
+    ]
+}
+
 fn main() {
     diagnostics::install_panic_hook();
     // This frozen GPUI also serves internal builds. Remove its private probes in
@@ -7181,6 +7281,7 @@ fn main() {
     fm_application::view_thumbnails::persist_thumbnails(loaded.snapshot.preferences.view.thumbnails.persist);
     gpui::set_hardware_rendering_enabled(loaded.snapshot.preferences.runtime.hardware_rendering);
     Application::new().with_assets(ui_icons::Assets).run(move |cx| {
+        preview_window::pdf_navigation::configure_positions(settings_directory.join("pdf-reading-positions.json"), loaded.writable, cx);
         record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
         record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));
         ui_icons::system::configure(loaded.snapshot.preferences.use_system_file_icons, cx);
@@ -7201,28 +7302,7 @@ fn main() {
                 if state.sidebar_writable() { state.change(|p| p.ui_scale_percent = 100, cx); }
             });
         });
-        cx.bind_keys([
-            KeyBinding::new("ctrl-alt-0", ResetApplicationScale, None),
-            KeyBinding::new("ctrl-n",NewFileWindow,Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-alt-2",SplitWorkspace,Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-t",NewTab,Some("Browser && !TextInput")),
-            KeyBinding::new("alt-left",BackDirectory,Some("Browser && !TextInput")),
-            KeyBinding::new("alt-right",ForwardDirectory,Some("Browser && !TextInput")),
-            KeyBinding::new("alt-up",ParentDirectory,Some("Browser && !TextInput")),
-            KeyBinding::new("backspace",ParentDirectory,Some("Browser && !TextInput && !PreviewTextReader")),
-            KeyBinding::new("ctrl-l",FocusAddress,Some("Browser")),
-            KeyBinding::new("ctrl-d",PinCurrent,Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-shift-left",ShiftTabLeft,Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-shift-right",ShiftTabRight,Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-,",OpenSettings,Some("Browser")),
-            KeyBinding::new("ctrl-w",CloseTab,Some("Browser && !TextInput")),
-            KeyBinding::new("escape", CancelTask, Some("Browser")),
-            KeyBinding::new("ctrl-f", NewSearch, Some("Browser && !QuickSearch && !TextInput && !PreviewTextReader")),
-            KeyBinding::new("ctrl-f", FindPreviewText, Some("PreviewTextReader")),
-            KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some("Browser && !TextInput")),
-            KeyBinding::new("ctrl-alt-w", SleepTab, Some("Browser && !TextInput")),
-        ]);
-        cx.bind_keys(host_tags::keyboard::file_bindings());
+        shortcuts::install(cx);
         let primary = cx.primary_display().map(|d| d.id());
         let display = if args.iter().any(|s| s == "--secondary") {
             cx.displays()

@@ -27,6 +27,7 @@ mod appearance_page;
 mod file_pages;
 mod search_page;
 pub(crate) mod settings_search;
+mod shortcuts;
 mod search_ranking;
 mod view_page;
 mod folder_view_scope;

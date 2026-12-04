@@ -61,14 +61,13 @@ impl Browser {
     pub(crate) fn suspend_operation_details(&mut self,cx:&mut Context<Self>) {
         if !self.show_history { return; }
         self.show_history=false;
+        self.restore_history_focus=false;
         self.history_panel.update(cx,|panel,cx|panel.configure_popup(false,cx));
         self.accessibility_epoch+=1;cx.notify();
     }
     pub(crate) fn close_operation_details(&mut self,notice:Option<u64>,cx:&mut Context<Self>) {
         let notice=notice.or_else(||self.show_history.then(||self.operation_notification(cx)).flatten());
-        if self.show_history && self.tabs[self.active].kind.has_address() {
-            self.restore_list_focus = true;
-        }
+        self.restore_history_focus = self.show_history;
         self.show_history=false;
         self.history_panel.update(cx,|panel,cx|panel.configure_popup(false,cx));
         if let Some(id)=notice {self.operations.update(cx,|h,cx|{if h.operation_effects.as_ref().is_some_and(|e|e.operation==id){h.take_operation_notification();cx.notify();}});}
@@ -195,9 +194,11 @@ impl Browser {
         let mut result=div();
         if !self.show_history || !self.file_history_visible(cx){return result;}
         let notification=self.operation_notification(cx);let t=self.theme.read(cx).clone();
-        let design=self.settings_design(cx);
-        let geometry=popup_geometry::Geometry::new(f32::from(window.viewport_size().width),f32::from(window.viewport_size().height),true,design.control_height,design.card_gap,design.card_padding);
-        let scroll=self.history_panel.read(cx).popup_scroll();let count=self.history_panel.read(cx).record_count();
+        let design = crate::chrome_ui::metrics(&t);
+        let padding = crate::chrome_ui::popup_padding(&t);
+        let geometry=popup_geometry::Geometry::new(f32::from(window.viewport_size().width),f32::from(window.viewport_size().height),true,design.control_height,design.gap,padding);
+        let panel = self.history_panel.read(cx);
+        let (scroll, count, panel_focus, entry) = (panel.popup_scroll(), panel.record_count(), panel.focus_handle(cx), panel.popup_entry_id());
         let focus=self.semantic_focus(91201,cx);let keyboard_focus=focus.clone();
         let run:semantic::Command=std::rc::Rc::new(move|s,cx|s.close_operation_details(notification,cx));
         let mouse=run.clone();let keyboard=run.clone();
@@ -208,7 +209,7 @@ impl Browser {
         let close=semantic::element(close,91201,1,Role::Button,fm_settings::localization::tr("关闭"),Some(semantic::Route::Button{key:"operation-history-close",run}),Some(focus),frame);
         let key_scroll=scroll.clone();
         let card=crate::notification_card::surface(&t,"operation-history-popup",geometry.width)
-            .max_h(px(geometry.max_height)).p(px(design.card_padding)).gap(px(design.card_gap))
+            .max_h(px(geometry.max_height)).p(px(padding)).gap(px(design.gap)).track_focus(&panel_focus)
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{
                 if e.keystroke.key=="escape"{s.close_operation_details(notification,cx);cx.stop_propagation();}
                 else if matches!(e.keystroke.key.as_str(),"pageup"|"pagedown"|"home"|"end"){
@@ -226,6 +227,7 @@ impl Browser {
                 .overflow_y_scroll().track_scroll(&scroll)
                 .child(self.history_panel.clone()))
               .child(crate::operation_history::scroll_rail::render(self.history_panel.clone(),frame,&t,cx)));
+        let card = ui_style::appear_menu(entry, card, &t, true);
         result.child(Self::anchor_operation_panel(window, card, 100))
     }
 }

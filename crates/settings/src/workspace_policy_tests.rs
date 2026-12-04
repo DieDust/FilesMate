@@ -213,6 +213,50 @@ fn advanced_tabs_default_off_and_round_trip_through_workspace_settings() {
 }
 
 #[test]
+fn top_and_pane_tab_title_limits_are_independent_and_persistent() {
+    let mut preferences = Preferences::default();
+    assert_eq!(preferences.workspace.tab_title_limit, None);
+    assert_eq!(preferences.workspace.pane_tab_title_limit, None);
+    preferences.workspace_command(WorkspaceCommand::SetPaneTabTitleLimit(Some(7))).unwrap();
+    let encoded = serde_json::to_vec(&preferences).unwrap();
+    let mut loaded: Preferences = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(loaded.workspace.tab_title_limit, None);
+    assert_eq!(loaded.workspace.pane_tab_title_limit, Some(7));
+    loaded.workspace_command(WorkspaceCommand::SetTabTitleLimit(Some(TAB_TITLE_MAX))).unwrap();
+    let encoded = serde_json::to_vec(&loaded).unwrap();
+    let mut loaded: Preferences = serde_json::from_slice(&encoded).unwrap();
+    for invalid in [0, TAB_TITLE_MAX + 1] {
+        assert!(loaded.workspace_command(WorkspaceCommand::SetTabTitleLimit(Some(invalid))).is_err());
+        assert!(loaded.workspace_command(WorkspaceCommand::SetPaneTabTitleLimit(Some(invalid))).is_err());
+        assert_eq!(loaded.workspace.tab_title_limit, Some(TAB_TITLE_MAX));
+        assert_eq!(loaded.workspace.pane_tab_title_limit, Some(7));
+    }
+    loaded.workspace_command(WorkspaceCommand::SetPaneTabTitleLimit(None)).unwrap();
+    assert_eq!(loaded.workspace.pane_tab_title_limit, None);
+    assert_eq!(loaded.workspace.tab_title_limit, Some(TAB_TITLE_MAX));
+    loaded.workspace_command(WorkspaceCommand::SetTabTitleLimit(None)).unwrap();
+    assert_eq!(loaded.workspace.tab_title_limit, None);
+}
+
+#[test]
+fn navigation_gestures_default_and_preserve_explicit_choices() {
+    let opening: crate::opening_preferences::OpeningPreferences =
+        serde_json::from_str("{}").unwrap();
+    let workspace: crate::workspace_policy::WorkspacePreferences =
+        serde_json::from_str("{}").unwrap();
+    assert!(opening.double_click_blank_parent);
+    assert!(!workspace.wheel_switches_tabs);
+
+    let mut preferences = Preferences::default();
+    preferences.opening.double_click_blank_parent = false;
+    preferences.opening.migrate_explorer(&serde_json::json!({})).unwrap();
+    preferences.workspace_command(WorkspaceCommand::SetWheelSwitchesTabs(true)).unwrap();
+    let loaded: Preferences = serde_json::from_value(serde_json::to_value(&preferences).unwrap()).unwrap();
+    assert!(!loaded.opening.double_click_blank_parent);
+    assert!(loaded.workspace.wheel_switches_tabs);
+}
+
+#[test]
 fn generic_open_respects_policy_and_explicit_commands_preserve_intent() {
     for preference in [
         OpenTarget::CurrentTab,

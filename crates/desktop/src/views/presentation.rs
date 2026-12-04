@@ -96,9 +96,18 @@ pub fn name_leading_with(layout: &columns::Layout, t: &ThemeSnapshot, details: &
         + details.icon_slot + details.name_gap
 }
 pub fn row_frame(g: Geometry, layout: &columns::Layout) -> Div {
-    div().relative().w(px(if g.kind == LayoutKind::Details { layout.content_width.max(g.item_width) } else { g.item_width }))
+    div().relative().w(px(if g.kind == LayoutKind::Details { layout.column_end() } else { g.item_width }))
         .h(px(if g.kind == LayoutKind::Icons { g.highlight_height } else { g.band_height }))
         .flex_shrink_0().min_w_0().overflow_hidden()
+}
+
+pub(crate) fn details_band<E: Styled>(row: E, index: usize, alternating_rows: bool, theme: &ThemeSnapshot) -> E {
+    let row = row.w_full();
+    if alternating_rows && index % 2 == 1 {
+        row.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::FileStripe))
+    } else {
+        row
+    }
 }
 pub(super) fn list_icon_leading(g: Geometry, t: &ThemeSnapshot) -> f32 {
     let m = ui_style::Metrics::new(t);
@@ -214,7 +223,7 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
     // Header cells start/end at these table insets. Decorations use the same
     // extent; filename, icon and tree-control hit regions remain independent.
     let surface_left=layout.left;
-    let surface_right=layout.right;
+    let surface_right=if details {0.} else {layout.right};
     let selection_radius=file_row_radius(t, g.highlight_height);
     let paint_radius=if details{selection_radius}else{ui_style::Metrics::new(t).control_radius};
     let inset = if details { 0. } else { layout.left };
@@ -257,8 +266,11 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
         .h(px(if details && !selected { g.band_height } else { g.highlight_height }))
         .rounded(px(if details { if selected { selection_radius } else { 0. } }
             else { ui_style::Metrics::new(t).control_radius })).border_0()
-        .bg(ui_style::surface(t, ui_style::ink(t, if selected { ui_style::SurfaceRole::FileSelected }
-            else if alternating_rows && details && index % 2 == 1 { ui_style::SurfaceRole::FileStripe } else { ui_style::SurfaceRole::QuickResult })))
+        .when(selected || !details || alternating_rows && index % 2 == 1, |d| {
+            d.bg(ui_style::role_surface(t, if selected { ui_style::SurfaceRole::FileSelected }
+                else if details { ui_style::SurfaceRole::FileStripe }
+                else { ui_style::SurfaceRole::QuickResult }))
+        })
         .child(canvas(move |bounds,window,_| {
             let mask=window.content_mask().bounds;
             let top=if icon||details&&!selected{0.}else{1.};

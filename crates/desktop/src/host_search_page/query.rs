@@ -96,7 +96,8 @@ pub(crate) fn result_ranking(prefs: &SearchPreferences, global: bool, all: bool)
     let mut ranking = prefs.ranking.clone();
     if !global || !all {
         ranking.type_priority.clear();
-    } else if !ranking.type_priority.is_empty() {
+        ranking.extension_priority.clear();
+    } else if ranking.priority_count() != 0 {
         for (_, kind) in crate::search_order_bridge::FILE_TYPES {
             if !ranking.type_priority.contains(&kind) { ranking.type_priority.push(kind); }
         }

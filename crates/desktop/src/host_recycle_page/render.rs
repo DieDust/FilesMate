@@ -217,7 +217,7 @@ impl Browser {
                     let row = views::presentation::row_frame(g, &row_layout).id(("recycle-row", index))
                         .group("directory-row").cursor_pointer()
                         .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
-                        .child(views::presentation::row_highlight_with_region(index, display_selected, column_view.alternating_rows,
+                        .child(views::presentation::row_highlight_with_region(index, display_selected, false,
                             g, &row_layout, &t, views::presentation::item_regions(g, &row_layout, &t, &details, 0)))
                         .child(content)
                         .capture_any_mouse_down(cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -253,9 +253,10 @@ impl Browser {
                             }
                             cx.stop_propagation();
                         }));
-                    semantic::element(row, node, 56501, fm_platform_windows::accessibility::Role::ListBoxOption,
+                    let item = semantic::element(row, node, 56501, fm_platform_windows::accessibility::Role::ListBoxOption,
                         accessible, identity.map(|identity| semantic::Route::RecycleRow {session, ticket, identity, revision: stamp.revision, presentation: stamp.presentation}), None, &list_frame)
-                        .selected(selected).disabled(running || entry.identity.is_none()).into_any_element()
+                        .selected(selected).disabled(running || entry.identity.is_none()).into_any_element();
+                    views::presentation::details_band(div().child(item), index, column_view.alternating_rows, &t).into_any_element()
                 }).collect()
             })).track_scroll(self.tabs[self.active].scroll.clone()).w(px(extent)).h_full();
         let list = semantic::element(list, 56501, 1, fm_platform_windows::accessibility::Role::ListBox,
@@ -361,8 +362,8 @@ impl Browser {
             tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
             bookmarks, toolbar, collection: Some(collection),
             content: body.into_any_element(), preview: None, status: footer.into_any_element(),
-        }, &theme, cx);
-        let root = div().size_full().min_w_0().flex().flex_col()
+        }, &theme, w, cx);
+        let root = crate::main_chrome::workspace_actions(div(), cx).size_full().min_w_0().flex().flex_col()
             .bg(ui_style::surface(&theme, theme.canvas)).text_color(rgb(theme.text))
             .font(ui_style::font(&theme)).text_size(px(theme.font_size)).track_focus(&self.focus).key_context("Browser")
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close_active_tab(cx)))

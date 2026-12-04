@@ -160,11 +160,11 @@ impl Browser {
         if !self.is_primary { return chrome::group_heading(label,icon,trailing,density,&t).into_any_element(); }
         let collapsed = self.sidebar_collapsed(group,cx);
         let node = 62400 + group as u64;
-        let focus = self.semantic_focus(node,cx); let key_focus = focus.clone();
+        let focus = self.semantic_focus(node,cx);
+        let key_focus = focus.clone();
+        let pointer_focus = focus.clone();
         let row_height=presentation::metrics(&t).heading;
         let action_width=chrome::metrics(&t).control_height;
-        let disclosure_label=format!("{}{label}",if collapsed {fm_settings::localization::tr("展开")} else {fm_settings::localization::tr("折叠")});
-        let hint=disclosure_label.clone();
         let save_status=(group==Group::Pins && density.sidebar_labels())
             .then(|| self.render_reference_save_status("pin-save-status",cx));
 
@@ -173,8 +173,8 @@ impl Browser {
             .when(density.sidebar_labels(),|d|d.pr(px(action_width + if save_status.is_some() { 24. } else { 0. })))
             .when(density.sidebar_labels(), |d| d.child(div().absolute().right_0().top_0()
                 .w(px(action_width)).h(px(row_height)).flex().items_center().justify_center()
-                .child(chrome::sidebar_heading_action(("sidebar-disclosure-icon",node),
-                    if collapsed {ui_catalog::Glyph::ChevronRight} else {ui_catalog::Glyph::ChevronDown}, hint, &t))))
+                .child(ui_style::glyph(if collapsed { ui_catalog::Glyph::ChevronRight } else { ui_catalog::Glyph::ChevronDown },
+                    chrome::ChromeRoles::CHEVRON, t.muted))))
             .when_some(save_status, |d,status|d.child(div().absolute().right(px(action_width)).top_0()
                 .h(px(row_height)).flex().items_center().child(status)));
         let drag=GroupDrag {source:group,owner:cx.weak_entity(),order:self.preferences.read(cx).prefs.sidebar.order.clone(),label:label.into(),theme:self.theme.clone()};
@@ -189,8 +189,12 @@ impl Browser {
                 });
                 cx.new(|_|drag.clone())
             })
-            .on_click(cx.listener(move|s,e:&ClickEvent,_,cx| {
-                if !e.is_keyboard() {s.set_sidebar_group(group,!s.sidebar_collapsed(group,cx),cx);} cx.stop_propagation();
+            .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                if !event.is_keyboard() {
+                    window.focus(&pointer_focus);
+                    s.set_sidebar_group(group, !s.sidebar_collapsed(group, cx), cx);
+                }
+                cx.stop_propagation();
             }))
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx| {
                 if key_focus.is_focused(w) && matches!(e.keystroke.key.as_str(),"enter"|"space"|"left"|"right") {
@@ -199,12 +203,11 @@ impl Browser {
                 }
             }));
         let button = semantic::element(button,node,1,fm_platform_windows::accessibility::Role::Button,
-            disclosure_label,
+            label,
             Some(semantic::Route::Button{key:"sidebar-disclosure",run:Rc::new(move|s,cx|s.set_sidebar_group(group,!s.sidebar_collapsed(group,cx),cx))}),
-            Some(focus),frame).checked(!collapsed).sidebar_row_focus().into_any_element();
+            Some(focus),frame).expanded(!collapsed).sidebar_row_focus().into_any_element();
         // Reserve the same rightmost action slot in every expanded group.
-        div().id(("sidebar-heading-full",node)).w_full().flex().items_center().flex_shrink_0()
-            .rounded(px(ui_style::Metrics::new(&t).row_radius)).hover(|d|d.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover))).child(button)
+        div().id(("sidebar-heading-full",node)).w_full().flex().items_center().flex_shrink_0().child(button)
             .when(density.sidebar_labels(), |d|d.child(
                 div().flex_none().w(px(action_width)).h(px(row_height)).flex().items_center()
                     .children(trailing)))

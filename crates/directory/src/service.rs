@@ -77,6 +77,31 @@ impl FolderSizePendingReceipt {
             && &self.root==root && &self.target==target
     }
 }
+#[derive(Clone)]
+pub struct FileFocus {
+    pub file: LocatedFile,
+    pub cancel: Cancel,
+    pub viewport: Option<FocusViewport>,
+    expires: Instant,
+}
+
+#[derive(Clone)]
+pub struct FocusViewport {
+    pub root: LocatedFile,
+    pub anchor: Option<LocatedFile>,
+    pub top: usize,
+}
+
+impl FileFocus {
+    pub fn new(file: LocatedFile, cancel: Cancel, viewport: Option<FocusViewport>) -> Self {
+        Self { file, cancel, viewport, expires: Instant::now() + Duration::from_secs(8) }
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.cancel.is_cancelled() && Instant::now() < self.expires
+    }
+}
+
 pub enum Command {
     FolderSizeValidatePending { original:crate::folder_size::Binding,
         binding:crate::folder_size::Binding, request:u64, root:LocatedFile,target:LocatedFile,
@@ -141,6 +166,8 @@ pub enum Command {
         selection: SelectionCommand,
         primary: Option<RowId>,
     },
+    /// Select an exact item from the next ordinary-directory projection that contains it.
+    FocusFile { ticket: Ticket, focus: FileFocus },
     /// Plain single selection bound to the rendered member, never capture authority.
     SelectVisibleRow {
         ticket:Ticket, query_generation:u64, row:RowId, expected:LocatedFile, provisional_epoch:Option<u64>,
@@ -199,15 +226,15 @@ pub enum Command {
 // Private in-process queue envelope; the public Command/wire protocol is unchanged.
 struct QueuedCommand{command:Command,completion:Option<RestoreCompletion>}
 impl From<Command> for QueuedCommand{fn from(command:Command)->Self{Self{command,completion:None}}}
-struct QueueItem {command:Command,completion:Option<RestoreCompletion>, options:Option<Command>, close_cancel:Option<Arc<AtomicBool>>,
+struct QueueItem {command:Command,completion:Option<RestoreCompletion>, options:Option<Command>, focus:Option<Command>, close_cancel:Option<Arc<AtomicBool>>,
  #[cfg(feature="experimental-compact-index")] admission:Option<Arc<SessionAdmission>>,
  #[cfg(feature="experimental-compact-test-hooks")] barrier:Option<SyncSender<()>>,
 }
 impl QueueItem {
- fn commands(self)->[Option<QueuedCommand>;2]{
-  if self.close_cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return [None,None];}
-  if self.options.is_some() && matches!(&self.command,Command::Open{cancel,..} if cancel.is_cancelled()){return [None,None];}
-  [Some(QueuedCommand{command:self.command,completion:self.completion}),self.options.map(Into::into)]
+ fn commands(self)->[Option<QueuedCommand>;3]{
+  if self.close_cancel.as_ref().is_some_and(|flag|flag.load(Ordering::Acquire)){return [None,None,None];}
+  if self.options.is_some() && matches!(&self.command,Command::Open{cancel,..} if cancel.is_cancelled()){return [None,None,None];}
+  [Some(QueuedCommand{command:self.command,completion:self.completion}),self.options.map(Into::into),self.focus.map(Into::into)]
  }
 }
 
@@ -389,7 +416,7 @@ fn cap_ticket(command:&Command)->Option<Ticket>{match command{
  Command::FolderSizeValidatePending{binding,..}=>Some(binding.ticket),
  Command::Page{ticket,..}|Command::Select{ticket,..}|Command::Anchor{ticket,..}|Command::Options{ticket,..}
  |Command::Refresh{ticket,..}|Command::Details{ticket,..}|Command::Capture{ticket,..}|Command::CaptureSelection{ticket,..}
- |Command::CaptureOpenDirectory{ticket,..}|Command::SelectVisibleRow{ticket,..}|Command::ToggleVisibleRow{ticket,..}|Command::ExpandObserved{ticket,..}|Command::Expand{ticket,..}|Command::Diagnostics{ticket,..}|Command::AlphabetJump{ticket,..}
+ |Command::CaptureOpenDirectory{ticket,..}|Command::SelectVisibleRow{ticket,..}|Command::FocusFile{ticket,..}|Command::ToggleVisibleRow{ticket,..}|Command::ExpandObserved{ticket,..}|Command::Expand{ticket,..}|Command::Diagnostics{ticket,..}|Command::AlphabetJump{ticket,..}
  |Command::CaptureMemory{ticket,..}|Command::RestoreMemory{ticket,..}|Command::RestoreSelectionMemory{ticket,..}
  |Command::Compare{ticket,..}=>Some(*ticket),_=>None}}
 
@@ -552,7 +579,7 @@ impl Client {
     #[cfg(feature="experimental-compact-test-hooks")]
     pub fn test_main_barrier(&self)->std::result::Result<Receiver<()>,String>{
         let(tx,rx)=mpsc::sync_channel(1);
-        self.tx.try_send(QueueItem{completion:None,command:Command::Anchor{ticket:Ticket{session:0,lane:Lane::Directory,generation:0},row:None,index:0},options:None,close_cancel:None,admission:None,barrier:Some(tx)}).map_err(|e|format!("directory barrier queue unavailable: {e}"))?;
+        self.tx.try_send(QueueItem{completion:None,command:Command::Anchor{ticket:Ticket{session:0,lane:Lane::Directory,generation:0},row:None,index:0},options:None,focus:None,close_cancel:None,admission:None,barrier:Some(tx)}).map_err(|e|format!("directory barrier queue unavailable: {e}"))?;
         self.wake.unpark();Ok(rx)
     }
     /// At most 32 currently admitted/retiring caps; no historical session limit.
@@ -587,7 +614,7 @@ impl Client {
         if q.retire.retire_slots>=32{return Ok(false)}
         let mut reply_slot=cap.inner.reply.lock().map_err(|e|e.to_string())?;
         let flag=Arc::new(AtomicBool::new(false));let saved_reply=reply.clone();
-        let item=QueueItem{completion:None,command:Command::Open{ticket:cap.ticket(),path,expected,cancel,reply},options:Some(Command::Options{ticket:cap.ticket(),query_generation,options}),close_cancel:Some(flag.clone()),admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None};
+        let item=QueueItem{completion:None,command:Command::Open{ticket:cap.ticket(),path,expected,cancel,reply},options:Some(Command::Options{ticket:cap.ticket(),query_generation,options}),focus:None,close_cancel:Some(flag.clone()),admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None};
         match self.tx.try_send(item){
             Ok(())=>{cap.inner.submitted.store(true,Ordering::Release);q.retire.retire_slots+=1;*reply_slot=Some(saved_reply);q.retain(|(_,f)|f.strong_count()!=0);q.push((cap.ticket(),Arc::downgrade(&flag)));self.foreground.fetch_add(1,Ordering::Release);self.wake.unpark();Ok(true)},
             Err(mpsc::TrySendError::Full(_))=>Ok(false),Err(mpsc::TrySendError::Disconnected(_))=>Err("directory actor disconnected before startup".into()),
@@ -609,7 +636,7 @@ impl Client {
         let mut reply_slot=cap.inner.reply.lock().map_err(|e|RetireError::Rejected(e.to_string()))?;
         let flag=Arc::new(AtomicBool::new(false));let saved_reply=reply.clone();
         let prepare_cancel=cancel.clone();let prepare_options=options.clone();
-        let item=QueueItem{completion:None,command:Command::Open{ticket:cap.ticket(),path,expected,cancel,reply},options:Some(Command::Options{ticket:cap.ticket(),query_generation,options}),close_cancel:Some(flag.clone()),admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None};
+        let item=QueueItem{completion:None,command:Command::Open{ticket:cap.ticket(),path,expected,cancel,reply},options:Some(Command::Options{ticket:cap.ticket(),query_generation,options}),focus:None,close_cancel:Some(flag.clone()),admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None};
         match self.tx.try_send(item){
             Ok(())=>{cap.inner.submitted.store(true,Ordering::Release);q.retire.retire_slots+=1;*reply_slot=Some(saved_reply);q.retain(|(_,f)|f.strong_count()!=0);q.push((cap.ticket(),Arc::downgrade(&flag)));cap.inner.preparing.store(true,Ordering::Release);q.retire.preparations.insert(cap.epoch(),Preparation{cap:cap.inner.clone(),nonce,cancel:prepare_cancel,options:prepare_options,qg:query_generation,native:None,ready:Some(ready_tx),failed:false,signed:false,committing:false});self.foreground.fetch_add(1,Ordering::Release);self.wake.unpark();Ok(ready_rx)},
             Err(mpsc::TrySendError::Full(_))=>Err(RetireError::Full),Err(mpsc::TrySendError::Disconnected(_))=>Err(RetireError::Disconnected),
@@ -644,7 +671,7 @@ impl Client {
         #[cfg(all(test,feature="experimental-compact-test-hooks"))]
         if let Some(completion)=completion.as_mut(){completion.success_hold=q.retire.restore_success_hold.take();}
         let page=if let Command::Page{ticket,revision,..}=&command{Some((*ticket,*revision))}else{None};
-        self.tx.try_send(QueueItem{completion,command,options:None,close_cancel:None,admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None}).map_err(|e|format!("directory command queue unavailable: {e}"))?;
+        self.tx.try_send(QueueItem{completion,command,options:None,focus:None,close_cancel:None,admission:Some(cap.inner.clone()),#[cfg(feature="experimental-compact-test-hooks")] barrier:None}).map_err(|e|format!("directory command queue unavailable: {e}"))?;
         if let Some(relay)=relay{q.retire.relays.push_back(relay);}if let Some((t,r))=page{self.page_priority.demand(t,r)}self.wake.unpark();Ok(())
     }
     /// Full does not revoke the cap or consume the nonce. Accepted retirement is
@@ -667,6 +694,11 @@ impl Client {
     pub fn open_configured(&self,ticket:Ticket,path:PathBuf,expected:Option<FileId>,
         cancel:Cancel,reply:SyncSender<DirectoryUpdate>,query_generation:u64,options:ViewOptions)
         ->std::result::Result<bool,String> {
+        self.open_focused(ticket,path,expected,cancel,reply,query_generation,options,None)
+    }
+    pub fn open_focused(&self,ticket:Ticket,path:PathBuf,expected:Option<FileId>,
+        cancel:Cancel,reply:SyncSender<DirectoryUpdate>,query_generation:u64,options:ViewOptions,
+        focus:Option<FileFocus>) ->std::result::Result<bool,String> {
         if cancel.is_cancelled(){return Err("directory startup cancelled".into());}
         let mut queued=self.queued_opens.lock().map_err(|e|e.to_string())?;
         if queued.scoped{return Err("cap-only directory client refuses legacy open".into())}
@@ -674,7 +706,8 @@ impl Client {
         if self.closed.lock().map_err(|e|e.to_string())?.contains(&ticket.session){return Ok(false);}
         let flag=Arc::new(AtomicBool::new(false));
         let item=QueueItem{completion:None,command:Command::Open{ticket,path,expected,cancel,reply},
-            options:Some(Command::Options{ticket,query_generation,options}),close_cancel:Some(flag.clone()),
+            options:Some(Command::Options{ticket,query_generation,options}),
+            focus:focus.map(|focus| Command::FocusFile{ticket,focus}),close_cancel:Some(flag.clone()),
             #[cfg(feature="experimental-compact-index")] admission:None,#[cfg(feature="experimental-compact-test-hooks")] barrier:None};
         match self.tx.try_send(item){
             Ok(())=>{queued.push((ticket,Arc::downgrade(&flag)));self.foreground.fetch_add(1,Ordering::Release);self.wake.unpark();Ok(true)},
@@ -696,7 +729,7 @@ impl Client {
             && options.index_directory.is_none() && !options.query_subtree
             && !publication.values.is_empty() && publication.values.len()<=crate::folder_size_order::LIMIT);
         if !matching {return Err("Folder-size sort envelope identity mismatch".into());}
-        self.tx.try_send(QueueItem{completion:None,command:options,options:Some(order),close_cancel:None,
+        self.tx.try_send(QueueItem{completion:None,command:options,options:Some(order),focus:None,close_cancel:None,
             #[cfg(feature="experimental-compact-index")] admission:None,
             #[cfg(feature="experimental-compact-test-hooks")] barrier:None})
             .map_err(|e|format!("directory sort queue unavailable: {e}"))?;
@@ -728,7 +761,7 @@ impl Client {
         if let Some(queued)=queued.as_mut(){queued.retain(|(_,flag)|flag.strong_count()!=0);}
         let open_session=if let Command::Open{ticket,..}=&command {Some(*ticket)}else{None};
         let flag=open_session.map(|_|Arc::new(AtomicBool::new(false)));
-        let result=self.tx.try_send(QueueItem{completion:None,command,options:None,close_cancel:flag.clone(),#[cfg(feature="experimental-compact-index")] admission:None,#[cfg(feature="experimental-compact-test-hooks")] barrier:None}).map_err(|e|format!("directory command queue unavailable: {e}"));
+        let result=self.tx.try_send(QueueItem{completion:None,command,options:None,focus:None,close_cancel:flag.clone(),#[cfg(feature="experimental-compact-index")] admission:None,#[cfg(feature="experimental-compact-test-hooks")] barrier:None}).map_err(|e|format!("directory command queue unavailable: {e}"));
         if result.is_ok(){if let (Some(queued),Some(session),Some(flag))=(queued.as_mut(),open_session,flag.as_ref()){queued.push((session,Arc::downgrade(flag)));}}
         if result.is_ok() {if let Some((ticket,revision))=page{self.page_priority.demand(ticket,revision);}if foreground {self.foreground.fetch_add(1,Ordering::Release);}self.wake.unpark();}
         result
@@ -959,6 +992,7 @@ struct Panel {
     publish_urgent: bool,
     pending: Option<DirectoryUpdate>,
     primary: Option<RowId>,
+    file_focus: Option<FileFocus>,
     dead: bool,
     exhaustive: bool,
     restore: Option<PendingRestore>,
@@ -1010,7 +1044,7 @@ fn coverage_target_valid(c:&Catalog,p:&Panel)->bool{
 // Serialize at most the four UI cache pages within the existing frame budget.
 // Rows come from the catalog; unresolved rows use the existing deduplicated
 // metadata scheduler without requiring a separate UI Page request.
-fn snapshot_pages(c: &Catalog, p: &Panel, reads:&mut Reads) -> Vec<(usize, DirectoryRow)> {
+fn snapshot_pages(c: &Catalog, p: &Panel, focus: Option<usize>, reads:&mut Reads) -> Vec<(usize, DirectoryRow)> {
     let mut starts=p.recent_pages.iter().copied().collect::<Vec<_>>();
     // A new panel has no Page requests yet. Publish its first visible page in
     // the authoritative View, instead of requiring a placeholder frame and a
@@ -1018,6 +1052,11 @@ fn snapshot_pages(c: &Catalog, p: &Panel, reads:&mut Reads) -> Vec<(usize, Direc
     let anchor_page=p.index/DIRECTORY_PAGE*DIRECTORY_PAGE;
     if !starts.contains(&anchor_page){starts.push(anchor_page);}
     starts.sort_by_key(|s| s.abs_diff(p.index));
+    if let Some(index) = focus {
+        let page = index / DIRECTORY_PAGE * DIRECTORY_PAGE;
+        starts.retain(|start| *start != page);
+        starts.insert(0, page);
+    }
     starts.truncate(DIRECTORY_UI_PAGES);
     let mut rows=Vec::new(); let mut bytes=4096;
     for start in starts {
@@ -1032,6 +1071,35 @@ fn snapshot_pages(c: &Catalog, p: &Panel, reads:&mut Reads) -> Vec<(usize, Direc
         }
     }
     rows
+}
+
+// This uses the complete visible projection rather than the window's paged
+// cache. Native file actions still resolve and verify the selected identity.
+fn apply_file_focus(catalog: &mut Catalog, panel: &mut Panel, anchor: usize) -> Option<(usize, usize)> {
+    let focus = panel.file_focus.take()?;
+    if !focus.is_live() || panel.cancel.is_cancelled() || matches!(panel.state, LoadState::Failed(_) | LoadState::Cancelled) {
+        return None;
+    }
+    let Some((row, index)) = catalog.memory_node(panel.root, &focus.file).ok().flatten()
+        .and_then(|row| catalog.index_of(panel.ticket.session, row).ok().flatten().map(|index| (row, index))) else {
+        panel.file_focus = Some(focus);
+        return None;
+    };
+    let session = panel.ticket.session;
+    catalog.select(session, SelectionCommand::One { row, toggle: false }).ok()?;
+    panel.selection_revision = panel.selection_revision.wrapping_add(1);
+    panel.memory_revision = panel.memory_revision.wrapping_add(1);
+    panel.primary = Some(row);
+    panel.preview_changed = true;
+    let preferred = focus.viewport.filter(|viewport|
+        catalog.entry(panel.root).is_ok_and(|entry| entry.file == viewport.root));
+    let mut anchor_index = anchor;
+    if let Some(viewport) = preferred {
+        panel.anchor = viewport.anchor.and_then(|file| catalog.memory_node(panel.root, &file).ok().flatten());
+        anchor_index = panel.anchor.and_then(|row| catalog.index_of(session, row).ok().flatten())
+            .unwrap_or(viewport.top);
+    }
+    Some((index, anchor_index))
 }
 fn date_order(catalog: &Catalog, panel: &Panel) -> Option<crate::date_first_page::Order> {
     (!panel.watch_recursive).then(|| catalog.native_date_order(&panel.options)).flatten()
@@ -2277,7 +2345,13 @@ fn run(
                         if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("actor_projection_yield",&p.path,serde_json::json!({"ticket":p.ticket,"expected_epoch":handled_epoch,"current_epoch":foreground.load(Ordering::Acquire)}));}
                         break; // no revision/state/cache mutation; process commands
                     }
-                    Ok(Some((rows, total, selected, anchor_index))) => {
+                    Ok(Some((rows, total, mut selected, mut anchor_index))) => {
+                        let focus_index = apply_file_focus(&mut catalog, p, anchor_index)
+                            .map(|(index, anchor)| {
+                                selected = 1;
+                                anchor_index = anchor.min(rows.saturating_sub(1));
+                                index
+                            });
                         if p.projection_dirty {
                             p.revision += 1;
                             page_priority.published(p.ticket,p.revision,&p.page_preempt_spent);
@@ -2339,7 +2413,7 @@ fn run(
                             .filter(|_| p.options.show_hidden || primary_index.is_some())
                             .and_then(|id| catalog.entry(id).ok().map(|entry| (id, entry)));
                         let aggregate_done = build_started.map(|_| Instant::now());
-                        let cached_rows = snapshot_pages(&catalog, p, &mut reads);
+                        let cached_rows = snapshot_pages(&catalog, p, focus_index, &mut reads);
                         let snapshot_done = build_started.map(|_| Instant::now());
                         let cached_rows_count = cached_rows.len();
                         p.has_cached_content |= cached_rows_count>0;
@@ -2668,6 +2742,7 @@ fn handle_queued(
             let current=c.capture_entries(ticket.session,Some(resolved))?;
             stable_selection::visible_member(resolved,&expected,&current)?;
             c.select(ticket.session,SelectionCommand::One{row:resolved,toggle:false})?;
+            p.file_focus = None;
             p.selection_revision=p.selection_revision.wrapping_add(1);
             p.memory_revision=p.memory_revision.wrapping_add(1);
             p.primary=Some(resolved);p.preview_changed=true;p.dirty=true;p.publish_urgent=true;
@@ -2982,6 +3057,7 @@ fn handle_queued(
         | Command::Page { ticket, .. }
         | Command::Anchor { ticket, .. }
         | Command::Select { ticket, .. }
+        | Command::FocusFile { ticket, .. }
         | Command::Capture { ticket, .. }
         | Command::Details { ticket, .. }
         | Command::Diagnostics { ticket, .. }
@@ -3049,6 +3125,7 @@ fn handle_queued(
         && ticket.generation > p.ticket.generation
     {
         c.clear_folder_size_order(ticket.session);
+        p.file_focus = None;
         p.ticket = ticket;
     }
     if ticket.generation != p.ticket.generation || ticket.lane != p.ticket.lane {
@@ -3118,6 +3195,15 @@ fn handle_queued(
         serde_json::json!({"actor_request":actor_request,"command":command_detail}));
     let result = (|| -> std::result::Result<(), String> {
         match command {
+            Command::FocusFile { focus, .. } => {
+                if p.query_generation == 0 && p.options.query.is_none() && p.options.search.is_none()
+                    && focus.file.id.volume != 0 && focus.file.id.object != 0 && focus.is_live()
+                {
+                    p.file_focus = Some(focus);
+                    p.dirty = true;
+                    p.publish_urgent = true;
+                }
+            }
             Command::RestoreMemory {
                 request, memory, ..
             } => {
@@ -3235,6 +3321,9 @@ fn handle_queued(
                 ..
             } => {
                 if query_generation >= p.query_generation {
+                    if query_generation != p.query_generation || options.query.is_some() || options.search.is_some() {
+                        p.file_focus = None;
+                    }
                     if options.query_subtree && (options.query.is_none() || options.search.is_some() || !options.filter.is_empty() || options.query_case || options.query_path || options.query_regex || options.query_extended) {return Err("Unsupported local subtree query semantics".into());}
                     let enter_subtree=options.query_subtree && !p.options.query_subtree;
                     let leave_subtree=!options.query_subtree && p.options.query_subtree;
@@ -3463,6 +3552,7 @@ fn handle_queued(
                     return Ok(());
                 }
                 c.select(ticket.session, selection.clone())?;
+                p.file_focus = None;
                 p.selection_revision = p.selection_revision.wrapping_add(1);
                 p.memory_revision = p.memory_revision.wrapping_add(1);
                 // Index/range commands without an explicit row originate in keyboard
@@ -3647,6 +3737,7 @@ fn install_panel(
                     last_publish: Instant::now(),
                     pending: None,
                     primary: None,
+                    file_focus: None,
                     dead: false,
                     exhaustive: false,
                     restore: None,

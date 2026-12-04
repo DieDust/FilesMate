@@ -55,6 +55,8 @@ pub(crate) struct SettingsUi {
     pub page_entry: ui_style::PopupAnimation,
     pub settings_search: super::settings_search::State,
     pub list_shortcut: Option<std::rc::Rc<dyn Fn(&KeyDownEvent, &mut App)>>,
+    pub(super) shortcut_edit: Option<super::shortcuts::Capture>,
+    pub(super) shortcut_feedback: Option<(crate::shortcuts::Command, crate::shortcuts::Conflict)>,
     pub filter_sort: Option<super::filter_sort_page::State>,
     pub bookmark_edit: Option<super::bookmarks::Edit>,
     pub bookmark_picker: bool,
@@ -88,8 +90,12 @@ pub(crate) struct SettingsUi {
     pub backup_task: Option<Task<()>>,
     pub backup_status: Option<Result<fm_operations::coordinator::backup::BudgetUsage, String>>,
     pub(super) operation_history_limit: super::operation_bindings::OperationHistoryLimit,
+    top_tab_title_limit: super::general::TabTitleLimit,
+    pane_tab_title_limit: super::general::TabTitleLimit,
     pub new_type_extension: Entity<input::Input>,
     pub new_type_error: Option<(String, String)>,
+    pub(super) search_rank_extension: Entity<input::Input>,
+    pub(super) search_rank_error: Option<(String, String)>,
     pub color_picker_open: bool,
     pub preview_viewport: Size<Pixels>,
     pub shared_preview: super::preview::PreviewState,
@@ -110,6 +116,10 @@ pub(crate) struct SettingsUi {
 }
 
 impl SettingsUi {
+    pub(super) fn tab_title_limit(&self, pane: bool) -> &super::general::TabTitleLimit {
+        if pane { &self.pane_tab_title_limit } else { &self.top_tab_title_limit }
+    }
+
     pub(crate) fn dismiss_picker(&mut self, restore: bool) {
         self.picker_focus = if restore { self.picker_open } else { None };
         self.picker_open = None; self.picker_anchor = None;
@@ -158,6 +168,8 @@ impl SettingsUi {
         let preference_subscription = cx.observe(&preferences, |s, prefs, cx| {
             if s.filter_sort.as_mut().is_some_and(|page| page.refresh(prefs.read(cx))) { cx.notify(); }
             s.operation_history_limit.sync(prefs.read(cx).prefs.operations.history_limit, cx);
+            s.top_tab_title_limit.sync(prefs.read(cx).prefs.workspace.tab_title_limit, cx);
+            s.pane_tab_title_limit.sync(prefs.read(cx).prefs.workspace.pane_tab_title_limit, cx);
             let value = prefs.read(cx).prefs.background_opacity;
             if s.applied_opacity != value {
                 s.applied_opacity = value;
@@ -196,14 +208,40 @@ impl SettingsUi {
         cx.subscribe(&operation_history_limit.input, move |ui, _, _: &input::Submitted, cx| {
             ui.operation_history_limit.submit(&history_preferences, cx);
         }).detach();
+        use fm_settings::workspace_policy::WorkspaceCommand;
+        let top_tab_title_limit = super::general::TabTitleLimit::new(
+            preferences.read(cx).prefs.workspace.tab_title_limit,
+            WorkspaceCommand::SetTabTitleLimit, theme.clone(), cx,
+        );
+        let pane_tab_title_limit = super::general::TabTitleLimit::new(
+            preferences.read(cx).prefs.workspace.pane_tab_title_limit,
+            WorkspaceCommand::SetPaneTabTitleLimit, theme.clone(), cx,
+        );
+        for (pane, control) in [(false, &top_tab_title_limit), (true, &pane_tab_title_limit)] {
+            let title_preferences = preferences.clone();
+            cx.observe(&control.input, |_, _, cx| cx.notify()).detach();
+            cx.subscribe(&control.input, move |ui, _, _: &input::Submitted, cx| {
+                ui.tab_title_limit(pane).submit(&title_preferences, cx);
+            }).detach();
+        }
         let new_type_extension = cx.new(|cx| {
             let mut field = input::Input::new("", theme.clone(), cx);
             field.role = input::InputRole::SettingsControl;
             field
         });
         cx.observe(&new_type_extension, |_, _, cx| cx.notify()).detach();
+        let new_file_preferences = preferences.clone();
         cx.subscribe(&new_type_extension, move |ui, _, _: &input::Submitted, cx| {
-            ui.add_new_file_extension(&preferences, cx);
+            ui.add_new_file_extension(&new_file_preferences, cx);
+        }).detach();
+        let search_rank_extension = cx.new(|cx| {
+            let mut field = input::Input::new("", theme.clone(), cx);
+            field.role = input::InputRole::SettingsControl;
+            field
+        });
+        cx.observe(&search_rank_extension, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&search_rank_extension, move |ui, _, _: &input::Submitted, cx| {
+            ui.add_search_extension(&preferences, cx);
         }).detach();
         Self {
             menu_scrolls:Default::default(),menu_rail_grabs:Default::default(),menu_path:Vec::new(),menu_selected:None,menu_drag_placement:None,menu_label,menu_filter,menu_feedback:None,menu_edit:None,menu_popup:None,release_notes_open:false,diagnostic_feedback:None,diagnostic_logs_open:false,quick_setup:None,advanced_integration_open:false,
@@ -213,6 +251,8 @@ impl SettingsUi {
             page_entry: Default::default(),
             settings_search: Default::default(),
             list_shortcut: None,
+            shortcut_edit: None,
+            shortcut_feedback: None,
             filter_sort: None,
             bookmark_edit: None,
             bookmark_picker: false,
@@ -242,8 +282,12 @@ impl SettingsUi {
             skin_preview: None,
             skin_refresh_subscriptions: Vec::new(),
             operation_history_limit,
+            top_tab_title_limit,
+            pane_tab_title_limit,
             new_type_extension,
             new_type_error: None,
+            search_rank_extension,
+            search_rank_error: None,
             color_picker_open: false,
             skin_editor: None,
             skin_editor_subscription: None,

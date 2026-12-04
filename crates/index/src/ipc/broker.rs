@@ -618,7 +618,8 @@ DirectoryCommand::FolderSizeCandidates {reply,..} => {
                 }
             }
             DirectoryCommand::RestoreSelectionMemory { .. } => return Err("Navigation selection belongs to a live directory, not search IPC".into()),
-            DirectoryCommand::SelectVisibleRow { .. } => return Err("Bound selection intent belongs to a directory panel".into()),
+            DirectoryCommand::SelectVisibleRow { .. } | DirectoryCommand::FocusFile { .. } =>
+                return Err("Bound selection intent belongs to a directory panel".into()),
             DirectoryCommand::ToggleVisibleRow { .. } => return Err("Bound checkbox intent belongs to a directory panel".into()),
             DirectoryCommand::CaptureOpenDirectory { .. } => return Err("Bound folder navigation belongs to a live directory panel, not a search IPC session".into()),
             DirectoryCommand::CaptureSelection {

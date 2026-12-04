@@ -176,7 +176,7 @@ pub(crate) fn group(
         .flex_none()
         .gap(px(2.))
         .when(!first, |d| {
-            d.mt(px(12.)).child(
+            d.mt(px(t.gap)).child(
                 div()
                     .mx(px(metrics(t).padding))
                     .h(px(1.))

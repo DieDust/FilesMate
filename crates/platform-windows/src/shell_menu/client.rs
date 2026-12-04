@@ -115,11 +115,20 @@ impl Session {
         if self.mode!=Mode::Interactive || node>=4224{return Err("Invalid projected expansion".into());}
         self.tx.try_send(Command::Expand{token:self.token,node}).map_err(|e|e.to_string())
     }
-    pub fn choose_node(&self,node:u32)->Result<(),String>{
-        if self.mode!=Mode::Interactive || node>=4224{return Err("Invalid projected choice".into());}
-        let pid=self.pid.load(Ordering::Acquire);if pid==0{return Err("Native helper is not ready".into());}
-        unsafe{AllowSetForegroundWindow(pid)}.map_err(|e|e.to_string())?;
-        self.tx.try_send(Command::ChooseNode{token:self.token,node}).map_err(|e|e.to_string())
+    pub fn choose_node(&self, node: u32) -> Result<(), String> {
+        if self.mode != Mode::Interactive || node >= 4224 {
+            return Err("Invalid projected choice".into());
+        }
+        let pid = self.pid.load(Ordering::Acquire);
+        if pid == 0 {
+            return Err("Native helper is not ready".into());
+        }
+        // The FilesMate menu is already visible. Windows can refuse foreground
+        // activation even though the selected verb can run normally.
+        let _ = unsafe { AllowSetForegroundWindow(pid) };
+        self.tx
+            .try_send(Command::ChooseNode { token: self.token, node })
+            .map_err(|e| e.to_string())
     }
     /// Integration calls only after Selected AND a fresh host/context admission.
     pub fn authorize_selected(&self, offset: u32) -> Result<(), String> {

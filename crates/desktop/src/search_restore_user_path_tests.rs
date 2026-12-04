@@ -97,7 +97,7 @@ async fn run_paths(host: &Entity<Browser>, root: &LocatedFile, other: &LocatedFi
             && saved.directory.path == root.path && saved.unavailable.is_none() && !saved.sleeping,
             "successful legacy query became an unavailable/rootless Directory (R1)");
         s.remember_closed_tab(first, cx); // Same serializer used by real close history.
-        require!(s.closed_tabs.back().is_some_and(|c| c.saved == saved), "close history changed the saved query");
+        require!(s.closed_tabs.back().is_some_and(|c| c.saved.as_ref() == Some(&saved)), "close history changed the saved query");
         let bytes = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
         let decoded: SavedTab = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         require!(decoded == saved, "SavedTab production serde lost identity/options");

@@ -447,7 +447,7 @@ fn command_ticket(c:&DirectoryCommand)->Option<Ticket>{
         |DirectoryCommand::Refresh{ticket,..}|DirectoryCommand::Options{ticket,..}
         |DirectoryCommand::Expand{ticket,..}|DirectoryCommand::ExpandObserved{ticket,..}
         |DirectoryCommand::Page{ticket,..}|DirectoryCommand::Anchor{ticket,..}
-        |DirectoryCommand::Select{ticket,..}|DirectoryCommand::AlphabetJump{ticket,..}|DirectoryCommand::Diagnostics{ticket,..}
+        |DirectoryCommand::Select{ticket,..}|DirectoryCommand::FocusFile{ticket,..}|DirectoryCommand::AlphabetJump{ticket,..}|DirectoryCommand::Diagnostics{ticket,..}
         |DirectoryCommand::Compare{ticket,..}
         |DirectoryCommand::Details{ticket,..}|DirectoryCommand::Capture{ticket,..}
         |DirectoryCommand::CaptureSelection{ticket,..}|DirectoryCommand::SelectVisibleRow{ticket,..}

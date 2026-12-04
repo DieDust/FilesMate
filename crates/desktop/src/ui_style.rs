@@ -3,6 +3,7 @@ use crate::ui_catalog::{Glyph, Presentation};
 mod typography;
 mod popup_animation;
 pub use popup_animation::PopupAnimation;
+pub(crate) use popup_animation::SubmenuOpenings;
 mod content_metrics;
 use content_metrics::ContentMetrics;
 pub use typography::Typography;
@@ -319,6 +320,17 @@ pub fn appear_menu<E: IntoElement + Styled + 'static>(
             let (alpha, offset)=popup_animation::entry_sample(progress, above_anchor);
             element.opacity(alpha).top(px(offset))
         }).into_any_element()
+}
+
+pub(crate) fn appear_submenu(id: impl Into<ElementId>, body: AnyElement, t: &ThemeSnapshot) -> AnyElement {
+    let duration = motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(90));
+    if duration.is_zero() { return body; }
+    div().absolute().inset_0().child(body)
+        .with_animation(id, Animation::new(duration), |element, progress| {
+            let (opacity, _) = popup_animation::entry_sample(progress, false);
+            element.opacity(0.5 + 0.5 * opacity)
+        })
+        .into_any_element()
 }
 
 /// A settings destination owns its entry ID; changes within the page never restart it.

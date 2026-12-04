@@ -208,6 +208,7 @@ impl Browser {
         let entry = settings_ui.update(cx, |ui, _| {
             if ui.page_category != Some(category.index()) {
                 ui.page_category = Some(category.index());
+                ui.dismiss_shortcut_edit();
                 ui.page_entry.begin();
             }
             ui.page_entry.id("settings-page-entry")
@@ -260,6 +261,7 @@ impl Browser {
                             Category::Files => crate::ui_catalog::Glyph::Folder,
                             Category::ViewPreview => crate::ui_catalog::Glyph::View,
                             Category::SearchIndex => crate::ui_catalog::Glyph::Search,
+                            Category::Shortcuts => crate::ui_catalog::Glyph::Keyboard,
                             Category::FilterSort => crate::ui_catalog::Glyph::Filter,
                             Category::Toolbar => crate::ui_catalog::Glyph::More,
                             Category::Bookmarks => crate::ui_catalog::Glyph::Pin,
@@ -340,6 +342,7 @@ impl Browser {
                 Category::Files => content.child(self.render_settings_files_page(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::ViewPreview => content.child(self.render_settings_view_preferences(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::SearchIndex => content.child(self.render_settings_search_page(layout.content_width, frame, window, cx)),
+                Category::Shortcuts => content.child(self.render_shortcut_settings(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::FilterSort => content.child(self.render_settings_filter_sort_page(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::Bookmarks => content.child(self.render_settings_bookmarks(layout.content_width, settings_ui.clone(), &scroll, frame, window, cx)),
                 Category::Tags => content.child(self.render_tag_settings(layout.content_width, frame, window, cx)),

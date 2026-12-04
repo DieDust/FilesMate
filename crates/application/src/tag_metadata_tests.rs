@@ -71,7 +71,27 @@ fn grouped_catalog_migrates_v1_and_bulk_mutations_preserve_files() {
     assert_eq!(store.tags_for(legacy_file.id).unwrap()[0].id, legacy.id);
     store.delete_tags(&both, sorted.revision, &cancel).unwrap();
     assert!(store.tags_for(legacy_file.id).unwrap().is_empty());
-    assert!(store.snapshot().unwrap().type_by_tag.is_empty());
+    let deleted = store.snapshot().unwrap();
+    assert!(deleted.type_by_tag.is_empty());
+    let receipt = deleted.deletions.first().unwrap();
+    assert_eq!(receipt.count, 2);
+    assert!(!receipt.restored);
+    let event = receipt.id;
+    drop(store);
+
+    let mut store = Store::open_existing(&root).unwrap();
+    let duplicate = create(&mut store, "Itinerary");
+    let conflict_revision = store.revision().unwrap();
+    assert!(store.restore_deleted_tags(event, conflict_revision, &cancel).is_err());
+    assert_eq!(store.revision().unwrap(), conflict_revision);
+    assert_eq!(store.snapshot().unwrap().tags, [duplicate.clone()]);
+    store.delete(duplicate.id, conflict_revision, &cancel).unwrap();
+    store.restore_deleted_tags(event, store.revision().unwrap(), &cancel).unwrap();
+    let restored = store.snapshot().unwrap();
+    assert_eq!(restored.tags, snapshot.tags);
+    assert_eq!(restored.type_by_tag, snapshot.type_by_tag);
+    assert!(restored.deletions.iter().any(|record| record.id == event && record.restored));
+    assert_eq!(store.find(legacy.id, None, 10).unwrap().files, [legacy_file.clone()]);
     assert_eq!(fs::read(&legacy_file.path).unwrap(), b"owned tag fixture");
 }
 

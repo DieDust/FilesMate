@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
     pub open: bool,
-    pub width: f32,
+    width_ratio: Option<f32>,
     pub mode: preview_window::PaneMode,
     pub wrap: bool,
 }
@@ -15,13 +15,21 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             open: false,
-            width: 280.,
+            width_ratio: None,
             wrap: true,
             mode: preview_window::PaneMode::Preview,
         }
     }
 }
 pub(crate) type Shared = Rc<Cell<Settings>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Resize {
+    origin: Pixels,
+    displayed_width: f32,
+    original_ratio: Option<f32>,
+}
+
 fn settings(s: &Browser) -> Shared {
     tab_panes::embedded(s).map_or_else(|| s.tabs[s.active].panes.inspector.clone(), |b| b.inspector)
 }
@@ -73,23 +81,29 @@ pub(crate) fn mode(s: &mut Browser, mode: preview_window::PaneMode, cx: &mut App
     value.mode = mode;
     state.set(value);
 }
-fn set_width(s: &mut Browser, width: f32) -> bool {
+fn set_width(s: &Browser, width: f32, w: &Window, cx: &App) -> bool {
     let state = settings(s);
     let mut value = state.get();
-    let width = width.clamp(inspector_geometry::MIN_WIDTH, inspector_geometry::MAX_WIDTH);
-    if value.width == width {
+    let budget = width_budget(s, w, cx);
+    let width = budget.clamp(width);
+    if budget.display(value.width_ratio) == width {
         return false;
     }
-    value.width = width;
+    value.width_ratio = Some(budget.ratio(width));
     state.set(value);
-    s.preview_width = width;
     true
 }
 pub(crate) fn cancel_resize(s: &mut Browser, cx: &mut Context<Browser>) -> bool {
-    if let Some((_, width)) = s.preview_resize.take() { set_width(s, width); cx.notify(); true } else { false }
+    let Some(resize) = s.preview_resize.take() else { return false; };
+    let state = settings(s);
+    let mut value = state.get();
+    value.width_ratio = resize.original_ratio;
+    state.set(value);
+    cx.notify();
+    true
 }
-pub(crate) fn resize(s: &mut Browser, e: &MouseMoveEvent, cx: &mut Context<Browser>) -> bool {
-    let Some((origin, width)) = s.preview_resize else {
+pub(crate) fn resize(s: &mut Browser, e: &MouseMoveEvent, w: &Window, cx: &mut Context<Browser>) -> bool {
+    let Some(resize) = s.preview_resize else {
         return false;
     };
     if e.pressed_button != Some(MouseButton::Left) {
@@ -99,23 +113,24 @@ pub(crate) fn resize(s: &mut Browser, e: &MouseMoveEvent, cx: &mut Context<Brows
         cx.notify();
         return false;
     }
-    if set_width(s, width + f32::from(origin - e.position.x)) {
+    if set_width(s, resize.displayed_width + f32::from(resize.origin - e.position.x), w, cx) {
         cx.notify();
     }
     cx.stop_propagation();
     true
 }
+fn width_budget(s: &Browser, w: &Window, cx: &App) -> inspector_geometry::WidthBudget {
+    let whole = tab_panes::chrome_width(s, w);
+    let sidebar = s.main_sidebar_width(whole, chrome_ui::Density::for_width(whole), cx);
+    inspector_geometry::WidthBudget::new(whole, whole - sidebar - s.theme.read(cx).gap)
+}
+
 pub(crate) fn width(s: &Browser, w: &Window, cx: &App) -> f32 {
     let state = settings(s).get();
     if !state.open {
         return 0.;
     }
-    let whole = tab_panes::chrome_width(s, w);
-    let sidebar = s.main_sidebar_width(whole, chrome_ui::Density::for_width(whole), cx);
-    inspector_geometry::width(
-        state.width,
-        (whole - sidebar - s.theme.read(cx).gap).max(0.),
-    )
+    width_budget(s, w, cx).display(state.width_ratio)
 }
 pub(crate) fn footprint(s: &Browser, w: &Window, cx: &App) -> f32 {
     if s.tabs[s.active].kind == TabKind::Recycle || !settings(s).get().open {
@@ -149,7 +164,7 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
     if crate::app_lifecycle::window_in_tray(s.native_handle, cx) { return; }
     if active(s) { super::selected_file::sync_active(s, cx); }
     let value = settings(s).get();
-    s.preview_sidebar = value.open; s.preview_width = value.width;
+    s.preview_sidebar = value.open;
     let visible = show(s);
     if !visible { s.preview_resize = None; }
     for (index, tab) in s.tabs.iter_mut().enumerate() {
@@ -234,7 +249,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let pdf_controls = if s.tabs[s.active].preview_mode == preview_window::PaneMode::Preview {
         super::inspector_pdf::controls(s, w, frame, cx)
     } else { None };
-    let pdf_body = super::inspector_pdf::body(s,(preview_width-2.*inset).max(0.),frame,cx);
+    let pdf_body = super::inspector_pdf::body(s,(preview_width-2.*inset).max(0.),w,frame,cx);
     let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,frame,cx));
     let overlay = s.menu || s.view_menu.open || s.approved_chrome.has_popup() || s.file_context.menu.is_some()
         || s.naming.is_some() || s.batch_rename.is_some() || s.lock_owners.is_some() || s.tag_selection_visible();
@@ -575,34 +590,39 @@ fn with_width_divider(s: &Browser, w: &Window, frame: &semantic::Frame, theme: &
     let focus = s.semantic_focus(54019, cx);
     let mouse_focus = focus.clone();
     let session = s.tabs[s.active].session.id;
-    let maximum = maximum_width(s, w, cx);
+    let budget = width_budget(s, w, cx);
     let splitter = crate::sidebar::splitter::hit(s, 54019, true, s.preview_resize.is_some(), false, theme, cx)
         .id("preview-width-divider").w(px(inspector_geometry::HIT_WIDTH)).h_full()
         .flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
         .track_focus(&focus)
         .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-            s.preview_resize = Some((e.position.x, preview_width));
+            s.preview_resize = Some(Resize {
+                origin: e.position.x,
+                displayed_width: preview_width,
+                original_ratio: settings(s).get().width_ratio,
+            });
             w.focus(&mouse_focus);
             cx.stop_propagation();
         }))
         .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
             let delta = match e.keystroke.key.as_str() { "left" => 20., "right" => -20., _ => return };
             let displayed = width(s, w, cx);
-            set_width(s, displayed + delta);
-            cx.notify();
+            if set_width(s, displayed + delta, w, cx) {
+                cx.notify();
+            }
             cx.stop_propagation();
         }));
     let divider = semantic::element(splitter, 54019, 1, fm_platform_windows::accessibility::Role::Slider,
         fm_settings::localization::tr("调整预览宽度"), Some(semantic::Route::InspectorWidth { session }),
         Some(focus), frame)
         .focus_outline(false)
-        .numeric(preview_width as f64, inspector_geometry::MIN_WIDTH.min(maximum) as f64, maximum as f64);
+        .numeric(preview_width as f64, budget.min as f64, budget.max as f64);
     div().flex().h_full().flex_shrink_0().child(divider).child(panel).into_any_element()
 }
 
-fn maximum_width(s:&Browser,w:&Window,cx:&App)->f32{
- let whole=tab_panes::chrome_width(s,w);let sidebar=s.main_sidebar_width(whole,chrome_ui::Density::for_width(whole),cx);inspector_geometry::width(inspector_geometry::MAX_WIDTH,(whole-sidebar-s.theme.read(cx).gap).max(0.))
-}
-pub(crate)fn set_accessible_width(s:&mut Browser,session:u64,value:f64,w:&Window,cx:&mut Context<Browser>){
- if !show(s)||s.tabs[s.active].session.id!=session||!value.is_finite(){return;}let max=maximum_width(s,w,cx);set_width(s,(value as f32).clamp(inspector_geometry::MIN_WIDTH.min(max),max));s.accessibility_epoch=s.accessibility_epoch.wrapping_add(1);cx.notify();
+pub(crate) fn set_accessible_width(s: &mut Browser, session: u64, value: f64, w: &Window, cx: &mut Context<Browser>) {
+    if show(s) && s.tabs[s.active].session.id == session && value.is_finite() && set_width(s, value as f32, w, cx) {
+        s.accessibility_epoch = s.accessibility_epoch.wrapping_add(1);
+        cx.notify();
+    }
 }

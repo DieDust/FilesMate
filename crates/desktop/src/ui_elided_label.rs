@@ -6,6 +6,35 @@ pub(crate) mod spans;
 mod search_ink;
 pub(crate) use search_ink::SearchInk;
 
+pub(crate) fn limit_tab_title(caption: &str, limit: Option<u8>) -> std::borrow::Cow<'_, str> {
+    match limit.filter(|limit| *limit > 0).and_then(|limit| caption.char_indices().nth(usize::from(limit))) {
+        Some((end, _)) => format!("{}…", &caption[..end]).into(),
+        None => caption.into(),
+    }
+}
+
+#[cfg(test)]
+mod tab_title_tests {
+    use super::limit_tab_title;
+
+    #[test]
+    fn automatic_and_explicit_limits_keep_whole_chinese_characters() {
+        assert_eq!(limit_tab_title("资料", None), "资料");
+        assert_eq!(limit_tab_title("资料", Some(0)), "资料");
+        assert_eq!(limit_tab_title("资料", Some(2)), "资料");
+        assert_eq!(limit_tab_title("资料库", Some(2)), "资料…");
+        assert_eq!(limit_tab_title("Video", Some(3)), "Vid…");
+    }
+}
+
+pub(crate) fn tab_title_width(caption: &str, size: f32, font: Font, color: Hsla, w: &Window) -> f32 {
+    let run = TextRun {
+        len: caption.len(), font, color, background_color: None,
+        underline: None, strikethrough: None,
+    };
+    f32::from(w.text_system().shape_line(caption.to_owned().into(), px(size), &[run], None).width)
+}
+
 pub(crate) fn excerpt_card(theme:&fm_contracts::ThemeSnapshot)->Div {
     div().min_w_0().rounded(px(crate::ui_style::CornerRadii::new(theme).row)).bg(Hsla::from(rgb(theme.accent)).opacity(0.065)).px(px(6.)).py(px(1.))
 }

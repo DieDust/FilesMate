@@ -193,8 +193,19 @@ fn tab_face_width(width: f32, active: bool) -> f32 {
     if active { width } else { (width - 6.75).max(76.) }
 }
 
-// Retain the existing tab width calculation and pointer target when reducing title ink.
-const TAB_TITLE_SIZE: f32 = super::ChromeRoles::TAB - 1.;
+pub(crate) const TAB_TITLE_SIZE: f32 = super::ChromeRoles::TAB - 1.;
+const TAB_LEFT_INSET: f32 = 12.;
+const TAB_RIGHT_INSET: f32 = 8.;
+const TAB_FACE_GAP: f32 = 6.;
+
+pub(crate) fn tab_caption_font(t: &ThemeSnapshot) -> Font {
+    Font { weight: FontWeight::NORMAL, ..ui_style::font(t) }
+}
+
+pub(crate) fn tab_caption_width(title: f32) -> f32 {
+    title + TAB_LEFT_INSET + TAB_RIGHT_INSET + TAB_FACE_GAP * 2.
+        + super::ChromeRoles::TAB_ICON_SLOT + super::ChromeRoles::TAB_CLOSE_SLOT + 2.
+}
 
 // Paint/layout only. Event, focus, cursor and element identity belong to tab_body.
 fn tab_face(
@@ -240,13 +251,14 @@ fn tab_face(
         .h(px(m.tab_height))
         .min_w(px(76.))
         .flex_shrink_0()
-        .pl(px(12.)).pr(px(8.))
+        .pl(px(TAB_LEFT_INSET)).pr(px(TAB_RIGHT_INSET))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(TAB_FACE_GAP))
+        .font(tab_caption_font(t))
+        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
         .text_size(px(super::ChromeRoles::TAB))
         .text_color(rgb(if active { t.text } else { t.muted }))
-        .font_weight(FontWeight::NORMAL)
         .rounded_t(px(m.card_radius))
         .when(!active, |d| d.rounded(px(m.card_radius.min(m.tab_height * 0.5))))
         .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
@@ -323,10 +335,12 @@ pub fn tab_drag_preview(label: impl Into<SharedString>, icon: AnyElement,
             t, None, false, &[], None).border_0().bg(transparent_black()))
 }
 
-fn paint_tab_shape(join: TabJoin, top_radius: Pixels, border: u32, window: &mut Window) {
-    let foot_radius = top_radius.min(px(8.)).max(px(0.));
+fn paint_tab_shape(join: TabJoin, top_radius: Pixels, border: u32, separator: u32, tint: Hsla, window: &mut Window) {
+    let foot_radius = top_radius.min(px(tab_strip_layout::ACTIVE_TAB_FOOT)).max(px(0.));
     if let Some(path) = tab_join_path(join.bounds, top_radius, foot_radius, None) {
-        window.paint_path(path, join.surface);
+        // The tint fades into the adjoining browser frame at the bottom edge.
+        window.paint_path(path, linear_gradient(180., linear_color_stop(tint, 0.),
+            linear_color_stop(join.surface, 1.)));
     }
     // One device pixel, with tangent endpoints meeting the straight separator.
     // Adding half the stroke to the foot compensates the inset of the outline.
@@ -335,19 +349,20 @@ fn paint_tab_shape(join: TabJoin, top_radius: Pixels, border: u32, window: &mut 
     let outline = Bounds::new(join.bounds.origin + point(half, half),
         size(join.bounds.size.width - hair, join.bounds.size.height - hair));
     if let Some(path) = tab_join_path(outline, (top_radius - half).max(px(0.)), foot_radius + half, Some(hair)) {
-        window.paint_path(path, rgb(border));
+        window.paint_path(path, linear_gradient(180., linear_color_stop(rgb(border), 0.),
+            linear_color_stop(rgb(separator), 1.)));
     }
 }
 
 fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pixels,
-    border: u32, window: &mut Window) {
+    border: u32, active_border: u32, active_tint: Hsla, window: &mut Window) {
     let hair = px(1. / window.scale_factor().max(1.));
     let Some(join) = join else {
         window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
             size(bounds.size.width, hair)), rgb(border)));
         return;
     };
-    let foot_radius = top_radius.min(px(8.)).max(px(0.));
+    let foot_radius = top_radius.min(px(tab_strip_layout::ACTIVE_TAB_FOOT)).max(px(0.));
     let Some((left,right))=tab_join_geometry::span((f32::from(bounds.left()),f32::from(bounds.right())),
         (f32::from(join.bounds.left()),f32::from(join.bounds.right())),
         (f32::from(join.visible.left()),f32::from(join.visible.right())),f32::from(foot_radius)) else{
@@ -359,15 +374,16 @@ fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pix
     let (left,right)=(px(left),px(right));
     let mask = ContentMask { bounds: Bounds::new(point(left, bounds.top()), size(right - left, bounds.size.height)) };
     window.with_content_mask(Some(mask), |window| {
-        paint_tab_shape(join, top_radius, border, window);
+        paint_tab_shape(join, top_radius, active_border, border, active_tint, window);
     });
     if left > bounds.left() {
         window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
-            size(left - bounds.left(), hair)), rgb(border)));
+            size(left - bounds.left() + if join.visible.left() <= join.bounds.left() { hair * 0.5 } else { px(0.) }, hair)), rgb(border)));
     }
     if right < bounds.right() {
-        window.paint_quad(fill(Bounds::new(point(right, bounds.bottom() - hair),
-            size(bounds.right() - right, hair)), rgb(border)));
+        let start = right - if join.visible.right() >= join.bounds.right() { hair * 0.5 } else { px(0.) };
+        window.paint_quad(fill(Bounds::new(point(start, bounds.bottom() - hair),
+            size(bounds.right() - start, hair)), rgb(border)));
     }
 }
 
@@ -396,6 +412,9 @@ fn tab_strip_body(
 ) -> Stateful<Div> {
     let m = super::metrics(t);
     let border = t.border;
+    let active_border = ui_style::blend(t.accent, border, 0.42);
+    let base = ui_style::blend(t.sidebar, t.panel, 0.35);
+    let active_tint = ui_style::surface(t, ui_style::blend(t.accent, base, 0.12));
     let top_radius = px(m.card_radius);
     let hover_radius = px(m.control_radius);
     div()
@@ -416,7 +435,7 @@ fn tab_strip_body(
                         window.paint_quad(fill(fill_bounds, hover.surface).corner_radii(radius));
                     });
                 }
-                paint_tab_join(bounds, *divider.0.borrow(), top_radius, border, window);
+                paint_tab_join(bounds, *divider.0.borrow(), top_radius, border, active_border, active_tint, window);
             },
         ).absolute().top(px(0.)).left(px(0.)).size_full())})
         .child(
@@ -441,6 +460,7 @@ fn tab_strip_body(
                 .flex()
                 .items_end()
                 .gap(px(0.))
+                .when(scroll.is_some(), |d| d.child(div().w(px(tab_strip_layout::ACTIVE_TAB_FOOT)).flex_none()))
                 .children(tabs)
                 .when(scroll.is_some(), |d| d.child(div().w(px(tab_strip_layout::ACTIVE_TAB_FOOT)).flex_none())),
         )

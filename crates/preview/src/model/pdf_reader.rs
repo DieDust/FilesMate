@@ -6,6 +6,7 @@ use super::pdf::{self, Painting, Size, Viewport};
 use std::collections::BTreeMap;
 
 pub const MAX_WINDOW_PAGES: usize = 6;
+const MAX_OVERVIEW_PAGES: usize = 36;
 pub const MAX_DOCUMENT_PAGES: u32 = 100_000;
 pub const MAX_CACHE_ENTRIES: usize = 64;
 pub const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -14,8 +15,13 @@ pub const MAX_BLOCKED_KEYS: usize = 128;
 pub const THUMBNAIL_CAPTION_HEIGHT: f32 = 24.;
 pub const THUMBNAIL_PAPER_FRACTION: f32 = 0.66;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode { #[default] Single, Continuous }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Mode { #[default] Single, Continuous, Spread, Overview }
+impl Mode {
+    pub fn continuous(self) -> bool {
+        matches!(self, Self::Continuous | Self::Spread)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind { Full, Thumbnail }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,9 +77,12 @@ struct Signature {
     viewport: Viewport, revision: u64, gap: f32,
 }
 #[derive(Clone, Copy, Debug)]
-struct Slot { page: u32, top: f64, size: Size }
+struct Slot { page: u32, top: f64, row_bottom: f64, size: Size }
 #[derive(Clone, Debug)]
-struct Geometry { signature: Signature, slots: Vec<Slot>, width: f32, height: f64 }
+struct Geometry {
+    signature: Signature, slots: Vec<Slot>, width: f32, height: f64,
+    columns: usize, paper_viewport: Viewport,
+}
 #[derive(Clone, Debug)]
 pub struct Reader {
     mode: Mode, fallback: Size, native: Vec<Option<Size>>, revision: u64, gap: f32,
@@ -104,7 +113,11 @@ impl Reader {
     pub fn set_page_size(&mut self, page: u32, native_dip: Size) -> bool {
         if !valid_size(native_dip) { return false; }
         let Some(slot) = self.native.get_mut(page as usize) else { return false; };
-        if *slot == Some(native_dip) { return false; } *slot = Some(native_dip); self.changed(); true
+        if *slot == Some(native_dip) { return false; }
+        let changed = slot.unwrap_or(self.fallback) != native_dip;
+        *slot = Some(native_dip);
+        if changed { self.changed(); }
+        true
     }
     pub fn page_size(&self, page: u32) -> Option<Size> {
         self.native.get(page as usize).map(|size| size.unwrap_or(self.fallback))
@@ -113,38 +126,68 @@ impl Reader {
         if !gap.is_finite() || !(0.0..=256.0).contains(&gap) || gap == self.gap { return false; }
         self.gap = gap; self.changed(); true
     }
+    pub fn painting_viewport(&self, viewport: Viewport) -> Viewport {
+        if self.mode == Mode::Spread {
+            Viewport::new(((viewport.width - self.gap) * 0.5).max(1.), viewport.height, viewport.scale)
+        } else {
+            viewport
+        }
+    }
     fn ensure(&mut self, state: &pdf::State, viewport: Viewport, thumbnail: bool) -> Option<()> {
         if self.native.is_empty() { return None; }
         let signature = Signature {
             mode: if thumbnail { Mode::Continuous } else { self.mode },
-            page: if thumbnail || self.mode == Mode::Continuous { 0 } else { state.page().min(self.pages() - 1) },
-            zoom: if thumbnail { pdf::Mode::FitWidth } else { state.mode() },
+            page: if !thumbnail && self.mode == Mode::Single { state.page().min(self.pages() - 1) } else { 0 },
+            zoom: if thumbnail { pdf::Mode::FitWidth } else if self.mode == Mode::Overview { pdf::Mode::FitPage } else { state.mode() },
             rotation: state.rotation(), viewport, revision: self.revision, gap: self.gap,
         };
         let previous = if thumbnail { &self.thumbnails } else { &self.geometry };
         if previous.as_ref().is_some_and(|g| g.signature == signature) { return Some(()); }
         let mut slots = Vec::with_capacity(if signature.mode == Mode::Single { 1 } else { self.native.len() });
-        let mut width = viewport.width; let mut height = 0f64;
+        let columns = match signature.mode {
+            Mode::Spread => 2,
+            Mode::Overview => ((viewport.width / 148.) as usize).clamp(1, 6),
+            _ => 1,
+        };
+        let column_width = (viewport.width - self.gap * (columns - 1) as f32) / columns as f32;
+        let paper_viewport = if thumbnail {
+            Viewport::new(viewport.width * THUMBNAIL_PAPER_FRACTION, viewport.height, viewport.scale)
+        } else if signature.mode == Mode::Overview {
+            Viewport::new((column_width - self.gap).clamp(1., 132.), 148., viewport.scale)
+        } else {
+            self.painting_viewport(viewport)
+        };
+        let mut width = viewport.width;
+        let mut height = 0f64;
         let (first, end) = if signature.mode == Mode::Single { (signature.page, signature.page + 1) } else { (0, self.pages()) };
-        for page in first..end {
-            let paper_viewport=if thumbnail {Viewport::new(viewport.width*THUMBNAIL_PAPER_FRACTION,viewport.height,viewport.scale)}else{viewport};
-            let painting = Painting::new(self.page_size(page)?, paper_viewport, signature.zoom, signature.rotation)?;
-            let top = if signature.mode == Mode::Single { f64::from(painting.offset.y) } else { height };
-            slots.push(Slot { page, top, size: painting.page_size });
-            width = width.max(painting.content_size.width);
-            height = if signature.mode == Mode::Single { f64::from(painting.content_size.height) }
-                else { top + f64::from(painting.page_size.height)
-                    + if thumbnail { f64::from(THUMBNAIL_CAPTION_HEIGHT) } else { 0. }
-                    + if page + 1 < end { f64::from(self.gap) } else { 0. } };
+        for row in (first..end).step_by(columns) {
+            let row_end = (row + columns as u32).min(end);
+            let first_slot = slots.len();
+            let mut row_width = self.gap * (row_end - row - 1) as f32;
+            let mut row_height = 0.;
+            for page in row..row_end {
+                let painting = Painting::new(self.page_size(page)?, paper_viewport, signature.zoom, signature.rotation)?;
+                let top = if signature.mode == Mode::Single { f64::from(painting.offset.y) } else { height };
+                slots.push(Slot { page, top, row_bottom: top, size: painting.page_size });
+                row_width += painting.page_size.width;
+                row_height = f32::max(row_height, painting.page_size.height);
+            }
+            if signature.mode == Mode::Overview { row_height = 148.; }
+            let bottom = slots[first_slot].top + f64::from(row_height);
+            for slot in &mut slots[first_slot..] { slot.row_bottom = bottom; }
+            width = width.max(row_width);
+            height = bottom + if thumbnail { f64::from(THUMBNAIL_CAPTION_HEIGHT) } else { 0. }
+                + if row_end < end { f64::from(self.gap) } else { 0. };
         }
         height = height.max(f64::from(viewport.height));
         if !height.is_finite() || height > f64::from(f32::MAX) { return None; }
-        let geometry = Geometry { signature, slots, width, height };
+        let geometry = Geometry { signature, slots, width, height, columns, paper_viewport };
         if thumbnail { self.thumbnails = Some(geometry); } else { self.geometry = Some(geometry); }
         Some(())
     }
     pub fn layout(&mut self, state: &pdf::State, viewport: Viewport, scroll_y: f32) -> Option<Layout> {
-        self.ensure(state, viewport, false)?; self.window(self.geometry.as_ref()?, scroll_y, None)
+        self.ensure(state, viewport, false)?;
+        self.window(self.geometry.as_ref()?, scroll_y, (self.mode == Mode::Overview).then_some(160))
     }
     /// Same <=6-page window policy, separate geometry cache and <=500-pixel key.
     pub fn thumbnail_layout(&mut self, state: &pdf::State, viewport: Viewport, scroll_y: f32, edge: u32) -> Option<Layout> {
@@ -163,22 +206,33 @@ impl Reader {
         let viewport = geometry.signature.viewport;
         let scroll = finite(scroll_y).clamp(0., (geometry.height - f64::from(viewport.height)).max(0.));
         let center = scroll + f64::from(viewport.height) * 0.5;
-        let focus = nearest_slot(&geometry.slots, center);
-        let first = geometry.slots.partition_point(|s| s.top + f64::from(s.size.height) <= scroll).min(geometry.slots.len() - 1);
+        let columns = geometry.columns;
+        let focus = nearest_slot(&geometry.slots, center) / columns * columns;
+        let first = (geometry.slots.partition_point(|s| s.row_bottom <= scroll).min(geometry.slots.len() - 1)) / columns * columns;
         let end = geometry.slots.partition_point(|s| s.top < scroll + f64::from(viewport.height)).max(first + 1);
-        let limited = end - first > MAX_WINDOW_PAGES;
+        let maximum = if geometry.signature.mode == Mode::Overview { MAX_OVERVIEW_PAGES } else { MAX_WINDOW_PAGES };
+        let limited = end - first > maximum;
         let (mut start, mut stop) = if limited {
-            let start = focus.saturating_sub(MAX_WINDOW_PAGES / 2).clamp(first, end - MAX_WINDOW_PAGES);
-            (start, start + MAX_WINDOW_PAGES)
+            let start = focus.saturating_sub(maximum / 2).clamp(first, end - maximum) / columns * columns;
+            (start, start + maximum)
         } else { (first, end) };
-        // At most one neighbor on either side; six includes overscan.
-        if !limited && stop - start < MAX_WINDOW_PAGES && start > 0 { start -= 1; }
-        if !limited && stop - start < MAX_WINDOW_PAGES && stop < geometry.slots.len() { stop += 1; }
+        if !limited && stop - start + columns <= maximum && start >= columns { start -= columns; }
+        if !limited && stop - start + columns <= maximum { stop = (stop + columns).min(geometry.slots.len()); }
         let mut pages = Vec::with_capacity(stop - start);
-        for slot in &geometry.slots[start..stop] {
-            let paper_viewport=if thumbnail_edge.is_some(){Viewport::new(viewport.width*THUMBNAIL_PAPER_FRACTION,viewport.height,viewport.scale)}else{viewport};
-            let painting = Painting::new(self.page_size(slot.page)?, paper_viewport, geometry.signature.zoom, geometry.signature.rotation)?;
-            pages.push(PageBox { page: slot.page, top: slot.top as f32, left: (geometry.width - slot.size.width) * 0.5,
+        for index in start..stop {
+            let slot = geometry.slots[index];
+            let painting = Painting::new(self.page_size(slot.page)?, geometry.paper_viewport, geometry.signature.zoom, geometry.signature.rotation)?;
+            let row_start = index / columns * columns;
+            let row = &geometry.slots[row_start..(row_start + columns).min(geometry.slots.len())];
+            let x = if geometry.signature.mode == Mode::Overview {
+                let cell_width = geometry.width / columns as f32;
+                cell_width * (index % columns) as f32 + (cell_width - slot.size.width) * 0.5
+            } else {
+                let row_width = row.iter().map(|slot| slot.size.width).sum::<f32>() + self.gap * (row.len() - 1) as f32;
+                (geometry.width - row_width) * 0.5
+                    + row[..index % columns].iter().map(|slot| slot.size.width + self.gap).sum::<f32>()
+            };
+            pages.push(PageBox { page: slot.page, top: slot.top as f32, left: x,
                 size: slot.size, key: Key { page: slot.page, rotation: geometry.signature.rotation.degrees(),
                     edge: thumbnail_edge.unwrap_or(painting.render_edge), kind: if thumbnail_edge.is_some() { Kind::Thumbnail } else { Kind::Full } },
                 painting, estimated_size: self.native[slot.page as usize].is_none() });
@@ -193,14 +247,27 @@ impl Reader {
     pub fn offset_for_page(&mut self, page: u32, state: &pdf::State, viewport: Viewport) -> Option<f32> {
         if page >= self.pages() { return None; } self.ensure(state, viewport, false)?;
         let geometry = self.geometry.as_ref()?;
-        let slot = geometry.slots.iter().find(|s| s.page == page)?;
+        let index = if geometry.signature.mode == Mode::Single { 0 } else { page as usize };
+        let slot = geometry.slots.get(index).filter(|slot| slot.page == page)?;
         Some(slot.top.min((geometry.height - f64::from(viewport.height)).max(0.)) as f32)
+    }
+    /// Restore a point within a page under the viewport center after reflow.
+    pub fn offset_for_anchor(&mut self, page: u32, fraction: f32, state: &pdf::State, viewport: Viewport) -> Option<f32> {
+        if page >= self.pages() || !fraction.is_finite() { return None; }
+        self.ensure(state, viewport, false)?;
+        let geometry = self.geometry.as_ref()?;
+        let index = if geometry.signature.mode == Mode::Single { 0 } else { page as usize };
+        let slot = geometry.slots.get(index).filter(|slot| slot.page == page)?;
+        let height = f64::from(viewport.height);
+        let center = slot.top + f64::from(fraction.clamp(0., 1.)) * f64::from(slot.size.height);
+        Some((center - height * 0.5).clamp(0., (geometry.height - height).max(0.)) as f32)
     }
     /// Current page follows the viewport center; in a gap choose its nearest edge.
     pub fn nearest_page(&mut self, scroll_y: f32, state: &pdf::State, viewport: Viewport) -> Option<u32> {
         self.ensure(state, viewport, false)?; let geometry = self.geometry.as_ref()?;
         let scroll = finite(scroll_y).clamp(0., (geometry.height - f64::from(viewport.height)).max(0.));
-        Some(geometry.slots[nearest_slot(&geometry.slots, scroll + f64::from(viewport.height) * 0.5)].page)
+        let index = nearest_slot(&geometry.slots, scroll + f64::from(viewport.height) * 0.5);
+        Some(geometry.slots[index / geometry.columns * geometry.columns].page)
     }
 }
 fn valid_size(size: Size) -> bool {
@@ -210,8 +277,8 @@ fn valid_size(size: Size) -> bool {
 fn finite(value: f32) -> f64 { if value.is_finite() { f64::from(value) } else { 0. } }
 fn nearest_slot(slots: &[Slot], y: f64) -> usize {
     let index = slots.partition_point(|s| s.top <= y).saturating_sub(1);
-    if index + 1 < slots.len() && y > slots[index].top + f64::from(slots[index].size.height) {
-        let previous = y - slots[index].top - f64::from(slots[index].size.height);
+    if index + 1 < slots.len() && y > slots[index].row_bottom {
+        let previous = y - slots[index].row_bottom;
         if slots[index + 1].top - y < previous { return index + 1; }
     }
     index
@@ -333,6 +400,38 @@ mod tests {
     use super::*;
     fn state(pages: u32) -> pdf::State { let mut state = pdf::State::default(); state.set_pages(pages); state.apply(pdf::Action::Percent(100)); state }
     fn near(a: f32, b: f32) { assert!((a-b).abs() < 0.01, "{a} != {b}"); }
+    #[test]
+    fn mixed_spreads_share_a_row_and_respect_its_tallest_page() {
+        let mut reader = Reader::new();
+        reader.reset(5, Size::new(600., 800.)).unwrap();
+        reader.set_page_size(1, Size::new(900., 300.));
+        reader.set_mode(Mode::Spread);
+        let mut pdf = state(5);
+        pdf.apply(pdf::Action::FitWidth);
+        let viewport = Viewport::new(1040., 620., 1.);
+        let layout = reader.layout(&pdf, viewport, 0.).unwrap();
+        let first = layout.pages[0];
+        let second = layout.pages[1];
+        assert_eq!((first.top, second.top), (0., 0.));
+        assert!(second.left >= first.left + first.size.width);
+        let next = reader.offset_for_page(2, &pdf, viewport).unwrap();
+        near(next, first.size.height.max(second.size.height) + layout.gap);
+        assert_eq!(reader.offset_for_page(3, &pdf, viewport), Some(next));
+        assert_eq!(reader.nearest_page(next, &pdf, viewport), Some(2));
+    }
+    #[test]
+    fn long_overview_materializes_only_a_small_window_of_thumbnail_keys() {
+        let mut reader = Reader::new();
+        reader.reset(10_000, Size::new(600., 800.)).unwrap();
+        reader.set_mode(Mode::Overview);
+        let pdf = state(10_000);
+        let viewport = Viewport::new(1180., 760., 1.);
+        let offset = reader.offset_for_page(2500, &pdf, viewport).unwrap();
+        let layout = reader.layout(&pdf, viewport, offset).unwrap();
+        assert!(layout.pages.iter().any(|slot| slot.page == 2500));
+        assert!(layout.pages.len() <= MAX_OVERVIEW_PAGES);
+        assert!(layout.pages.iter().all(|slot| slot.key.kind == Kind::Thumbnail && slot.key.edge <= 160));
+    }
     fn key(page: u32, edge: u32) -> Key { Key { page, edge, rotation: 0, kind: Kind::Full } }
     fn begin<T>(cache: &mut Cache<T>, key: Key, bytes: usize) -> Ticket { match cache.begin(key, bytes) { Begin::Start(ticket) => ticket, other => panic!("{other:?}") } }
     #[test]
@@ -349,6 +448,27 @@ mod tests {
         assert_eq!(rotated.pages[0].key.rotation,90);assert_eq!(rotated.pages[0].painting.requested_edge,1400);
         let same=reader.layout(&state,Viewport::new(900.,600.,1.),0.).unwrap();assert_eq!(same.pages[0].size,rotated.pages[0].size);
         assert_eq!(same.pages[0].painting.requested_edge,800);
+    }
+    #[test]
+    fn reading_anchor_preserves_the_same_point_after_fit_and_resize() {
+        let mut reader = Reader::new();
+        reader.reset(8, Size::new(600., 800.)).unwrap();
+        reader.set_mode(Mode::Continuous);
+        reader.set_page_size(3, Size::new(480., 700.));
+        let mut state = state(8);
+        let fraction = 0.73;
+        for (zoom, viewport) in [
+            (pdf::Action::FitWidth, Viewport::new(410., 540., 2.)),
+            (pdf::Action::FitPage, Viewport::new(780., 660., 1.25)),
+            (pdf::Action::Percent(150), Viewport::new(920., 730., 2.)),
+        ] {
+            state.apply(zoom);
+            let offset = reader.offset_for_anchor(3, fraction, &state, viewport).unwrap();
+            let layout = reader.layout(&state, viewport, offset).unwrap();
+            assert_eq!(layout.current_page, 3);
+            let page = layout.pages.iter().find(|page| page.page == 3).unwrap();
+            near(offset + viewport.height * 0.5, page.top + fraction * page.size.height);
+        }
     }
     #[test]
     fn materialized_window_is_bounded_even_for_many_tiny_visible_pages() {

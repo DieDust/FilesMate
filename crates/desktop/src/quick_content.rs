@@ -293,6 +293,12 @@ impl Browser {
                  open_with:self.quick_content_action(hit,SystemCommand::OpenWith),
                  properties:self.quick_content_action(hit,SystemCommand::Properties)});
         }
+        if c.root.is_none() && self.quick_folder.active.is_none() {
+            let ranking = crate::host_search_page::result_ranking(&preferences.search, true, true);
+            if ranking.priority_count() != 0 {
+                out.additional.sort_by_cached_key(|row| fm_index::type_rank(&row.hit.entry.name, false, &ranking));
+            }
+        }
         out
     }
 }

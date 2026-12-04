@@ -1,5 +1,5 @@
 //! Apply selection to a folder row only after its own drop has finished.
-use crate::{Browser, TabKind};
+use crate::Browser;
 use fm_contracts::{Cancel, Entry, LocatedFile, RowId, SelectionCommand, Ticket};
 use gpui::Context;
 
@@ -7,7 +7,6 @@ pub(crate) struct Pending {
     operation: u64,
     ticket: Ticket,
     query: u64,
-    row: RowId,
     entry: Entry,
     selection: Cancel,
 }
@@ -36,7 +35,6 @@ impl Browser {
             operation,
             ticket: view.ticket,
             query: view.query_generation,
-            row,
             entry: entry.entry.clone(),
             selection: tab.source_intent.clone(),
         })
@@ -69,25 +67,21 @@ impl Browser {
         if !tab.directory_projection_current() {
             return;
         }
-        // A refresh can move the row or evict its page. The ordinary directory
-        // actor can still verify a stable row directly against the same file.
+        if crate::directory_focus::ordinary(tab) {
+            if !self.queue_file_focus(pending.ticket, pending.entry.file.clone(), pending.selection.clone(), cx) {
+                self.pending_folder_drop = Some(pending);
+            }
+            return;
+        }
+        // Search supplies its own result rows and selection adapter.
         let current = tab.cache.values().find(|item| {
             item.available
                 && item.entry.is_dir
                 && !item.entry.is_link
                 && item.entry.file == pending.entry.file
         });
-        let (row, entry) = if let Some(item) = current {
-            (item.id, item.entry.clone())
-        } else if pending.row.0 > 0
-            && tab.kind == TabKind::Directory
-            && tab.options.query.is_none()
-            && tab.options.search.is_none()
-        {
-            (pending.row, pending.entry)
-        } else {
-            return;
-        };
+        let Some(item) = current else { return; };
+        let (row, entry) = (item.id, item.entry.clone());
         self.commit_row_selection(row, entry, SelectionCommand::One { row, toggle: false }, cx);
     }
 }

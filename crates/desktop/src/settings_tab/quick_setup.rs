@@ -284,7 +284,7 @@ impl Browser {
         let stripes = state.prefs.view.alternating_rows;
         let hotkey = crate::quick_hotkey::enabled(&state.prefs);
         let resident = state.prefs.runtime.background_after_close;
-        let checks: [(&str, &str, bool, fn(&mut Self, &mut Context<Self>)); 4] = [
+        let checks: [(&str, &str, bool, fn(&mut Self, &mut Context<Self>)); 5] = [
             ("书签栏","在目录上方显示常用文件夹。",bar,|host,cx| {
                 let shown=host.preferences.read(cx).prefs.bookmark_bar_visible;
                 host.apply_reference(Surface::Bar,Command::SetBarVisible(!shown),cx);
@@ -295,6 +295,8 @@ impl Browser {
                 host.toggle_global_hotkey(cx)),
             ("关闭窗口后继续后台运行","索引等任务可继续运行，可从托盘退出。",resident,|host,cx|
                 host.preferences.update(cx,|s,cx|s.change(|p|p.runtime.background_after_close=!p.runtime.background_after_close,cx))),
+            ("opening.blank_parent", "opening.blank_parent_hint", state.prefs.opening.double_click_blank_parent,
+                Browser::toggle_blank_parent),
         ];
         let gap = d.card_gap;
         let columns = if width >= 600. * d.text_scale { 2. } else { 1. };

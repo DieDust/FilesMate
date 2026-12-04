@@ -8,6 +8,9 @@ pub use layout::{Placement, MenuLevel};
 pub use document::TreeDocument;
 #[path="context_menu_quick.rs"] pub mod quick;
 
+pub const SEARCH_COMMANDS: &str = "context-command-search";
+pub const COMPRESS_COPY: &str = "file-compress-copy";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextMenuPreferences {
@@ -46,7 +49,7 @@ impl ContextMenuPreferences {
     /// Only catalog keys are data. They never grant a command capability.
     pub fn command_catalog(&self)->std::collections::BTreeSet<String>{
         let mut keys=fm_contracts::context_menu::MENU_COMMANDS.iter().filter(|s|matches!(s.key,"clipboard-cut"|"clipboard-copy"|"clipboard-paste"|"recycle"|"rename"|"system-open"|"system-open-with"|"system-copy-path"|"manage-tags"|"bookmark-selection"|"collect-selection"|"move-target"|"system-terminal"|"lock-owners"|"system-properties"|"shell-more-options")).map(|s|s.key.to_owned()).collect::<std::collections::BTreeSet<_>>();
-        keys.extend(["system-reveal".into(),"system-preview".into()]);
+        keys.extend(["system-reveal","system-preview",SEARCH_COMMANDS,COMPRESS_COPY].map(str::to_owned));
         keys.extend(self.known_entries.iter().map(|s|format!("shell:{s}")));
         keys
     }
@@ -70,7 +73,9 @@ impl ContextMenuPreferences {
         for key in missing {
             let parent=if matches!(key.as_str(),tree::NATIVE_ESCAPE|"system-reveal"|"system-preview"){None}else{Some(more)};
             let id=t.add(tree::Kind::Command(key.clone()),parent,&catalog).map_err(|e|format!("{e:?}"))?;
-            if key.strip_prefix("shell:").is_some_and(|s|!self.visible(s)){t.hide(id,&catalog).map_err(|e|format!("{e:?}"))?;}
+            if key == SEARCH_COMMANDS || key.strip_prefix("shell:").is_some_and(|s|!self.visible(s)){
+                t.hide(id,&catalog).map_err(|e|format!("{e:?}"))?;
+            }
         }
         keep_windows_last(&mut t);
         Ok(t)

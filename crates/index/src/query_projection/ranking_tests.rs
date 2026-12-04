@@ -34,6 +34,29 @@ fn type_priority_precedes_grouping_but_cannot_raise_a_weaker_name_match() {
 }
 
 #[test]
+fn explicit_extensions_override_their_category_before_results_are_paged() {
+    use fm_contracts::{CustomFileExtension, SearchExtensionPriority};
+    let db = db();
+    for (id, name, is_dir) in [
+        (1, "sample.txt", false), (2, "z sample.YAML", false),
+        (3, "sample.yaml", true), (4, "sample.pdf", false),
+    ] {
+        add(&db, id, r"E:\samples", name, is_dir, 1, Default::default());
+    }
+    let q = SearchQuery { text: "sample".into(), ..Default::default() };
+    let mut features = SearchFeatures::default();
+    features.ranking.smart_enabled = true;
+    features.ranking.type_priority = vec![Kind::Document, Kind::Folder, Kind::Other];
+    features.ranking.extension_priority = vec![
+        SearchExtensionPriority { extension: CustomFileExtension::parse(".yaml").unwrap(), before_type: 0 },
+        SearchExtensionPriority { extension: CustomFileExtension::parse(".pdf").unwrap(), before_type: 2 },
+    ];
+    assert_eq!(project(&db, &q, Scope::Global, &all(), SearchSort::default(), &features), [2, 1, 3, 4]);
+    let first: u64 = db.query_row("SELECT id FROM results ORDER BY ordinal LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(first, 2);
+}
+
+#[test]
 fn secondary_direction_nulls_natural_ties_and_page_boundaries_are_stable() {
     let db=db();
     for (id,name,size,created) in [(1,"item10.txt",4,Some(10)),(2,"item2.txt",4,Some(20)),

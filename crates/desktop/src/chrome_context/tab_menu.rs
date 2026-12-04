@@ -50,7 +50,9 @@ impl Browser {
                 idle && self.tab_scope_can_close(Some(session), CloseScope::One, cx),
                 move |s, cx| s.close_named_tab(session, cx),
             );
-            menu.shortcut("Ctrl+W");
+            if let Some(keys) = crate::shortcuts::current_label(crate::shortcuts::Command::CloseTab, cx) {
+                menu.shortcut(&keys);
+            }
             for (id, label, icon, scope) in [
                 (56680, "关闭左侧标签页", Glyph::Back, CloseScope::Left),
                 (
@@ -91,7 +93,7 @@ impl Browser {
                 56614,
                 fm_settings::localization::tr("重新打开关闭的标签页"),
                 Glyph::Undo.into(),
-                idle && !self.closed_tabs.is_empty(),
+                idle && self.can_reopen_closed_tab(),
                 |s, cx| s.reopen_closed_tab(cx),
             );
             menu.shortcut("Ctrl+Shift+T");
@@ -111,12 +113,14 @@ impl Browser {
                 idle && self.tabs.len() < fm_settings::TAB_LIMIT,
                 |s, cx| s.create_home_tab(cx),
             );
-            menu.shortcut("Ctrl+T");
+            if let Some(keys) = crate::shortcuts::current_label(crate::shortcuts::Command::NewTab, cx) {
+                menu.shortcut(&keys);
+            }
             menu.add(
                 56614,
                 fm_settings::localization::tr("重新打开关闭的标签页"),
                 Glyph::Undo.into(),
-                idle && !self.closed_tabs.is_empty(),
+                idle && self.can_reopen_closed_tab(),
                 |s, cx| s.reopen_closed_tab(cx),
             );
             menu.shortcut("Ctrl+Shift+T");

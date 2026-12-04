@@ -6,6 +6,46 @@ pub(crate) type Motion=std::rc::Rc<std::cell::RefCell<crate::insertion_policy::L
 pub(crate) fn tab_insertion_marker(accent: u32) -> Div {
     div().absolute().top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(rgb(accent))
 }
+
+/// Both tab strips retain their hit targets while the tab faces slide.
+pub(crate) fn tab_motion_slot(
+    state: &Motion,
+    id: Option<u64>,
+    item: AnyElement,
+    theme: &ThemeSnapshot,
+    fill_height: bool,
+    window: &Window,
+    cx: &mut Context<Browser>,
+) -> Stateful<Div> {
+    let session = id.unwrap_or(0);
+    let reduced = theme.reduce_motion || theme.animation_ms == 0;
+    let (offset, moving, indicator) = {
+        let mut layout = state.borrow_mut();
+        let now = Instant::now();
+        let (commit, committing) = layout.offset(session, now, reduced);
+        let (drag, dragging) = layout.reorder_offset(2, session, now, reduced);
+        (commit + drag, committing || dragging, layout.tab_indicator(session))
+    };
+    if moving {
+        cx.notify();
+        window.request_animation_frame();
+    }
+    let measured = state.clone();
+    let face = div().relative().flex_none()
+        .when(id.is_none(), |d| d.flex_1().min_w_0())
+        .when(fill_height, |d| d.h_full())
+        .child(div().relative().left(px(offset)).when(fill_height, |d| d.h_full()).child(item))
+        .child(canvas(move |bounds, _, _| {
+            measured.borrow_mut().measure_tab(session, f32::from(bounds.left()), f32::from(bounds.size.width));
+        }, |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+    div().id(("tab-insertion", session)).relative().flex().items_end().flex_none()
+        .when(id.is_none(), |d| d.w_full().h_full().flex_1().min_w_0())
+        .when(fill_height, |d| d.h_full().items_center())
+        .child(face)
+        .when_some(indicator, |d, edge| d.child(tab_insertion_marker(theme.accent)
+            .when(edge == Edge::Before, |d| d.left_0()).when(edge == Edge::After, |d| d.right_0())))
+}
+
 pub(crate) fn reference_mover<T:'static>(state:Motion,owner:WeakEntity<Browser>,zone:Zone,
  admit:std::rc::Rc<dyn Fn(&dyn std::any::Any,&App)->ReferenceDropPreview>,theme:ThemeSnapshot)
  ->impl Fn(&DragMoveEvent<T>,&mut Window,&mut App)+'static {
@@ -51,23 +91,8 @@ impl Browser{
    .into_any_element()
  }
  pub(crate) fn motion_tab_target(&self,id:Option<u64>,item:AnyElement,w:&mut Window,cx:&mut Context<Self>)->AnyElement{
-  let t=self.theme.read(cx).clone();let owner=cx.weak_entity();let state=self.functionality.insertion.clone();let measured=state.clone();let session=id.unwrap_or(0);
-  let reduced = t.reduce_motion || t.animation_ms == 0;
-  let (offset, moving) = {
-   let mut layout = state.borrow_mut();
-   let now = Instant::now();
-   let (commit, committing) = layout.offset(session, now, reduced);
-   let (drag, dragging) = layout.reorder_offset(2, session, now, reduced);
-   (commit + drag, committing || dragging)
-  };
-  if moving{cx.notify();w.request_animation_frame();}
-  // A paint-only insertion marker keeps target geometry stable while dragging.
-  let indicator=state.borrow().tab_indicator(session);
-  let face=div().relative().flex_none().when(id.is_none(),|d|d.flex_1().min_w_0())
-   .child(div().relative().left(px(offset)).child(item))
-   .child(canvas(move|bounds,_,_|{measured.borrow_mut().measure_tab(session,f32::from(bounds.left()),f32::from(bounds.size.width));},|_,_,_,_|{}).absolute().top_0().left_0().size_full());
-  div().id(("tab-insertion",session)).relative().flex().items_end().flex_none()
-   .when(id.is_none(),|d|d.w_full().h_full().flex_1().min_w_0())
+  let t=self.theme.read(cx).clone();let owner=cx.weak_entity();let state=self.functionality.insertion.clone();let session=id.unwrap_or(0);
+  tab_motion_slot(&state, id, item, &t, false, w, cx)
    .on_drag_move::<navigation::TabDrag>(move|event,w,cx|{
     let drag = event.drag(cx);
     let width = tab_detach::preview_width(drag,cx);
@@ -87,14 +112,11 @@ impl Browser{
         if !same && tab_detach::native_mouse_down() { allowed = false; }
         if same { order.extend(host.tabs.iter().map(|tab| tab.session.id)); }
     }
-    let zone = Zone { surface: 2, id: session, slot: false };
     let inside = event.bounds.contains(&event.event.position);
-    let now = Instant::now();
     let changed = {
         let mut layout = state.borrow_mut();
         let extent = layout.tab_extent(drag.session).or(width).unwrap_or(0.);
-        layout.hover(zone, inside, allowed, edge, 0., now)
-            | layout.hover_order(zone, drag.session, &order, edge, extent, inside && allowed && same, now)
+        layout.hover_tab(session, drag.session, same.then_some(order.as_slice()), edge, extent, inside, allowed)
     };
     if changed {
      let _=owner.update(cx,|_,cx|cx.notify());
@@ -103,8 +125,7 @@ impl Browser{
     }
    })
    .on_drop(cx.listener(move|s,d:&navigation::TabDrag,w,cx|s.motion_tab_drop(d,id,w,cx)))
-   .child(face).when_some(indicator,|d,edge|d.child(tab_insertion_marker(t.accent)
-    .when(edge==Edge::Before,|d|d.left_0()).when(edge==Edge::After,|d|d.right_0()))).into_any_element()
+   .into_any_element()
  }
  pub(crate) fn motion_tab_drop(&mut self,drag:&navigation::TabDrag,before:Option<u64>,w:&mut Window,cx:&mut Context<Self>){
   if drag.handled.get() { return; }

@@ -1,9 +1,113 @@
 use super::{
-    DEFAULT_PANE_ORDER, HISTORY_LIMIT, NavigationPoint, SavedPageKind, SavedTab, TAB_LIMIT,
-    default_pane_order, is_default_pane_order, validate_point,
+    DEFAULT_PANE_ORDER, HISTORY_LIMIT, Navigation, NavigationPoint, SavedPageKind, SavedTab, TAB_LIMIT,
+    default_pane_order, is_default_pane_order, tab_move_indices, validate_point,
 };
+use fm_contracts::SavedRoot;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// Independent of the tabs and browsing history of any one window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PaneFolderPins([Vec<SavedRoot>; 4]);
+
+impl PaneFolderPins {
+    pub fn slot(&self, index: usize) -> &[SavedRoot] {
+        self.0.get(index).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn set(&mut self, index: usize, directory: SavedRoot, pinned: bool) -> Result<(), String> {
+        let slot = self.0.get_mut(index).ok_or("Invalid pane folder pin slot")?;
+        let existing = slot.iter().position(|pin| same_pane_folder(pin, &directory));
+        match (pinned, existing) {
+            (true, None) if slot.len() == TAB_LIMIT => {
+                return Err(crate::localization::tr("workspace.pane_pins.full").into());
+            }
+            (true, None) => {
+                validate_pin(&directory)?;
+                slot.push(directory);
+            }
+            (false, Some(index)) => {
+                slot.remove(index);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Change the order of the pins visible in this pane, retaining other
+    /// saved pins in their existing positions.
+    pub fn reorder_visible(&mut self, index: usize, ordered: impl IntoIterator<Item = SavedRoot>) {
+        let Some(pins) = self.0.get_mut(index) else { return; };
+        let mut indices = Vec::new();
+        for directory in ordered {
+            if let Some(at) = pins.iter().position(|pin| same_pane_folder(pin, &directory))
+                && !indices.contains(&at)
+            {
+                indices.push(at);
+            }
+        }
+        let reordered: Vec<_> = indices.iter().map(|&at| pins[at].clone()).collect();
+        indices.sort_unstable();
+        for (index, pin) in indices.into_iter().zip(reordered) {
+            pins[index] = pin;
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        for slot in &self.0 {
+            if slot.len() > TAB_LIMIT {
+                return Err("Saved pane folder pins exceed the tab limit".into());
+            }
+            for (index, directory) in slot.iter().enumerate() {
+                validate_pin(directory)?;
+                if slot[..index].iter().any(|pin| same_pane_folder(pin, directory)) {
+                    return Err("Duplicate pane folder pin".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_pin(directory: &SavedRoot) -> Result<(), String> {
+    if !directory.path.is_absolute() {
+        return Err("A pane folder pin requires an absolute path".into());
+    }
+    directory.validate()
+}
+
+pub fn same_pane_folder(left: &SavedRoot, right: &SavedRoot) -> bool {
+    left.path == right.path || left.id.is_some_and(|id| right.id == Some(id))
+}
+
+impl Navigation {
+    pub fn pane_folder_pins(&self) -> PaneFolderPins {
+        if let Some(pins) = &self.pane_folder_pins {
+            return pins.clone();
+        }
+        // Older versions stored pins only in the owning tab's pane snapshot.
+        let mut pins = PaneFolderPins::default();
+        let tabs = self.tabs.get(self.active).into_iter().chain(&self.tabs).chain(self.closed.iter().rev());
+        for tabs in tabs.filter_map(|tab| tab.panes.as_ref()?.folder_tabs.as_ref()) {
+            for (index, slot) in tabs.slots.iter().enumerate() {
+                for tab in slot.tabs.iter().take_while(|tab| tab.pinned) {
+                    let _ = pins.set(index, tab.point.directory.clone(), true);
+                }
+            }
+        }
+        pins
+    }
+
+    pub fn preserve_legacy_pane_folder_pins(&mut self) {
+        if self.pane_folder_pins.is_none() {
+            let pins = self.pane_folder_pins();
+            if pins != PaneFolderPins::default() {
+                self.pane_folder_pins = Some(pins);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedPaneFolderTab {
@@ -89,6 +193,18 @@ impl SavedPaneFolderSlot {
         true
     }
 
+    pub fn reorder_indices(&self, id: u64, target: Option<u64>) -> Option<(usize, usize)> {
+        let (from, to) = tab_move_indices(&self.tabs, id, target, |tab| tab.id)?;
+        (self.tabs[from].pinned == self.tabs[to].pinned).then_some((from, to))
+    }
+
+    pub fn reorder(&mut self, id: u64, target: Option<u64>) -> bool {
+        let Some((from, to)) = self.reorder_indices(id, target) else { return false; };
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
+
     pub fn set_pinned(&mut self, id: u64, pinned: bool) -> bool {
         let Some(index) = self
             .tabs
@@ -140,8 +256,9 @@ impl SavedPaneFolderSlot {
     }
 
     fn validate(&self) -> Result<(), String> {
+        // A newly split pane can be showing a directory alongside a full slot
+        // of pinned tabs. Its current directory has no secondary tab yet.
         if self.tabs.len() > TAB_LIMIT
-            || self.tabs.is_empty() != self.active.is_none()
             || self.active.is_some_and(|id| self.tab(id).is_none())
             || self
                 .tabs
@@ -283,6 +400,42 @@ mod tests {
     }
 
     #[test]
+    fn drag_and_step_preserve_active_identity_and_keep_fixed_tabs_first() {
+        let mut slot = SavedPaneFolderSlot::default();
+        let first = slot.append(&folder("first")).unwrap();
+        let second = slot.append(&folder("second")).unwrap();
+        let third = slot.append(&folder("third")).unwrap();
+        let fourth = slot.append(&folder("fourth")).unwrap();
+        slot.set_pinned(first, true);
+        slot.set_pinned(second, true);
+
+        assert!(slot.reorder(first, Some(second)));
+        assert!(slot.reorder(third, None));
+        assert!(!slot.reorder(first, None));
+        assert!(!slot.reorder(fourth, Some(second)));
+        assert!(!slot.reorder(third, Some(99)));
+        assert_eq!(ids(&slot), [second, first, fourth, third]);
+        assert_eq!(slot.active, Some(fourth));
+        assert!(slot.validate().is_ok());
+    }
+
+    #[test]
+    fn reordered_visible_pins_survive_serialization_and_preserve_unseen_pins() {
+        let root = |name| SavedRoot { id: None, path: folder(name).directory.path };
+        let a = root("order-a");
+        let b = root("order-b");
+        let hidden = root("other-workspace");
+        let mut pins = PaneFolderPins::default();
+        for pin in [&a, &hidden, &b] {
+            pins.set(1, pin.clone(), true).unwrap();
+        }
+        pins.reorder_visible(1, [b.clone(), b.clone(), a.clone()]);
+        let restored: PaneFolderPins = serde_json::from_value(serde_json::to_value(pins).unwrap()).unwrap();
+        assert_eq!(restored.slot(1), [b, hidden, a]);
+        assert!(restored.slot(0).is_empty());
+    }
+
+    #[test]
     fn refreshing_active_state_keeps_pins_and_restores_independent_history() {
         let mut slot = SavedPaneFolderSlot::default();
         let first = slot.append(&folder("first")).unwrap();
@@ -344,6 +497,44 @@ mod tests {
             restored.referenced_views(),
             HashSet::from([active_key, history_key])
         );
+    }
+
+    #[test]
+    fn workspace_pins_survive_replacing_the_saved_session_and_unpin_stays_removed() {
+        let root = folder("fixed-second-pane");
+        let mut old_tabs = SavedPaneFolderTabs::default();
+        old_tabs.physical_slots.swap(1, 3);
+        let id = old_tabs.slots[3].append(&root).unwrap();
+        assert!(old_tabs.slots[3].set_pinned(id, true));
+        old_tabs.slots[2].append(&folder("unfixed-folder")).unwrap();
+        let mut owner = folder("old-window");
+        owner.panes = Some(SavedPanes {
+            layout: SavedPaneLayout::Single,
+            ratios: [0.5, 0.5],
+            active: 0,
+            peers: vec![],
+            order: DEFAULT_PANE_ORDER,
+            peer_kinds: vec![],
+            peer_tags: Default::default(),
+            folder_tabs: Some(old_tabs),
+        });
+        let mut navigation = Navigation {
+            tabs: vec![owner.clone()],
+            ..Default::default()
+        };
+        navigation.preserve_legacy_pane_folder_pins();
+        navigation.tabs = vec![folder("new-window")];
+        let bytes = serde_json::to_vec(&navigation).unwrap();
+        let mut loaded: Navigation = serde_json::from_slice(&bytes).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(loaded.pane_folder_pins().slot(3), &[root.directory.clone()]);
+        assert!(loaded.pane_folder_pins().slot(1).is_empty());
+        assert!(loaded.pane_folder_pins().slot(2).is_empty());
+
+        loaded.pane_folder_pins.as_mut().unwrap().set(3, root.directory, false).unwrap();
+        loaded.closed.push(owner);
+        loaded.preserve_legacy_pane_folder_pins();
+        assert!(loaded.pane_folder_pins().slot(3).is_empty());
     }
 
     #[test]

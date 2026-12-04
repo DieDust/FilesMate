@@ -18,7 +18,7 @@ fn open(c:&Client,t:Ticket,cancel:Cancel,q:u64)->std::result::Result<bool,String
  assert!(c.send(Command::Open{ticket:ticket(3,1),path:"C:/own/root".into(),expected:None,cancel:Cancel::default(),reply}).is_err());
  assert_eq!(c.queued_opens.lock().unwrap().len(),1,"Full must not register legacy Open");
  for _ in 0..DIRECTORY_COMMAND_QUEUE-1{rx.try_recv().unwrap();}
- let [Some(first),Some(second)]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command)) else{panic!("partial envelope")};
+ let [Some(first),Some(second),None]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command)) else{panic!("partial envelope")};
  assert!(matches!(first,Command::Open{ticket,..}if ticket==t));assert!(matches!(second,Command::Options{ticket,query_generation:7,options}if ticket==t&&options.filter=="q7"));assert!(rx.try_recv().is_err());
 }
 #[test]fn eight_and_thirty_two_configured_restarts_keep_options_and_retry_full(){
@@ -29,7 +29,7 @@ fn open(c:&Client,t:Ticket,cancel:Cancel,q:u64)->std::result::Result<bool,String
   assert!(c.queued_opens.lock().unwrap().is_empty(),"all Full attempts must leave registry empty");
   for _ in 0..DIRECTORY_COMMAND_QUEUE{rx.try_recv().unwrap();}
   for session in 1..=count{assert_eq!(open(&c,ticket(session,1),Cancel::default(),session+100),Ok(true));}
-  for session in 1..=count{let [Some(first),Some(second)]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("missing options")};assert!(matches!(first,Command::Open{ticket,..}if ticket.session==session));assert!(matches!(second,Command::Options{ticket,query_generation,options}if ticket.session==session&&query_generation==session+100&&options.filter==format!("q{}",session+100)));}
+  for session in 1..=count{let [Some(first),Some(second),None]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("missing options")};assert!(matches!(first,Command::Open{ticket,..}if ticket.session==session));assert!(matches!(second,Command::Options{ticket,query_generation,options}if ticket.session==session&&query_generation==session+100&&options.filter==format!("q{}",session+100)));}
  }
 }
 #[test]fn cancelled_envelope_and_closed_session_do_not_revive_on_retry(){
@@ -38,7 +38,7 @@ fn open(c:&Client,t:Ticket,cancel:Cancel,q:u64)->std::result::Result<bool,String
  let epoch=c.foreground.load(Ordering::Acquire);assert_eq!(open(&c,ticket(1,2),Cancel::default(),2),Ok(false));assert_eq!(c.foreground.load(Ordering::Acquire),epoch);
  // Actor consumed Close; only a live, explicitly new generation can now enqueue.
  c.closed.lock().unwrap().remove(&1);assert!(open(&c,ticket(1,1),cancel,1).is_err());assert_eq!(open(&c,ticket(1,2),Cancel::default(),9),Ok(true));
- let [Some(_),Some(options)]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("new generation missing")};assert!(matches!(options,Command::Options{ticket,query_generation:9,..}if ticket.generation==2));
+ let [Some(_),Some(options),None]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("new generation missing")};assert!(matches!(options,Command::Options{ticket,query_generation:9,..}if ticket.generation==2));
 }
 #[test]fn disconnected_is_terminal_not_retryable_full(){
  let(c,rx)=client();drop(rx);assert!(open(&c,ticket(1,1),Cancel::default(),1).is_err());
@@ -62,7 +62,7 @@ fn close_cancels_dequeued_and_queued_open_envelopes_but_not_later_generation(){
   assert!(dequeued.commands().map(|part|part.map(|queued|queued.command)).iter().all(Option::is_none));
   assert!(rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command)).iter().all(Option::is_none));
   assert_eq!(open(&c,ticket(77,3),Cancel::default(),5),Ok(true));
-  let [Some(Command::Open{ticket:current,..}),Some(Command::Options{query_generation:5,..})]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("fresh generation lost")};
+  let [Some(Command::Open{ticket:current,..}),Some(Command::Options{query_generation:5,..}),None]=rx.try_recv().unwrap().commands().map(|part|part.map(|queued|queued.command))else{panic!("fresh generation lost")};
   assert_eq!(current,ticket(77,3));
   assert!(c.queued_opens.lock().unwrap().len()<=DIRECTORY_COMMAND_QUEUE+1);
  }

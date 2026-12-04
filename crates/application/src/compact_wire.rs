@@ -32,7 +32,7 @@ impl Mapping {
    |DirectoryCommand::Compare{ticket,..}
    |DirectoryCommand::Options{ticket,..}|DirectoryCommand::ExpandObserved{ticket,..}
    |DirectoryCommand::Expand{ticket,..}|DirectoryCommand::Page{ticket,..}
-   |DirectoryCommand::Anchor{ticket,..}|DirectoryCommand::Select{ticket,..}
+   |DirectoryCommand::Anchor{ticket,..}|DirectoryCommand::Select{ticket,..}|DirectoryCommand::FocusFile{ticket,..}
    |DirectoryCommand::SelectVisibleRow{ticket,..}|DirectoryCommand::ToggleVisibleRow{ticket,..}
    |DirectoryCommand::CaptureMemory{ticket,..}|DirectoryCommand::RestoreSelectionMemory{ticket,..}
    |DirectoryCommand::RestoreMemory{ticket,..}|DirectoryCommand::Capture{ticket,..}

@@ -54,7 +54,13 @@ impl Browser {
         self.collection.epoch==epoch && self.collection.controller.persisted().revision==revision
     }
     pub(crate) fn render_collection_panel(&mut self,w:&mut Window,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
-        if !self.collection.open || self.operations.read(cx).conflict.is_some(){return div().into_any_element();}
+        if !self.collection.open {
+            if std::mem::take(&mut self.collection.focus_pending) && self.collection.focus.contains_focused(w, cx) {
+                w.focus(&self.semantic_focus(button_ids::node("collection"), cx));
+            }
+            return div().into_any_element();
+        }
+        if self.operations.read(cx).conflict.is_some(){return div().into_any_element();}
         self.collection_visuals(cx);
         if self.collection.focus_pending {w.focus(&self.collection.focus);self.collection.focus_pending=false;}
         let theme=self.theme.read(cx).clone();let metrics=ui_style::Metrics::new(&theme);
@@ -86,7 +92,7 @@ impl Browser {
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(loc::tr("收纳")))
             .child(self.collection_more(0,epoch,revision,frame,cx))
             .child(self.collection_action("collection-close","关闭收纳",ui_catalog::Glyph::Close,
-                |s,cx|{s.collection_dismiss_menu();s.collection.open=false;s.collection.invalidate();cx.notify();},false,frame,cx));
+                |s,cx|s.set_collection_popup(false, cx),false,frame,cx));
         let preferences = self.preferences.read(cx);
         let unsaved = preferences.saved < preferences.revision;
         let notice = preferences.notice.clone();
@@ -247,7 +253,7 @@ impl Browser {
         }else{list.into_any_element()};
         let card=div().id("collection-panel").w(px(geometry.width)).max_h(px(geometry.max_height)).min_w_0().overflow_hidden().flex().flex_col()
             .border_1().border_color(rgb(theme.border)).rounded(px(metrics.card_radius)).shadow_md().occlude()
-            .bg(ui_style::surface(&theme,theme.panel)).track_focus(&focus).key_context("Collection")
+            .bg(ui_style::floating_material(&theme)).track_focus(&focus).key_context("Collection")
             .child(header).child(list).child(footer)
             .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|s.clear_collection_selection(cx)))
             .on_mouse_down_out(cx.listener(|s,e:&MouseDownEvent,_,cx|{
@@ -272,36 +278,41 @@ impl Browser {
             .on_action(cx.listener(|s,_:&PropertiesSelected,_,cx|{s.operation_error("This collection action is not available yet".into(),cx);cx.stop_propagation();}))
             .on_action(cx.listener(|s,_:&CopyPathSelected,_,cx|{s.operation_error("This collection action is not available yet".into(),cx);cx.stop_propagation();}))
             .on_action(cx.listener(|s,_:&CancelTask,w,cx|{
-                if !cx.stop_active_drag(w) && !s.cancel_collection_drop(cx) {
-                    if s.operations.read(cx).busy {s.operations.update(cx,|h,_|h.runtime.cancel_operation());}
-                    else {s.collection_key(Key::Escape,Modifiers::default(),cx);}
-                }
+                s.escape_collection(w, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|s,_:&CopyTarget,_,cx|{s.collection_start(OperationKind::Copy,false,CommandOrigin::Keyboard,cx);cx.stop_propagation();}))
             .on_action(cx.listener(|s,_:&MoveTarget,_,cx|{s.collection_start(OperationKind::Move,false,CommandOrigin::Keyboard,cx);cx.stop_propagation();}))
             .on_key_down(cx.listener(|s,e:&KeyDownEvent,w,cx|{
                 let key=e.keystroke.key.as_str();let modifiers=e.keystroke.modifiers;
-                if key=="escape" && (cx.stop_active_drag(w) || s.cancel_collection_drop(cx)) {
-                    cx.notify();cx.stop_propagation();return;
-                }
-                if key=="escape" && s.operations.read(cx).busy {
-                    s.operations.update(cx,|h,_|h.runtime.cancel_operation());cx.stop_propagation();return;
+                if key == "escape" {
+                    if !e.is_held { s.escape_collection(w, cx); }
+                    cx.stop_propagation();
+                    return;
                 }
                 let command=match key {
                     "up"=>Some(Key::Up),"down"=>Some(Key::Down),"home"=>Some(Key::Home),"end"=>Some(Key::End),
                     "space"=>Some(Key::Space),"a" if modifiers.control=>Some(Key::SelectAll),
                     "i" if modifiers.control=>Some(Key::Invert),
-                    "escape" if !s.collection.controller.selection().selected.is_empty()=>Some(Key::Escape),
-                    "escape"=>{s.collection.open=false;s.collection.invalidate();cx.notify();cx.stop_propagation();None},
                     _=>None,
                 };
                 if let Some(command)=command{s.collection_key(command,modifiers,cx);cx.stop_propagation();}
             }));
         // The existing host mounts this immediately below the command bar. Keep its flow
         // height at zero so the card does not push the directory content down.
+        let card = ui_style::appear_menu(self.collection.entry.id("collection-popup"), card, &theme, false);
         div().relative().w_full().h(px(0.)).child(deferred(
             div().absolute().top_0().right(px(metrics.gap)).child(card)
         ).with_priority(80)).into_any_element()
+    }
+
+    fn escape_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.stop_active_drag(window) || self.cancel_collection_drop(cx) {
+            cx.notify();
+        } else if self.collection.controller.selection().selected.is_empty() {
+            self.set_collection_popup(false, cx);
+        } else {
+            self.clear_collection_selection(cx);
+        }
     }
 }

@@ -53,12 +53,13 @@ pub(super) const HOME_SWITCHES_REVEAL: &str = "settings-home-switches";
 pub(crate) const PAGE_HEADING: &str = "settings-page-title";
 pub(super) const SEARCH_SCOPE: &str = "settings-search-scope";
 pub(super) const BODY_SNIPPETS: &str = "settings-body-snippets";
+pub(super) const SEARCH_RESULT_ORDER: &str = "search-result-order";
 pub(super) const REDUCE_MOTION: &str = "settings-reduce-motion";
 pub(super) const APPLICATION_SCALE: &str = "settings-application-scale";
 pub(super) const ALPHABET: &str = "settings-alphabet";
 pub(super) const RECURSIVE_DEPTH: &str = "settings-recursive-depth";
 
-const SETTINGS: [(&str, &str, Category, &str, Option<u64>); 20] = [
+const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("恢复上次会话", "恢复 启动 标签页 会话 startup restore tabs session", Category::General, STARTUP_OPENING_REVEAL, Some(53401)),
     ("软件更新", "版本 更新日志 自动更新 自动检查 GitHub updates release notes", Category::General, "settings-software-update", Some(897641)),
     ("主题与皮肤", "浅色 深色 森林 theme dark light skin", Category::Appearance, "settings-appearance", None),
@@ -75,10 +76,15 @@ const SETTINGS: [(&str, &str, Category, &str, Option<u64>); 20] = [
     ("快速预览", "空格 space preview quicklook", Category::ViewPreview, "settings-quick-preview", Some(53989)),
     ("详情与搜索结果列", "列 详情 结果 位置 创建 扩展 属性 路径 columns", Category::ViewPreview, "settings-column-order", None),
     ("高级标签页", "固定标签页 锁定标签页 非活动标签页 二级标签页 分栏标签页 advanced tabs pin inactive panes", Category::General, "settings-advanced-tabs", Some(53414)),
+    ("workspace.pane_title.limit", "二级标签页 分栏标签标题 高級分頁 字符上限 标签宽度 タブ幅 advanced pane tab title length", Category::General, "settings-pane-tab-title-limit", Some(53416)),
+    ("workspace.tab_title.limit", "顶栏 顶部 标题长度 分頁標題 字符上限 标签宽度 タブ幅 top tab title length", Category::General, "settings-tab-title-limit", Some(53419)),
     ("启动时打开", "启动 啟動 起動 打开指定文件夹 恢复上次会话 startup launch open at startup", Category::General, STARTUP_OPENING_REVEAL, None),
     ("启动与主页", "启动 啟動 起動 主页 首页 startup launch home", Category::General, "settings-startup", None),
     ("指定文件夹", "启动目录 启动文件夹 啟動資料夾 startup directory specific folder", Category::General, STARTUP_OPENING_REVEAL, Some(53402)),
     ("ui.scale.title", "缩放 应用缩放 显示比例 scale display zoom", Category::Appearance, APPLICATION_SCALE, Some(58760)),
+    ("workspace.tabs.wheel_switch", "滚轮 捲動 切换 标签页 タブ ホイール scroll mouse wheel switch tabs", Category::General, "settings-tab-wheel", Some(53418)),
+    ("opening.blank_parent", "空白 双击 上一级 上層 上の階層 余白 double click blank parent folder", Category::Files, "settings-blank-parent", Some(53438)),
+    ("搜索结果排序", "类型 优先级 扩展名 副檔名 拡張子 sort type priority extension", Category::SearchIndex, SEARCH_RESULT_ORDER, Some(87628)),
 ];
 
 fn results(query: &str) -> Vec<Item> {
@@ -90,6 +96,7 @@ fn results(query: &str) -> Vec<Item> {
             Category::Bookmarks => "bookmarks favorites 收藏夹 收藏 書籤",
             Category::Tags => "管理标签 分类 标签颜色 tags labels",
             Category::History => "操作记录 history",
+            Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
             _ => "",
         },
@@ -100,7 +107,7 @@ fn results(query: &str) -> Vec<Item> {
         words: "筛选与排序 过滤 类别 扩展名 filter category extension sort",
         destination: Destination { category: Category::FilterSort, card: None, control: None },
     }));
-    let settings = SETTINGS.into_iter().enumerate().map(|(i, (title, words, category, card, control))| Item {
+    let settings = SETTINGS.iter().copied().enumerate().map(|(i, (title, words, category, card, control))| Item {
         id: 61120 + i as u64,
         title: tr(title).into(),
         words,

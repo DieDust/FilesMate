@@ -7,6 +7,12 @@ use gpui::{prelude::*, *};
 use super::appearance::SettingsUi;
 
 impl Browser {
+    pub(super) fn toggle_blank_parent(&mut self, cx: &mut Context<Self>) {
+        self.preferences.update(cx, |state, cx| state.change(|p| {
+            p.opening.double_click_blank_parent = !p.opening.double_click_blank_parent;
+        }, cx));
+    }
+
     fn files_card(&self, id: &'static str, title: &str, icon: Glyph, width: f32, body: impl IntoElement, cx: &App) -> Stateful<Div> {
         self.settings_card_with_icon(id, title, Some(icon), width, body, cx)
             .when(crate::TRACE.get().is_some(), |d| d.child(canvas(
@@ -62,10 +68,17 @@ impl Browser {
             host.workspace_policy.cancel_rename();
             host.preferences.update(cx, |state, cx| state.change(|p| p.opening.preserve_extension = !p.opening.preserve_extension, cx));
         }, cx);
+        let blank_title = fm_settings::localization::tr("opening.blank_parent");
+        let blank_parent = self.settings_toggle(53438, blank_title, p.opening.double_click_blank_parent,
+            Browser::toggle_blank_parent, cx);
+        let blank_row = self.files_row(blank_title, fm_settings::localization::tr("opening.blank_parent_hint"),
+            inner, toggle_width, blank_parent, cx).id("settings-blank-parent");
         let opening = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
             .child(self.settings_opening_row(false, inner, window, cx))
             .child(self.files_line(cx))
             .child(self.settings_opening_row(true, inner, window, cx))
+            .child(self.files_line(cx))
+            .child(self.settings_search_reveal("settings-blank-parent", blank_row, cx))
             .child(self.files_line(cx))
             .child(self.files_row(fm_settings::localization::tr("再次单击名称重命名"), if rename_available { "" } else { fm_settings::localization::tr("当前打开方式不使用此规则；保留原设置。") }, inner, toggle_width, slow_rename, cx))
             .child(self.files_line(cx))

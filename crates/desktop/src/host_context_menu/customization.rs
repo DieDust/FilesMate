@@ -1,6 +1,6 @@
 //! Reorder presentation, preserving every captured dispatch ID and enabled reason.
 use crate::chrome_ui::model::{Item,Kind,Model};
-use fm_settings::context_menu::{ContextMenuPreferences, MenuLevel, tree::{self, MenuTree}};
+use fm_settings::context_menu::{COMPRESS_COPY, ContextMenuPreferences, MenuLevel, SEARCH_COMMANDS, tree::{self, MenuTree}};
 use fm_contracts::context_menu::MENU_COMMANDS;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -48,7 +48,14 @@ impl Layout {
 fn flatten(items:Vec<Item>,level:MenuLevel,out:&mut Vec<(String,MenuLevel,Item)>,rest:&mut Vec<Item>,native_keys:&std::collections::BTreeMap<u64,String>){
  for row in items {
   if matches!(row.id,73200|73201) {if let Kind::Submenu(children)=row.kind {flatten(children,MenuLevel::Secondary,out,rest,native_keys);}continue;}
-  if matches!(row.id,super::REVEAL_ID|super::PREVIEW_ID){out.push((if row.id==super::REVEAL_ID{"system-reveal"}else{"system-preview"}.into(),level,row));}
+  let extra = match row.id {
+      super::REVEAL_ID => Some("system-reveal"),
+      super::PREVIEW_ID => Some("system-preview"),
+      super::SEARCH_MENU_ID => Some(SEARCH_COMMANDS),
+      super::COMPRESS_ID => Some(COMPRESS_COPY),
+      _ => None,
+  };
+  if let Some(key)=extra {out.push((key.into(),level,row));}
   else if let Some(spec)=row.id.checked_sub(super::ID_BASE).and_then(|i|MENU_COMMANDS.get(i as usize)) {out.push((spec.key.into(),level,row));}
   else if let Some(key) = native_keys.get(&row.id) {out.push((key.clone(),level,row));}
   else if (7_970_000..7_974_224).contains(&row.id) {out.push((format!("shell:{}",row.label),level,row));}
@@ -96,6 +103,55 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
  if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,"文件夹视图",rest));}
  result
 }
+
+/// A late inventory fills one submenu without moving the rows already under the pointer.
+pub(super) fn place_deferred_extensions(
+    model: &mut Model, native_keys: &BTreeMap<u64, String>, pins: &super::pinned::Pinned, status: Item,
+) {
+    fn move_native(
+        items: &mut Vec<Item>, native_keys: &BTreeMap<u64, String>,
+        pins: &super::pinned::Pinned,
+        native: &mut Vec<Item>,
+    ) {
+        items.retain_mut(|item| {
+            if native_keys.contains_key(&item.id) && pins.registered_verb(item.id).is_none() {
+                native.push(item.clone());
+                return false;
+            }
+            if let Kind::Submenu(children) = &mut item.kind {
+                move_native(children, native_keys, pins, native);
+                return !children.is_empty();
+            }
+            true
+        });
+        let mut last_was_separator = true;
+        items.retain(|item| {
+            let separator = item.kind == Kind::Separator;
+            let keep = !separator || !last_was_separator;
+            last_was_separator = separator;
+            keep
+        });
+        if items.last().is_some_and(|item| item.kind == Kind::Separator) {
+            items.pop();
+        }
+    }
+    let mut native = Vec::new();
+    if let Some(quick) = &mut model.quick {
+        move_native(quick, native_keys, pins, &mut native);
+        if quick.is_empty() {
+            model.quick = None;
+        }
+    }
+    move_native(&mut model.items, native_keys, pins, &mut native);
+    if native.is_empty() {
+        native.push(status);
+    }
+    let end = model.items.len().saturating_sub(1);
+    let at = if end > 0 && model.items[end - 1].kind == Kind::Separator { end - 1 } else { end };
+    model.items.insert(at, Item::submenu(73203,
+        fm_settings::localization::tr("context.compact.windows_extensions"), native));
+}
+
 #[cfg(test)]
 fn apply(model: Model, preferences: &ContextMenuPreferences, batch: bool,
     native_keys: &BTreeMap<u64, String>, labels: Option<&fm_settings::Preferences>) -> Model {
@@ -107,6 +163,26 @@ fn apply(model: Model, preferences: &ContextMenuPreferences, batch: bool,
 }
 
 #[cfg(test)]mod tests{
+ #[test]
+ fn deferred_extension_inventory_keeps_the_root_identical() {
+    use super::*;
+    let local = Item::command(12, "Properties");
+    let windows = Item::command(13, "Full Windows menu");
+    let extension = Item::command(30, "Vendor").enabled(false).disabled_reason(Some("Unavailable".into()));
+    let pin = Item::command(8_080_000, "Pinned extension");
+    let keys = BTreeMap::from([(pin.id, "shell:Pinned extension".into()), (extension.id, "shell:Vendor".into())]);
+    let mut pending = Model::plain(vec![local.clone(), Item::separator(), windows.clone()]);
+    let pins = super::super::pinned::Pinned::default();
+    place_deferred_extensions(&mut pending, &BTreeMap::new(), &pins, super::super::pinned::loading_heading());
+    let mut ready = Model::plain(vec![
+        pin.clone(), Item::submenu(21, "Unpinned", vec![extension.clone()]), local, Item::separator(), windows,
+    ]);
+    place_deferred_extensions(&mut ready, &keys, &pins, Item::heading("Empty"));
+    let identities = |model: &Model| model.items.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(identities(&pending), identities(&ready));
+    let branch = ready.items.iter().find(|row| row.id == 73203).unwrap();
+    assert_eq!(branch.kind, Kind::Submenu(vec![pin, extension]));
+ }
  use super::*;use fm_settings::context_menu::Placement;
  fn id(k:&str)->u64{super::super::ID_BASE+MENU_COMMANDS.iter().position(|s|s.key==k).unwrap()as u64}
  #[test]fn custom_layout_preserves_authority_and_hides_without_exec(){let mut p=ContextMenuPreferences::default();p.layout=vec![Placement{key:"system-open".into(),level:MenuLevel::Tertiary},Placement{key:"system-copy-path".into(),level:MenuLevel::Hidden}];let blocked=Item::command(id("system-open"),"Open").enabled(false).disabled_reason(Some("Denied".into()));let m=apply(Model::plain(vec![blocked.clone(),Item::command(id("system-copy-path"),"Path"),Item::command(id("shell-more-options"),"Windows")]),&p,false,&Default::default(),None);let Kind::Submenu(second)=&m.items[0].kind else{panic!()};let Kind::Submenu(third)=&second[0].kind else{panic!()};assert_eq!(third,&vec![blocked]);assert_eq!(m.items.last().unwrap().id,id("shell-more-options"));assert!(m.quick.is_none());}

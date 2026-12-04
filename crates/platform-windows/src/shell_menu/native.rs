@@ -311,6 +311,24 @@ impl NativeMenu {
     pub fn hwnd(&self) -> HWND {
         self.window.0
     }
+    /// The projected inventory can wait for the user without holding filesystem leases.
+    pub(super) fn release_projection_leases(&mut self) {
+        if let Some(prepared) = &mut self.prepared {
+            prepared.leases.clear();
+        }
+    }
+    pub(super) fn resume_projection(&mut self) -> Result<(), String> {
+        let prepared = self.prepared.as_ref().ok_or("Shell selection is no longer prepared")?;
+        if prepared.leases.is_empty() {
+            validate_owner(&self.request)?;
+            let checked = prepare(&self.request)?;
+            if prepared.paths != checked.paths {
+                return Err("Shell paths changed since construction".into());
+            }
+            self.prepared = Some(checked);
+        }
+        Ok(())
+    }
     pub fn begin_projection(&self, snapshot:&Snapshot)->Result<(),String>{
         let p=super::projection::Projection::new(self.menu.0.0 as usize,&snapshot.items,&ProjectionDriver{window:self.window.0,closed:&self.closed})?;
         *self.projection.borrow_mut()=Some(p);Ok(())

@@ -85,6 +85,7 @@ pub struct MenuView {
     search_focus:Option<u64>,
     pub open: bool,
     entry: ui_style::PopupAnimation,
+    submenu_openings: ui_style::SubmenuOpenings,
     hover_probe: latency::Pending,
     text_widths: RefCell<MenuTextWidths>,
     pub(crate) animate_entry: bool,
@@ -198,6 +199,7 @@ impl MenuView {
             header_focus:None,search_focus:None,
             open: true,
             entry,
+            submenu_openings: Default::default(),
             hover_probe: Default::default(),
             text_widths: Default::default(),
             animate_entry: true,
@@ -333,6 +335,7 @@ impl MenuView {
         self.scrolls.clear();
         self.open = true;
         self.entry.begin();
+        self.submenu_openings.retain_depth(0);
         self.animate_entry = true;
         window.focus(&self.focus);
         cx.notify();
@@ -428,7 +431,7 @@ impl MenuView {
     // Briefly keep the open child while the pointer moves toward its opening.
     // This only handles moves across another row of the child's owning panel.
     fn defer_sibling_hover(&mut self, parent: &[usize], index: usize, id: u64, cx: &mut Context<Self>) -> bool {
-        if (parent.is_empty() && !self.stable_root_position) || !self.navigation.branch.starts_with(parent) {
+        if !self.navigation.branch.starts_with(parent) {
             return false;
         }
         let Some(&owner_index) = self.navigation.branch.get(parent.len()) else { return false; };
@@ -467,6 +470,17 @@ impl MenuView {
         true
     }
     pub fn escape(&mut self,cx:&mut Context<Self>) {self.key("escape",cx);}
+
+    pub(crate) fn escape_submenu(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.open || self.navigation.branch.is_empty() {
+            return false;
+        }
+        let composing = self.active_secondary_owner().and_then(|owner| self.secondary.get(&owner))
+            .is_some_and(|state| state.input.read(cx).buffer.marked.is_some());
+        if !composing { self.escape(cx); }
+        true
+    }
+
     fn key(&mut self, key: &str, cx: &mut Context<Self>) {
         self.deferred_hover = None;
         self.pointer_tracking=false;
@@ -483,6 +497,7 @@ impl MenuView {
             if let Some(id)=self.header_focus{self.activate_id(id,cx);return;}
         }
         self.header_focus=None;self.search_focus=None;
+        let previous_depth = self.navigation.branch.len();
         let horizontal = self
             .navigation
             .cursor
@@ -532,7 +547,7 @@ impl MenuView {
             }
         }
         self.keyboard_focus_pending = matches!(outcome, Outcome::Changed);
-        if key=="right"&&matches!(outcome,Outcome::Changed){
+        if self.navigation.branch.len() > previous_depth && matches!(outcome, Outcome::Changed) {
             self.search_focus=self.active_secondary_owner().filter(|owner|self.secondary.contains_key(owner));
         }
         self.accept(outcome, cx);
@@ -543,6 +558,7 @@ impl MenuView {
         if !self.open {
             return;
         }
+        self.navigation_active = true;
         if let Some(item)=self.panel_tools.values().find(|item|item.id==id) {
             if item.enabled{self.accept(Outcome::Invoke(id),cx);}return;
         }
@@ -1017,8 +1033,9 @@ impl MenuView {
                         }}
                         cx.stop_propagation();
                     }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
                         s.deferred_hover = None;
+                        s.navigation_active = event.is_keyboard();
                         let outcome = s.navigation.invoke_expected(&s.model, &click_path, index, click_id, s.open);
                         s.accept(outcome, cx);
                         cx.stop_propagation();
@@ -1199,7 +1216,12 @@ impl Render for MenuView {
         } else { root };
         self.panel_regions.clear();
         self.panel_regions.push(root);
-        let mut panels = vec![self.panel(Vec::new(), root, cx)];
+        let root_panel = self.panel(Vec::new(), root, cx);
+        let root_panel = if self.animate_entry {
+            ui_style::appear_menu(self.entry.id("chrome-menu-appear"),
+                div().absolute().inset_0().child(root_panel), &self.theme, root.y < f32::from(self.anchor.y))
+        } else { root_panel };
+        let mut panels = vec![root_panel];
         let mut parent = root;
         let mut path = Vec::new();
         for &index in &self.navigation.branch {
@@ -1262,17 +1284,20 @@ impl Render for MenuView {
                 place_submenu_inset(parent, y, desired, viewport, 8.)
             };
             self.panel_regions.push(rect);
-            panels.push(self.panel(path.clone(), rect, cx));
+            let panel = self.panel(path.clone(), rect, cx);
+            let entry = owner.and_then(|owner| self.submenu_openings.entry(
+                path.len() - 1, owner, self.animate_entry && !self.navigation_active));
+            panels.push(match entry {
+                Some(entry) => ui_style::appear_submenu(entry.id("chrome-submenu-appear"), panel, &self.theme),
+                None => panel,
+            });
             parent = rect;
         }
-        self.stable_children.truncate(self.panel_regions.len().saturating_sub(1));
-        // Animate menu paint only. Dismiss hit testing and keyboard handling
-        // below stay active from the first frame, including at zero opacity.
-        // GPUI multiplies primitive alpha; this introduces no window bitmap copy.
+        let visible_depth = self.panel_regions.len().saturating_sub(1);
+        self.stable_children.truncate(visible_depth);
+        self.submenu_openings.retain_depth(visible_depth);
+        // Place the sibling panels independently so a submenu fade never moves its hit targets.
         let panels = div().absolute().inset_0().children(panels);
-        let panels = if self.animate_entry {
-            ui_style::appear_menu(self.entry.id("chrome-menu-appear"), panels, &self.theme, root.y < f32::from(self.anchor.y))
-        } else { panels.into_any_element() };
         let pointer_owner = cx.weak_entity();
         div()
             .id("approved-menu-overlay")

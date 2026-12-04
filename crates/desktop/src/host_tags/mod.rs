@@ -48,7 +48,6 @@ struct BatchEdit {
     selected: BTreeSet<i64>,
     type_change: Option<Option<i64>>,
     color: Option<u32>,
-    confirm_delete: bool,
 }
 pub struct State {
     controller: Option<workflow::Controller>,
@@ -78,7 +77,6 @@ pub struct State {
     collapsed_types: BTreeSet<Option<i64>>,
     preview_order: Option<Vec<i64>>,
     drag_marker: Option<(Scope, bool)>,
-    delete_confirm: bool,
     color: u32,
     error: String,
     notice: String,
@@ -101,7 +99,7 @@ impl Default for State {
             cursor: None, search_pending: false, search_needed: false, append: false,
             input: None, editing: None, show_definition: false, definition_type: None, type_editor: None,
             batch: None, marquee: None, collapsed_types: BTreeSet::new(),
-            preview_order: None, drag_marker: None, delete_confirm: false, color: 0x50ae91,
+            preview_order: None, drag_marker: None, color: 0x50ae91,
             error: String::new(), notice: String::new(), mutation: None, assign_created_tag: None,
             last_probe: Instant::now(), seen_locations: 0, locations: Vec::new(), observed: 0, receipt_retry: false,
             page_session: None, page_directory: None, epoch: 0, focus_pending: false }
@@ -178,13 +176,13 @@ impl Browser {
         self.close_tag_page(cx);
         self.close_file_context(cx);
         self.close_chrome_menu();
-        self.collection.open = false;
+        self.collection.set_open(false, false);
         self.accessibility_epoch += 1;
         self.tags.result_nodes.clear();
         self.tags.mode = mode; self.tags.epoch = next();
         self.tags.page_session = Some(self.tabs[self.active].session.id);
         self.tags.page_directory = Some(self.tabs[self.active].session.directory.clone());
-        self.tags.editing = None; self.tags.delete_confirm = false;
+        self.tags.editing = None;
         self.tags.definition_type = None;
         self.tags.show_definition = mode == Mode::Selection;
         self.tags.error.clear(); self.tags.notice.clear();
@@ -291,8 +289,16 @@ impl Browser {
         }
     }
     fn tag_failure(&mut self, error: String, cx: &mut Context<Self>) {
+        use fm_settings::localization::tr;
+        let restoring = self.tags.mutation == Some("restore-deletion");
         self.tags.notice.clear();
-        self.tags.error = if error.contains("UNIQUE constraint failed: tag.name_key") {
+        self.tags.error = if error == "A tag with the same name already exists" {
+            tr("history.workspace.tag_name_taken").into()
+        } else if error == "Restoring these tags would exceed the tag limits" {
+            tr("history.workspace.tag_limit").into()
+        } else if error == "Tag deletion is no longer undoable" {
+            tr("history.workspace.tag_unavailable").into()
+        } else if error.contains("UNIQUE constraint failed: tag.name_key") {
             "已有同名标签。刷新后可直接选择它。".into()
         } else if error.contains("UNIQUE constraint failed: tag_type.name_key") {
             "已有同名类型。".into()
@@ -301,6 +307,7 @@ impl Browser {
         };
         self.tags.mutation = None; self.tags.assign_created_tag = None; self.tags.search_pending = false;
         self.tags.preview_order = None;
+        if restoring { self.operation_error(self.tags.error.clone(), cx); }
         record(serde_json::json!({"event":"tag_error","message":self.tags.error}));
         cx.notify();
     }
@@ -428,7 +435,6 @@ impl Browser {
                         if let Some(catalog) = &self.tags.catalog {
                             if let Some(batch) = self.tags.batch.as_mut() {
                                 batch.selected.retain(|id| catalog.tags.iter().any(|tag| tag.id == *id));
-                                batch.confirm_delete = false;
                             }
                             if self.tags.editing.is_some_and(|id| !catalog.contains_scope(Scope::Tag(id))) {
                                 self.tags.editing = None;
@@ -569,7 +575,7 @@ impl Browser {
             id: self.tags.editing, name, color, type_id: self.tags.definition_type,
         };
         match self.tags.controller.as_mut().unwrap().edit_catalog(command) {
-            Ok(()) => { self.tags.mutation = Some("definition"); self.tags.assign_created_tag = created; self.tags.notice = "正在保存…".into(); self.tags.delete_confirm = false; }
+            Ok(()) => { self.tags.mutation = Some("definition"); self.tags.assign_created_tag = created; self.tags.notice = "正在保存…".into(); }
             Err(error) => self.tag_failure(error, cx),
         }
         cx.notify();
@@ -580,7 +586,7 @@ impl Browser {
         self.tags.type_editor = None;
         self.tags.show_definition = true;
         self.tags.definition_type = self.tags.catalog.as_ref().and_then(|c| c.tag_type(id));
-        self.tags.editing = Some(id); self.tags.color = tag.color; self.tags.delete_confirm = false;
+        self.tags.editing = Some(id); self.tags.color = tag.color;
         self.replace_tag_input(definition_buffer(tag.name), cx);
         cx.notify();
     }
@@ -601,20 +607,30 @@ impl Browser {
         self.tags.batch = None;
         self.tags.definition_type = id;
         self.tags.show_definition = true;
-        self.tags.editing = None; self.tags.delete_confirm = false;
+        self.tags.editing = None;
         self.replace_tag_input(TextBuffer::default(), cx);
         cx.notify();
     }
     fn delete_tag_definition(&mut self, cx: &mut Context<Self>) {
         if !self.tags.ready() { return; }
         let Some(id) = self.tags.editing else { return; };
-        if !self.tags.delete_confirm { self.tags.delete_confirm = true; cx.notify(); return; }
         self.delete_catalog_tags(vec![id], self.tags.catalog.as_ref().unwrap().revision, cx);
-        self.tags.delete_confirm = false;
     }
-    pub(crate) fn tag_removal_target(&self, id: i64) -> Option<(u64, String)> {
+    pub(crate) fn tag_removal_revision(&self, id: i64) -> Option<u64> {
         let catalog = self.tags.catalog.as_ref().filter(|_| self.tags.ready())?;
-        Some((catalog.revision, catalog.tags.iter().find(|tag| tag.id == id)?.name.clone()))
+        catalog.contains_scope(Scope::Tag(id)).then_some(catalog.revision)
+    }
+    pub(crate) fn tag_deletions(&self) -> &[metadata::TagDeletion] {
+        self.tags.catalog.as_ref().map_or(&[], |catalog| &catalog.deletions)
+    }
+    pub(crate) fn tag_history_idle(&self) -> bool { self.tags.ready() }
+    pub(crate) fn tag_deletion_pending(&self) -> bool {
+        matches!(self.tags.mutation, Some("delete" | "restore-deletion"))
+    }
+    pub(crate) fn undo_tag_deletion(&mut self, event: i64, cx: &mut Context<Self>) {
+        if self.tag_deletions().iter().any(|row| row.id == event && !row.restored) {
+            self.queue_tag_catalog_edit(commands::Command::RestoreDeletedTags { event }, "restore-deletion", cx);
+        }
     }
     pub(crate) fn delete_catalog_tags(&mut self, ids: Vec<i64>, revision: u64, cx: &mut Context<Self>) {
         if self.tags.catalog.as_ref().is_none_or(|c| c.revision != revision) {
@@ -678,7 +694,6 @@ impl Browser {
     fn close_catalog_form(&mut self, cx: &mut Context<Self>) {
         self.tags.type_editor = None;
         self.tags.show_definition = false;
-        self.tags.delete_confirm = false;
         self.tags.editing = None;
         self.tags.focus_pending = false;
         if let Some(field) = self.tags.input.take() { field.update(cx, |input, cx| input.retire(cx)); }

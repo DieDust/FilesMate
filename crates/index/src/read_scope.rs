@@ -331,6 +331,13 @@ DirectoryCommand::FolderSizeValidatePending{root,target,..}=>{self.contains(&roo
             },
             DirectoryCommand::Rebind{previous,bound,..}=>{self.contains(&previous.path)?;lease.append(self.authorize(&bound.path)?);},
             DirectoryCommand::RestoreSelectionMemory{..}=>return Err("Navigation selection belongs to a live directory, not search".into()),
+            DirectoryCommand::FocusFile { focus, .. } => {
+                self.contains(&focus.file.path)?;
+                if let Some(viewport) = &focus.viewport {
+                    self.contains(&viewport.root.path)?;
+                    if let Some(anchor) = &viewport.anchor { self.contains(&anchor.path)?; }
+                }
+            }
             DirectoryCommand::RestoreMemory{memory,..}=>{
                 if memory.query_scope==Some(2){return Err("Private memory cannot restore Global scope".into());}
                 lease.append(self.authorize(&memory.root.path)?);

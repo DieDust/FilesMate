@@ -2,7 +2,7 @@
 //! A provisional member is retried once, only after the final scan projection.
 #[path="tree_restore_gate.rs"]
 mod tree_restore_gate;
-use crate::navigation_intent::NewTabDestination;
+use crate::{TabKind, navigation_intent::NewTabDestination};
 use fm_contracts::*;
 use std::sync::mpsc::{Receiver,TryRecvError};
 use std::time::{Duration,Instant};
@@ -144,8 +144,7 @@ impl crate::Browser {
         if self.interaction_key(index)!=Some(key){return;}
         let Some(row)=self.row(index).filter(|r|r.available&&r.entry.is_dir&&!r.entry.is_link).cloned()else{return;};
         let Some(owner)=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))else{return;};
-        let destination = crate::workspace_host::clicked_folder_tab_target(self, cx)
-            .map_or(NewTabDestination::TopLevel, NewTabDestination::Pane);
+        let destination = self.clicked_new_tab_destination(cx);
         let tab=&mut self.tabs[self.active];
         if let Some(pending)=&mut tab.click_intent {
             if pending.arm_open(key,&row.entry.file,tab.source_intent.clone(),tab.task.clone(),Instant::now()){
@@ -155,6 +154,42 @@ impl crate::Browser {
                 }
             }
         }else{self.operation_error("Directory selection could not be confirmed; no new tab was created".into(),cx);}
+    }
+    pub(crate) fn clicked_new_tab_destination(&self, cx: &gpui::App) -> NewTabDestination {
+        crate::workspace_host::clicked_folder_tab_target(self, cx)
+            .map_or(NewTabDestination::TopLevel, NewTabDestination::Pane)
+    }
+
+    pub(crate) fn open_middle_clicked_folder(
+        &mut self, index: usize, key: fm_contracts::item_interaction::ItemKey,
+        event: &gpui::MouseDownEvent, cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        if !self.is_primary || event.modifiers.modified() || cx.has_active_drag()
+            || self.operation_decision_open(cx) || self.file_context_requested()
+            || self.view_menu.open || self.approved_chrome.has_popup()
+            || self.interaction_key(index) != Some(key)
+        {
+            return false;
+        }
+        let tab = &self.tabs[self.active];
+        if !matches!(tab.kind, TabKind::Directory | TabKind::Search) {
+            return false;
+        }
+        let Some(row) = self.row(index).filter(|r| r.available && r.entry.is_dir && !r.entry.is_link) else {
+            return false;
+        };
+        let (id, file) = (row.id, row.entry.file.clone());
+        let ordinary_directory = tab.kind == TabKind::Directory
+            && tab.options.query.is_none() && tab.options.search.is_none()
+            && file.id.volume != 0 && file.id.object != 0;
+        self.item_interaction.cancel_context();
+        if ordinary_directory {
+            self.select_model(index, gpui::Modifiers::default(), cx);
+            self.queue_clicked_new_tab(index, key, cx);
+        } else {
+            self.capture_clicked_new_tab(id, file, self.clicked_new_tab_destination(cx), cx);
+        }
+        true
     }
     fn capture_clicked_new_tab(&mut self,row:RowId,file:LocatedFile,destination:NewTabDestination,cx:&mut gpui::Context<Self>){
         let Some(owner)=self.session_window.map(|w|(cx.entity_id().as_u64(),w.window_id().as_u64()))else{return;};
@@ -288,6 +323,7 @@ impl crate::Browser {
             }
             let Some(view)=&tab.view else {tab.sibling_restore=Some((ticket,selected));continue;};
             if view.ticket!=ticket {tab.sibling_restore=Some((ticket,selected));continue;}
+            if view.primary.as_ref().is_some_and(|(_, entry)| entry.file == selected) { continue; }
             if matches!(view.state,LoadState::Loading) {tab.sibling_restore=Some((ticket,selected));continue;}
             if !matches!(view.state,LoadState::Complete|LoadState::Empty|LoadState::Partial(_)){continue;}
             let Some(root)=view.root_file.as_ref().filter(|root|selected.path.parent()==Some(root.path.as_path()))else{continue;};

@@ -4,6 +4,54 @@ use std::fs;
 fn receive(rx:&Receiver<DirectoryUpdate>,mut predicate:impl FnMut(&DirectoryUpdate)->bool)->DirectoryUpdate{
  let end=Instant::now()+Duration::from_secs(15);loop{let e=rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("actor deadline");if predicate(&e){return e;}}
 }
+
+#[test]
+fn file_focus_is_in_the_first_open_view_and_tracks_a_create_outside_the_previous_page() {
+    let base = std::env::temp_dir().join(format!("fm-file-focus-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let path = base.join("root");
+    fs::create_dir_all(&path).unwrap();
+    let count = DIRECTORY_PAGE * 3;
+    for index in 0..count {
+        fs::create_dir(path.join(format!("folder-{index:04}"))).unwrap();
+    }
+    let root = fm_platform_windows::locate(&path).unwrap();
+    let child = fm_platform_windows::locate(&path.join(format!("folder-{:04}", count - 2))).unwrap();
+    let client = Client::start(base.join("cache")).unwrap();
+    let (reply, rx) = mpsc::sync_channel(RESPONSE_QUEUE);
+    let first = Ticket { session: 41, lane: Lane::Directory, generation: 1 };
+    assert!(client.open_configured(first, path.clone(), Some(root.id), Cancel::default(),
+        reply.clone(), 0, ViewOptions::default()).unwrap());
+    receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.ticket == first && view.state == LoadState::Complete && view.rows == count));
+
+    let next = Ticket { generation: 2, ..first };
+    let focus = FileFocus::new(child.clone(), Cancel::default(), Some(FocusViewport {
+        root: root.clone(), anchor: Some(child.clone()), top: count - 2,
+    }));
+    assert!(client.open_focused(next, path.clone(), Some(root.id), Cancel::default(), reply,
+        0, ViewOptions::default(), Some(focus)).unwrap());
+    let DirectoryUpdate::View(view) = receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.ticket == next && !view.cached_rows.is_empty())) else { unreachable!() };
+    assert_eq!(view.selected, 1);
+    assert_eq!(view.primary.as_ref().map(|(_, entry)| &entry.file), Some(&child));
+    assert_eq!(view.primary_index, Some(view.anchor_index));
+
+    let newly_created = path.join("aaa-new-folder");
+    fs::create_dir(&newly_created).unwrap();
+    let created = fm_platform_windows::locate(&newly_created).unwrap();
+    client.send(Command::FocusFile {
+        ticket: next,
+        focus: FileFocus::new(created.clone(), Cancel::default(), None),
+    }).unwrap();
+    let DirectoryUpdate::View(view) = receive(&rx, |event| matches!(event, DirectoryUpdate::View(view)
+        if view.primary.as_ref().is_some_and(|(_, entry)| entry.file == created))) else { unreachable!() };
+    assert_eq!(view.selected, 1);
+    let index = view.primary_index.unwrap();
+    assert!(view.cached_rows.iter().any(|(source, row)|
+        *source == index && row.selected && row.entry.file == created));
+    client.send(Command::Close(next.session)).unwrap();
+}
 #[test]
 fn identity_click_survives_tree_growth_but_old_index_selection_remains_rejected(){
  let base=std::env::temp_dir().join(format!("fm-stable-click-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

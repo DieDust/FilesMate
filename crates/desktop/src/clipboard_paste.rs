@@ -7,14 +7,15 @@ use std::{io::Cursor, path::Path, time::{Duration, Instant}};
 pub(super) struct Completion {
     pub operation: u64,
     pub complete: bool,
-    destination: Option<LocatedFile>,
+    pub(super) destination: Option<LocatedFile>,
 }
 
 impl Completion {
     pub(super) fn from_report(report: &FileReport) -> Self {
         let complete = !report.items.is_empty() && report.items.iter().all(|item| matches!(item.state, ItemState::Complete));
         let destination = match (&report.command, report.items.as_slice()) {
-            (FileCommand::Create { directory: false, .. }, [item]) if complete => item.destination.clone(),
+            (FileCommand::Create { .. } | FileCommand::CreateFromTemplate { .. } | FileCommand::Rename { .. }, [item])
+                if complete => item.destination.clone(),
             _ => None,
         };
         Self { operation: report.operation, complete, destination }

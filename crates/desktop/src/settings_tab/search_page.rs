@@ -266,7 +266,9 @@ impl Browser {
             div().w_full().min_w_0().flex_none().flex().justify_end().child(reset),
         );
         let rank = self.render_search_ranking(inner, cx);
-        let ranking = self.settings_card("search-result-order", fm_settings::localization::tr("搜索结果排序"), width, rank, cx);
+        let order_card = super::settings_search::SEARCH_RESULT_ORDER;
+        let ranking = self.settings_search_reveal(order_card,
+            self.settings_card(order_card, fm_settings::localization::tr("搜索结果排序"), width, rank, cx), cx);
         let locations_title = fm_settings::localization::tr(if disk_index { "磁盘索引" } else { "索引位置" });
         self.settings_sections(cx)
             .gap(px(d.card_gap * 1.5))

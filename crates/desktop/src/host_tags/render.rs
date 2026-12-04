@@ -90,7 +90,7 @@ impl Browser {
                 .child(div().text_color(rgb(t.muted)).child(tr("颜色")))
                 .child(self.render_tag_colors(frame,cx)))
             .when(self.tags.editing.is_some(), |card| card.child(div().flex().items_center()
-                .child(self.view_available_control(70205, if self.tags.delete_confirm { tr("确认删除标签及其关联") } else { tr("删除标签") },
+                .child(self.view_available_control(70205, tr("删除标签"),
                     ready, |host, cx| host.delete_tag_definition(cx), cx))))
             .into_any_element()
     }

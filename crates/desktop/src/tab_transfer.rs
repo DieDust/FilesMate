@@ -35,7 +35,7 @@ impl Browser {
             .iter()
             .position(|i| self.tabs[*i].session.id == active)
             .unwrap_or(0);
-        nav.closed = self.closed_tabs.iter().filter(|c| c.saved.options.index_directory.is_none()).map(|c| c.saved.clone()).collect();
+        nav.closed = self.closed_tabs.iter().filter_map(|c| c.saved.as_ref()).filter(|saved| saved.options.index_directory.is_none()).cloned().collect();
         nav.initialized = true;
         nav
     }

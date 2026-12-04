@@ -756,7 +756,7 @@ impl Browser {
                         continue;
                     }
                     match result {
-                        Ok(memory) => {
+                        Ok(mut memory) => {
                             let t = &self.tabs[i];
                             if t.root_file.as_ref().is_none_or(|f| {
                                 f.id != memory.root.id
@@ -784,6 +784,12 @@ impl Browser {
                                     self.memory_failed(i,error);
                                 }
                                 continue;
+                            }
+                            // Returning to a child supersedes the saved selection while
+                            // retaining that folder's expansion and viewport.
+                            if let Some((_, selected)) = t.sibling_restore.as_ref().filter(|(owner, _)| *owner == ticket) {
+                                memory.selected = vec![selected.clone()];
+                                memory.primary = Some(selected.clone());
                             }
                             let ratio = memory.fractional_ratio;
                             let projection=Projection::new(ticket,t.query_generation);

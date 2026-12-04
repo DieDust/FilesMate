@@ -57,7 +57,7 @@ impl Browser {
             busy: hub.busy,
             mutation_blocked: hub.operation_ids_exhausted
                 || hub.history.as_ref().is_some_and(|h| h.outcome_unknown),
-            can_undo: hub.history.as_ref().and_then(|h| operation_history::undo_target(h,hub.busy)).is_some(),
+            can_undo: self.recent_undo_action(cx).is_some(),
             can_redo: hub.history.as_ref().and_then(|h| operation_history::redo_target(h,hub.busy)).is_some(),
             can_back: !tab.back.is_empty(),
             can_forward: !tab.forward.is_empty(),
@@ -66,6 +66,7 @@ impl Browser {
         };
         let mut state = ui_catalog::host_state(id, capabilities);
         state.checked = match id {
+            ui_catalog::CommandId::Settings => tab.kind == TabKind::Settings,
             ui_catalog::CommandId::AdvancedSearch => self.advanced_search,
             ui_catalog::CommandId::PreviewPane => self.preview_sidebar,
             ui_catalog::CommandId::ViewMenu => self.view_menu.open,

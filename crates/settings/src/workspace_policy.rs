@@ -10,6 +10,7 @@ use std::{
 
 pub const RECENT_CLOSED_MAX: usize = 16;
 pub const RECENT_CLOSED_BYTES: usize = 1024 * 1024;
+pub const TAB_TITLE_MAX: u8 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "path", rename_all = "snake_case")]
@@ -59,6 +60,11 @@ pub struct WorkspacePreferences {
     pub startup: Option<StartupTarget>,
     pub navigation: NavigationPolicy,
     pub advanced_tabs: bool,
+    pub wheel_switches_tabs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_title_limit: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane_tab_title_limit: Option<u8>,
     pub home: home::HomePreferences,
 }
 #[derive(Clone, Debug)]
@@ -68,12 +74,19 @@ pub enum WorkspaceCommand {
     SetAfterClose(AfterClose),
     SetRecentClosedLimit(usize),
     SetAdvancedTabs(bool),
+    SetWheelSwitchesTabs(bool),
+    SetTabTitleLimit(Option<u8>),
+    SetPaneTabTitleLimit(Option<u8>),
     SetHomeComponent(home::Component, bool),
     Reset,
 }
 impl WorkspacePreferences {
     pub fn validate(&self) -> Result<(), String> {
         self.home.validate()?;
+        if [self.tab_title_limit, self.pane_tab_title_limit].into_iter().flatten()
+            .any(|limit| !(1..=TAB_TITLE_MAX).contains(&limit)) {
+            return Err(crate::localization::tr("workspace.pane_title.limit_hint").into());
+        }
         if self.navigation.recent_closed_limit > RECENT_CLOSED_MAX {
             return Err(format!(
                 "recent_closed_limit must be between 0 and {RECENT_CLOSED_MAX}"
@@ -95,6 +108,9 @@ impl WorkspacePreferences {
                 next.navigation.recent_closed_limit = value
             }
             WorkspaceCommand::SetAdvancedTabs(enabled) => next.advanced_tabs = enabled,
+            WorkspaceCommand::SetWheelSwitchesTabs(enabled) => next.wheel_switches_tabs = enabled,
+            WorkspaceCommand::SetTabTitleLimit(limit) => next.tab_title_limit = limit,
+            WorkspaceCommand::SetPaneTabTitleLimit(limit) => next.pane_tab_title_limit = limit,
             WorkspaceCommand::SetHomeComponent(component, visible) => next.home.set_visible(component, visible),
             WorkspaceCommand::Reset => {
                 let mut home = next.home.clone();

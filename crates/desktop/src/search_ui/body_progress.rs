@@ -1,5 +1,5 @@
 use crate::body_content::{Hit, indexed};
-use fm_contracts::Cancel;
+use fm_contracts::{Cancel, SearchRanking};
 use gpui::BackgroundExecutor;
 use std::time::Instant;
 
@@ -24,11 +24,11 @@ pub(crate) fn start(query: indexed::Query, cancel: Cancel, executor: &Background
     receiver
 }
 
-pub(crate) fn start_names(query: indexed::Query, cancel: Cancel, executor: &BackgroundExecutor)
+pub(crate) fn start_names(query: indexed::Query, ranking: SearchRanking, cancel: Cancel, executor: &BackgroundExecutor)
     -> async_channel::Receiver<Vec<Hit>> {
     let (sender, receiver) = async_channel::bounded(2);
     executor.spawn(async move {
-        let Ok(rows) = indexed::names(&query, &cancel) else { return; };
+        let Ok(rows) = indexed::names(&query, ranking, &cancel) else { return; };
         let mut rows = rows.into_iter();
         while !cancel.is_cancelled() {
             let batch: Vec<_> = rows.by_ref().take(128).collect();

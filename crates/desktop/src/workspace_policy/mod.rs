@@ -19,7 +19,7 @@ pub(crate) struct State {
     pub(crate) inline_rename: Option<InlineRename>,
     pub(crate) inline_create: Option<(u64,PathBuf)>,
     pub(crate) inline_create_ready: bool,
-    pub(crate) pending_created: Option<(u64,PathBuf,u64)>,
+    pub(crate) pending_operation_focus: Option<crate::directory_focus::OperationFocus>,
     pub(crate) pasted: Option<crate::clipboard_paste::Pending>,
     pub(crate) focus_inline_rename: bool,
     pub(crate) inline_name_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -37,7 +37,7 @@ impl State {
         self.inline_rename = None;
         self.inline_create = None;
         self.inline_create_ready = false;
-        self.pending_created = None;
+        self.pending_operation_focus = None;
         self.pasted = None;
         self.focus_inline_rename = false;
         self.inline_name_bounds.set(None);
@@ -384,24 +384,6 @@ impl Browser {
         count.saturating_add(usize::from(self.inline_create_visible()))
     }
     pub(crate) fn sync_inline_rename(&mut self, cx: &mut Context<Self>) {
-        if let Some((session,path,operation))=self.workspace_policy.pending_created.clone() {
-            let tab=&mut self.tabs[self.active];
-            let completed=self.operations.read(cx).operation_completions.iter()
-                .find(|receipt| receipt.operation == operation).map(|receipt| receipt.complete);
-            if tab.session.id!=session || path.parent()!=Some(tab.session.directory.as_path()) || completed==Some(false) {
-                self.workspace_policy.pending_created=None;
-            } else if completed==Some(true) {
-                if let (Some(view),Some(row))=(tab.view.as_ref(),tab.cache.values().find(|r|r.entry.file.path==path)) {
-                    if self.directories.client.send(DirectoryCommand::Select{ticket:view.ticket,revision:view.revision,
-                        selection:SelectionCommand::One{row:row.id,toggle:false},primary:Some(row.id)}).is_ok() {
-                        tab.selection_fresh.clear();
-                        self.workspace_policy.pending_created=None;
-                        record(serde_json::json!({"event":"inline_create_selected","operation":operation,"path":path,"row":row.id}));
-            tab.note_memory_selection_queued();
-                    }
-                }
-            }
-        }
         // Wait for authoritative Clear feedback; never repaint old selections away locally.
         if self.workspace_policy.inline_create.is_some() && !self.workspace_policy.inline_create_ready {
             let tab=&self.tabs[self.active];

@@ -394,7 +394,7 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
         .when(enabled, |d| {
             d.cursor_pointer().hover(|d| {
                 d.bg(if primary {rgb(t.accent).into()} else {ui_style::role_surface(
-                    t, ui_style::SurfaceRole::ControlHover,
+                    t, if selected { ui_style::SurfaceRole::FileSelectedHover } else { ui_style::SurfaceRole::ControlHover },
                 )})
             })
         })

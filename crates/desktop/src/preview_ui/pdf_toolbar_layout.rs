@@ -39,7 +39,7 @@ pub(crate) fn plan(width: f32, inset: f32, theme_gap: f32, action: f32, text: Te
     let gap = (theme_gap * 0.5).clamp(3., 8.);
     let reading = SHORT_ACTION + gap + tool_group_width(&[mode_width; 2]);
     let pages = tool_group_width(&[action, page_number_width, page_total_width, action]);
-    let trailing_tools = SHORT_ACTION + action + gap * 2.;
+    let trailing_tools = SHORT_ACTION + action * 2. + gap * 3.;
     let wide = tool_group_width(&[action, percent_width, action]) + trailing_tools;
     let compact = tool_group_width(&[percent_width]) + trailing_tools;
     // The outer preview frame contributes two 1-DIP borders.

@@ -216,7 +216,7 @@ pub(super) fn filtered(entry: &HistoryEntry, visible: impl Fn(usize) -> bool) ->
                     format!("{source} → {target}")
                 }
             } else {
-                view.source.folder().unwrap_or_else(|| destination.clone())
+                view.destination.folder().or_else(|| view.source.folder()).unwrap_or_else(|| destination.clone())
             }
         }
         (_, Some(view)) => view.destination.folder().map_or_else(

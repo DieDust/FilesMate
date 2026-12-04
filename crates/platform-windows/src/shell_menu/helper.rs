@@ -97,6 +97,9 @@ fn serve(
         menu.begin_projection(&snapshot)?;
         snapshot
     };
+    if request.mode == Mode::Interactive {
+        menu.release_projection_leases();
+    }
     emit(&Event::Ready(snapshot.clone()))?;
     let mut chosen = None;
     loop {
@@ -110,6 +113,7 @@ fn serve(
             match command {
                 Command::Expand {node,..} => {
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Projected expansion is not admitted".into());}
+                    menu.resume_projection()?;
                     match menu.expand_projected(node){
                         Ok(branch)=>emit(&Event::Expanded{token,node,items:branch.items,truncated:branch.truncated})?,
                         Err(message)=>emit(&Event::ExpansionFailed{token,node,message:message.chars().take(2048).collect()})?,
@@ -117,6 +121,7 @@ fn serve(
                 }
                 Command::ChooseNode {node,..} => {
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Projected choice is not admitted".into());}
+                    menu.resume_projection()?;
                     let offset=menu.choose_projected(node)?;chosen=Some(offset);emit(&Event::Selected{token,offset})?;
                 }
                 Command::Show { x, y, .. } => {
@@ -126,6 +131,7 @@ fn serve(
                     if chosen.is_some() {
                         return Err("This menu already has a pending selection".into());
                     }
+                    menu.resume_projection()?;
                     match menu.popup(x, y)? {
                         Some(offset) => {
                             chosen = Some(offset);
@@ -139,6 +145,7 @@ fn serve(
                 }
                 Command::Choose {index,x,y,..} => {
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Native entry choice is not admitted".into())}
+                    menu.resume_projection()?;
                     let expected=snapshot.items.get(index as usize).ok_or("Unknown snapshot entry")?;
                     match menu.choose(index,expected,x,y)? {
                         Some(offset)=>{chosen=Some(offset);emit(&Event::Selected{token,offset})?;}

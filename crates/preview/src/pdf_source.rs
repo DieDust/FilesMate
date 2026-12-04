@@ -33,6 +33,15 @@ impl<R:Read+Seek> Source<R> {
         let end=position.checked_add(output.len()as u64).filter(|end|*end<=self.length)
             .ok_or_else(||io::Error::new(io::ErrorKind::UnexpectedEof,"PDF source read outside file"))?;
         self.stats.requests=self.stats.requests.saturating_add(1);
+        if output.len() >= CACHE_BYTES {
+            // Bulk image or object streams already have a PDFium-owned destination.
+            // Read into it directly and keep the small, frequently revisited ranges hot.
+            self.input.seek(SeekFrom::Start(position))?;
+            for chunk in output.chunks_mut(BLOCK_BYTES) {
+                self.fill(chunk)?;
+            }
+            return Ok(());
+        }
         let mut offset=position;let mut destination=0;
         while offset<end {
             self.check()?;
@@ -47,16 +56,7 @@ impl<R:Read+Seek> Source<R> {
                 }
                 let length=(self.length-start).min(BLOCK_BYTES as u64)as usize;
                 let mut bytes=vec![0;length];self.input.seek(SeekFrom::Start(start))?;
-                let mut done=0;
-                while done<length {
-                    self.check()?;
-                    match self.input.read(&mut bytes[done..]) {
-                        Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"PDF source short read")),
-                        Ok(n)=>{done+=n;self.stats.disk_bytes=self.stats.disk_bytes.saturating_add(n as u64);},
-                        Err(e)if e.kind()==io::ErrorKind::Interrupted=>continue,
-                        Err(e)=>return Err(e),
-                    }
-                }
+                self.fill(&mut bytes)?;
                 self.stats.cached_bytes+=length;
                 self.stats.peak_cached_bytes=self.stats.peak_cached_bytes.max(self.stats.cached_bytes);
                 debug_assert!(self.stats.peak_cached_bytes<=CACHE_BYTES);
@@ -68,6 +68,23 @@ impl<R:Read+Seek> Source<R> {
         }
         Ok(())
     }
+
+    fn fill(&mut self, output: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        while done < output.len() {
+            self.check()?;
+            match self.input.read(&mut output[done..]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PDF source short read")),
+                Ok(n) => {
+                    done += n;
+                    self.stats.disk_bytes = self.stats.disk_bytes.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]mod tests {
  use super::*;use std::{io::Cursor,cell::Cell,rc::Rc,time::Duration};
@@ -76,6 +93,18 @@ impl<R:Read+Seek> Source<R> {
  #[test]fn eof_boundary_and_empty_slice(){let mut s=source(vec![1,2,3]);s.read_at(3,&mut[]).unwrap();assert!(s.read_at(3,&mut[0]).is_err());assert!(s.read_at(u64::MAX,&mut[0;2]).is_err());}
  #[test]fn repeated_ranges_hit_cache_without_disk_read(){let mut s=source(vec![7;BLOCK_BYTES*2]);let mut out=[0;32];s.read_at(9,&mut out).unwrap();let disk=s.stats().disk_bytes;s.read_at(27,&mut out).unwrap();assert_eq!(s.stats().disk_bytes,disk);assert_eq!(s.stats().cache_hits,1);}
  #[test]fn whole_large_request_keeps_only_one_megabyte(){let bytes=vec![3;BLOCK_BYTES*41+9];let mut out=vec![0;bytes.len()];let mut s=source(bytes.clone());s.read_at(0,&mut out).unwrap();assert_eq!(out,bytes);assert!(s.stats().peak_cached_bytes<=CACHE_BYTES);assert!(s.stats().cached_bytes<=CACHE_BYTES);assert_eq!(s.stats().disk_bytes,out.len()as u64);}
+ #[test]
+ fn sequential_stream_does_not_evict_document_metadata() {
+     let mut source = source(vec![7; CACHE_BYTES * 2]);
+     source.read_at(0, &mut [0; 20]).unwrap();
+     let mut image = vec![0; CACHE_BYTES];
+     source.read_at(BLOCK_BYTES as u64, &mut image).unwrap();
+     assert!(image.iter().all(|&byte| byte == 7));
+     assert_eq!(source.stats().cached_bytes, BLOCK_BYTES);
+     let bytes = source.stats().disk_bytes;
+     source.read_at(8, &mut [0; 20]).unwrap();
+     assert_eq!(source.stats().disk_bytes, bytes);
+ }
  #[test]fn lru_retires_oldest_not_recent(){let mut s=source(vec![4;BLOCK_BYTES*18]);for n in 0..16{s.read_at((n*BLOCK_BYTES)as u64,&mut[0]).unwrap();}s.read_at(0,&mut[0]).unwrap();s.read_at((16*BLOCK_BYTES)as u64,&mut[0]).unwrap();assert!(s.cache.iter().any(|b|b.start==0));assert!(!s.cache.iter().any(|b|b.start==BLOCK_BYTES as u64));}
  #[test]fn real_short_read_is_not_zero_filled_success(){let mut s=Source::new(Cursor::new(vec![9;5]),100,None).unwrap();assert_eq!(s.read_at(0,&mut[0;8]).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);assert_eq!(s.stats().cached_bytes,0);}
  struct Partial(Cursor<Vec<u8>>);impl Read for Partial{fn read(&mut self,b:&mut[u8])->io::Result<usize>{let n=b.len().min(3);self.0.read(&mut b[..n])}}impl Seek for Partial{fn seek(&mut self,p:SeekFrom)->io::Result<u64>{self.0.seek(p)}}

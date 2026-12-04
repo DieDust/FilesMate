@@ -47,6 +47,7 @@ pub enum Command {
     SaveType { id: Option<i64>, name: String, icon: String },
     MoveTags { ids: Vec<i64>, type_change: Option<Option<i64>>, color: Option<u32> },
     DeleteTags { ids: Vec<i64> },
+    RestoreDeletedTags { event: i64 },
     Delete {
         id: i64,
     },
@@ -187,6 +188,7 @@ impl Backend for Native {
             Command::SaveType { id, name, icon } => store.save_type(id, &name, &icon, revision, cancel).map(Reply::Changed),
             Command::MoveTags { ids, type_change, color } => store.move_tags(&ids, type_change, color, revision, cancel).map(Reply::Changed),
             Command::DeleteTags { ids } => store.delete_tags(&ids, revision, cancel).map(Reply::Changed),
+            Command::RestoreDeletedTags { event } => store.restore_deleted_tags(event, revision, cancel).map(Reply::Changed),
             Command::Delete { id } => store.delete(id, revision, cancel).map(Reply::Changed),
             Command::Reorder { ids } => store.reorder(&ids, revision, cancel).map(Reply::Changed),
             Command::Assign { files, ids, mode } => store

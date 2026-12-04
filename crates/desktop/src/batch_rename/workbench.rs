@@ -1,5 +1,6 @@
 //! Rules and results for the captured batch rename request.
 use super::*;
+use crate::operation_dialog as dialog;
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::{format as localize, tr};
 use std::ops::Range;
@@ -207,25 +208,24 @@ impl Browser {
 
         let input_focus: Vec<_> = form.inputs.iter().map(|input| input.read(cx).focus.clone()).collect();
         let edit_numbering = form.number_position.is_some();
-        let first_field = if edit_numbering { 2 } else { 1 };
         let mut focus_order = vec![
             (self.semantic_focus(7002, cx), None),
             (self.semantic_focus(7010, cx), Some(0)),
             (self.semantic_focus(7011, cx), Some(0)),
         ];
         if edit_numbering {
-            focus_order.extend((5..8).map(|index| (input_focus[index].clone(), Some(1))));
+            focus_order.extend((5..8).map(|index| (input_focus[index].clone(), Some(0))));
         }
         focus_order.extend([
-            (input_focus[0].clone(), Some(first_field)),
-            (input_focus[1].clone(), Some(first_field)),
-            (self.semantic_focus(7004, cx), Some(first_field + 1)),
-            (self.semantic_focus(7005, cx), Some(first_field + 1)),
-            (input_focus[2].clone(), Some(first_field + 2)),
-            (input_focus[3].clone(), Some(first_field + 3)),
-            (input_focus[4].clone(), Some(first_field + 3)),
-            (self.semantic_focus(7006, cx), Some(first_field + 4)),
-            (self.semantic_focus(7007, cx), Some(first_field + 4)),
+            (input_focus[0].clone(), Some(1)),
+            (input_focus[1].clone(), Some(1)),
+            (self.semantic_focus(7004, cx), Some(1)),
+            (self.semantic_focus(7005, cx), Some(1)),
+            (input_focus[2].clone(), Some(2)),
+            (input_focus[3].clone(), Some(2)),
+            (input_focus[4].clone(), Some(2)),
+            (self.semantic_focus(7006, cx), Some(3)),
+            (self.semantic_focus(7007, cx), Some(3)),
         ]);
         let filter_count = if ready { ResultFilter::OPTIONS.len() } else { 1 };
         let filter_focus: Vec<_> = (0..ResultFilter::OPTIONS.len())
@@ -343,14 +343,13 @@ impl Browser {
             frame, theme, id, key, tr(label), ButtonStyle::Check(form.number_position == Some(position)), true,
             move |host, cx| host.toggle_batch_numbering(position, cx), cx,
         )));
-        let body = div().id("batch-rules-scroll").flex_1().min_h_0().overflow_y_scroll()
-            .track_scroll(&form.review.rules_scroll).px(gap).pb(gap)
-            .flex().flex_col().gap(gap)
+        let numbering = dialog::section(theme, form.number_position.map(|_| theme.accent)).flex_none()
             .child(numbering)
-            .when(form.number_position.is_some(), |body| body.child(fields()
+            .when(form.number_position.is_some(), |section| section.child(fields()
                 .child(field(5, tr("编号起点"), cx))
                 .child(field(6, tr("编号宽度"), cx))
-                .child(field(7, tr("分隔符"), cx))))
+                .child(field(7, tr("分隔符"), cx))));
+        let replacement = dialog::section(theme, Some(theme.accent)).flex_none()
             .child(fields()
                 .child(field(0, tr("查找/正则"), cx))
                 .child(field(1, tr("替换"), cx)))
@@ -362,11 +361,12 @@ impl Browser {
                 .child(self.batch_button(
                     frame, theme, 7005, "batch-case", tr("区分大小写"), ButtonStyle::Check(form.match_case), true,
                     |host, cx| { if let Some(form) = &mut host.batch_rename { form.match_case = !form.match_case; cx.notify(); } }, cx,
-                )))
-            .child(fields().border_t_1().border_color(rgb(theme.border)).pt(gap)
-                .child(field(2, tr("统一名称"), cx)))
-            .child(fields().child(field(3, tr("前缀"), cx)).child(field(4, tr("后缀"), cx)))
-            .child(fields().flex_wrap().border_t_1().border_color(rgb(theme.border)).pt(gap)
+                )));
+        let name = dialog::section(theme, None).flex_none()
+            .child(field(2, tr("统一名称"), cx))
+            .child(fields().child(field(3, tr("前缀"), cx)).child(field(4, tr("后缀"), cx)));
+        let extension = dialog::section(theme, None).flex_none()
+            .child(fields().flex_wrap()
                 .child(self.batch_button(
                     frame, theme, 7006, "batch-extension", tr("同时处理扩展名"), ButtonStyle::Check(form.extension),
                     true, |host, cx| {
@@ -388,6 +388,13 @@ impl Browser {
                         }
                     }, cx,
                 )));
+        let body = div().id("batch-rules-scroll").flex_1().min_h_0().overflow_y_scroll()
+            .track_scroll(&form.review.rules_scroll).px(gap).pb(gap)
+            .flex().flex_col().gap(gap)
+            .child(numbering)
+            .child(replacement)
+            .child(name)
+            .child(extension);
         div().flex_none().min_h_0().min_w_0().flex().flex_col()
             .when(layout.wide, |panel| panel.w(px(layout.rules_width)))
             .when(!layout.wide, |panel| panel.h(relative(0.44)))
@@ -452,7 +459,11 @@ impl Browser {
                 .child(if ready { tr("batch.rename.empty_filter") } else { tr("等待最新规则预览") })
                 .into_any_element()
         };
-        let heading = |label| div().flex_1().min_w_0().truncate().child(label);
+        let heading = |label, ink, fill| {
+            div().flex_1().min_w_0().truncate().px(px(8.)).py(px(4.))
+                .rounded(px(ui_style::CornerRadii::new(theme).control))
+                .text_color(rgb(ink)).bg(ui_style::surface(theme, fill)).child(label)
+        };
         let focus_mouse = focus.clone();
         let focus_key = focus.clone();
         let results = div().id("batch-results")
@@ -483,9 +494,9 @@ impl Browser {
                 .bg(ui_style::surface(theme, theme.raised))
                 .border_b_1().border_color(rgb(theme.border))
                 .text_size(px(theme.details_font_size)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.muted))
-                .child(heading(tr("batch.rename.before")))
+                .child(heading(tr("batch.rename.before"), theme.muted, theme.panel))
                 .child(div().w(px(22.)).flex_none())
-                .child(heading(tr("batch.rename.after")))
+                .child(heading(tr("batch.rename.after"), theme.accent, theme.selected))
                 .child(div().w(px(layout.status_width)).flex_none().truncate()
                     .when(layout.status_label, |column| column.child(tr("preview.info.status")))))
             .child(result_body);
@@ -634,6 +645,13 @@ fn result_row(
     } else {
         ui_style::blend(theme.muted, theme.panel, 0.045)
     };
+    let cell = |fill| div().flex_1().min_w_0().truncate().px(px(8.)).py(px(2.))
+        .rounded(px(ui_style::CornerRadii::new(theme).control)).bg(ui_style::surface(theme, fill));
+    let after_fill = if state == Some(ResultFilter::Issues) {
+        ui_style::blend(theme.danger, background, 0.10)
+    } else {
+        ui_style::blend(theme.accent, background, 0.075)
+    };
     let row = div().id(("batch-result", index)).h(px(layout.row_height)).w_full().min_w_0()
         .flex().flex_col().justify_center().px(gap).bg(ui_style::surface(theme, background))
         .hover(|row| row.bg(ui_style::surface(theme, theme.hover)))
@@ -641,16 +659,18 @@ fn result_row(
             text: target_hint.clone(), theme: hints_theme.clone(),
         }).into())
         .child(div().flex().items_center().gap(gap).min_w_0()
-            .child(div().flex_1().min_w_0().truncate().text_color(rgb(theme.muted)).child(before))
+            .child(cell(background).text_color(rgb(theme.muted)).child(before))
             .child(div().w(px(22.)).flex_none().flex().justify_center()
                 .child(ui_style::glyph(Glyph::Forward, 12., theme.muted)))
-            .child(div().flex_1().min_w_0().truncate().child(after))
-            .child(div().w(px(layout.status_width)).flex_none().min_w_0().flex().items_center().gap(px(6.))
-                .when(state.is_some(), |cell| cell.child(
-                    div().size(px(6.)).rounded_full().bg(rgb(state_ink)).flex_none(),
-                ))
-                .when(layout.status_label, |cell| cell.child(div().min_w_0().truncate()
-                    .text_size(px(theme.details_font_size)).text_color(rgb(state_ink)).child(status)))))
+            .child(cell(after_fill).child(after))
+            .child(div().w(px(layout.status_width)).flex_none().min_w_0().flex().items_center()
+                .when_some(state, |column, _| column.child(
+                    div().flex().items_center().gap(px(5.)).max_w_full().px(px(6.)).rounded_full()
+                        .bg(ui_style::surface(theme, ui_style::blend(state_ink, background, 0.11)))
+                        .child(div().size(px(5.)).rounded_full().bg(rgb(state_ink)).flex_none())
+                        .when(layout.status_label, |pill| pill.child(div().min_w_0().truncate()
+                            .text_size(px(theme.details_font_size)).text_color(rgb(state_ink)).child(status))),
+                ))))
         .when_some(error, |row, error| row.child(div()
             .truncate().text_size(px(theme.details_font_size)).text_color(rgb(theme.danger)).child(error.to_owned())));
     semantic::element(row, 7200 + index as u64, RESULTS_ID, Role::ListItem, a11y, None, None, frame)

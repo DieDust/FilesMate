@@ -516,7 +516,7 @@ impl Browser {
         let content = home_content(header, body, "", "", &theme);
         let status = crate::chrome_ui::status(self.workspace_policy.home.message.clone(),
             self.render_main_recent(frame, cx), &theme);
-        let root = div()
+        let root = crate::main_chrome::workspace_actions(div(), cx)
                 .size_full()
                 .flex()
                 .flex_col()
@@ -529,8 +529,8 @@ impl Browser {
                 .on_action(cx.listener(|s, _: &NewTab, _, cx| s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close_active_tab(cx)))
                 .on_action(cx.listener(|s, _: &ReopenClosedTab, _, cx| s.reopen_closed_tab(cx)))
-                .on_action(cx.listener(|s, _: &ShiftTabLeft, _, cx| s.shift_tab(false, cx)))
-                .on_action(cx.listener(|s, _: &ShiftTabRight, _, cx| s.shift_tab(true, cx)))
+                .on_action(cx.listener(|s, _: &ShiftTabLeft, w, cx| s.shift_tab_from_focus(false, w, cx)))
+                .on_action(cx.listener(|s, _: &ShiftTabRight, w, cx| s.shift_tab_from_focus(true, w, cx)))
                 .on_action(cx.listener(|s, _: &OpenSettings, _, cx| s.open_settings(cx)))
                 .on_action(cx.listener(|s, _: &Refresh, _, cx| s.refresh_home(cx)))
                 .on_action(cx.listener(|s, _: &NewSearch, w, cx| s.focus_page_global_search(w, cx)))
@@ -542,7 +542,7 @@ impl Browser {
                     tabs: tabs.into_any_element(), navigation, sidebar,
                     bookmarks, toolbar, collection: None,
                     content: content.into_any_element(), preview: None, status: status.into_any_element(),
-                }, &theme, cx));
+                }, &theme, window, cx));
         let root = self.with_operation_decision(root, window, frame, cx);
         semantic::element(
             root,

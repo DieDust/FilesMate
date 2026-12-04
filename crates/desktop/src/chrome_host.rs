@@ -26,6 +26,7 @@ pub struct State {
     pub(crate) tab_strip_scroll: ScrollHandle,
     pub(crate) tab_strip_scroll_epoch: u64,
     pub(crate) tab_strip_reveal: Option<(u64, usize, usize, u32)>,
+    pub(crate) tab_strip_reveal_extent: f32,
     subscription: Option<Subscription>,
     return_focus: Option<FocusHandle>,
     pending_tab_picker: bool,
@@ -389,7 +390,7 @@ impl Browser {
         items.extend([
             Item::separator(),
             Item::heading(fm_settings::localization::tr("最近关闭")),
-            Item::command(68100, fm_settings::localization::tr("重新打开关闭的标签页")).shortcut("Ctrl+Shift+T").enabled(!s.closed_tabs.is_empty()),
+            Item::command(68100, fm_settings::localization::tr("重新打开关闭的标签页")).shortcut("Ctrl+Shift+T").enabled(s.can_reopen_closed_tab()),
         ]);
         icons.insert(68100, Glyph::History.into());
         commands.insert(68100, Rc::new(|s, cx| s.reopen_closed_tab(cx)));

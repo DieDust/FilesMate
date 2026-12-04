@@ -4,22 +4,71 @@ use fm_settings::SavedTab;
 use gpui::*;
 
 const CLOSED_BYTES: usize = 1024 * 1024;
+fn directory_title(path: &std::path::Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
 pub(super) struct ClosedTab {
-    pub saved: SavedTab,
+    pub id: u64,
+    pub title: String,
+    pub at_ms: Option<u64>,
+    pub restored: bool,
+    kind: TabKind,
+    settings_category: usize,
+    pub saved: Option<SavedTab>,
     pub back: Vec<SavedTab>,
     pub forward: Vec<SavedTab>,
     pub bytes: usize,
 }
+
+impl ClosedTab {
+    pub fn from_saved(saved: &SavedTab) -> Self {
+        Self {
+            id: crate::next(),
+            title: if saved.page_kind == fm_settings::SavedPageKind::Search {
+                fm_settings::localization::tr("全局搜索").into()
+            } else { directory_title(&saved.directory.path) },
+            at_ms: None,
+            restored: false,
+            kind: if saved.page_kind == fm_settings::SavedPageKind::Search { TabKind::Search } else { TabKind::Directory },
+            settings_category: 0,
+            saved: Some(saved.clone()),
+            back: saved.back.iter().cloned().map(SavedTab::from_point).collect(),
+            forward: saved.forward.iter().cloned().map(SavedTab::from_point).collect(),
+            bytes: serde_json::to_vec(saved).map_or(0, |bytes| bytes.len()),
+        }
+    }
+}
+
 impl Browser {
     pub(super) fn remember_closed_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         let policy = self.preferences.read(cx).prefs.workspace.navigation;
         if policy.recent_closed_limit == 0 { self.closed_tabs.clear(); return; }
-        let Some(mut saved) = self.saved_tab(index) else {
-            return;
+        use fm_settings::localization::tr;
+        let tab = &self.tabs[index];
+        let kind = tab.kind;
+        let mut saved = self.saved_tab(index);
+        if matches!(kind, TabKind::Directory | TabKind::Search) && saved.is_none() { return; }
+        if let Some(saved) = &mut saved {
+            saved.sleeping = false;
+            saved.pinned = false;
+        }
+        let title = match kind {
+            TabKind::Home => tr("主页").into(),
+            TabKind::Settings => tr("设置").into(),
+            TabKind::Recycle => tr("回收站").into(),
+            TabKind::Search => tr("全局搜索").into(),
+            TabKind::Directory => directory_title(&tab.session.directory),
         };
-        saved.sleeping = false;
-        saved.pinned = false;
         let mut closed = ClosedTab {
+            id: crate::next(),
+            title,
+            at_ms: Some(crate::operation_history::recorded_now()),
+            restored: false,
+            kind,
+            settings_category: if kind == TabKind::Settings && self.active == index {
+                self.settings_category(cx)
+            } else { crate::settings_tab::category::Category::General.index() },
             saved,
             back: self.tabs[index].back.clone(),
             forward: self.tabs[index].forward.clone(),
@@ -45,26 +94,63 @@ impl Browser {
     }
     pub(super) fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
         self.enforce_navigation_policy(cx);
+        if let Some(id) = self.closed_tabs.iter().rev().find(|tab| !tab.restored).map(|tab| tab.id) {
+            self.reopen_history_tab(id, cx);
+        }
+    }
+
+    pub(super) fn can_reopen_closed_tab(&self) -> bool {
+        self.closed_tabs.iter().any(|tab| !tab.restored)
+    }
+
+    pub(super) fn reopen_history_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.enforce_navigation_policy(cx);
+        let Some(position) = self.closed_tabs.iter().position(|tab| tab.id == id && !tab.restored) else { return; };
         if self.tabs.len() >= fm_settings::TAB_LIMIT {
             self.operation_error(fm_settings::localization::tr("标签最多32个，关闭历史仍保留").into(), cx);
             return;
         }
-        let Some(closed) = self.closed_tabs.pop_back() else {
-            self.operation_error(fm_settings::localization::tr("没有可重开的目录标签").into(), cx);
-            return;
+        let mut closed = self.closed_tabs.remove(position).expect("located closed tab");
+        let reopened = if let Some(saved) = &closed.saved {
+            let mut saved = saved.clone();
+            saved.back = closed.back.iter().map(SavedTab::point).collect();
+            saved.forward = closed.forward.iter().map(SavedTab::point).collect();
+            self.add_tab_saved(saved.directory.path.clone(), closed.kind, Some(&saved), cx).map(|index| {
+                self.tabs[index].back = std::mem::take(&mut closed.back);
+                self.tabs[index].forward = std::mem::take(&mut closed.forward);
+                index
+            })
+        } else {
+            match closed.kind {
+                TabKind::Home => self.add_tab_content(std::path::PathBuf::new(), TabKind::Home, cx),
+                TabKind::Settings => {
+                    self.open_settings_category(closed.settings_category, cx);
+                    (self.tabs[self.active].kind == TabKind::Settings).then_some(self.active)
+                        .ok_or_else(|| fm_settings::localization::tr("history.workspace.restore_failed").into())
+                }
+                TabKind::Recycle => self.open_recycle_page_local(cx).then_some(self.active)
+                    .ok_or_else(|| fm_settings::localization::tr("history.workspace.restore_failed").into()),
+                TabKind::Directory | TabKind::Search => unreachable!("closed navigation tab has a snapshot"),
+            }
         };
-        let mut saved=closed.saved.clone();
-        saved.back=closed.back.iter().map(SavedTab::point).collect();
-        saved.forward=closed.forward.iter().map(SavedTab::point).collect();
-        let index=match self.add_tab_saved(saved.directory.path.clone(),
-            if saved.page_kind==fm_settings::SavedPageKind::Search{TabKind::Search}else{TabKind::Directory},Some(&saved),cx){
-            Ok(i)=>i,Err(e)=>{self.closed_tabs.push_back(closed);self.operation_error(e,cx);return;}
+        let index = match reopened {
+            Ok(index) => index,
+            Err(e) => {
+                self.closed_tabs.insert(position, closed);
+                self.operation_error(e, cx);
+                return;
+            }
         };
-        self.tabs[index].back = closed.back;
-        self.tabs[index].forward = closed.forward;
+        closed.restored = true;
+        closed.saved = None;
+        closed.back = Vec::new();
+        closed.forward = Vec::new();
+        closed.bytes = closed.title.len();
+        self.closed_tabs.insert(position, closed);
         self.activate_page_host(self.tabs[index].session.id, cx);
+        self.persist_workspace(cx);
         record(
-            serde_json::json!({"event":"closed_tab_reopened","session":self.tabs[index].session.id,"saved":closed.saved,"remaining":self.closed_tabs.len()}),
+            serde_json::json!({"event":"closed_tab_reopened","session":self.tabs[index].session.id,"history_id":id,"remaining":self.closed_tabs.iter().filter(|tab| !tab.restored).count()}),
         );
         cx.notify();
     }

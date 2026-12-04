@@ -12,7 +12,6 @@
 use super::{body_style, markdown_view::colors};
 use fm_application::preview_model::{pdf, pdf_reader as model};
 use fm_contracts::ThemeSnapshot;
-use super::zoom_wheel as wheel;
 pub(crate)type OnZoom=Rc<dyn Fn(bool,&mut App)->bool>;
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -234,6 +233,7 @@ pub(crate) struct Measurement {
     pub viewport: pdf::Viewport,
     /// Positive logical distance from the content origin. GPUI stores negatives.
     pub offset: pdf::Point,
+    pub scrubbing: bool,
 }
 pub(crate) type OnMeasure = Rc<dyn Fn(Measurement, &mut App)>;
 pub(crate) type OnSelect = Rc<dyn Fn(u32, &mut Window, &mut App)>;
@@ -256,6 +256,7 @@ pub(crate) struct Surface {
     pub images: Images,
     body_measured: Rc<Cell<Option<Measurement>>>,
     thumb_measured: Rc<Cell<Option<Measurement>>>,
+    motion: super::pdf_scroll::Motion,
 }
 impl Default for Surface {
     fn default() -> Self {
@@ -265,10 +266,12 @@ impl Default for Surface {
             images: Images::default(),
             body_measured: Rc::new(Cell::new(None)),
             thumb_measured: Rc::new(Cell::new(None)),
+            motion: Default::default(),
         }
     }
 }
 impl Surface {
+    pub fn scrubbing(&self) -> bool { self.motion.scrubbing() }
     pub fn offset(&self, kind: model::Kind) -> pdf::Point {
         let offset = self.scroll(kind).offset();
         pdf::Point::new(
@@ -278,6 +281,7 @@ impl Surface {
     }
     pub fn set_offset(&self, kind: model::Kind, offset: pdf::Point) {
         if offset.x.is_finite() && offset.y.is_finite() {
+            if kind == model::Kind::Full { self.motion.stop_wheel(); }
             self.scroll(kind)
                 .set_offset(point(px(-offset.x.max(0.)), px(-offset.y.max(0.))));
         }
@@ -293,6 +297,7 @@ impl Surface {
         self.thumb_scroll = ScrollHandle::new();
         self.body_measured = Rc::new(Cell::new(None));
         self.thumb_measured = Rc::new(Cell::new(None));
+        self.motion = Default::default();
         self.images.reset(retain, cx)
     }
 
@@ -301,16 +306,26 @@ impl Surface {
     /// dirties the actual GPUI owner; changed offset/size is deferred to the host.
     /// The host compares identity/epoch before using this deferred measurement.
     pub fn viewport(&self,kind:model::Kind,id:ElementId,content:AnyElement,on_measure:OnMeasure)->AnyElement{
-        self.viewport_zoom(kind,id,content,on_measure,None)
+        self.viewport_impl(kind,id,content,on_measure,None)
     }
-    pub fn viewport_zoom(&self,kind:model::Kind,id:ElementId,content:AnyElement,on_measure:OnMeasure,on_zoom:Option<OnZoom>)->AnyElement{
+    pub fn viewport_zoom(&self, id: ElementId, content: AnyElement, on_measure: OnMeasure,
+        theme: &ThemeSnapshot, on_zoom: OnZoom) -> AnyElement {
+        div().flex().flex_1().min_w_0().min_h_0().w_full()
+            .child(self.viewport_impl(model::Kind::Full, id, content, on_measure, Some((theme.reduce_motion, on_zoom))))
+            .child(self.motion.rail(self.body_scroll.clone(), theme))
+            .into_any_element()
+    }
+    fn viewport_impl(&self,kind:model::Kind,id:ElementId,content:AnyElement,on_measure:OnMeasure,reading:Option<(bool, OnZoom)>)->AnyElement{
         let scroll = self.scroll(kind).clone();
         let measured = match kind {
             model::Kind::Full => self.body_measured.clone(),
             model::Kind::Thumbnail => self.thumb_measured.clone(),
         };
         let observed_scroll = scroll.clone();
-        let zoom_enabled=kind==model::Kind::Full&&on_zoom.is_some();
+        let interactive = reading.is_some();
+        let motion = self.motion.clone();
+        let pointer = self.motion.clone();
+        let input_scroll = scroll.clone();
         div()
             .id(id)
             .relative()
@@ -323,6 +338,7 @@ impl Surface {
                 canvas(
                     move |_, window, cx| {
                         let bounds=observed_scroll.bounds(); // actual viewport, not the scrolling absolute child
+                        if interactive { motion.advance(&observed_scroll, window); }
                         let raw = observed_scroll.offset();
                         let measurement = Measurement {
                             viewport: pdf::Viewport::new(
@@ -334,6 +350,7 @@ impl Surface {
                                 (-f32::from(raw.x)).max(0.),
                                 (-f32::from(raw.y)).max(0.),
                             ),
+                            scrubbing: interactive && motion.scrubbing(),
                         };
                         if measured.get() != Some(measurement) {
                             measured.set(Some(measurement));
@@ -342,21 +359,16 @@ impl Surface {
                         }
                         // The absolute measurement canvas scrolls with content;
                         // its paint bounds are not the viewport hit region.
-                        if zoom_enabled{Some(window.insert_hitbox(observed_scroll.bounds(),HitboxBehavior::Normal))}else{None}
+                        if interactive {
+                            let hit = window.insert_hitbox(observed_scroll.bounds(), HitboxBehavior::Normal);
+                            window.set_cursor_style(motion.cursor(), &hit);
+                            Some(hit)
+                        } else { None }
                     },
                     move |_, hitbox, window, _| {
-                        if kind!=model::Kind::Full{return;}
-                        let (Some(zoom),Some(hitbox))=(on_zoom.clone(),hitbox)else{return;};
-                        // Respect the actual viewport and frontmost overlays.
-                        // Thumbnails and normal wheel scrolling stay untouched.
-                        window.on_mouse_event(move|event:&ScrollWheelEvent,phase,window,cx|{
-                            #[cfg(feature="alt204-diagnostic")]if phase==DispatchPhase::Capture{crate::ui_alt204::note("pdf225_wheel_hit",serde_json::json!({"hit":hitbox.should_handle_scroll(window),"position":[f32::from(event.position.x),f32::from(event.position.y)],"control":event.modifiers.control}));}
-                            if phase!=DispatchPhase::Capture||!hitbox.should_handle_scroll(window){return;}
-                            let delta=event.delta.pixel_delta(px(40.));let m=event.modifiers;
-                            if let Some(inward)=wheel::direction([f32::from(delta.x),f32::from(delta.y)],m.control,m.platform,m.alt,m.shift){
-                                if zoom(inward,cx){cx.stop_propagation();}
-                            }
-                        });
+                        if let (Some((reduced_motion, zoom)), Some(hitbox)) = (reading, hitbox) {
+                            pointer.input(hitbox, input_scroll, reduced_motion, zoom, window);
+                        }
                     },
                 )
                 .absolute()
@@ -386,13 +398,10 @@ impl Surface {
             let cached = self.images.get(&page.key).or_else(|| {
                 let fallback=model::Key{edge:1,..page.key};
                 self.images.get(&fallback)
-            });
+            }).or_else(|| self.images.get(&model::Key { kind: model::Kind::Thumbnail, edge: 1, ..page.key }));
             let info = paint_info(page, cached.as_ref());
             let visual = match cached {
-                Some((_, cached)) => img(cached.image)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some((_, cached)) => paper_image(cached.image, theme),
                 None => div()
                     .size_full()
                     .flex()
@@ -447,10 +456,7 @@ impl Surface {
             let number = page.page;
             let select = on_select.clone();
             let visual = match cached {
-                Some((_, cached)) => img(cached.image)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some((_, cached)) => paper_image(cached.image, theme),
                 None => div()
                     .size_full()
                     .flex()
@@ -489,6 +495,28 @@ impl Surface {
         }
         content.into_any_element()
     }
+}
+
+fn paper_image(image: Arc<RenderImage>, theme: &ThemeSnapshot) -> AnyElement {
+    let radius = crate::ui_style::inset_radius(crate::ui_style::CornerRadii::new(theme).surface, 1.);
+    img(image).size_full().object_fit(ObjectFit::Contain).rounded(px(radius)).into_any_element()
+}
+
+pub(crate) fn overview_tile(visual: AnyElement, page: u32, selected: bool, theme: &ThemeSnapshot) -> Div {
+    div().relative().size_full().cursor_pointer().rounded(px(6.)).border_1()
+        .border_color(rgb(if selected { theme.accent } else { theme.border }))
+        .overflow_hidden().hover(|d| d.border_color(rgb(theme.accent)))
+        .child(visual)
+        .child(div().absolute().bottom(px(4.)).right(px(4.)).px(px(6.)).rounded(px(5.))
+            .bg(rgb(theme.panel)).text_color(rgb(theme.text)).text_size(px(theme.details_font_size))
+            .child((page + 1).to_string()))
+}
+
+pub(crate) fn reading_transition(body: Div, revision: u64, theme: &ThemeSnapshot) -> AnyElement {
+    if revision == 0 || theme.reduce_motion || theme.animation_ms == 0 { return body.into_any_element(); }
+    body.with_animation(("pdf-reading-layout", revision),
+        Animation::new(std::time::Duration::from_millis(135)),
+        |element, progress| element.opacity(1. - 0.22 * (1. - progress).powi(3))).into_any_element()
 }
 
 fn paint_info(page: &model::PageBox, image: Option<&(model::Key, CachedImage)>) -> PaintInfo {

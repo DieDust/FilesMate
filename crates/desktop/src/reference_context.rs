@@ -27,6 +27,60 @@ fn reason(state:&Availability)->Option<String>{Some(match state{
     Availability::Failed(message)=>format!("目标暂时无法核验：{message}"),
 })}
 impl Browser {
+    fn capture_reference(&mut self, surface: Surface, id: u64, screen: Option<(i32, i32)>, cx: &App) -> Option<Capture> {
+        let preferences = self.preferences.read(cx);
+        let pin = preferences.prefs.navigation.references(surface).iter().find(|pin| pin.id == id)?.clone();
+        self.functionality.reference_menu_generation = next();
+        Some(Capture { surface, pin, session: self.tabs[self.active].session.id,
+            generation: self.functionality.reference_menu_generation, preferences_revision: preferences.revision, screen })
+    }
+
+    pub(crate) fn show_reference_menu(&mut self, surface: Surface, id: u64, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let key = match surface {
+            Surface::Sidebar => { self.selected_pin = Some(id); "pin-tools-menu" }
+            Surface::Bar => { self.functionality.bookmark_context = Some(id); "bookmark-item-menu" }
+        };
+        self.approved_chrome.anchors.insert(key, anchor);
+        self.refresh_main_menu(key, cx);
+    }
+
+    pub(crate) fn handle_reference_menu_key(&mut self, surface: Surface, id: u64, node: u64,
+        event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if !crate::navigation_shortcuts::context_menu_key(&event.keystroke.key, modifiers.shift,
+            modifiers.control || modifiers.alt || modifiers.platform) { return false; }
+        if !event.is_held {
+            if let Some(anchor) = self.accessibility_frame.as_ref().and_then(|frame| semantic::menu_anchor(frame, node, window)) {
+                self.show_reference_menu(surface, id, anchor, cx);
+            }
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    pub(crate) fn click_reference(&mut self, surface: Surface, id: u64, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if self.is_primary && modifiers.control && !(modifiers.shift || modifiers.alt || modifiers.platform) {
+            self.open_reference_in_tab(surface, id, cx);
+        } else {
+            self.open_reference(surface, id, cx);
+        }
+    }
+
+    pub(crate) fn open_reference_in_tab(&mut self, surface: Surface, id: u64, cx: &mut Context<Self>) {
+        if self.is_primary { self.run_reference_action(surface, id, Action::OpenInTab, cx); }
+    }
+
+    pub(crate) fn show_reference_properties(&mut self, surface: Surface, id: u64, cx: &mut Context<Self>) {
+        self.run_reference_action(surface, id, Action::Properties, cx);
+    }
+
+    fn run_reference_action(&mut self, surface: Surface, id: u64, action: Action, cx: &mut Context<Self>) {
+        if self.session_closing.is_some() || self.operation_decision_open(cx) || cx.has_active_drag() { return; }
+        if let Some(capture) = self.capture_reference(surface, id, None, cx) {
+            self.invoke_reference_context(capture, action, cx);
+        }
+    }
+
     pub(crate) fn reference_capture_matches(&self,capture:&Capture,cx:&App)->bool {
         let member=self.preferences.read(cx).prefs.navigation.references(capture.surface).iter()
             .any(|pin|pin==&capture.pin);
@@ -39,12 +93,9 @@ impl Browser {
             "bookmark-item-menu"=>(Surface::Bar,self.functionality.bookmark_context),
             _=>return false,
         };
-        let Some(pin)=self.preferences.read(cx).prefs.navigation.references(surface).iter().find(|p|Some(p.id)==id).cloned() else{return true};
-        self.functionality.reference_menu_generation=next();
         let anchor=self.approved_chrome.anchors.get(key).copied().unwrap_or(point(px(100.),px(100.)));
-        let capture=Capture{surface,pin,session:self.tabs[self.active].session.id,
-            generation:self.functionality.reference_menu_generation,preferences_revision:self.preferences.read(cx).revision,
-            screen:crate::host_context_menu::physical_point(self.native_handle, anchor, w.scale_factor())};
+        let screen = crate::host_context_menu::physical_point(self.native_handle, anchor, w.scale_factor());
+        let Some(capture) = id.and_then(|id| self.capture_reference(surface, id, screen, cx)) else { return true; };
         let (model,icons,commands)=self.reference_context_model(&capture,&Availability::Checking,cx);
         self.open_chrome_menu(model,icons,commands,anchor,w,cx);
         self.approved_chrome.current_main=Some(key);
@@ -91,6 +142,7 @@ impl Browser {
         let rename=item(78904,"重命名",Glyph::Rename,Action::Rename);
         let copy=item(78901,"复制",Glyph::Copy,Action::Copy);
         let open=item(78905,"打开",Glyph::Open,Action::Open);
+        let open_tab = item(78920, fm_settings::localization::tr("reference.open_in_tab"), Glyph::Add, Action::OpenInTab);
         let copy_path=item(78906,if matches!(state,Availability::Ready{..}){"复制路径"}else{"复制保存路径"},Glyph::Link,Action::CopyPath);
         let lock=item(78907,"谁在占用",Glyph::Info,Action::LockOwners);
         let terminal=item(78908,"在此处打开终端",Glyph::Open,Action::Terminal);
@@ -104,6 +156,7 @@ impl Browser {
         let quick=[cut,copy,disabled(78902,"粘贴"),recycle,rename];
         for (id,glyph) in [(78902,Glyph::Paste),(78903,Glyph::Recycle),(78904,Glyph::Rename),(78911,Glyph::Info),(78912,Glyph::More)]{b.icons.insert(id,glyph.into());}
         let mut primary=vec![open];
+        if self.is_primary && matches!(state, Availability::Ready { directory: true }) { primary.push(open_tab); }
         if matches!(state,Availability::Ready{directory:false}){primary.push(open_with);}
         primary.push(Item::separator());primary.push(copy_path);
         if matches!(state,Availability::Ready{directory:true}){primary.push(terminal);}
@@ -169,6 +222,7 @@ impl Browser {
                     Action::Copy|Action::Cut=>s.write_captured_clipboard(vec![file],action==Action::Cut,cx),
                     Action::LockOwners=>s.open_lock_owners(vec![file],cx),
                     Action::Properties=>{if let Err(error)=s.open_reference_properties(capture.clone(),cx){s.operation_error(format!("无法打开属性：{error:?}"),cx);}},
+                    Action::OpenInTab => s.open_verified_clicked_tab(capture.session, file, s.clicked_new_tab_destination(cx), cx),
                     Action::Open|Action::OpenWith|Action::Terminal|Action::AdvancedProperties=>{
                         let command=match action{Action::Open=>SystemCommand::Open,Action::OpenWith=>SystemCommand::OpenWith,Action::AdvancedProperties=>SystemCommand::Properties,_=>SystemCommand::Terminal};
                         let request=SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:next(),origin:CommandOrigin::Menu,session:capture.session,command,files:vec![file]};

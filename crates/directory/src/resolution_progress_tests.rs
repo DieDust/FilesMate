@@ -22,6 +22,7 @@ fn fixture(s:&Sample)->(Catalog,HashMap<u64,Panel>,Reads,RowId,Entry) {
     let row=c.page(1,0).unwrap().remove(0);
     let (reply,_)=mpsc::sync_channel(RESPONSE_QUEUE);
     let p=Panel {
+        file_focus: None,
         published_branch_stamp: None,
         branch_projection: None,
         browse_ready: None,
@@ -125,7 +126,7 @@ fn p0_native_metadata_finishes_during_membership_scan_and_selection() {
     c.apply_scan(root,scan,&Cancel::default()).unwrap();c.project(1,&ViewOptions::default(),None,0).unwrap();
     c.select(1,SelectionCommand::One{row:row.id,toggle:false}).unwrap();
     let p=panels.get_mut(&1).unwrap();p.scan_epoch+=1;p.revision+=1;p.selection_revision+=1;p.recent_pages.push_back(0);
-    let snapshot=super::super::snapshot_pages(&c,p,&mut reads);
+    let snapshot=super::super::snapshot_pages(&c,p,None,&mut reads);
     assert_eq!(snapshot.len(),2);
     assert!(reads.resolution.queued.iter().any(|task|task.entries.iter().any(|(_,e)|e.name=="b.txt")),"new cached members must request metadata without another UI Page request");
     drop(release);

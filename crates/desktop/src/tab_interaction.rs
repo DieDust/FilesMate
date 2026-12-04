@@ -14,6 +14,19 @@ use std::{
 };
 
 impl Browser {
+    pub(crate) fn cycle_top_tab(&mut self, backward: bool, cx: &mut Context<Self>) {
+        if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
+            owner.cycle_top_tab(backward, cx);
+        }) { return; }
+        let len = self.tabs.len();
+        let step = if backward { len.saturating_sub(1) } else { 1 };
+        let next = (1..len).map(|distance| (self.active + distance * step) % len)
+            .find(|&index| self.tabs[index].pending_tab_admission.is_none());
+        if let Some(index) = next {
+            self.activate_page_host(self.tabs[index].session.id, cx);
+        }
+    }
+
     pub(super) fn activate_top_tab_from_strip(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.activate_page_host_with_focus(session, false, cx) {
             window.focus(&self.semantic_focus(100 + self.active as u64, cx));
@@ -32,6 +45,28 @@ impl Browser {
         if let Some(session) = next.map(|tab| tab.session.id) {
             self.activate_top_tab_from_strip(session, window, cx);
         }
+    }
+
+    pub(super) fn wheel_top_tab_from_strip(
+        &mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.modified()
+            || !self.preferences.read(cx).prefs.workspace.wheel_switches_tabs
+            || self.approved_chrome.has_popup() || self.operation_decision_open(cx) || cx.has_active_drag()
+        {
+            return;
+        }
+        let delta = event.delta.pixel_delta(px(1.));
+        let x = f32::from(delta.x);
+        let y = f32::from(delta.y);
+        let movement = if y.abs() >= x.abs() { y } else { x };
+        if movement == 0. {
+            return;
+        }
+        let active = self.tabs[self.active].session.id;
+        let direction = if movement < 0. { 1 } else { -1 };
+        self.step_top_tab_from_strip(active, direction, window, cx);
+        cx.stop_propagation();
     }
 
     pub(crate) fn top_tabs_enabled(&self, cx: &App) -> bool {

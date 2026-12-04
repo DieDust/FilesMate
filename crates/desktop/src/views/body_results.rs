@@ -291,10 +291,22 @@ impl Browser {
         let prefs = self.preferences.read(cx);
         if selected && prefs.uses_explorer_dark_colors(&t) { t.selected = 0x505050; }
         let item = NameHit::default();
+        let middle_region = item.clone();
+        let folder_tab = ContentView::folder_tab_action(body, &hit, cx);
         let e=div().id(("body-file",node)).relative().w(px(width)).h(px(tile.band_height)).min_w_0().flex_none().overflow_hidden().flex().flex_col()
             .child(presentation::row_highlight_with_region(i,selected,prefs.prefs.view.alternating_rows,tile,layout,&t,regions))
             .child(crate::drag_visuals::record_directory_item_hit(item.clone(),tile,layout,&t,regions))
             .child(file_row).children(excerpt)
+            .when_some(folder_tab, |row, open_tab| row.on_mouse_down(MouseButton::Middle,
+                cx.listener(move |host, event: &MouseDownEvent, _, cx| {
+                    if !event.modifiers.modified() && !cx.has_active_drag()
+                        && !host.operation_decision_open(cx) && !host.approved_chrome.has_popup()
+                        && crate::item_interaction::name_contains(&middle_region, Some(event.position))
+                    {
+                        open_tab(host, cx);
+                        cx.stop_propagation();
+                    }
+                })))
             .on_click(cx.listener(move|host,e:&ClickEvent,w,cx|{
                 if let ClickEvent::Mouse(mouse) = e
                     && (!crate::item_interaction::name_contains(&item, Some(mouse.down.position))

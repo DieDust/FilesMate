@@ -9,9 +9,6 @@ impl SearchPanel {
     }
     pub(crate) fn is_folder_filter(&self)->bool {self.filter_only}
     pub(crate) fn folder_popup_open(&self)->bool {self.filter_only && self.popup.is_some()}
-    pub(crate) fn bind_filter_return_focus(&mut self,focus:FocusHandle) {
-        self.controls.insert("search-trigger-matching".into(),focus);
-    }
     pub(crate) fn preserves_folder_editor(&self,session:u64,directory:&std::path::Path)->bool {
         self.owns_folder_filter(session)
             && std::path::Path::new(&self.draft.directory)==directory

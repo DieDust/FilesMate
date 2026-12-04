@@ -15,6 +15,7 @@ pub(crate) enum Kind {
     Previous,
     Next,
     SearchToggle,
+    CloseSearch,
 }
 
 pub(crate) struct ControlState {
@@ -32,6 +33,7 @@ pub(crate) struct State {
     pub outline_enabled: bool,
     /// Explicit Controller::search_expanded(); query/results survive collapsing.
     pub search_expanded: bool,
+    pub query_focused: bool,
     pub hit_count: usize,
     /// One based; zero when no accepted document result exists.
     pub current_hit: usize,
@@ -156,6 +158,7 @@ fn control(
             false,
             true,
         ),
+        Kind::CloseSearch => ("preview.find.close", Action::ToggleSearch, false, true),
         Kind::Previous => (
             "preview.pdf.text.previous_hit",
             Action::PreviousHit,
@@ -180,22 +183,13 @@ fn control(
     use crate::ui_catalog::Glyph;
     let icon = match kind {
         Kind::Find => Some(Glyph::Search),
-        Kind::Previous => Some(Glyph::Back),
-        Kind::Next => Some(Glyph::Forward),
-        Kind::SearchToggle if popup => Some(Glyph::Search),
+        Kind::Previous => Some(Glyph::Up),
+        Kind::Next => Some(Glyph::Down),
+        Kind::SearchToggle => Some(Glyph::Search),
+        Kind::CloseSearch => Some(Glyph::Close),
         _ => None,
     };
-    let caption = match kind {
-        Kind::SearchToggle => {
-            let short = tr("preview.pdf.search.find_short");
-            if !state.search_expanded && state.status != SearchStatus::Idle {
-                format!("{short} {}", state.caption())
-            } else {
-                short
-            }
-        }
-        _ => label.clone(),
-    };
+    let caption = label.clone();
     let hint = label.clone();
     let hint_theme = theme.clone();
     let click = on_action.clone();
@@ -223,8 +217,7 @@ fn control(
         .justify_center()
         .when(mode, |d| d.w(px(popup_mode_width.unwrap_or(56.))).flex_shrink_0())
         .when(!mode, |d| d.flex_shrink_0())
-        .when(toggle && popup, |d| d.w(px(28.)))
-        .when(toggle && !popup, |d| d.min_w(px(28.)).max_w(px(100.)))
+        .when(toggle, |d| d.w(px(28.)))
         .when(!mode && !toggle, |d| d.w(px(28.)))
         .whitespace_nowrap()
         .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
@@ -297,7 +290,7 @@ pub(crate) fn toolbar(
     decorate_status: impl FnOnce(Div, String) -> AnyElement,
 ) -> AnyElement {
     let parts = parts(theme,state,query,on_action,decorate_control,decorate_status,None);
-    div().w_full().min_w_0().flex().flex_col().flex_shrink_0().gap(px(3.))
+    div().w_full().min_w_0().flex().flex_col().flex_shrink_0().gap(px(theme.gap * 0.6))
         .font(ui_style::font(theme)).text_size(px(ui_style::Typography::BODY)).text_color(rgb(theme.text))
         .child(div().w_full().min_w_0().h(px(28.)).flex().items_center().gap(px(3.))
             .children(parts.modes).child(div().flex_1().min_w_0()).child(parts.toggle))
@@ -352,18 +345,23 @@ pub(crate) fn parts(
                     })
                     .child(state.caption()),
             );
-        let status = decorate_status(status, full_status);
+        let status = (!full_status.is_empty()).then(|| decorate_status(status, full_status));
+        let border = if state.query_focused { rgb(theme.accent) }
+            else { super::common_header::divider_color(theme) };
         let search = div()
             .w_full()
-            .max_w(px(if popup {472.}else{360.}))
+            .max_w(px(364.))
             .min_w_0()
-            .h(px(28.))
+            .h(px(crate::input::PREVIEW_FIND_HEIGHT + 6.))
+            .px(px(3.))
             .flex()
             .items_center()
             .flex_shrink_0()
             .whitespace_nowrap()
-            .gap(px(6.))
-            .child(div().min_w_0().flex_1().h(px(crate::input::PREVIEW_FIND_HEIGHT)).child(query))
+            .gap(px(2.))
+            .rounded(px(ui_style::CornerRadii::new(theme).control))
+            .border_1().border_color(border)
+            .bg(ui_style::surface(theme, theme.panel))
             .child(control(
                 theme,
                 Kind::Find,
@@ -372,7 +370,8 @@ pub(crate) fn parts(
                 &on_action,
                 &mut decorate_control,
             ))
-            .child(status)
+            .child(div().min_w_0().flex_1().h(px(crate::input::PREVIEW_FIND_HEIGHT)).child(query))
+            .children(status)
             .child(control(
                 theme,
                 Kind::Previous,
@@ -388,9 +387,10 @@ pub(crate) fn parts(
                 state,
                 &on_action,
                 &mut decorate_control,
-            ));
-        let search_row = div().w_full().min_w_0().flex().items_center()
-            .when(!popup,|d|d.justify_end())
+            ))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(super::common_header::divider_color(theme)))
+            .child(control(theme, Kind::CloseSearch, popup_mode_width, state, &on_action, &mut decorate_control));
+        let search_row = div().w_full().min_w_0().flex().items_center().justify_end()
             .when(popup,|d|d.px(px(theme.gap * 1.25)).py(px(theme.gap * 0.5))
                 .bg(ui_style::surface(theme, super::common_header::chrome_color(theme)))
                 .border_b_1().border_color(super::common_header::divider_color(theme)))
@@ -409,6 +409,7 @@ mod tests {
             text_enabled: false,
             outline_enabled: false,
             search_expanded: true,
+            query_focused: false,
             hit_count: count,
             current_hit: current,
             pending: false,

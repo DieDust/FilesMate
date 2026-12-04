@@ -751,7 +751,7 @@ fn query_rows(
             let entry = &row.entry;
             let rank = literal.as_ref().map(|literal| fm_query::ranking::literal_rank_key(
                 literal, &snapshot.usage, &entry.name, entry.is_dir, entry.file.id));
-            (fm_index::type_rank(&entry.name, entry.is_dir, &snapshot.ranking.type_priority),
+            (fm_index::type_rank(&entry.name, entry.is_dir, &snapshot.ranking),
                 rank, batch_group(options.grouping, entry.is_dir), entry.name.to_lowercase(), entry.file.path.clone())
         });
     }

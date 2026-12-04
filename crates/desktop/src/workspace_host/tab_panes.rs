@@ -16,7 +16,8 @@ pub(crate) use drop_zone::{NativeSplit, can_split_drag, drop_native_tab, native_
 mod title;
 #[path = "folder_tabs.rs"]
 mod folder_tabs;
-pub(crate) use folder_tabs::{Target as FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_verified_folder_tab};
+pub(crate) use folder_tabs::{Target as FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_dropped_folder_tabs, open_verified_folder_tab};
+pub(crate) use folder_tabs::shift_focused as shift_focused_folder_tab;
 
 pub(crate) fn folder_strip_has_focus(s: &Browser, w: &Window, cx: &App) -> bool {
     folder_tabs::strip_has_focus(s, w, cx)
@@ -163,12 +164,20 @@ pub(super) fn embedded(s: &Browser) -> Option<Embedded> {
 }
 /// Validate a source pane group and an empty destination that has no pending restore.
 pub(crate) fn can_move_layout_to_page(s: &Browser, from: usize, to: usize) -> bool {
-    from != to
-        && from == s.active
-        && from < s.tabs.len()
-        && to < s.tabs.len()
-        && s.tabs[to].panes.restore.is_none()
-        && s.tabs[from].panes.model.can_transfer_to(&s.tabs[to].panes.model)
+    let (Some(source), Some(target)) = (s.tabs.get(from), s.tabs.get(to)) else {
+        return false;
+    };
+    if from == to || from != s.active || target.panes.restore.is_some() {
+        return false;
+    }
+    let source = &source.panes;
+    let target = &target.panes;
+    source.model.can_transfer_to(&target.model)
+        || (source.model.geometry.layout == Layout::Single
+            && source.folder_tabs_visible.get()
+            && target.model.geometry.layout == Layout::Single
+            && target.model.peers.is_empty()
+            && target.folder_tabs.borrow().is_empty())
 }
 
 /// Move a complete pane group between top-level tabs while keeping the embedded
@@ -763,6 +772,7 @@ fn apply_layout(s: &mut Browser, index: usize, layout: Layout,
     }
     let session = s.tabs[index].session.id;
     let missing = s.tabs[index].panes.model.missing(layout);
+    folder_tabs::seed_pins(s, index, layout.count(), cx);
     *s.tabs[index].panes.owner.borrow_mut() = Some((cx.weak_entity(), session));
     let incoming = drop.as_ref().map(|(_, content)| content);
     let folder = incoming.and_then(|content| match content { PaneContent::Folder(file) => Some(file), _ => None });
@@ -1285,17 +1295,28 @@ fn panel_content(mut slots: chrome_ui::ShellSlots) -> (chrome_ui::ShellSlots, An
     slots.content = div().into_any_element();
     (slots, content)
 }
-fn measured_single_content(s:&Browser, content:AnyElement, cx:&mut Context<Browser>) -> AnyElement {
+fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>) -> AnyElement {
     let measured = content_bounds(s);
     let owner = cx.weak_entity();
-    div().relative().size_full().min_w_0().min_h_0().flex().flex_col()
+    let content = div().relative().size_full().min_w_0().min_h_0().flex().flex_col()
         .child(canvas(move |bounds, _, cx| {
             if measured.replace(bounds) != bounds {
                 let owner = owner.clone();
                 cx.defer(move |cx| { let _ = owner.update(cx, |_, cx| cx.notify()); });
             }
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-        .child(content).children(drop_zone::zone(s, cx)).into_any_element()
+        .child(content).children(drop_zone::zone(s, cx));
+    if !folder_tabs::available(s, s.active, cx) {
+        return content.into_any_element();
+    }
+    let Some(strip) = folder_tabs::controls(s, &pane_caption(s), w, cx) else {
+        return content.into_any_element();
+    };
+    let theme = s.theme.read(cx);
+    div().size_full().min_w_0().min_h_0().flex().flex_col()
+        .child(pane_title_bar(theme, true, true).child(strip))
+        .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+        .into_any_element()
 }
 
 /// The page keeps its native keyboard/actions wrapper; only its outer chrome is lifted.
@@ -1303,10 +1324,11 @@ pub(crate) fn page_shell(
     s: &mut Browser,
     mut slots: chrome_ui::ShellSlots,
     theme: &ThemeSnapshot,
+    w: &Window,
     cx: &mut Context<Browser>,
 ) -> AnyElement {
     if !panel_mode(s) {
-        slots.content = measured_single_content(s, slots.content, cx);
+        slots.content = measured_single_content(s, slots.content, w, cx);
         return chrome_ui::shell(slots, theme).into_any_element();
     }
     let width = s.tabs[s.active].panes.shell_width.get();
@@ -1330,7 +1352,7 @@ pub(crate) fn shell(
     cx: &mut Context<Browser>,
 ) -> AnyElement {
     if !panel_mode(s) {
-        slots.content = measured_single_content(s, slots.content, cx);
+        slots.content = measured_single_content(s, slots.content, w, cx);
         slots.tabs = tabs;
         return chrome_ui::shell(slots, s.theme.read(cx)).into_any_element();
     }
@@ -1395,7 +1417,7 @@ pub(crate) fn mount(
     slots.preview = super::shared_inspector::render(s,w,&frame,cx);
     let element = assemble(s, tabs, slots, primary, w, cx);
     // Tool pages also keep shared navigation inside the active actor's action scope.
-    div()
+    crate::main_chrome::workspace_actions(div(), cx)
         .size_full()
         .min_w_0()
         .min_h_0()
@@ -1469,6 +1491,42 @@ fn pane_close_button(s: &Browser, cx: &mut Context<Browser>) -> AnyElement {
         visual.into_any_element()
     }
 }
+fn pane_caption(s: &Browser) -> String {
+    if s.tag_result_scope().is_some() {
+        return s.tag_page_title();
+    }
+    let tab = &s.tabs[s.active];
+    match tab.kind {
+        TabKind::Directory => crate::known_folder_labels::caption(&tab.session.directory),
+        TabKind::Home => fm_settings::localization::tr("主页").into(),
+        TabKind::Settings => fm_settings::localization::tr("设置").into(),
+        TabKind::Recycle => fm_settings::localization::tr("回收站").into(),
+        TabKind::Search => fm_settings::localization::tr("搜索").into(),
+    }
+}
+
+fn pane_title_bar(theme: &ThemeSnapshot, active: bool, has_advanced: bool) -> Stateful<Div> {
+    let surface = if active { ui_style::blend(theme.selected, theme.panel, 0.64) } else { theme.panel };
+    let radii = ui_style::CornerRadii::new(theme);
+    div().id("pane-directory-title")
+        .h(px(chrome_ui::metrics(theme).control_height))
+        .flex_shrink_0()
+        .px(px(if has_advanced { (theme.gap * 0.55).max(3.) } else { theme.gap }))
+        .flex().items_center().gap(px(theme.gap * 0.75))
+        .when(has_advanced, |bar| bar
+            .mx(px((theme.gap * 0.65).max(4.)))
+            .my(px(3.))
+            .py(px(2.))
+            .rounded(px(radii.control.max(6.)))
+            .border_1()
+            .border_color(rgb(ui_style::blend(theme.border, surface, 0.62))))
+        .bg(ui_style::surface(theme, surface))
+        .cursor_pointer()
+        .text_size(px(theme.font_size))
+        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(rgb(if active { theme.text } else { theme.muted }))
+}
+
 fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>) -> AnyElement {
     let (slot, order) = embedded(s).map_or_else(
         || (0, s.tabs[s.active].panes.shared_order.get()),
@@ -1480,16 +1538,9 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
     let metrics=chrome_ui::metrics(&t);
     let tab = &s.tabs[s.active];
     let active = embedded(s).map_or(tab.panes.model.active_index() == 0, |binding| binding.is_active.get());
-    let path = tab.session.directory.to_string_lossy().into_owned();
     let tag_view = s.tag_result_scope().is_some();
-    let label = if tag_view { s.tag_page_title() } else { match tab.kind {
-        TabKind::Directory => crate::known_folder_labels::caption(&tab.session.directory),
-        TabKind::Home => fm_settings::localization::tr("主页").into(),
-        TabKind::Settings => fm_settings::localization::tr("设置").into(),
-        TabKind::Recycle => fm_settings::localization::tr("回收站").into(),
-        TabKind::Search => fm_settings::localization::tr("搜索").into(),
-    }};
-    let hint = if tag_view { label.clone() } else { path };
+    let label = pane_caption(s);
+    let hint = if tag_view { label.clone() } else { tab.session.directory.to_string_lossy().into_owned() };
     let icon = if tag_view { chrome_ui::Icon::Tag }
         else { match tab.kind {
             TabKind::Recycle => chrome_ui::Icon::RecycleBin,
@@ -1522,19 +1573,7 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
         .bg(ui_style::surface(&t, t.panel))
         .overflow_hidden()
         .child(
-            div()
-                .id("pane-directory-title")
-                .h(px(metrics.control_height))
-                .flex_shrink_0()
-                .px(px(if has_advanced { (t.gap * 0.55).max(3.) } else { t.gap }))
-                .flex()
-                .items_center()
-                .gap(px(t.gap * 0.75))
-                .bg(ui_style::surface(&t, if active { ui_style::blend(t.selected, t.panel, 0.64) } else { t.panel }))
-                .cursor_pointer()
-                .text_size(px(t.font_size))
-                .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(rgb(if active { t.text } else { t.muted }))
+            pane_title_bar(&t, active, has_advanced)
                 .when(!has_advanced, |d| d.child(title::title_handle(s, title_body, label, t.clone(), cx)))
                 .when(!has_advanced && embedded(s).is_some() && s.tabs.len() > 1, |d| {
                     d.child(s.render_tab_picker_trigger(cx))
@@ -1926,12 +1965,12 @@ fn assemble(
             s.sleep_active_tab(cx);
             cx.stop_propagation();
         }))
-        .capture_action(cx.listener(|s, _: &ShiftTabLeft, _, cx| {
-            s.shift_tab(false, cx);
+        .capture_action(cx.listener(|s, _: &ShiftTabLeft, window, cx| {
+            s.shift_tab_from_focus(false, window, cx);
             cx.stop_propagation();
         }))
-        .capture_action(cx.listener(|s, _: &ShiftTabRight, _, cx| {
-            s.shift_tab(true, cx);
+        .capture_action(cx.listener(|s, _: &ShiftTabRight, window, cx| {
+            s.shift_tab_from_focus(true, window, cx);
             cx.stop_propagation();
         }))
         .child(element)

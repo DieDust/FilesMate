@@ -83,6 +83,7 @@ pub use runtime_events::{RuntimeEventListener, RuntimeEventWait, RuntimeWake, Ru
 use runtime_events::RuntimeEventSender;
 use fm_contracts::*;
 pub use fm_directory::service::Command as DirectoryCommand;
+pub use fm_directory::service::{FileFocus, FocusViewport};
 pub use fm_directory::watch::register_diagnostic_file as register_directory_diagnostic_file;
 pub use fm_directory::watch::register_owned_output_directories as register_directory_output_directories;
 pub use fm_directory::diagnostic_failure::NativeReadFailure;
@@ -445,8 +446,16 @@ impl DirectoryClient {
     pub fn open_configured(&self, ticket: Ticket, path: PathBuf, expected: Option<FileId>,
         cancel: Cancel, reply: SyncSender<DirectoryUpdate>, query_generation: u64,
         options: ViewOptions) -> Result<bool, String> {
+        self.open_focused(ticket, path, expected, cancel, reply, query_generation, options, None)
+    }
+    pub fn open_focused(&self, ticket: Ticket, path: PathBuf, expected: Option<FileId>,
+        cancel: Cancel, reply: SyncSender<DirectoryUpdate>, query_generation: u64,
+        options: ViewOptions, focus: Option<FileFocus>) -> Result<bool, String> {
         let command = DirectoryCommand::Open { ticket, path, expected, cancel, reply };
         let _scope_lease = self.read_scope.directory_command(&command)?;
+        if let Some(focus) = &focus {
+            let _ = self.read_scope.directory_command(&DirectoryCommand::FocusFile { ticket, focus: focus.clone() })?;
+        }
         let DirectoryCommand::Open { ticket, path, expected, cancel, mut reply } = command else {
             unreachable!()
         };
@@ -454,12 +463,12 @@ impl DirectoryClient {
         let accepted = if let Some(owner) = self.owner {
             reply = self.mailbox.reply.clone();
             self.mailbox.register_admitted(ticket.session, owner, || {
-                self.directory.open_configured(ticket, path, expected, cancel, reply,
-                    query_generation, options)
+                self.directory.open_focused(ticket, path, expected, cancel, reply,
+                    query_generation, options, focus)
             })?
         } else {
-            self.directory.open_configured(ticket, path, expected, cancel, reply,
-                query_generation, options)?
+            self.directory.open_focused(ticket, path, expected, cancel, reply,
+                query_generation, options, focus)?
         };
         if accepted && searches.remove(&ticket.session) {
             let _ = self.index.send(fm_index::Command::Directory(
@@ -493,7 +502,8 @@ impl DirectoryClient {
                 DirectoryCommand::FolderSizeOrder { publication, .. } if !self.mailbox.owns(publication.binding.ticket.session, owner) => return Err("Folder-size ordering session transferred".into()),
                 DirectoryCommand::FolderSizeValidatePending { binding, .. } | DirectoryCommand::FolderSizeCandidates { binding, .. } if !self.mailbox.owns(binding.ticket.session, owner) => return Err("Folder-size session transferred; old owner refused".into()),
                 DirectoryCommand::AlphabetJump { ticket, .. } | DirectoryCommand::Diagnostics { ticket, .. } if !self.mailbox.owns(ticket.session, owner) => return Err("目录会话已转移，未读取旧窗口的详情".into()),
-                DirectoryCommand::SelectVisibleRow {ticket,..} if !self.mailbox.owns(ticket.session,owner)=>return Err("Selection session transferred; old owner refused".into()),
+                DirectoryCommand::SelectVisibleRow {ticket,..} | DirectoryCommand::FocusFile {ticket,..}
+                    if !self.mailbox.owns(ticket.session,owner)=>return Err("Selection session transferred; old owner refused".into()),
                 DirectoryCommand::Close(session) => self.mailbox.close(*session, owner)?,
                 _ => {}
             }
@@ -525,6 +535,7 @@ impl DirectoryClient {
             | DirectoryCommand::Page { ticket, .. }
             | DirectoryCommand::Anchor { ticket, .. }
             | DirectoryCommand::Select { ticket, .. }
+            | DirectoryCommand::FocusFile { ticket, .. }
             | DirectoryCommand::AlphabetJump { ticket, .. } | DirectoryCommand::Diagnostics { ticket, .. }
             | DirectoryCommand::Compare { ticket, .. }
             | DirectoryCommand::Details { ticket, .. }
@@ -548,6 +559,9 @@ impl DirectoryClient {
             }
         }
         if searches.contains(&session) {
+            if matches!(command, DirectoryCommand::FocusFile { .. }) {
+                return Err("File focus requires an ordinary directory".into());
+            }
             if matches!(command, DirectoryCommand::Compare { .. }) {
                 return Err("Folder comparison requires an ordinary directory".into());
             }

@@ -401,6 +401,35 @@ pub(crate) fn subtitle(text: impl Into<SharedString>, theme: &ThemeSnapshot) -> 
         .child(text.into())
 }
 
+pub(crate) fn section(theme: &ThemeSnapshot, accent: Option<u32>) -> Div {
+    let (fill, border) = match accent {
+        Some(ink) => (
+            ui_style::blend(ink, theme.panel, 0.085),
+            ui_style::blend(ink, theme.border, 0.28),
+        ),
+        None => (theme.panel, theme.border),
+    };
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(theme.gap * 0.75))
+        .p(px(theme.gap))
+        .rounded(px(ui_style::CornerRadii::new(theme).surface))
+        .border_1()
+        .border_color(rgb(border))
+        .bg(ui_style::surface(theme, fill))
+}
+
+pub(crate) fn section_title(text: impl Into<SharedString>, color: u32, theme: &ThemeSnapshot) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(theme.details_font_size))
+        .text_color(rgb(color))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
 pub(crate) fn heading(title: impl Into<SharedString>, glyph: Glyph, theme: &ThemeSnapshot) -> Div {
     div()
         .w_full()

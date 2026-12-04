@@ -15,6 +15,25 @@ fn toolbar_popup_anchor(key: &str, bounds: Bounds<Pixels>) -> Point<Pixels> {
 }
 
 impl Browser {
+    pub(crate) fn toolbar_menu_expanded(&self, key: &str, cx: &App) -> Option<bool> {
+        if !self.is_primary { return None; }
+        let current = self.approved_chrome.current_main == Some(key)
+            && self.current_chrome_menu().is_some();
+        let search = self.tabs[self.active].kind == TabKind::Search;
+        match key {
+            "filter-menu" if search => Some(self.active_search_panel(cx).read(cx)
+                .popup_trigger_open(search_ui::Flyout::Matching)),
+            "sort-menu" if search => Some(self.active_search_panel(cx).read(cx)
+                .popup_trigger_open(search_ui::Flyout::Sort)),
+            "filter-menu" => Some(self.listing_filter_active(cx) && self.search_panel.read(cx).folder_popup_open()),
+            "view-menu" => Some(current || self.view_menu.open),
+            "collection" => Some(self.collection.open && self.operations.read(cx).conflict.is_none()),
+            "menu" => Some(current || self.menu),
+            "toolbar-new-folder" | "sort-menu" | "split-workspace" => Some(current),
+            _ => None,
+        }
+    }
+
     pub(super) fn toolbar_item_command(&mut self, key: &'static str, overflow: bool, cx: &mut Context<Self>) {
         if self.is_primary && overflow && matches!(key,"toolbar-new-folder"|"sort-menu"|"view-menu"|"filter-menu"|"folder-size-menu"|"split-workspace"|"recycle-empty") {
             // The original trigger may be hidden after reflow. Anchor its native
@@ -40,7 +59,12 @@ impl Browser {
             self.close_chrome_menu();
             let kind=if key=="sort-menu"{search_ui::Flyout::Sort}else{search_ui::Flyout::Matching};
             let bounds=self.approved_chrome.trigger_bounds.get(key).copied();
-            self.active_search_panel(cx).update(cx,|panel,cx|panel.toggle_host_popup(kind,bounds,cx));return;
+            let focus = self.semantic_focus(button_ids::node(if overflow { "menu" } else { key }), cx);
+            self.active_search_panel(cx).update(cx, |panel, cx| {
+                panel.bind_host_popup_focus(kind, focus);
+                panel.toggle_host_popup(kind, bounds, cx);
+            });
+            return;
         }
         if key=="filter-menu" {if self.chrome_action_enabled(key,cx){self.begin_main_filter(cx);}return;}
         if key=="split-workspace" {

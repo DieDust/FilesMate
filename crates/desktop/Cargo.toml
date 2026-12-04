@@ -22,7 +22,13 @@ gpui.workspace = true
 notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-image = { version = "=0.25.10", default-features = false, features = ["bmp", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "png", "jpeg", "webp"] }
+png = "=0.18.1"
+oxipng = { version = "=10.2.1", default-features = false }
+quantizr = "=1.4.3"
+libwebp-sys = "=0.14.4"
+tempfile = "=3.27.0"
+lopdf = { version = "=0.47.0", default-features = false }
 raw-window-handle = "=0.6.2"
 windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"] }
 

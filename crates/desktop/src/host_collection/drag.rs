@@ -57,6 +57,7 @@ impl ReferenceDrag {
 pub(crate) enum DropDestination {
     References { surface: fm_settings::bookmarks::Surface, before: Option<u64>, folder: Option<u64> },
     Tabs,
+    PaneTabs(workspace_host::FolderTabTarget),
     Directory { file: LocatedFile, origin: CommandOrigin, row: Option<RowId> },
     Recycle { origin: CommandOrigin },
 }
@@ -96,7 +97,7 @@ impl Browser {
         if paths.move_transfer().is_some() {
             match destination {
                 DropDestination::Directory{file,origin,row}=>self.receive_native_move(paths,file,origin,row,cx),
-                DropDestination::References{..}|DropDestination::Tabs|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
+                DropDestination::References{..}|DropDestination::Tabs|DropDestination::PaneTabs(_)|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
             }
             return;
         }
@@ -123,6 +124,16 @@ impl Browser {
         if let Some(file) = file {
             self.receive_drop(Incoming::Pin(file), DropDestination::bookmark_group(folder),
                 Modifiers::default(), cx);
+        }
+    }
+
+    pub(crate) fn receive_tab_reference(&mut self, drag: &navigation::PinDrag,
+        destination: DropDestination, cx: &mut Context<Self>) {
+        if drag.directory == Some(false) { return; }
+        let captured = drag.original.iter().find(|pin| pin.id == drag.id && pin.unavailable.is_none());
+        let current = self.reference_drop_directory(drag.surface, drag.id, cx);
+        if let Some(file) = current.filter(|file| captured.is_some_and(|pin| pin.directory == *file)) {
+            self.receive_drop(Incoming::Pin(file), destination, Modifiers::default(), cx);
         }
     }
 
@@ -205,7 +216,7 @@ impl Browser {
             } else { captured.ok_or("拖放源缺失")? };
             use fm_platform_windows::native_drag as native;
             let kind = match &background_destination {
-                DropDestination::Tabs => {native::validate_directory_references(&files)?; None},
+                DropDestination::Tabs | DropDestination::PaneTabs(_) => {native::validate_directory_references(&files)?; None},
                 DropDestination::References { .. } => {
                     for file in &files {
                         let entry=fm_platform_windows::inspect(&file.path).map_err(|e|e.to_string())?;
@@ -263,6 +274,11 @@ impl Browser {
                             s.navigation_drop_notice("拖放期间目录已变化；未新增标签".into(),cx);return;
                         }
                         s.commit_dropped_tabs(&files,cx);
+                    },
+                    DropDestination::PaneTabs(target) => {
+                        if s.tabs[s.active].session.directory == source_directory {
+                            workspace_host::open_dropped_folder_tabs(s, target, files, cx);
+                        }
                     },
                     DropDestination::References { surface, before, folder } => {
                         // Prepare the entire batch against a clone. Capacity, bad
@@ -420,7 +436,7 @@ impl Browser {
                 }
                 match result {
                     Ok(candidate)=>{if s.collection_commit(original.revision,candidate,cx) {
-                        s.collection.open=true;s.collection.focus_pending=true;
+                        s.collection.set_open(true, true);
                         s.operation_error(fm_settings::localization::tr("已加入收纳引用；原文件保持原位").into(),cx);
                     }},
                     Err(error)=>s.operation_error(error,cx),

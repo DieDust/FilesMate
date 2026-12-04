@@ -64,10 +64,11 @@ pub(super) fn snapshot_row(index:usize,entry:&fm_platform_windows::shell_menu::I
 
 
 const NATIVE_FALLBACK_FIRST: u64 = 7_980_000;
+pub(super) const PROJECTED_FIRST: u64 = 7_970_000;
 const PROJECTED_NODE_LIMIT: u64 = 4224;
 
 pub(super) fn native_node(id: u64) -> Option<u32> {
-    id.checked_sub(7_970_000).filter(|&node| node < PROJECTED_NODE_LIMIT).map(|node| node as u32)
+    id.checked_sub(PROJECTED_FIRST).filter(|&node| node < PROJECTED_NODE_LIMIT).map(|node| node as u32)
 }
 
 pub(super) fn is_native_menu_fallback(id: u64) -> bool {
@@ -100,7 +101,7 @@ pub(super) fn projected_rows<'a>(
         needs_native_menu |= entry.owner_drawn_needs_native_menu();
         if entry.separator {
             rows.push(Item::separator());
-        } else if !entry.label.replace('&', "").trim().is_empty() {
+        } else if entry.enabled && !entry.label.replace('&', "").trim().is_empty() {
             rows.push(projected_row(id, entry, available, branches, full_menu_actions));
         }
     }
@@ -121,7 +122,7 @@ pub(super) fn projected_row(node:u32,entry:&fm_platform_windows::shell_menu::Ite
     branches:&std::collections::BTreeMap<u32,fm_application::native_shell_menu::ProjectedBranch>,
     full_menu_actions:&mut BTreeSet<u64>)->crate::chrome_ui::model::Item{
  use crate::chrome_ui::model::Item;
- let id=7_970_000+node as u64;
+ let id=PROJECTED_FIRST+node as u64;
  let label=entry.label.replace('&',"");
  let mut row=if entry.submenu{
     let children=if let Some(branch)=branches.get(&node){

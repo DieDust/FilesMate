@@ -441,18 +441,31 @@ impl Browser {
                     .w(px(width)).max_w(px(width)).overflow_hidden()
                     .when(navigation::pin_source_placeholder(cx.entity_id(),bookmarks::Surface::Bar,id,cx), |d| d.opacity(0.35))
                     .track_focus(&focus)
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                        if !event.modifiers.modified() {
+                            s.open_reference_in_tab(bookmarks::Surface::Bar, id, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,_,cx|{
-                        s.functionality.bookmark_context=Some(id);
-                        s.approved_chrome.anchors.insert("bookmark-item-menu",e.position);
-                        s.refresh_main_menu("bookmark-item-menu",cx);cx.stop_propagation();
+                        s.show_reference_menu(bookmarks::Surface::Bar, id, e.position, cx);
+                        cx.stop_propagation();
                     }))
                     .on_drag(pin_drag, |d:&navigation::PinDrag,_,_,cx|navigation::pin_drag_view(d,cx))
                     .on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
                         if e.is_keyboard() || e.click_count() != 1 {cx.stop_propagation();return;}
-                        w.focus(&click_focus);s.open_reference(bookmarks::Surface::Bar,id,cx);cx.stop_propagation();
+                        w.focus(&click_focus);
+                        s.click_reference(bookmarks::Surface::Bar, id, e.modifiers(), cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_action(cx.listener(move |s, _: &crate::PropertiesSelected, _, cx| {
+                        s.show_reference_properties(bookmarks::Surface::Bar, id, cx);
+                        cx.stop_propagation();
                     }))
                     .on_key_down(cx.listener(move |s,e:&KeyDownEvent,w,cx|{
-                        if key_focus.is_focused(w) && matches!(e.keystroke.key.as_str(),"enter"|"space") {
+                        if !key_focus.is_focused(w) { return; }
+                        if s.handle_reference_menu_key(bookmarks::Surface::Bar, id, 1_100_000 + id, e, w, cx) { return; }
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.keystroke.modifiers.modified() {
                             // Consume first: navigation may move focus back to the directory list.
                             cx.stop_propagation();
                             if !e.is_held {s.open_reference(bookmarks::Surface::Bar,id,cx);}

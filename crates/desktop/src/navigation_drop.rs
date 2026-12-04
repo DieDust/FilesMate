@@ -3,8 +3,8 @@
 use crate::*;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum TabTarget { Existing(u64), New(LocatedFile) }
-fn tab_plan(files:&[LocatedFile],existing:&[(u64,Option<LocatedFile>)])->Result<Vec<TabTarget>,String> {
+pub(crate) enum TabTarget { Existing(u64), New(LocatedFile) }
+pub(crate) fn tab_plan(files:&[LocatedFile],existing:&[(u64,Option<LocatedFile>)])->Result<Vec<TabTarget>,String> {
     if files.is_empty() || files.len()>DIRECTORY_OPERATION_LIMIT {
         return Err("拖放需要 1–1024 项；未新增标签".into());
     }
@@ -214,11 +214,27 @@ impl Browser {
             Err(error)=>self.navigation_drop_notice(error,cx),
         }
     }
-    pub(crate) fn drop_tabs_internal(&mut self,source:&FileDrag,cx:&mut Context<Self>) {
-        self.receive_internal_drop(source,host_collection::drag::DropDestination::Tabs,Modifiers::default(),cx);
-    }
-    pub(crate) fn drop_tabs_external(&mut self,paths:&ExternalPaths,cx:&mut Context<Self>) {
-        self.receive_external_drop(paths,host_collection::drag::DropDestination::Tabs,Modifiers::default(),cx);
+    pub(crate) fn tab_folder_drop_target(
+        &self, target: Stateful<Div>, pane: Option<workspace_host::FolderTabTarget>, cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use crate::host_collection::drag::DropDestination;
+        let destination = move || pane.map_or(DropDestination::Tabs, DropDestination::PaneTabs);
+        let hover = ui_style::surface(self.theme.read(cx), self.theme.read(cx).selected);
+        target
+            .drag_over::<FileDrag>(move |d, _, _, _| d.bg(hover))
+            .drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(hover))
+            .drag_over::<navigation::PinDrag>(move |d, drag, _, _| {
+                if drag.directory == Some(false) { d } else { d.bg(hover) }
+            })
+            .on_drop(cx.listener(move |host, files: &FileDrag, _, cx| {
+                host.receive_internal_drop(files, destination(), Modifiers::default(), cx);
+            }))
+            .on_drop(cx.listener(move |host, paths: &ExternalPaths, _, cx| {
+                host.receive_external_drop(paths, destination(), Modifiers::default(), cx);
+            }))
+            .on_drop(cx.listener(move |host, drag: &navigation::PinDrag, _, cx| {
+                host.receive_tab_reference(drag, destination(), cx);
+            }))
     }
     pub(crate) fn commit_dropped_tabs(&mut self,files:&[LocatedFile],cx:&mut Context<Self>) {
         if self.approved_chrome.batch_closing_tabs || self.pending_tab_close.is_some() || self.session_closing.is_some() {

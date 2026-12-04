@@ -30,7 +30,7 @@ impl Viewport {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelSize { pub width: u32, pub height: u32 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode { #[default] FitPage, FitWidth, Percent(u16) }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rotation { #[default] R0, R90, R180, R270 }

@@ -17,7 +17,7 @@ impl Browser {
  }
  pub(crate) fn preflight_tab_snapshot(&self,records:Vec<fm_settings::SavedTab>,cx:&App)->Result<(),String>{
   let p=self.preferences.read(cx);let mut snapshot=fm_settings::Snapshot{schema:fm_settings::SCHEMA,revision:p.revision,preferences:p.prefs.clone()};
-  let closed=self.closed_tabs.iter().filter(|c| c.saved.options.index_directory.is_none()).map(|c|c.saved.clone()).collect();
+  let closed=self.closed_tabs.iter().filter_map(|c| c.saved.as_ref()).filter(|saved| saved.options.index_directory.is_none()).cloned().collect();
   preflight_snapshot(&mut snapshot,self.is_primary,records,closed)
  }
  /// Only recovery may temporarily add a nonpersistent Home beyond the cap.

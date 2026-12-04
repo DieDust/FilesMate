@@ -2,6 +2,7 @@
 //! Fluent glyph evidence: legacy CommandCatalog, QuickPreview and native transport controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glyph {
+    Keyboard,
     Check,
     ChevronRight,
     ChevronDown,
@@ -65,6 +66,7 @@ pub enum Glyph {
 impl Glyph {
     pub fn text(self) -> &'static str {
         match self {
+            Self::Keyboard => "\u{e765}",
             Self::Tag => "\u{e8ec}",
             Self::Hidden => "\u{ed1a}",
             Self::Calendar => "\u{e787}",
@@ -586,7 +588,7 @@ impl CommandId {
             ),
             Self::PinPreview => (
                 "preview-pin",
-                fm_settings::localization::tr("\u{56fa}\u{5b9a}\u{9884}\u{89c8}"),
+                fm_settings::localization::tr("preview.window.topmost"),
                 Some(Glyph::Pin),
                 "",
             ),
@@ -801,9 +803,35 @@ pub fn resolve(id: CommandId, state: CommandState) -> Presentation {
     }
 }
 impl Presentation {
-    pub fn tooltip(&self) -> String {
+    pub fn tooltip(&self, cx: &gpui::App) -> String {
+        use crate::shortcuts::{Command, current_label};
         let mut text = self.spec.label.to_owned();
-        let shortcut=if self.spec.id==CommandId::SearchWindow {crate::quick_hotkey::snapshot().filter(|s|s.registered).map_or_else(String::new,|s|s.binding)} else {self.spec.shortcut.to_owned()};
+        let action = match self.spec.id {
+            CommandId::Back => Some(Command::Back),
+            CommandId::Forward => Some(Command::Forward),
+            CommandId::Parent => Some(Command::Parent),
+            CommandId::Refresh | CommandId::RefreshPreview => Some(Command::Refresh),
+            CommandId::CopyFiles => Some(Command::Copy),
+            CommandId::CutFiles => Some(Command::Cut),
+            CommandId::PasteFiles => Some(Command::Paste),
+            CommandId::Rename => Some(Command::Rename),
+            CommandId::Properties => Some(Command::Properties),
+            CommandId::NewFolder => Some(Command::NewFolder),
+            CommandId::Undo => Some(Command::Undo),
+            CommandId::Redo => Some(Command::Redo),
+            CommandId::NewTab => Some(Command::NewTab),
+            CommandId::CloseTab => Some(Command::CloseTab),
+            CommandId::QuickPreview => Some(Command::QuickPreview),
+            CommandId::PreviewPane => Some(Command::Inspector),
+            _ => None,
+        };
+        let shortcut = if let Some(action) = action {
+            current_label(action, cx).unwrap_or_default()
+        } else if self.spec.id == CommandId::SearchWindow {
+            crate::quick_hotkey::snapshot().filter(|s| s.registered).map_or_else(String::new, |s| s.binding)
+        } else {
+            self.spec.shortcut.to_owned()
+        };
         if !shortcut.is_empty() {
             text.push_str(" · ");
             text.push_str(&shortcut);

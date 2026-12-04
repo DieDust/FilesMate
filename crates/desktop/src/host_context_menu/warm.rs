@@ -1,0 +1,272 @@
+//! Prepare the real Shell inventory for the exact item under the pointer.
+use super::{Binding, Browser, Duration, Instant, mpsc};
+use fm_application::native_shell_menu::{Controller, Phase};
+use fm_contracts::{Cancel, ExecutionScope, LocatedFile, item_interaction::ItemKey};
+use fm_platform_windows::shell_menu::{self, Mode, Request, Target};
+use gpui::Context;
+use std::path::{Component, Prefix};
+
+const DWELL: Duration = Duration::from_millis(140);
+const BUILD_BUDGET: Duration = Duration::from_millis(1200);
+const INVENTORY_LIFETIME: Duration = Duration::from_secs(7);
+
+type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
+
+#[derive(Default)]
+pub(crate) struct WarmMenu {
+    pending: Option<Pending>,
+}
+
+struct Pending {
+    binding: Binding,
+    files: Vec<LocatedFile>,
+    owner_hwnd: i64,
+    scope: ExecutionScope,
+    due: Instant,
+    started: Option<Instant>,
+    cancel: Cancel,
+    roots: Option<Roots>,
+    controller: Controller,
+    exhausted: bool,
+}
+
+pub(super) enum Prepared {
+    Roots(Roots, Cancel),
+    Native(Controller),
+}
+
+impl WarmMenu {
+    fn stage(
+        &mut self,
+        binding: Binding,
+        files: Vec<LocatedFile>,
+        owner_hwnd: i64,
+        scope: ExecutionScope,
+    ) {
+        if self.pending.as_ref().is_some_and(|last| {
+            last.binding.ticket == binding.ticket
+                && last.binding.query_generation == binding.query_generation
+                && last.files == files
+                && last.scope == scope
+        }) {
+            return;
+        }
+        self.clear();
+        self.pending = Some(Pending {
+            binding,
+            files,
+            owner_hwnd,
+            scope,
+            due: Instant::now() + DWELL,
+            started: None,
+            cancel: Cancel::default(),
+            roots: None,
+            controller: Controller::default(),
+            exhausted: false,
+        });
+    }
+
+    pub(super) fn clear(&mut self) {
+        if let Some(mut pending) = self.pending.take() {
+            pending.cancel.cancel();
+            pending.controller.close();
+        }
+    }
+
+    pub(super) fn expedite(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.due = Instant::now();
+        }
+    }
+
+    fn poll(&mut self, current: Option<Binding>, available: bool) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        if !available
+            || current.is_none_or(|binding| {
+                binding.ticket != pending.binding.ticket
+                    || binding.query_generation != pending.binding.query_generation
+            })
+        {
+            self.clear();
+            return;
+        }
+        if pending.exhausted {
+            return;
+        }
+        pending.controller.poll(pending.binding);
+        let now = Instant::now();
+        if let Some(started) = pending.started {
+            let budget = if pending.controller.phase() == &Phase::Ready {
+                INVENTORY_LIFETIME
+            } else {
+                BUILD_BUDGET
+            };
+            if now.duration_since(started) >= budget
+                || matches!(pending.controller.phase(), Phase::Failed(_))
+            {
+                pending.cancel.cancel();
+                pending.controller.close();
+                pending.roots = None;
+                pending.exhausted = true;
+                return;
+            }
+        } else if now >= pending.due {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (files, scope, cancel) = (
+                pending.files.clone(),
+                pending.scope.clone(),
+                pending.cancel.clone(),
+            );
+            pending.started = Some(now);
+            if std::thread::Builder::new()
+                .name("fm-shell-hover-roots".into())
+                .spawn(move || {
+                    let _ = tx.send(shell_menu::capture_roots_scoped(&files, &scope, &cancel));
+                })
+                .is_ok()
+            {
+                pending.roots = Some(rx);
+            }
+        }
+        let roots = pending.roots.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(roots) => Some(roots),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Shell root capture stopped".into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
+        if let Some(roots) = roots {
+            pending.roots = None;
+            let result = roots.and_then(|roots| {
+                pending.controller.open(
+                    &super::helper_path()?,
+                    pending.binding,
+                    Request {
+                        version: shell_menu::VERSION,
+                        token: 1,
+                        parent_pid: std::process::id(),
+                        owner: pending.owner_hwnd,
+                        mode: Mode::Interactive,
+                        target: Target::Items,
+                        files: pending.files.clone(),
+                        roots,
+                        extended: false,
+                    },
+                )
+            });
+            if result.is_err() {
+                pending.exhausted = true;
+            }
+        }
+    }
+
+    pub(super) fn take(&mut self, binding: Binding, files: &[LocatedFile]) -> Option<Prepared> {
+        let mut pending = self.pending.take()?;
+        if pending.exhausted
+            || pending.binding.owner != binding.owner
+            || pending.binding.ticket != binding.ticket
+            || pending.binding.query_generation != binding.query_generation
+            || files.len() != pending.files.len()
+            || !pending.files.iter().all(|item| files.contains(item))
+        {
+            pending.cancel.cancel();
+            return None;
+        }
+        if pending.controller.adopt_prepared(binding) {
+            return Some(Prepared::Native(pending.controller));
+        }
+        pending
+            .roots
+            .map(|roots| Prepared::Roots(roots, pending.cancel))
+    }
+}
+
+impl Drop for WarmMenu {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Browser {
+    pub(crate) fn prepare_file_context_for_pointer(
+        &mut self,
+        index: usize,
+        key: ItemKey,
+        cx: &Context<Self>,
+    ) {
+        if self.file_context_requested() {
+            return;
+        }
+        let Some(current) = self.file_context(cx) else {
+            return;
+        };
+        let Some(row) = self
+            .row(index)
+            .filter(|row| row.available && !row.entry.is_link)
+        else {
+            return;
+        };
+        if self.interaction_key(index) != Some(key) {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let Some(view) = &tab.view else {
+            return;
+        };
+        let files = if row.selected && view.selected > 1 {
+            // Only prime a batch if all of it is present in the accepted projection.
+            if view.selected > 32 {
+                self.file_context_warm.clear();
+                return;
+            }
+            let selected = tab
+                .cache
+                .values()
+                .filter(|row| row.selected && row.available && !row.entry.is_link)
+                .map(|row| row.entry.file.clone())
+                .collect::<Vec<_>>();
+            if selected.len() != view.selected {
+                self.file_context_warm.clear();
+                return;
+            }
+            selected
+        } else {
+            vec![row.entry.file.clone()]
+        };
+        if files.iter().any(|file| !matches!(file.path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))))
+            || files.iter().any(|file| file.path.parent() != files[0].path.parent())
+        {
+            self.file_context_warm.clear();
+            return;
+        }
+        let hub = self.operations.read(cx);
+        if !hub.shell_available()
+            || !hub.shell.controller.is_stopped()
+            || hub.shell.reservation.is_some()
+        {
+            self.file_context_warm.clear();
+            return;
+        }
+        let mut binding = current.binding;
+        binding.menu_generation = 0;
+        self.file_context_warm.stage(
+            binding,
+            files,
+            self.native_handle as i64,
+            hub.runtime.system_scope(hub.roots.clone()),
+        );
+    }
+
+    pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
+        let current = self.file_context(cx).map(|context| context.binding);
+        let hub = self.operations.read(cx);
+        self.file_context_warm.poll(
+            current,
+            hub.shell_available()
+                && hub.shell.reservation.is_none()
+                && hub.shell.controller.is_stopped()
+                && self.session_closing.is_none(),
+        );
+    }
+}

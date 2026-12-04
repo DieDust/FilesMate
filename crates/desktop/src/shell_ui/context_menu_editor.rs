@@ -1,7 +1,7 @@
 //! A selected-parent menu preview. Editing never invokes file or native commands.
 use crate::{Browser,semantic,ui_style,ui_catalog::Glyph,settings_tab::appearance::{MenuScrollArea, SettingsUi}};
 use gpui::{prelude::*,*};
-use fm_settings::context_menu::{ContextMenuPreferences,tree::{MenuTree,Kind,Node,Error,NATIVE_ESCAPE}};
+use fm_settings::context_menu::{COMPRESS_COPY,ContextMenuPreferences,SEARCH_COMMANDS,tree::{MenuTree,Kind,Node,Error,NATIVE_ESCAPE}};
 use fm_contracts::{ThemeSnapshot,context_menu::MENU_COMMANDS};
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "context_menu_editing.rs"]
@@ -59,7 +59,7 @@ fn drag_preview(value: &Drag, offset: Point<Pixels>, _: &mut Window, cx: &mut Ap
 fn label(n:&Node)->String{match &n.kind{
  Kind::Group(s)=>s.clone(),Kind::Separator=>tr("分隔线").into(),Kind::Command(key)=>{
   if let Some(s)=key.strip_prefix("shell:"){return s.replace('&',"");}
-  match key.as_str(){"system-reveal"=>tr("在文件夹中定位").into(),"system-preview"=>tr("预览").into(),NATIVE_ESCAPE=>tr("显示完整 Windows 菜单").into(),_=>MENU_COMMANDS.iter().find(|s|s.key==key).map(|s|fm_settings::localization::tr(s.label).into()).unwrap_or_else(||key.clone())}
+  match key.as_str(){"system-reveal"=>tr("在文件夹中定位").into(),"system-preview"=>tr("预览").into(),SEARCH_COMMANDS=>tr("commands.find_in_menu").into(),COMPRESS_COPY=>tr("compression.command").into(),NATIVE_ESCAPE=>tr("显示完整 Windows 菜单").into(),_=>MENU_COMMANDS.iter().find(|s|s.key==key).map(|s|fm_settings::localization::tr(s.label).into()).unwrap_or_else(||key.clone())}
  }}}
 fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink: u32) -> AnyElement {
     if let Kind::Command(key) = &node.kind {
@@ -70,7 +70,7 @@ fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink
     ui_style::glyph(glyph(node), side, ink).into_any_element()
 }
 
-fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,_=>Glyph::More},Kind::Separator=>Glyph::More}}
+fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,SEARCH_COMMANDS=>Glyph::Search,COMPRESS_COPY=>Glyph::Files,_=>Glyph::More},Kind::Separator=>Glyph::More}}
 fn locked(n:&Node)->bool{matches!(&n.kind,Kind::Command(k)if k==NATIVE_ESCAPE)}
 fn menu_edit_error(error:Error)->&'static str{tr(match error{
  Error::InvalidTarget=>"请选择另一位置放下",

@@ -1,6 +1,4 @@
-//! Integration seam for authentic outer Preferences and the current Store queue.
-//! No extra setting, no renderer/validator/engine dispatch, no file I/O.
-//! Place alongside sealed compat_order.rs, not the retired nested enum stage.
+//! Project the settings editor's order into the search preferences and writer.
 use super::compat_order::{self, Error as RuleError, Lane, Rank, KEY};
 use fm_settings::{Preferences, Snapshot, SCHEMA};
 use serde_json::Value;
@@ -18,22 +16,30 @@ pub(crate) const DEFAULT_CUSTOM_ORDER: [&str; 8] = [
     REGISTERED_APPS, "folder", "document", "image", "media", "shortcut", "application", "other",
 ];
 
-pub(crate) fn displayed_order(prefs: &Preferences) -> Vec<&'static str> {
-    let mut order = Vec::with_capacity(FILE_TYPES.len() + 1);
-    if let Effective::Valid(rank) = read_effective(prefs) {
-        let observed = if rank.mirror_conflict() { &rank.observed_legacy } else { &rank.order };
-        for name in observed {
-            if name == REGISTERED_APPS { order.push(REGISTERED_APPS); }
-            else if let Some((key, _)) = FILE_TYPES.into_iter().find(|(key, _)| name == key) { order.push(key); }
-        }
-        if rank.lane == Lane::Legacy && !order.contains(&REGISTERED_APPS) {
-            order.insert(0, REGISTERED_APPS);
+pub(crate) fn displayed_order(prefs: &Preferences) -> Vec<String> {
+    displayed_order_for(&read_effective(prefs))
+}
+
+pub(crate) fn displayed_order_for(effective: &Effective) -> Vec<String> {
+    let mut order = Vec::new();
+    if let Effective::Valid(rank) = effective {
+        order = if rank.mirror_conflict() {
+            rank.observed_legacy.clone()
+        } else if rank.order.is_empty() {
+            rank.saved_order.clone()
+        } else {
+            rank.order.clone()
+        };
+        if rank.lane == Lane::Legacy && !order.is_empty() {
+            order.insert(0, REGISTERED_APPS.to_owned());
         }
     }
-    for (name, _) in FILE_TYPES {
-        if !order.contains(&name) { order.push(name); }
+    if order.is_empty() {
+        return DEFAULT_CUSTOM_ORDER.into_iter().map(str::to_owned).collect();
     }
-    if !order.contains(&REGISTERED_APPS) { order.push(REGISTERED_APPS); }
+    for name in FILE_TYPES.map(|(name, _)| name).into_iter().chain([REGISTERED_APPS]) {
+        if !order.iter().any(|key| key == name) { order.push(name.to_owned()); }
+    }
     order
 }
 
@@ -42,7 +48,6 @@ pub(crate) enum Effective {
     Valid(Rank),
     // Scoped to this ranking feature. Never substitute an old/raw selection.
     Unavailable(RuleError),
-    EncodingUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,7 +66,7 @@ impl Effective {
     pub(crate) fn availability(&self) -> Availability {
         let Self::Valid(rank) = self else { return Availability::Unavailable; };
         if rank.mirror_conflict() { return Availability::MirrorConflict; }
-        if !rank.projected().is_empty() { return Availability::RequiresTypedFiles; }
+        if rank.order.iter().any(|kind| kind != REGISTERED_APPS) { return Availability::RequiresTypedFiles; }
         if rank.lane == Lane::Canonical && !rank.order.is_empty() {
             // The trusted parser admits exactly one remaining non-file kind
             // and disallows any duplicate.
@@ -73,37 +78,21 @@ impl Effective {
 }
 
 pub(crate) fn read_effective(p: &Preferences) -> Effective {
-    let Ok(raw) = serde_json::to_value(&p.search.ranking.type_priority) else {
-        return Effective::EncodingUnavailable;
-    };
-    // Reuse the sealed parser without serializing/allocating unrelated prefs.
-    let mut view = serde_json::json!({"search":{"ranking":{"type_priority":raw}}});
-    if let Some(envelope) = p.extensions.get(KEY) {
-        let Some(obj) = envelope.as_object() else {
-            return Effective::Unavailable(RuleError::Shape("order extension"));
-        };
-        let Some(version) = obj.get("version").and_then(Value::as_u64) else {
-            return Effective::Unavailable(RuleError::Shape("order version"));
-        };
-        if version != compat_order::VERSION {
-            return Effective::Unavailable(RuleError::UnsupportedVersion(version));
-        }
-        let Some(order) = obj.get("order").and_then(Value::as_array) else {
-            return Effective::Unavailable(RuleError::Shape("canonical order missing or invalid"));
-        };
-        if order.len() > 8 {
-            return Effective::Unavailable(RuleError::Shape("type count"));
-        }
-        if order.iter().any(|kind| kind.as_str().is_none_or(|s| s.len() > 24)) {
-            return Effective::Unavailable(RuleError::Shape("type name"));
-        }
-        // Read path is bounded even if a future/opaque peer value is large.
-        // Its complete bytes still ride the whole writer snapshot, unchanged.
-        view[KEY] = serde_json::json!({"version":version,"order":order});
-    }
-    match compat_order::read(&view) {
+    let observed = p.search.ranking.type_priority.iter().filter_map(|kind| {
+        FILE_TYPES.iter().find(|(_, value)| value == kind).map(|(key, _)| (*key).to_owned())
+    }).collect();
+    match compat_order::read_envelope(p.extensions.get(KEY), observed) {
         Ok(rank) => Effective::Valid(rank),
         Err(error) => Effective::Unavailable(error),
+    }
+}
+
+/// Older preference writers can retain the envelope while dropping the typed rules.
+pub(crate) fn adopt_extension_order(prefs: &mut Preferences) {
+    if let Effective::Valid(rank) = read_effective(prefs)
+        && rank.lane == Lane::Canonical && !rank.mirror_conflict()
+    {
+        prefs.search.ranking.extension_priority = rank.projected_extensions();
     }
 }
 

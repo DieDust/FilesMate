@@ -243,6 +243,26 @@ impl ContentView {
             }
         }
     }
+
+    fn indexed_type_order(&self, cx: &App) -> fm_contracts::SearchRanking {
+        let global = matches!(&self.scope, Scope::Indexed { visibility, .. } if visibility.directory.is_none());
+        let preferences = crate::shared_preferences::entity(cx);
+        let mut ranking = crate::host_search_page::result_ranking(&preferences.read(cx).prefs.search, global, true);
+        // Body modes retain their existing tie order and only reuse the type rules.
+        ranking.smart_enabled = false;
+        ranking.secondary_sort = None;
+        ranking.secondary_descending = false;
+        ranking
+    }
+
+    fn merge_indexed_hits(&mut self, rows: Vec<body::Hit>, cx: &App) {
+        self.merge_hits(rows);
+        let ranking = self.indexed_type_order(cx);
+        if ranking.priority_count() != 0 {
+            self.hits.sort_by_cached_key(|hit| fm_index::type_rank(&hit.entry.name, hit.entry.is_dir, &ranking));
+            self.reindex_hits();
+        }
+    }
     fn epoch(&self) -> u64 {
         match &self.scope {
             Scope::Folder { worker, .. } => worker.epoch.load(Ordering::Acquire),
@@ -343,20 +363,21 @@ impl ContentView {
         };
         let cancel = fm_contracts::Cancel::default();
         self.names_request = Some(cancel.clone());
+        let ranking = self.indexed_type_order(cx);
         let background = cx.background_executor().clone();
         let started = Instant::now();
         cx.spawn(async move |view, cx| {
             if debounce { Timer::after(Duration::from_millis(180)).await; }
             if cancel.is_cancelled() { return; }
             let ticket = query.ticket;
-            let batches = body_progress::start_names(query, cancel.clone(), &background);
+            let batches = body_progress::start_names(query, ranking, cancel.clone(), &background);
             let mut first = true;
             while let Ok(rows) = batches.recv().await {
                 if cancel.is_cancelled() { return; }
                 let keep = view.update(cx, |page, cx| {
                     if page.ticket != ticket || page.mode != Mode::Both { return false; }
                     let count = rows.len();
-                    page.merge_hits(rows);
+                    page.merge_indexed_hits(rows, cx);
                     if std::mem::take(&mut first) {
                         body_progress::record_first_batch("main", "names", ticket, started, count);
                     }
@@ -390,7 +411,7 @@ impl ContentView {
                     match update {
                         body_progress::Update::Rows(rows) => {
                             let count = rows.len();
-                            view.merge_hits(rows);
+                            view.merge_indexed_hits(rows, cx);
                             if std::mem::take(&mut first) {
                                 body_progress::record_first_batch("main", "body", ticket, started, count);
                             }
@@ -454,6 +475,19 @@ impl ContentView {
         cmd: SystemCommand,
         cx: &App,
     ) -> semantic::Command {
+        Self::result_action(view, hit, cmd, false, cx)
+    }
+
+    pub(crate) fn folder_tab_action(
+        view: &Entity<Self>, hit: &body::Hit, cx: &App,
+    ) -> Option<semantic::Command> {
+        (hit.entry.is_dir && !hit.entry.is_link)
+            .then(|| Self::result_action(view, hit, SystemCommand::Open, true, cx))
+    }
+
+    fn result_action(
+        view: &Entity<Self>, hit: &body::Hit, cmd: SystemCommand, new_folder_tab: bool, cx: &App,
+    ) -> semantic::Command {
         let self_ref = view.downgrade();
         let state = view.read(cx);
         let ticket = state.ticket;
@@ -481,6 +515,11 @@ impl ContentView {
                     && v.hits.iter().any(|h| h.file == file)
             });
             if !valid || !indexed.map_or_else(|| body::current(&file), |show| body::indexed::current(&entry, show)) {
+                return;
+            }
+            if new_folder_tab {
+                let destination = host.clicked_new_tab_destination(cx);
+                host.open_verified_clicked_tab(tab, file.clone(), destination, cx);
                 return;
             }
             if cmd == SystemCommand::Reveal {

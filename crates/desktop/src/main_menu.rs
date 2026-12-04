@@ -782,9 +782,9 @@ impl Browser {
             s.toggle_operation_details(cx);
         }));
         rows.push(b.item(68651,fm_settings::localization::tr("休眠当前标签页"),Glyph::Folder.into(),self.tabs[self.active].kind==TabKind::Directory,None,|s,cx|s.sleep_active_tab(cx)));
-        rows.push(b.item(68652,fm_settings::localization::tr("重新打开关闭的标签页"),Glyph::History.into(),!self.closed_tabs.is_empty(),None,|s,cx|s.reopen_closed_tab(cx)));
+        rows.push(b.item(68652,fm_settings::localization::tr("重新打开关闭的标签页"),Glyph::History.into(),self.can_reopen_closed_tab(),None,|s,cx|s.reopen_closed_tab(cx)));
         let history=self.operations.read(cx);
-        rows.push(b.item(68654,fm_settings::localization::tr("撤销"),Glyph::Undo.into(),history.history.as_ref().and_then(|h|operation_history::undo_target(h,history.busy)).is_some(),None,|s,cx|s.operations.update(cx,|h,cx|h.undo(cx))));
+        rows.push(b.item(68654,fm_settings::localization::tr("撤销"),Glyph::Undo.into(),self.recent_undo_action(cx).is_some(),None,|s,cx|s.undo_recent(cx)));
         rows.push(b.item(68655,fm_settings::localization::tr("重做"),Glyph::Redo.into(),history.history.as_ref().and_then(|h|operation_history::redo_target(h,history.busy)).is_some(),None,|s,cx|s.operations.update(cx,|h,cx|h.history_command(FileCommand::Redo,cx))));
         let tabs=vec![
             b.item(68660,fm_settings::localization::tr("移到另一个窗口"),Glyph::Move.into(),true,None,|s,cx|s.transfer_active_to_other_window(cx)),

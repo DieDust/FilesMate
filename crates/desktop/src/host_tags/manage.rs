@@ -85,7 +85,6 @@ impl Browser {
                         if batch {
                             if let Some(state) = host.tags.batch.as_mut() {
                                 state.type_change = if state.type_change == Some(id) { None } else { Some(id) };
-                                state.confirm_delete = false;
                             }
                         } else { host.tags.definition_type = id; }
                         cx.notify();
@@ -290,7 +289,7 @@ impl Browser {
         let count_label = format!("{} {count} {}", tr("已选"), tr("项"));
         let select = tr("全选");
         let clear = tr("清除选择");
-        let delete = if batch.confirm_delete { tr("确认删除所选标签") } else { tr("批量删除") };
+        let delete = tr("批量删除");
         let selection = self.settings_management_flow(width, [
             (self.settings_text_width(&count_label, self.settings_design(cx).field, FontWeight::SEMIBOLD, window, cx),
                 self.settings_subtitle(&count_label, cx).into_any_element()),
@@ -298,7 +297,6 @@ impl Browser {
                 self.settings_management_button(72000, select, Action::Secondary, ready, |host, cx| {
                     if let (Some(batch), Some(catalog)) = (host.tags.batch.as_mut(), host.tags.catalog.as_ref()) {
                         batch.selected = catalog.tags.iter().map(|tag| tag.id).collect();
-                        batch.confirm_delete = false;
                         cx.notify();
                     }
                 }, cx)),
@@ -310,14 +308,9 @@ impl Browser {
             (self.settings_management_button_width(delete, Action::Destructive, window, cx),
                 self.settings_management_button(72002, delete,
                     Action::Destructive, ready && count != 0, move |host, cx| {
-                        if let Some(batch) = host.tags.batch.as_mut() {
-                            if batch.confirm_delete {
-                                let ids = batch.selected.iter().copied().collect();
-                                host.delete_catalog_tags(ids, revision, cx);
-                            } else {
-                                batch.confirm_delete = true;
-                                cx.notify();
-                            }
+                        if let Some(batch) = host.tags.batch.as_ref() {
+                            let ids = batch.selected.iter().copied().collect();
+                            host.delete_catalog_tags(ids, revision, cx);
                         }
                     }, cx)),
         ], cx);
@@ -330,7 +323,6 @@ impl Browser {
                     self.view_available_choice(72010+index as u64, tr(title), batch.color == Some(color), ready, move |host, cx| {
                         if let Some(batch) = host.tags.batch.as_mut() {
                             batch.color = if batch.color == Some(color) { None } else { Some(color) };
-                            batch.confirm_delete = false;
                             cx.notify();
                         }
                     }, cx)
@@ -342,7 +334,7 @@ impl Browser {
                             type_change: batch.type_change, color: batch.color };
                         if host.queue_tag_catalog_edit(command, "bulk", cx) {
                             if let Some(batch) = host.tags.batch.as_mut() {
-                                batch.color = None; batch.type_change = None; batch.confirm_delete = false;
+                                batch.color = None; batch.type_change = None;
                             }
                         }
                     }, cx)))

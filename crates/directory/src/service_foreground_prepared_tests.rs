@@ -39,6 +39,7 @@ fn panel() -> Panel {
         publish_urgent: false,
         pending: None,
         primary: None,
+        file_focus: None,
         dead: false,
         exhaustive: false,
         restore: None,

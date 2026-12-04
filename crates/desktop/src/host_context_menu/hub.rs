@@ -86,7 +86,7 @@ impl OperationHub {
             Ok(history)=>{
                 self.undo_depth=history.undo.len();
                 self.message=if history.outcome_unknown {fm_settings::localization::tr("系统菜单操作结果不明，后续文件写入已暂停").into()}
-                    else if self.shell.controller.effects().files_may_have_changed {fm_settings::localization::tr("已提交给 Windows；实际文件变更由 Windows 完成，无可用的内部撤销记录").into()}
+                    else if self.shell.controller.effects().files_may_have_changed {fm_settings::localization::tr("context.shell.submitted").into()}
                     else {fm_settings::localization::tr("系统菜单已取消，未执行命令").into()};
                 self.history=Some(history);
             },

@@ -8,7 +8,7 @@ impl Browser {
         let session=tab.session.id;let owner=cx.entity().downgrade();let return_focus=self.semantic_focus(68714,cx);
         self.close_chrome_menu();self.advanced_search=false;self.tree_tools=false;
         self.search_panel.update(cx,|panel,cx| {
-            panel.bind_filter_return_focus(return_focus);
+            panel.bind_host_popup_focus(search_ui::Flyout::Matching, return_focus);
             if !panel.preserves_folder_editor(session,std::path::Path::new(&saved.directory)) {
                 panel.restore(saved.clone(),cx);
             }

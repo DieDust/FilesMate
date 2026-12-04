@@ -2,6 +2,7 @@
 //! admit foreground replies and route background replies here before their
 //! ordinary foreground gate. No timer, polling loop, thread or Runtime is added.
 use super::pdf_reader::{Completion, Measurement, Surface};
+use super::pdf_navigation::{Anchor, ReadingKey};
 use fm_application::{
     PdfPreviewOptions, PreviewPixels, Runtime, Session,
     preview_model::{pdf, pdf_reader as model},
@@ -81,7 +82,10 @@ pub(crate) struct Controller {
     last_focus: Option<u32>,
     thumbnail_reveal: Option<u32>,
     reveal_selected_thumbnail: bool,
-    layout_anchor: Option<(f32,super::pdf_navigation::Anchor)>,
+    pending_anchor: Option<Anchor>,
+    visible_anchor: Option<Anchor>,
+    reading_mode: model::Mode,
+    layout_revision: u64,
 }
 impl Controller {
     /// The caller supplies a globally unique Session ID, distinct from its
@@ -107,7 +111,10 @@ impl Controller {
             last_focus: None,
             thumbnail_reveal: None,
             reveal_selected_thumbnail: false,
-            layout_anchor: None,
+            pending_anchor: None,
+            visible_anchor: None,
+            reading_mode: model::Mode::Continuous,
+            layout_revision: 0,
         }
     }
     /// Only the independent popup opts in; the narrow Inspector keeps its own policy.
@@ -173,7 +180,10 @@ impl Controller {
         self.jump_target = None;
         self.navigation_page=None;self.navigation_offset=None;self.navigation_waiting=false;
         self.last_focus = None;
-        self.thumbnail_reveal=None;self.reveal_selected_thumbnail=false;self.layout_anchor=None;
+        self.thumbnail_reveal=None;self.reveal_selected_thumbnail=false;self.pending_anchor=None;
+        self.visible_anchor = None;
+        self.reading_mode = model::Mode::Continuous;
+        self.layout_revision = 0;
         self.surface.reset(retain, cx)
     }
     /// Hide/suspend reading without discarding cached images or reading mode.
@@ -217,19 +227,61 @@ impl Controller {
         self.cancel_pending();
     }
     pub fn set_mode(&mut self, mode: model::Mode) -> bool {
+        let anchor = self.reading_anchor();
         if !self.reader.set_mode(mode) {
             return false;
         }
+        if mode != model::Mode::Overview { self.reading_mode = mode; }
         self.explicit_cancel();
+        self.clear_navigation();
+        self.pending_anchor = anchor;
+        self.layout_revision = self.layout_revision.wrapping_add(1);
         self.latest = None;
         self.candidates.clear();
         true
     }
-    pub fn preserve_navigation_anchor(&mut self) {
-        if self.layout_anchor.is_none() {
-            self.layout_anchor=self.latest.as_ref().and_then(|p|super::pdf_navigation::Anchor::capture(&p.body))
-                .zip(self.body.map(|b|b.viewport.width)).map(|(a,w)|(w,a));
+    pub fn reading_mode(&self) -> model::Mode { self.reading_mode }
+    pub fn layout_revision(&self) -> u64 { self.layout_revision }
+    pub fn reading_anchor(&self) -> Option<Anchor> {
+        self.pending_anchor.or(self.visible_anchor)
+    }
+    pub fn restore_anchor(&mut self, anchor: Anchor) {
+        self.clear_navigation();
+        self.pending_anchor = Some(anchor);
+        self.thumbnail_reveal = Some(anchor.page);
+    }
+    pub fn user_scrolled(&self, measurement: Measurement) -> bool {
+        self.pending_anchor.is_none() && !self.navigation_waiting
+            && self.body.is_some_and(|old| old.viewport == measurement.viewport
+                && (old.offset.y - measurement.offset.y).abs() > 0.5)
+    }
+    fn clear_navigation(&mut self) {
+        self.jump_target = None;
+        self.navigation_page = None;
+        self.navigation_offset = None;
+        self.navigation_waiting = false;
+        self.pending_anchor = None;
+    }
+    pub fn reading_key(&mut self, key: ReadingKey) -> Option<pdf::Action> {
+        if let ReadingKey::Pdf(action) = key { return Some(action); }
+        if let ReadingKey::Screen(direction) = key {
+            if self.mode() == model::Mode::Single {
+                return Some(if direction < 0. { pdf::Action::Prev } else { pdf::Action::Next });
+            }
         }
+        if let (Some(body), Some(plan)) = (self.body, &self.latest) {
+            let height = body.viewport.height;
+            let delta = match key {
+                ReadingKey::Line(direction) => direction * 32.,
+                ReadingKey::Screen(direction) => direction * height * 0.875,
+                ReadingKey::Pdf(_) => unreachable!(),
+            };
+            let mut offset = self.surface.offset(model::Kind::Full);
+            offset.y = (offset.y + delta).clamp(0., (plan.body.content_height - height).max(0.));
+            self.clear_navigation();
+            self.surface.set_offset(model::Kind::Full, offset);
+        }
+        None
     }
     pub fn set_thumbnails(&mut self,enabled:bool) {if self.thumbnails!=enabled {self.toggle_thumbnails();}}
     pub fn toggle_thumbnails(&mut self) -> bool {
@@ -245,6 +297,12 @@ impl Controller {
     pub fn set_measurement(&mut self, kind: model::Kind, measurement: Measurement) -> bool {
         if !valid_measurement(measurement) {
             return false;
+        }
+        if kind == model::Kind::Full && self.pending_anchor.is_none() && self.jump_target.is_none()
+            && self.body.is_some_and(|old| (old.viewport.width - measurement.viewport.width).abs() > 0.5
+                || (old.viewport.height - measurement.viewport.height).abs() > 0.5)
+        {
+            self.pending_anchor = self.reading_anchor();
         }
         if kind==model::Kind::Full && self.navigation_page.is_some() {
             if let Some(expected)=self.navigation_offset {
@@ -271,7 +329,7 @@ impl Controller {
     /// Owner applies its existing pdf::State page action first. This is an
     /// explicit navigation retry for one Cancelled full key, never Failed/Budget.
     pub fn jump(&mut self, page: u32, state: &pdf::State) -> bool {
-        self.layout_anchor=None;
+        self.pending_anchor=None;
         if page >= self.reader.pages() {
             return false;
         }
@@ -297,26 +355,23 @@ impl Controller {
         // Overflow/scrollbar updates arrive in ScrollHandle before the deferred
         // measurement. A render must not replay an acknowledged page jump over
         // that newer real offset. Unacknowledged jumps/reflow anchors stay pinned.
-        if self.navigation_page.is_some()&&!self.navigation_waiting&&self.jump_target.is_none()&&self.layout_anchor.is_none(){
+        if !self.navigation_waiting && self.jump_target.is_none() && self.pending_anchor.is_none()
+            && self.surface.body_scroll.bounds().size.width > gpui::px(0.) {
             let native=self.surface.offset(model::Kind::Full);
             if self.navigation_offset.is_some_and(|expected|(body.offset.y-expected).abs()<=0.75&&(native.y-expected).abs()>0.75){
-                body.offset=native;self.navigation_page=None;self.navigation_offset=None;
-                // Keep self.body until the normal measurement callback consumes
-                // it, so owners still update the visible page-number state.
+                self.navigation_page=None;self.navigation_offset=None;
             }
+            // Plan against the live offset during wheel, hand and rail motion.
+            // Keep the last observation for the owner's page-number publication.
+            body.offset = native;
         }
         let previous_offset=body.offset.y;
-        if let Some((width,anchor))=self.layout_anchor {
-            if (body.viewport.width-width).abs()>0.5 {
-                if let Some(y)=self.reader.offset_for_page(anchor.page,state,body.viewport) {
-                    if let Some(layout)=self.reader.layout(state,body.viewport,y) {
-                        if let Some(top)=anchor.restore(&layout,body.viewport.height) {
-                            body.offset.y=top;self.surface.set_offset(model::Kind::Full,body.offset);self.body=Some(body);
-                            self.navigation_page=None;self.navigation_offset=None;self.navigation_waiting=false;
-                        }
-                    }
-                }
-                self.layout_anchor=None;
+        if let Some(anchor) = self.pending_anchor {
+            if let Some(offset) = self.reader.offset_for_anchor(anchor.page, anchor.fraction, state, body.viewport) {
+                self.clear_navigation();
+                body.offset.y = offset;
+                self.surface.set_offset(model::Kind::Full, body.offset);
+                self.body = Some(body);
             }
         }
         if let Some(page) = self.jump_target.or(self.navigation_page) {
@@ -374,6 +429,11 @@ impl Controller {
         } else {
             None
         };
+        // The thumbnail viewport can invalidate the raster plan before the body
+        // reports its new size. Keep its reading position independently.
+        if self.mode() != model::Mode::Overview {
+            self.visible_anchor = Anchor::capture(&body_layout, body.viewport.height);
+        }
         let plan = Plan {
             body: body_layout,
             thumbnails,
@@ -390,7 +450,9 @@ impl Controller {
             for c in &self.candidates {
                 if self.speculative_misses.remove(&c.key) {self.attempted.remove(&c.key);}
             }
-            append_ahead(&mut self.candidates,&plan.body,&self.reader,state,body.viewport);
+            if matches!(self.mode(), model::Mode::Single | model::Mode::Continuous) {
+                append_ahead(&mut self.candidates,&plan.body,&self.reader,state,body.viewport);
+            }
         } else {self.foreground_len=self.candidates.len();}
         let candidates = &self.candidates;
         self.speculative_misses.retain(|key| candidates.iter().any(|c|c.key==*key));
@@ -430,6 +492,9 @@ impl Controller {
         self.schedule_inner(runtime,file,false)
     }
     pub fn schedule_inner(&mut self,runtime:&Runtime,file:&LocatedFile,quiet:bool)->Schedule {
+        // Rapid thumb movement updates geometry and page number immediately.
+        // Wait for a stable target before asking the decoder for its raster.
+        if self.surface.scrubbing() { return Schedule::Idle; }
         let Some(binding) = self.binding.as_ref() else {
             return Schedule::Unbound;
         };
@@ -725,7 +790,13 @@ impl Controller {
         } else if self.reader.pages() != pages {
             return false;
         }
+        let old_size = self.reader.page_size(page);
+        let position = self.reading_anchor();
         self.reader.set_page_size(page, size);
+        if self.mode().continuous() && old_size != Some(size) && self.navigation_page.is_none()
+            && position.is_some_and(|anchor| page <= anchor.page) {
+            self.pending_anchor = position;
+        }
         true
     }
     fn protect_current(&mut self) {

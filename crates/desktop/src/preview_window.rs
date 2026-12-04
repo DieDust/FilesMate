@@ -34,6 +34,7 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/pdf_navigation.rs"] pub(crate) mod pdf_navigation;
 #[path = "preview_ui/pdf_navigation_ui.rs"] pub(crate) mod pdf_navigation_ui;
 #[path = "preview_ui/pdf_reader.rs"] pub(crate) mod pdf_reader;
+#[path = "preview_ui/pdf_scroll.rs"] mod pdf_scroll;
 #[path = "preview_ui/pdf_reader_host.rs"] pub(crate) mod pdf_reader_host;
 #[path = "preview_ui/pdf_text_host.rs"] pub(crate) mod pdf_text_host;
 #[path = "preview_ui/pdf_text_controls.rs"] pub(crate) mod pdf_text_controls;
@@ -466,6 +467,7 @@ pub struct PreviewWindow {
     pdf_request_edge: u32,
     pdf_resize_task: Option<Task<()>>,
     pdf_binding: Option<(LocatedFile, Option<u64>, Option<u64>)>,
+    pdf_reading_changed: bool,
     pdf_page_input: Entity<crate::input::Input>,
     pdf_zoom_input: Entity<crate::input::Input>,
     pdf_input_error: Option<UiText>,
@@ -474,9 +476,10 @@ pub struct PreviewWindow {
     pdf_text: pdf_text_host::Controller,
     pdf_query: Entity<crate::input::Input>,
     pdf_text_focus: FocusHandle,
-    pdf_text_button_focus:[FocusHandle;9],
+    pdf_text_button_focus:[FocusHandle;10],
     pdf_outline_focus:std::collections::BTreeMap<u32,FocusHandle>,
     pdf_document_generation: u64,
+    pdf_fullscreen_transition: Option<Task<()>>,
     pdf_menu: Option<Entity<crate::chrome_ui::menu::MenuView>>,
     pdf_menu_subscription: Option<Subscription>,
     pdf_menu_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -506,7 +509,7 @@ pub struct PreviewWindow {
     markdown_actions: Vec<(markdown_view::outline_a11y::Run, fm_platform_windows::accessibility::Action, Option<fm_platform_windows::accessibility::ActionData>)>,
     epoch: u64,
     focus: FocusHandle,
-    button_focus: [FocusHandle; 31],
+    button_focus: [FocusHandle; 32],
     focus_visibility: semantic::FocusVisibility,
     follow_data: Option<crate::workspace_host::selected_file::Shared>,
     follow_registration: Option<(std::rc::Rc<std::cell::RefCell<Option<WindowHandle<Self>>>>, WindowHandle<Self>)>,
@@ -556,7 +559,20 @@ impl PreviewWindow {
         let information = self.selection.read(cx).information.as_ref().filter(|info| info.file == *file);
         (file.clone(), information.and_then(|info| info.size), information.map(|info| info.modified_ms))
     }
+    fn pdf_document(&self) -> Option<pdf_navigation::Document> {
+        let (file, Some(size), Some(modified_ms)) = self.pdf_binding.as_ref()? else { return None; };
+        Some(pdf_navigation::Document { file: file.clone(), size: *size, modified_ms: *modified_ms })
+    }
+    fn remember_pdf_position(&mut self, cx: &mut Context<Self>) {
+        self.pdf_reading_changed = true;
+        if let (Some(document), Some(anchor)) = (self.pdf_document(), self.pdf_reader.reading_anchor()) {
+            pdf_navigation::remember_position(document, pdf_navigation::Resume {
+                anchor, layout: self.pdf_reader.reading_mode(), zoom: self.pdf.mode(),
+            }, cx);
+        }
+    }
     fn reset_pdf(&mut self, cx: &mut Context<Self>) {
+        self.pdf_reading_changed = false;
         self.pdf_text.reset(cx);self.pdf_outline_focus.clear();
         self.pdf_query.update(cx,|q,cx|{q.buffer=Default::default();cx.notify();});
         let base = self.pdf_base_bytes(&self.text,cx); let pinned = self.pinned;
@@ -608,7 +624,7 @@ impl PreviewWindow {
         let (Some(page), Some(viewport)) = (native, viewport) else { return; };
         let old = self.pdf_painting;
         let old_offset = self.pdf_scroll.offset();
-        self.pdf_painting = self.pdf.painting(page, viewport);
+        self.pdf_painting = self.pdf.painting(page, self.pdf_reader.reader.painting_viewport(viewport));
         if preserve {
             if let (Some(previous), Some(current)) = (old, self.pdf_painting) {
                 let scroll = current.preserve_center(&previous, pdf::Point::new(-f32::from(old_offset.x), -f32::from(old_offset.y)));
@@ -662,12 +678,14 @@ impl PreviewWindow {
         if self.mode != PaneMode::Preview || !self.available || self.pdf_page_size.is_none() { return; }
         let old_page = self.pdf.page();
         let old_rotation = self.pdf.rotation();
+        let prior_zoom = self.pdf.mode();
         let changed = self.pdf.apply(action);
         if !changed && !matches!(action, pdf::Action::Jump(_)) {
             if matches!(action,pdf::Action::FitWidth) {self.update_pdf_geometry(false);self.update_pdf_reader(cx);}
             return;
         }
         self.pdf_input_error = None; self.page = self.pdf.page();
+        let anchor = (self.pdf.mode() != prior_zoom).then(|| self.pdf_reader.reading_anchor()).flatten();
         if old_page != self.page { self.pdf_scroll.set_offset(point(px(0.), px(0.))); }
         self.update_pdf_geometry(old_page == self.page);
         if old_rotation != self.pdf.rotation() {
@@ -678,14 +696,21 @@ impl PreviewWindow {
         self.epoch = self.epoch.wrapping_add(1);
         // Explicit actions are immediate. Resize-only detail requests are debounced.
         self.cancel_pdf_render();
-        self.pdf_reader.jump(self.pdf.page(), &self.pdf);
+        if let Some(anchor) = anchor {
+            self.pdf_reader.restore_anchor(anchor);
+        } else {
+            self.pdf_reader.jump(self.pdf.page(), &self.pdf);
+        }
         self.update_pdf_reader(cx);
+        if old_page != self.page || matches!(action, pdf::Action::Jump(_)) {
+            self.remember_pdf_position(cx);
+        }
     }
     fn submit_pdf_page(&mut self, cx: &mut Context<Self>) {
         if self.pdf_page_size.is_none() { return; }
         let number = self.pdf_page_input.read(cx).buffer.text.trim().parse::<u32>().ok();
         if let Some(number) = number.filter(|n| *n > 0 && *n <= self.pdf.pages()) {
-            self.pdf_input_error = None; self.pdf_action(pdf::Action::Jump(number), cx);
+            self.pdf_input_error = None; self.open_pdf_page(number - 1, cx);
             self.sync_pdf_page_input(cx);
             cx.notify();
         } else {
@@ -760,18 +785,42 @@ impl PreviewWindow {
     fn set_pdf_reader_mode(&mut self, mode: fm_application::preview_model::pdf_reader::Mode, cx: &mut Context<Self>) {
         if self.page_disabled_reason(26).is_some() { return; }
         if self.pdf_reader.set_mode(mode) {
-            self.pdf_reader.jump(self.pdf.page(), &self.pdf);
+            if self.pdf_text.text_enabled() { self.pdf_text_action(pdf_text_host::Action::ShowPage, cx); }
+            self.update_pdf_geometry(false);
             self.update_pdf_reader(cx);
+            self.remember_pdf_position(cx);
         }
+    }
+    fn open_pdf_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        if self.pdf_reader.mode() == fm_application::preview_model::pdf_reader::Mode::Overview {
+            self.pdf_reader.set_mode(self.pdf_reader.reading_mode());
+        }
+        self.pdf_action(pdf::Action::Jump(page.saturating_add(1)), cx);
+    }
+    pub(crate) fn enter_pdf_fullscreen(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !w.is_fullscreen() { self.toggle_pdf_fullscreen(w, cx); }
+        else { w.activate_window(); w.focus(&self.focus); }
+    }
+    fn toggle_pdf_fullscreen(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // Windows can briefly change activation while replacing the window style.
+        self.pdf_fullscreen_transition = Some(cx.spawn(async |view, cx| {
+            Timer::after(Duration::from_millis(650)).await;
+            let _ = view.update(cx, |s, _| s.pdf_fullscreen_transition = None);
+        }));
+        w.activate_window();
+        w.toggle_fullscreen();
+        w.focus(&self.focus);
+        cx.notify();
     }
     fn measure_pdf_reader(&mut self, generation: u64, kind: fm_application::preview_model::pdf_reader::Kind,
         measurement: pdf_reader::Measurement, cx: &mut Context<Self>) {
-        use fm_application::preview_model::pdf_reader::{Kind, Mode};
+        use fm_application::preview_model::pdf_reader::Kind;
         if generation != self.pdf_document_generation || !self.available || self.mode != PaneMode::Preview { return; }
+        let user_scrolled = kind == Kind::Full && self.pdf_reader.user_scrolled(measurement);
         if !self.pdf_reader.set_measurement(kind, measurement) { return; }
         if kind == Kind::Full {
             self.pdf_viewport = Some(measurement.viewport);
-            if self.pdf_reader.mode() == Mode::Continuous {
+            if self.pdf_reader.mode().continuous() {
                 if let Some(page) = self.pdf_reader.plan(&self.pdf).map(|plan|plan.body.current_page) {
                     if self.pdf.page() != page {
                         self.pdf.apply(pdf::Action::Jump(page.saturating_add(1))); self.page = self.pdf.page();
@@ -782,6 +831,7 @@ impl PreviewWindow {
             self.update_pdf_geometry(false);
         }
         self.update_pdf_reader(cx);
+        if user_scrolled { self.remember_pdf_position(cx); }
     }
     #[allow(clippy::too_many_arguments)]
     fn admit_pdf_foreground(&mut self, ticket: Ticket, text: UiText,
@@ -824,6 +874,14 @@ impl PreviewWindow {
         self.text = text; self.document = None; self.pdf_read_error = None;
         self.displayed = Some((self.file.clone(), page)); self.pages = pages; self.page = page;
         self.pdf.set_pages(pages.unwrap_or(0)); self.pdf.apply(pdf::Action::Jump(page.saturating_add(1)));
+        if rebound {
+            if let Some(position) = self.pdf_document().and_then(|document| pdf_navigation::last_position(&document, cx))
+                .filter(|position| position.anchor.page < self.pdf.pages())
+            {
+                position.apply(&mut self.pdf, &mut self.pdf_reader);
+                self.page = self.pdf.page();
+            }
+        }
         self.pdf_page_size = native_dip.map(|(w, h)| pdf::Size::new(w, h));
         self.pdf_decoded = Some((page, self.pdf.rotation(), edge));
         self.pdf_attempted = Some((page, self.pdf.rotation(), self.pdf_request_edge));
@@ -876,7 +934,11 @@ impl PreviewWindow {
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Submitted, cx| s.submit_pdf_zoom(cx)).detach();
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Cancelled, cx| s.sync_pdf_zoom_input(cx)).detach();
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Blurred, cx| s.sync_pdf_zoom_input(cx)).detach();
-        let pdf_query=cx.new(|cx|crate::input::Input::preview_find("preview.pdf.search.placeholder",theme.clone(),cx));
+        let pdf_query=cx.new(|cx| {
+            let mut query = crate::input::Input::preview_find("preview.pdf.search.placeholder",theme.clone(),cx);
+            query.chrome = false;
+            query
+        });
         cx.subscribe(&pdf_query,|s,_,_:&crate::input::Submitted,cx|s.pdf_text_action(pdf_text_host::Action::Find,cx)).detach();
         let mut seen = ops.read(cx).revision;
         cx.observe(&ops, move |s, ops, cx| {
@@ -992,8 +1054,9 @@ impl PreviewWindow {
             pages: None,
             pdf: Default::default(), pdf_page_size: None, pdf_painting: None, pdf_viewport: None,
             pdf_scroll: ScrollHandle::new(), pdf_pending: None, pdf_decoded: None, pdf_attempted: None, pdf_request_edge: 1400, pdf_resize_task: None,
-            pdf_binding: None, pdf_page_input, pdf_zoom_input, pdf_input_error: None, pdf_read_error: None,
+            pdf_binding: None, pdf_reading_changed: false, pdf_page_input, pdf_zoom_input, pdf_input_error: None, pdf_read_error: None,
             pdf_reader: pdf_reader_host::Controller::new(next()).with_lookahead(), pdf_document_generation: 1,
+            pdf_fullscreen_transition: None,
             pdf_text:pdf_text_host::Controller::new(next()),pdf_query,pdf_text_focus:cx.focus_handle(),pdf_text_button_focus:std::array::from_fn(|_|cx.focus_handle()),pdf_outline_focus:Default::default(),
             pdf_menu: None, pdf_menu_subscription: None,
             pdf_menu_bounds: Default::default(), pdf_menu_focus: Default::default(),
@@ -1088,6 +1151,18 @@ impl PreviewWindow {
         let data_selection = data.borrow().current().map(|s| s.selection.clone());
         let changed = self.selection.entity_id() != source.entity_id() || self.data_selection != data_selection || self.shared_data.as_ref().is_none_or(|old| !std::rc::Rc::ptr_eq(old, &data));
         if !changed { return; }
+        // Unpinning back to this exact selection can reuse the live PDF reader.
+        // A change of file, version or host must still follow the normal rebind.
+        if self.mode == PaneMode::Preview && self.available && self.pdf_page_size.is_some()
+            && self.shared_data.is_none() && std::rc::Rc::ptr_eq(&self.retention_owner, &data)
+            && self.selection.entity_id() == source.entity_id() && self.data_selection == data_selection
+            && source.read(cx).file.as_ref() == Some(&self.file)
+            && self.pdf_binding.as_ref() == Some(&self.pdf_file_binding(&self.file, cx))
+        {
+            self.shared_data = Some(data);
+            cx.notify();
+            return;
+        }
         self.clear_image_detail(cx);
         self.cancel_preview();
         self.reset_pdf(cx); self.pdf_binding = None;
@@ -1263,7 +1338,7 @@ impl PreviewWindow {
                         320000..=320100 => self.pdf_menu_requests.push(node),
                         400000..=499999 if self.pdf_thumb_focus.contains_key(&((node - 400000) as u32)) => self.pdf_page_requests.push((node - 400000) as u32),
                         2600000..=2602047 => {if let Some(document)=self.pdf_text.outline().map(|o|o.document){self.pdf_text_action(pdf_text_host::Action::Outline{document,id:(node-2600000)as u32},cx);dirty=true;}}
-                        141..=147 | 151..=155 => {let action=match node{153=>pdf_text_host::Action::ToggleNavigation,154=>pdf_text_host::Action::ShowThumbnails,155=>pdf_text_host::Action::ShowOutline,151=>pdf_text_host::Action::ShowPage,152=>pdf_text_host::Action::ToggleSearch,141=>pdf_text_host::Action::ToggleText,142=>pdf_text_host::Action::Find,143=>pdf_text_host::Action::PreviousHit,144=>pdf_text_host::Action::NextHit,145=>pdf_text_host::Action::ToggleOutline,146=>pdf_text_host::Action::SelectAll,_=>pdf_text_host::Action::CopySelection};self.pdf_text_action(action,cx);dirty=true;}
+                        141..=147 | 151..=156 => {let action=match node{153=>pdf_text_host::Action::ToggleNavigation,154=>pdf_text_host::Action::ShowThumbnails,155=>pdf_text_host::Action::ShowOutline,151=>pdf_text_host::Action::ShowPage,152|156=>pdf_text_host::Action::ToggleSearch,141=>pdf_text_host::Action::ToggleText,142=>pdf_text_host::Action::Find,143=>pdf_text_host::Action::PreviousHit,144=>pdf_text_host::Action::NextHit,145=>pdf_text_host::Action::ToggleOutline,146=>pdf_text_host::Action::SelectAll,_=>pdf_text_host::Action::CopySelection};self.pdf_text_action(action,cx);dirty=true;}
                         360011 => self.commands.push(29),
                         70 => self.commands.push(0),
                         71 => self.commands.push(1),
@@ -1282,6 +1357,7 @@ impl PreviewWindow {
                         109 => self.commands.push(26),
                         110 => self.commands.push(27),
                         111 => self.commands.push(25),
+                        157 => self.commands.push(31),
                         130 => self.commands.push(28),
                         128..=129 => self.fallback_actions.push((node-128)as u8),
                         120..=125 | 171..=172 | image_host::FIT_CONTROL => if let Some(action) = match node {
@@ -1343,7 +1419,7 @@ impl PreviewWindow {
                     let admitted=self.pdf_text.accept(ticket,result,|bytes|retention.as_mut().is_some_and(|r|r.retain(pinned,base.saturating_add(bytes))),cx);
                     let jump=self.pdf_text.take_pending_jump();
                     record(serde_json::json!({"event":"pdf_metadata_result","host":"popup","ticket":ticket,"file":self.file,"operation":operation,"metadata_page":self.pdf_text.page().map(|p|p.page),"active_page":self.pdf.page(),"accepted":admitted.accepted,"bytes":self.pdf_text.retention_bytes(),"characters":self.pdf_text.page().map(|p|p.text.chars().count()),"outline_nodes":self.pdf_text.outline().map(|o|o.nodes.len()),"full_doc":is_search,"query":self.pdf_text.search_query(),"hits":self.pdf_text.search_hit_count(),"status":format!("{:?}",self.pdf_text.search_status()),"scanned_pages":self.pdf_text.search_result().map(|r|r.scanned_pages),"search_pages":self.pdf_text.search_result().map(|r|r.pages),"complete":self.pdf_text.search_result().map(|r|r.complete),"limited":self.pdf_text.search_result().map(|r|r.limited),"source_complete":self.pdf_text.search_result().map(|r|r.source_complete),"hit_pages":self.pdf_text.search_result().map(|r|r.hits.iter().map(|h|h.page).collect::<Vec<_>>()),"jump":jump}));
-                    if let Some(page)=jump {self.pdf_action(pdf::Action::Jump(page+1),cx);}
+                    if let Some(page)=jump {self.open_pdf_page(page,cx);}
                     dirty=true;
                 }
                 Event::Preview { ticket, text, pixels, pages, page, pdf_page_size, .. }
@@ -1531,6 +1607,17 @@ impl PreviewWindow {
         self.return_focus = Some(callback);
     }
     fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pdf_reading_changed {
+            self.remember_pdf_position(cx);
+            if let (Some(owner), Some(document), Some(anchor)) = (
+                self.follow_data.as_ref().or(self.shared_data.as_ref()).and_then(|data| data.borrow().owner.clone()),
+                self.pdf_document(), self.pdf_reader.reading_anchor(),
+            ) {
+                App::defer(cx, move |cx| {
+                    let _ = owner.update(cx, |source, cx| crate::workspace_host::resume_pdf_reading(source, &document, anchor, cx));
+                });
+            }
+        }
         self.drain_size_memory(cx);
         self.size_observer=None;
         self.markdown_navigation.stop_find();
@@ -1870,9 +1957,12 @@ impl PreviewWindow {
             // Deferred rebind avoids borrowing this card during its own update.
             let owner = self.follow_data.as_ref().and_then(|data| data.borrow().owner.clone());
             let Some((owner, (_, handle))) = owner.zip(self.follow_registration.clone()) else { return; };
+            if let Err(error) = fm_platform_windows::window_observer::pin_preview(self.hwnd, false) {
+                record(serde_json::json!({"event":"preview_topmost_failed","pinned":false,"error":error.to_string()}));
+                return;
+            }
             if let Some(retention) = &mut self.retention { let _ = retention.retain(false, retention.bytes()); }
             self.pinned = false;
-            let _ = fm_platform_windows::window_observer::pin_preview(self.hwnd, false);
             cx.defer(move |cx| {
                 let rebound = owner.update(cx, |s, cx| {
                     let previous = *s.quick_preview.borrow();
@@ -1889,32 +1979,24 @@ impl PreviewWindow {
             cx.notify();
             return;
         }
-        let admitted = self.retention.as_mut().is_some_and(|retention| retention.retain(true, retention.bytes()));
-        if !admitted {
+        let Some(retention) = self.retention.as_mut() else { return; };
+        let bytes = retention.bytes();
+        if !retention.retain(true, bytes) {
             record(serde_json::json!({"event":"preview_pin_budget_rejected","file":self.file}));
             return;
         }
+        if let Err(error) = fm_platform_windows::window_observer::pin_preview(self.hwnd, true) {
+            let _ = retention.retain(false, bytes);
+            record(serde_json::json!({"event":"preview_topmost_failed","pinned":true,"error":error.to_string()}));
+            return;
+        }
+        self.local_document_mode = self.document_mode();
         self.pinned = true;
         self.release_following();
-        if self.pinned {
-            self.local_document_mode = self.document_mode();
-            if let (Some(data), Some(ticket)) = (&self.shared_data, self.data_ticket.take()) { data.borrow_mut().detach(ticket); }
-            self.shared_data = None;
+        if let (Some(data), Some(ticket)) = (&self.shared_data, self.data_ticket.take()) {
+            data.borrow_mut().detach(ticket);
         }
-        let _ = fm_platform_windows::window_observer::pin_preview(self.hwnd, self.pinned);
-        if !self.pinned {
-            let snapshot = self.selection.read(cx);
-            let file = snapshot.file.clone();
-            let count = snapshot.count;
-            let sample = snapshot.sample.clone();
-            if count > 1 {
-                self.summary(file, count, sample, cx);
-            } else if let Some(file) = file {
-                self.capture(file, cx);
-            } else {
-                self.invalidate(UiText::message("当前选择已不可用"), cx);
-            }
-        }
+        self.shared_data = None;
         record(serde_json::json!({"event":"preview_pin","file":self.file,"pinned":self.pinned}));
         cx.notify();
     }
@@ -2114,6 +2196,7 @@ impl PreviewWindow {
                 w.focus(&self.focus);
                 cx.notify();
             }
+            31 => self.toggle_pdf_fullscreen(w, cx),
             28 => {self.code_wrap=!self.code_wrap;self.epoch=self.epoch.wrapping_add(1);cx.notify();}
             _ => self.close(w, cx),
         }
@@ -2131,17 +2214,13 @@ impl PreviewWindow {
         }
         if self.page_disabled_reason(25).is_some() { return; }
         let tr = fm_settings::localization::tr;
-        let single = self.pdf_reader.mode() == fm_application::preview_model::pdf_reader::Mode::Single;
         let mut model = pdf_controls::overflow_model(pdf_controls::Overflow {
             fit: vec![
                 Item::command(320021, tr("preview.pdf.fit_page")).selected(self.pdf.mode() == pdf::Mode::FitPage).radio(320021),
                 Item::command(320022, tr("preview.pdf.fit_width")).selected(self.pdf.mode() == pdf::Mode::FitWidth).radio(320021),
             ],
             rotate: Item::command(320023, tr("preview.pdf.rotate_clockwise")),
-            reading_mode: Some(Item::submenu(320026, tr("preview.pdf.reading_mode"), vec![
-                Item::command(320028, tr("preview.pdf.single_page")).selected(single).radio(320028),
-                Item::command(320029, tr("preview.pdf.continuous")).selected(!single).radio(320028),
-            ])),
+            reading_mode: Some(pdf_controls::reading_modes(320040, self.pdf_reader.mode())),
             thumbnails: Some(Item::command(320027, tr("preview.pdf.thumbnails")).selected(self.pdf_reader.thumbnails_enabled())),
             jump: Some(Item::command(320024, tr("preview.pdf.jump"))),
         });
@@ -2150,6 +2229,7 @@ impl PreviewWindow {
             Item::command(320030,tr("preview.pdf.text.title")),
             Item::command(320031,tr("preview.pdf.outline.title")),
             Item::command(320032,tr("preview.pdf.search.placeholder")),
+            Item::command(320033,tr("compression.command")),
         ]);
         model.items.push(Item::separator());
         if !self.pdf_toolbar_plan(self.theme.read(cx), w).zoom_steps {
@@ -2175,6 +2255,7 @@ impl PreviewWindow {
                     Some(320030) => s.pdf_text_action(pdf_text_host::Action::ToggleText, cx),
                     Some(320031) => s.pdf_text_action(pdf_text_host::Action::ToggleOutline, cx),
                     Some(320032) => s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx),
+                    Some(320033) => crate::file_compression::start(s.file.path.clone(),s.theme.clone(),w,cx),
                     Some(320019) => s.pdf_action(pdf::Action::ZoomOut, cx),
                     Some(320020) => s.pdf_action(pdf::Action::ZoomIn, cx),
                     Some(320021) => s.pdf_action(pdf::Action::FitPage, cx),
@@ -2182,8 +2263,11 @@ impl PreviewWindow {
                     Some(320023) => s.pdf_action(pdf::Action::RotateClockwise, cx),
                     Some(320024) => s.submit_pdf_page(cx),
                     Some(320027) => {s.pdf_text.navigation.toggle_mode(pdf_navigation::Mode::Thumbnails);s.pdf_reader.set_thumbnails(s.pdf_text.navigation.thumbnails());s.update_pdf_reader(cx);}
-                    Some(320028) => s.set_pdf_reader_mode(fm_application::preview_model::pdf_reader::Mode::Single, cx),
-                    Some(320029) => s.set_pdf_reader_mode(fm_application::preview_model::pdf_reader::Mode::Continuous, cx),
+                    Some(320041..=320044) => {
+                        use fm_application::preview_model::pdf_reader::Mode;
+                        let mode = [Mode::Single, Mode::Continuous, Mode::Spread, Mode::Overview][(invoke.unwrap() - 320041) as usize];
+                        s.set_pdf_reader_mode(mode, cx);
+                    }
                     _ => {}
                 }
             }
@@ -2192,15 +2276,18 @@ impl PreviewWindow {
         w.focus(&menu.focus_handle(cx)); self.pdf_menu = Some(menu); cx.notify();
     }
     fn pdf_surface(&mut self, theme: &ThemeSnapshot, frame: &semantic::Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
-        use fm_application::preview_model::pdf_reader::Kind;
+        use fm_application::preview_model::pdf_reader::{Kind, Mode};
         let generation = self.pdf_document_generation;
+        let overview = self.pdf_reader.mode() == Mode::Overview;
         self.pdf_text.bind(&self.file,generation,cx);
-        if !self.loading {let _=self.pdf_text.schedule(&self.runtime,self.pdf.page());}
+        if !self.loading && !overview && !self.pdf_reader.surface.scrubbing() {
+            let _=self.pdf_text.schedule(&self.runtime,self.pdf.page());
+        }
         let owner=cx.entity().downgrade();
         let text_action:pdf_text_host::OnAction=std::rc::Rc::new(move|action,w,cx|{let _=owner.update(cx,|s,cx|{if s.pdf_document_generation==generation{if matches!(action,pdf_text_host::Action::Start{..}){w.focus(&s.pdf_text_focus);}s.pdf_text_action(action,cx);}});});
-        let (navigation_layout,resized)=self.pdf_text.navigation.layout(width,theme.details_font_size,theme.gap);
-        if resized {self.pdf_reader.preserve_navigation_anchor();}
-        self.pdf_reader.set_thumbnails(self.pdf_text.navigation.thumbnails());
+        let (mut navigation_layout, _)=self.pdf_text.navigation.layout(width,theme.details_font_size,theme.gap);
+        if overview { navigation_layout.drawn = 0.; }
+        self.pdf_reader.set_thumbnails(!overview && self.pdf_text.navigation.thumbnails());
         let outline=self.pdf_text_outline(theme,frame,cx);
         let text_controller=&self.pdf_text;let text_rotation=self.pdf.rotation().degrees();
         let overlay_action=text_action.clone();
@@ -2216,8 +2303,40 @@ impl PreviewWindow {
         let page_label = |page: u32| fm_settings::localization::format("preview.pdf.page_label", &[("page", page.saturating_add(1).to_string())]);
         let pages = self.pdf.pages();
         let name = self.file.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if overview {
+            self.pdf_thumb_focus.retain(|number, _| plan.as_ref().is_some_and(|p| p.body.pages.iter().any(|page| page.page == *number)));
+            if let Some(plan) = &plan {
+                for page in &plan.body.pages {
+                    self.pdf_thumb_focus.entry(page.page).or_insert_with(|| cx.focus_handle());
+                }
+            }
+        }
+        let overview_focus = &self.pdf_thumb_focus;
+        let overview_owner = cx.weak_entity();
+        let selected = self.pdf.page();
         let body = if let Some(plan) = &plan {
             self.pdf_reader.surface.pages(&plan.body, theme, page_label, |info, visual| {
+                if overview {
+                    let page = info.page;
+                    let focus = overview_focus[&page].clone();
+                    let key_focus = focus.clone();
+                    let mouse = overview_owner.clone();
+                    let keyboard = overview_owner.clone();
+                    let tile = pdf_reader::overview_tile(visual, page, page == selected, theme)
+                        .id(("pdf-overview", page)).track_focus(&focus).tab_stop(true)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, _, cx| {
+                            if !event.is_keyboard() { let _ = mouse.update(cx, |s, cx| s.open_pdf_page(page, cx)); }
+                        })
+                        .on_key_down(move |event, w, cx| {
+                            if key_focus.is_focused(w) && !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                let _ = keyboard.update(cx, |s, cx| s.open_pdf_page(page, cx));
+                                cx.stop_propagation();
+                            }
+                        });
+                    return semantic::element(tile, 400000 + u64::from(page), 1, fm_platform_windows::accessibility::Role::Button,
+                        page_label(page), Some(semantic::Route::Preview), Some(focus), frame).checked(page == selected).into_any_element();
+                }
                 let label = if let Some(edge) = info.actual_edge {
                     fm_settings::localization::format("preview.pdf.rendered_page", &[
                         ("page", info.page.saturating_add(1).to_string()), ("pages", pages.to_string()), ("edge", edge.to_string())])
@@ -2237,9 +2356,9 @@ impl PreviewWindow {
         let main_focus = self.focus.clone();
         // Sidebar allocation is already removed by flex; reserve the page insets
         // and a stable 8-DIP scroll gutter outside the measured scrollport.
-        let body = div().min_w_0().min_h_0().flex_1().flex().flex_col().pl(px(theme.gap)).pr(px(theme.gap+8.))
+        let body = div().min_w_0().min_h_0().flex_1().flex().flex_col().pl(px(theme.gap))
             .on_mouse_down(MouseButton::Left, move |_, w, _| w.focus(&main_focus))
-            .child(self.pdf_reader.surface.viewport_zoom(Kind::Full, "preview-pdf-reader-body".into(), body, body_measure,Some(zoom)));
+            .child(self.pdf_reader.surface.viewport_zoom("preview-pdf-reader-body".into(), body, body_measure, theme, zoom));
         let navigation_content=if self.pdf_reader.thumbnails_enabled() {
             let select_owner = cx.entity().downgrade();
             let on_select: pdf_reader::OnSelect = std::rc::Rc::new(move |page, _, cx| {
@@ -2277,9 +2396,10 @@ impl PreviewWindow {
                     })
             } else { self.pdf_thumb_focus.clear(); div().into_any_element() };
             self.pdf_reader.surface.viewport(Kind::Thumbnail, "preview-pdf-reader-thumbnails".into(), thumbnails, thumb_measure)
-        } else {self.pdf_thumb_focus.clear();outline};
+        } else {if !overview { self.pdf_thumb_focus.clear(); } outline};
         let body=if self.pdf_text.text_enabled(){self.pdf_text_body(theme,frame,text_action.clone(),cx)}else{body.into_any_element()};
         let surface=pdf_navigation_ui::compose(body,navigation_content,navigation_layout,theme,|kind|self.pdf_navigation_button(kind,theme,frame,cx));
+        let surface=pdf_reader::reading_transition(surface,self.pdf_reader.layout_revision(),theme);
         let text_focus=self.pdf_text_focus.clone();let keyboard=text_focus.clone();let panel_open=self.pdf_text.text_enabled();
         div().flex().flex_col().flex_1().min_h_0().min_w_0()
             .when(!panel_open,|d|d.track_focus(&text_focus))
@@ -2416,7 +2536,7 @@ impl PreviewWindow {
                         if !self.pdf_text.search_expanded(){self.pdf_text_action(pdf_text_host::Action::ToggleSearch,cx);}
                         w.focus(&self.pdf_query.read(cx).focus);return true;
                     }else if self.pdf_text.search_expanded() && k.key=="escape" && !k.modifiers.modified() && self.pdf_query.read(cx).buffer.marked.is_none(){
-                        self.pdf_text_action(pdf_text_host::Action::ToggleSearch,cx);w.focus(&self.focus);return true;
+                        self.pdf_text_action(pdf_text_host::Action::ToggleSearch,cx);return true;
                     }else if self.pdf_text.search_expanded() && k.key=="f3" && !k.modifiers.control&&!k.modifiers.platform&&!k.modifiers.alt {
                         self.pdf_text_action(if k.modifiers.shift {pdf_text_host::Action::PreviousHit}else{pdf_text_host::Action::NextHit},cx);return true;
                     }
@@ -2424,14 +2544,15 @@ impl PreviewWindow {
     }
     fn pdf_text_action(&mut self,action:pdf_text_host::Action,cx:&mut Context<Self>){
         if !self.available||self.pdf_page_size.is_none(){return;}
-        let opening=matches!(action,pdf_text_host::Action::ToggleSearch)&&!self.pdf_text.search_expanded();
         let query=self.pdf_query.read(cx).buffer.text.clone();
         let base=self.pdf_base_bytes(&self.text,cx).saturating_sub(self.pdf_text.retention_bytes()).saturating_add(self.pdf_reader.surface.images.bytes());
         let retention=&mut self.retention;let pinned=self.pinned;
         let jump=self.pdf_text.dispatch_app(action,&query,|bytes|retention.as_mut().is_some_and(|r|r.retain(pinned,base.saturating_add(bytes))),cx);
         record(serde_json::json!({"event":"pdf_text_action","host":"popup","action":format!("{:?}",action),"hits":self.pdf_text.search_hit_count(),"jump":jump,"query":self.pdf_text.search_query(),"active_hit":self.pdf_text.active_hit_index(),"active_page":self.pdf.page(),"status":format!("{:?}",self.pdf_text.search_status())}));
-        if opening {self.focus_request=Some(140);}
-        if let Some(page)=jump{self.pdf_action(pdf::Action::Jump(page+1),cx);}
+        if matches!(action, pdf_text_host::Action::ToggleSearch) {
+            self.focus_request = Some(if self.pdf_text.search_expanded() { 140 } else { 152 });
+        }
+        if let Some(page)=jump{self.open_pdf_page(page,cx);}
         cx.notify();
     }
     fn pdf_toolbar_plan(&self, theme: &ThemeSnapshot, w: &mut Window) -> pdf_controls::popup_layout::Plan {
@@ -2453,19 +2574,21 @@ impl PreviewWindow {
         })
     }
 
-    fn pdf_text_tools(&self,t:&ThemeSnapshot,mode_width:f32,frame:&semantic::Frame,cx:&mut Context<Self>)->pdf_text_controls::Parts{
+    fn pdf_text_tools(&self,t:&ThemeSnapshot,mode_width:f32,w:&Window,frame:&semantic::Frame,cx:&mut Context<Self>)->pdf_text_controls::Parts{
         use pdf_text_controls::{Kind,State};
         let focus=self.pdf_query.read(cx).focus.clone();
+        let query_focused = focus.is_focused(w);
         let input=semantic::element(self.pdf_query.clone(),140,1,fm_platform_windows::accessibility::Role::TextInput,fm_settings::localization::tr("preview.pdf.search.placeholder"),Some(semantic::Route::InputEntity(self.pdf_query.clone())),Some(focus),frame).focus_outline(false).value(self.pdf_query.read(cx).buffer.text.clone()).into_any_element();
         let generation=self.pdf_document_generation;let owner=cx.entity().downgrade();
         let run:pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{if s.pdf_document_generation==generation{s.pdf_text_action(a,cx);}});});
-        let state=State{text_enabled:self.pdf_text.text_enabled(),outline_enabled:self.pdf_text.outline_enabled(),search_expanded:self.pdf_text.search_expanded(),hit_count:self.pdf_text.search_hit_count(),current_hit:self.pdf_text.active_hit_index(),pending:self.pdf_text.search_busy(),status:self.pdf_text.search_status(),progress:self.pdf_text.search_progress()};
+        let state=State{text_enabled:self.pdf_text.text_enabled(),outline_enabled:self.pdf_text.outline_enabled(),search_expanded:self.pdf_text.search_expanded(),query_focused,hit_count:self.pdf_text.search_hit_count(),current_hit:self.pdf_text.active_hit_index(),pending:self.pdf_text.search_busy(),status:self.pdf_text.search_status(),progress:self.pdf_text.search_progress()};
         pdf_text_controls::parts(t,state,input,run,|visual,c|{
-            let id=match c.kind {Kind::Page=>151,Kind::Text=>141,Kind::Outline=>145,Kind::Find=>142,Kind::Previous=>143,Kind::Next=>144,Kind::SearchToggle=>152};
-            let focus=self.pdf_text_button_focus[if id==151{7}else if id==152{8}else{(id-141)as usize}].clone();let keyboard=focus.clone();let action=c.action;let enabled=c.enabled;
+            let id=match c.kind {Kind::Page=>151,Kind::Text=>141,Kind::Outline=>145,Kind::Find=>142,Kind::Previous=>143,Kind::Next=>144,Kind::SearchToggle=>152,Kind::CloseSearch=>156};
+            let focus=self.pdf_text_button_focus[match id {151=>7,152=>8,156=>9,_=>(id-141)as usize}].clone();let keyboard=focus.clone();let action=c.action;let enabled=c.enabled;
             let pointer_focus=focus.clone();
             let visual=visual.track_focus(&focus).tab_stop(enabled).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer_focus)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if enabled&&keyboard.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){if let Some(a)=action{s.pdf_text_action(a,cx);}cx.stop_propagation();}}));
-            semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,enabled.then_some(semantic::Route::Preview),Some(focus),frame).segment_focus(matches!(c.kind,Kind::Page|Kind::Text|Kind::Outline|Kind::SearchToggle)).checked(c.selected).disabled(!enabled).into_any_element()
+            semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,enabled.then_some(semantic::Route::Preview),Some(focus),frame).segment_focus(matches!(c.kind,Kind::Page|Kind::Text|Kind::Outline|Kind::SearchToggle)).checked(c.selected).disabled(!enabled)
+                .when(c.kind == Kind::SearchToggle, |button| button.expanded(c.selected)).into_any_element()
         },|visual,label|{
             let label=if label.is_empty(){fm_settings::localization::tr("preview.pdf.search.find_document").to_owned()}else{label};
             semantic::element(visual,148,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame).into_any_element()
@@ -2537,6 +2660,12 @@ impl PreviewWindow {
         let body = if command==28 {div().whitespace_nowrap().child(fm_settings::localization::tr("换行")).into_any_element()}
         else if command==29 {div().child(label.to_owned()).into_any_element()}
         else if command==30 {div().whitespace_nowrap().child(format!("{}%", self.reader_zoom)).into_any_element()}
+        else if command==31 {
+            let icon = if label == fm_settings::localization::tr("preview.pdf.exit_fullscreen") {
+                crate::ui_catalog::Glyph::RestoreWindow
+            } else { crate::ui_catalog::Glyph::Maximize };
+            crate::ui_style::glyph(icon, 14., t.text).into_any_element()
+        }
         else if command==22 {
             div().whitespace_nowrap().child(label.to_owned()).into_any_element()
         }
@@ -2559,12 +2688,12 @@ impl PreviewWindow {
         } else if let Some(icon) = presentation.spec.icon {
             crate::ui_style::glyph(
                 icon,
-                if matches!(command, 0 | 2 | 5 | 6) {
+                if matches!(command, 2 | 5 | 6) {
                     12.
                 } else {
                     16.
                 },
-                t.muted,
+                if command == 0 && enabled { if checked { t.accent } else { t.text } } else { t.muted },
             )
             .into_any_element()
         } else if matches!(command, 17 | 18 | 22 | 27) {
@@ -2588,7 +2717,7 @@ impl PreviewWindow {
         } else {
             metrics.control_radius
         };
-        let edge=if matches!(command,0|2|5|6) || self.pdf_page_size.is_some() && matches!(command,3|4|19..=27) {common_header::metrics(&t).action_edge}else{metrics.control_height};
+        let edge=if matches!(command,0|2|5|6|31) || self.pdf_page_size.is_some() && matches!(command,3|4|19..=27) {common_header::metrics(&t).action_edge}else{metrics.control_height};
         semantic::element(
             div()
                 .id(("preview-button", id))
@@ -2607,7 +2736,7 @@ impl PreviewWindow {
                 .border_color(gpui::transparent_black())
                 .rounded(px(button_radius))
                 .when(command == 30, |d| d.border_color(common_header::divider_color(&t)))
-                .when(command==22 && checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)).border_color(rgb(t.accent)))
+                .when(matches!(command, 0 | 22) && checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)).border_color(rgb(t.accent)))
                 .when(checked && !matches!(command,17|18|21|22|26), |d| d.bg(crate::ui_style::surface(&t, t.selected)))
                 .font(crate::ui_style::font(&t))
                 .text_color(rgb(if !enabled {t.muted}else if checked&&matches!(command,21|22|26|27){t.accent}else{t.text}))
@@ -2771,6 +2900,8 @@ impl Render for PreviewWindow {
                 153..=155 if self.pdf_page_size.is_some() => self.pdf_outline_focus.get(&(u32::MAX-(node-153)as u32)).cloned(),
                 151 if self.pdf_page_size.is_some() => Some(self.pdf_text_button_focus[7].clone()),
                 152 if self.pdf_page_size.is_some() => Some(self.pdf_text_button_focus[8].clone()),
+                156 if self.pdf_page_size.is_some() => Some(self.pdf_text_button_focus[9].clone()),
+                157 if self.page_disabled_reason(31).is_none() => Some(self.button_focus[31].clone()),
                 141..=147 if self.pdf_page_size.is_some() => Some(self.pdf_text_button_focus[(node-141)as usize].clone()),
                 105..=106 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 82) as usize].clone()),
                 109..=110 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 83) as usize].clone()),
@@ -2802,7 +2933,7 @@ impl Render for PreviewWindow {
             if let Some(menu) = self.pdf_menu.clone() { menu.update(cx, |menu, cx| menu.activate_id(id, cx)); }
         }
         for page in std::mem::take(&mut self.pdf_page_requests) {
-            self.pdf_action(pdf::Action::Jump(page.saturating_add(1)), cx);
+            self.open_pdf_page(page, cx);
         }
         for action in std::mem::take(&mut self.fallback_actions) {self.fallback_action(action,cx);}
         for action in std::mem::take(&mut self.image_actions) { self.image_action(action,cx); }
@@ -2822,9 +2953,8 @@ impl Render for PreviewWindow {
                     }
                 }
                 10..=16 => {}
-                _ => {
-                    self.close(w, cx);
-                }
+                2 => self.close(w, cx),
+                _ => {}
             }
         }
         // A semantic Invoke may activate a control without focusing it. If it
@@ -3080,7 +3210,7 @@ impl Render for PreviewWindow {
                 .text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label)))
             .child(next).into_any_element();
         let window_controls = [
-            self.button(70,fm_settings::localization::tr(if self.pinned {"\u{53d6}\u{6d88}\u{56fa}\u{5b9a}\u{9884}\u{89c8}"}else{"\u{56fa}\u{5b9a}\u{9884}\u{89c8}"}),0,&frame,cx).into_any_element(),
+            self.button(70,fm_settings::localization::tr(if self.pinned {"preview.window.unpin"}else{"preview.window.topmost"}),0,&frame,cx).into_any_element(),
             self.button(72,fm_settings::localization::tr("\u{5173}\u{95ed}\u{9884}\u{89c8}"),2,&frame,cx).into_any_element(),
         ];
         let format_selector = can_switch_format.then(|| {
@@ -3210,8 +3340,9 @@ impl Render for PreviewWindow {
                     div().w(px(plan.percent_width)).flex_none().child(zoom_input).into_any_element(),
                     self.button(101,tr("preview.pdf.zoom_in"),20,&frame,cx).into_any_element(),
                 ],
-                text:self.pdf_text_tools(&t,plan.mode_width,&frame,cx),
+                text:self.pdf_text_tools(&t,plan.mode_width,w,&frame,cx),
                 overflow:more,
+                fullscreen:self.button(157,tr(if w.is_fullscreen() {"preview.pdf.exit_fullscreen"} else {"preview.pdf.fullscreen"}),31,&frame,cx).into_any_element(),
             });
         }
         let measure = cx.entity().downgrade();
@@ -3494,6 +3625,18 @@ impl Render for PreviewWindow {
                 .track_focus(&self.focus)
                 .capture_key_down(cx.listener(move |s,e:&KeyDownEvent,w,cx|{
                     let mods = e.keystroke.modifiers;
+                    if !e.is_held && s.pdf_page_size.is_some()
+                        && crate::shortcuts::matching(crate::shortcuts::Command::FullScreen, &e.keystroke, cx) {
+                        s.activate_button(31, w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if s.pdf_find_shortcut(&e.keystroke,w,cx) { cx.stop_propagation(); return; }
+                    if !e.is_held && !mods.modified() && e.keystroke.key == "escape" && w.is_fullscreen() {
+                        s.toggle_pdf_fullscreen(w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if reader_zoomable && (mods.control || mods.platform) && !mods.alt {
                         let zoom = match e.keystroke.key.as_str() {
                             "=" | "+" => Some(s.reader_zoom.saturating_add(10).min(200)),
@@ -3527,11 +3670,26 @@ impl Render for PreviewWindow {
                         cx.stop_propagation();
                         return;
                     }
-                    if s.pdf_find_shortcut(&e.keystroke,w,cx) { cx.stop_propagation(); }
                 }))
                 .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                     if s.pdf_menu.is_some() { return; }
                     if s.pdf_page_input.read(cx).focus.is_focused(w) || s.pdf_zoom_input.read(cx).focus.is_focused(w) || s.pdf_query.read(cx).focus.is_focused(w) { return; }
+                    let pdf_focused = s.pdf_page_size.is_some() && s.available && s.mode == PaneMode::Preview
+                        && !s.pdf_text.text_enabled() && (s.focus.is_focused(w) || s.pdf_text_focus.is_focused(w));
+                    if pdf_focused {
+                        if w.is_fullscreen() && e.keystroke.key == "space" && !e.keystroke.modifiers.modified() {
+                            if let Some(action) = s.pdf_reader.reading_key(pdf_navigation::ReadingKey::Screen(1.)) { s.pdf_action(action, cx); }
+                            else { cx.notify(); }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if let Some(key) = pdf_navigation::ReadingKey::from_key(&e.keystroke, s.pdf.pages()) {
+                            if let Some(action) = s.pdf_reader.reading_key(key) { s.pdf_action(action, cx); }
+                            else { cx.notify(); }
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if text_reading || rendered_find {
                         let reader = if rendered_find { &s.markdown_navigation.rendered_reader } else { &s.markdown_navigation.reader };
                         if text_reader::find_ui::host_key(reader, e, w, cx) { return; }
@@ -3541,10 +3699,21 @@ impl Render for PreviewWindow {
                         cx.stop_propagation();
                         return;
                     }
+                    if crate::shortcuts::matching(crate::shortcuts::Command::QuickPreview, &e.keystroke, cx)
+                        && (s.focus.is_focused(w) || pdf_focused) {
+                        if !e.is_held { s.close(w, cx); }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if crate::shortcuts::matching(crate::shortcuts::Command::Refresh, &e.keystroke, cx) {
+                        if !e.is_held { s.refresh(cx); }
+                        cx.stop_propagation();
+                        return;
+                    }
                     match e.keystroke.key.as_str() {
                         "escape" => {
                             let reader = if rendered_find { &s.markdown_navigation.rendered_reader } else { &s.markdown_navigation.reader };
-                            let controls_focused = s.focus.is_focused(w)
+                             let controls_focused = s.focus.is_focused(w) || pdf_focused
                                 || (rendered_find || text_reading) && reader.borrow().body_is_focused(w)
                                 || s.button_focus.iter().chain(s.fallback_focus.iter()).any(|focus| focus.is_focused(w))
                                 || s.image_focus.iter().any(|focus| focus.is_focused(w))
@@ -3557,15 +3726,9 @@ impl Render for PreviewWindow {
                                 s.close(w, cx);
                             }
                         }
-                        "space" => {
-                            if s.focus.is_focused(w) && !e.is_held && !e.keystroke.modifiers.modified() {
-                                s.close(w, cx);
-                            }
-                        }
                         "pageup" | "pagedown" if s.focus.is_focused(w) && !e.keystroke.modifiers.modified() => {
                             s.turn_page(e.keystroke.key == "pagedown", cx);
                         }
-                        "f5" => s.refresh(cx),
                         "left" | "right" if !e.keystroke.modifiers.modified() && s.focus.is_focused(w)
                             && !text_reading && !rendered_find
                             && s.pdf_page_size.is_none() && s.catalog.is_none() && s.database.is_none() =>
@@ -3576,7 +3739,7 @@ impl Render for PreviewWindow {
                     }
                     cx.stop_propagation();
                 }))
-                .child(header)
+                .when(!w.is_fullscreen() || self.pdf_page_size.is_none(), |d| d.child(header))
                 .when_some(self.gallery_return_button(&t, cx), |d, button|
                     d.child(common_header::type_toolbar(&t, Some(button), None)))
                 .children(default_open_notice)
@@ -3704,6 +3867,13 @@ pub fn open_on_display(
         .ok()?;
     result
         .update(cx, |s, w, cx| {
+            cx.observe_window_activation(w, |s, w, cx| {
+                if !w.is_window_active() && !s.pinned && s.follow_registration.is_some()
+                    && !w.is_fullscreen() && s.pdf_fullscreen_transition.is_none()
+                    && !crate::file_compression::dialog_active(w) {
+                    s.close(w, cx);
+                }
+            }).detach();
             if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(w) {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                     s.hwnd = h.hwnd.get();

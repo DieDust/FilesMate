@@ -86,6 +86,14 @@ impl Layout{
  pub fn source_lifted(&self, surface: u8, id: u64) -> bool {
     self.drag_target.is_some_and(|(target, source, _)| target.surface == surface && source == id)
  }
+ pub fn hover_tab(&mut self, target: u64, source: u64, order: Option<&[u64]>, edge: Edge,
+     pitch: f32, inside: bool, allowed: bool) -> bool {
+    let zone = Zone { surface: 2, id: target, slot: false };
+    let now = Instant::now();
+    self.hover(zone, inside, allowed, edge, 0., now)
+        | self.hover_order(zone, source, order.unwrap_or_default(), edge, pitch,
+            order.is_some() && inside && allowed, now)
+ }
  pub fn reorder_offset(&mut self, surface: u8, id: u64, now: Instant, reduced: bool) -> (f32,bool) {
     let key = (surface,id);
     let Some(motion) = self.drag_offsets.get_mut(&key) else { return (0.,false); };

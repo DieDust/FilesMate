@@ -14,6 +14,68 @@ fn label_key(label: &str) -> String {
     label.split('\t').next().unwrap_or_default().replace('&', "").trim().to_lowercase()
 }
 
+/// Find the saved captions of unconditional verbs registered for an exact file
+/// extension. This is a read-only presentation hint. Dispatch still requires
+/// the same canonical verb in the live, enabled Shell menu.
+pub fn static_file_commands(extension: &str, saved_labels: &[String]) -> BTreeMap<String, String> {
+    if extension.is_empty() || extension.len() > 63
+        || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || saved_labels.is_empty()
+    {
+        return BTreeMap::new();
+    }
+    let labels = saved_labels.iter().map(|label| (label_key(label), label)).collect::<Vec<_>>();
+    let shell = format!("SystemFileAssociations\\.{}\\shell", extension.to_ascii_lowercase());
+    let cancel = Cancel::default();
+    let mut reader = Reader {
+        registry: &registry::Native,
+        cancel: &cancel,
+        started: Instant::now(),
+        reads: 0,
+        budget: 192,
+        duration: Duration::from_millis(25),
+        report: Inventory::empty(),
+    };
+    let mut matches = BTreeMap::<String, BTreeSet<String>>::new();
+    for verb in reader.children(&shell) {
+        if reader.stopped() {
+            break;
+        }
+        let key = format!("{shell}\\{verb}");
+        let Some(caption) = reader.value(&key, "MUIVerb").or_else(|| reader.value(&key, ""))
+            .and_then(Value::text).filter(|caption| !caption.starts_with('@'))
+        else {
+            continue;
+        };
+        let caption = label_key(&caption);
+        let Some((_, label)) = labels.iter().find(|(key, _)| *key == caption) else {
+            continue;
+        };
+        let command = format!("{key}\\command");
+        if [
+            "AppliesTo", "CommandStateHandler", "ExplorerCommandHandler", "Extended",
+            "LegacyDisable", "ProgrammaticAccessOnly", "SubCommands",
+            "ExtendedSubCommandsKey", "SuppressionPolicy", "SuppressionPolicyEx",
+        ].iter().any(|flag| reader.value(&key, flag).is_some())
+            || reader.value(&command, "DelegateExecute").is_some()
+            || reader.children(&key).iter().any(|subkey| {
+                matches!(subkey.to_ascii_lowercase().as_str(), "droptarget" | "ddeexec")
+            })
+            || !reader.value(&command, "").and_then(Value::text)
+                .is_some_and(|value| !value.trim().is_empty())
+        {
+            continue;
+        }
+        matches.entry((*label).clone()).or_default().insert(verb);
+    }
+    if reader.report.completion != super::Completion::CompleteWithinScope {
+        return BTreeMap::new();
+    }
+    matches.into_iter().filter_map(|(label, verbs)| {
+        (verbs.len() == 1).then(|| (label, verbs.into_iter().next().unwrap()))
+    }).collect()
+}
+
 fn display_name(raw: String) -> Option<String> {
     let name = raw.trim();
     (!name.is_empty() && name.len() <= 96 && !name.starts_with('@')

@@ -92,6 +92,7 @@ pub(crate) struct PopupGroups {
     pub pagination: [AnyElement; 4],
     pub zoom: [AnyElement; 3],
     pub overflow: AnyElement,
+    pub fullscreen: AnyElement,
     pub text: super::pdf_text_controls::Parts,
 }
 pub(super) fn popup_toolbar(theme: &ThemeSnapshot, plan: popup_layout::Plan, groups: PopupGroups) -> Div {
@@ -112,7 +113,7 @@ pub(super) fn popup_toolbar(theme: &ThemeSnapshot, plan: popup_layout::Plan, gro
     let [minus, percent, plus] = groups.zoom;
     let zoom = atomic(plan.zoom_steps.then_some(minus), plan.gap).child(percent)
         .children(plan.zoom_steps.then_some(plus));
-    let actions = [groups.text.toggle, groups.overflow];
+    let actions = [groups.text.toggle, groups.fullscreen, groups.overflow];
     let row = || tool_row(theme).gap(px(plan.gap));
     let strip = tool_strip(theme).bg(crate::ui_style::surface(theme, super::common_header::chrome_color(theme)))
         .border_b_1();
@@ -164,6 +165,21 @@ pub(crate) fn overflow_model(controls: Overflow) -> Model {
         items.push(jump);
     }
     Model::plain(items)
+}
+
+pub(crate) fn reading_modes(id: u64, mode: fm_application::preview_model::pdf_reader::Mode) -> Item {
+    use fm_application::preview_model::pdf_reader::Mode;
+    let tr = fm_settings::localization::tr;
+    let options = [
+        (Mode::Single, "preview.pdf.single_page"),
+        (Mode::Continuous, "preview.pdf.continuous"),
+        (Mode::Spread, "preview.pdf.spread"),
+        (Mode::Overview, "preview.pdf.overview"),
+    ];
+    Item::submenu(id, tr("preview.pdf.reading_mode"), options.into_iter().enumerate()
+        .map(|(index, (value, key))| Item::command(id + 1 + index as u64, tr(key))
+            .selected(mode == value).radio(id))
+        .collect())
 }
 
 #[cfg(test)]

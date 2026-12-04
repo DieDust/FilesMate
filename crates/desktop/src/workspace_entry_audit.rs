@@ -124,8 +124,10 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     require(browser_render,"&SplitWorkspace","directory window lost SplitWorkspace action")?;
     require(browser_render,"workspace_host::request_split(s,cx)","split keyboard action lost shared in-place routing")?;
     let startup=body(s.main,"fn main(")?;
-    require(startup,"KeyBinding::new(\"ctrl-n\",NewFileWindow,Some(\"Browser && !TextInput\"))","new-window shortcut or text-input gate changed")?;
-    require(startup,"KeyBinding::new(\"ctrl-alt-2\",SplitWorkspace,Some(\"Browser && !TextInput\"))","split shortcut or text-input gate changed")?;
+    require(startup,"shortcuts::install(cx)","startup lost the shared keyboard registry")?;
+    let fixed=body(s.main,"fn fixed_keys(")?;
+    require(fixed,"KeyBinding::new(\"ctrl-n\",NewFileWindow,Some(\"Browser && !TextInput\"))","new-window shortcut or text-input gate changed")?;
+    require(fixed,"KeyBinding::new(\"ctrl-alt-2\",SplitWorkspace,Some(\"Browser && !TextInput\"))","split shortcut or text-input gate changed")?;
     let open=body(s.host,"fn open_from_browser(")?;
     require(open,"match open(","new-window backend no longer constructs a real window")?;
     require(open,"s.operations.clone()","new workspace window lost shared operation coordinator")?;
@@ -283,7 +285,7 @@ pub(super) fn validate(s: Sources<'_>) -> Result<(),String> {
     #[test] fn unmounted_toolbar_wrong_shortcut_or_noop_backend_is_rejected() {
         let mut s=baseline();let replacement=changed(s.main,"impl Render for Browser {","let top = self.render_toolbar(","let top = unused_toolbar(");
         s.main=&replacement;rejected(s,"first directory window lost its live toolbar");
-        let mut s=baseline();let replacement=changed(s.main,"fn main(","\"ctrl-alt-2\",SplitWorkspace","\"ctrl-alt-2\",NewTab");
+        let mut s=baseline();let replacement=changed(s.main,"fn fixed_keys(","\"ctrl-alt-2\",SplitWorkspace","\"ctrl-alt-2\",NewTab");
         s.main=&replacement;rejected(s,"split shortcut or text-input gate changed");
         let mut s=baseline();let replacement=changed(s.host,"fn open_inner(","DirectoryRuntime::new()","no_runtime()");
         s.host=&replacement;rejected(s,"new window has no real directory runtime");

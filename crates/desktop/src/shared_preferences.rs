@@ -89,6 +89,7 @@ impl State {
         self.saved = snapshot.revision;
         self.prefs = snapshot.preferences;
         crate::directory_sort::adopt_legacy_columns(&mut self.prefs);
+        crate::search_order_bridge::adopt_extension_order(&mut self.prefs);
         self.explorer_list.set(explorer_document(&self.prefs));
         fm_settings::localization::apply_preference(self.prefs.language);
         self.theme.update(cx, |theme, cx| {
@@ -100,6 +101,7 @@ impl State {
     fn from_channels(sessions:fm_settings::SessionRepository,mut loaded:fm_settings::Loaded,
         theme:Entity<ThemeSnapshot>,tx:SyncSender<Snapshot>,rx:ReceiptPort)->Self {
         crate::directory_sort::adopt_legacy_columns(&mut loaded.snapshot.preferences);
+        crate::search_order_bridge::adopt_extension_order(&mut loaded.snapshot.preferences);
         fm_settings::localization::apply_preference(loaded.snapshot.preferences.language);
         let revision = loaded.snapshot.revision;
         Self {
@@ -263,8 +265,7 @@ impl State {
         self.notice=if result.is_ok(){"正在保存预览尺寸".into()}else{"预览尺寸尚未保存".into()};cx.notify();result.map(|_|revision)
     }
     /// Save canonical order and compatible raw projection together.
-    /// Only the eventual existing ranking editor calls this with its basis.
-    pub(crate) fn queue_registered_app_order(
+    pub(crate) fn queue_search_type_order(
         &mut self,
         captured_revision: u64,
         requested: &serde_json::Value,

@@ -15,7 +15,8 @@ mod pane_accessibility;
 mod tab_panes;
 pub(crate) use tab_panes::diagnostic_source_visible;
 pub(crate) use tab_panes::folder_strip_has_focus;
-pub(crate) use tab_panes::{FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_verified_folder_tab};
+pub(crate) use tab_panes::shift_focused_folder_tab;
+pub(crate) use tab_panes::{FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_dropped_folder_tabs, open_verified_folder_tab};
 pub(crate) use tab_panes::{SidebarDestination, SidebarDrag};
 #[cfg(windows)]
 pub(crate) use tab_panes::{NativeSplit, can_split_drag, drop_native_tab, native_preview, native_split};
@@ -23,10 +24,12 @@ pub(crate) use tab_panes::{PaneDrop, PaneTitleDrag, drop_in_native_target, drop_
 pub(crate) mod selected_file;
 mod shared_inspector;
 pub(crate) use shared_inspector::cancel_resize as cancel_inspector_resize;
+pub(crate) use shared_inspector::Resize as InspectorResize;
 pub(crate)use shared_inspector::set_accessible_width as set_accessible_inspector_width;
 mod inspector_session;
 mod inspector_geometry;
 mod inspector_pdf;
+pub(crate) use inspector_pdf::resume_reading as resume_pdf_reading;
 mod inspector_image;
 mod inspector_animation;
 mod inspector_folder;

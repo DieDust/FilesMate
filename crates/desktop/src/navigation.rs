@@ -250,8 +250,7 @@ impl Browser {
                     && saved.options.search.is_none() && !saved.sleeping).cloned();
                 #[cfg(feature="experimental-compact-index")]
                 if self.experimental_active(cx){self.experimental_navigate_with(self.active,parent,None,saved,true,None,child,cx);return;}
-                self.navigate_configured(self.active,parent,saved,true,cx);
-                self.restore_returned_child(self.active,child);
+                self.navigate_configured_with_identity(self.active,parent,saved,true,None,child,cx);
             },
         }
     }
@@ -384,22 +383,7 @@ impl Browser {
                 .closed
                 .iter()
                 .skip(nav.closed.len().saturating_sub(limit))
-                .map(|saved| crate::tab_lifecycle::ClosedTab {
-                    saved: saved.clone(),
-                    back: saved
-                        .back
-                        .iter()
-                        .cloned()
-                        .map(SavedTab::from_point)
-                        .collect(),
-                    forward: saved
-                        .forward
-                        .iter()
-                        .cloned()
-                        .map(SavedTab::from_point)
-                        .collect(),
-                    bytes: serde_json::to_vec(saved).map(|b| b.len()).unwrap_or(0),
-                })
+                .map(crate::tab_lifecycle::ClosedTab::from_saved)
                 .collect();
         }
         if nav.initialized && restore_tabs && !nav.tabs.is_empty() {
@@ -583,8 +567,9 @@ impl Browser {
         let closed = self
             .closed_tabs
             .iter()
-            .filter(|c| c.saved.options.index_directory.is_none())
-            .map(|c| c.saved.clone())
+            .filter_map(|c| c.saved.as_ref())
+            .filter(|saved| saved.options.index_directory.is_none())
+            .cloned()
             .collect::<Vec<_>>();
         let primary = self.is_primary;
         let old = if primary {
@@ -599,6 +584,9 @@ impl Browser {
         self.preferences.update(cx, |s, cx| {
             s.change(
                 |p| {
+                    if primary {
+                        p.navigation.preserve_legacy_pane_folder_pins();
+                    }
                     let nav = if primary {
                         &mut p.navigation
                     } else {
@@ -621,15 +609,10 @@ impl Browser {
         self.create_home_tab(cx);
     }
     pub(super) fn move_tab(&mut self, session: u64, before: u64, cx: &mut Context<Self>) {
-        let Some(from) = self.tabs.iter().position(|t| t.session.id == session) else {
+        let Some((from, to)) = fm_settings::tab_move_indices(&self.tabs, session, Some(before), |tab| tab.session.id)
+        else {
             return;
         };
-        let Some(to) = self.tabs.iter().position(|t| t.session.id == before) else {
-            return;
-        };
-        if from == to {
-            return;
-        }
         let active = self.tabs[self.active].session.id;
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
@@ -657,6 +640,12 @@ impl Browser {
                 self.tabs[i].session.id,
                 cx,
             );
+        }
+    }
+
+    pub(crate) fn shift_tab_from_focus(&mut self, right: bool, window: &Window, cx: &mut Context<Self>) {
+        if !crate::workspace_host::shift_focused_folder_tab(self, right, window, cx) {
+            self.shift_tab(right, cx);
         }
     }
     // History follows the latest requested point, even while its predecessor is
@@ -834,14 +823,15 @@ impl Browser {
             }
         }
         let child=self.parent_return_selection(i,&saved.directory.path,forward);
-        self.navigate_configured(
+        self.navigate_configured_with_identity(
             i,
             saved.directory.path.clone(),
             Some(saved.clone()),
             false,
+            None,
+            child,
             cx,
         );
-        self.restore_returned_child(i,child);
         self.queue_history_viewport(i);
         record(
             serde_json::json!({"event":"history_navigated","session":self.tabs[i].session.id,"forward":forward,"directory":saved.directory,"back":self.tabs[i].back.len(),"ahead":self.tabs[i].forward.len()}),
@@ -1021,7 +1011,8 @@ impl Browser {
         for pin in pins.iter() {
             let id = pin.id;
             let node = 6000 + id;
-            let focus = self.semantic_focus(node, cx);
+            let focus = self.semantic_focus(node, cx).tab_stop(true);
+            let key_focus = focus.clone();
             let selected = active_path.as_ref().map_or(self.selected_pin == Some(id), |path|
                 *path == fm_contracts::path_key(&pin.directory.path));
             let caption = crate::known_folder_labels::pin_caption(pin);
@@ -1045,11 +1036,28 @@ impl Browser {
                     // The outer complete row owns the only hover fill, including sibling actions.
                     .track_focus(&focus)
                     .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
-                        if event.is_keyboard() || event.click_count() == 1 { s.open_pin(id, cx); }
+                        if event.is_keyboard() || event.click_count() == 1 {
+                            s.click_reference(fm_settings::bookmarks::Surface::Sidebar, id, event.modifiers(), cx);
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                        if !event.modifiers.modified() {
+                            s.open_reference_in_tab(fm_settings::bookmarks::Surface::Sidebar, id, cx);
+                            cx.stop_propagation();
+                        }
                     }))
                     .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,_,cx|{
-                        s.selected_pin=Some(id);s.approved_chrome.anchors.insert("pin-tools-menu",e.position);
-                        s.queue_main_menu("pin-tools-menu",cx);cx.stop_propagation();
+                        s.show_reference_menu(fm_settings::bookmarks::Surface::Sidebar, id, e.position, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_action(cx.listener(move |s, _: &crate::PropertiesSelected, _, cx| {
+                        s.show_reference_properties(fm_settings::bookmarks::Surface::Sidebar, id, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                        if key_focus.is_focused(w) {
+                            s.handle_reference_menu_key(fm_settings::bookmarks::Surface::Sidebar, id, node, e, w, cx);
+                        }
                     }))
                     .on_drag(drag, |d: &PinDrag, _, _, cx| pin_drag_view(d,cx)),
                 node,

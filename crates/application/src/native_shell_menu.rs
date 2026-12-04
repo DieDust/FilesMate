@@ -85,6 +85,21 @@ impl Controller {
     pub fn binding(&self) -> Option<Binding> {
         self.binding
     }
+    /// The host has compared the complete actor-captured selection with the
+    /// inventory target. Only an untouched inventory may enter the live menu.
+    pub fn adopt_prepared(&mut self, current: Binding) -> bool {
+        let Some(prepared) = self.binding else { return false; };
+        if prepared.menu_generation != 0 || current.menu_generation == 0
+            || !matches!(self.phase, Phase::Constructing | Phase::Ready)
+            || prepared.owner != current.owner || prepared.ticket != current.ticket
+            || prepared.query_generation != current.query_generation || prepared.revision > current.revision
+            || self.selected.is_some() || !self.branches.is_empty()
+        {
+            return false;
+        }
+        self.binding = Some(current);
+        true
+    }
     pub fn capability(&self) -> ShellBridge {
         match self.phase {
             Phase::Ready | Phase::Showing | Phase::AwaitingAuthorization => ShellBridge::NativeMenu,

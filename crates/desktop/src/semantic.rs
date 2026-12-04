@@ -83,6 +83,16 @@ pub fn frame(epoch: u64, theme: fm_contracts::ThemeSnapshot) -> Frame {
         focus_visibility: None,
     }))
 }
+
+pub(crate) fn menu_anchor(frame: &Frame, id: u64, window: &Window) -> Option<Point<Pixels>> {
+    let frame = frame.borrow();
+    let (node, _) = frame.nodes.get(&NodeId(id))?;
+    let bounds = node.bounds()?;
+    let scale = f64::from(window.scale_factor());
+    let left = (bounds.x0 / scale) as f32;
+    let right = (bounds.x1 / scale) as f32;
+    Some(point(px((left + 12.).min(right)), px((bounds.y1 / scale) as f32)))
+}
 pub struct Semantic {
     inner: AnyElement,
     id: NodeId,

@@ -4555,6 +4555,18 @@ impl Window {
         receiver
     }
 
+    /// Show an application-rendered prompt and restore the previous focus when it closes.
+    /// Returns false when an in-window prompt already owns the window.
+    pub fn present_prompt<V: Prompt + Render>(&mut self, view: Entity<V>, cx: &mut App) -> bool {
+        if self.prompt.is_some() {
+            return false;
+        }
+        let (sender, _receiver) = oneshot::channel();
+        self.prompt = Some(PromptHandle::new(sender).with_view(view, self, cx));
+        self.refresh();
+        true
+    }
+
     fn build_custom_prompt(
         &mut self,
         prompt_builder: &PromptBuilder,

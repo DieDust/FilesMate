@@ -21,19 +21,18 @@ pub(super) struct QueryRequest {
 pub(super) struct SmartRank {
     literal: Option<fm_query::ranking::LiteralQuery>,
     usage: Vec<fm_contracts::SearchUsageScore>,
-    priority: Vec<fm_contracts::SearchResultType>,
+    ranking: fm_contracts::SearchRanking,
 }
 impl SmartRank {
  pub(super) fn new(query: &SearchQuery, s: &fm_contracts::SearchSnapshot) -> Option<Self> {
     let literal = if s.ranking.smart_enabled { fm_query::ranking::literal_query(query) } else { None };
-    let priority = s.ranking.type_priority.clone();
-    if literal.is_none() && priority.is_empty() {
+    if literal.is_none() && s.ranking.priority_count() == 0 {
         return None;
     }
-    Some(Self { literal, usage: s.usage.clone(), priority })
+    Some(Self { literal, usage: s.usage.clone(), ranking: s.ranking.clone() })
  }
  pub(super) fn key(&self, name: &str, is_dir: bool, id: FileId) -> Vec<u8> {
-    let mut key = vec![crate::type_rank(name, is_dir, &self.priority)];
+    let mut key = vec![crate::type_rank(name, is_dir, &self.ranking)];
     if let Some(literal) = &self.literal {
         key.extend(fm_query::ranking::literal_rank_key(literal, &self.usage, name, is_dir, id));
     }
