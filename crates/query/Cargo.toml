@@ -5,4 +5,4 @@ edition.workspace = true
 license.workspace = true
 [dependencies]
 fm-contracts.workspace = true
-regex = "=1.13.1"
+regex = "=1.13.2"
