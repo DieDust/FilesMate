@@ -23,7 +23,7 @@ memchr = "=2.8.3"
 rusqlite.workspace = true
 serde_json.workspace = true
 notify.workspace = true
-regex = "=1.13.1"
+regex = "=1.13.2"
 
 [[bin]]
 name = "filesmate-native-index"
