@@ -1620,6 +1620,7 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "fm-contracts",
+ "roxmltree",
  "serde",
  "serde_json",
  "windows 0.61.3",

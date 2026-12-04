@@ -1,6 +1,6 @@
 use super::{
     Item, Mode, Request, Snapshot, Target,
-    prepare::{Prepared, prepare, wide_path},
+    packaged, prepare::{Prepared, prepare, wide_path},
     protocol::{ID_FIRST, ID_LAST, MENU_ICON_BYTES},
 };
 use std::{
@@ -54,7 +54,16 @@ impl Drop for Apartment {
         unsafe { SetThreadDpiAwarenessContext(self.previous_dpi) };
     }
 }
-struct Pidl(*mut Common::ITEMIDLIST);
+pub(super) struct Pidl(pub(super) *mut Common::ITEMIDLIST);
+impl Pidl {
+    pub(super) fn parse(path: &std::path::Path) -> Result<Self, String> {
+        let name = wide_path(path)?;
+        let mut ptr = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None::<&IBindCtx>, &mut ptr, 0, None) }
+            .map_err(|error| error.to_string())?;
+        Ok(Self(ptr))
+    }
+}
 impl Drop for Pidl {
     fn drop(&mut self) {
         unsafe { ILFree(Some(self.0)) };
@@ -76,6 +85,7 @@ struct ForwardState {
     cm2: Option<IContextMenu2>,
     cm3: Option<IContextMenu3>,
     closed: Arc<AtomicBool>,
+    static_submenus: RefCell<std::collections::BTreeSet<usize>>,
 }
 thread_local! {static FORWARD:RefCell<Option<Rc<ForwardState>>>=const{RefCell::new(None)};}
 thread_local! {
@@ -130,6 +140,10 @@ unsafe extern "system" fn window_proc(
         if is_menu_message(message) {
             let lparam=forwarded_popup_position(message,wparam,lparam);
             if let Some(state) = state {
+                if matches!(message, WM_INITMENUPOPUP | WM_UNINITMENUPOPUP)
+                    && state.static_submenus.borrow().contains(&wparam.0) {
+                    return None;
+                }
                 if let Some(cm3) = &state.cm3 {
                     let mut result = LRESULT(0);
                     if unsafe { cm3.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)) }
@@ -216,6 +230,7 @@ pub(super) struct NativeMenu {
     context: IContextMenu,
     prepared: Option<Prepared>,
     allocated: u32,
+    packaged: packaged::Commands,
     closed: Arc<AtomicBool>,
     _pidls: Vec<Pidl>,
     _folder: IShellFolder,
@@ -235,16 +250,8 @@ impl NativeMenu {
     pub fn build(request: Request, closed: Arc<AtomicBool>) -> Result<Self, String> {
         let prepared = prepare(&request)?;
         let window = owner_window(&request)?;
-        let mut pidls = Vec::new();
-        for path in &prepared.paths {
-            let name = wide_path(path)?;
-            let mut ptr = std::ptr::null_mut();
-            unsafe {
-                SHParseDisplayName(PCWSTR(name.as_ptr()), None::<&IBindCtx>, &mut ptr, 0, None)
-            }
-            .map_err(|e| e.to_string())?;
-            pidls.push(Pidl(ptr));
-        }
+        let packaged = (request.mode != Mode::Audit).then(|| packaged::Probe::start(&prepared, request.target, closed.clone())).flatten();
+        let pidls = prepared.paths.iter().map(|path| Pidl::parse(path)).collect::<Result<Vec<_>, _>>()?;
         let (folder, context) = if request.target == Target::DirectoryBackground {
             let desktop = unsafe { SHGetDesktopFolder() }.map_err(|e| e.to_string())?;
             let folder: IShellFolder =
@@ -278,6 +285,7 @@ impl NativeMenu {
             window,
             prepared: Some(prepared),
             allocated: 0,
+            packaged: packaged::Commands::default(),
             projection: RefCell::new(None),
             selected_receipt: std::cell::Cell::new(ProjectedSelectionState::Legacy),
             closed: closed.clone(),
@@ -289,6 +297,7 @@ impl NativeMenu {
                 cm2: native.context.cast().ok(),
                 cm3: native.context.cast().ok(),
                 closed,
+                static_submenus: RefCell::default(),
             }))
         });
         let flags = if native.request.extended {
@@ -305,6 +314,14 @@ impl NativeMenu {
         native.allocated = result.0 as u32 & 0xffff;
         if native.allocated > ID_LAST {
             return Err("Shell handler returned command IDs outside its allocation".into());
+        }
+        if let Some(probe) = packaged {
+            native.packaged = probe.populate(native.menu.0, &mut native.allocated);
+            FORWARD.with(|slot| {
+                if let Some(state) = &*slot.borrow() {
+                    *state.static_submenus.borrow_mut() = std::mem::take(&mut native.packaged.submenus);
+                }
+            });
         }
         Ok(native)
     }
@@ -393,11 +410,15 @@ impl NativeMenu {
             // Query metadata only for allocated leaves, never dynamic submenu IDs.
             if !item.separator && !item.submenu && item.id >= ID_FIRST
                 && item.id - ID_FIRST < self.allocated {
-                let mut verb = [0u16; 256];
-                if unsafe { self.context.GetCommandString((item.id - ID_FIRST) as usize,
+                if let Some(command) = self.packaged.get(item.id) {
+                    item.canonical_verb = Some(command.verb());
+                } else {
+                    let mut verb = [0u16; 256];
+                    if unsafe { self.context.GetCommandString((item.id - ID_FIRST) as usize,
                     GCS_VERBW, None, windows::core::PSTR(verb.as_mut_ptr().cast()), verb.len() as u32) }.is_ok() {
-                    if let Some(end) = verb.iter().position(|c| *c == 0).filter(|end| *end > 0) {
-                        item.canonical_verb = String::from_utf16(&verb[..end]).ok();
+                        if let Some(end) = verb.iter().position(|c| *c == 0).filter(|end| *end > 0) {
+                            item.canonical_verb = String::from_utf16(&verb[..end]).ok();
+                        }
                     }
                 }
             }
@@ -550,7 +571,10 @@ impl NativeMenu {
         // Delete/rename verbs require releasing deny-delete leases. Shell is an
         // external API: it cannot provide our transactional identity/undo guarantee.
         self.prepared.take();
-        drop(checked);
+        drop(checked.leases);
+        if let Some(command) = self.packaged.get(offset + ID_FIRST) {
+            return command.invoke(&checked.paths);
+        }
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
             fMask: 0x00004000 | 0x00000100, // UNICODE | NOASYNC; no ASYNCOK and no command string.
@@ -774,6 +798,7 @@ mod forwarding_tests {
                 cm2: cm3.cast().ok(),
                 cm3: Some(cm3),
                 closed: Arc::new(AtomicBool::new(false)),
+                static_submenus: RefCell::default(),
             }))
         });
         for message in [
@@ -961,7 +986,7 @@ mod p97_lazy_com_tests{
   let log=Arc::new(Mutex::new(Vec::new()));let invoked=Arc::new(AtomicBool::new(false));
   let cm3:IContextMenu3=LazyProbe{child:child.0 as usize,grandchild:grandchild.0 as usize,log:log.clone(),invoke:invoked.clone()}.into();
   let closed=Arc::new(AtomicBool::new(false));
-  FORWARD.with(|slot|*slot.borrow_mut()=Some(Rc::new(ForwardState{cm2:cm3.cast().ok(),cm3:Some(cm3),closed:closed.clone()})));
+  FORWARD.with(|slot|*slot.borrow_mut()=Some(Rc::new(ForwardState{cm2:cm3.cast().ok(),cm3:Some(cm3),closed:closed.clone(),static_submenus:RefCell::default()})));
   struct Reset;impl Drop for Reset{fn drop(&mut self){FORWARD.with(|s|{s.borrow_mut().take();});}}
   let _reset=Reset;
   let d=ProjectionDriver{window:window.0,closed:&closed};

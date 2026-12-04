@@ -16,9 +16,11 @@ mod native;
 #[cfg(windows)]
 mod menu_icon;
 #[cfg(windows)]
+mod packaged;
+#[cfg(windows)]
 mod prepare;
 #[cfg(windows)]
-pub use client::{Session, start};
+pub use client::{Session, helper_slot_busy, start};
 
 /// Entry point for the dedicated binary. Never call this inside an application window.
 #[cfg(windows)]

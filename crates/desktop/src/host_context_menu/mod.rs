@@ -24,7 +24,6 @@ const COPY_UNAVAILABLE_PATH_ID:u64=56802;
 const SEARCH_MENU_ID: u64 = 56803;
 const COMPRESS_ID: u64 = 56804;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
-const FIRST_MENU_WAIT: Duration = Duration::from_millis(95);
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
 
@@ -71,6 +70,7 @@ struct PresentationStamp {
     preferences_revision: u64,
     recursive: Option<(RowId, bool)>,
     properties: Option<Result<(), String>>,
+    compression: Option<(bool, bool)>,
     native: Option<(u64, usize)>,
     native_error: Option<String>,
     full_menu_failed: bool,
@@ -96,7 +96,6 @@ pub struct State {
     roots_cancel: Option<Cancel>,
     native_probe_started: bool,
     opened_at: Option<Instant>,
-    first_menu_deadline: Option<Instant>,
     extension_placement: Option<ExtensionPlacement>,
     extension_deadline: Option<Instant>,
     extension_timed_out: bool,
@@ -105,7 +104,7 @@ pub struct State {
     properties_pending:Option<mpsc::Receiver<Result<(),String>>>,
     compression_probe: Option<mpsc::Receiver<bool>>,
     compression_supported: bool,
-    registered_pins_probe: Option<registered::LayoutProbe>,
+    compression_slot: bool,
     registered_pin_selection: Option<registered::Selection>,
     native_error:Option<String>,
     properties:Option<Result<(),String>>,
@@ -174,9 +173,7 @@ impl Browser {
         self.close_chrome_menu();
         self.close_view_menu(cx);self.menu=false;self.item_interaction.cancel_context();
         self.file_context.generation=next();
-        let now = Instant::now();
-        self.file_context.opened_at = Some(now);
-        self.file_context.first_menu_deadline=Some(now+FIRST_MENU_WAIT);
+        self.file_context.opened_at = Some(Instant::now());
         self.file_context.pinned = self.file_context_layout.get(
             &self.preferences.read(cx).prefs.context_menu).pinned();
         self.file_context.capture_deadline=Some(Instant::now()+Duration::from_secs(3));
@@ -255,6 +252,7 @@ impl Browser {
                 let _ = tx.send(possible.iter().any(|path| std::fs::metadata(path).is_ok_and(|info| info.is_file())));
             }).is_ok() {
                 self.file_context.compression_probe = Some(rx);
+                self.file_context.compression_slot = true;
             }
         }
         self.file_context.files=files;
@@ -869,12 +867,8 @@ impl Browser {
             Err(mpsc::TryRecvError::Empty) => None,
         }) {
             self.file_context.compression_probe = None;
-            // The first root frame establishes the row positions under the pointer.
-            if self.file_context.first_menu_deadline.is_some() {
-                self.file_context.compression_supported = applicable;
-            }
+            self.file_context.compression_supported = applicable;
         }
-        self.poll_registered_pins();
         let popup_only = self.file_context.full_menu.is_some();
         let preparing = self.file_context.full_menu.as_ref().map_or(
             self.file_context.pinned.requested && self.file_context.native_error.is_none(),
@@ -887,7 +881,9 @@ impl Browser {
         if may_prepare && !self.file_context.native_probe_started {
             self.start_file_context_native_probe(cx);
         }
-        let roots = if may_prepare {
+        // Replacing a hover target can cancel its unadopted helper. The
+        // process-wide slot stays occupied until the supervisor reaps it.
+        let roots = if may_prepare && !fm_platform_windows::shell_menu::helper_slot_busy() {
             self.file_context.roots.as_ref().and_then(|rx| match rx.try_recv() {
                 Ok(value) => Some(value),
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err("Root capture stopped".into())),
@@ -973,7 +969,7 @@ impl Browser {
                 _=>{}
             }
         }
-        if self.file_context.menu.is_some() || self.file_context.first_menu_deadline.is_some() {
+        if self.file_context.menu.is_some() || self.file_context.opened_at.is_some() {
             self.refresh_file_context(cx);
         }
         self.poll_file_context_extension(current, cx);
@@ -1046,32 +1042,29 @@ impl Browser {
             None
         }.or_else(|| self.file_context.native_error.clone());
         let snapshot = controller.snapshot().filter(|_| native_matches && shell_failure.is_none());
-        let first_presentation = self.file_context.first_menu_deadline;
-        if let Some(deadline) = first_presentation {
-            if Instant::now() < deadline && (snapshot.is_none() && shell_failure.is_none()
-                || self.file_context.compression_probe.is_some()
-                || self.file_context.registered_pins_probe.is_some()) {
-                return;
-            }
+        if let Some(opened_at) = self.file_context.opened_at.take() {
             // The chosen placement stays fixed until this menu closes.
             self.file_context.extension_placement = Some(if snapshot.is_some() {
                 ExtensionPlacement::Configured
             } else {
                 ExtensionPlacement::DeferredGroup
             });
-            self.file_context.first_menu_deadline = None;
             record(serde_json::json!({"event":"file_context_first_presentation",
                 "menu_generation":self.file_context.generation,"native_ready":snapshot.is_some(),
-                "elapsed_ms":self.file_context.opened_at.map(|start| start.elapsed().as_millis())}));
+                "elapsed_ms":opened_at.elapsed().as_millis()}));
         }
         let deferred_extensions = self.file_context.extension_placement == Some(ExtensionPlacement::DeferredGroup);
         let recursive = self.recursive_context_folder(cx);
+        let compression_ready = self.context_compression_ready(current, cx);
+        let compression = (compression_ready || self.file_context.compression_slot)
+            .then_some((compression_ready, self.file_context.compression_probe.is_some()));
         let mut stamp = PresentationStamp {
             context: current,
             bridge,
             preferences_revision: self.preferences.read(cx).revision,
             recursive,
             properties: self.file_context.properties.clone(),
+            compression,
             // The token changes with every helper. Each branch is published once.
             native: snapshot.map(|value| (value.token, controller.branches().len())),
             native_error: shell_failure.clone(),
@@ -1206,11 +1199,13 @@ impl Browser {
             captured_model.items.push(Item::command(SEARCH_MENU_ID, fm_settings::localization::tr("commands.find_in_menu")));
             shell_lazy.insert(SEARCH_MENU_ID);
         }
-        if self.context_compression_ready(current, cx) {
+        if let Some((enabled, checking)) = compression {
             let label = fm_settings::localization::tr(if current.selected > 1 {
                 "compression.batch_command"
             } else { "compression.command" });
-            captured_model.items.push(Item::command(COMPRESS_ID, label));
+            let reason = if checking { "context.reason.windows_checking" } else { "context.reason.host_rejected" };
+            captured_model.items.push(Item::command(COMPRESS_ID, label)
+                .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
         let layout = self.file_context_layout.get(presentation);
         let extension_status = (shell_snapshot.is_none() && !deferred_extensions).then(|| {

@@ -19,6 +19,11 @@ use windows::Win32::{
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
+
+pub fn helper_slot_busy() -> bool {
+    BUSY.load(Ordering::Acquire)
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn PeekNamedPipe(

@@ -15,6 +15,7 @@ type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
 #[derive(Default)]
 pub(crate) struct WarmMenu {
     pending: Option<Pending>,
+    pub(super) registry: super::registered::RegistryWarmth,
 }
 
 struct Pending {
@@ -130,7 +131,7 @@ impl WarmMenu {
                 pending.roots = Some(rx);
             }
         }
-        let roots = pending.roots.as_ref().and_then(|rx| match rx.try_recv() {
+        let roots = pending.roots.as_ref().filter(|_| !shell_menu::helper_slot_busy()).and_then(|rx| match rx.try_recv() {
             Ok(roots) => Some(roots),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err("Shell root capture stopped".into())),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -239,6 +240,13 @@ impl Browser {
         {
             self.file_context_warm.clear();
             return;
+        }
+        if files.len() == 1 && !row.entry.is_dir
+            && let Some(extension) = files[0].path.extension().and_then(|extension| extension.to_str())
+        {
+            let prefs = &self.preferences.read(cx).prefs.context_menu;
+            let captions = self.file_context_layout.get(prefs).pinned().saved_captions();
+            let _ = self.file_context_warm.registry.lookup(extension, captions);
         }
         let hub = self.operations.read(cx);
         if !hub.shell_available()

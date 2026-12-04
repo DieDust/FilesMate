@@ -63,7 +63,7 @@ impl Pinned {
         self.labels.values().filter_map(|key| key.strip_prefix("shell:").map(str::to_owned)).collect()
     }
 
-    pub(super) fn set_verified_layout(&mut self, verbs: BTreeMap<String, String>) {
+    pub(super) fn set_verified_layout(&mut self, verbs: &BTreeMap<String, String>) {
         self.verified_layout = self.labels.iter().filter_map(|(&id, key)| {
             Some((id, verbs.get(key.strip_prefix("shell:")?)?.clone()))
         }).collect();
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn registered_pin_has_a_first_frame_position_and_waits_for_a_live_dispatch() {
         let mut pins = Pinned::from_labels(Rc::new(BTreeMap::from([(FIRST, "shell:Annotate".into())])));
-        pins.set_verified_layout(BTreeMap::from([("Annotate".into(), "example.annotate".into())]));
+        pins.set_verified_layout(&BTreeMap::from([("Annotate".into(), "example.annotate".into())]));
         let mut rows = Vec::new();
         let mut keys = BTreeMap::new();
         pins.project(&mut rows, &mut keys, None, false, true);

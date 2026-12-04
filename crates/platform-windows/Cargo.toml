@@ -7,8 +7,9 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fm-contracts.workspace = true
-windows = { workspace = true, features = ["Win32_Security_Authorization"] }
+windows = { workspace = true, features = ["Win32_Security_Authorization", "ApplicationModel", "Management_Deployment"] }
 windows-core = "=0.61.2"
+roxmltree = "=0.20.0"
 accesskit.workspace = true
 accesskit_windows.workspace = true
 
