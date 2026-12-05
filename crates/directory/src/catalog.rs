@@ -198,7 +198,7 @@ pub(crate) fn prepare_scan_with_workers_progress(entry: Entry,file: PathBuf,canc
         .map_err(|e|read_failure::product("scan.stage_open",&stage.file,e))?;
     // Private stage/catalog files are discarded on process restart. Keep rollback
     // journaling for runtime atomicity, without durable fsync for disposable data.
-    db.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=65536; PRAGMA cache_size=-1024; PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;").map_err(err)?;
+    crate::stage_pool::configure_file(&db)?;
     let tx = db.transaction().map_err(err)?;
     // Keep schema and membership in one private, unpublished transaction.
     tx.execute_batch("CREATE TABLE stage(base BLOB PRIMARY KEY,path BLOB,name TEXT,key TEXT,kind TEXT,volume INTEGER,object INTEGER,dir INTEGER,link INTEGER,size INTEGER,modified INTEGER,details TEXT); CREATE TABLE bad(base BLOB PRIMARY KEY,name TEXT,message TEXT);").map_err(err)?;
@@ -338,7 +338,8 @@ impl Catalog {
         // Keep the rollback journal between this private cache's small commits.
         // Deleting/recreating it for every discovered directory is costly on Windows.
         // PERSIST retains transaction rollback; cap the retained file at 4 MiB.
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA page_size=4096; PRAGMA max_page_count=131072;
+        crate::sqlite_paths::configure_private_pages(&db, 512 * 1024 * 1024).map_err(err)?;
+        db.execute_batch("PRAGMA foreign_keys=ON;
             PRAGMA cache_size=-4096; PRAGMA temp_store=FILE; PRAGMA journal_mode=PERSIST; PRAGMA journal_size_limit=4194304; PRAGMA synchronous=OFF;
             CREATE TABLE IF NOT EXISTS node(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER REFERENCES node ON DELETE CASCADE,
                 path BLOB NOT NULL,base BLOB NOT NULL,name TEXT NOT NULL,key TEXT NOT NULL,kind TEXT NOT NULL,
@@ -1574,11 +1575,8 @@ impl Catalog {
         self.db.query_row("WITH RECURSIVE lineage(id) AS(VALUES(?2) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL) SELECT EXISTS(SELECT 1 FROM lineage WHERE id=?1)",params![root.0,id.0],|r|r.get(0)).map_err(err)
     }
     pub fn cache_bytes(&self) -> Result<u64> {
-        let pages: u64 = self
-            .db
-            .query_row("PRAGMA page_count", [], |r| r.get(0))
-            .map_err(err)?;
-        Ok(pages * 4096)
+        self.db.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [], |row| row.get(0)).map_err(err)
     }
     pub fn details(&self, id: RowId) -> Result<String> {
         let entry = self.entry(id)?;

@@ -19,20 +19,17 @@ pub(super)fn eligible(tx:&rusqlite::Transaction<'_>,before:i64,first_enabled:boo
 }
 pub(super)fn publish(tx:rusqlite::Transaction<'_>,id:RowId,stage:&ScanStage,root_link:bool,cancel:&Cancel,work:Option<(u64,i64)>,frontier:&mut FrontierPublication,steps:&mut diagnostics::ScanApplyTiming)->Result<ScanPublication>{
  #[cfg(test)]HITS.with(|h|h.set(h.get()+1));
- let source=match &stage.inline{
-  Some(payload)=>{
-   payload.copy_into(&tx)?;
-   "temp.stage"
-  },
-  None=>"incoming.stage",
- };
  steps.mark(2);steps.mark(3);steps.mark(4);
- // Use one bulk statement for both carriers. Row-at-a-time insertion into
- // the indexed catalog can take substantially longer than filling scratch rows.
- let count=tx.execute(&format!(
-  "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
-   SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM {source} WHERE true"),
-  params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
+ // A complete bounded snapshot for an empty parent can go straight into the
+ // catalog. The catalog enforces unique names inside the owning transaction.
+ let count = match &stage.inline {
+     Some(payload) => payload.insert_children(&tx, id)?,
+     None => tx.execute(
+         "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
+          SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM incoming.stage",
+         params![id.0, state_text(&LoadState::Unknown)],
+     ).map_err(err)?,
+ };
  if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("catalog_pristine_import",&stage.entry.file.path,serde_json::json!({"entries":count,"carrier":if stage.inline.is_some(){"bounded_memory"}else{"file"}}));}
  if count>0 {steps.mark(8);}
  finish_complete(tx,id,stage,root_link,cancel,work,frontier,steps,count,count>0)

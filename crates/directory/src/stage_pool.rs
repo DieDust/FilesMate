@@ -5,7 +5,10 @@ use fm_contracts::*;
 use rusqlite::{Connection,Transaction,params};
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex},fs::{File,OpenOptions}};
 const LIMIT:usize=4;
-const PRAGMAS:&str="PRAGMA page_size=4096; PRAGMA max_page_count=65536; PRAGMA cache_size=-1024; PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;";
+pub(super) fn configure_file(db: &Connection) -> Result<()> {
+    crate::sqlite_paths::configure_private_pages(db, 256 * 1024 * 1024).map_err(err)?;
+    db.execute_batch("PRAGMA cache_size=-1024; PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF;").map_err(err)
+}
 const SCHEMA:&str="CREATE TABLE stage(base BLOB PRIMARY KEY,path BLOB,name TEXT,key TEXT,kind TEXT,volume INTEGER,object INTEGER,dir INTEGER,link INTEGER,size INTEGER,modified INTEGER,details TEXT); CREATE TABLE bad(base BLOB PRIMARY KEY,name TEXT,message TEXT);";
 const CONTEXT:&str="CREATE TABLE context(serial INTEGER,owner TEXT);";
 type Result<T>=std::result::Result<T,String>;
@@ -17,7 +20,7 @@ impl Core{
    let mut o=OpenOptions::new();o.read(true).write(true).create_new(true);
    #[cfg(windows)]{use std::os::windows::fs::OpenOptionsExt;o.share_mode(1|2);}
    self.reservation=Some(o.open(&self.file).map_err(err)?);
-   let mut db=crate::sqlite_paths::open(&self.file, rusqlite::OpenFlags::default())?;db.execute_batch(PRAGMAS).map_err(err)?;
+   let mut db=crate::sqlite_paths::open(&self.file, rusqlite::OpenFlags::default())?;configure_file(&db)?;
    {let tx=db.transaction().map_err(err)?;tx.execute_batch(SCHEMA).map_err(err)?;tx.execute_batch(CONTEXT).map_err(err)?;tx.commit().map_err(err)?;}
    self.db=Some(db);self.rebuild=false;
   }else if self.rebuild{
@@ -116,7 +119,7 @@ impl Writer{
    if l.owner.is_none(){l.state=Phase::Poisoned;return Err("unbound private stage loan".into())}
    // Any partial initialisation is quarantined, never accepted as an idle valid schema.
    l.state=Phase::Poisoned;l.core.as_mut().unwrap().initialise()?;l.state=Phase::Writing;l.core.as_mut().unwrap().db.take().unwrap()
-  }else{let db=crate::sqlite_paths::open(&file, rusqlite::OpenFlags::default())?;db.execute_batch(PRAGMAS).map_err(err)?;db};
+  }else{let db=crate::sqlite_paths::open(&file, rusqlite::OpenFlags::default())?;configure_file(&db)?;db};
   Ok(Self{db:Some(db),loan,file,published:false})
  }
  pub(crate) fn begin(&mut self)->Result<Transaction<'_>>{

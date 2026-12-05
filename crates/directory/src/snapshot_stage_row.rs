@@ -1,6 +1,6 @@
 //! Reusable encodings for sequential native directory rows.
-use super::{Result, encode_path, err};
-use fm_contracts::{Entry, EntryDetails};
+use super::{Result, encode_path, err, state_text};
+use fm_contracts::{Entry, EntryDetails, LoadState, RowId};
 use rusqlite::{Connection, Statement, ToSql};
 use std::{borrow::Cow, path::Path};
 
@@ -15,10 +15,21 @@ pub(super) struct StageWriter<'a> {
 
 impl<'a> StageWriter<'a> {
     pub(super) fn new(db: &'a Connection) -> Result<Self> {
-        // The final partial batch leaves the unused base columns NULL. File
-        // names are lossless, non-NULL blobs; an absent row is unambiguous.
+        Self::prepare(db, "stage", "*")
+    }
+
+    pub(super) fn children(db: &'a Connection, parent: RowId) -> Result<Self> {
+        // The numeric parent and serialized enum are internal catalog values.
+        let select = format!("{}, batch.*, '{}'", parent.0, state_text(&LoadState::Unknown));
+        Self::prepare(db,
+            "node(parent,base,path,name,key,kind,volume,object,dir,link,size,modified,details,state)",
+            &select)
+    }
+
+    fn prepare(db: &'a Connection, target: &str, select: &str) -> Result<Self> {
+        // Unused rows in the final batch have a NULL name blob.
         let rows = ["(?,?,?,?,?,?,?,?,?,?,?,?)"; BATCH_ROWS].join(",");
-        let sql = format!("INSERT INTO stage SELECT * FROM (VALUES {rows}) WHERE column1 IS NOT NULL");
+        let sql = format!("INSERT INTO {target} SELECT {select} FROM (VALUES {rows}) AS batch WHERE column1 IS NOT NULL");
         Ok(Self { statement: db.prepare(&sql).map_err(err)?, encoded: StageRow::default(), pending: 0 })
     }
 

@@ -82,7 +82,7 @@ fn r34_scan_stage_both_prepare_paths_return_only_committed_membership() {
         let bad: usize = reader.query_row("SELECT count(*) FROM bad", [], |row| row.get(0)).unwrap();
         assert_eq!(bad, 0);
         let page_size: usize = reader.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
-        assert_eq!(page_size, 4096);
+        assert_eq!(page_size as u64, crate::sqlite_paths::PRIVATE_PAGE_SIZE);
         drop(reader);
         assert!(!file.with_extension("sqlite-journal").exists(), "commit left a stage journal");
         drop(stage);

@@ -2,6 +2,16 @@
 use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 
+pub(crate) const PRIVATE_PAGE_SIZE: u64 = 16 * 1024;
+
+/// Larger pages reduce B-tree and pager work in new directory caches. Keep the
+/// same byte limit if SQLite opens an existing cache with a different page size.
+pub(crate) fn configure_private_pages(db: &Connection, byte_limit: u64) -> rusqlite::Result<()> {
+    db.pragma_update(None, "page_size", PRIVATE_PAGE_SIZE)?;
+    let page_size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    db.pragma_update(None, "max_page_count", byte_limit / page_size)
+}
+
 pub(crate) fn physical_path(path: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -45,6 +55,23 @@ pub(crate) fn error(operation: &str, path: &Path, error: &rusqlite::Error) -> St
     let extended = match error { rusqlite::Error::SqliteFailure(code, _) => Some(code.extended_code), _ => None };
     format!("SQLite {operation} (path_units={}, extended={extended:?}): {error}", path_units(path))
 }
+#[cfg(test)]
+#[test]
+fn cache_page_limit_is_in_bytes_for_new_and_existing_layouts() {
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    for existing in [false, true] {
+        let db = Connection::open_in_memory().unwrap();
+        if existing {
+            db.execute_batch("PRAGMA page_size=4096; CREATE TABLE witness(id);").unwrap();
+        }
+        configure_private_pages(&db, LIMIT).unwrap();
+        let page: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0)).unwrap();
+        let max_pages: u64 = db.pragma_query_value(None, "max_page_count", |row| row.get(0)).unwrap();
+        assert_eq!(page, if existing { 4096 } else { PRIVATE_PAGE_SIZE });
+        assert_eq!(page * max_pages, LIMIT);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

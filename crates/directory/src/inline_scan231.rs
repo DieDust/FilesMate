@@ -97,9 +97,17 @@ impl Payload {
     }
 
     pub(super) fn copy_into(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        self.validate_retention()?;
         tx.execute_batch("DELETE FROM stage; DELETE FROM bad;").map_err(err)?;
-        let mut writer = StageWriter::new(tx)?;
+        self.write_rows(StageWriter::new(tx)?)
+    }
+
+    pub(super) fn insert_children(&self, tx: &rusqlite::Transaction<'_>, parent: RowId) -> Result<usize> {
+        self.write_rows(StageWriter::children(tx, parent)?)?;
+        Ok(self.rows.len())
+    }
+
+    fn write_rows(&self, mut writer: StageWriter<'_>) -> Result<()> {
+        self.validate_retention()?;
         for entry in &self.rows {
             writer.insert(entry, &sort_key(&entry.name))?;
         }
