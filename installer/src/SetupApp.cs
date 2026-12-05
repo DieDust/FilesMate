@@ -1075,6 +1075,12 @@ namespace FilesMate.Setup
                 expectedInstalledTable="14dfe06c7b732fd0ae949c92242cded703fed2c315d9606aef2a224ab0610963";
                 hasTrayExit = true;
             }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish296") {
+                // The published Polish296 NSIS payload and its embedded uninstaller.
+                expectedTable = "d719f472ffef2c7af41ff864fb0a8ffc6a3863b528d2d82897bc3e4035d7b7d1";
+                expectedInstalledTable = "6b563d80733da19811519e8fa86757459d46985aab404fbf11694ac3a7b63bb9";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

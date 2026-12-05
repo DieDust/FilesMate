@@ -12,6 +12,7 @@ namespace FilesMate.Setup {
  }
  internal interface IGracefulProcessAccess {
   IList<CloseCandidate> Snapshot();
+  // False means the process or its exit endpoint went away before a request.
   bool RequestWindowClose(CloseCandidate candidate);
   void WaitSlice();
   long ElapsedMilliseconds { get; }
@@ -47,8 +48,7 @@ namespace FilesMate.Setup {
      if(now.Started!=p.Started||!String.Equals(now.Path,p.Path,StringComparison.OrdinalIgnoreCase))throw new IOException("Process identity changed; close manually and retry.");
      cancel.ThrowIfCancellationRequested();
      if(!now.HasWindow&&!now.HasExitContract)continue;
-     if(!access.RequestWindowClose(now))throw new IOException("Application did not accept normal close; close it manually and retry.");
-     requested.Add(key,now.HasExitContract);
+     if (access.RequestWindowClose(now)) requested.Add(key,now.HasExitContract);
     }
     if(access.ElapsedMilliseconds-start>=timeoutMs){
      if(!remaining.Any(p=>IsMainApplication(p.Path)))
@@ -207,11 +207,11 @@ namespace FilesMate.Setup {
   {
    Process process;
    try { process = Process.GetProcessById(expected.Id); }
-   catch (ArgumentException) { return true; } // It already exited.
+   catch (ArgumentException) { return false; } // It already exited.
    using (process)
    {
     var now = Read(process, true);
-    if (now == null) return true;
+    if (now == null) return false;
     if (now.Started != expected.Started || now.UserSid != sid ||
         !String.Equals(now.Path, expected.Path, StringComparison.OrdinalIgnoreCase))
      throw new IOException("Process identity changed before close.");
@@ -220,26 +220,34 @@ namespace FilesMate.Setup {
     if (HasTrayExit(now.Path, owned[now.Path]))
     {
      IntPtr hwnd = FindVerifiedTray(now.Id);
-     if (hwnd == IntPtr.Zero)
-      throw new IOException("Verified application exit endpoint is not ready. No forced exit was attempted; retry or exit from its tray menu.");
+     if (hwnd == IntPtr.Zero) return false;
      var latest = InstallDiscovery.ReadRunningInstallImage(now.Id, root, true);
-     if (latest == null) return true;
+     if (latest == null) return false;
      if (latest.Started != now.Started || latest.UserSid != sid ||
          !String.Equals(latest.Path, now.Path, StringComparison.OrdinalIgnoreCase) ||
-         !String.Equals(SetupCore.Sha256File(now.Path), owned[now.Path], StringComparison.OrdinalIgnoreCase) ||
-         FindVerifiedTray(now.Id) != hwnd)
+         !String.Equals(SetupCore.Sha256File(now.Path), owned[now.Path], StringComparison.OrdinalIgnoreCase))
+      throw new IOException("Application identity changed before exit request.");
+     // A close request to the other FilesMate process can retire this tray
+     // endpoint while the process is still finishing shutdown.
+     IntPtr currentTray = FindVerifiedTray(now.Id);
+     if (currentTray == IntPtr.Zero) return false;
+     if (currentTray != hwnd)
       throw new IOException("Application identity changed before exit request.");
      UIntPtr result;
      if (SendMessageTimeout(hwnd, 0x0111, new UIntPtr(2), IntPtr.Zero, 0x0002 | 0x0020, 2000, out result) == IntPtr.Zero)
      {
       int error = Marshal.GetLastWin32Error();
+      if (error != 5 && FindVerifiedTray(now.Id) == IntPtr.Zero) return false;
       string reason = error == 5 ? "Windows 未允许更新器请求所选安装退出" : "所选安装的 FilesMate 未响应退出请求";
       throw new IOException(reason + "（PID " + now.Id + "，Windows " + error + "）。请从该实例的通知区域菜单正常退出后重试。");
      }
      return true;
     }
     // Unknown legacy executables have no assumed private command contract.
-    return now.HasWindow && process.CloseMainWindow();
+    if (!now.HasWindow) return false;
+    if (!process.CloseMainWindow())
+     throw new IOException("Application did not accept normal close; close it manually and retry.");
+    return true;
    }
   }
  }
