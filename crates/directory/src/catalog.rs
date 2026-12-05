@@ -25,6 +25,7 @@ use std::{
 #[path="catalog_metadata.rs"] mod metadata;
 #[path="catalog_diagnostics.rs"] mod diagnostics;
 #[path="catalog_pristine229.rs"]mod pristine229;
+#[path = "catalog_snapshot_refresh.rs"] mod snapshot_refresh;
 #[cfg(test)]#[path="pristine229_tests.rs"]mod pristine229_tests;
 #[path="catalog_sort_metadata.rs"] mod sort_metadata;
 #[cfg(test)] #[path="sort_metadata_tests.rs"] pub(crate) mod sort_metadata_tests;
@@ -48,6 +49,11 @@ pub fn prepare_scan_for_view(entry:Entry,file:PathBuf,cancel:&Cancel,allow_snaps
 pub(crate) fn prepare_scan_pooled(entry:Entry,file:PathBuf,cancel:&Cancel,allow_snapshot:bool,loan:Option<crate::stage_pool::Loan>)->Result<ScanStage>{snapshot_scan::prepare_pooled(entry,file,cancel,allow_snapshot,loan)}
 pub(crate) use snapshot_scan::{Progress as ScanProgress, prepare_pooled_with_progress as prepare_scan_pooled_with_progress};
 type Result<T> = std::result::Result<T, String>;
+const ROW_CHANGED: &str = "n.path IS NOT s.path OR n.name IS NOT s.name
+    OR n.key IS NOT s.key OR n.kind IS NOT s.kind OR n.volume IS NOT s.volume
+    OR n.object IS NOT s.object OR n.dir IS NOT s.dir OR n.link IS NOT s.link
+    OR n.size IS NOT s.size OR n.modified IS NOT s.modified OR n.details IS NOT s.details
+    OR n.available IS NOT 1";
 /// Internal publication disposition. Real I/O/SQL errors stay in Result::Err.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum ScanPublication {Applied(bool),Cancelled,Superseded}
@@ -355,12 +361,13 @@ impl Catalog {
             CREATE INDEX IF NOT EXISTS node_directory_parent ON node(parent) WHERE dir=1;
             CREATE INDEX IF NOT EXISTS node_directory_event_path ON node(path) WHERE dir=1;
             CREATE TABLE IF NOT EXISTS stale_access(node INTEGER PRIMARY KEY REFERENCES node ON DELETE CASCADE);
-            CREATE INDEX IF NOT EXISTS node_file_identity ON node(volume,object);
-            CREATE INDEX IF NOT EXISTS node_identity ON node(parent,volume,object);
+            DROP INDEX IF EXISTS node_file_identity;
+            DROP INDEX IF EXISTS node_identity;
+            CREATE INDEX IF NOT EXISTS node_object_parent ON node(volume,object,parent);
             CREATE TABLE IF NOT EXISTS panel(id INTEGER PRIMARY KEY,root INTEGER REFERENCES node ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS expanded(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,PRIMARY KEY(panel,node));
             CREATE TABLE IF NOT EXISTS selection(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,PRIMARY KEY(panel,node));
-            CREATE TABLE IF NOT EXISTS visible(panel INTEGER REFERENCES panel ON DELETE CASCADE,seq INTEGER,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,seq));
+            CREATE TABLE IF NOT EXISTS visible(panel INTEGER REFERENCES panel ON DELETE CASCADE,seq INTEGER,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,seq)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS visible_node ON visible(panel,node);
             CREATE TABLE IF NOT EXISTS issue(parent INTEGER REFERENCES node ON DELETE CASCADE,name TEXT,message TEXT);
             CREATE TABLE IF NOT EXISTS work(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,node));
@@ -607,7 +614,7 @@ impl Catalog {
     pub fn memory_node(&self, root: RowId, file: &LocatedFile) -> Result<Option<RowId>> {
         let mut q = self
             .db
-            .prepare("SELECT id,path FROM node WHERE volume=? AND object=? AND available=1")
+            .prepare("SELECT id,path FROM node WHERE volume=? AND object=? AND available=1 ORDER BY id")
             .map_err(err)?;
         let rows = q
             .query_map(params![file.id.volume as i64, file.id.object as i64], |r| {
@@ -826,6 +833,20 @@ impl Catalog {
                 #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
                 return Ok(outcome);
             }
+            if !inline && before > 0 && unknown_count == 0 && unknown.is_empty() && !current.is_link
+                && let Some(changed) = snapshot_refresh::apply(&tx, id, before)?
+            {
+                steps.mark(4);
+                steps.membership_noop(changed == 0);
+                if fm_contracts::directory_timing::enabled() {
+                    fm_contracts::directory_timing::emit("catalog_snapshot_refresh", &stage.entry.file.path,
+                        serde_json::json!({"entries":before,"updated":changed}));
+                }
+                let outcome = pristine229::finish_complete(tx, id, &stage, false, cancel,
+                    work, frontier, &mut steps, before as usize, changed != 0)?;
+                #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
+                return Ok(outcome);
+            }
             if let Some(payload) = &stage.inline {
                 payload.copy_into(&tx)?;
             } else {
@@ -866,14 +887,10 @@ impl Catalog {
             // normalization, with every persisted value equal (including NULLs).
             // Incomplete reads and invalid stages keep the full original path.
             let membership_noop = !metadata_changed && unknown_count==0 && unknown.is_empty()
-                && tx.query_row("SELECT ?2=(SELECT count(*) FROM stage)
+                && tx.query_row(&format!("SELECT ?2=(SELECT count(*) FROM stage)
                     AND NOT EXISTS(SELECT 1 FROM bad)
                     AND NOT EXISTS(SELECT 1 FROM stage s LEFT JOIN node n ON n.parent=?1 AND n.base=s.base
-                        WHERE n.id IS NULL OR n.path IS NOT s.path OR n.name IS NOT s.name
-                        OR n.key IS NOT s.key OR n.kind IS NOT s.kind OR n.volume IS NOT s.volume
-                        OR n.object IS NOT s.object OR n.dir IS NOT s.dir OR n.link IS NOT s.link
-                        OR n.size IS NOT s.size OR n.modified IS NOT s.modified OR n.details IS NOT s.details
-                        OR n.available IS NOT 1)",params![id.0,before],|r|r.get::<_,bool>(0)).map_err(err)?;
+                        WHERE n.id IS NULL OR {ROW_CHANGED})"),params![id.0,before],|r|r.get::<_,bool>(0)).map_err(err)?;
             steps.membership_noop(membership_noop);
             steps.mark(4);
             if !membership_noop {
@@ -929,7 +946,7 @@ impl Catalog {
                     params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
             } else {
             tx.execute("INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
-            SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM stage WHERE true
+            SELECT ?1,path,base,name,key,kind,volume,object,dir,link,size,modified,details,?2 FROM stage WHERE true
             ON CONFLICT(parent,base) DO UPDATE SET path=excluded.path,name=excluded.name,key=excluded.key,kind=excluded.kind,
             volume=excluded.volume,object=excluded.object,dir=excluded.dir,link=excluded.link,size=excluded.size,modified=excluded.modified,details=excluded.details,available=1",params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
             }
@@ -1170,10 +1187,10 @@ impl Catalog {
         {let _phase=fm_contracts::directory_timing::Span::new("project_clear_visible",Path::new(""));
         tx.execute("DELETE FROM visible WHERE panel=?", [panel as i64])?;}
         let fill=fm_contracts::directory_timing::Span::new("project_fill_visible",Path::new(""));
-        let total: usize;
+        let (total, rows): (usize, usize);
         if reused {
-            tx.execute("INSERT INTO visible SELECT ?1,seq,node,depth FROM projection_reuse ORDER BY seq",[panel as i64])?;
-            total=tx.query_row("SELECT count(*) FROM visible WHERE panel=?",[panel as i64],|r|r.get(0))?;
+            rows = tx.execute("INSERT INTO visible SELECT ?1,seq,node,depth FROM projection_reuse ORDER BY seq",[panel as i64])?;
+            total = rows;
         } else if options.query_subtree && options.query.is_some() {
             // UNION deduplicates identity rows/cycles. Never descend through reparse nodes.
             // Only matching descendants are rows; ancestors are not context results.
@@ -1181,7 +1198,7 @@ impl Catalog {
             let cte="WITH RECURSIVE descendants(id) AS(SELECT id FROM node WHERE parent=?1 UNION SELECT n.id FROM node n JOIN descendants d ON n.parent=d.id JOIN node p ON p.id=d.id WHERE p.dir=1 AND p.link=0) ";
             let selected="SELECT n.* FROM node n JOIN descendants d ON n.id=d.id WHERE instr(n.key,?2)>0 AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)";
             total=tx.query_row(&format!("{cte}SELECT count(*) FROM ({selected})"),params![root.0,q,options.show_hidden],|r|r.get(0))?;
-            tx.execute(&format!("{cte}INSERT INTO visible SELECT ?4,row_number() OVER(ORDER BY {order})-1,id,0 FROM ({selected} ORDER BY {order} LIMIT ?5 OFFSET ?6)"),params![root.0,q,options.show_hidden,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?;
+            rows = tx.execute(&format!("{cte}INSERT INTO visible SELECT ?4,row_number() OVER(ORDER BY {order})-1,id,0 FROM ({selected} ORDER BY {order} LIMIT ?5 OFFSET ?6)"),params![root.0,q,options.show_hidden,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?;
         } else if let Some(q) = &options.query {
             total = tx
                 .query_row(
@@ -1190,7 +1207,7 @@ impl Catalog {
                     |r| r.get(0),
                 )
                 ?;
-            tx.execute(&format!("INSERT INTO visible SELECT ?,row_number() OVER(ORDER BY {order})-1,id,0 FROM
+            rows = tx.execute(&format!("INSERT INTO visible SELECT ?,row_number() OVER(ORDER BY {order})-1,id,0 FROM
                 (SELECT * FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) ORDER BY {order} LIMIT ? OFFSET ?)"),params![panel as i64,root.0,q.to_lowercase(),options.show_hidden,MAX_PAGE as i64,options.query_offset as i64])?;
         } else if direct_children {
             // An ordinary directory has no visible descendants. Do not visit,
@@ -1198,10 +1215,10 @@ impl Catalog {
             // The exact existing comparator, hidden predicate and stable RowId
             // tie-break still order the complete direct membership before paging.
             let order = native_date_order.as_deref().unwrap_or(&order);
-            tx.execute(&format!("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY {order})-1,id,0
+            rows = tx.execute(&format!("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY {order})-1,id,0
                 FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)"),
                 params![root.0,panel as i64,options.show_hidden])?;
-            total=tx.query_row("SELECT count(*) FROM visible WHERE panel=?",[panel as i64],|r|r.get(0))?;
+            total = rows;
         } else if options.filter.is_empty() {
             // Build the hierarchy from expanded directories, not every file leaf.
             // Rank direct children with the unchanged comparator; directory prefixes
@@ -1219,8 +1236,8 @@ impl Catalog {
                 WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id))
                 INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY d.ord||printf('%012d',n.rn))-1,n.id,d.depth+1
                 FROM ranked n JOIN dirs d ON n.parent=d.id");
-            tx.execute(&sql,params![root.0,panel as i64,options.show_hidden])?;
-            total=tx.query_row("SELECT count(*) FROM visible WHERE panel=?",[panel as i64],|r|r.get(0))?;
+            rows = tx.execute(&sql,params![root.0,panel as i64,options.show_hidden])?;
+            total = rows;
         } else {
             // Without a filter, only expanded parents contribute visible rows.
             // Do not sort cached descendants of collapsed siblings. Filtering
@@ -1232,18 +1249,12 @@ impl Catalog {
                 UNION ALL SELECT n.id,t.depth+1,t.ord||'/'||printf('%012d',n.rn) FROM ranked n JOIN tree t ON n.parent=t.id
                 WHERE (EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=t.id) OR ?3!='') AND (?3='' OR n.id IN(SELECT id FROM keep)))
                 INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY ord)-1,id,depth FROM tree");
-            tx.execute(
+            rows = tx.execute(
                 &sql,
                 params![root.0, panel as i64, options.filter.to_lowercase(), options.show_hidden],
             )
             ?;
-            total = tx
-                .query_row(
-                    "SELECT count(*) FROM visible WHERE panel=?",
-                    [panel as i64],
-                    |r| r.get(0),
-                )
-                ?;
+            total = rows;
         }
         drop(fill);
         if !reused && candidate.is_some() && candidate==self.projection_reuse.seen && total<=projection_reuse::MAX_ROWS {
@@ -1256,7 +1267,7 @@ impl Catalog {
         // may admit a complete input. Record only after summary and commit succeed.
         if total<=projection_reuse::MAX_ROWS {observed=candidate;}
         let _summary=fm_contracts::directory_timing::Span::new("project_summary",Path::new(""));
-        Self::summarize_selection(&tx, panel, anchor, fallback, total)
+        Self::summarize_visible(&tx, panel, anchor, fallback, total, rows)
         })()
         }; // unregister callback before commit or rollback, including errors
         match result {
@@ -1347,6 +1358,11 @@ impl Catalog {
                 [panel as i64],
                 |r| r.get(0),
             )?;
+        Self::summarize_visible(db, panel, anchor, fallback, total, rows)
+    }
+    fn summarize_visible(
+        db: &Connection, panel: u64, anchor: Option<RowId>, fallback: usize, total: usize, rows: usize,
+    ) -> rusqlite::Result<(usize, usize, usize, usize)> {
         let selected: usize = db
             .query_row(
                 "SELECT count(*) FROM selection WHERE panel=?",

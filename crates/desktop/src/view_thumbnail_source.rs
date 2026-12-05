@@ -1,4 +1,4 @@
-//! Host-owned adapter. Install via the supplied patch; desktop and views are not edited here.
+//! Host adapter for decoded thumbnail delivery.
 use crate::{
     Browser,
     views::{thumbnail_model as view, thumbnails},
@@ -12,6 +12,11 @@ struct Installed {
     targets: HashMap<u64, WeakEntity<Browser>>,
 }
 impl Global for Installed {}
+
+pub(crate) fn render_thumbnail(pixels: Arc<fm_preview::Pixels>) -> Option<Arc<RenderImage>> {
+    RenderImage::from_shared_bgra(pixels.width, pixels.height, pixels).map(Arc::new)
+}
+
 fn encode(t: view::Token) -> service::Token {
     service::Token {
         owner: t.owner,
@@ -56,7 +61,7 @@ fn apply(event: service::Event, browser: &mut Browser, cx: &mut Context<Browser>
             candidate,
             pixels,
         } => {
-            let image = pixels.map(|p| crate::preview_window::render_image((*p).clone()));
+            let image = pixels.and_then(render_thumbnail);
             browser.accept_view_thumbnail_image(decode(token), &candidate, image, cx);
         }
         service::Event::DiscoveryFailed { token } => {

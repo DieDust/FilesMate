@@ -1,11 +1,50 @@
 //! Reusable encodings for sequential native directory rows.
 use super::{Result, encode_path, err};
 use fm_contracts::{Entry, EntryDetails};
-use rusqlite::{Statement, params};
+use rusqlite::{Connection, Statement, ToSql};
 use std::{borrow::Cow, path::Path};
 
+const ROW_COLUMNS: usize = 12;
+const BATCH_ROWS: usize = 32;
+
+pub(super) struct StageWriter<'a> {
+    statement: Statement<'a>,
+    encoded: StageRow,
+    pending: usize,
+}
+
+impl<'a> StageWriter<'a> {
+    pub(super) fn new(db: &'a Connection) -> Result<Self> {
+        // The final partial batch leaves the unused base columns NULL. File
+        // names are lossless, non-NULL blobs; an absent row is unambiguous.
+        let rows = ["(?,?,?,?,?,?,?,?,?,?,?,?)"; BATCH_ROWS].join(",");
+        let sql = format!("INSERT INTO stage SELECT * FROM (VALUES {rows}) WHERE column1 IS NOT NULL");
+        Ok(Self { statement: db.prepare(&sql).map_err(err)?, encoded: StageRow::default(), pending: 0 })
+    }
+
+    pub(super) fn insert(&mut self, entry: &Entry, key: &str) -> Result<()> {
+        self.encoded.bind(&mut self.statement, self.pending * ROW_COLUMNS, entry, key)?;
+        self.pending += 1;
+        if self.pending == BATCH_ROWS { self.flush()?; }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        if self.pending != 0 { self.flush()?; }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let inserted = self.statement.raw_execute().map_err(err)?;
+        self.statement.clear_bindings();
+        if inserted != self.pending { return Err("native stage batch size changed".into()); }
+        self.pending = 0;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
-pub(super) struct StageRow {
+struct StageRow {
     base: Vec<u8>,
     path: Vec<u8>,
     details: Vec<u8>,
@@ -21,7 +60,7 @@ pub(super) fn sort_key(name: &str) -> Cow<'_, str> {
 }
 
 impl StageRow {
-    pub(super) fn insert(&mut self, statement: &mut Statement<'_>, entry: &Entry, key: &str) -> Result<()> {
+    fn bind(&mut self, statement: &mut Statement<'_>, offset: usize, entry: &Entry, key: &str) -> Result<()> {
         let path = &entry.file.path;
         let base = path.file_name().ok_or("missing native filename")?;
         encode_path(Path::new(base), &mut self.base);
@@ -38,12 +77,15 @@ impl StageRow {
             path.extension().unwrap_or_default().to_string_lossy()
         };
         let kind = sort_key(&extension);
-        statement.execute(params![
-            self.base, self.path, entry.name, key, kind,
-            entry.file.id.volume as i64, entry.file.id.object as i64,
-            entry.is_dir, entry.is_link, entry.size.min(i64::MAX as u64) as i64,
-            entry.modified_ms as i64, details
-        ]).map_err(err)?;
+        let values: [&dyn ToSql; ROW_COLUMNS] = [
+            &self.base, &self.path, &entry.name, &key, &kind,
+            &(entry.file.id.volume as i64), &(entry.file.id.object as i64),
+            &entry.is_dir, &entry.is_link, &(entry.size.min(i64::MAX as u64) as i64),
+            &(entry.modified_ms as i64), &details,
+        ];
+        for (index, value) in values.into_iter().enumerate() {
+            statement.raw_bind_parameter(offset + index + 1, value).map_err(err)?;
+        }
         Ok(())
     }
 }

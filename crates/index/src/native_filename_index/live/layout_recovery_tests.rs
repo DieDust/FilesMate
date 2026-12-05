@@ -111,7 +111,7 @@ fn retains_the_old_snapshot_until_the_new_layout_and_real_journal_are_confirmed(
         root,
         &shared,
         8 * 1024 * 1024,
-        |_, name, _| {
+        |_, name, _, _| {
             admitted.push(name.to_owned());
             Ok(admitted.len() as u64 + ROOT_ID)
         },

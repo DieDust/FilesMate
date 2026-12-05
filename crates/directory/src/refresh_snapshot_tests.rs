@@ -1,6 +1,36 @@
 //! Regression for native directory-record size versus handle allocation size.
 use super::*;
 #[test]
+fn complete_native_refresh_leaves_equal_sibling_rows_unwritten() {
+    let fixture = tests::Sample::new();
+    let root = fixture.root();
+    for name in ["changed.txt", "left.txt", "right.txt"] {
+        fs::write(root.join(name), b"owned").unwrap();
+    }
+    let mut catalog = fixture.catalog();
+    let parent = catalog.open_panel(1, &root).unwrap();
+    catalog.scan(parent, &Cancel::default()).unwrap();
+    catalog.db.execute(
+        "UPDATE node SET details=json_set(details,'$.verification','DirectorySnapshot') WHERE parent=?",
+        [parent.0],
+    ).unwrap();
+    let staged = prepare_scan(catalog.entry(parent).unwrap(), fixture.0.join("changed.sqlite"),
+        &Cancel::default(), || {}).unwrap();
+    let stage = Connection::open(&staged.file).unwrap();
+    stage.execute("UPDATE stage SET details=json_set(details,'$.verification','DirectorySnapshot')", []).unwrap();
+    stage.execute("UPDATE stage SET size=size+1 WHERE name='changed.txt'", []).unwrap();
+    drop(stage);
+
+    catalog.db.execute_batch("CREATE TEMP TABLE wrote(name TEXT);
+        CREATE TEMP TRIGGER audit_children AFTER UPDATE ON main.node
+        WHEN NEW.parent IS NOT NULL BEGIN INSERT INTO wrote VALUES(NEW.name); END;").unwrap();
+    assert!(catalog.apply_scan(parent, staged, &Cancel::default()).unwrap());
+    let mut query = catalog.db.prepare("SELECT name FROM wrote ORDER BY name").unwrap();
+    let updated = query.query_map([], |row| row.get::<_, String>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(updated, ["changed.txt"]);
+}
+#[test]
 fn refresh_reuse_directory_record_retains_verified_metadata_without_reprojection() {
     let sample=tests::Sample::new();let root=sample.root();fs::create_dir(root.join("folder")).unwrap();fs::write(root.join("file.txt"),b"owned").unwrap();
     let mut c=sample.catalog();let id=c.open_panel(1,&root).unwrap();c.scan(id,&Cancel::default()).unwrap();

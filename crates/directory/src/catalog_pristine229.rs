@@ -34,16 +34,24 @@ pub(super)fn publish(tx:rusqlite::Transaction<'_>,id:RowId,stage:&ScanStage,root
    SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM {source} WHERE true"),
   params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
  if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("catalog_pristine_import",&stage.entry.file.path,serde_json::json!({"entries":count,"carrier":if stage.inline.is_some(){"bounded_memory"}else{"file"}}));}
- steps.membership_noop(count==0);
  if count>0 {steps.mark(8);}
+ finish_complete(tx,id,stage,root_link,cancel,work,frontier,steps,count,count>0)
+}
+
+pub(super) fn finish_complete(
+    tx: rusqlite::Transaction<'_>, id: RowId, _stage: &ScanStage, root_link: bool, cancel: &Cancel,
+    work: Option<(u64, i64)>, frontier: &mut FrontierPublication, steps: &mut diagnostics::ScanApplyTiming,
+    count: usize, membership_changed: bool,
+) -> Result<ScanPublication> {
+ steps.membership_noop(!membership_changed);
  steps.mark(9);
  tx.execute("DELETE FROM issue WHERE parent=?",[id.0]).map_err(err)?;steps.mark(10);
  let state=if count==0{LoadState::Empty}else{LoadState::Complete};
  let previous=tx.query_row("SELECT state FROM node WHERE id=?",[id.0],|r|r.get(0)).map(state_read).map_err(err)?;
  tx.execute("UPDATE node SET state=? WHERE id=?",params![state_text(&state),id.0]).map_err(err)?;
- let changed=count>0||previous!=state;steps.mark(11);
+ let changed=membership_changed||previous!=state;steps.mark(11);
  if let Some((panel,depth))=work{expansion_work::finish_work_in(&tx,panel,id,depth,!root_link)?;}
- #[cfg(test)]crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::BeforeCommit,!tx.is_autocommit());
+ #[cfg(test)]crate::commit_test_gate::hit(&_stage.entry.file.path,&_stage.file,crate::commit_test_gate::Point::BeforeCommit,!tx.is_autocommit());
  if cancel.is_cancelled(){tx.rollback().map_err(err)?;return Ok(ScanPublication::Cancelled);}
  steps.mark(12);
  tx.execute("DELETE FROM navigation_cached_fields WHERE node IN(SELECT id FROM node WHERE parent=?)",[id.0]).map_err(err)?;

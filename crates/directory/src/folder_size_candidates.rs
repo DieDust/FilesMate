@@ -48,7 +48,7 @@ const CANDIDATES_SQL: &str = r#"SELECT id,volume,object,path FROM node
     WHERE parent=?1 AND id>?2 AND dir=1 AND link=0 AND available=1
     ORDER BY id LIMIT ?3"#;
 #[cfg(test)]
-const VALIDATE_PENDING_SQL:&str="SELECT EXISTS(SELECT 1 FROM node INDEXED BY node_identity WHERE parent=?1 AND volume=?2 AND object=?3 AND path=?4 AND available=1 AND dir=1 AND link=0)";
+const VALIDATE_PENDING_SQL:&str="SELECT EXISTS(SELECT 1 FROM node INDEXED BY node_object_parent WHERE parent=?1 AND volume=?2 AND object=?3 AND path=?4 AND available=1 AND dir=1 AND link=0)";
 const NESTED_PENDING_SQL: &str = r#"
     WITH RECURSIVE ancestors(id, parent, target) AS (
         SELECT id, parent, id FROM node INDEXED BY node_directory_event_path
@@ -67,7 +67,7 @@ impl Catalog {
             return Err("Folder-size pending root changed".into());
         }
         let sql = if target.path.parent() == Some(entry.file.path.as_path()) {
-            "SELECT id FROM node INDEXED BY node_identity WHERE parent=?1 AND volume=?2 AND object=?3 AND path=?4 AND available=1 AND dir=1 AND link=0 LIMIT 1"
+            "SELECT id FROM node INDEXED BY node_object_parent WHERE parent=?1 AND volume=?2 AND object=?3 AND path=?4 AND available=1 AND dir=1 AND link=0 LIMIT 1"
         } else {
             NESTED_PENDING_SQL
         };
@@ -174,7 +174,7 @@ mod pending_validation_tests {
     use super::*;
     fn fixture()->Connection {
         let db=Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE node(id INTEGER PRIMARY KEY,parent INTEGER,volume INTEGER,object INTEGER,path BLOB,dir INTEGER,link INTEGER,available INTEGER);CREATE INDEX node_identity ON node(parent,volume,object);INSERT INTO node VALUES(2,1,7,22,x'6100',1,0,1);").unwrap();db
+        db.execute_batch("CREATE TABLE node(id INTEGER PRIMARY KEY,parent INTEGER,volume INTEGER,object INTEGER,path BLOB,dir INTEGER,link INTEGER,available INTEGER);CREATE INDEX node_object_parent ON node(volume,object,parent);INSERT INTO node VALUES(2,1,7,22,x'6100',1,0,1);").unwrap();db
     }
     fn allowed(db:&Connection,parent:i64,volume:i64,object:i64,path:&[u8])->bool {
         db.query_row(VALIDATE_PENDING_SQL,params![parent,volume,object,path],|r|r.get(0)).unwrap()
@@ -201,7 +201,7 @@ mod pending_validation_tests {
         // The outer SELECT can be a constant row; inspect every plan row instead.
         let mut stmt=db.prepare(&format!("EXPLAIN QUERY PLAN {VALIDATE_PENDING_SQL}")).unwrap();
         let plans=stmt.query_map(params![1i64,7i64,22i64,&[97u8,0][..]],|r|r.get::<_,String>(3)).unwrap().map(|r|r.unwrap()).collect::<Vec<_>>();
-        assert!(plans.iter().any(|v|v.contains("SEARCH node USING INDEX node_identity")),"{detail:?} {plans:?}");
+        assert!(plans.iter().any(|v|v.contains("SEARCH node USING INDEX node_object_parent")),"{detail:?} {plans:?}");
         assert!(!plans.iter().any(|v|v.contains("SCAN node")));
     }
 }

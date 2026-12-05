@@ -233,7 +233,7 @@ fn apply_layout(
         root,
         shared,
         directory_budget,
-        |parent, name, attributes| {
+        |parent, name, attributes, _| {
             shared.checkpoint()?;
             Ok(writer.observe(parent, name, attributes, shared, None)?.0)
         },

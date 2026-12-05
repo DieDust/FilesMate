@@ -74,7 +74,7 @@ impl Mailbox {
     }
     /// The actor publishes into the existing bounded mailbox before waking its
     /// current recipient, including when a pane has transferred between windows.
-    pub(crate) fn notify_first_page(&self, session: u64) {
+    pub(crate) fn notify_viewport(&self, session: u64) {
         let wake = self.state.lock().ok().and_then(|state| {
             state.routes.get(&session).and_then(|id| state.owners.get(id)).cloned()
         });
@@ -264,7 +264,7 @@ mod tests {
         let mut before_events = before.wake.listener();
         let mut after_events = after.wake.listener();
         mailbox.reply.send(event(10, "first page")).unwrap();
-        mailbox.notify_first_page(10);
+        mailbox.notify_viewport(10);
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(std::pin::pin!(before_events.wait()).poll(&mut cx), Poll::Pending);
         assert_eq!(std::pin::pin!(after_events.wait()).poll(&mut cx), Poll::Ready(crate::RuntimeWake::Activity));

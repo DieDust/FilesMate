@@ -219,9 +219,9 @@ impl DirectoryClient {
         -> Result<fm_directory::service::Client, String>
     {
         let mailbox = Arc::downgrade(mailbox);
-        fm_directory::service::Client::start_for_browsing_notifying(cache, tag_root, move |session| {
+        fm_directory::service::Client::start_for_browsing_with_delivery(cache, tag_root, move |session| {
             if let Some(mailbox) = mailbox.upgrade() {
-                mailbox.notify_first_page(session);
+                mailbox.notify_viewport(session);
             }
         })
     }

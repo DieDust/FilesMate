@@ -1407,7 +1407,7 @@ impl Browser {
         })
         .detach();
         let directories = directories.unwrap_or_else(|| DirectoryRuntime::new().expect("private directory catalog"));
-        let mut first_pages = directories.event_listener();
+        let mut directory_events = directories.event_listener();
         cx.spawn(async move |s, cx| {
             loop {
                 let probe = fm_contracts::directory_timing::enabled()
@@ -1419,7 +1419,7 @@ impl Browser {
                     let (_, sample) = timer_wake_probe::observe(Timer::after(interval), wake_probe).await;
                     wake_sample = sample;
                 };
-                let wake = operation_wake::wait(&mut first_pages, maintenance).await;
+                let wake = operation_wake::wait(&mut directory_events, maintenance).await;
                 if wake == operation_wake::Wake::Closed {
                     break;
                 }
@@ -7286,21 +7286,32 @@ fn main() {
         }
         None
     };
-    let initial_directories = if launcher_process { None } else { match DirectoryRuntime::new() {
-        Ok(runtime) => Some(runtime),
-        Err(error) => startup_error::exit(
-            "目录与索引初始化",
-            &startup_error::directory_runtime_detail(&index_output, &error),
-            &exe,
-        ),
-    }};
+    // Open the private catalog while the UI thread initializes the graphics
+    // and text systems. The first window still requires a confirmed runtime.
+    let initial_directory_job = if launcher_process {
+        None
+    } else {
+        Some(std::thread::Builder::new().name("fm-initial-directory".into())
+            .spawn(DirectoryRuntime::new))
+    };
     let activation = instance.clone();
     let settings_directory = profile.settings_directory.clone();
     #[cfg(all(windows,feature="lertaro-runtime"))]
     let role_exe = exe.clone();
     fm_application::view_thumbnails::persist_thumbnails(loaded.snapshot.preferences.view.thumbnails.persist);
     gpui::set_hardware_rendering_enabled(loaded.snapshot.preferences.runtime.hardware_rendering);
-    Application::new().with_assets(ui_icons::Assets).run(move |cx| {
+    let application = Application::new().with_assets(ui_icons::Assets);
+    let initial_directories = initial_directory_job.map(|job| {
+        let runtime = job.map_err(|error| error.to_string()).and_then(|thread| {
+            thread.join().map_err(|_| "Directory initialization thread stopped".to_owned())?
+        });
+        runtime.unwrap_or_else(|error| startup_error::exit(
+            "目录与索引初始化",
+            &startup_error::directory_runtime_detail(&index_output, &error),
+            &exe,
+        ))
+    });
+    application.run(move |cx| {
         preview_window::pdf_navigation::configure_positions(settings_directory.join("pdf-reading-positions.json"), loaded.writable, cx);
         record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
         record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));

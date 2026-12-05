@@ -288,7 +288,9 @@ impl Browser {
                 if !model.observed_manifest_with_types(token,candidates,occupancy,file_types) { return false; }
                 if let Some(p)=folder_poster {
                     let bytes=p.bgra.len();
-                    model.accept_folder_poster(token,Picture::new(crate::preview_window::render_image((*p).clone())),bytes);
+                    if let Some(image) = crate::view_thumbnail_source::render_thumbnail(p) {
+                        model.accept_folder_poster(token, Picture::new(image), bytes);
+                    }
                 }
                 true
             }, cx)
@@ -298,7 +300,9 @@ impl Browser {
         update_folder_model(token,|model| {
             if let Some(p)=pixels {
                 let size=p.bgra.len();
-                model.accept_folder_poster(token,Picture::new(crate::preview_window::render_image((*p).clone())),size);
+                if let Some(image) = crate::view_thumbnail_source::render_thumbnail(p) {
+                    model.accept_folder_poster(token, Picture::new(image), size);
+                }
                 true
             } else { model.clear_folder_poster(token) }
         },cx);

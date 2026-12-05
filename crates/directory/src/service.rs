@@ -478,7 +478,16 @@ impl Client {
     pub fn start_for_browsing_notifying(
         cache: PathBuf, tag_root: Option<PathBuf>, ready: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start_mode(cache, tag_root, false, cfg!(windows), Some(Arc::new(ready)))
+        let wake = BrowseReady { notify: Arc::new(ready), ongoing: false };
+        Self::start_mode(cache, tag_root, false, cfg!(windows), Some(wake))
+    }
+    /// Notify an interactive viewport after delivering both its first content
+    /// and later rows. Notification follows the existing bounded queue.
+    pub fn start_for_browsing_with_delivery(
+        cache: PathBuf, tag_root: Option<PathBuf>, notify: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let wake = BrowseReady { notify: Arc::new(notify), ongoing: true };
+        Self::start_mode(cache, tag_root, false, cfg!(windows), Some(wake))
     }
     /// Cap-only from creation: there can be no queued legacy panel command when
     /// scoped authority is issued. Default start remains the legacy service.
@@ -900,7 +909,11 @@ fn suspend_root(reads: &mut Reads, mut open: PendingOpen, reason: &str, message:
     }
     reads.waiting.insert(open.ticket.session, open);
 }
-type BrowseReady = Arc<dyn Fn(u64) + Send + Sync>;
+#[derive(Clone)]
+struct BrowseReady {
+    notify: Arc<dyn Fn(u64) + Send + Sync>,
+    ongoing: bool,
+}
 
 struct Reads {
     browse_ready: Option<BrowseReady>,
@@ -958,6 +971,7 @@ impl ExpansionFeedback {
 }
 struct Panel {
     browse_ready: Option<BrowseReady>,
+    first_content_notified: bool,
     disclosure:Option<ExpansionFeedback>,
     published_branch_stamp: Option<BranchStamp>,
     branch_projection: Option<BranchProjection>,
@@ -1152,21 +1166,28 @@ fn output(p: &mut Panel, event: DirectoryUpdate) {
     } else { None };
     // Pages/captures are never silently dropped. UI must drain before commands resume.
     let ready_view=matches!(&event,DirectoryUpdate::View(v) if v.total>0 || !matches!(&v.state,LoadState::Loading|LoadState::Unknown));
-    let first_content = p.browse_ready.is_some() && match &event {
+    let first_content = p.browse_ready.is_some() && !p.first_content_notified && match &event {
         DirectoryUpdate::ProvisionalRows { rows, .. } => !rows.is_empty(),
         DirectoryUpdate::View(view) => !view.cached_rows.is_empty() || !matches!(view.state, LoadState::Loading | LoadState::Unknown),
         DirectoryUpdate::Error { .. } => true,
         _ => false,
     };
+    // A deferred page still needs the normal retry cadence so it cannot
+    // immediately request itself again while the I/O slot is busy.
+    let viewport_update = matches!(&event, DirectoryUpdate::Page { .. }) || ready_view;
     let result = p.reply.try_send(event);
     if let Some(k)=pipeline_key{use fm_contracts::pipeline_timing::{mark,Phase};mark(match &result{Ok(())=>Phase::Sent,Err(mpsc::TrySendError::Full(_))=>Phase::SendFull,Err(_)=>Phase::SendDisconnected},Some(k),0);}
     if ready_view && result.is_ok(){
         if !p.foreground_view_sent && fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("actor_first_usable_view_sent",&p.path,serde_json::json!({"ticket":p.ticket,"revision":p.revision}));}
         p.foreground_view_sent=true;
     }
-    if first_content && result.is_ok() {
-        if let Some(wake) = p.browse_ready.take() {
-            wake(p.ticket.session);
+    if result.is_ok() && let Some(wake) = p.browse_ready.as_ref()
+        && (first_content || wake.ongoing && viewport_update && p.presentation_visible)
+    {
+        (wake.notify)(p.ticket.session);
+        p.first_content_notified |= first_content;
+        if !wake.ongoing {
+            p.browse_ready = None;
         }
     }
     let delivery = match &result {
@@ -3706,6 +3727,7 @@ fn install_panel(
                 ticket.session,
                 Panel {
                     browse_ready: reads.browse_ready.clone(),
+                    first_content_notified: false,
                     disclosure:None,
                     published_branch_stamp: None,
                     branch_projection: None,

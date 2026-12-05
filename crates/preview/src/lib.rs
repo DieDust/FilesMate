@@ -67,6 +67,9 @@ pub struct Pixels {
     pub height: u32,
     pub bgra: Vec<u8>,
 }
+impl AsRef<[u8]> for Pixels {
+    fn as_ref(&self) -> &[u8] { &self.bgra }
+}
 #[derive(Clone)]
 /// Total plays: zero means infinite, one means once. GIF repeats are normalized by the decoder.
 pub struct Animation(pub Vec<image::Frame>,pub u32);

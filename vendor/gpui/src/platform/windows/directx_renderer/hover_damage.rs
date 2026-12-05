@@ -6,6 +6,10 @@ pub(super) struct Cache {
  pub(super) snap: ID3D11Texture2D, pub(super) scissor: ID3D11RasterizerState,
  pub(super) context:ID3D11DeviceContext1, epoch:u64, hot:Vec<bool>
 }
+pub(super) struct Observation {
+    epoch: u64,
+    hot: Vec<bool>,
+}
 fn enabled()->bool{static ON:OnceLock<bool>=OnceLock::new();*ON.get_or_init(||!std::env::var_os("FILESMATE_HOVER_DAMAGE").is_some_and(|v|v=="0"))}
 impl Cache {
  fn new(d:&DirectXRendererDevices, back:&ID3D11Texture2D)->Option<Self>{
@@ -26,10 +30,29 @@ pub(super) fn touches(b:Bounds<ScaledPixels>,r:RECT)->bool{
 }
 impl DirectXRenderer{
  pub(super) fn hover_damage_prepare(&mut self,s:&Scene)->Option<RECT>{
-  if !enabled(){return None;}if !s.can_repair_hover(){self.hover_cache=None;return None;}
+  if !enabled() || !s.can_repair_hover() {
+      self.hover_cache = None;
+      self.previous_hover = None;
+      return None;
+  }
+  if self.hover_cache.as_ref().is_some_and(|cache| cache.epoch != s.damage_epoch) {
+      self.hover_cache = None;
+  }
   if self.hover_cache_denied{return None;}
-  let res=self.resources.as_ref()?;if self.hover_cache.is_none(){self.hover_cache=Cache::new(&self.devices,res.render_target.as_ref()?);
-    if self.hover_cache.is_none(){self.hover_cache_denied=true;return None;}}
+  let res=self.resources.as_ref()?;
+  if self.hover_cache.is_none() {
+      // Startup and structural redraws need no full-window copy. Allocate a
+      // snapshot only once the same scene receives an actual hover repaint.
+      if self.previous_hover.as_ref().is_some_and(|prior| {
+          prior.epoch == s.damage_epoch && s.hover_damage(&prior.hot).is_some()
+      }) {
+          self.hover_cache = Cache::new(&self.devices, res.render_target.as_ref()?);
+          self.hover_cache_denied = self.hover_cache.is_none();
+          self.previous_hover = None;
+      }
+      // A new texture has no valid pixels until the full frame below finishes.
+      return None;
+  }
   let c=self.hover_cache.as_ref()?;if c.epoch!=s.damage_epoch{return None;}
   let b=s.hover_damage(&c.hot)?;let w=res.width as i32;let h=res.height as i32;
   // Expand outward for anti-aliasing, clamp to the actual render texture.
@@ -39,7 +62,12 @@ impl DirectXRenderer{
   Some(r)
  }
  pub(super) fn remember_hover_frame(&mut self,s:&Scene,r:Option<RECT>){
-  let Some(c)=self.hover_cache.as_mut() else{return;};
+  let Some(c)=self.hover_cache.as_mut() else {
+      if enabled() && !self.hover_cache_denied && s.can_repair_hover() {
+          self.previous_hover = Some(Observation { epoch: s.damage_epoch, hot: s.hover_state() });
+      }
+      return;
+  };
   let Some(back)=self.resources.as_ref().and_then(|x|x.render_target.as_ref()) else{c.epoch=0;return;};
   let dc=&self.devices.device_context;
   unsafe {dc.OMSetRenderTargets(None,None);

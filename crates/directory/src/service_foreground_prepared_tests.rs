@@ -7,6 +7,7 @@ fn panel() -> Panel {
         published_branch_stamp: None,
         branch_projection: None,
         browse_ready: None,
+        first_content_notified: false,
         disclosure:None,
         cache_epoch: 1,
         metadata: Default::default(),

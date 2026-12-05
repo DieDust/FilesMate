@@ -46,6 +46,7 @@ use windows::Win32::Foundation::RECT;
 pub(crate) struct DirectXRenderer {
     hover_cache: Option<hover_damage::Cache>,
     hover_cache_denied: bool,
+    previous_hover: Option<hover_damage::Observation>,
     hwnd: HWND,
     atlas: Arc<DirectXAtlas>,
     devices: DirectXRendererDevices,
@@ -298,6 +299,7 @@ impl DirectXRenderer {
         Ok(DirectXRenderer {
             hover_cache: None,
             hover_cache_denied: false,
+            previous_hover: None,
             hwnd,
             atlas,
             devices,
@@ -479,7 +481,9 @@ impl DirectXRenderer {
             &devices.device_context,
             devices.is_software(),
         );
-        self.hover_cache=None; self.hover_cache_denied=false;
+        self.hover_cache = None;
+        self.hover_cache_denied = false;
+        self.previous_hover = None;
         self.devices = devices;
         self.resources = Some(resources);
         self.globals = globals;
@@ -582,7 +586,9 @@ impl DirectXRenderer {
             && resources.render_target.is_some() {
             return Ok(());
         }
-        self.hover_cache=None; self.hover_cache_denied=false;
+        self.hover_cache = None;
+        self.hover_cache_denied = false;
+        self.previous_hover = None;
         // Sprite shaders can still reference the previous path resolve texture.
         // Unbind those references as well as the main RTV before releasing them.
         unsafe {

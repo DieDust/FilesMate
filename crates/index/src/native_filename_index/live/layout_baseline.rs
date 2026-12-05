@@ -7,8 +7,6 @@ const DIRECTORY_BATCH: usize = 4096;
 const DIRECTORY_WORKERS: usize = 8;
 const DIRECTORY_PATH_BUDGET: usize = 32 * 1024 * 1024;
 const DIRECTORY_LAYOUT_BUDGET: usize = 192 * 1024 * 1024;
-const FILE_ROWS_PER_PAGE: usize = 32 * 1024;
-const NAME_BYTES_PER_PAGE: usize = 1024 * 1024;
 
 pub(super) struct Build {
     pub(super) entries: i64,
@@ -28,7 +26,7 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
     let build = (|| -> Result<Build> {
         let mut writer = Writer::new(db, true)?;
         let scanned = write_names(scope, root, shared, DIRECTORY_LAYOUT_BUDGET,
-            |parent, name, attrs| writer.observe(parent, name, attrs, shared, None).map(|(id, _)| id),
+            |parent, name, attrs, _| writer.observe(parent, name, attrs, shared, None).map(|(id, _)| id),
             |skipped| { if let Some(progress) = &mut progress { progress.visit(skipped); } },
             |directories, visit| Ok(reader.file_layout(
                 |attrs| physical_directory(attrs) == directories,
@@ -80,122 +78,35 @@ pub(in crate::native_filename_index::live) fn capture(
 ) -> Result<Option<u64>> {
     let Ok(reader) = Reader::open(&scope.root.root) else { return Ok(None); };
     if reader.volume != start.volume || reader.volume.serial != root.volume { return Ok(None); }
-    capture_names(scope, root, shared, limit, append, report, |visit| Ok(reader.file_layout(
-        |_| true,
-        || cancel(shared),
-        |name| visit(name).map_err(io::Error::other),
-    )?)).map(Some)
+    capture_names(scope, root, shared, limit, append, report, |directories, visit| {
+        Ok(reader.file_layout(
+            |attrs| physical_directory(attrs) == directories,
+            || cancel(shared),
+            |name| visit(name).map_err(io::Error::other),
+        )?)
+    }).map(Some)
 }
 
 fn capture_names(
     scope: &Scope, root: FileId, shared: &Shared, limit: usize,
-    mut append: impl FnMut(u64, &OsStr, u32, usize) -> Result<u64>,
+    append: impl FnMut(u64, &OsStr, u32, usize) -> Result<u64>,
     mut report: impl FnMut(u64, u64),
-    read_layout: impl FnOnce(Visit<'_>) -> Result<()>,
+    read_layout: impl FnMut(bool, Visit<'_>) -> Result<()>,
 ) -> Result<u64> {
-    let mut directories = DirectoryFamilies::new();
-    let mut directory_bytes = 0;
-    let mut files = StagedFiles::default();
+    // Resolve listable directory IDs first. Stream file names directly into
+    // the searchable snapshot on the second pass, as the disk writer does.
+    // This keeps no second full-volume copy of file names or file rows.
     let mut read = 0u64;
     let mut last_report = Instant::now();
-    read_layout(&mut |entry| {
-        if !index_name(&entry, root) { return Ok(()); }
-        if physical_directory(entry.attributes) {
-            let room = limit.saturating_sub(files.bytes);
-            stage_directory(&mut directories, &mut directory_bytes, entry, room)?;
-        } else {
-            files.stage(&entry, limit.saturating_sub(directory_bytes))?;
-        }
+    let skipped = write_names(scope, root, shared, limit, append, |skipped| {
         read += 1;
         if read.is_multiple_of(8192) && last_report.elapsed() >= Duration::from_millis(125) {
-            report(read, 0);
+            report(read, skipped);
             last_report = Instant::now();
         }
-        Ok(())
-    })?;
-    report(read, 0);
-
-    let directory_room = limit.saturating_sub(files.bytes + directory_bytes + DIRECTORY_PATH_BUDGET);
-    let (parents, skipped) = admit_directories(scope, root, shared, directories,
-        |parent, name, attrs| append(parent, name, attrs, directory_room), |_| {})?;
+    }, read_layout)?;
     report(read, skipped);
-    files.publish(scope, shared, &parents, limit, append)?;
     Ok(skipped)
-}
-
-#[derive(Default)]
-struct StagedFiles {
-    pages: Vec<FilePage>,
-    bytes: usize,
-}
-
-struct FilePage {
-    rows: Vec<FileRow>,
-    names: Vec<u8>,
-}
-
-struct FileRow {
-    parent: u64,
-    end: u32,
-    attributes: u32,
-}
-
-impl FilePage {
-    fn bytes(&self) -> usize {
-        size_of::<Self>() + self.rows.capacity() * size_of::<FileRow>() + self.names.capacity()
-    }
-
-    fn has_room(&self, name: &[u8]) -> bool {
-        self.rows.len() < FILE_ROWS_PER_PAGE && self.names.len() + name.len() <= NAME_BYTES_PER_PAGE
-    }
-}
-
-impl StagedFiles {
-    fn stage(&mut self, entry: &LayoutName, limit: usize) -> Result<()> {
-        let name = entry.name.as_encoded_bytes();
-        if name.len() > NAME_BYTES_PER_PAGE { return Err("NTFS filename exceeds one layout page".into()); }
-        if self.pages.last().is_none_or(|page| !page.has_room(name)) {
-            let mut page = FilePage { rows: Vec::new(), names: Vec::new() };
-            let estimated = size_of::<FilePage>() + FILE_ROWS_PER_PAGE * size_of::<FileRow>() + NAME_BYTES_PER_PAGE;
-            if self.bytes + estimated > limit { return Err("NTFS file layout exceeds the scan budget".into()); }
-            page.rows.try_reserve_exact(FILE_ROWS_PER_PAGE)?;
-            page.names.try_reserve_exact(NAME_BYTES_PER_PAGE)?;
-            self.bytes += page.bytes();
-            self.pages.push(page);
-        }
-        let page = self.pages.last_mut().expect("staged NTFS file page");
-        page.names.extend_from_slice(name);
-        page.rows.push(FileRow { parent: entry.parent, end: page.names.len() as u32, attributes: entry.attributes });
-        Ok(())
-    }
-
-    fn publish(
-        self, scope: &Scope, shared: &Shared, parents: &HashMap<u64, Parent>, limit: usize,
-        mut append: impl FnMut(u64, &OsStr, u32, usize) -> Result<u64>,
-    ) -> Result<()> {
-        let parent_bytes = parents.capacity() * (size_of::<(u64, Parent)>() + 1)
-            + parents.values().filter_map(|parent| parent.exclusions.as_ref()).map(|p| p.capacity()).sum::<usize>();
-        let mut buffered = self.bytes;
-        for page in self.pages {
-            let room = limit.saturating_sub(buffered + parent_bytes);
-            let page_bytes = page.bytes();
-            let mut start = 0;
-            for row in page.rows {
-                shared.checkpoint()?;
-                let raw = &page.names[start..row.end as usize];
-                start = row.end as usize;
-                let Some(parent) = parents.get(&row.parent) else { continue; };
-                // Each slice is a complete name copied from OsStr in this process.
-                let name = unsafe { OsStr::from_encoded_bytes_unchecked(raw) };
-                if parent.exclusions.as_ref().is_some_and(|path| scope.excluded(&path.join(name))) {
-                    continue;
-                }
-                append(parent.node, name, row.attributes, room)?;
-            }
-            buffered -= page_bytes;
-        }
-        Ok(())
-    }
 }
 
 struct Parent {
@@ -214,18 +125,24 @@ fn stage_directory(families: &mut DirectoryFamilies, bytes: &mut usize, entry: L
     Ok(())
 }
 
-pub(super) fn write_names(scope: &Scope, root: FileId, shared: &Shared, directory_budget: usize,
-    mut append: impl FnMut(u64, &OsStr, u32) -> Result<u64>, mut visited: impl FnMut(u64),
+pub(super) fn write_names(scope: &Scope, root: FileId, shared: &Shared, limit: usize,
+    mut append: impl FnMut(u64, &OsStr, u32, usize) -> Result<u64>, mut visited: impl FnMut(u64),
     mut visit_layout: impl FnMut(bool, Visit<'_>) -> Result<()>) -> Result<u64>
 {
     let mut families = DirectoryFamilies::new();
     let mut directory_bytes = 0usize;
     visit_layout(true, &mut |entry| {
         if !index_name(&entry, root) { return Ok(()); }
-        stage_directory(&mut families, &mut directory_bytes, entry, directory_budget)
+        stage_directory(&mut families, &mut directory_bytes, entry, limit)
     })?;
 
-    let (parents, skipped) = admit_directories(scope, root, shared, families, &mut append, &mut visited)?;
+    let directory_room = limit.saturating_sub(directory_bytes.saturating_add(DIRECTORY_PATH_BUDGET));
+    let (parents, skipped) = admit_directories(scope, root, shared, families,
+        |parent, name, attrs| append(parent, name, attrs, directory_room),
+        &mut visited)?;
+    let parent_bytes = parents.capacity() * (size_of::<(u64, Parent)>() + 1)
+        + parents.values().filter_map(|parent| parent.exclusions.as_ref()).map(PathBuf::capacity).sum::<usize>();
+    let file_room = limit.saturating_sub(parent_bytes);
 
     visit_layout(false, &mut |entry| {
         let Some(parent) = parents.get(&entry.parent) else { return Ok(()); };
@@ -233,7 +150,7 @@ pub(super) fn write_names(scope: &Scope, root: FileId, shared: &Shared, director
             return Ok(());
         }
         visited(skipped);
-        append(parent.node, &entry.name, entry.attributes)?;
+        append(parent.node, &entry.name, entry.attributes, file_room)?;
         Ok(())
     })?;
     Ok(skipped)
@@ -410,7 +327,7 @@ mod tests {
         db.execute_batch(include_str!("schema.sql")).unwrap();
         let mut writer = Writer::new(&db, true).unwrap();
         let skipped = write_names(&scope, root, &shared, DIRECTORY_LAYOUT_BUDGET,
-            |parent, name, attrs| writer.observe(parent, name, attrs, &shared, None).map(|(id, _)| id),
+            |parent, name, attrs, _| writer.observe(parent, name, attrs, &shared, None).map(|(id, _)| id),
             |_| {}, |dirs, visit| {
             for name in entries.iter().filter(|name| physical_directory(name.attributes) == dirs) {
                 visit(name.clone())?;
@@ -429,21 +346,23 @@ mod tests {
         assert_eq!(names, [(ROOT_ID, "visible".into()), (ROOT_ID, "blocked".into()),
             (ROOT_ID + 1, "report-first.txt".into()), (ROOT_ID, "report-alias.txt".into())]);
 
-        let mut single_pass = Vec::new();
+        let mut streamed = Vec::new();
         let skipped = capture_names(&scope, root, &shared, 64 * 1024 * 1024,
             |parent, name, _, _| {
-                single_pass.push((parent, name.to_string_lossy().into_owned()));
-                Ok(ROOT_ID + single_pass.len() as u64)
-            }, |_, _| {}, |visit| {
-                for entry in entries.iter().rev() { visit(entry.clone())?; }
+                streamed.push((parent, name.to_string_lossy().into_owned()));
+                Ok(ROOT_ID + streamed.len() as u64)
+            }, |_, _| {}, |directories, visit| {
+                for entry in entries.iter().rev().filter(|entry| physical_directory(entry.attributes) == directories) {
+                    visit(entry.clone())?;
+                }
                 Ok(())
             }).unwrap();
         assert_eq!(skipped, 2);
-        let visible_id = ROOT_ID + single_pass.iter().position(|(_, name)| name == "visible").unwrap() as u64 + 1;
+        let visible_id = ROOT_ID + streamed.iter().position(|(_, name)| name == "visible").unwrap() as u64 + 1;
         let mut expected = vec![(ROOT_ID, "visible".into()), (ROOT_ID, "blocked".into()),
             (visible_id, "report-first.txt".into()), (ROOT_ID, "report-alias.txt".into())];
-        single_pass.sort();
+        streamed.sort();
         expected.sort();
-        assert_eq!(single_pass, expected);
+        assert_eq!(streamed, expected);
     }
 }

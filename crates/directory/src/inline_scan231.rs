@@ -1,6 +1,6 @@
 //! Bounded complete native membership; all reconciliation remains in Catalog.
 use super::*;
-use super::snapshot_stage_row::{StageRow, sort_key};
+use super::snapshot_stage_row::{StageWriter, sort_key};
 
 // Only the four stage loans can retain these rows. Large directories still use
 // the streaming file stage, with no per-directory resident cache.
@@ -99,11 +99,10 @@ impl Payload {
     pub(super) fn copy_into(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
         self.validate_retention()?;
         tx.execute_batch("DELETE FROM stage; DELETE FROM bad;").map_err(err)?;
-        let mut statement = tx.prepare("INSERT INTO stage VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").map_err(err)?;
-        let mut encoded = StageRow::default();
+        let mut writer = StageWriter::new(tx)?;
         for entry in &self.rows {
-            encoded.insert(&mut statement, entry, &sort_key(&entry.name))?;
+            writer.insert(entry, &sort_key(&entry.name))?;
         }
-        Ok(())
+        writer.finish()
     }
 }

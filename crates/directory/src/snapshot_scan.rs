@@ -1,7 +1,7 @@
 //! Full membership transaction with explicitly unverified directory metadata.
 use super::*;
 #[cfg(windows)]
-use super::snapshot_stage_row::{StageRow, sort_key};
+use super::snapshot_stage_row::{StageWriter, sort_key};
 use crate::read_failure;
 use std::time::Instant;
 
@@ -203,8 +203,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
         let mut inspected = 0usize;
         // Reuse bytecode across a large directory; the same private transaction
         // and cancellation boundary still cover the complete membership.
-        let mut insert = tx.prepare("INSERT INTO stage VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").map_err(err)?;
-        let mut encoded = StageRow::default();
+        let mut insert = StageWriter::new(&tx)?;
         loop {
             if cancel.is_cancelled() {
                 return Err(read_failure::cancelled("snapshot.before_next",&stage.entry.file.path,"directory snapshot cancelled"));
@@ -236,11 +235,13 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                 progress.native_entry(&e, Some(&key));
             }
             let insertion_started = diagnostic.then(Instant::now);
-            encoded.insert(&mut insert, &e, &key)?;
+            insert.insert(&e, &key)?;
             inserting_ms += insertion_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
             count += 1;
         }
-        drop(insert);
+        let finish_started = diagnostic.then(Instant::now);
+        insert.finish()?;
+        inserting_ms += finish_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
         let enumeration_started = diagnostic.then(Instant::now);
         reader.verify_root().map_err(|e|read_failure::native("snapshot.verify_root",&stage.entry.file.path,e))?;
         if !native_exhausted {
