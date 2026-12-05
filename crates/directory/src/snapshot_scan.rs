@@ -119,6 +119,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
             unknown_count: 0,
             _lease: Some(lease),
             _keep_file: loan.is_some(), _pool: None, inline:None,
+            packed: None,
         };
         let mut buffered=Vec::<Entry>::new().into_iter();
         let mut prefetched_inline = false;
@@ -160,6 +161,51 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                     inline_scan231::Collected::Spill(rows)=>buffered=rows.into_iter(),
                 }
             }
+        }
+        // Foreground opens already own a bounded stage loan and a verified
+        // native root. Stream larger snapshots without building a second B-tree.
+        if prefetched_inline && buffered.len() != 0 && !matches!(&progress, Progress::None)
+            && let Ok(file) = loan.as_ref().unwrap().open_native_stream()
+        {
+            let pack_started = diagnostic.then(Instant::now);
+            let mut writer = super::packed_native_scan::Writer::new(file);
+            let first_page_ready = matches!(&progress, Progress::Names(_))
+                && buffered.len() >= crate::date_first_page::ROWS;
+            for row in buffered {
+                writer.push(&row)?;
+            }
+            let read_error = |e| read_failure::native("snapshot.next", &stage.entry.file.path, e);
+            if first_page_ready {
+                while let Some((name, row)) = reader.next_fields().map_err(read_error)? {
+                    read_failure::scan_progress();
+                    writer.push_fields(name, row)?;
+                }
+            } else {
+                while let Some(row) = reader.next().map_err(read_error)? {
+                    let entry = row.into_entry();
+                    read_failure::scan_progress();
+                    progress.native_entry(&entry, None);
+                    writer.push(&entry)?;
+                }
+            }
+            reader.verify_root().map_err(|e| read_failure::native("snapshot.verify_root", &stage.entry.file.path, e))?;
+            progress.native_complete(cancel);
+            let rows = writer.finish()?;
+            #[cfg(test)]
+            crate::commit_test_gate::hit(&stage.entry.file.path, &stage.file,
+                crate::commit_test_gate::Point::ProducerBeforeCommit, false);
+            if cancel.is_cancelled() {
+                return Err(read_failure::cancelled("snapshot.before_stream_ready", &stage.entry.file.path,
+                    "directory snapshot cancelled before Ready"));
+            }
+            let (bound, proof) = loan.take().unwrap().publish_inline(&stage.entry)?;
+            if let Some(start) = pack_started {
+                fm_contracts::directory_timing::emit("scan_native_stream_ready", &stage.entry.file.path,
+                    serde_json::json!({"entries": rows.count, "duration_ms": start.elapsed().as_secs_f64() * 1000.}));
+            }
+            stage.packed = Some(super::packed_native_scan::Stage { rows, proof });
+            stage._pool = Some(bound);
+            return Ok(stage);
         }
         // Let an ordinary medium-sized directory present its final first page
         // before the SQLite stage is written. The same observed rows flow into

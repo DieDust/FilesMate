@@ -8,22 +8,6 @@ WHEN old.parent IS NOT new.parent OR old.path IS NOT new.path OR old.volume IS N
 BEGIN INSERT OR REPLACE INTO folder_size_policy_change VALUES(new.id); DELETE FROM folder_size_policy_change WHERE node=new.id; END;
 CREATE TEMP TABLE folder_size_epoch(root INTEGER PRIMARY KEY,value INTEGER NOT NULL);
 CREATE TEMP TABLE folder_size_retired(root INTEGER PRIMARY KEY);
-CREATE TEMP TRIGGER size_insert AFTER INSERT ON main.node BEGIN
- INSERT OR IGNORE INTO folder_size_epoch SELECT new.id,0 WHERE new.parent IS NULL;
- -- New roots and their immediate children need no recursive lookup.
- -- CASE evaluates the ancestry query only for deeper descendants.
- UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807)
- WHERE root=CASE
-  WHEN new.parent IS NULL THEN new.id
-  WHEN (SELECT parent IS NULL FROM node WHERE id=new.parent) THEN new.parent
-  ELSE (
-   WITH RECURSIVE lineage(id) AS(
-    VALUES(new.parent) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL
-   )
-   SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage)
-  )
- END;
-END;
 CREATE TEMP TRIGGER size_delete AFTER DELETE ON main.node BEGIN
  UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807) WHERE root IN(WITH RECURSIVE lineage(id) AS(VALUES(old.parent) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL) SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage));
  DELETE FROM folder_size_epoch WHERE root=old.id;
@@ -43,6 +27,52 @@ WHEN old.parent IS NOT new.parent OR old.path IS NOT new.path
      AND json_extract(old.details,'$.attributes') IS NOT json_extract(new.details,'$.attributes'))
 BEGIN UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807) WHERE root IN(WITH RECURSIVE lineage(id) AS(VALUES(old.parent),(new.id) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL) SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage)); END;
 "#;
+
+pub(super) const SIZE_INSERT_TRIGGER: &str = r#"
+CREATE TEMP TRIGGER size_insert AFTER INSERT ON main.node BEGIN
+ INSERT OR IGNORE INTO folder_size_epoch SELECT new.id,0 WHERE new.parent IS NULL;
+ -- The ancestry lookup is needed only below the root's direct children.
+ UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807)
+ WHERE root=CASE
+  WHEN new.parent IS NULL THEN new.id
+  WHEN (SELECT parent IS NULL FROM node WHERE id=new.parent) THEN new.parent
+  ELSE (
+   WITH RECURSIVE lineage(id) AS(
+    VALUES(new.parent) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL
+   )
+   SELECT id FROM node WHERE parent IS NULL AND id IN(SELECT id FROM lineage)
+  )
+ END;
+END;
+"#;
+
+#[cfg(windows)]
+pub(super) fn bulk_insert(
+    tx: &rusqlite::Transaction<'_>,
+    parent: RowId,
+    insert: impl FnOnce() -> Result<usize>,
+) -> Result<usize> {
+    // These rows share a proven parent. Drop the private TEMP trigger within
+    // the transaction so SQLite can stream the INSERT SELECT.
+    bump_ancestor_epoch(tx, parent)?;
+    tx.execute_batch("DROP TRIGGER temp.size_insert").map_err(err)?;
+    let count = insert()?;
+    // Rollback restores the trigger on error. On success, invalidate work
+    // admitted after the first bump as well.
+    tx.execute_batch(SIZE_INSERT_TRIGGER).map_err(err)?;
+    bump_ancestor_epoch(tx, parent)?;
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn bump_ancestor_epoch(tx: &rusqlite::Transaction<'_>, parent: RowId) -> Result<()> {
+    tx.execute("WITH RECURSIVE lineage(id) AS(
+         VALUES(?1) UNION SELECT n.parent FROM node n JOIN lineage l ON n.id=l.id WHERE n.parent IS NOT NULL
+     )
+     UPDATE folder_size_epoch SET value=min(value+1,9223372036854775807)
+     WHERE root IN(SELECT id FROM lineage)", [parent.0]).map_err(err)?;
+    Ok(())
+}
 
 const CANDIDATES_SQL: &str = r#"SELECT id,volume,object,path FROM node
     WHERE parent=?1 AND id>?2 AND dir=1 AND link=0 AND available=1

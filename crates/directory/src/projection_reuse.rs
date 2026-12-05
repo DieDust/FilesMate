@@ -68,6 +68,7 @@ impl Reuse {
         db.execute_batch("CREATE TEMP TABLE projection_reuse(seq INTEGER PRIMARY KEY,node INTEGER NOT NULL,depth INTEGER NOT NULL);")
             .map_err(err)?;
         db.execute_batch(super::folder_size_candidates::EPOCH_SCHEMA).map_err(err)?;
+        db.execute_batch(super::folder_size_candidates::SIZE_INSERT_TRIGGER).map_err(err)?;
         let size_revision = SizeClock::default();
         let sizes = size_revision.clone();
         let revision = Arc::new(AtomicU64::new(0));

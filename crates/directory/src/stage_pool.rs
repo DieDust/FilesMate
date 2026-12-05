@@ -80,6 +80,17 @@ fn context(meta:JobMeta,entry:&Entry)->String{
 }
 impl Loan{
  pub(crate) fn path(&self)->&Path{&self.core.as_ref().unwrap().file}
+ #[cfg(windows)]
+ pub(crate) fn open_native_stream(&self) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if self.state != Phase::Reserved || self.owner.is_none() {
+        return Err("native directory stream requires a bound stage loan".into());
+    }
+    self.shared.init.get_or_init(||std::fs::create_dir(&self.shared.root).map_err(err)).clone()?;
+    const DELETE_ON_CLOSE: u32 = 0x04000000;
+    OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+        .custom_flags(DELETE_ON_CLOSE).open(self.path().with_extension("native")).map_err(err)
+ }
  pub(crate) fn bind(&mut self,meta:JobMeta,entry:&Entry){self.owner=Some(context(meta,entry));self.bound=Some(entry.file.clone());}
  pub(crate) fn begin_read(&mut self,expected:&Entry)->Result<()>{
   if self.inline{self.state=Phase::Poisoned;return Err("inline stage cannot use file admission".into());}

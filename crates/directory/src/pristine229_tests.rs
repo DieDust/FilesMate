@@ -2,7 +2,7 @@
 use super::*;
 fn catalogs(s:&tests::Sample,root:&Path)->(Catalog,RowId,Catalog,RowId){let a=Catalog::open(&s.0.join("left.sqlite")).unwrap();let b=Catalog::open(&s.0.join("right.sqlite")).unwrap();let ar=a.open_panel(229,root).unwrap();let br=b.open_panel(229,root).unwrap();(a,ar,b,br)}
 fn stages(s:&tests::Sample,root:&Path,name:&str)->(ScanStage,ScanStage){
- let a=prepare_scan_for_view(fm_platform_windows::inspect(root).unwrap(),s.0.join(format!("{name}-a.sqlite")),&Cancel::default(),true).unwrap();let file=s.0.join(format!("{name}-b.sqlite"));fs::copy(&a.file,&file).unwrap();let b=ScanStage{entry:a.entry.clone(),file,terminal:a.terminal.clone(),unknown:a.unknown.clone(),unknown_count:a.unknown_count,_lease:a._lease.as_ref().map(|f|f.try_clone().unwrap()),_pool:None,_keep_file:false,inline:None};(a,b)
+ let a=prepare_scan_for_view(fm_platform_windows::inspect(root).unwrap(),s.0.join(format!("{name}-a.sqlite")),&Cancel::default(),true).unwrap();let file=s.0.join(format!("{name}-b.sqlite"));fs::copy(&a.file,&file).unwrap();let b=ScanStage{entry:a.entry.clone(),file,terminal:a.terminal.clone(),unknown:a.unknown.clone(),unknown_count:a.unknown_count,_lease:a._lease.as_ref().map(|f|f.try_clone().unwrap()),_pool:None,_keep_file:false,inline:None,#[cfg(windows)] packed:None};(a,b)
 }
 fn rows(c:&Catalog,sql:&str)->Vec<Vec<rusqlite::types::Value>>{let mut q=c.db.prepare(sql).unwrap();let n=q.column_count();q.query_map([],|r|(0..n).map(|i|r.get(i)).collect()).unwrap().map(|r|r.unwrap()).collect()}
 fn equal(a:&mut Catalog,b:&mut Catalog){

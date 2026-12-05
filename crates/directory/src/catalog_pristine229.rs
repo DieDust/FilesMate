@@ -22,15 +22,39 @@ pub(super)fn publish(tx:rusqlite::Transaction<'_>,id:RowId,stage:&ScanStage,root
  steps.mark(2);steps.mark(3);steps.mark(4);
  // A complete bounded snapshot for an empty parent can go straight into the
  // catalog. The catalog enforces unique names inside the owning transaction.
- let count = match &stage.inline {
-     Some(payload) => payload.insert_children(&tx, id)?,
-     None => tx.execute(
-         "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
-          SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM incoming.stage",
-         params![id.0, state_text(&LoadState::Unknown)],
-     ).map_err(err)?,
+ #[cfg(windows)]
+ let packed = stage.packed.as_ref().map(|payload| &payload.rows);
+ #[cfg(not(windows))]
+ let packed = None::<()>;
+ let import = || -> Result<usize> {
+     #[cfg(windows)]
+     if let Some(rows) = packed {
+         return super::folder_size_candidates::bulk_insert(&tx, id,
+             || rows.select_into(&tx, &stage.entry.file, cancel, Some(id)));
+     }
+     match &stage.inline {
+         Some(payload) => payload.insert_children(&tx, id),
+         None => tx.execute(
+             "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
+              SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM incoming.stage",
+             params![id.0, state_text(&LoadState::Unknown)],
+         ).map_err(err),
+     }
  };
- if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("catalog_pristine_import",&stage.entry.file.path,serde_json::json!({"entries":count,"carrier":if stage.inline.is_some(){"bounded_memory"}else{"file"}}));}
+ let count = match import() {
+     Ok(count) => count,
+     Err(_) if cancel.is_cancelled() => {
+         tx.rollback().map_err(err)?;
+         return Ok(ScanPublication::Cancelled);
+     }
+     Err(error) => return Err(error),
+ };
+ if fm_contracts::directory_timing::enabled() {
+     let carrier = if packed.is_some() { "native_stream" }
+         else if stage.inline.is_some() { "bounded_memory" } else { "file" };
+     fm_contracts::directory_timing::emit("catalog_pristine_import", &stage.entry.file.path,
+         serde_json::json!({"entries":count, "carrier":carrier}));
+ }
  if count>0 {steps.mark(8);}
  finish_complete(tx,id,stage,root_link,cancel,work,frontier,steps,count,count>0)
 }

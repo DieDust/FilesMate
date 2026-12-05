@@ -81,7 +81,7 @@ fn fg_retire_older_cache_victim_is_quarantined_before_reopen() {
 #[test]fn fg_retire_late_metadata_state_and_scan_are_rejected(){
  let(mut c,root,_)=setup(3);let row=RowId(c.db.query_row("SELECT id FROM node WHERE parent=? LIMIT 1",[root.0],|r|r.get(0)).unwrap());let expected=c.entry(row).unwrap();let root_entry=c.entry(root).unwrap();c.close_panel(1).unwrap();
  assert!(c.apply_metadata(row,&expected,Ok(expected.clone())).is_err());assert!(c.set_state(row,LoadState::Loading).is_err());
- let stage=ScanStage{entry:root_entry,file:PathBuf::from("unused-owned-stage"),inline:None,terminal:None,unknown:vec![],unknown_count:0,_lease:None,_pool:None,_keep_file:true};
+ let stage=ScanStage{entry:root_entry,file:PathBuf::from("unused-owned-stage"),inline:None,#[cfg(windows)] packed:None,terminal:None,unknown:vec![],unknown_count:0,_lease:None,_pool:None,_keep_file:true};
  assert!(c.apply_scan(root,stage,&Cancel::default()).is_err());drain(&c);fk(&c);
 }
 #[test]fn fg_retire_failed_batch_keeps_marker_and_stops_retry(){

@@ -14,6 +14,8 @@ use std::{
 #[path="snapshot_scan.rs"] mod snapshot_scan;
 #[path = "snapshot_stage_row.rs"] mod snapshot_stage_row;
 #[path="inline_scan231.rs"]mod inline_scan231;
+#[cfg(windows)]
+#[path="packed_native_scan.rs"]mod packed_native_scan;
 #[cfg(test)]#[path="inline231_tests.rs"]mod inline231_tests;
 #[cfg(test)]#[path="inline232_owner_tests.rs"]mod inline232_owner_tests;
 #[path="navigation_cache_policy.rs"] mod navigation_cache_policy;
@@ -138,6 +140,8 @@ pub struct ScanStage {
     pub entry: Entry,
     file: PathBuf,
     inline:Option<inline_scan231::Payload>,
+    #[cfg(windows)]
+    packed: Option<packed_native_scan::Stage>,
     terminal: Option<LoadState>,
     unknown: Vec<String>,
     unknown_count: usize,
@@ -174,6 +178,8 @@ pub(crate) fn prepare_scan_with_workers_progress(entry: Entry,file: PathBuf,canc
         unknown_count: 0,
         _lease: None,
         _pool: None, _keep_file: false, inline:None,
+        #[cfg(windows)]
+        packed: None,
     };
     if cancel.is_cancelled() {
         return Err(read_failure::cancelled("scan.before_read",&stage.entry.file.path,"directory read cancelled"));
@@ -318,8 +324,25 @@ impl AdmissionBindingReader<'_>{
     }
 }
 
+#[cfg(windows)]
+struct FreshNameOrder {
+    root: RowId,
+    revision: u64,
+    data_version: i64,
+    count: usize,
+    order: packed_native_scan::NameOrder,
+}
+
+fn insert_flat_rows(db: &Connection, root: RowId, panel: u64, show_hidden: bool, order: &str) -> rusqlite::Result<usize> {
+    db.execute(&format!("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY {order})-1,id,0
+        FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)"),
+        params![root.0, panel as i64, show_hidden])
+}
+
 pub struct Catalog {
     pub(crate) native_date_display: bool,
+    #[cfg(windows)]
+    fresh_name_order: Option<FreshNameOrder>,
     db: Connection,
     projection_reuse: projection_reuse::Reuse,
     folder_sizes: std::cell::RefCell<crate::folder_size_order::Store>,
@@ -335,6 +358,7 @@ impl Catalog {
         }
         let db = crate::sqlite_paths::open(file, rusqlite::OpenFlags::default())?;
         db.create_collation("FM_NATURAL", natural).map_err(err)?;
+        #[cfg(windows)] packed_native_scan::install(&db).map_err(err)?;
         // Keep the rollback journal between this private cache's small commits.
         // Deleting/recreating it for every discovered directory is costly on Windows.
         // PERSIST retains transaction rollback; cap the retained file at 4 MiB.
@@ -377,7 +401,8 @@ impl Catalog {
         sort_metadata::install(&db)?;
         tag_projection::install(&db)?;
         let projection_reuse=projection_reuse::Reuse::install(&db)?;
-        Ok(Self { db, native_date_display: false, projection_reuse, folder_sizes:Default::default(), tags: std::cell::RefCell::new(tag_projection::Catalog::new(tag_root)), navigation_roots:Default::default(), foreground_retirement:Default::default() })
+        Ok(Self { db, native_date_display: false, #[cfg(windows)] fresh_name_order: None,
+            projection_reuse, folder_sizes:Default::default(), tags: std::cell::RefCell::new(tag_projection::Catalog::new(tag_root)), navigation_roots:Default::default(), foreground_retirement:Default::default() })
     }
     pub(crate) fn folder_size_order_context(&self,ticket:Ticket,query:u64){self.folder_sizes.borrow_mut().context(ticket,query);}
     pub(crate) fn rebind_folder_size_order_query(&self,ticket:Ticket,from:u64,to:u64) {
@@ -790,10 +815,13 @@ impl Catalog {
             return Ok(ScanPublication::Applied(changed));
         }
         if work.is_some(){*frontier=FrontierPublication::AtomicPending;}
-        let inline=stage.inline.is_some();
-        if let Some(payload)=&stage.inline {
-            stage._pool.as_mut().ok_or("inline stage lacks exclusive loan")?.begin_inline_read(&stage.entry,&payload.proof)?;
-        }else if let Some(loan)=&mut stage._pool {loan.begin_read(&stage.entry)?;}
+        let proof = stage.inline.as_ref().map(|payload| &payload.proof);
+        #[cfg(windows)]
+        let proof = proof.or_else(|| stage.packed.as_ref().map(|payload| &payload.proof));
+        let inline = proof.is_some();
+        if let Some(proof) = proof {
+            stage._pool.as_mut().ok_or("native stage lacks exclusive loan")?.begin_inline_read(&stage.entry, proof)?;
+        } else if let Some(loan) = &mut stage._pool { loan.begin_read(&stage.entry)?; }
         steps.mark(0);
         if !inline {
             let incoming = crate::sqlite_paths::physical_path(&stage.file)?;
@@ -802,6 +830,8 @@ impl Catalog {
                 .map_err(|e|crate::sqlite_paths::error("attach stage", &stage.file, &e))?;
         }
         steps.mark(1);
+        #[cfg(windows)]
+        let mut fresh_name_order = None;
         let result = (|| {
             let unknown = &stage.unknown;
             let unknown_count = stage.unknown_count;
@@ -819,6 +849,16 @@ impl Catalog {
             // A proven empty parent can bulk import without reconciling old rows.
             if pristine229::eligible(&tx,before,first_import_enabled(),unknown_count,unknown.is_empty(),inline)?{
                 let outcome=pristine229::publish(tx,id,&stage,current.is_link,cancel,work,frontier,&mut steps)?;
+                #[cfg(windows)]
+                if matches!(outcome, ScanPublication::Applied(_))
+                    && let Some(payload) = &stage.packed
+                    && let Ok(data_version) = self.db.pragma_query_value(None, "data_version", |r| r.get(0))
+                {
+                    fresh_name_order = Some(FreshNameOrder {
+                        root: id, revision: self.projection_reuse.node_revision(), data_version,
+                        count: payload.rows.count, order: payload.rows.order,
+                    });
+                }
                 #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
                 return Ok(outcome);
             }
@@ -836,10 +876,20 @@ impl Catalog {
                 #[cfg(test)]if matches!(outcome,ScanPublication::Applied(_)){crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());}
                 return Ok(outcome);
             }
-            if let Some(payload) = &stage.inline {
-                payload.copy_into(&tx)?;
-            } else {
-                tx.execute_batch("DELETE FROM stage; DELETE FROM bad; INSERT INTO stage SELECT * FROM incoming.stage; INSERT INTO bad SELECT * FROM incoming.bad;").map_err(err)?;
+            #[cfg(windows)]
+            let copied_packed = if let Some(payload) = &stage.packed {
+                tx.execute_batch("DELETE FROM stage; DELETE FROM bad;").map_err(err)?;
+                payload.rows.select_into(&tx, &stage.entry.file, cancel, None)?;
+                true
+            } else { false };
+            #[cfg(not(windows))]
+            let copied_packed = false;
+            if !copied_packed {
+                if let Some(payload) = &stage.inline {
+                    payload.copy_into(&tx)?;
+                } else {
+                    tx.execute_batch("DELETE FROM stage; DELETE FROM bad; INSERT INTO stage SELECT * FROM incoming.stage; INSERT INTO bad SELECT * FROM incoming.bad;").map_err(err)?;
+                }
             }
             steps.mark(2);
 
@@ -1015,7 +1065,9 @@ impl Catalog {
             #[cfg(test)] crate::commit_test_gate::hit(&stage.entry.file.path,&stage.file,crate::commit_test_gate::Point::AfterCommit,!self.db.is_autocommit());
             Ok(ScanPublication::Applied(changed))
         })();
-        // Memory has no attachment; retire its separate typed loan, never report DETACH.
+        #[cfg(windows)]
+        if fresh_name_order.is_some() { self.fresh_name_order = fresh_name_order; }
+        // Typed native stages have no SQLite attachment to detach.
         let detached=if inline{Ok(())}else{self.db.execute_batch("DETACH DATABASE incoming").map_err(err)};
         if let Some(loan)=&mut stage._pool {if inline{loan.finish_inline_read(result.is_ok());}else{loan.finish_read(detached.is_ok(),result.is_ok());}}
         steps.mark(15);
@@ -1204,9 +1256,37 @@ impl Catalog {
             // The exact existing comparator, hidden predicate and stable RowId
             // tie-break still order the complete direct membership before paging.
             let order = native_date_order.as_deref().unwrap_or(&order);
-            rows = tx.execute(&format!("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY {order})-1,id,0
-                FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)"),
-                params![root.0,panel as i64,options.show_hidden])?;
+            #[cfg(windows)]
+            let ordered = if options.sort == SortKey::Name && !options.descending {
+                self.fresh_name_order.as_ref().filter(|proof|
+                    proof.root == root && proof.revision != u64::MAX
+                    && proof.revision == self.projection_reuse.node_revision()
+                    && proof.order.matches(options.grouping))
+                    .filter(|proof| tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v == proof.data_version))
+            } else { None };
+            #[cfg(windows)]
+            if let Some(proof) = ordered {
+                let first = if options.show_hidden || !proof.order.has_hidden {
+                    let (first, last) = tx.query_row("SELECT
+                        (SELECT id FROM node WHERE parent=?1 ORDER BY id LIMIT 1),
+                        (SELECT id FROM node WHERE parent=?1 ORDER BY id DESC LIMIT 1)",
+                        [root.0], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)))?;
+                    first.zip(last).filter(|(first, last)| last - first + 1 == proof.count as i64)
+                        .map(|(first, _)| first)
+                } else { None };
+                if let Some(first) = first {
+                    rows = tx.execute("INSERT INTO visible SELECT ?2,id-?3,id,0 FROM node WHERE parent=?1 ORDER BY id",
+                        params![root.0, panel as i64, first])?;
+                } else {
+                    rows = tx.execute("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY id)-1,id,0
+                        FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)",
+                        params![root.0,panel as i64,options.show_hidden])?;
+                }
+            } else {
+                rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?;
+            }
+            #[cfg(not(windows))]
+            { rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?; }
             total = rows;
         } else if options.filter.is_empty() {
             // Build the hierarchy from expanded directories, not every file leaf.

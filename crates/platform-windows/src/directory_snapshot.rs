@@ -79,6 +79,37 @@ pub struct SnapshotRecord {
     pub modified_ms: u64,
     pub details: EntryDetails,
 }
+
+/// Fields available without constructing an owned filename or child path.
+pub struct SnapshotMetadata {
+    pub object: u64,
+    pub attributes: u32,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub created_ms: Option<u64>,
+    pub accessed_ms: Option<u64>,
+}
+
+impl SnapshotMetadata {
+    fn into_record(self, wide: &[u16], root: &Path, volume: u64) -> SnapshotRecord {
+        let name = OsString::from_wide(wide);
+        SnapshotRecord {
+            path: root.join(&name),
+            name: name.to_string_lossy().into_owned(),
+            id: FileId { volume, object: self.object },
+            is_dir: self.attributes & 0x10 != 0,
+            is_link: self.attributes & 0x400 != 0,
+            size: self.size,
+            modified_ms: self.modified_ms,
+            details: EntryDetails {
+                verification: fm_contracts::EntryVerification::DirectorySnapshot,
+                created_ms: self.created_ms,
+                accessed_ms: self.accessed_ms,
+                attributes: Some(self.attributes),
+            },
+        }
+    }
+}
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
     pub calls: usize,
@@ -197,6 +228,14 @@ impl Reader {
         })
     }
     pub fn next(&mut self) -> io::Result<Option<SnapshotRecord>> {
+        Ok(self.next_metadata()?.map(|row| row.into_record(
+            &self.name_buffer, &self.root.file.path, self.root.file.id.volume,
+        )))
+    }
+    pub fn next_fields(&mut self) -> io::Result<Option<(&[u16], SnapshotMetadata)>> {
+        Ok(self.next_metadata()?.map(|row| (self.name_buffer.as_slice(), row)))
+    }
+    fn next_metadata(&mut self) -> io::Result<Option<SnapshotMetadata>> {
         loop {
             stopped(&self.cancel)?;
             if self.done {
@@ -226,13 +265,7 @@ impl Reader {
             }
             let bytes =
                 unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), BYTES) };
-            let (row, next) = decode(
-                bytes,
-                self.offset.unwrap(),
-                &self.root.file.path,
-                self.root.file.id.volume,
-                &mut self.name_buffer,
-            )?;
+            let (row, next) = decode(bytes, self.offset.unwrap(), &mut self.name_buffer)?;
             self.offset = next;
             if let Some(row) = row {
                 self.stats.rows += 1;
@@ -251,10 +284,8 @@ impl Reader {
 fn decode(
     bytes: &[u8],
     offset: usize,
-    root: &Path,
-    volume: u64,
     name_buffer: &mut Vec<u16>,
-) -> io::Result<(Option<SnapshotRecord>, Option<usize>)> {
+) -> io::Result<(Option<SnapshotMetadata>, Option<usize>)> {
     if offset % 8 != 0 || offset > bytes.len() || bytes.len() - offset < HEADER {
         return Err(invalid("unaligned/truncated directory record"));
     }
@@ -287,22 +318,14 @@ fn decode(
     if object == 0 || size > i64::MAX as u64 {
         return Err(invalid("missing file identity or invalid size"));
     }
-    let name = OsString::from_wide(wide);
     Ok((
-        Some(SnapshotRecord {
-            path: root.join(&name),
-            name: name.to_string_lossy().into_owned(),
-            id: FileId { volume, object },
-            is_dir: attrs & 0x10 != 0,
-            is_link: attrs & 0x400 != 0,
+        Some(SnapshotMetadata {
+            object,
+            attributes: attrs,
             size,
             modified_ms: time(u64_at(24)).unwrap_or(0),
-            details: EntryDetails {
-                verification: fm_contracts::EntryVerification::DirectorySnapshot,
-                created_ms: time(u64_at(8)),
-                accessed_ms: time(u64_at(16)),
-                attributes: Some(attrs),
-            },
+            created_ms: time(u64_at(8)),
+            accessed_ms: time(u64_at(16)),
         }),
         next,
     ))
@@ -341,8 +364,20 @@ mod tests {
             assert_eq!(rows.len(), 3);
             rows
         };
-        assert_eq!(collect(&back), collect(&slash));
+        let expected = collect(&back);
+        assert_eq!(expected, collect(&slash));
         let entry = crate::inspect(&slash).unwrap();
+        let mut reader = Reader::open(&entry, &Cancel::default()).unwrap();
+        let mut count = 0;
+        while let Some((name, row)) = reader.next_fields().unwrap() {
+            let id = FileId { volume: entry.file.id.volume, object: row.object };
+            assert_eq!(expected.get(name), Some(&(id, row.attributes & 16 != 0,
+                row.attributes & 1024 != 0, row.size)));
+            count += 1;
+        }
+        reader.verify_root().unwrap();
+        drop(reader);
+        assert_eq!(count, expected.len());
         let cancel = Cancel::default(); cancel.cancel();
         assert_eq!(Reader::open(&entry, &cancel).err().unwrap().kind(), io::ErrorKind::Interrupted);
         let mut changed = entry.clone(); changed.file.id.object ^= 1;
@@ -367,22 +402,23 @@ mod tests {
     #[test]
     fn rejects_truncation_offsets_missing_identity_and_parent_escape() {
         for n in [0, 1, HEADER - 1] {
-            assert!(decode(&vec![0; n], 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
+            assert!(decode(&vec![0; n], 0, &mut Vec::new()).is_err());
         }
         let mut b = record(&[97], 9);
         b[0..4].copy_from_slice(&8u32.to_le_bytes());
-        assert!(decode(&b, 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
+        assert!(decode(&b, 0, &mut Vec::new()).is_err());
         for name in [vec![47, 97], vec![97, 0], vec![92, 97], vec![97, 58]] {
-            assert!(decode(&record(&name, 9), 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
+            assert!(decode(&record(&name, 9), 0, &mut Vec::new()).is_err());
         }
-        assert!(decode(&record(&[97], 0), 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
+        assert!(decode(&record(&[97], 0), 0, &mut Vec::new()).is_err());
     }
     #[test]
     fn retains_real_file_id_utf16_and_reparse_attribute_without_following() {
         let mut b = record(&[0xD800, 97], 0x123456789AB);
         b[56..60].copy_from_slice(&0x410u32.to_le_bytes());
-        let (v, next) = decode(&b, 0, Path::new("E:\\fixture"), 42, &mut Vec::new()).unwrap();
-        let v = v.unwrap();
+        let mut wide = Vec::new();
+        let (v, next) = decode(&b, 0, &mut wide).unwrap();
+        let v = v.unwrap().into_record(&wide, Path::new("E:\\fixture"), 42);
         assert_eq!(
             v.id,
             FileId {

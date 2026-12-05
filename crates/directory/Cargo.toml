@@ -6,7 +6,7 @@ license.workspace = true
 [dependencies]
 fm-contracts.workspace = true
 fm-platform-windows.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["vtab", "pointer"] }
 serde_json.workspace = true
 notify.workspace = true
 
