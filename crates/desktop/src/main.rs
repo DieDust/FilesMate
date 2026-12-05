@@ -7302,7 +7302,15 @@ fn main() {
     let role_exe = exe.clone();
     fm_application::view_thumbnails::persist_thumbnails(loaded.snapshot.preferences.view.thumbnails.persist);
     gpui::set_hardware_rendering_enabled(loaded.snapshot.preferences.runtime.hardware_rendering);
-    let application = Application::new().with_assets(ui_icons::Assets);
+    #[cfg(windows)]
+    let application = if launcher_process {
+        Application::with_deferred_graphics()
+    } else {
+        Application::new()
+    };
+    #[cfg(not(windows))]
+    let application = Application::new();
+    let application = application.with_assets(ui_icons::Assets);
     let initial_directories = initial_directory_job.map(|job| {
         let runtime = job.map_err(|error| error.to_string()).and_then(|thread| {
             thread.join().map_err(|_| "Directory initialization thread stopped".to_owned())?

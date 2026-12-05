@@ -133,22 +133,25 @@ impl Application {
         #[cfg(any(test, feature = "test-support"))]
         log::info!("GPUI was compiled in test mode");
 
-        Self(App::new_app(
-            current_platform(false),
-            Arc::new(()),
-            Arc::new(NullHttpClient),
-        ))
+        Self::with_platform(current_platform(false))
     }
 
     /// Build an app in headless mode. This prevents opening windows,
     /// but makes it possible to run an application in an context like
     /// SSH, where GUI applications are not allowed.
     pub fn headless() -> Self {
-        Self(App::new_app(
-            current_platform(true),
-            Arc::new(()),
-            Arc::new(NullHttpClient),
-        ))
+        Self::with_platform(current_platform(true))
+    }
+
+    /// Run Windows background UI services before allocating a graphics device.
+    /// The first native window initializes graphics with the configured policy.
+    #[cfg(target_os = "windows")]
+    pub fn with_deferred_graphics() -> Self {
+        Self::with_platform(crate::platform::windows_platform(true))
+    }
+
+    fn with_platform(platform: Rc<dyn Platform>) -> Self {
+        Self(App::new_app(platform, Arc::new(()), Arc::new(NullHttpClient)))
     }
 
     /// Assign

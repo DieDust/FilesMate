@@ -1,9 +1,8 @@
 // Modified by the FilesMate contributors.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::OsStr,
-    mem::ManuallyDrop,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -39,6 +38,7 @@ pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     frame_requests: Arc<VSyncRequests>,
+    vsync_started: Cell<bool>,
     // The below members will never change throughout the entire lifecycle of the app.
     icon: HICON,
     background_executor: BackgroundExecutor,
@@ -69,7 +69,7 @@ pub(crate) struct WindowsPlatformState {
     quit_on_last_window_closed: bool,
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Option<HCURSOR>,
-    directx_devices: ManuallyDrop<DirectXDevices>,
+    directx_devices: Option<DirectXDevices>,
 }
 
 #[derive(Default)]
@@ -84,11 +84,10 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new(directx_devices: DirectXDevices) -> Self {
+    fn new(directx_devices: Option<DirectXDevices>) -> Self {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
         let current_cursor = load_cursor(CursorStyle::Arrow);
-        let directx_devices = ManuallyDrop::new(directx_devices);
 
         Self {
             callbacks,
@@ -102,11 +101,15 @@ impl WindowsPlatformState {
 }
 
 impl WindowsPlatform {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) fn new(defer_graphics: bool) -> Result<Self> {
         // Initialize first so every later construction failure releases OLE last.
         let ole_apartment =
             Rc::new(OleApartment::new().context("unable to initialize Windows OLE")?);
-        let directx_devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let directx_devices = if defer_graphics {
+            None
+        } else {
+            Some(DirectXDevices::new().context("Creating DirectX devices")?)
+        };
         let (main_sender, main_receiver) = flume::unbounded::<Runnable>();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -115,7 +118,7 @@ impl WindowsPlatform {
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
         let text_system = Arc::new(
-            DirectWriteTextSystem::new(&directx_devices)
+            DirectWriteTextSystem::new(directx_devices.as_ref())
                 .context("Error creating DirectWriteTextSystem")?,
         );
         register_platform_window_class();
@@ -124,7 +127,7 @@ impl WindowsPlatform {
             raw_window_handles: Arc::downgrade(&raw_window_handles),
             validation_number,
             main_receiver: Some(main_receiver),
-            directx_devices: Some(directx_devices),
+            directx_devices,
             ole_apartment: ole_apartment.clone(),
         };
         let result = unsafe {
@@ -167,6 +170,7 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             frame_requests: Arc::default(),
+            vsync_started: Cell::new(false),
             icon,
             background_executor,
             foreground_executor,
@@ -196,7 +200,17 @@ impl WindowsPlatform {
             });
     }
 
-    fn generate_creation_info(&self) -> WindowCreationInfo {
+    fn graphics_devices(&self) -> Result<DirectXDevices> {
+        if let Some(devices) = &self.inner.state.borrow().directx_devices {
+            return Ok(devices.clone());
+        }
+        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        self.text_system.attach_gpu(&devices).context("Attaching DirectWrite graphics")?;
+        self.inner.state.borrow_mut().directx_devices = Some(devices.clone());
+        Ok(devices)
+    }
+
+    fn generate_creation_info(&self, directx_devices: DirectXDevices) -> WindowCreationInfo {
         WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
@@ -207,7 +221,7 @@ impl WindowsPlatform {
             main_receiver: self.inner.main_receiver.clone(),
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
-            directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            directx_devices,
             ole_apartment: self.ole_apartment.clone(),
         }
     }
@@ -255,8 +269,10 @@ impl WindowsPlatform {
             .map(|hwnd| hwnd.as_raw())
     }
 
-    fn begin_vsync_thread(&self) {
-        let mut directx_device = (*self.inner.state.borrow().directx_devices).clone();
+    fn begin_vsync_thread(&self, mut directx_device: DirectXDevices) {
+        if self.vsync_started.replace(true) {
+            return;
+        }
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
@@ -339,7 +355,6 @@ impl Platform for WindowsPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         on_finish_launching();
-        self.begin_vsync_thread();
 
         let mut msg = MSG::default();
         unsafe {
@@ -371,7 +386,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn trim_graphics_memory(&self) {
-        self.inner.state.borrow().directx_devices.trim_memory();
+        if let Some(devices) = &self.inner.state.borrow().directx_devices {
+            devices.trim_memory();
+        }
     }
 
     fn restart(&self, binary_path: Option<PathBuf>) {
@@ -457,11 +474,13 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        let devices = self.graphics_devices()?;
         let window = WindowsWindow::new(
-            handle, options, self.generate_creation_info(), self.frame_requests.clone(),
+            handle, options, self.generate_creation_info(devices.clone()), self.frame_requests.clone(),
         )?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(handle.into());
+        self.begin_vsync_thread(devices);
 
         Ok(Box::new(window))
     }
@@ -726,7 +745,7 @@ impl Platform for WindowsPlatform {
 impl WindowsPlatformInner {
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsPlatformState::new(
-            context.directx_devices.take().unwrap(),
+            context.directx_devices.take(),
         ));
         Ok(Rc::new(Self {
             state,
@@ -840,10 +859,7 @@ impl WindowsPlatformInner {
         let mut lock = self.state.borrow_mut();
         let directx_devices = lparam.0 as *const DirectXDevices;
         let directx_devices = unsafe { &*directx_devices };
-        unsafe {
-            ManuallyDrop::drop(&mut lock.directx_devices);
-        }
-        lock.directx_devices = ManuallyDrop::new(directx_devices.clone());
+        lock.directx_devices = Some(directx_devices.clone());
 
         Some(0)
     }
@@ -856,14 +872,6 @@ impl Drop for WindowsPlatform {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
-        }
-    }
-}
-
-impl Drop for WindowsPlatformState {
-    fn drop(&mut self) {
-        unsafe {
-            ManuallyDrop::drop(&mut self.directx_devices);
         }
     }
 }

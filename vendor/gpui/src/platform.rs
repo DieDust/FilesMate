@@ -155,8 +155,13 @@ pub fn guess_compositor() -> &'static str {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn current_platform(_headless: bool) -> Rc<dyn Platform> {
+    windows_platform(false)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_platform(defer_graphics: bool) -> Rc<dyn Platform> {
     Rc::new(
-        WindowsPlatform::new()
+        WindowsPlatform::new(defer_graphics)
             .inspect_err(|err| show_error("Failed to launch", err.to_string()))
             .unwrap(),
     )
