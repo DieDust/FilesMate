@@ -6,7 +6,6 @@ mod extension_policy;
 mod compact;
 mod customization;
 mod pinned;
-mod registered;
 mod warm;
 pub(crate) use customization::LayoutCache;
 pub(crate) use warm::WarmMenu;
@@ -23,15 +22,10 @@ const REVEAL_ID:u64=56800; const PREVIEW_ID:u64=56801;
 const COPY_UNAVAILABLE_PATH_ID:u64=56802;
 const SEARCH_MENU_ID: u64 = 56803;
 const COMPRESS_ID: u64 = 56804;
+const WINDOWS_EXTENSIONS_ID: u64 = 73203;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
 const FULL_MENU_WAIT: Duration = Duration::from_secs(10);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExtensionPlacement {
-    Configured,
-    DeferredGroup,
-}
 
 struct FullMenuRequest {
     deadline: Instant,
@@ -96,7 +90,6 @@ pub struct State {
     roots_cancel: Option<Cancel>,
     native_probe_started: bool,
     opened_at: Option<Instant>,
-    extension_placement: Option<ExtensionPlacement>,
     extension_deadline: Option<Instant>,
     extension_timed_out: bool,
     full_menu: Option<FullMenuRequest>,
@@ -105,7 +98,6 @@ pub struct State {
     compression_probe: Option<mpsc::Receiver<bool>>,
     compression_supported: bool,
     compression_slot: bool,
-    registered_pin_selection: Option<registered::Selection>,
     native_error:Option<String>,
     properties:Option<Result<(),String>>,
     pub menu:Option<Entity<MenuView>>,
@@ -144,14 +136,20 @@ impl Browser {
             && matches!(view.state, LoadState::Unknown | LoadState::Loading | LoadState::Failed(_) | LoadState::Cancelled);
         Some(current)
     }
-    fn file_context(&self,cx:&Context<Self>)->Option<MenuContext> {
+    fn file_context_binding(&self, cx: &Context<Self>) -> Option<Binding> {
         let tab=self.tabs.get(self.active)?;
         if !matches!(tab.kind,TabKind::Directory|TabKind::Search){return None;}
         let v=tab.view.as_ref()?;
+        Some(Binding{owner:cx.entity_id().as_u64(),ticket:v.ticket,revision:v.revision,
+            query_generation:v.query_generation,selection_epoch:v.selection_revision,
+            menu_generation:self.file_context.generation})
+    }
+    fn file_context(&self,cx:&Context<Self>)->Option<MenuContext> {
+        let binding = self.file_context_binding(cx)?;
+        let v = self.tabs[self.active].view.as_ref()?;
         let h=self.operations.read(cx);
         Some(MenuContext{
-            binding:Binding{owner:cx.entity_id().as_u64(),ticket:v.ticket,revision:v.revision,
-                query_generation:v.query_generation,selection_epoch:v.selection_revision,menu_generation:self.file_context.generation},
+            binding,
             selected:v.selected,selected_directories:usize::from(v.selected==1 && v.primary.as_ref().is_some_and(|(_,e)|e.is_dir)),
             // A background scan may still publish Loading after these selected FileIds resolved.
             selected_unavailable:matches!(v.state,LoadState::Failed(_)|LoadState::Cancelled)
@@ -256,9 +254,7 @@ impl Browser {
             }
         }
         self.file_context.files=files;
-        self.prepare_registered_pins();
-        // Saved menu placement supplies order only. Resolve native entries
-        // asynchronously on the confirmed selection, even in grouped mode.
+        // The saved layout supplies placement. Windows determines applicability.
         self.file_context.pinned.requested = !self.file_context.files.is_empty();
         if let Some(prepared) = self.file_context_warm.take(binding, &self.file_context.files) {
             match prepared {
@@ -552,7 +548,6 @@ impl Browser {
             || state.authorization_capture.is_some() || state.authorization_verified.is_some()
             || state.pending_command.is_some() || state.pending_target.is_some()
             || state.pending_compression.is_some()
-            || state.registered_pin_selection.is_some()
             || state.full_menu.is_some()
             || previous.ticket != current.ticket || previous.query_generation != current.query_generation
         {
@@ -927,10 +922,6 @@ impl Browser {
             self.poll_full_file_menu(current, cx);
             return;
         }
-        if self.file_context.registered_pin_selection.is_some() {
-            self.poll_registered_pin_selection(current, cx);
-            return;
-        }
         let phase=self.operations.read(cx).shell.controller.phase().clone();
         let matches=self.operations.read(cx).shell.controller.binding()==self.file_context.binding;
         if matches && phase==Phase::AwaitingAuthorization {
@@ -1043,17 +1034,10 @@ impl Browser {
         }.or_else(|| self.file_context.native_error.clone());
         let snapshot = controller.snapshot().filter(|_| native_matches && shell_failure.is_none());
         if let Some(opened_at) = self.file_context.opened_at.take() {
-            // The chosen placement stays fixed until this menu closes.
-            self.file_context.extension_placement = Some(if snapshot.is_some() {
-                ExtensionPlacement::Configured
-            } else {
-                ExtensionPlacement::DeferredGroup
-            });
             record(serde_json::json!({"event":"file_context_first_presentation",
                 "menu_generation":self.file_context.generation,"native_ready":snapshot.is_some(),
                 "elapsed_ms":opened_at.elapsed().as_millis()}));
         }
-        let deferred_extensions = self.file_context.extension_placement == Some(ExtensionPlacement::DeferredGroup);
         let recursive = self.recursive_context_folder(cx);
         let compression_ready = self.context_compression_ready(current, cx);
         let compression = (compression_ready || self.file_context.compression_slot)
@@ -1071,6 +1055,12 @@ impl Browser {
             full_menu_failed: self.file_context.full_menu_failed,
         };
         if self.file_context.presentation_stamp.as_ref() == Some(&stamp) { return; }
+        if stamp.native.is_some()
+            && self.file_context.presentation_stamp.as_ref().is_none_or(|previous| previous.native.is_none())
+        {
+            record(serde_json::json!({"event":"file_context_inventory_presented",
+                "menu_generation":self.file_context.generation,"count":current.selected}));
+        }
         let shell_snapshot = snapshot.cloned();
         let shell_branches = if shell_snapshot.is_some() { controller.branches().clone() } else { Default::default() };
         let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,bridge,ShellShape::NeedsNative).with_tag_editor().with_organization(self.tabs[self.active].kind==TabKind::Directory).with_lock_owners();
@@ -1171,25 +1161,23 @@ impl Browser {
         } else {
             "context.compact.extension_failed"
         }));
-        self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs,
-            shell_snapshot.is_some() || shell_failure.is_some(), !current.mutation_blocked);
+        let extensions_pending = shell_snapshot.is_none() && shell_failure.is_none();
+        self.file_context.pinned.settled = !extensions_pending;
+        self.file_context.pinned.project(&mut shell_rows, &mut native_keys, registered_verbs);
         let raster_icons = extension_policy::shell_row_icons(shell_snapshot.as_ref(), &shell_branches, &shell_rows,
             &self.file_context.pinned, &native_keys, &prefs.prefs);
-        let inline_extensions = presentation.third_party == fm_contracts::context_menu::ThirdPartyMode::Direct;
-        let direct=compact::extensions(
-            inline_extensions,
-            shell_rows,
-            fm_settings::localization::tr("context.compact.windows_extensions"),
-            fm_settings::localization::tr(if shell_failure.is_some(){"context.compact.extensions_failed"}
-                else if shell_snapshot.is_some(){"context.compact.extensions_empty"}
-                else {"context.compact.extensions_loading"}),
-        );
-
         let recursive=recursive.map(|(_,expanded)|chrome_ui::model::RecursiveFolder {
             expanded,depth:chrome_ui::model::Depth::Levels(self.tabs[self.active].depth.min(255) as u8),
             expand_id:56700,collapse_id:56701,depth_menu_id:56702,depth_ids:[56710,56711,56712,56713,56714,56715],
         });
-        let mut captured_model=Model::context(quick,primary,recursive,direct,Some(more),properties);
+        let mut captured_model=Model::context(quick,primary,recursive,shell_rows,Some(more),properties);
+        let status = if extensions_pending {
+            pinned::loading_heading()
+        } else {
+            Item::heading(failure.unwrap_or_else(|| fm_settings::localization::tr("context.compact.extensions_empty")))
+        };
+        captured_model.items.push(Item::submenu(WINDOWS_EXTENSIONS_ID,
+            fm_settings::localization::tr("context.compact.windows_extensions"), vec![status.clone()]));
         let target_ready=self.context_single_target(cx).is_some();
         for (id,label) in [(REVEAL_ID,"在文件夹中定位"),(PREVIEW_ID,"预览")] {
             captured_model.items.push(Item::command(id,label).enabled(target_ready)
@@ -1208,20 +1196,8 @@ impl Browser {
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
         let layout = self.file_context_layout.get(presentation);
-        let extension_status = (shell_snapshot.is_none() && !deferred_extensions).then(|| {
-            failure.map(Item::heading).unwrap_or_else(pinned::loading_heading)
-        });
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
-            &native_keys, Some(&prefs.prefs), extension_status.as_ref());
-        if deferred_extensions {
-            customization::place_deferred_extensions(&mut view_model, &native_keys, &self.file_context.pinned, if let Some(failure) = failure {
-                Item::heading(failure)
-            } else if shell_snapshot.is_some() {
-                Item::heading(fm_settings::localization::tr("context.compact.extensions_empty"))
-            } else {
-                pinned::loading_heading()
-            });
-        }
+            &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
             view_model.items.insert(last, Item::heading(
                 fm_settings::localization::tr("context.compact.full_menu_failed")));
@@ -1229,6 +1205,7 @@ impl Browser {
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
         icons.insert(COMPRESS_ID, Glyph::Files.into());
+        icons.insert(WINDOWS_EXTENSIONS_ID, Glyph::Folder.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
             (MenuCommand::Copy,chrome_ui::Icon::Shared(Glyph::Copy)),
@@ -1293,9 +1270,6 @@ impl Browser {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.target.path.to_string_lossy().into_owned()));
             }
             self.close_file_context(cx);
-            return;
-        }
-        if self.select_registered_pin(id, cx) {
             return;
         }
         let id = match self.file_context.pinned.routes.get(&id).copied() {

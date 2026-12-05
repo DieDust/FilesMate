@@ -10,6 +10,7 @@ pub use document::TreeDocument;
 
 pub const SEARCH_COMMANDS: &str = "context-command-search";
 pub const COMPRESS_COPY: &str = "file-compress-copy";
+pub const WINDOWS_EXTENSIONS: &str = "windows-extensions";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -49,7 +50,7 @@ impl ContextMenuPreferences {
     /// Only catalog keys are data. They never grant a command capability.
     pub fn command_catalog(&self)->std::collections::BTreeSet<String>{
         let mut keys=fm_contracts::context_menu::MENU_COMMANDS.iter().filter(|s|matches!(s.key,"clipboard-cut"|"clipboard-copy"|"clipboard-paste"|"recycle"|"rename"|"system-open"|"system-open-with"|"system-copy-path"|"manage-tags"|"bookmark-selection"|"collect-selection"|"move-target"|"system-terminal"|"lock-owners"|"system-properties"|"shell-more-options")).map(|s|s.key.to_owned()).collect::<std::collections::BTreeSet<_>>();
-        keys.extend(["system-reveal","system-preview",SEARCH_COMMANDS,COMPRESS_COPY].map(str::to_owned));
+        keys.extend(["system-reveal","system-preview",SEARCH_COMMANDS,COMPRESS_COPY,WINDOWS_EXTENSIONS].map(str::to_owned));
         keys.extend(self.known_entries.iter().map(|s|format!("shell:{s}")));
         keys
     }
@@ -67,11 +68,28 @@ impl ContextMenuPreferences {
     }
     fn complete_tree(&self,mut t:tree::MenuTree)->Result<tree::MenuTree,String>{
         let catalog=self.command_catalog();
+        let extensions = match t.nodes.iter().find(|node|
+            matches!(&node.kind, tree::Kind::Command(key) if key == WINDOWS_EXTENSIONS))
+        {
+            Some(node) => node.id,
+            None => t.add(tree::Kind::Command(WINDOWS_EXTENSIONS.into()), None, &catalog)
+                .map_err(|e| format!("{e:?}"))?,
+        };
         let missing=catalog.iter().filter(|key|!t.nodes.iter().any(|n|matches!(&n.kind,tree::Kind::Command(k)if k==*key))).cloned().collect::<Vec<_>>();
         if missing.is_empty(){keep_windows_last(&mut t);return Ok(t);}
-        let more=if let Some(n)=t.nodes.iter().find(|n|n.parent.is_none()&&!n.hidden&&matches!(n.kind,tree::Kind::Group(_))){n.id}else{t.add(tree::Kind::Group("更多操作".into()),None,&catalog).map_err(|e|format!("{e:?}"))?};
+        let mut more=t.nodes.iter().find(|n|n.parent.is_none()&&!n.hidden&&matches!(n.kind,tree::Kind::Group(_))).map(|n|n.id);
         for key in missing {
-            let parent=if matches!(key.as_str(),tree::NATIVE_ESCAPE|"system-reveal"|"system-preview"){None}else{Some(more)};
+            let parent = if key.starts_with("shell:") {
+                Some(extensions)
+            } else if matches!(key.as_str(), tree::NATIVE_ESCAPE|"system-reveal"|"system-preview") {
+                None
+            } else {
+                if more.is_none() {
+                    more = Some(t.add(tree::Kind::Group("更多操作".into()), None, &catalog)
+                        .map_err(|e| format!("{e:?}"))?);
+                }
+                more
+            };
             let id=t.add(tree::Kind::Command(key.clone()),parent,&catalog).map_err(|e|format!("{e:?}"))?;
             if key == SEARCH_COMMANDS || key.strip_prefix("shell:").is_some_and(|s|!self.visible(s)){
                 t.hide(id,&catalog).map_err(|e|format!("{e:?}"))?;
@@ -104,6 +122,33 @@ fn keep_windows_last(tree: &mut tree::MenuTree) {
         let escape = tree.nodes.remove(index);
         tree.nodes.push(escape);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn old_layout_gets_editable_extensions_without_moving_its_existing_commands() {
+    use tree::{Kind, MenuTree};
+    let mut preferences = ContextMenuPreferences::default();
+    preferences.remember(vec!["Pinned".into(), "Other".into()]);
+    let mut legacy_catalog = preferences.command_catalog();
+    legacy_catalog.remove(WINDOWS_EXTENSIONS);
+    let mut legacy = MenuTree::default();
+    let pinned = legacy.add(Kind::Command("shell:Pinned".into()), None, &legacy_catalog).unwrap();
+    legacy.add(Kind::Command(tree::NATIVE_ESCAPE.into()), None, &legacy_catalog).unwrap();
+    preferences.tree = Some(TreeDocument::from_tree(&legacy));
+    let mut tree = preferences.effective_tree().unwrap();
+    let extensions = tree.children(None).into_iter().find(|node|
+        matches!(&node.kind, Kind::Command(key) if key == WINDOWS_EXTENSIONS)).unwrap().id;
+    assert_eq!(tree.children(None)[0].id, pinned);
+    assert!(tree.children(Some(extensions)).iter().any(|node|
+        matches!(&node.kind, Kind::Command(key) if key == "shell:Other")));
+
+    tree.hide(extensions, &preferences.command_catalog()).unwrap();
+    preferences.save_tree(tree).unwrap();
+    let reloaded = serde_json::from_str::<ContextMenuPreferences>(
+        &serde_json::to_string(&preferences).unwrap()).unwrap().effective_tree().unwrap();
+    assert!(reloaded.hidden_roots().iter().any(|node| node.id == extensions));
+    assert_eq!(reloaded.children(None)[0].id, pinned);
 }
 
 #[cfg(test)]

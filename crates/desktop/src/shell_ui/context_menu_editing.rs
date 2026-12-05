@@ -118,7 +118,7 @@ impl Browser {
                         }
                         Kind::Separator => return Err(tr("分隔线的名称仅用于编辑").into()),
                     }
-                    (id, None)
+                    (id, node.kind.is_group().then_some(id))
                 }
                 Edit::Wrap(id) => {
                     let node = find(id)?;

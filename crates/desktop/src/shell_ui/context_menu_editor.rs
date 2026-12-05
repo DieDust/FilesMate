@@ -1,7 +1,7 @@
 //! A selected-parent menu preview. Editing never invokes file or native commands.
 use crate::{Browser,semantic,ui_style,ui_catalog::Glyph,settings_tab::appearance::{MenuScrollArea, SettingsUi}};
 use gpui::{prelude::*,*};
-use fm_settings::context_menu::{COMPRESS_COPY,ContextMenuPreferences,SEARCH_COMMANDS,tree::{MenuTree,Kind,Node,Error,NATIVE_ESCAPE}};
+use fm_settings::context_menu::{COMPRESS_COPY,ContextMenuPreferences,SEARCH_COMMANDS,WINDOWS_EXTENSIONS,tree::{MenuTree,Kind,Node,Error,NATIVE_ESCAPE}};
 use fm_contracts::{ThemeSnapshot,context_menu::MENU_COMMANDS};
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "context_menu_editing.rs"]
@@ -59,7 +59,7 @@ fn drag_preview(value: &Drag, offset: Point<Pixels>, _: &mut Window, cx: &mut Ap
 fn label(n:&Node)->String{match &n.kind{
  Kind::Group(s)=>s.clone(),Kind::Separator=>tr("分隔线").into(),Kind::Command(key)=>{
   if let Some(s)=key.strip_prefix("shell:"){return s.replace('&',"");}
-  match key.as_str(){"system-reveal"=>tr("在文件夹中定位").into(),"system-preview"=>tr("预览").into(),SEARCH_COMMANDS=>tr("commands.find_in_menu").into(),COMPRESS_COPY=>tr("compression.command").into(),NATIVE_ESCAPE=>tr("显示完整 Windows 菜单").into(),_=>MENU_COMMANDS.iter().find(|s|s.key==key).map(|s|fm_settings::localization::tr(s.label).into()).unwrap_or_else(||key.clone())}
+  match key.as_str(){"system-reveal"=>tr("在文件夹中定位").into(),"system-preview"=>tr("预览").into(),SEARCH_COMMANDS=>tr("commands.find_in_menu").into(),COMPRESS_COPY=>tr("compression.command").into(),WINDOWS_EXTENSIONS=>tr("context.compact.windows_extensions").into(),NATIVE_ESCAPE=>tr("显示完整 Windows 菜单").into(),_=>MENU_COMMANDS.iter().find(|s|s.key==key).map(|s|fm_settings::localization::tr(s.label).into()).unwrap_or_else(||key.clone())}
  }}}
 fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink: u32) -> AnyElement {
     if let Kind::Command(key) = &node.kind {
@@ -70,7 +70,7 @@ fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink
     ui_style::glyph(glyph(node), side, ink).into_any_element()
 }
 
-fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,SEARCH_COMMANDS=>Glyph::Search,COMPRESS_COPY=>Glyph::Files,_=>Glyph::More},Kind::Separator=>Glyph::More}}
+fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){WINDOWS_EXTENSIONS=>Glyph::Folder,NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,SEARCH_COMMANDS=>Glyph::Search,COMPRESS_COPY=>Glyph::Files,_=>Glyph::More},Kind::Separator=>Glyph::More}}
 fn locked(n:&Node)->bool{matches!(&n.kind,Kind::Command(k)if k==NATIVE_ESCAPE)}
 fn menu_edit_error(error:Error)->&'static str{tr(match error{
  Error::InvalidTarget=>"请选择另一位置放下",
@@ -211,8 +211,9 @@ impl Browser {
     cx.notify();
  }
  fn select_menu_node(&mut self,ui:&Entity<SettingsUi>,node:Node,depth:usize,cx:&mut Context<Self>){
+  let group_name = node.kind.is_group().then(|| caption(&node, &self.preferences.read(cx).prefs));
   ui.update(cx,|u,cx|{u.menu_selected=Some(node.id);u.menu_path.truncate(depth);
-   if let Kind::Group(name)=node.kind {if !node.hidden {u.menu_path.push(node.id);} if u.menu_edit.is_none(){u.menu_label.update(cx,|i,cx|{i.buffer.text=name;i.buffer.marked=None;let n=i.buffer.text.len();i.buffer.selection=n..n;i.buffer.anchor=n;cx.notify();});}}
+   if let Some(name)=group_name {if !node.hidden {u.menu_path.push(node.id);} if u.menu_edit.is_none(){u.menu_label.update(cx,|i,cx|{i.buffer.text=name;i.buffer.marked=None;let n=i.buffer.text.len();i.buffer.selection=n..n;i.buffer.anchor=n;cx.notify();});}}
    cx.notify();});cx.notify();
  }
  fn drop_menu_into_new_group(&mut self, drag: &Drag, command: u64, ui: &Entity<SettingsUi>, cx: &mut Context<Self>) {
@@ -223,7 +224,7 @@ impl Browser {
     let result = (|| {
         let mut tree = all.context_menu.effective_tree()?;
         let target = tree.nodes.iter().find(|node| node.id == command && !node.hidden && !locked(node)
-            && matches!(node.kind, Kind::Command(_))).cloned().ok_or("菜单项目已变化")?;
+            && matches!(node.kind, Kind::Command(_)) && !node.kind.is_group()).cloned().ok_or("菜单项目已变化")?;
         let name = caption(&target, &all);
         let quick_before = all.context_menu.quick_keys();
         let keys: Vec<_> = quick_before.into_iter().filter(|key| !tree.nodes.iter().any(|node|
@@ -253,7 +254,7 @@ impl Browser {
     cx.notify();
  }
  fn menu_editor_row(&self,node:&Node,parent:Option<u64>,depth:usize,last:bool,prefs:&ContextMenuPreferences,ui:Entity<SettingsUi>,cx:&mut Context<Self>)->Stateful<Div>{
-  let t=self.theme.read(cx).clone();let m=crate::chrome_ui::metrics(&t);let id=node.id;let group=matches!(node.kind,Kind::Group(_));let separator=matches!(node.kind,Kind::Separator);let is_selected=ui.read(cx).menu_selected==Some(id);let caption=caption(node,&self.preferences.read(cx).prefs);
+  let t=self.theme.read(cx).clone();let m=crate::chrome_ui::metrics(&t);let id=node.id;let group=node.kind.is_group();let separator=matches!(node.kind,Kind::Separator);let is_selected=ui.read(cx).menu_selected==Some(id);let caption=caption(node,&self.preferences.read(cx).prefs);
   let drag=Drag{owner:cx.entity_id(),node:id,label:caption.clone(),original:prefs.clone(),theme:self.theme.clone()};
   let select=node.clone();let select_ui=ui.clone();let drop_ui=ui.clone();let accent=t.accent;
   let last_bounds=std::rc::Rc::new(std::cell::Cell::new(None));
@@ -339,7 +340,7 @@ impl Browser {
             let rows: Vec<_> = rows.into_iter().filter(|node| !quick.iter().any(|slot| slot.id == node.id)).collect();
             let row_width = rows.iter().filter(|node| !matches!(node.kind, Kind::Separator)).map(|node| {
                 let label = self.settings_text_width(&caption(node, &all), MenuRoles::LABEL, FontWeight::NORMAL, window, cx);
-                menu_geometry::padded_row_width(label, None, true, matches!(node.kind, Kind::Group(_)),
+                menu_geometry::padded_row_width(label, None, true, node.kind.is_group(),
                     m.gap, m.glyph_slot, m.command_icon_size * 0.7, chrome_ui::popup_row_padding(&t))
             }).fold(0., f32::max);
             let column_width = (menu_geometry::panel_width(row_width, depth == 0, depth == 0,
@@ -419,7 +420,8 @@ impl Browser {
         }
          if let Some(selected) = ui.read(cx).menu_selected.filter(|_| path.len() + 1 < fm_settings::context_menu::tree::MAX_DEPTH)
              .and_then(|id| tree.nodes.iter().find(|node| node.id == id && node.parent == path.last().copied()
-                 && !node.hidden && !locked(node) && matches!(node.kind, Kind::Command(_)))) {
+                 && !node.hidden && !locked(node) && matches!(node.kind, Kind::Command(_))
+                 && !node.kind.is_group())) {
              let target = ui.clone();
              let id = selected.id;
              let accent = t.accent;

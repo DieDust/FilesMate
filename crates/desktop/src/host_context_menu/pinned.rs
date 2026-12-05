@@ -37,7 +37,6 @@ pub(super) enum Route {
 #[derive(Default)]
 pub(super) struct Pinned {
     labels: Rc<BTreeMap<u64, String>>,
-    verified_layout: BTreeMap<u64, String>,
     pub routes: BTreeMap<u64, Route>,
     pub requested: bool,
     pub settled: bool,
@@ -59,30 +58,15 @@ impl Pinned {
         Self { labels, ..Default::default() }
     }
 
-    pub(super) fn saved_captions(&self) -> Vec<String> {
-        self.labels.values().filter_map(|key| key.strip_prefix("shell:").map(str::to_owned)).collect()
-    }
-
-    pub(super) fn set_verified_layout(&mut self, verbs: &BTreeMap<String, String>) {
-        self.verified_layout = self.labels.iter().filter_map(|(&id, key)| {
-            Some((id, verbs.get(key.strip_prefix("shell:")?)?.clone()))
-        }).collect();
-    }
-
-    pub(super) fn registered_verb(&self, id: u64) -> Option<&str> {
-        self.verified_layout.get(&id).map(String::as_str)
-    }
-
     #[cfg(test)]
     pub fn new(prefs: &ContextMenuPreferences) -> Self {
         Self::from_labels(label_map(prefs, prefs.effective_tree().as_ref().ok()))
     }
 
     pub fn project(&mut self, rows: &mut Vec<Item>, keys: &mut BTreeMap<u64, String>,
-        registrations: Option<&BTreeMap<String, String>>, settled: bool, available: bool) {
+        registrations: Option<&BTreeMap<String, String>>) {
         self.routes.clear();
-        self.settled = settled;
-        if rows.is_empty() && self.verified_layout.is_empty() {
+        if rows.is_empty() {
             return;
         }
         for (&pin, key) in self.labels.iter() {
@@ -105,8 +89,6 @@ impl Pinned {
                 }
             }
             let row = match matches.len() {
-                0 if self.verified_layout.contains_key(&pin) =>
-                    Item::command(pin, label).enabled(available && !settled),
                 0 => continue,
                 1 => {
                     let mut item = matches.pop().unwrap();
@@ -136,15 +118,13 @@ mod tests {
     #[test]
     fn a_saved_default_position_does_not_invent_an_applicable_command() {
         let mut state = Pinned::from_labels(Rc::new(BTreeMap::from([(FIRST, "shell:Example".into())])));
-        for settled in [false, true] {
-            let mut rows = vec![Item::command(7_970_001, "Another command")];
-            let mut keys = BTreeMap::from([(7_970_001, "shell:Another command".into())]);
-            state.project(&mut rows, &mut keys, None, settled, true);
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].id, 7_970_001);
-            assert!(!keys.contains_key(&FIRST));
-            assert!(state.routes.is_empty());
-        }
+        let mut rows = vec![Item::command(7_970_001, "Another command")];
+        let mut keys = BTreeMap::from([(7_970_001, "shell:Another command".into())]);
+        state.project(&mut rows, &mut keys, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, 7_970_001);
+        assert!(!keys.contains_key(&FIRST));
+        assert!(state.routes.is_empty());
     }
 
     #[test]
@@ -163,12 +143,12 @@ mod tests {
             (edit.id, "shell:Edit image".into()),
         ]);
         let mut rows = vec![annotation.clone()];
-        state.project(&mut rows, &mut keys, Some(&bindings), true, true);
+        state.project(&mut rows, &mut keys, Some(&bindings));
         assert_eq!(rows, vec![annotation.clone()]);
         assert!(state.routes.is_empty());
 
         rows.push(edit);
-        state.project(&mut rows, &mut keys, Some(&bindings), true, true);
+        state.project(&mut rows, &mut keys, Some(&bindings));
         assert_eq!(rows[0], annotation);
         assert_eq!(rows[1].id, FIRST);
         assert!(matches!(state.routes.get(&FIRST), Some(Route::Command(7_970_008))));
@@ -183,36 +163,18 @@ mod tests {
         assert!(!state.requested);
         let mut rows = Vec::new();
         let mut keys = BTreeMap::new();
-        state.project(&mut rows, &mut keys, None, false, true);
+        state.project(&mut rows, &mut keys, None);
         assert!(rows.is_empty() && state.routes.is_empty());
         let live_id = 7_970_013;
         rows = vec![Item::submenu(live_id, "Test Extension", vec![loading_heading()])];
         keys.insert(live_id, "shell:Test Extension".into());
-        state.project(&mut rows, &mut keys, None, true, true);
+        state.project(&mut rows, &mut keys, None);
         assert_eq!(rows[0].id, FIRST);
         assert!(awaits_extension(&rows[0]));
         assert!(matches!(state.routes.get(&FIRST), Some(Route::Expand(current)) if *current == live_id));
         rows.clear();
-        state.project(&mut rows, &mut keys, None, true, true);
+        state.project(&mut rows, &mut keys, None);
         assert!(rows.is_empty() && state.routes.is_empty());
     }
 
-    #[test]
-    fn registered_pin_has_a_first_frame_position_and_waits_for_a_live_dispatch() {
-        let mut pins = Pinned::from_labels(Rc::new(BTreeMap::from([(FIRST, "shell:Annotate".into())])));
-        pins.set_verified_layout(&BTreeMap::from([("Annotate".into(), "example.annotate".into())]));
-        let mut rows = Vec::new();
-        let mut keys = BTreeMap::new();
-        pins.project(&mut rows, &mut keys, None, false, true);
-        assert_eq!(rows, vec![Item::command(FIRST, "Annotate")]);
-        assert!(pins.routes.is_empty());
-        assert_eq!(pins.registered_verb(FIRST), Some("example.annotate"));
-
-        let live = 7_970_011;
-        rows = vec![Item::command(live, "Annotate")];
-        keys.insert(live, "shell:Annotate".into());
-        pins.project(&mut rows, &mut keys, None, true, true);
-        assert_eq!(rows[0].id, FIRST);
-        assert!(matches!(pins.routes.get(&FIRST), Some(Route::Command(id)) if *id == live));
-    }
 }

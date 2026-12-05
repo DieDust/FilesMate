@@ -1,7 +1,7 @@
 //! Common directory/index result presentation. Values remain the host's captured Items.
 use std::collections::BTreeMap;
 use super::model::{Item,Model};
-use fm_settings::context_menu::{ContextMenuPreferences,tree::{Kind,MenuTree,NATIVE_ESCAPE}};
+use fm_settings::context_menu::{ContextMenuPreferences, WINDOWS_EXTENSIONS, tree::{Kind,MenuTree,NATIVE_ESCAPE}};
 #[cfg(test)]
 fn model_from_capture(preferences: &ContextMenuPreferences, captured: impl IntoIterator<Item = (String, Item)>) -> Model {
     let captured = captured.into_iter().collect::<Vec<_>>();
@@ -30,6 +30,13 @@ pub fn model_from_tree(
             return Model::plain(rows);
         }
     };
+    let mut unknown_extensions = items.iter()
+        .filter(|(key, _)| key.starts_with("shell:") && !tree.nodes.iter().any(|node|
+            matches!(&node.kind, Kind::Command(command) if command == *key)))
+        .flat_map(|(_, rows)| rows.iter().cloned())
+        .collect::<Vec<_>>();
+    unknown_extensions.sort_by_key(|row| row.id);
+
     fn children(
         tree: &MenuTree,
         parent: Option<u64>,
@@ -37,12 +44,28 @@ pub fn model_from_tree(
         depth: usize,
         preferences: &ContextMenuPreferences,
         extension_status: Option<&Item>,
+        unknown_extensions: &[Item],
     ) -> Vec<Item> {
         if depth > fm_settings::context_menu::tree::MAX_DEPTH { return Vec::new(); }
         let mut out = Vec::new();
         let mut show_extension_status = false;
         for node in tree.children(parent) {
             match &node.kind {
+                Kind::Command(key) if key == WINDOWS_EXTENSIONS => {
+                    let mut nested = children(tree, Some(node.id), items, depth + 1,
+                        preferences, None, unknown_extensions);
+                    nested.extend_from_slice(unknown_extensions);
+                    let shell_group = items.get(key).and_then(|rows| rows.first());
+                    if nested.is_empty() {
+                        out.extend(shell_group.cloned());
+                    } else {
+                        let (id, label) = shell_group.map_or_else(
+                            || (8_100_000 + node.id,
+                                fm_settings::localization::tr("context.compact.windows_extensions")),
+                            |item| (item.id, item.label.as_str()));
+                        out.push(Item::submenu(id, label, nested));
+                    }
+                }
                 Kind::Command(key) if key != NATIVE_ESCAPE => {
                     if let Some(rows) = items.get(key) {
                         out.extend(rows.iter().cloned());
@@ -53,7 +76,8 @@ pub fn model_from_tree(
                     }
                 }
                 Kind::Group(label) => {
-                    let nested = children(tree, Some(node.id), items, depth + 1, preferences, extension_status);
+                    let nested = children(tree, Some(node.id), items, depth + 1, preferences,
+                        extension_status, unknown_extensions);
                     if !nested.is_empty() {
                         out.push(Item::submenu(8_100_000 + node.id, preferences.group_caption(label), nested));
                     }
@@ -70,7 +94,7 @@ pub fn model_from_tree(
         }
         out
     }
-    let mut out = children(tree, None, &items, 1, preferences, extension_status);
+    let mut out = children(tree, None, &items, 1, preferences, extension_status, &unknown_extensions);
     if let Some(item)=items.get(NATIVE_ESCAPE){if !out.is_empty(){out.push(Item::separator());}out.extend(item.clone());}
     Model::plain(out)
 }
@@ -93,13 +117,47 @@ pub fn model_from_tree(
     prefs.remember(vec!["Vendor".into()]);
     let tree = prefs.effective_tree().unwrap();
     let status = Item::heading("Loading");
-    let pending = model_from_tree(&prefs, Ok(&tree), [], Some(&status));
+    let group = Item::submenu(89, "Windows extensions", vec![status.clone()]);
+    let pending = model_from_tree(&prefs, Ok(&tree), [(WINDOWS_EXTENSIONS.into(), group.clone())], Some(&status));
     let super::super::model::Kind::Submenu(children) = &pending.items[0].kind else { panic!("Expected a submenu"); };
     assert_eq!(children, &[status]);
-    let available = model_from_tree(&prefs, Ok(&tree), [("shell:Vendor".into(), Item::command(42, "Vendor"))], None);
+    let available = model_from_tree(&prefs, Ok(&tree), [
+        (WINDOWS_EXTENSIONS.into(), group), ("shell:Vendor".into(), Item::command(42, "Vendor")),
+    ], None);
     assert_eq!(pending.items[0].id, available.items[0].id);
     let super::super::model::Kind::Submenu(children) = &available.items[0].kind else { panic!("Expected a submenu"); };
     assert_eq!(children, &[Item::command(42, "Vendor")]);
+ }
+ #[test]
+ fn moving_renaming_and_hiding_windows_extensions_respects_the_tree() {
+    let mut prefs = ContextMenuPreferences::default();
+    prefs.remember(vec!["Pinned".into(), "Vendor".into()]);
+    let catalog = prefs.command_catalog();
+    let mut tree = prefs.effective_tree().unwrap();
+    let id = |key: &str| tree.nodes.iter().find(|n|
+        matches!(&n.kind, Kind::Command(command) if command == key)).unwrap().id;
+    let extensions = id(WINDOWS_EXTENSIONS);
+    let pin = id("shell:Pinned");
+    let open = id("system-open");
+    tree.move_node(pin, None, Some(open), &catalog).unwrap();
+    tree.move_node(extensions, None, Some(open), &catalog).unwrap();
+    let render = |tree: &MenuTree| model_from_tree(&prefs, Ok(tree), [
+        ("shell:Pinned".into(), Item::command(2, "Pinned")),
+        ("shell:Vendor".into(), Item::command(3, "Vendor")),
+        ("shell:Beyond catalog".into(), Item::command(4, "Beyond catalog")),
+        (WINDOWS_EXTENSIONS.into(), Item::submenu(5, "My extensions", vec![Item::heading("Empty")])),
+        ("system-open".into(), Item::command(6, "Open")),
+        (NATIVE_ESCAPE.into(), Item::command(7, "Full menu")),
+    ], None);
+    let visible = render(&tree);
+    assert_eq!(visible.items[..3].iter().map(|row| row.id).collect::<Vec<_>>(), [2, 5, 6]);
+    assert_eq!(visible.items[1].label, "My extensions");
+    assert_eq!(visible.items[1].kind, super::super::model::Kind::Submenu(vec![
+        Item::command(3, "Vendor"), Item::command(4, "Beyond catalog"),
+    ]));
+    tree.hide(extensions, &catalog).unwrap();
+    let hidden = render(&tree);
+    assert_eq!(hidden.items.iter().filter(|row| row.id != 0).map(|row| row.id).collect::<Vec<_>>(), [2, 6, 7]);
  }
  #[test] fn disabled_reason_and_native_submenu_are_not_reconstructed(){
   let native=Item::submenu(100,"Native",vec![Item::command(102,"Child")]).enabled(false).disabled_reason(Some("Denied".into()));

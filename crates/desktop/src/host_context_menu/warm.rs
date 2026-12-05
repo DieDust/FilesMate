@@ -15,7 +15,6 @@ type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
 #[derive(Default)]
 pub(crate) struct WarmMenu {
     pending: Option<Pending>,
-    pub(super) registry: super::registered::RegistryWarmth,
 }
 
 struct Pending {
@@ -47,6 +46,7 @@ impl WarmMenu {
         if self.pending.as_ref().is_some_and(|last| {
             last.binding.ticket == binding.ticket
                 && last.binding.query_generation == binding.query_generation
+                && (files.len() == 1 || last.binding.selection_epoch == binding.selection_epoch)
                 && last.files == files
                 && last.scope == scope
         }) {
@@ -88,6 +88,8 @@ impl WarmMenu {
             || current.is_none_or(|binding| {
                 binding.ticket != pending.binding.ticket
                     || binding.query_generation != pending.binding.query_generation
+                    || (pending.files.len() > 1
+                        && binding.selection_epoch != pending.binding.selection_epoch)
             })
         {
             self.clear();
@@ -167,8 +169,8 @@ impl WarmMenu {
             || pending.binding.owner != binding.owner
             || pending.binding.ticket != binding.ticket
             || pending.binding.query_generation != binding.query_generation
-            || files.len() != pending.files.len()
-            || !pending.files.iter().all(|item| files.contains(item))
+            || files != pending.files.as_slice()
+            || (files.len() > 1 && binding.selection_epoch != pending.binding.selection_epoch)
         {
             pending.cancel.cancel();
             return None;
@@ -189,6 +191,15 @@ impl Drop for WarmMenu {
 }
 
 impl Browser {
+    pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
+        let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
+        if view.selected < 2 { return; }
+        let Some(index) = view.primary_index else { return; };
+        if let Some(key) = self.interaction_key(index) {
+            self.prepare_file_context_for_pointer(index, key, cx);
+        }
+    }
+
     pub(crate) fn prepare_file_context_for_pointer(
         &mut self,
         index: usize,
@@ -198,9 +209,6 @@ impl Browser {
         if self.file_context_requested() {
             return;
         }
-        let Some(current) = self.file_context(cx) else {
-            return;
-        };
         let Some(row) = self
             .row(index)
             .filter(|row| row.available && !row.entry.is_link)
@@ -210,6 +218,9 @@ impl Browser {
         if self.interaction_key(index) != Some(key) {
             return;
         }
+        let Some(mut binding) = self.file_context_binding(cx) else {
+            return;
+        };
         let tab = &self.tabs[self.active];
         let Some(view) = &tab.view else {
             return;
@@ -220,17 +231,20 @@ impl Browser {
                 self.file_context_warm.clear();
                 return;
             }
-            let selected = tab
+            let mut selected = tab
                 .cache
-                .values()
-                .filter(|row| row.selected && row.available && !row.entry.is_link)
-                .map(|row| row.entry.file.clone())
+                .iter()
+                .filter(|(index, row)| row.selected && row.available && !row.entry.is_link
+                    && tab.selection_fresh.contains(index))
+                .map(|(_, row)| (row.id, &row.entry.file))
                 .collect::<Vec<_>>();
             if selected.len() != view.selected {
                 self.file_context_warm.clear();
                 return;
             }
-            selected
+            // Match the actor's catalog capture order as well as its members.
+            selected.sort_by_key(|(id, _)| id.0);
+            selected.into_iter().map(|(_, file)| file.clone()).collect()
         } else {
             vec![row.entry.file.clone()]
         };
@@ -241,13 +255,6 @@ impl Browser {
             self.file_context_warm.clear();
             return;
         }
-        if files.len() == 1 && !row.entry.is_dir
-            && let Some(extension) = files[0].path.extension().and_then(|extension| extension.to_str())
-        {
-            let prefs = &self.preferences.read(cx).prefs.context_menu;
-            let captions = self.file_context_layout.get(prefs).pinned().saved_captions();
-            let _ = self.file_context_warm.registry.lookup(extension, captions);
-        }
         let hub = self.operations.read(cx);
         if !hub.shell_available()
             || !hub.shell.controller.is_stopped()
@@ -256,7 +263,6 @@ impl Browser {
             self.file_context_warm.clear();
             return;
         }
-        let mut binding = current.binding;
         binding.menu_generation = 0;
         self.file_context_warm.stage(
             binding,
@@ -267,7 +273,8 @@ impl Browser {
     }
 
     pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
-        let current = self.file_context(cx).map(|context| context.binding);
+        if self.file_context_warm.pending.is_none() { return; }
+        let current = self.file_context_binding(cx);
         let hub = self.operations.read(cx);
         self.file_context_warm.poll(
             current,

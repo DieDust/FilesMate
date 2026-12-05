@@ -9,7 +9,7 @@ pub struct Placement {pub key:String,pub level:MenuLevel}
 pub fn valid_key(key:&str)->bool {
     fm_contracts::context_menu::MENU_COMMANDS.iter().any(|s|s.key==key)
         || key.strip_prefix("shell:").is_some_and(|s|!s.trim().is_empty()&&s.len()<=8192)
-        || matches!(key, "windows-extensions" | super::SEARCH_COMMANDS | super::COMPRESS_COPY)
+        || matches!(key, super::WINDOWS_EXTENSIONS | super::SEARCH_COMMANDS | super::COMPRESS_COPY)
 }
 pub fn validate(layout:&[Placement])->Result<(),String>{
     if layout.len()>160 || layout.iter().enumerate().any(|(i,p)|!valid_key(&p.key)||layout[..i].iter().any(|x|x.key==p.key)

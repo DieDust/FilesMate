@@ -1,5 +1,6 @@
 //! Presentation-only parent/child menu document. Never contains executable commands.
 //! The host supplies an allow-listed catalog and retains every runtime capability check.
+use super::WINDOWS_EXTENSIONS;
 use std::collections::{BTreeMap, BTreeSet};
 pub type NodeId = u64;
 pub const MAX_NODES: usize = 256;
@@ -7,6 +8,12 @@ pub const MAX_DEPTH: usize = 3;
 pub const NATIVE_ESCAPE: &str = "shell-more-options";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind { Command(String), Group(String), Separator }
+impl Kind {
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Group(_))
+            || matches!(self, Self::Command(key) if key == WINDOWS_EXTENSIONS)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub id: NodeId,
@@ -41,9 +48,12 @@ impl MenuTree {
             while let Some(id)=parent {
                 if !seen.insert(id) {return Err(Error::Cycle);}
                 let p=ids.get(&id).ok_or(Error::MissingParent)?;
-                if !matches!(p.kind,Kind::Group(_)){return Err(Error::CommandParent);}
+                if !p.kind.is_group(){return Err(Error::CommandParent);}
                 depth+=1; if depth>MAX_DEPTH{return Err(Error::TooDeep);}
                 parent=p.parent;
+            }
+            if matches!(&n.kind, Kind::Command(key) if key == WINDOWS_EXTENSIONS) && depth >= MAX_DEPTH {
+                return Err(Error::TooDeep);
             }
         }
         Ok(())
@@ -84,7 +94,7 @@ impl MenuTree {
     pub fn branch_columns(&self,path:&[NodeId])->Vec<Vec<&Node>>{
         let mut columns=vec![self.children(None)];let mut parent=None;
         for id in path.iter().take(MAX_DEPTH-1){
-            if !self.nodes.iter().any(|n|n.id==*id&&n.parent==parent&&!n.hidden&&matches!(n.kind,Kind::Group(_))){break;}
+            if !self.nodes.iter().any(|n|n.id==*id&&n.parent==parent&&!n.hidden&&n.kind.is_group()){break;}
             parent=Some(*id);columns.push(self.children(parent));
         }columns
     }
@@ -142,14 +152,22 @@ pub fn default_tree(catalog:&BTreeSet<String>)->Result<MenuTree,Error> {
         if catalog.contains(key){t.add(Kind::Command(key.into()),None,catalog)?;}
     }
     let more=t.add(Kind::Group("更多操作".into()),None,catalog)?;
+    let extension_group = catalog.contains(WINDOWS_EXTENSIONS)
+        .then(|| t.add(Kind::Command(WINDOWS_EXTENSIONS.into()), None, catalog)).transpose()?;
     for key in catalog {
-        if matches!(key.as_str(), NATIVE_ESCAPE|"system-properties"|super::COMPRESS_COPY)
+        if matches!(key.as_str(), NATIVE_ESCAPE|"system-properties"|super::COMPRESS_COPY|WINDOWS_EXTENSIONS)
             || t.nodes.iter().any(|n|matches!(&n.kind,Kind::Command(k)if k==key)){continue;}
-        let id=t.add(Kind::Command(key.clone()),Some(more),catalog)?;
+        let parent = if key.starts_with("shell:") { extension_group.unwrap_or(more) } else { more };
+        let id=t.add(Kind::Command(key.clone()),Some(parent),catalog)?;
         if key==super::SEARCH_COMMANDS {t.hide(id,catalog)?;}
     }
     for key in ["system-properties",super::COMPRESS_COPY,NATIVE_ESCAPE] {
         if catalog.contains(key){t.add(Kind::Command(key.into()),None,catalog)?;}
+    }
+    if let Some(group) = extension_group {
+        let full_menu = t.nodes.iter().find(|node| matches!(&node.kind, Kind::Command(key) if key == NATIVE_ESCAPE))
+            .map(|node| node.id);
+        t.move_node(group, None, full_menu, catalog)?;
     }
     Ok(t)
 }
