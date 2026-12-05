@@ -11,6 +11,7 @@ pub struct FocusVisibility {
 }
 /// Static controls remain below this range; file rows cannot shadow menus/pins.
 pub const ROW_NODE_BASE: u64 = 1 << 48;
+pub(crate) const FILE_MENU_NODE_BASE: u64 = 1 << 61;
 pub type NativeBridge = Rc<RefCell<Bridge>>;
 pub type Frame = Rc<RefCell<FrameData>>;
 pub type Command = Rc<dyn Fn(&mut crate::Browser, &mut Context<crate::Browser>)>;
@@ -46,6 +47,7 @@ pub enum Route {
         key: &'static str,
         run: Command,
     },
+    FileContextCommand { generation: u64, command: u64 },
     Input(InputKind),
     InlineCreate { session: u64 },
     InputEntity(Entity<crate::input::Input>),

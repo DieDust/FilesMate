@@ -20,6 +20,31 @@ fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
 fn error(c:i32)->String{format!("Windows：{}",std::io::Error::from_raw_os_error(c))}
 struct Key(H);impl Drop for Key{fn drop(&mut self){unsafe{RegCloseKey(self.0);}}}
 pub(super) struct CurrentUser;
+
+pub(super) struct FolderRegistrationLock(windows::Win32::Foundation::HANDLE);
+
+impl FolderRegistrationLock {
+    pub(super) fn acquire() -> Result<Self, String> {
+        use windows::Win32::{Foundation::*, System::Threading::*};
+        let handle = unsafe { CreateMutexW(None, false, windows::core::w!("Local\\FilesMate.DefaultFolders-v1")) }
+            .map_err(|error| error.to_string())?;
+        match unsafe { WaitForSingleObject(handle, 2000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            _ => {
+                let _ = unsafe { CloseHandle(handle) };
+                Err("文件夹打开方式正在由另一个 FilesMate 窗口更新".into())
+            }
+        }
+    }
+}
+
+impl Drop for FolderRegistrationLock {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::System::Threading::ReleaseMutex(self.0) };
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
 fn writable(key:&str,name:&str)->bool {
  if key==JOURNAL{return matches!(name,"Startup"|"DefaultFolders");}
  if key==RUN{return name=="FilesMate";}
@@ -107,4 +132,101 @@ pub(super) fn notify_folder_associations(){
  unsafe extern "system" {fn SHChangeNotify(event:i32,flags:u32,first:*const c_void,second:*const c_void);}
  const SHCNE_ASSOCCHANGED:i32=0x08000000;
  unsafe{SHChangeNotify(SHCNE_ASSOCCHANGED,0,ptr::null(),ptr::null());}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_integration::toggle_policy::{Plan, State};
+    use std::{process::Command, time::{SystemTime, UNIX_EPOCH}};
+
+    const HKLM: H = 0x80000002u32 as i32 as isize as H;
+    const CHILD: &str = "FILESMATE_TEST_PORTABLE_REGISTRY_CHILD";
+    const TEST: &str = "system_integration::toggle_native::tests::portable_registration_in_isolated_native_registry";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOverridePredefKey(key: H, replacement: H) -> i32;
+        fn RegDeleteTreeW(key: H, path: *const u16) -> i32;
+    }
+
+    struct TemporaryRegistry {
+        path: Vec<u16>,
+        remapped: Vec<(H, Key)>,
+    }
+
+    impl TemporaryRegistry {
+        fn new(name: &str) -> Self {
+            let path = wide(name);
+            let mut handle = ptr::null_mut();
+            let mut created = 0;
+            let status = unsafe {
+                RegCreateKeyExW(HKCU, path.as_ptr(), 0, ptr::null_mut(), 0, 0xf003f,
+                    ptr::null(), &mut handle, &mut created)
+            };
+            assert_eq!(status, 0);
+            let root = Key(handle);
+            assert_eq!(created, 1, "expected a new test key");
+            let mut temporary = Self { path, remapped: Vec::new() };
+            for (predefined, label) in [(HKCR, "Classes"), (HKLM, "Machine"), (HKCU, "User")] {
+                let label = wide(label);
+                let mut handle = ptr::null_mut();
+                let status = unsafe {
+                    RegCreateKeyExW(root.0, label.as_ptr(), 0, ptr::null_mut(), 0, 0xf003f,
+                        ptr::null(), &mut handle, ptr::null_mut())
+                };
+                assert_eq!(status, 0);
+                let handle = Key(handle);
+                assert_eq!(unsafe { RegOverridePredefKey(predefined, handle.0) }, 0);
+                temporary.remapped.push((predefined, handle));
+            }
+            temporary
+        }
+    }
+
+    impl Drop for TemporaryRegistry {
+        fn drop(&mut self) {
+            while let Some((predefined, _handle)) = self.remapped.pop() {
+                let _ = unsafe { RegOverridePredefKey(predefined, ptr::null_mut()) };
+            }
+            let status = unsafe { RegDeleteTreeW(HKCU, self.path.as_ptr()) };
+            if !std::thread::panicking() {
+                assert_eq!(status, 0, "temporary test registry cleanup");
+            }
+        }
+    }
+
+    #[test]
+    fn portable_registration_in_isolated_native_registry() {
+        if std::env::var_os(CHILD).is_none() {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && output.contains("1 passed"),
+                "{output}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let _registry = TemporaryRegistry::new(&format!(r"Software\FilesMate-Portable-QA-{}-{nonce}", std::process::id()));
+        let before = Raw::sz("test shell default");
+        let original = std::env::temp_dir().join(format!("fm-old-{nonce}")).join("filesmate-rust.exe");
+        let relocated = std::env::temp_dir().join(format!("fm-new-{nonce}")).join("filesmate-rust.exe");
+        let old = Plan::portable_folders(original.to_str().unwrap()).unwrap();
+        let moved = Plan::portable_folders(relocated.to_str().unwrap()).unwrap();
+        let mut registry = CurrentUser;
+        registry.checked_write(DIRECTORY, "", None, Some(&before)).unwrap();
+        assert_eq!(old.set(&mut registry, true), Ok(State::On));
+        assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(),
+            Some(Raw::sz(&format!("\"{}\" --portable --open \"%1\"", original.display()))));
+        assert_eq!(moved.status(&mut registry), Ok(State::MovedPortable));
+        assert_eq!(moved.set(&mut registry, false), Ok(State::Off));
+        assert_eq!(registry.read(DIRECTORY, "").unwrap(), Some(before));
+        assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), None);
+        assert_eq!(registry.read(JOURNAL, "DefaultFolders").unwrap(), None);
+        assert_eq!(moved.set(&mut registry, true), Ok(State::On));
+        assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(),
+            Some(Raw::sz(&format!("\"{}\" --portable --open \"%1\"", relocated.display()))));
+        assert_eq!(moved.set(&mut registry, false), Ok(State::Off));
+    }
 }

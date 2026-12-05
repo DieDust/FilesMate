@@ -41,25 +41,58 @@ fn current_plan(kind:Kind)->Result<policy::Plan,String>{
  pub startup:Result<toggle_policy::State,String>,
  pub folder:Result<toggle_policy::State,String>,
 }
-fn toggle_plan(kind:toggle_policy::Toggle)->Result<toggle_policy::Plan,String>{
- // Reuse the installed/private launch admission; never persist sample/profile args.
- let old=current_plan(Kind::FolderVerb)?;
- let _=old;
- let exe=std::env::current_exe().map_err(|e|e.to_string())?;
- toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,kind)
+#[cfg(windows)]
+fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, String> {
+    use policy::LaunchMode;
+    use std::{io::Read, os::windows::fs::MetadataExt};
+
+    let args = registered_launch_args();
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let marker = exe.with_file_name(".filesmate-portable");
+    let metadata = match std::fs::symlink_metadata(&marker) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let mode = LaunchMode::folder_launch(args.get(1..).unwrap_or(&[]), metadata.is_some())
+        .ok_or(INSTALLED_COPY_REQUIRED)?;
+    let path = exe.to_str().ok_or("程序路径不可引用")?;
+    match (kind, mode) {
+        (_, LaunchMode::Installed) => toggle_policy::Plan::new(path, kind),
+        (toggle_policy::Toggle::DefaultFolders, LaunchMode::Portable) => {
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            let metadata = metadata.ok_or("便携版标记无效")?;
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("便携版标记无效".into());
+            }
+            let mut contents = String::new();
+            std::fs::File::open(marker).and_then(|file| file.take(65).read_to_string(&mut contents))
+                .map_err(|error| error.to_string())?;
+            if contents.len() > 64 || contents.trim() != "FilesMate portable v1" {
+                return Err("便携版标记无效".into());
+            }
+            toggle_policy::Plan::portable_folders(path)
+        }
+        _ => Err(INSTALLED_COPY_REQUIRED.into()),
+    }
 }
 #[cfg(windows)] pub fn toggle_snapshot()->ToggleSnapshot {
  let result=(||{
   let _guard=SERIAL.lock().map_err(|_|"系统集成忙碌状态不可用".to_owned())?;
   Ok::<_,String>(ToggleSnapshot{
    startup:toggle_plan(toggle_policy::Toggle::Startup).and_then(|p|p.status(&mut toggle_native::CurrentUser)),
-   folder:toggle_plan(toggle_policy::Toggle::DefaultFolders).and_then(|p|p.status(&mut toggle_native::CurrentUser)),
+   folder:toggle_plan(toggle_policy::Toggle::DefaultFolders).and_then(|plan| {
+       let _folder = toggle_native::FolderRegistrationLock::acquire()?;
+       plan.status(&mut toggle_native::CurrentUser)
+   }),
   })
  })();
  result.unwrap_or_else(|e|ToggleSnapshot{startup:Err(e.clone()),folder:Err(e)})
 }
 #[cfg(windows)] pub fn toggle_set(kind:toggle_policy::Toggle,on:bool)->Result<toggle_policy::State,String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
+ let _folder = (kind == toggle_policy::Toggle::DefaultFolders)
+     .then(toggle_native::FolderRegistrationLock::acquire).transpose()?;
  let result=toggle_plan(kind)?.set(&mut toggle_native::CurrentUser,on);
  if kind==toggle_policy::Toggle::DefaultFolders {toggle_native::notify_folder_associations();}
  result
@@ -67,6 +100,7 @@ fn toggle_plan(kind:toggle_policy::Toggle)->Result<toggle_policy::Plan,String>{
 /// Add the explicit folder-open verb only to an already enabled registration.
 #[cfg(windows)] pub fn upgrade_default_folder_integration()->Result<(),String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
+ let _folder = toggle_native::FolderRegistrationLock::acquire()?;
  if toggle_plan(toggle_policy::Toggle::DefaultFolders)?.upgrade_default_folders(&mut toggle_native::CurrentUser)?{
   toggle_native::notify_folder_associations();
  }
@@ -74,6 +108,7 @@ fn toggle_plan(kind:toggle_policy::Toggle)->Result<toggle_policy::Plan,String>{
 }
 #[cfg(windows)] pub fn restore_default_folders_for_uninstall()->Result<(),String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
+ let _folder = toggle_native::FolderRegistrationLock::acquire()?;
  let exe=std::env::current_exe().map_err(|e|e.to_string())?;
  let plan=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::DefaultFolders)?;
  let result=plan.restore_owned_folders(&mut toggle_native::CurrentUser);

@@ -28,6 +28,8 @@ pub(super) fn same_selection(captured: Binding, current: Binding) -> bool {
 pub(super) fn capture_projection_changed(error: &str) -> bool {
     matches!(error,
         "captured source session/revision changed; no partial operation"
+        | "捕获的目录/视图已变化，未执行操作"
+        | "目录导航或排序已变化，未执行操作"
         | "captured search session/revision expired; no mutation"
         | "Captured search session/revision expired; no mutation"
         | "搜索快照已过期；执行前需重新捕获"
@@ -61,7 +63,10 @@ mod tests {
         assert!(capture_projection_changed("captured search session/revision expired; no mutation"));
         assert!(capture_projection_changed("Captured search session/revision expired; no mutation"));
         assert!(capture_projection_changed("搜索快照已过期；执行前需重新捕获"));
+        assert!(capture_projection_changed("捕获的目录/视图已变化，未执行操作"));
+        assert!(capture_projection_changed("目录导航或排序已变化，未执行操作"));
         assert!(!capture_projection_changed("captured search selection changed; no mutation"));
+        assert!(!capture_projection_changed("captured source selection changed; no partial operation"));
         assert!(!capture_projection_changed("Access denied"));
     }
 

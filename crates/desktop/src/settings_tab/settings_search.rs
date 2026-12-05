@@ -58,10 +58,13 @@ pub(super) const REDUCE_MOTION: &str = "settings-reduce-motion";
 pub(super) const APPLICATION_SCALE: &str = "settings-application-scale";
 pub(super) const ALPHABET: &str = "settings-alphabet";
 pub(super) const RECURSIVE_DEPTH: &str = "settings-recursive-depth";
+pub(crate) const NATIVE_CONTEXT_MENU: &str = "settings-native-context-menu";
+pub(crate) const NATIVE_CONTEXT_MENU_LABEL: &str = "使用 Windows 原版右键菜单";
+pub(crate) const NATIVE_CONTEXT_MENU_CONTROL: u64 = 75104;
 
 const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("恢复上次会话", "恢复 启动 标签页 会话 startup restore tabs session", Category::General, STARTUP_OPENING_REVEAL, Some(53401)),
-    ("软件更新", "版本 更新日志 自动更新 自动检查 GitHub updates release notes", Category::General, "settings-software-update", Some(897641)),
+    ("软件更新", "版本 更新日志 自动更新 自动检查 代理 镜像 GitHub proxy mirror updates release notes", Category::General, "settings-software-update", Some(897641)),
     ("主题与皮肤", "浅色 深色 森林 theme dark light skin", Category::Appearance, "settings-appearance", None),
     ("字体与字号", "字体 字号 文字 名称 详情 font size", Category::Appearance, "settings-font", None),
     ("减少动态效果", "动效 动画 减少动态 motion animation reduce", Category::Appearance, REDUCE_MOTION, Some(52363)),
@@ -85,6 +88,33 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("workspace.tabs.wheel_switch", "滚轮 捲動 切换 标签页 タブ ホイール scroll mouse wheel switch tabs", Category::General, "settings-tab-wheel", Some(53418)),
     ("opening.blank_parent", "空白 双击 上一级 上層 上の階層 余白 double click blank parent folder", Category::Files, "settings-blank-parent", Some(53438)),
     ("搜索结果排序", "类型 优先级 扩展名 副檔名 拡張子 sort type priority extension", Category::SearchIndex, SEARCH_RESULT_ORDER, Some(87628)),
+    (NATIVE_CONTEXT_MENU_LABEL, "菜单 原版 原生 系统菜单 默认右键菜单 Windows 资源管理器 右鍵選單 右クリック コンテキスト メニュー native classic default context menu", Category::Toolbar, NATIVE_CONTEXT_MENU, Some(NATIVE_CONTEXT_MENU_CONTROL)),
+    (crate::quick_hotkey::LAUNCHER_LABEL, "关闭启动器 禁用启动器 独立搜索 托盘 全局快捷键 Alt Space search launcher disable launch", Category::General, crate::quick_hotkey::LAUNCHER_SETTING, Some(crate::quick_hotkey::LAUNCHER_CONTROL)),
+    ("窗口与标签页", "打开文件夹的位置 当前标签页 后台标签 新标签 新窗口 关闭标签页后 最近关闭记录 标签页长度 窗口 缩略 window open folder tab length recently closed", Category::General, "settings-window", None),
+    ("托盘与后台", "托盘与后台 关闭窗口后继续后台运行 合成运行 合并运行 关闭到托盘 关闭时隐藏到托盘 关闭文件夹窗口后保留搜索启动器 保留搜索窗口 后台搜索 点击托盘图标时 恢复窗口 打开主程序 打开启动器 tray background close restore keep search available after closing the file manager open search launcher", Category::General, "settings-tray", Some(53405)),
+    ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
+    ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU system start at sign-in explorer default file manager hardware rendering", Category::General, "settings-system-toggles", None),
+    ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
+    ("快速设置", "开始设置 首次设置 首次启动 第一次使用 新手引导 quick setup getting started onboarding welcome", Category::General, "settings-language", Some(53514)),
+    ("界面", "文件图标 系统图标 统一图标 布局 密度 去除动画 行高 导航 sidebar interface file icons density", Category::Appearance, "settings-interface", None),
+    ("皮肤", "颜色 色彩 强调色 自定义主题 皮肤库 兼容主题 skin palette accent customize", Category::Appearance, "settings-appearance", None),
+    ("打开与重命名", "文件打开方式 文件夹打开方式 双击 单击 再次单击名称重命名 保留文件扩展名 名称主体 open rename single double click preserve extension", Category::Files, "settings-opening", None),
+    ("文件操作", "同名项目处理 文件冲突 每次询问 跳过 保留两者 自动替换 显示操作进度 删除 回收站 确认 操作完成提示 file operations conflicts copy move delete overwrite progress", Category::Files, "settings-file-operations", None),
+    ("新建类型", "新建 文件类型 文件模板 扩展名 默认文件名 new file types templates", Category::Files, "settings-new-types", None),
+    ("备份与安全", "替换副本 本地替换副本 自动备份配置 配置备份 导入 导出 恢复 backup safety configuration restore import export", Category::Files, "settings-config-backup", None),
+    ("默认视图", "默认布局 详细信息 列表 图标 平铺 默认排序 显示隐藏文件 文件夹视图记忆 排序 列宽 视图模式 default view layout remember folder view", Category::ViewPreview, "settings-default-view", None),
+    ("文件列表", "文件名 显示列 修改日期 创建日期 大小 类型 状态 自动名称列宽 行高 列宽 扩展名 file list rows columns name width", Category::ViewPreview, "settings-view-options", None),
+    ("显示列", "文件列 大小 名称 类型 标签 修改日期 创建日期 隐藏列 自动名称列宽 visible columns modified created auto width", Category::ViewPreview, "settings-column-visibility", None),
+    ("其他显示方式", "交替行 斑马线 隔行 树形引导线 字母导航 alternating stripes tree guides", Category::ViewPreview, "settings-other-view", None),
+    ("缩略图", "封面 缩略图大小 图标网格 裁剪 适应 图片 视频 folder cover thumbnails crop fit", Category::ViewPreview, "settings-thumbnails", None),
+    ("递归视图", "子文件夹 递归层数 展开 子目录 文件树 recursive tree subfolders", Category::ViewPreview, "settings-recursive", None),
+    ("preview.media.autoplay", "媒体 音频 视频 空格预览 自动播放 quick preview media autoplay", Category::ViewPreview, "settings-quick-preview", Some(53989)),
+    ("搜索快捷键", "搜索窗口 启动器 全局快捷键 热键 Alt Space launcher search hotkey", Category::SearchIndex, "settings-search-launcher", None),
+    ("关闭启动器时清空搜索框", "清除输入 保留搜索文字 关闭启动器 clear search text keep query on close", Category::SearchIndex, "settings-search-launcher", Some(53649)),
+    ("搜索行为", "搜索建议 搜索历史 包含可执行文件 高级查询 区分大小写 匹配完整路径 正则表达式 增强语法 search suggestions history executables case sensitive paths regex", Category::SearchIndex, "settings-query", None),
+    ("磁盘索引", "索引位置 索引范围 索引目录 索引文件夹 NTFS 内容索引 排除目录 重建 索引刷新 disk index locations indexing folders exclusions", Category::SearchIndex, "settings-index-locations", None),
+    ("构建状态与位置管理", "索引状态 索引进度 故障恢复 重启索引服务 rebuild index status index service recovery", Category::SearchIndex, "settings-index-status", None),
+    ("右键菜单", "菜单编辑 Windows扩展 更多操作 第三方 集成 显示完整 Windows 菜单 context menu edit context commands extensions", Category::Toolbar, "toolbar-context-menu", None),
 ];
 
 fn results(query: &str) -> Vec<Item> {
@@ -93,11 +123,12 @@ fn results(query: &str) -> Vec<Item> {
         id: 61100 + category.index() as u64,
         title: category.title().into(),
         words: match category {
-            Category::Bookmarks => "bookmarks favorites 收藏夹 收藏 書籤",
-            Category::Tags => "管理标签 分类 标签颜色 tags labels",
-            Category::History => "操作记录 history",
-            Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4",
+            Category::Bookmarks => "bookmarks favorites 收藏夹 收藏 書籤 书签栏 管理书签 固定文件夹 新建书签文件夹 快速访问",
+            Category::Tags => "管理标签 分类 标签颜色 标签分组 新建标签 标签图标 tags labels",
+            Category::History => "操作记录 记录打开历史 访问记录 最近使用 历史记录搜索范围 删除记录 history",
+            Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4 按键冲突 重置快捷键",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
+            Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs",
             _ => "",
         },
         destination: Destination { category, card: None, control: None },
@@ -108,13 +139,13 @@ fn results(query: &str) -> Vec<Item> {
         destination: Destination { category: Category::FilterSort, card: None, control: None },
     }));
     let settings = SETTINGS.iter().copied().enumerate().map(|(i, (title, words, category, card, control))| Item {
-        id: 61120 + i as u64,
+        id: 61200 + i as u64,
         title: tr(title).into(),
         words,
         destination: Destination { category, card: Some(card), control },
     });
     let home = fm_settings::workspace_policy::home::Component::ALL.into_iter().enumerate().map(|(i, component)| Item {
-        id: 61140 + i as u64,
+        id: 61170 + i as u64,
         title: format!("{} / {}", tr("主页"), tr(component.label())),
         words: match component {
             fm_settings::workspace_policy::home::Component::Bookmarks =>
@@ -437,6 +468,32 @@ mod tests {
             assert_eq!(results(query)[0].destination, Destination {
                 category: Category::General, card: Some("settings-advanced-tabs"), control: Some(53414),
             });
+        }
+    }
+
+    #[test]
+    fn native_windows_menu_is_found_by_name_and_aliases() {
+        for query in ["菜单", "原版", "系统菜单", "默认右键菜单", "windows", "native context menu"] {
+            assert_eq!(results(query)[0].destination, Destination {
+                category: Category::Toolbar,
+                card: Some(NATIVE_CONTEXT_MENU),
+                control: Some(NATIVE_CONTEXT_MENU_CONTROL),
+            }, "{query}");
+        }
+    }
+
+    #[test]
+    fn top_level_search_covers_settings_outside_general_and_appearance() {
+        for (query, category) in [
+            ("同名项目处理", Category::Files),
+            ("文件夹视图记忆", Category::ViewPreview),
+            ("记录打开历史", Category::History),
+            ("重置快捷键", Category::Shortcuts),
+            ("正则表达式", Category::SearchIndex),
+            ("更多操作", Category::Toolbar),
+            ("崩溃", Category::Diagnostics),
+        ] {
+            assert!(results(query).iter().any(|item| item.destination.category == category), "{query}");
         }
     }
 }

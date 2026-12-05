@@ -458,6 +458,7 @@ fn apply(
         }
         _ => false,
     };
+    let replace_view_capture = verified_open || matches!(&action, Action::Select(_));
     let current = browser.saved_folder_tab(browser.active);
     let mut tabs = sharing.borrow_mut();
     let slot = &mut tabs.slots[target.slot];
@@ -577,9 +578,9 @@ fn apply(
     };
     drop(tabs);
     if let Some(saved) = destination {
-        // A verified open can replace a routine viewport snapshot. Other
-        // in-flight work still blocks it.
-        let ready = if verified_open {
+        // Selecting a saved folder can supersede pending viewport readback.
+        // The slot already retains the last completed snapshot for that folder.
+        let ready = if replace_view_capture {
             super::super::transfer::locally_ready_to_close(browser)
         } else {
             super::super::transfer::locally_idle(browser)

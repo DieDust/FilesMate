@@ -34,6 +34,7 @@ pub(super) struct Available {
     pub asset_url: String,
     pub bytes: u64,
     pub sha: String,
+    pub mirror: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +53,8 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn installer(name: &str, polish: u32) -> bool {
+pub(super) fn installer(name: &str, version: Version) -> bool {
+    let polish = version.2;
     if name == format!("FilesMate-Polish{polish}-Setup-x64.exe")
         || name == format!("FilesMate-Rust-Polish{polish}-Upgrade-x64.exe")
     {
@@ -108,11 +110,11 @@ pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &
     let releases: Vec<Release> = serde_json::from_slice(bytes).map_err(|_| "GitHub 发布信息格式有误")?;
     let selected = releases.into_iter().filter(|r| !r.draft).filter_map(|r| {
         let version = version(&r.tag_name)?;
-        (version > current && r.assets.iter().any(|a| installer(&a.name, version.2)))
+        (version > current && r.assets.iter().any(|a| installer(&a.name, version)))
             .then_some((version, r))
     }).max_by_key(|(version, _)| *version);
     let Some((version, release)) = selected else { return Ok(None); };
-    let mut assets = release.assets.into_iter().filter(|a| installer(&a.name, version.2));
+    let mut assets = release.assets.into_iter().filter(|a| installer(&a.name, version));
     let asset = assets.next().ok_or("发布缺少 Windows x64 安装包")?;
     if assets.next().is_some() || asset.state != "uploaded" || !(1024..=MAX_PACKAGE).contains(&asset.size) {
         return Err("GitHub 上的安装包尚未就绪");
@@ -123,9 +125,13 @@ pub(super) fn select(bytes: &[u8], current: &str) -> Result<Option<Available>, &
     Ok(Some(Available {
         version: release.tag_name.trim_start_matches('v').to_owned(),
         notes: update_notes(release.body.as_deref().unwrap_or("")),
-        asset_url: format!("https://github.com/{REPOSITORY}/releases/download/{}/{}", release.tag_name, asset.name),
-        bytes: asset.size, sha,
+        asset_url: asset_url(&release.tag_name, &asset.name),
+        bytes: asset.size, sha, mirror: None,
     }))
+}
+
+pub(super) fn asset_url(tag: &str, name: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}")
 }
 
 #[cfg(test)]
@@ -177,7 +183,8 @@ mod tests {
         let notes = "# FilesMate\n\n## 简体中文\n- **索引。** 显示数量。\n\n## English\n- Index progress.\n\n## Assets\n| Package |";
         assert_eq!(display_notes(notes, Language::ZhCn), "索引。 显示数量。");
         assert_eq!(display_notes(notes, Language::Ja), "Index progress.");
-        assert!(installer("FilesMate-Rust-Polish195-Upgrade-x64.exe", 195));
-        assert!(!installer("FilesMate-Rust-Polish194-Upgrade-x64.exe", 195));
+        let version = version("v0.1.0-test-beta.20261205.polish195").unwrap();
+        assert!(installer("FilesMate-Rust-Polish195-Upgrade-x64.exe", version));
+        assert!(!installer("FilesMate-Rust-Polish194-Upgrade-x64.exe", version));
     }
 }

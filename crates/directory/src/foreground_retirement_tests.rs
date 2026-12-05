@@ -45,6 +45,37 @@ fn fg_retire_depth_limit_does_not_occupy_the_job_slot() {
     assert!(c.entry(RowId(parent)).is_ok());
     fk(&c);
 }
+#[test]
+fn fg_retire_oversized_roots_queue_across_rapid_switches() {
+    let (c, first, second) = setup(0);
+    let children = c.navigation_roots.borrow().measure_nodes() - 1;
+    for root in [first, second] {
+        c.db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
+             INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state)
+             SELECT ?1,CAST(n AS BLOB),CAST(n AS BLOB),'file','','',1,n+1000,0,0,0,0,'\"Complete\"'
+             FROM numbers",
+            params![root.0, children as i64],
+        ).unwrap();
+        c.set_state(root, LoadState::Complete).unwrap();
+    }
+
+    c.close_panel(1).unwrap();
+    c.close_panel(2).unwrap();
+    let retired = c.db.query_row("SELECT count(*) FROM navigation_retiring", [], |r| r.get::<_, usize>(0)).unwrap();
+    assert_eq!(retired, 2);
+    for root in [first, second] {
+        let count = c.db.query_row("SELECT count(*) FROM node WHERE parent=?", [root.0], |r| r.get::<_, usize>(0)).unwrap();
+        assert_eq!(count, children);
+    }
+
+    let reopened = c.open_panel_entry(3, &c.entry(first).unwrap()).unwrap();
+    assert_ne!(first, reopened);
+    c.pump_foreground_retirement().unwrap();
+    assert_eq!(c.root(3).unwrap(), reopened);
+    assert!(c.entry(second).is_ok());
+    fk(&c);
+}
 #[test]fn fg_retire_disabled_preserves_synchronous_close(){
  let(c,root,_)=setup(300);c.foreground_retirement.borrow_mut().enabled=false;c.close_panel(1).unwrap();assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_err());fk(&c);
 }

@@ -461,7 +461,6 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if crate::app_lifecycle::window_in_tray(self.native_handle, cx) { return; }
         self.flush_view_thumbnail_atlas(window, cx);
         let tab = &self.tabs[self.active];
         let g = tab.geometry;

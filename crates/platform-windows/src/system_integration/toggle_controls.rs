@@ -50,7 +50,7 @@ pub fn startup_registered(state: Option<&Result<State,String>>) -> bool {
 pub struct Presentation {pub label: &'static str,pub detail:String,pub checked:bool}
 pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr:fn(&'static str)->&'static str)->Presentation {
  let label=tr(match kind {Toggle::Startup=>"开机启动登记",Toggle::DefaultFolders=>"默认资源管理器"});
- let checked=if kind==Toggle::Startup {startup_registered(state)}else{matches!(state,Some(Ok(State::On)))};
+ let checked=if kind==Toggle::Startup {startup_registered(state)}else{matches!(state,Some(Ok(State::On|State::MovedPortable)))};
  let key=if busy {"更新中…"}else{match (kind,state) {
   (_,None)=>"",
   (Toggle::Startup,Some(Err(error))) if error == super::INSTALLED_COPY_REQUIRED => "仅安装版可用",
@@ -66,6 +66,7 @@ pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr
   (_,Some(Ok(State::Disabled)))=>"Windows 已禁用",
   (_,Some(Ok(State::Conflict)))=>"登记已变化",
   (_,Some(Ok(State::Recovery)))=>"待恢复",
+  (Toggle::DefaultFolders,Some(Ok(State::MovedPortable)))=>"原便携目录已不可用。关闭此开关可恢复原设置。重新开启会登记当前位置。",
   _=>"",
  }};
  Presentation{label,detail:if key.is_empty(){String::new()}else{tr(key).to_owned()},checked}

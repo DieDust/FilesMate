@@ -115,10 +115,9 @@ impl Browser {
             } else {
                 None
             };
-            self.send_directory_command(DirectoryCommand::Capture {
-                ticket: view.ticket, revision: view.revision, request: claim.request,
-                one: selected.map(|click| click.row), reply: self.directories.reply.clone(),
-            }, cx)?;
+            self.send_directory_command(
+                self.directory_capture_command(view, claim.request, selected.map(|click| click.row)), cx,
+            )?;
             Ok(selected.map(|click| click.entry.file.clone()))
         })();
         match sent {

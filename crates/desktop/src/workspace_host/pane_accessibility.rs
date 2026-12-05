@@ -145,12 +145,14 @@ pub(crate) fn route(
         return false;
     }
     let a = &tab.panes.accessibility;
-    if item.epoch != a.epoch {
-        return true;
-    }
     if let Some((peer, epoch, local)) = a.routes.get(&item.request.target_node).cloned() {
         // A primary modal must not route actions into an obscured peer pane.
         if s.operation_decision_open(cx) { return true; }
+        if item.epoch != a.epoch && !peer.upgrade().is_some_and(|peer| {
+            peer.read(cx).accepts_file_menu_click(local, item.request.action)
+        }) {
+            return true;
+        }
         let mut request = Request {
             epoch,
             request: item.request.clone(),
@@ -162,6 +164,9 @@ pub(crate) fn route(
         });
         true
     } else {
+        if item.epoch != a.epoch && !s.accepts_file_menu_click(item.request.target_node, item.request.action) {
+            return true;
+        }
         item.epoch = a.parent_epoch;
         false
     }

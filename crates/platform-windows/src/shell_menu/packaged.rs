@@ -13,7 +13,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -34,6 +34,9 @@ const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 3;
 const MAX_CHILDREN: usize = 24;
 const MAX_MATCHES: usize = 64;
+const CATALOG_LIFETIME: Duration = Duration::from_secs(8);
+const MAX_CATALOG_BYTES: usize = 256 * 1024;
+static CATALOG: Mutex<Option<RegistrationCatalog>> = Mutex::new(None);
 
 #[derive(Debug, PartialEq, Eq)]
 enum SelectionKind {
@@ -59,16 +62,15 @@ fn kind(path: &Path, is_directory: bool) -> SelectionKind {
 }
 
 fn applies(declaration: &str, selected: &SelectionKind) -> bool {
-    let declaration = declaration.to_ascii_lowercase();
     match selected {
         SelectionKind::Background => declaration == "directory\\background",
         SelectionKind::Drive => declaration == "drive",
         SelectionKind::Directory => matches!(
-            declaration.as_str(),
+            declaration,
             "directory" | "folder" | "allfilesystemobjects"
         ),
         SelectionKind::File(extension) => {
-            matches!(declaration.as_str(), "*" | "allfilesystemobjects")
+            matches!(declaration, "*" | "allfilesystemobjects")
                 || declaration
                     .strip_prefix('.')
                     .is_some_and(|registered| registered == extension)
@@ -76,11 +78,33 @@ fn applies(declaration: &str, selected: &SelectionKind) -> bool {
     }
 }
 
-fn registrations(xml: &str, selection: &[SelectionKind]) -> Vec<GUID> {
+struct RegisteredClass {
+    clsid: GUID,
+    declarations: BTreeSet<String>,
+}
+
+impl RegisteredClass {
+    fn applies_to(&self, selection: &[SelectionKind]) -> bool {
+        selection.iter().all(|kind| self.declarations.iter().any(|entry| applies(entry, kind)))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>() + self.declarations.iter().map(|entry|
+            entry.len() + std::mem::size_of::<String>()).sum::<usize>()
+    }
+}
+
+struct RegistrationCatalog {
+    created: Instant,
+    // Keep declarations per package. Applicability and titles are always evaluated live.
+    classes: Arc<[RegisteredClass]>,
+}
+
+fn manifest_classes(xml: &str) -> Vec<RegisteredClass> {
     let Ok(document) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
-    let mut registered = BTreeMap::<u128, (GUID, BTreeSet<usize>)>::new();
+    let mut registered = BTreeMap::<u128, RegisteredClass>::new();
     for extension in document.descendants().filter(|node| {
         node.has_tag_name("Extension")
             && node.attribute("Category") == Some("windows.fileExplorerContextMenus")
@@ -105,22 +129,13 @@ fn registrations(xml: &str, selection: &[SelectionKind]) -> Vec<GUID> {
                 else {
                     continue;
                 };
-                let (_, covered) = registered
-                    .entry(clsid.to_u128())
-                    .or_insert_with(|| (clsid, BTreeSet::new()));
-                covered.extend(
-                    selection
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, kind)| applies(declaration, kind).then_some(i)),
-                );
+                registered.entry(clsid.to_u128())
+                    .or_insert_with(|| RegisteredClass { clsid, declarations: BTreeSet::new() })
+                    .declarations.insert(declaration.to_ascii_lowercase());
             }
         }
     }
-    registered
-        .into_values()
-        .filter_map(|(clsid, covered)| (covered.len() == selection.len()).then_some(clsid))
-        .collect()
+    registered.into_values().collect()
 }
 
 fn visit_installed(
@@ -129,20 +144,36 @@ fn visit_installed(
     closed: &AtomicBool,
     mut found: impl FnMut(GUID),
 ) {
+    let mut registered = BTreeSet::new();
+    let mut consider = |entry: &RegisteredClass| {
+        if entry.applies_to(selection) && registered.insert(entry.clsid.to_u128()) {
+            found(entry.clsid);
+        }
+        registered.len() < MAX_MATCHES
+    };
+    let in_budget = || !closed.load(Ordering::Acquire) && Instant::now() < deadline;
+    let cached = CATALOG.lock().ok().and_then(|catalog| {
+        catalog.as_ref().filter(|entry| entry.created.elapsed() < CATALOG_LIFETIME)
+            .map(|entry| entry.classes.clone())
+    });
+    if let Some(classes) = cached {
+        for entry in classes.iter() {
+            if !in_budget() || !consider(entry) { break; }
+        }
+        return;
+    }
+
     let Ok(manager) = PackageManager::new() else {
         return;
     };
     let Ok(packages) = manager.FindPackagesByUserSecurityId(&HSTRING::new()) else {
         return;
     };
-    let mut registered = BTreeSet::new();
+    let mut classes = Vec::new();
+    let mut retained_bytes = 0;
+    let mut cacheable = true;
     for package in packages {
-        if closed.load(Ordering::Acquire)
-            || Instant::now() >= deadline
-            || registered.len() >= MAX_MATCHES
-        {
-            break;
-        }
+        if !in_budget() { return; }
         let Ok(path) = package.InstalledPath() else {
             continue;
         };
@@ -158,21 +189,29 @@ fn visit_installed(
             && xml.len() <= MAX_MANIFEST_BYTES
             && xml.contains("windows.fileExplorerContextMenus")
         {
-            for clsid in registrations(&xml, selection) {
-                if registered.insert(clsid.to_u128()) {
-                    found(clsid);
-                    if registered.len() == MAX_MATCHES {
-                        return;
+            for entry in manifest_classes(&xml) {
+                if !in_budget() || !consider(&entry) { return; }
+                if cacheable {
+                    retained_bytes += entry.size();
+                    if retained_bytes > MAX_CATALOG_BYTES {
+                        classes.clear();
+                        cacheable = false;
+                    } else {
+                        classes.push(entry);
                     }
                 }
             }
         }
+    }
+    if cacheable && in_budget() && let Ok(mut catalog) = CATALOG.lock() {
+        *catalog = Some(RegistrationCatalog { created: Instant::now(), classes: classes.into() });
     }
 }
 
 pub(super) struct Probe {
     received: mpsc::Receiver<(GUID, Entry)>,
     deadline: Instant,
+    entries: Vec<(GUID, Entry)>,
 }
 
 impl Probe {
@@ -217,25 +256,34 @@ impl Probe {
                 });
             })
             .ok()?;
-        Some(Self { received, deadline })
+        Some(Self { received, deadline, entries: Vec::new() })
     }
 
-    pub(super) fn populate(self, menu: HMENU, allocated: &mut u32) -> Commands {
-        let mut entries = Vec::new();
+    pub(super) fn ready(&mut self) -> bool {
+        loop {
+            match self.received.try_recv() {
+                Ok(entry) => self.entries.push(entry),
+                Err(mpsc::TryRecvError::Disconnected) => return true,
+                Err(mpsc::TryRecvError::Empty) => return Instant::now() >= self.deadline,
+            }
+        }
+    }
+
+    pub(super) fn populate(mut self, menu: HMENU, allocated: &mut u32) -> Commands {
         while let Ok(entry) = self
             .received
             .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
         {
-            entries.push(entry);
+            self.entries.push(entry);
         }
-        entries.sort_by(|(a, lhs), (b, rhs)| {
+        self.entries.sort_by(|(a, lhs), (b, rhs)| {
             lhs.signature
                 .title
                 .cmp(&rhs.signature.title)
                 .then_with(|| a.to_u128().cmp(&b.to_u128()))
         });
         let mut commands = Commands::default();
-        for (clsid, entry) in entries {
+        for (clsid, entry) in self.entries {
             commands.insert(menu, clsid, &entry, &mut Vec::new(), allocated);
         }
         commands
@@ -498,17 +546,16 @@ mod tests {
         let manifest = r#"<Package xmlns:d="urn:desktop"><d:Extension Category="windows.fileExplorerContextMenus">
             <d:FileExplorerContextMenus>
             <d:ItemType Type=".png"><d:Verb Clsid="f1000000-0000-0000-0000-000000000000"/></d:ItemType>
-            <d:ItemType Type=".webp"><d:Verb Clsid="f1000000-0000-0000-0000-000000000000"/></d:ItemType>
+            <d:ItemType Type=".WEBP"><d:Verb Clsid="f1000000-0000-0000-0000-000000000000"/></d:ItemType>
             <d:ItemType Type="Directory\Background"><d:Verb Clsid="f2000000-0000-0000-0000-000000000000"/></d:ItemType>
             </d:FileExplorerContextMenus></d:Extension></Package>"#;
         let files =
             |a: &str, b: &str| [SelectionKind::File(a.into()), SelectionKind::File(b.into())];
-        assert_eq!(registrations(manifest, &files("png", "webp")).len(), 1);
-        assert!(registrations(manifest, &files("png", "zip")).is_empty());
-        assert!(registrations(manifest, &[SelectionKind::Directory]).is_empty());
-        assert_eq!(
-            registrations(manifest, &[SelectionKind::Background]).len(),
-            1
-        );
+        let catalog = manifest_classes(manifest);
+        let matches = |selection: &[SelectionKind]| catalog.iter().filter(|entry| entry.applies_to(selection)).count();
+        assert_eq!(matches(&files("png", "webp")), 1);
+        assert_eq!(matches(&files("png", "zip")), 0);
+        assert_eq!(matches(&[SelectionKind::Directory]), 0);
+        assert_eq!(matches(&[SelectionKind::Background]), 1);
     }
 }

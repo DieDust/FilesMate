@@ -1,5 +1,6 @@
-//! Opt-in foreground retirement. One quarantined root; actor-owned, no worker thread.
+//! Bounded retirement of unowned roots after foreground directory publication.
 use super::*;
+use std::collections::VecDeque;
 const MAX_STEPS:usize=128;
 const MAX_DEPTH:usize=64;
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -56,19 +57,49 @@ pub(super) const SCHEMA:&str="CREATE TABLE IF NOT EXISTS navigation_retiring(roo
 pub(super) const DEBT_BYTES:usize=64*1024*1024;
 pub(super) const DEBT_NODES:usize=49152;
 const USED_DB_BYTES:i64=384*1024*1024;
-pub(super) struct State {pub(super) enabled:bool,job:Option<RetireJob>,halted:bool,debt:usize}
-impl Default for State {fn default()->Self{Self{enabled:configured_enabled(std::env::var_os("FM_EXPERIMENT_FOREGROUND_RETIRE").as_deref(),crate::FOREGROUND_RETIRE_PRODUCT_DEFAULT.load(std::sync::atomic::Ordering::Acquire)),job:None,halted:false,debt:0}}}
+const MAX_QUEUED_ROOTS: usize = 16;
+pub(super) struct State {
+    pub(super) enabled: bool,
+    jobs: VecDeque<RetireJob>,
+    halted: bool,
+}
+impl Default for State {
+    fn default() -> Self {
+        let product_default = crate::FOREGROUND_RETIRE_PRODUCT_DEFAULT.load(std::sync::atomic::Ordering::Acquire);
+        Self {
+            enabled: configured_enabled(std::env::var_os("FM_EXPERIMENT_FOREGROUND_RETIRE").as_deref(), product_default),
+            jobs: VecDeque::new(),
+            halted: false,
+        }
+    }
+}
 impl Catalog {
+ pub(crate) fn enable_browse_retirement(&mut self) {
+  self.foreground_retirement.get_mut().enabled =
+      configured_enabled(std::env::var_os("FM_EXPERIMENT_FOREGROUND_RETIRE").as_deref(), true);
+ }
  pub(super) fn try_defer_retirement(&self,root:RowId,nodes:usize,bytes:usize,evicted:&[i64])->Result<bool>{
+  self.queue_retirement(root, Some((nodes, bytes)), evicted)
+ }
+ pub(super) fn try_defer_oversized_retirement(&self, root: RowId) -> Result<bool> {
+  self.queue_retirement(root, None, &[])
+ }
+ fn queue_retirement(&self, root: RowId, charge: Option<(usize, usize)>, evicted: &[i64]) -> Result<bool> {
   let mut state=self.foreground_retirement.borrow_mut();
-  if !state.enabled{return Ok(false);}
-  let rejected=|reason:&str|{if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_rejected",Path::new(""),serde_json::json!({"root":root.0,"reason":reason,"nodes":nodes,"bytes":bytes,"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES}));}false};
-  if state.job.is_some(){return Ok(rejected("queue_full"));}
-  if nodes>DEBT_NODES||bytes==0||bytes>DEBT_BYTES{return Ok(rejected("debt_limit"));}
+  if !state.enabled || state.halted {return Ok(false);}
+  let rejected=|reason:&str|{if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_rejected",Path::new(""),serde_json::json!({"root":root.0,"reason":reason,"nodes":charge.map(|x|x.0),"bytes":charge.map(|x|x.1),"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES}));}false};
+  // Keep the existing one-job budget for ordinary cache eviction. Oversized
+  // trees stay in the disposable database, bounded by its existing page limit.
+  if state.jobs.len() >= MAX_QUEUED_ROOTS || (charge.is_some() && !state.jobs.is_empty()) {
+      return Ok(rejected("queue_full"));
+  }
+  if charge.is_some_and(|(nodes, bytes)| nodes > DEBT_NODES || bytes == 0 || bytes > DEBT_BYTES) {
+      return Ok(rejected("debt_limit"));
+  }
   let used=self.db.query_row("SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size",[],|r|r.get::<_,i64>(0)).map_err(err)?;
   if used>USED_DB_BYTES{return Ok(rejected("database_headroom"));}
   // Check directory depth before admitting a job so a deep branch cannot
-  // reserve the only retirement slot without being able to drain it.
+  // reserve a retirement slot without being able to drain it.
   let too_deep:bool=self.db.query_row("WITH RECURSIVE parents(id,depth) AS (
       VALUES(?1,0) UNION ALL
       SELECT n.id,p.depth+1 FROM parents p JOIN node n ON n.parent=p.id
@@ -81,17 +112,25 @@ impl Catalog {
   tx.execute("INSERT INTO navigation_retiring(root) VALUES(?)",[root.0]).map_err(err)?;
   for &other in evicted.iter().filter(|&&id|id!=root.0) {Self::evict_inactive(&tx,other)?;}
   tx.commit().map_err(err)?;
-  state.job=Some(job);state.debt=bytes;state.halted=false;
-  if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_admitted",Path::new(""),serde_json::json!({"root":root.0,"nodes":nodes,"debt_bytes":bytes,"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES,"used_database_bytes":used,"used_database_admission_cap":USED_DB_BYTES}));}
+  state.jobs.push_back(job);
+  if fm_contracts::directory_timing::enabled() {
+      if let Some((nodes, bytes)) = charge {
+          fm_contracts::directory_timing::emit("retirement_admitted", Path::new(""),
+              serde_json::json!({"root":root.0,"nodes":nodes,"debt_bytes":bytes,"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES,"used_database_bytes":used,"used_database_admission_cap":USED_DB_BYTES}));
+      } else {
+          fm_contracts::directory_timing::emit("retirement_oversized_queued", Path::new(""),
+              serde_json::json!({"root":root.0,"queued_roots":state.jobs.len(),"used_database_bytes":used}));
+      }
+  }
   Ok(true)
  }
- pub(crate) fn foreground_retirement_pending(&self)->bool {let s=self.foreground_retirement.borrow();s.job.is_some()&&!s.halted}
+ pub(crate) fn foreground_retirement_pending(&self)->bool {let s=self.foreground_retirement.borrow();!s.jobs.is_empty()&&!s.halted}
  pub(crate) fn pump_foreground_retirement(&self)->Result<()> {
   let mut state=self.foreground_retirement.borrow_mut();if state.halted{return Ok(());}
-  let Some(job)=state.job.as_mut()else{return Ok(());};let root=job.root;let start=std::time::Instant::now();
+  let Some(job)=state.jobs.front_mut()else{return Ok(());};let root=job.root;let start=std::time::Instant::now();
   match job.batch(self,MAX_STEPS,false){
    Ok(batch)=>{if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_batch",Path::new(""),serde_json::json!({"root":root,"steps":batch.steps,"deleted":batch.deleted,"complete":batch.complete,"duration_ms":start.elapsed().as_secs_f64()*1000.}));}
-    if batch.complete{state.job=None;state.debt=0;}Ok(())},
+    if batch.complete{state.jobs.pop_front();}Ok(())},
    Err(error)=>{state.halted=true;if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_halted",Path::new(""),serde_json::json!({"root":root,"error":error}));}Err(error)}
   }
  }
@@ -111,10 +150,10 @@ impl Catalog {
   let(c,root,_)=super::super::foreground_retirement_tests::setup(300);c.close_panel(1).unwrap();
   c.db.execute_batch("CREATE TABLE fg_commit_probe(parent INTEGER REFERENCES node(id) DEFERRABLE INITIALLY DEFERRED);CREATE TRIGGER fg_commit_fail AFTER DELETE ON node BEGIN INSERT INTO fg_commit_probe VALUES(-987654); END;").unwrap();
   let before=c.db.query_row("SELECT count(*) FROM node",[],|r|r.get::<_,i64>(0)).unwrap();
-  let (job_before,debt_before)={let s=c.foreground_retirement.borrow();assert!(!s.halted);(s.job.clone().unwrap(),s.debt)};
+  let jobs_before={let s=c.foreground_retirement.borrow();assert!(!s.halted);s.jobs.clone()};
   let error=c.pump_foreground_retirement().unwrap_err();
   assert!(error.contains("FOREIGN KEY constraint failed"),"expected deferred FK commit failure, got: {error}");
-  {let s=c.foreground_retirement.borrow();assert!(s.halted);assert_eq!(s.job.as_ref(),Some(&job_before));assert_eq!(s.debt,debt_before);}
+  {let s=c.foreground_retirement.borrow();assert!(s.halted);assert_eq!(s.jobs,jobs_before);}
   assert_eq!(c.db.query_row("SELECT count(*) FROM node",[],|r|r.get::<_,i64>(0)).unwrap(),before);
   assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring WHERE root=?",[root.0],|r|r.get::<_,i64>(0)).unwrap(),1);
   assert_eq!(c.db.query_row("SELECT count(*) FROM fg_commit_probe",[],|r|r.get::<_,i64>(0)).unwrap(),0);

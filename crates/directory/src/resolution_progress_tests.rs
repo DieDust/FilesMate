@@ -106,6 +106,66 @@ fn p0_capture_remains_strict_during_scan_progress() {
     pump(&mut c,&mut panels,&mut reads);
     assert!(matches!(rx.try_recv().unwrap(),DirectoryUpdate::Captured{result:Err(_),..}));
 }
+
+#[test]
+fn confirmed_selection_survives_scan_progress_through_capture_completion() {
+    let sample = Sample::new();
+    let (mut catalog, mut panels, mut reads, row, entry) = fixture(&sample);
+    catalog.select(1, SelectionCommand::One { row, toggle: false }).unwrap();
+    let panel = panels.get_mut(&1).unwrap();
+    panel.selection_revision = 7;
+    let scope = CaptureScope::Selection { root: panel.root, selection_revision: 7 };
+    let (reply, result) = mpsc::sync_channel(1);
+    capture(&mut reads, panel, catalog.capture_entries(1, None).unwrap(), scope, 77, reply);
+
+    // The actor can publish other files both before starting the native read
+    // and while that read is in flight.
+    panel.scan_epoch += 1;
+    panel.revision += 1;
+    let task = reads.resolution.queued.pop_front().unwrap();
+    assert!(task.matches(panel));
+    panel.scan_epoch += 1;
+    panel.revision += 1;
+    reads.resolution.complete.push_back(Completion {
+        task, outcome: Outcome::Resolved(Ok(vec![Ok(entry.clone())])),
+    });
+
+    pump(&mut catalog, &mut panels, &mut reads);
+    assert!(matches!(result.try_recv().unwrap(),
+        DirectoryUpdate::Captured { request: 77, result: Ok(files), .. } if files == vec![entry.file]));
+}
+
+#[test]
+fn selected_capture_rejects_replaced_file_versions_and_new_members() {
+    for replace_member in [false, true] {
+        let sample = Sample::new();
+        fs::write(sample.base.join("root/b.txt"), b"unrelated").unwrap();
+        let (mut catalog, mut panels, mut reads, row, entry) = fixture(&sample);
+        catalog.select(1, SelectionCommand::One { row, toggle: false }).unwrap();
+        let panel = panels.get_mut(&1).unwrap();
+        let scope = CaptureScope::Selection { root: panel.root, selection_revision: panel.selection_revision };
+        let (reply, result) = mpsc::sync_channel(1);
+        capture(&mut reads, panel, catalog.capture_entries(1, None).unwrap(), scope, 78, reply);
+        let task = reads.resolution.queued.pop_front().unwrap();
+        if replace_member {
+            let other = catalog.page(1, 0).unwrap().into_iter().find(|entry| entry.id != row).unwrap();
+            catalog.select(1, SelectionCommand::One { row: other.id, toggle: false }).unwrap();
+        } else {
+            let mut newer = entry.clone();
+            newer.size += 9;
+            catalog.apply_metadata(row, &entry, Ok(newer)).unwrap();
+        }
+        panel.scan_epoch += 1;
+        panel.revision += 1;
+        reads.resolution.complete.push_back(Completion {
+            task, outcome: Outcome::Resolved(Ok(vec![Ok(entry)])),
+        });
+        pump(&mut catalog, &mut panels, &mut reads);
+        assert!(matches!(result.try_recv().unwrap(), DirectoryUpdate::Captured {
+            request: 78, result: Err(error), ..
+        } if error == "captured source selection changed; no partial operation"));
+    }
+}
 #[test]
 fn p0_native_metadata_finishes_during_membership_scan_and_selection() {
     let s=Sample::new();let(_,mut panels,mut reads,_,_)=fixture(&s);
@@ -271,7 +331,7 @@ fn read159_complete_listing_record_does_not_bypass_explicit_capture() {
     let s=Sample::new();let(c,panels,mut reads,row,mut entry)=fixture(&s);
     entry.details.verification=EntryVerification::DirectorySnapshot;entry.details.attributes=Some(32);
     let(tx,_)=mpsc::sync_channel(1);
-    super::capture(&mut reads,&panels[&1],vec![(row,entry.clone())],159,tx);
+    super::capture(&mut reads, &panels[&1], vec![(row, entry.clone())], CaptureScope::Projection, 159, tx);
     assert_eq!(reads.resolution.queued.len(),1);
     assert!(matches!(reads.resolution.queued[0].purpose,Purpose::Capture{request:159,..}));
     assert!(!entry.details.verification.verified());

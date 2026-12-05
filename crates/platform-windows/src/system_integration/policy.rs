@@ -11,19 +11,40 @@ pub trait Registry {
     /// Implementations recheck immediately before each mutation and read back.
     fn compare_set(&mut self,key:&str,name:&str,expected:Option<&str>,new:Option<&str>)->Result<(),String>;
 }
-/// A normal --open launch retains the same installed profile. Never persist
-/// private test/data/profile arguments or the one-shot navigation destination.
-pub fn launch_supported(args:&[String],portable_marker:bool)->bool {
-    if portable_marker {return false;}
-    let mut i=0;let mut installed=false;let mut open=false;
-    while i<args.len() {
-        match args[i].as_str() {
-            "--installed" if !installed=>{installed=true;i+=1;},
-            "--open" if !open && args.get(i+1).is_some_and(|p|std::path::Path::new(p).is_absolute())=>{open=true;i+=2;},
-            _=>return false,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaunchMode {
+    Installed,
+    Portable,
+}
+
+impl LaunchMode {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Installed => "--installed",
+            Self::Portable => "--portable",
         }
     }
-    true
+
+    pub fn folder_launch(args: &[String], portable_marker: bool) -> Option<Self> {
+        let mode = if portable_marker { Self::Portable } else { Self::Installed };
+        let mut mode_seen = false;
+        let mut open_seen = false;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                flag if flag == mode.flag() && !mode_seen => mode_seen = true,
+                "--open" if !open_seen && args.next().is_some_and(|path| std::path::Path::new(path).is_absolute()) =>
+                    open_seen = true,
+                _ => return None,
+            }
+        }
+        Some(mode)
+    }
+}
+
+/// Legacy entry points apply only to the ordinary installed profile.
+pub fn launch_supported(args:&[String],portable_marker:bool)->bool {
+    LaunchMode::folder_launch(args, portable_marker) == Some(LaunchMode::Installed)
 }
 impl Plan {
     pub fn new(exe:&str,kind:Kind)->Result<Self,String> {

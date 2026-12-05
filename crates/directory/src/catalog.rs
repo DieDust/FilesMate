@@ -351,6 +351,10 @@ pub struct Catalog {
     foreground_retirement: std::cell::RefCell<foreground_retirement::State>,
 }
 impl Catalog {
+    pub(crate) fn release_page_cache(&self) -> rusqlite::Result<()> {
+        self.db.execute_batch("PRAGMA shrink_memory;")
+    }
+
     pub fn open(file: &Path) -> Result<Self> { Self::open_with_tag_catalog(file, None) }
     pub fn open_with_tag_catalog(file: &Path, tag_root: Option<PathBuf>) -> Result<Self> {
         if tag_root.as_ref().is_some_and(|p| !p.is_absolute()) {
@@ -381,7 +385,8 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS expanded(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,PRIMARY KEY(panel,node));
             CREATE TABLE IF NOT EXISTS selection(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,PRIMARY KEY(panel,node));
             CREATE TABLE IF NOT EXISTS visible(panel INTEGER REFERENCES panel ON DELETE CASCADE,seq INTEGER,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,seq)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS visible_node ON visible(panel,node);
+            DROP INDEX IF EXISTS visible_node;
+            CREATE INDEX IF NOT EXISTS visible_node_panel ON visible(node,panel);
             CREATE TABLE IF NOT EXISTS issue(parent INTEGER REFERENCES node ON DELETE CASCADE,name TEXT,message TEXT);
             CREATE TABLE IF NOT EXISTS work(panel INTEGER REFERENCES panel ON DELETE CASCADE,node INTEGER REFERENCES node ON DELETE CASCADE,depth INTEGER,PRIMARY KEY(panel,node));
             CREATE TEMP TABLE stage(base BLOB PRIMARY KEY,path BLOB,name TEXT,key TEXT,kind TEXT,volume INTEGER,object INTEGER,dir INTEGER,link INTEGER,size INTEGER,modified INTEGER,details TEXT);

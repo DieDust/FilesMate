@@ -492,7 +492,7 @@ impl Browser {
         self.quick_dismiss_with_duration(restore, duration, cx);
     }
 
-    fn quick_dismiss_with_duration(&mut self, restore: bool, duration: Duration, cx: &mut Context<Self>) {
+    pub(crate) fn quick_dismiss_with_duration(&mut self, restore: bool, duration: Duration, cx: &mut Context<Self>) {
         let Some(epoch) = self.quick_presentation.dismiss(Instant::now(), duration, restore) else { return; };
         if let Some(search) = self.search_panel.read(cx).accepted_quick_search(cx) {
             self.remember_search(&search, true, cx);
@@ -519,9 +519,15 @@ impl Browser {
                     return;
                 }
                 s.quick_folder.content.revoke();
+                let clear_query = s.preferences.read(cx).prefs.search.clear_launcher_query_on_close;
                 s.search_panel.update(cx, |panel, cx| {
                     panel.content_menu.open = false;
                     panel.set_active(false, cx);
+                    if clear_query {
+                        let mut draft = panel.snapshot(cx);
+                        draft.query.text.clear();
+                        panel.restore(draft, cx);
+                    }
                 });
                 s.cancel_search_only(cx);
                 app_lifecycle::schedule_memory_release(cx);
@@ -786,7 +792,9 @@ impl Browser {
                             host.quick_folder_capture(binding.clone(), levels_up, cx)) as search_ui::QuickFolder
                     }),
                     context:available.then(||std::rc::Rc::new(move |position,window:&mut Window,host:&mut Browser,cx:&mut Context<Browser>|{
-                        if host.quick_bound(&context_binding) {if let Some(key)=interaction_key {host.open_file_context(index,key,position,window,cx);}}
+                        if host.quick_bound(&context_binding) && let Some(key) = interaction_key {
+                            host.open_file_context(index, key, &context_binding.file, position, window, cx);
+                        }
                     }) as search_ui::QuickContext),
                     key: format!("{session}-{}", id.0),
                     title_matches: if available {crate::ui_elided_label::spans::filename(&row.entry.name,&self.tabs[self.active].options)} else {Vec::new()},

@@ -282,19 +282,22 @@ impl Browser {
         let writable = state.sidebar_writable();
         let bar = state.prefs.bookmark_bar_visible;
         let stripes = state.prefs.view.alternating_rows;
+        let launcher = crate::quick_hotkey::launcher_enabled(&state.prefs);
         let hotkey = crate::quick_hotkey::enabled(&state.prefs);
-        let resident = state.prefs.runtime.background_after_close;
-        let checks: [(&str, &str, bool, fn(&mut Self, &mut Context<Self>)); 5] = [
+        let resident = state.prefs.keep_background_after_close();
+        let checks: [(&str, &str, bool, fn(&mut Self, &mut Context<Self>)); 6] = [
             ("书签栏","在目录上方显示常用文件夹。",bar,|host,cx| {
                 let shown=host.preferences.read(cx).prefs.bookmark_bar_visible;
                 host.apply_reference(Surface::Bar,Command::SetBarVisible(!shown),cx);
             }),
             ("交替行底色","让文件列表的相邻行更容易区分。",stripes,|host,cx|
                 host.preferences.update(cx,|s,cx|s.change(|p|p.view.alternating_rows=!p.view.alternating_rows,cx))),
+            (crate::quick_hotkey::LAUNCHER_LABEL, crate::quick_hotkey::LAUNCHER_DETAIL, launcher,
+                Browser::toggle_search_launcher),
             ("全局搜索快捷键","在其他窗口中也能呼出启动器。",hotkey,|host,cx|
                 host.toggle_global_hotkey(cx)),
-            ("关闭窗口后继续后台运行","索引等任务可继续运行，可从托盘退出。",resident,|host,cx|
-                host.preferences.update(cx,|s,cx|s.change(|p|p.runtime.background_after_close=!p.runtime.background_after_close,cx))),
+            (super::general::KEEP_BACKGROUND_LABEL, super::general::KEEP_BACKGROUND_HELP,
+                resident, Browser::toggle_background_after_close),
             ("opening.blank_parent", "opening.blank_parent_hint", state.prefs.opening.double_click_blank_parent,
                 Browser::toggle_blank_parent),
         ];
@@ -304,8 +307,9 @@ impl Browser {
         let controls = div().w_full().min_w_0().flex().flex_wrap().gap(px(gap))
             .children(checks.into_iter().enumerate().map(
                 |(index, (label, detail, value, apply))| {
+                    let active = writable && (label != "全局搜索快捷键" || launcher);
                     let toggle = self.settings_toggle_available(
-                        CONTROL + 10 + index as u64, tr(label), value, writable, apply, cx);
+                        CONTROL + 10 + index as u64, tr(label), value, active, apply, cx);
                     self.settings_content_row(tr(label), tr(detail), row_width, d.toggle_width, toggle, cx)
                 },
             ));

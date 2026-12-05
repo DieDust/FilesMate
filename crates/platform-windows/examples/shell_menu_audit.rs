@@ -99,7 +99,7 @@ fn main() -> Result<(), String> {
     let mut results = Vec::new();
     for (i, (target, paths)) in cases.into_iter().enumerate() {
         let request = Request {
-            version: 1,
+            version: shell_menu::VERSION,
             token: i as u64 + 1,
             parent_pid: std::process::id(),
             owner: 0,

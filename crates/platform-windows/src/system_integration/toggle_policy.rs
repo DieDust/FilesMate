@@ -1,7 +1,10 @@
 //! Reversible, finite per-user values. Win32 checked writes are NOT atomic CAS.
 //! A persisted before-image precedes every mutation; an incomplete recovery is retained.
+use super::policy::LaunchMode;
+use std::{borrow::Cow, path::Path};
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub enum Gate {Enabled,Disabled,#[default] Unknown}
 #[derive(Clone,Debug,PartialEq,Eq)] pub struct Raw {pub kind:u32,pub bytes:Vec<u8>}
 impl Raw {pub fn sz(s:&str)->Self{Self{kind:1,bytes:s.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect()}}}
@@ -20,12 +23,32 @@ pub trait Backend {
  fn startup_gate(&mut self)->Result<Gate,String>;
  /// Reject unknown handlers/subkeys and a merged machine-level verb contract.
  fn folder_contract(&mut self)->Result<bool,String>;
+ fn portable_target_missing(&mut self, exe: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(exe) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.to_string()),
+    }
+ }
 }
-#[derive(Clone,Debug)] pub struct Plan {pub owner:String,pub toggle:Toggle,pub entries:Vec<Entry>}
+#[derive(Clone,Debug)] pub struct Plan {pub owner:String,pub toggle:Toggle,pub entries:Vec<Entry>,launch:LaunchMode}
+
+struct Journal<'a> {
+    raw: Raw,
+    before: Vec<Option<Raw>>,
+    registered: Cow<'a, Plan>,
+}
+
 impl Plan {
  pub fn new(exe:&str,toggle:Toggle)->Result<Self,String>{
-  if !std::path::Path::new(exe).is_absolute() || exe.contains(['"','\0','\r','\n','%']) || !exe.to_ascii_lowercase().ends_with(".exe"){return Err("安装路径不可登记".into());}
-  let launch=format!("\"{exe}\" --installed");
+    Self::for_launch(exe, toggle, LaunchMode::Installed)
+ }
+ pub(super) fn portable_folders(exe: &str) -> Result<Self, String> {
+    Self::for_launch(exe, Toggle::DefaultFolders, LaunchMode::Portable)
+ }
+ fn for_launch(exe: &str, toggle: Toggle, mode: LaunchMode) -> Result<Self, String> {
+  if !Path::new(exe).is_absolute() || exe.contains(['"','\0','\r','\n','%']) || !exe.to_ascii_lowercase().ends_with(".exe"){return Err("程序路径不可登记".into());}
+  let launch=format!("\"{exe}\" {}", mode.flag());
   let mut entries=Vec::new();
   if toggle==Toggle::Startup {
    if launch.encode_utf16().count()>260{return Err("启动命令过长".into());}
@@ -45,19 +68,33 @@ impl Plan {
    entries.push(Entry{key:DIRECTORY_OPEN_COMMAND.into(),name:String::new(),value:command,replaceable:true});
   }
   if exe.len()>65536||entries.iter().any(|entry|entry.value.bytes.len()>65536){return Err("登记命令超过可恢复的长度限制".into());}
-  Ok(Self{owner:exe.into(),toggle,entries})
+  Ok(Self{owner:exe.into(),toggle,entries,launch:mode})
  }
  pub fn journal_name(&self)->&'static str {match self.toggle{Toggle::Startup=>"Startup",Toggle::DefaultFolders=>"DefaultFolders"}}
  fn values(&self,b:&mut impl Backend)->Result<Vec<Option<Raw>>,String>{self.entries.iter().map(|e|b.read(&e.key,&e.name)).collect()}
- fn journal(&self,b:&mut impl Backend)->Result<Option<(Raw,Vec<Option<Raw>>)>,String>{
-  b.read(JOURNAL,self.journal_name())?.map(|raw|self.decode(&raw).map(|before|(raw,before))).transpose()
+ fn journal(&self, b: &mut impl Backend) -> Result<Option<Journal<'_>>, String> {
+    let Some(raw) = b.read(JOURNAL, self.journal_name())? else { return Ok(None); };
+    let (owner, targets) = receipt_header(&raw)?;
+    let registered = if owner == self.owner {
+        Cow::Borrowed(self)
+    } else if self.launch == LaunchMode::Portable {
+        Cow::Owned(Self::portable_folders(owner)?)
+    } else {
+        return Err("恢复记录属于另一安装路径".into());
+    };
+    let before = registered.decode_targets(targets)?;
+    if registered.owner != self.owner && !b.portable_target_missing(Path::new(&registered.owner))? {
+        return Err("原便携版仍可用，请在原位置关闭默认资源管理器".into());
+    }
+    Ok(Some(Journal { raw, before, registered }))
  }
  pub fn status(&self,b:&mut impl Backend)->Result<State,String>{
   if self.toggle==Toggle::DefaultFolders&&!b.folder_contract()?{return Ok(State::Conflict);}
   let current=self.values(b)?;
-  let Some((_,before))=self.journal(b)? else {
+  let Some(Journal { before, registered, .. })=self.journal(b)? else {
    return Ok(if current.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||v.as_ref()==Some(&e.value))){State::Conflict}else{State::Off});
   };
+  if registered.owner != self.owner { return Ok(State::MovedPortable); }
   if current.iter().zip(&self.entries).all(|(v,e)|v.as_ref()==Some(&e.value)) {
    if before.len()!=self.entries.len(){return Ok(State::Recovery);}
    return Ok(if self.toggle==Toggle::Startup {match b.startup_gate()?{Gate::Enabled=>State::On,Gate::Disabled=>State::Disabled,Gate::Unknown=>State::WindowsUnknown}}else{State::On});
@@ -88,7 +125,7 @@ impl Plan {
  /// Extend an existing opt-in after an upgrade, keeping the original undo data.
  pub(super) fn upgrade_default_folders(&self,b:&mut impl Backend)->Result<bool,String>{
   debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
-  let Some((old_receipt,mut before))=self.journal(b)? else{return Ok(false)};
+  let Some(Journal { raw: old_receipt, mut before, .. })=self.journal(b)? else{return Ok(false)};
   let Some(open)=self.entries.get(before.len()) else{return Ok(false)};
   let current=self.values(b)?;
   if !current.iter().zip(&self.entries).take(before.len()).all(|(v,e)|v.as_ref()==Some(&e.value)){
@@ -122,8 +159,8 @@ impl Plan {
   Ok(())
  }
  fn restore(&self,b:&mut impl Backend)->Result<State,String>{
-  let Some((record,before))=self.journal(b)? else {return if self.status(b)?==State::Off{Ok(State::Off)}else{Err("登记不属于本安装路径".into())};};
-  let entries=&self.entries[..before.len()];let mut errors=Vec::new();
+  let Some(Journal { raw: record, before, registered })=self.journal(b)? else {return if self.status(b)?==State::Off{Ok(State::Off)}else{Err("登记不属于本安装路径".into())};};
+  let entries=&registered.entries[..before.len()];let mut errors=Vec::new();
   for (e,old) in entries.iter().zip(&before).rev(){
    let result=(||{
     let now=b.read(&e.key,&e.name)?;
@@ -149,20 +186,40 @@ impl Plan {
   }
   Raw{kind:3,bytes}
  }
- fn decode(&self,raw:&Raw)->Result<Vec<Option<Raw>>,String>{
-  fn take<'a>(p:&mut &'a [u8],n:usize)->Result<&'a [u8],String>{if n>p.len(){return Err("恢复记录截断".into());}let (a,b)=p.split_at(n);*p=b;Ok(a)}
-  fn number(p:&mut &[u8])->Result<u32,String>{Ok(u32::from_le_bytes(take(p,4)?.try_into().unwrap()))}
-  fn blob<'a>(p:&mut &'a [u8])->Result<&'a [u8],String>{let n=number(p)? as usize;if n>65536{return Err("恢复记录越界".into());}take(p,n)}
-  if raw.kind!=3||raw.bytes.len()>1048576{return Err("恢复记录类型错误".into());}
-  let mut p=raw.bytes.as_slice();
-  if take(&mut p,8)?!=b"FM-TGL02"||blob(&mut p)?!=self.owner.as_bytes(){return Err("恢复记录属于另一安装路径".into());}
+ fn decode_targets(&self, mut p: &[u8]) -> Result<Vec<Option<Raw>>, String> {
   let mut before=Vec::new();
   for e in &self.entries {
-   if p.is_empty()&&e.key==DIRECTORY_OPEN_COMMAND{break;}
+   if p.is_empty() && self.launch == LaunchMode::Installed && e.key==DIRECTORY_OPEN_COMMAND { break; }
    if blob(&mut p)?!=e.key.as_bytes()||blob(&mut p)?!=e.name.as_bytes()||number(&mut p)?!=e.value.kind||blob(&mut p)?!=e.value.bytes{return Err("恢复记录目标不匹配".into());}
    before.push(match take(&mut p,1)?[0]{0=>None,1=>Some(Raw{kind:number(&mut p)?,bytes:blob(&mut p)?.to_vec()}),_=>return Err("恢复记录标记错误".into())});
   }
   if !p.is_empty(){return Err("恢复记录尾部无效".into());}Ok(before)
  }
 }
+
+fn receipt_header(raw: &Raw) -> Result<(&str, &[u8]), String> {
+    if raw.kind != 3 || raw.bytes.len() > 1048576 { return Err("恢复记录类型错误".into()); }
+    let mut data = raw.bytes.as_slice();
+    if take(&mut data, 8)? != b"FM-TGL02" { return Err("恢复记录类型错误".into()); }
+    let owner = std::str::from_utf8(blob(&mut data)?).map_err(|_| "恢复记录路径无效")?;
+    Ok((owner, data))
+}
+
+fn take<'a>(data: &mut &'a [u8], length: usize) -> Result<&'a [u8], String> {
+    if length > data.len() { return Err("恢复记录截断".into()); }
+    let (value, rest) = data.split_at(length);
+    *data = rest;
+    Ok(value)
+}
+
+fn number(data: &mut &[u8]) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()))
+}
+
+fn blob<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let length = number(data)? as usize;
+    if length > 65536 { return Err("恢复记录越界".into()); }
+    take(data, length)
+}
+
 #[cfg(test)] #[path="toggle_tests.rs"] mod tests;

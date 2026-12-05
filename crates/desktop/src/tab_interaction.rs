@@ -352,6 +352,7 @@ impl Browser {
         crate::record(
             serde_json::json!({"event":"session_tab_closed","session":session,"active_session":next}),
         );
+        crate::app_lifecycle::schedule_memory_release(cx);
         cx.notify();
     }
     pub(crate) fn close_tab_scope(

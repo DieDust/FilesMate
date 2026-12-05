@@ -6,9 +6,9 @@ fn valid() -> Request {
     Request{version:VERSION,token:1,parent_pid:1,owner:0,mode:Mode::Audit,target:Target::Items,
         files:vec![f.clone()],roots:vec![fm_contracts::LocatedFile{path:std::path::PathBuf::from(r"C:\owned"),..f}],extended:false}
 }
-#[test]fn shell_v2_matching_frame_accepts_without_filesystem_or_com(){
+#[test]fn matching_shell_frame_accepts_without_filesystem_or_com(){
     let request=valid();let frame=serde_json::to_vec(&request).unwrap();
-    assert_eq!(VERSION,2);assert!(serde_json::from_slice::<Request>(&frame).unwrap().validate().is_ok());
+    assert_eq!(VERSION,4);assert!(serde_json::from_slice::<Request>(&frame).unwrap().validate().is_ok());
 }
 #[test]fn shell_new_parent_old_host_fails_initial_request_before_ready(){
     let frame=serde_json::to_vec(&valid()).unwrap();
@@ -20,4 +20,24 @@ fn valid() -> Request {
     let mut old=valid();old.version=legacy::VERSION;old.files.clear();old.roots.clear();
     let frame=serde_json::to_vec(&old).unwrap();let current:Request=serde_json::from_slice(&frame).unwrap();
     let error=current.validate().unwrap_err();assert!(error.contains("version mismatch"));assert!(!error.contains("captured roots"));
+}
+
+#[test]
+fn sequential_input_frames_preserve_each_request_and_command_token() {
+    let first = valid();
+    let mut second = valid();
+    second.token = first.token + 1;
+    second.files[0].id.object += 1;
+    let mut pipe = Vec::new();
+    write_frame(&Input::Open(first.clone()), &mut pipe, REQUEST_LIMIT).unwrap();
+    write_frame(&Input::Command(Command::Close { token: first.token }), &mut pipe, REQUEST_LIMIT).unwrap();
+    write_frame(&Input::Open(second.clone()), &mut pipe, REQUEST_LIMIT).unwrap();
+    let mut pipe = pipe.as_slice();
+    assert!(matches!(read_frame(&mut pipe, REQUEST_LIMIT).unwrap(), Input::Open(request)
+        if request.token == first.token && request.files == first.files));
+    assert!(matches!(read_frame(&mut pipe, REQUEST_LIMIT).unwrap(), Input::Command(Command::Close { token })
+        if token == first.token));
+    assert!(matches!(read_frame(&mut pipe, REQUEST_LIMIT).unwrap(), Input::Open(request)
+        if request.token == second.token && request.files == second.files));
+    assert!(pipe.is_empty());
 }

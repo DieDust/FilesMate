@@ -51,6 +51,7 @@ pub(crate) fn toggle(s: &mut Browser, cx: &mut Context<Browser>) {
     if !value.open {
         s.selected_file.borrow_mut().inspector_images.clear(cx);
         for tab in &mut s.tabs { suspend(tab, cx); }
+        crate::app_lifecycle::schedule_memory_release(cx);
     }
     s.preview_sidebar = value.open;
     s.preview_resize = None;
@@ -161,7 +162,6 @@ pub(crate) fn accepts(tab: &mut Tab, ticket: Ticket) -> bool {
 /// Refresh only a changed selected file. Selection and captured metadata originate in
 /// the directory actor; layout/resize/mode switches never enumerate directories.
 pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
-    if crate::app_lifecycle::window_in_tray(s.native_handle, cx) { return; }
     if active(s) { super::selected_file::sync_active(s, cx); }
     let value = settings(s).get();
     s.preview_sidebar = value.open;

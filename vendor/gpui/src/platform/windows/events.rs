@@ -45,8 +45,9 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_KILLFOCUS => {
                 self.clear_ime_caret();
-                self.state.borrow_mut().ime_composing = false;
-                None
+                let result = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
+                self.end_ime_composition();
+                Some(result.0)
             }
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
@@ -124,6 +125,12 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(handle, wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_DEADCHAR => self.handle_dead_char_msg(wparam),
+            WM_IME_SETCONTEXT => {
+                // GPUI paints the marked text. Keep Windows' candidate UI,
+                // with only the redundant default composition window hidden.
+                let flags = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
+                Some(unsafe { DefWindowProcW(handle, msg, wparam, flags) }.0)
+            }
             WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
             WM_IME_STARTCOMPOSITION => {
                 self.begin_ime_composition(handle);
@@ -131,8 +138,7 @@ impl WindowsWindowInner {
             }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_IME_ENDCOMPOSITION => {
-                let _ = self.cancel_ime_preedit();
-                self.state.borrow_mut().ime_composing = false;
+                self.end_ime_composition();
                 // Allow the default IME to close its candidates before promoting the popup.
                 let result = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
                 self.apply_ime_sensitive_topmost();
@@ -140,7 +146,11 @@ impl WindowsWindowInner {
             }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
-            WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+            WM_INPUTLANGCHANGE => {
+                self.end_ime_composition();
+                self.apply_ime_sensitive_topmost();
+                self.handle_input_language_changed()
+            }
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
@@ -413,6 +423,23 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     fn handle_keydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // An IME-owned key may have no app virtual key yet. Translate it
+        // before parsing a shortcut so the IME can finish its composition.
+        if VIRTUAL_KEY(wparam.loword()) == VK_PROCESSKEY {
+            translate_message(handle, wparam, lparam);
+            return Some(0);
+        }
+        let marked = self.with_input_handler(|input| input.marked_text_range()).flatten().is_some();
+        if marked {
+            if !self.state.borrow().ime_composing || self.native_preedit_present(handle) {
+                translate_message(handle, wparam, lparam);
+                return Some(0);
+            }
+            // Some IMEs end the native composition without sending END.
+            // Clear that stale display before routing the next ordinary key.
+            self.end_ime_composition();
+            self.apply_ime_sensitive_topmost();
+        }
         let mut lock = self.state.borrow_mut();
         let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
             PlatformInput::KeyDown(KeyDownEvent {
@@ -423,15 +450,6 @@ impl WindowsWindowInner {
             return Some(1);
         };
         drop(lock);
-
-        let is_composing = self
-            .with_input_handler(|input_handler| input_handler.marked_text_range())
-            .flatten()
-            .is_some();
-        if is_composing {
-            translate_message(handle, wparam, lparam);
-            return Some(0);
-        }
 
         let Some(mut func) = self.state.borrow_mut().callbacks.input.take() else {
             return Some(1);
@@ -782,6 +800,23 @@ impl WindowsWindowInner {
         })
     }
 
+    fn end_ime_composition(&self) {
+        self.state.borrow_mut().ime_composing = false;
+        let _ = self.cancel_ime_preedit();
+    }
+
+    fn native_preedit_present(&self, handle: HWND) -> bool {
+        unsafe {
+            let ctx = ImmGetContext(handle);
+            if ctx.0.is_null() {
+                return false;
+            }
+            let active = ImmGetCompositionStringW(ctx, GCS_COMPSTR, None, 0) > 0;
+            ImmReleaseContext(handle, ctx).ok().log_err();
+            active
+        }
+    }
+
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         if (lparam.0 as u32 & GCS_COMPSTR.0) != 0 && !self.state.borrow().ime_composing {
             self.begin_ime_composition(handle);
@@ -798,27 +833,31 @@ impl WindowsWindowInner {
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
-            return self.cancel_ime_preedit().map(|_| 0);
+            self.end_ime_composition();
+            self.apply_ime_sensitive_topmost();
+            return Some(0);
         }
-        let committing = lparam & GCS_RESULTSTR.0 != 0;
-        if committing {
-            let result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
-            self.with_input_handler(|input| input.replace_text_in_range(None, &result))?;
+        let mut handled = false;
+        if lparam & GCS_RESULTSTR.0 != 0
+            && let Some(result) = parse_ime_composition_string(ctx, GCS_RESULTSTR)
+        {
+            handled = self.with_input_handler(|input| input.replace_text_in_range(None, &result)).is_some();
         }
         // Some IMEs commit the previous segment and start the next in one message.
         // Commit first so the new marked range cannot replace the wrong segment.
         if lparam & GCS_COMPSTR.0 != 0
             && let Some(composition) = parse_ime_composition_string(ctx, GCS_COMPSTR)
         {
-            let caret = (!composition.is_empty() && lparam & GCS_CURSORPOS.0 != 0).then(|| {
-                let offset = retrieve_composition_cursor_position(ctx);
-                offset..offset
-            });
-            self.with_input_handler(|input| {
+            let caret = if !composition.is_empty() && lparam & GCS_CURSORPOS.0 != 0 {
+                retrieve_composition_cursor_position(ctx).map(|offset| offset..offset)
+            } else {
+                None
+            };
+            handled |= self.with_input_handler(|input| {
                 input.replace_and_mark_text_in_range(None, &composition, caret);
-            });
+            }).is_some();
         }
-        committing.then_some(0)
+        handled.then_some(0)
     }
 
     /// SEE: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize
@@ -1590,29 +1629,23 @@ fn parse_normal_key(
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<String> {
     unsafe {
-        let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
-                ctx,
-                comp_type,
-                Some(buffer.as_mut_ptr() as _),
-                string_len as _,
-            );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(String::from_utf16_lossy(wstring))
-        } else {
-            None
+        let byte_count = u32::try_from(ImmGetCompositionStringW(ctx, comp_type, None, 0)).ok()?;
+        if byte_count % 2 != 0 { return None; }
+        if byte_count == 0 { return Some(String::new()); }
+        let mut buffer = vec![0u16; byte_count as usize / 2];
+        let received = usize::try_from(ImmGetCompositionStringW(
+            ctx, comp_type, Some(buffer.as_mut_ptr().cast()), byte_count,
+        )).ok()?;
+        if received % 2 != 0 || received > byte_count as usize {
+            return None;
         }
+        Some(String::from_utf16_lossy(&buffer[..received / 2]))
     }
 }
 
 #[inline]
-fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+fn retrieve_composition_cursor_position(ctx: HIMC) -> Option<usize> {
+    usize::try_from(unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) }).ok()
 }
 
 #[inline]

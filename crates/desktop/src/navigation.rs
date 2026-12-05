@@ -898,17 +898,78 @@ impl Browser {
             && self.settings_category(cx) == crate::settings_tab::category::Category::Bookmarks.index();
         if !manager && !matches!(kind, TabKind::Directory | TabKind::Home | TabKind::Search | TabKind::Recycle) { return; }
         if surface == fm_settings::bookmarks::Surface::Sidebar { self.selected_pin = Some(id); }
-        if self.is_primary && let Some(folder) = pin.default_folder
-            && let Ok(path) = crate::known_folder_labels::current_path(folder)
-            && (pin.unavailable.is_some() || fm_contracts::path_key(&path) != fm_contracts::path_key(&pin.directory.path))
-        {
-            if kind == TabKind::Recycle { self.open_address_directory(path, None, cx); }
-            else { self.navigate(path, cx); }
-            return;
+        let explicit = manager.then_some(fm_settings::workspace_policy::OpenTarget::NewTab);
+        let expected = pin.directory.clone();
+        let available = pin.unavailable.is_none();
+        let cached_kind = available.then(|| self.cached_reference_kind(&expected)).flatten();
+        let default_folder = pin.default_folder.filter(|_| self.is_primary);
+        if fm_contracts::directory_timing::enabled() {
+            fm_contracts::directory_timing::emit("ui_reference_open", &expected.path,
+                serde_json::json!({"surface": if surface == fm_settings::bookmarks::Surface::Sidebar { "sidebar" } else { "bookmark" },
+                    "cached_folder":cached_kind,"known_folder":default_folder.is_some()}));
         }
-        if pin.unavailable.is_none() && self.reference_directory_kind(&pin, cx) == Some(true) {
-            let target = manager.then_some(fm_settings::workspace_policy::OpenTarget::NewTab);
-            self.route_verified_directory(self.active, pin.directory, target, cx);
+        if default_folder.is_none() {
+            match cached_kind {
+                Some(true) => {
+                    self.route_verified_directory(self.active, expected, explicit, cx);
+                    return;
+                }
+                Some(false) => {
+                    self.open_reference_with_shell(expected, cx);
+                    return;
+                }
+                None if !available => {
+                    self.open_reference_with_shell(expected, cx);
+                    return;
+                }
+                None => {}
+            }
+        }
+        let tab = &self.tabs[self.active];
+        let (session, ticket, task) = (tab.session.id, tab.directory_ticket, tab.task.clone());
+        let request = next();
+        self.operations.update(cx, |hub, _| hub.navigation_intents.begin(session, request));
+        cx.notify();
+        let probe = (available && cached_kind.is_none())
+            .then(|| self.probe_reference_kind(&expected, true, cx));
+        let resolved = cx.background_executor().spawn(async move {
+            let redirected = default_folder.and_then(|folder| {
+                let path = crate::known_folder_labels::current_path(folder).ok()?;
+                (!available || fm_contracts::path_key(&path) != fm_contracts::path_key(&expected.path))
+                    .then_some(path)
+            });
+            let directory = redirected.is_none() && available && if let Some(probe) = probe {
+                probe.wait().await == Some(true)
+            } else {
+                cached_kind == Some(true)
+            };
+            (expected, redirected, directory)
+        });
+        cx.spawn(async move |host, cx| {
+            let (file, redirected, directory) = resolved.await;
+            let _ = host.update(cx, |browser, cx| {
+                if !browser.operations.read(cx).navigation_intents.current(session, request) { return; }
+                browser.operations.update(cx, |hub, _| hub.navigation_intents.submitted(session, request));
+                let active = &browser.tabs[browser.active];
+                if browser.session_closing.is_some() || task.is_cancelled()
+                    || active.session.id != session || active.directory_ticket != ticket || active.kind != kind
+                    || !browser.preferences.read(cx).prefs.navigation.references(surface).contains(&pin)
+                {
+                    return;
+                }
+                if let Some(path) = redirected {
+                    if kind == TabKind::Recycle { browser.open_address_directory(path, None, cx); }
+                    else { browser.navigate(path, cx); }
+                } else if directory {
+                    browser.route_verified_directory(browser.active, file, explicit, cx);
+                } else {
+                    browser.open_reference_with_shell(file, cx);
+                }
+            });
+        }).detach();
+    }
+    fn open_reference_with_shell(&mut self, file: LocatedFile, cx: &mut Context<Self>) {
+        if self.session_closing.is_some() {
             return;
         }
         let request = SystemRequest {
@@ -917,7 +978,7 @@ impl Browser {
             origin: CommandOrigin::Sidebar,
             session: self.tabs[self.active].session.id,
             command: SystemCommand::Open,
-            files: vec![pin.directory],
+            files: vec![file],
         };
         self.operations
             .update(cx, |h, cx| h.system(request, self.native_handle, cx));
@@ -1012,6 +1073,7 @@ impl Browser {
             let id = pin.id;
             let node = 6000 + id;
             let focus = self.semantic_focus(node, cx).tab_stop(true);
+            let click_focus = focus.clone();
             let key_focus = focus.clone();
             let selected = active_path.as_ref().map_or(self.selected_pin == Some(id), |path|
                 *path == fm_contracts::path_key(&pin.directory.path));
@@ -1035,8 +1097,10 @@ impl Browser {
                     if compact {crate::chrome_ui::Density::Rail} else {crate::chrome_ui::Density::Full},&t)
                     // The outer complete row owns the only hover fill, including sibling actions.
                     .track_focus(&focus)
-                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        cx.stop_propagation();
                         if event.is_keyboard() || event.click_count() == 1 {
+                            w.focus(&click_focus);
                             s.click_reference(fm_settings::bookmarks::Surface::Sidebar, id, event.modifiers(), cx);
                         }
                     }))

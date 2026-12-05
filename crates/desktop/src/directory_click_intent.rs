@@ -421,7 +421,7 @@ impl crate::Browser {
 #[cfg(test)] mod clicked_open_owner_tests {
  use super::*;
  #[test] fn queued_open_owner_does_not_follow_transferred_tab(){
-  let mut open=ClickedOpen{new_tab:false,deadline:Instant::now()+Duration::from_secs(5),source:Cancel::default(),task:Cancel::default(),owner:None};
+  let mut open=ClickedOpen{destination:None,deadline:Instant::now()+Duration::from_secs(5),source:Cancel::default(),task:Cancel::default(),owner:None};
   assert_ne!(open.owner,Some((7,70)));open.owner.get_or_insert((7,70));open.owner.get_or_insert((8,70));
   assert_eq!(open.owner,Some((7,70)));assert_ne!(open.owner,Some((8,70)));
   // Whole Browser/panel keeps entity but changes generational WindowId.

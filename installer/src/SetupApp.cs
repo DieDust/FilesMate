@@ -1081,6 +1081,67 @@ namespace FilesMate.Setup
                 expectedInstalledTable = "6b563d80733da19811519e8fa86757459d46985aab404fbf11694ac3a7b63bb9";
                 hasTrayExit = true;
             }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish299") {
+                expectedTable = "be84709011d5d5128ebb76a2c41e6b6f6cae867c41b428c509287400344acb1e";
+                expectedInstalledTable = "598f968844bd6e214a7f6b99298ca83067641282c6eafe8d186491828fcefa74";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish302") {
+                // The original and corrected Polish302 installers contain the same application files.
+                expectedTable = "bd25e097cd0a8daa8ee9c74238481b4240108e6e359bb2c511c8c7dc1ec8729d";
+                expectedInstalledTable = "0c91eedaaf9adf2cccad560bf5be3f25358e576effacf41296965a4cfc56b956";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish303") {
+                expectedTable = "2eb9d348808c83a65aa762386bfdb4f896a1069a534a0ab394e058a974279728";
+                expectedInstalledTable = "3cc2c873111c1ce8768807becc16daa8fcb2682573fe3880f0f9c349f21894e4";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish304") {
+                expectedTable = "af506c9ba04d14eac0d8b3a6eee055e4b58680bc28dc812ae9a56b82c8fecb78";
+                expectedInstalledTable = "679da484bd23af11e550c641bce8cca567dd63f8feb401ccde1b7dbefb266101";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish305") {
+                expectedTable = "3a33e5b4cebd3f847c4a71192b6675d60bc1a3b4fa153734d0811b5cc912f78c";
+                expectedInstalledTable = "71f7809030326127ea605b0e7a801a1289f1d2d3e66eb615d096f39ceb0a5f86";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish306") {
+                expectedTable = "a71ec7b4ff7f5d12794747a1828e849593610b8db058f1a989b0f63560eaa7c4";
+                expectedInstalledTable = "c12b0ac8737a5905e6616ea1890f11e7dab9a6cb4465bfba5800d765c3d58dc8";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish307") {
+                expectedTable = "b9e81f170ea36e40681333a446ec07eb8f7aa5f7a4ee6aab617f3d311ebc3f61";
+                expectedInstalledTable = "8484b9e1a1ae4c0e11f46aec82469e59aaf19f1172dee6de5e3c71e19f5c48d1";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish308") {
+                expectedTable = "f6ae220f898465f6d3670cac38aaa68b17f261a158ed32548f776822c3dcb65e";
+                expectedInstalledTable = "f895ecf0629fee6aaacf589884f778bca8f82131d2029ef27696417c4562ab5b";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish309") {
+                expectedTable = "21f4d661a8ebac24119d8b28fd86d6e776d14f2ec56d9ec4244ac836458f5492";
+                expectedInstalledTable = "e259e9f84cde8a46fb0a10490521fee5d2d5f4b2f89622fc09ebdd54ce08da68";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish310") {
+                expectedTable = "40dbfe2ab63d66df478f6c33994dd9cec7c6c36e37fe2912616eb5a827b8df92";
+                expectedInstalledTable = "f01b40c4e934bcad384b92620cb9e5a3be9b772792d406215444085d3c78af55";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish311") {
+                expectedTable = "4be54ef574b4d15654e2c20e9685c39e66371720995d9b3ca7b2ddb4720aa85e";
+                expectedInstalledTable = "81c739281ab012f31bf48d24c6a07028c92d03acaea995a1bd7ff6487989876d";
+                hasTrayExit = true;
+            }
+            else if (owner.Version == "0.1.0-test-beta.20261205.polish312") {
+                expectedTable = "78c3e1f58a0ed3b1bc19b6ce13a566c58c15bb4e62438709d6fb9d00ef9b29ad";
+                expectedInstalledTable = "20f3deb78e2180af40333923de53780f6fe7d693b329ea8c35d3b1fb2c3e998c";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

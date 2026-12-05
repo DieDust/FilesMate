@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
-#[derive(Default)] struct Fixture { values:BTreeMap<(String,String),Raw>, gate:Gate, writes:usize, fail:Option<(usize,bool)>, fail_restore:bool }
+#[derive(Default)] struct Fixture { values:BTreeMap<(String,String),Raw>, gate:Gate, writes:usize, fail:Option<(usize,bool)>, fail_restore:bool, missing_portable:Option<std::path::PathBuf> }
 impl Backend for Fixture {
  fn read(&mut self,k:&str,n:&str)->Result<Option<Raw>,String>{Ok(self.values.get(&(k.into(),n.into())).cloned())}
  fn checked_write(&mut self,k:&str,n:&str,expected:Option<&Raw>,new:Option<&Raw>)->Result<(),String>{
@@ -12,6 +12,9 @@ impl Backend for Fixture {
   if self.fail==Some((self.writes,true)){return Err("primary after write".into());}Ok(())
  }
  fn startup_gate(&mut self)->Result<Gate,String>{Ok(self.gate)}
+ fn portable_target_missing(&mut self, exe: &Path) -> Result<bool,String> {
+    Ok(self.missing_portable.as_deref() == Some(exe))
+ }
  fn folder_contract(&mut self)->Result<bool,String>{
   Ok(self.values.keys().all(|(key,name)|[DIRECTORY,FOLDER].iter().all(|root|{
    let verb=format!("{root}\\{DEFAULT_VERB}");
@@ -20,6 +23,63 @@ impl Backend for Fixture {
  }
 }
 fn plan(k:Toggle)->Plan{Plan::new(r"C:\Program Files\FilesMate\FilesMate.exe",k).unwrap()}
+
+#[test]
+fn portable_registration_roundtrips_and_preserves_the_original_default() {
+    let portable = Plan::portable_folders(r"E:\包\filesmate-rust.exe").unwrap();
+    let mut registry = Fixture::default();
+    registry.values.insert((DIRECTORY_OPEN_COMMAND.into(), "".into()), Raw::sz("previous handler"));
+    let original = registry.values.clone();
+    assert_eq!(portable.set(&mut registry, true), Ok(State::On));
+    let command = Raw::sz(r#""E:\包\filesmate-rust.exe" --portable --open "%1""#);
+    assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(command));
+    assert_eq!(registry.read(RUN, "FilesMate").unwrap(), None);
+    assert_eq!(portable.set(&mut registry, false), Ok(State::Off));
+    assert_eq!(registry.values, original);
+}
+
+#[test]
+fn only_a_missing_portable_registration_can_be_restored_from_another_location() {
+    let original_path = r"E:\FilesMate\filesmate-rust.exe";
+    let source = Plan::portable_folders(original_path).unwrap();
+    let moved = Plan::portable_folders(r"F:\FilesMate\filesmate-rust.exe").unwrap();
+    let mut registry = Fixture::default();
+    registry.values.insert((FOLDER.into(), "".into()), Raw::sz("previous default"));
+    let original = registry.values.clone();
+    assert_eq!(source.set(&mut registry, true), Ok(State::On));
+    let registered = registry.values.clone();
+    assert!(moved.set(&mut registry, false).is_err());
+    assert_eq!(registry.values, registered);
+    registry.missing_portable = Some(original_path.into());
+    assert_eq!(moved.status(&mut registry), Ok(State::MovedPortable));
+    assert!(moved.set(&mut registry, true).is_err());
+    assert_eq!(registry.values, registered);
+    assert_eq!(moved.set(&mut registry, false), Ok(State::Off));
+    assert_eq!(registry.values, original);
+    assert_eq!(moved.set(&mut registry, true), Ok(State::On));
+    assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(Raw::sz(r#""F:\FilesMate\filesmate-rust.exe" --portable --open "%1""#)));
+}
+
+#[test]
+fn portable_cannot_restore_an_installed_receipt_or_overwrite_an_external_change() {
+    let installed = plan(Toggle::DefaultFolders);
+    let portable = Plan::portable_folders(r"F:\FilesMate\filesmate-rust.exe").unwrap();
+    let mut registry = Fixture::default();
+    installed.set(&mut registry, true).unwrap();
+    registry.missing_portable = Some(installed.owner.clone().into());
+    let registered = registry.values.clone();
+    assert!(portable.set(&mut registry, false).is_err());
+    assert_eq!(registry.values, registered);
+    installed.set(&mut registry, false).unwrap();
+    portable.set(&mut registry, true).unwrap();
+    registry.missing_portable = Some(portable.owner.clone().into());
+    let moved = Plan::portable_folders(r"G:\FilesMate\filesmate-rust.exe").unwrap();
+    let external = Raw::sz("chosen by another application");
+    registry.values.insert((DIRECTORY_OPEN_COMMAND.into(), "".into()), external.clone());
+    assert!(moved.set(&mut registry, false).is_err());
+    assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), Some(external));
+    assert!(registry.read(JOURNAL, "DefaultFolders").unwrap().is_some());
+}
 #[test] fn default_selection_roundtrip_preserves_absence_type_and_exact_bytes(){
  let p=plan(Toggle::DefaultFolders);let mut b=Fixture::default();
  b.values.insert((DIRECTORY.into(),"".into()),Raw{kind:7,bytes:vec![0,255,0,32]});

@@ -54,8 +54,16 @@ impl Purpose {
         }
     }
 }
+/// How an operation owns its targets while the native verification is in flight.
+#[derive(Clone, Copy)]
+pub(super) enum CaptureScope {
+    Projection,
+    OpenDirectory,
+    Selection { root: RowId, selection_revision: u64 },
+}
+
 struct Task {
-    bound_open: bool,
+    scope: CaptureScope,
     binding: Binding,
     root: PathBuf,
     cancel: Cancel,
@@ -65,7 +73,7 @@ struct Task {
 impl Task {
     fn new(p: &Panel, entries: Vec<(RowId, Entry)>, purpose: Purpose) -> Self {
         Self {
-            bound_open: false,
+            scope: CaptureScope::Projection,
             binding: Binding::new(p),
             root: p.path.clone(),
             cancel: p.cancel.child(),
@@ -74,9 +82,20 @@ impl Task {
         }
     }
     fn matches(&self, p: &Panel) -> bool {
-        !self.cancel.is_cancelled() && !matches!(self.purpose,Purpose::Restore { request } if p.restore.as_ref().is_none_or(|r|r.request!=request)) && if matches!(self.purpose, Purpose::Capture { .. }) {
-            if self.bound_open { self.binding.session_matches(p) } else { self.binding.matches(p) }
-        } else { self.binding.session_matches(p) }
+        if self.cancel.is_cancelled() || !self.binding.session_matches(p) {
+            return false;
+        }
+        match self.purpose {
+            Purpose::Restore { request } => p.restore.as_ref().is_some_and(|r| r.request == request),
+            Purpose::Capture { .. } => match self.scope {
+                CaptureScope::Projection => self.binding.matches(p),
+                CaptureScope::OpenDirectory => true,
+                CaptureScope::Selection { root, selection_revision } => {
+                    p.root == root && p.path == self.root && p.selection_revision == selection_revision
+                }
+            },
+            _ => true,
+        }
     }
     fn fail_capture(&self, message: &str) {
         if let Purpose::Capture { request, reply } = &self.purpose {
@@ -180,25 +199,22 @@ pub(super) fn capture(
     reads: &mut Reads,
     p: &Panel,
     entries: Vec<(RowId, Entry)>,
+    scope: CaptureScope,
     request: u64,
     reply: SyncSender<DirectoryUpdate>,
 ) {
-    let task = Task::new(p, entries, Purpose::Capture { request, reply });
+    let mut task = Task::new(p, entries, Purpose::Capture { request, reply });
+    task.scope = scope;
     if reads.resolution.len() >= LIMIT {
-        task.fail_capture("信息核实队列繁忙，请稍后重试");
+        task.fail_capture(if matches!(scope, CaptureScope::OpenDirectory) {
+            "Directory verification queue is busy; retry"
+        } else {
+            "信息核实队列繁忙，请稍后重试"
+        });
         return;
     }
     task.trace("metadata_requested");
     reads.resolution.queued.push_front(task);
-}
-// The initial actor already bound one plain directory to its full rendered Entry.
-// Completion repeats its visibility and version check; native metadata is still
-// reread and compared by the unchanged Capture validation below.
-pub(super) fn capture_open(reads:&mut Reads,p:&Panel,entries:Vec<(RowId,Entry)>,request:u64,reply:SyncSender<DirectoryUpdate>) {
-    let mut task=Task::new(p,entries,Purpose::Capture{request,reply});
-    task.bound_open=true;
-    if reads.resolution.len()>=LIMIT {task.fail_capture("Directory verification queue is busy; retry");return;}
-    task.trace("metadata_requested");reads.resolution.queued.push_front(task);
 }
 pub(super) fn restore(reads:&mut Reads,p:&Panel,entries:Vec<(RowId,Entry)>,request:u64)->bool {
     if reads.resolution.len()>=LIMIT { return false; }
@@ -256,12 +272,30 @@ pub(super) fn pump(c: &mut Catalog, panels: &mut HashMap<u64, Panel>, reads: &mu
                 .push_back(Completion { task, outcome });
             continue;
         }
-        if task.bound_open {
+        if matches!(task.scope, CaptureScope::OpenDirectory) {
             let valid=task.entries.first().filter(|_|task.entries.len()==1).is_some_and(|(row,expected)| {
                 c.capture_entries(task.binding.ticket.session,Some(*row))
                     .and_then(|current|crate::bound_open::validate(*row,expected,&current)).is_ok()
             });
             if !valid {task.fail_capture("Directory target or visible scope changed; no operation");continue;}
+        }
+        if matches!(task.scope, CaptureScope::Selection { .. }) {
+            // Background scans and metadata publications may refresh the view.
+            // Dispatch still requires the entire originally selected set at
+            // the same versions, in addition to fresh native verification.
+            match c.capture_entries(p.ticket.session, None) {
+                Ok(current) if current.len() == task.entries.len()
+                    && current.iter().zip(&task.entries).all(|((row, entry), (id, expected))|
+                        row == id && entry.same_file_version(expected)) => {}
+                Ok(_) => {
+                    task.fail_capture("captured source selection changed; no partial operation");
+                    continue;
+                }
+                Err(error) => {
+                    task.fail_capture(&error);
+                    continue;
+                }
+            }
         }
         if matches!(outcome, Outcome::Interrupted)
             && !matches!(task.purpose, Purpose::Capture { .. })

@@ -1862,6 +1862,11 @@ impl Window {
         self.active.get()
     }
 
+    /// Time since this window last received an input event.
+    pub fn time_since_last_input(&self) -> Duration {
+        self.last_input_timestamp.get().elapsed()
+    }
+
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
     /// On mac, this is equivalent to `is_window_active`.

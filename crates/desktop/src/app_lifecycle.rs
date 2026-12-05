@@ -7,8 +7,9 @@ mod launcher_close_policy;
 #[path = "background_memory.rs"]
 mod background_memory;
 use fm_platform_windows::tray::{self, Status, Tray};
+use fm_settings::runtime_preferences::TrayLeftAction;
 use launcher_close_policy::LastWindowClosed;
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}};
+use std::{collections::BTreeMap, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}};
 
 static NATIVE_STATUS: OnceLock<Arc<Status>> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -19,7 +20,6 @@ struct Coordinator {
     operations: Entity<OperationHub>,
     windows: BTreeMap<isize, AnyWindowHandle>,
     registered_window: bool,
-    hidden: BTreeSet<isize>,
     memory_release_at: Option<Instant>,
     last: Option<isize>,
     exit_started: Option<Instant>,
@@ -47,7 +47,7 @@ fn tray_text() -> tray::Text {
 #[cfg(all(windows,feature="lertaro-runtime"))]
 pub(super) fn has_shown_file_window(cx: &App) -> bool {
     cx.try_global::<Coordinator>().is_some_and(|coordinator| {
-        coordinator.windows.keys().any(|window| !coordinator.hidden.contains(window))
+        !coordinator.windows.is_empty()
     })
 }
 pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<fm_settings::single_instance::Primary>>, cx: &mut App) {
@@ -55,11 +55,11 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
     cx.set_quit_on_last_window_closed(false);
     #[cfg(all(windows,feature="lertaro-runtime"))]
     LAUNCHER_ONLY.store(crate::search_process::launcher(), Ordering::Release);
-    let tray = match Tray::start(tray_text()) {
+    let tray = match Tray::start_visible(tray_text(), tray_visible(cx)) {
         Ok(tray) => { let _ = NATIVE_STATUS.set(tray.status()); Some(tray) }
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
-    cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(), hidden: BTreeSet::new(),
+    cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(),
         registered_window: false, last: None, exit_started: None, observed: None, memory_release_at: None,
         #[cfg(feature="experimental-compact-index")] compact_failure_reported:false });
     cx.spawn(async move |cx| loop {
@@ -72,6 +72,13 @@ pub(super) fn exiting() -> bool { EXITING.load(Ordering::Acquire) }
 pub(super) fn launcher_only() -> bool { LAUNCHER_ONLY.load(Ordering::Acquire) }
 pub(super) fn ready(cx: &App) -> bool {
     !exiting() && cx.try_global::<Coordinator>().and_then(|c|c.tray.as_ref()).is_some_and(Tray::ready)
+}
+fn tray_visible(_cx: &App) -> bool {
+    #[cfg(all(windows, feature = "lertaro-runtime"))]
+    if crate::search_process::launcher() {
+        return quick_hotkey::launcher_enabled(&settings::entity(_cx).read(_cx).prefs);
+    }
+    true
 }
 pub(super) fn register(window: AnyWindowHandle, hwnd: isize, cx: &mut App) {
     if hwnd==0 { return; }
@@ -88,33 +95,15 @@ fn cull(cx: &mut App) {
     let live=cx.windows();
     if cx.try_global::<Coordinator>().is_some() { let c=cx.global_mut::<Coordinator>();
         c.windows.retain(|_,handle|live.contains(handle));
-        c.hidden.retain(|hwnd|c.windows.contains_key(hwnd));
         if c.last.is_some_and(|hwnd|!c.windows.contains_key(&hwnd)) { c.last=c.windows.keys().next_back().copied(); }
     }
-}
-/// Return true only when the owned window was actually hidden with a registered icon.
-pub(super) fn background_on_close(window: &mut Window, cx: &mut App) -> bool {
-    let keep_background = settings::entity(cx).read(cx).prefs.runtime.background_after_close;
-    if !launcher_close_policy::hide_file_window(keep_background, ready(cx)) { return false; }
-    cull(cx);
-    let handle=window.window_handle();
-    let hwnd=cx.global::<Coordinator>().windows.iter().find_map(|(hwnd,h)|(*h==handle).then_some(*hwnd));
-    let Some(hwnd)=hwnd else { return false; };
-    if !tray::hide_owned_window(hwnd) { return false; }
-    let c=cx.global_mut::<Coordinator>();c.hidden.insert(hwnd);c.last=Some(hwnd);
-    schedule_memory_release(cx);
-    record(serde_json::json!({"event":"window_hidden_to_tray","hwnd":hwnd,"reason":"background_preference"}));
-    lifecycle::refresh_runtime();
-    true
 }
 fn restore(cx: &mut App, all: bool) -> bool {
     cull(cx);
     let targets={
-        let c=cx.global_mut::<Coordinator>();
+        let c=cx.global::<Coordinator>();
         let target=c.last.filter(|hwnd|c.windows.contains_key(hwnd)).or_else(||c.windows.keys().next_back().copied());
-        let selected:Vec<_>=c.windows.iter().filter(|(hwnd,_)|all||Some(**hwnd)==target).map(|(hwnd,h)|(*hwnd,*h)).collect();
-        for (hwnd,_) in &selected { c.hidden.remove(hwnd); }
-        selected
+        c.windows.iter().filter(|(hwnd,_)|all||Some(**hwnd)==target).map(|(hwnd,h)|(*hwnd,*h)).collect::<Vec<_>>()
     };
     let mut restored=false;
     for (hwnd,handle) in targets {
@@ -130,8 +119,10 @@ fn restore(cx: &mut App, all: bool) -> bool {
 fn last_file_window_closed(cx: &App) -> LastWindowClosed {
     #[cfg(all(windows,feature="lertaro-runtime"))]
     if crate::search_process::manager() { return LastWindowClosed::Exit; }
-    let keep_launcher = settings::entity(cx).read(cx).prefs.search.keep_launcher_after_close;
-    launcher_close_policy::last_file_window_closed(keep_launcher, ready(cx))
+    launcher_close_policy::last_file_window_closed(
+        settings::entity(cx).read(cx).prefs.keep_background_after_close(),
+        ready(cx),
+    )
 }
 
 fn no_file_windows(cx: &App) -> bool {
@@ -157,8 +148,14 @@ pub(crate) fn primary_window(cx: &mut App) -> Option<WindowHandle<Browser>> {
 pub(super) fn restore_or_reopen(cx: &mut App) -> bool {
     #[cfg(all(windows,feature="lertaro-runtime"))]
     if crate::search_process::restore_manager(cx) { return true; }
-    if restore(cx, false) { return true; }
-    no_file_windows(cx) && primary_window(cx).is_some_and(|handle| restore_exact(handle.into(), cx))
+    let restored = restore(cx, false)
+        || (no_file_windows(cx) && primary_window(cx).is_some_and(|handle| restore_exact(handle.into(), cx)));
+    if restored && let Some(handle) = cx.try_global::<IndependentSearchWindow>().map(|search| search.0) {
+        let _ = handle.update(cx, |browser, _, cx| {
+            browser.quick_dismiss_with_duration(false, Duration::ZERO, cx);
+        });
+    }
+    restored
 }
 /// True means this local close must retain the window. Only the global
 /// coordinator removes compact business windows after actual Drained.
@@ -241,6 +238,13 @@ fn poll(cx: &mut App) {
     // Leave requests pending during initial window construction. ACK only a UI
     // restoration of a registered live window, never an arbitrary external HWND.
     cull(cx);
+    if no_file_windows(cx) && !exiting() {
+        shared_preferences::entity(cx).update(cx, |state, cx| state.poll(cx));
+    }
+    #[cfg(all(windows, feature = "native-search-default"))]
+    if !exiting() && crate::native_search_runtime::changed() {
+        cx.refresh_windows();
+    }
     if exiting() || launcher_only() || !cx.global::<Coordinator>().windows.is_empty() {
         let activation=cx.global::<Coordinator>().activation.clone();
         for _ in 0..2 {
@@ -254,10 +258,14 @@ fn poll(cx: &mut App) {
         }
     }
     remember_live_indexes(cx);
-    let menu=settings::entity(cx).read(cx).prefs.runtime.tray_left_action==fm_settings::runtime_preferences::TrayLeftAction::ShowMenu;
+    let left_action = match settings::entity(cx).read(cx).prefs.tray_left_action() {
+        TrayLeftAction::RestoreWindow => tray::LeftAction::RestoreWindow,
+        TrayLeftAction::OpenLauncher => tray::LeftAction::OpenLauncher,
+    };
+    let tray_visible = tray_visible(cx);
     let (restore_request,search_request,exit_request,available,changed)={
         let c=cx.global_mut::<Coordinator>();
-        let (show,search,exit)=c.tray.as_ref().map_or((false,false,false),|t|{t.set_left_opens_menu(menu);t.set_text(tray_text());t.take_requests()});
+        let (show,search,exit)=c.tray.as_ref().map_or((false,false,false),|t|{t.set_visible(tray_visible);t.set_left_action(left_action);t.set_text(tray_text());t.take_requests()});
         let snapshot=c.tray.as_ref().map(|t|t.status().snapshot());
         let next=snapshot.as_ref().map(|s|(s.ready,s.registrations,s.taskbar_created));
         let changed=c.observed!=next;c.observed=next;
@@ -266,7 +274,7 @@ fn poll(cx: &mut App) {
     if changed {
         record(serde_json::json!({"event":"tray_status","status":native_snapshot()}));
         // If Explorer/icon recovery fails, hidden windows regain an exit surface.
-        if !available && !exiting() && !exit_request {
+        if tray_visible && !available && !exiting() && !exit_request {
             if launcher_only() {
                 if !restore_or_reopen(cx) { request_exit(cx); }
             } else {
@@ -278,12 +286,11 @@ fn poll(cx: &mut App) {
     }
     if exit_request {request_exit(cx);}
     else if search_request&&!exiting() {
-        // Do not restore any folder window. This also works when another app owns the hotkey.
         quick_hotkey::open(cx);
         record(serde_json::json!({"event":"quick_opened_from_tray"}));
     }
     else if restore_request&&!exiting() {restore_or_reopen(cx);}
-    if launcher_only() && !exiting() { quick_hotkey::release_hidden_window(cx); }
+    if !exiting() { quick_hotkey::release_hidden_window(cx); }
     background_memory::poll(cx);
     crate::updates::tick(cx);
     if exiting() {progress_exit(cx);}
@@ -297,7 +304,7 @@ fn restore_exact(handle:AnyWindowHandle,cx:&mut App)->bool {
     }
     if !tray::restore_owned_window(hwnd){return false;}
     let restored=handle.update(cx,|_,w,_|{w.activate_window();w.refresh();}).is_ok();
-    if restored {let c=cx.global_mut::<Coordinator>();c.hidden.remove(&hwnd);c.last=Some(hwnd);}
+    if restored {cx.global_mut::<Coordinator>().last=Some(hwnd);}
     lifecycle::refresh_runtime();restored
 }
 #[cfg(all(windows, feature = "lertaro-runtime"))]
@@ -491,7 +498,7 @@ pub(super) fn after_window_closed(cx: &mut App) {
     }
     if exiting() || !no_file_windows(cx) { return; }
     match last_file_window_closed(cx) {
-        LastWindowClosed::KeepLauncher => {
+        LastWindowClosed::KeepBackground => {
             if !LAUNCHER_ONLY.swap(true, Ordering::AcqRel) {
                 record(serde_json::json!({"event":"launcher_residency_entered"}));
                 lifecycle::refresh_runtime();
@@ -507,19 +514,9 @@ pub(crate) fn schedule_memory_release(cx: &mut App) {
     }
 }
 
-pub(crate) fn window_in_tray(hwnd: isize, cx: &App) -> bool {
-    cx.try_global::<Coordinator>().is_some_and(|state| state.hidden.contains(&hwnd))
-        && !tray::visible_owned_window(hwnd)
-}
-
 impl Browser {
-    pub(super) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.session_close_hidden && self.session_closing.is_some() {return false;}
-        if self.is_primary&&background_on_close(window,cx) {
-            self.session_closing=None;self.session_close_ready=false;self.session_close_failed=false;
-            self.persist_workspace(cx);
-            return false;
-        }
         if compact_owns_window_close(cx){return false;}
         if !workspace_host::panes_close_idle(self,cx) {
             self.operation_error(fm_settings::localization::tr("请完成分栏中的编辑或等待操作结束后关闭").into(),cx);

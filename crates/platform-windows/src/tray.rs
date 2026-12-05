@@ -28,6 +28,7 @@ pub const MENU_EXIT: usize = 2;
 pub const MENU_SEARCH: usize = 3;
 const RETRY_TIMER: usize = 1;
 const TEXT_CHANGED: u32 = WM_APP + 0x47;
+const VISIBILITY_CHANGED: u32 = WM_APP + 0x48;
 
 /// The desktop supplies resource-backed text; the native thread owns Shell updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,14 @@ pub struct Text {
     pub search: &'static str,
     pub exit: &'static str,
 }
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum LeftAction {
+    RestoreWindow,
+    OpenLauncher,
+}
+
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 
@@ -56,6 +65,7 @@ pub struct Snapshot {
 pub struct Status {
     hwnd: AtomicIsize,
     ready: AtomicBool,
+    visible: AtomicBool,
     icon_alive: AtomicBool,
     stopped: AtomicBool,
     registrations: AtomicU32,
@@ -70,10 +80,10 @@ pub struct Status {
     text: Mutex<Text>,
 }
 impl Status {
-    fn new(text: Text) -> Self {
+    fn new(text: Text, visible: bool) -> Self {
         Self { hwnd: 0.into(), ready: false.into(), icon_alive: false.into(), stopped: false.into(),
             registrations: 0.into(), unregisters: 0.into(), taskbar_created: 0.into(),
-            error: Mutex::new(None), stop: false.into(), restore: false.into(), search: false.into(), exit: false.into(), left_action: 0.into(), text: Mutex::new(text) }
+            visible: visible.into(), error: Mutex::new(None), stop: false.into(), restore: false.into(), search: false.into(), exit: false.into(), left_action: 0.into(), text: Mutex::new(text) }
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot { owner_window: self.hwnd.load(Ordering::Acquire), icon_id: ICON_ID,
@@ -93,7 +103,10 @@ pub struct Tray {
 }
 impl Tray {
     pub fn start(text: Text) -> std::io::Result<Self> {
-        let status = Arc::new(Status::new(text));
+        Self::start_visible(text, true)
+    }
+    pub fn start_visible(text: Text, visible: bool) -> std::io::Result<Self> {
+        let status = Arc::new(Status::new(text, visible));
         let worker = status.clone();
         let thread = thread::Builder::new().name("fm-notification-icon".into()).spawn(move || {
             if let Err(error) = run(worker.clone()) { worker.error(error); }
@@ -105,7 +118,14 @@ impl Tray {
     }
     pub fn status(&self) -> Arc<Status> { self.status.clone() }
     pub fn ready(&self) -> bool { self.status.ready.load(Ordering::Acquire) }
-    pub fn set_left_opens_menu(&self, menu: bool) { self.status.left_action.store(u8::from(menu), Ordering::Release); }
+    pub fn set_visible(&self, visible: bool) {
+        if self.status.visible.swap(visible, Ordering::AcqRel) == visible { return; }
+        let hwnd = self.status.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), VISIBILITY_CHANGED, WPARAM(0), LPARAM(0)) };
+        }
+    }
+    pub fn set_left_action(&self, action: LeftAction) { self.status.left_action.store(action as u8, Ordering::Release); }
     pub fn set_text(&self, text: Text) {
         let mut current = self.status.text.lock().unwrap_or_else(|e| e.into_inner());
         if *current == text { return; }
@@ -175,7 +195,7 @@ impl Native {
     }
     fn add(&self) {
         self.remove();
-        if self.status.stop.load(Ordering::Acquire) { return; }
+        if self.status.stop.load(Ordering::Acquire) || !self.status.visible.load(Ordering::Acquire) { return; }
         let mut data = self.data();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = CALLBACK_MESSAGE;
@@ -223,6 +243,11 @@ impl Native {
             MENU_EXIT => self.status.exit.store(true, Ordering::Release),
             _ => {},
         }
+    }
+
+    fn activate_icon(&self) {
+        let open_search = self.status.left_action.load(Ordering::Acquire) == LeftAction::OpenLauncher as u8;
+        self.command(if open_search { MENU_SEARCH } else { MENU_RESTORE });
     }
 }
 struct Icon(HICON, Arc<Status>);
@@ -292,20 +317,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             return LRESULT(0);
         }
         match message {
+            VISIBILITY_CHANGED => {
+                native.add();
+                return LRESULT(0);
+            }
             CALLBACK_MESSAGE => {
                 let (id, event) = if native.version4.get() { (((l.0 as u32) >> 16) & 0xffff, l.0 as u32 & 0xffff) }
                     else { (w.0 as u32, l.0 as u32) };
                 if id != ICON_ID { return LRESULT(0); }
                 let point = POINT { x: w.0 as u16 as i16 as i32, y: (w.0 >> 16) as u16 as i16 as i32 };
                 match event {
-                    NIN_SELECT | NIN_KEYSELECT if native.version4.get() => {
-                        if native.status.left_action.load(Ordering::Acquire) == 1 { native.menu(point); }
-                        else { native.status.restore.store(true, Ordering::Release); }
-                    },
-                    WM_LBUTTONUP if !native.version4.get() => {
-                        if native.status.left_action.load(Ordering::Acquire) == 1 { native.menu(POINT{x:-1,y:-1}); }
-                        else { native.status.restore.store(true, Ordering::Release); }
-                    },
+                    NIN_SELECT | NIN_KEYSELECT if native.version4.get() => native.activate_icon(),
+                    WM_LBUTTONUP if !native.version4.get() => native.activate_icon(),
                     WM_CONTEXTMENU if native.version4.get() => native.menu(point),
                     WM_RBUTTONUP if !native.version4.get() => native.menu(POINT{x:-1,y:-1}),
                     _ => {},

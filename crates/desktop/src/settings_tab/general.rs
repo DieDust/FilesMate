@@ -2,6 +2,7 @@
 mod controls;
 mod scene;
 mod runtime;
+pub(super) use runtime::{KEEP_BACKGROUND_HELP, KEEP_BACKGROUND_LABEL};
 mod home_components;
 pub(super) use controls::TabTitleLimit;
 use super::appearance::{SettingsActionState, SettingsUi};
@@ -117,13 +118,22 @@ impl Browser {
         let home_controls = self.settings_home_switches(&prefs, cx);
         let home = self.startup_row(home_title, title_column, home_controls, cx).id(HOME_SWITCHES_REVEAL);
         let pin_controls = self.settings_default_pin_switches(&prefs, &page, cx);
+        use crate::quick_hotkey::{LAUNCHER_CONTROL, LAUNCHER_DETAIL, LAUNCHER_LABEL, LAUNCHER_SETTING};
+        let launcher = self.settings_toggle_available(
+            LAUNCHER_CONTROL, tr(LAUNCHER_LABEL), crate::quick_hotkey::launcher_enabled(&prefs),
+            self.preferences.read(cx).sidebar_writable(), Self::toggle_search_launcher, cx,
+        );
+        let launcher = self.settings_content_row(tr(LAUNCHER_LABEL), tr(LAUNCHER_DETAIL),
+            inner, d.toggle_width, launcher, cx).id(LAUNCHER_SETTING);
         let startup = div().w(px(inner)).min_w_0().flex_none().flex().flex_col()
             .gap(px(d.card_gap / 2.))
             .child(self.settings_search_reveal(STARTUP_OPENING_REVEAL, startup_opening, cx))
             .child(self.general_line(cx))
             .child(self.settings_search_reveal(HOME_SWITCHES_REVEAL, home, cx))
             .child(self.general_line(cx))
-            .child(self.startup_row(pin_title, title_column, pin_controls, cx));
+            .child(self.startup_row(pin_title, title_column, pin_controls, cx))
+            .child(self.general_line(cx))
+            .child(self.settings_search_reveal(LAUNCHER_SETTING, launcher, cx));
         let (background,tray_action) = self.general_runtime_controls(inner,inner,page.clone(),window,cx);
         let tray = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
             .child(background).child(self.general_line(cx)).child(tray_action);
@@ -157,7 +167,12 @@ impl Browser {
         let reset = self.settings_button(53412, fm_settings::localization::tr("恢复本页默认设置"), true, move |host, cx| {
             reset_page.update(cx, |ui, _| { ui.startup_picker = None; ui.dismiss_picker(false); });
             host.settings_workspace_command(WorkspaceCommand::Reset, cx);
-            host.preferences.update(cx, |state, cx| state.change(|p| {p.operations.notify = fm_contracts::operation_preferences::OperationPreferences::default().notify;p.runtime=Default::default();}, cx));
+            host.preferences.update(cx, |state, cx| state.change(|p| {
+                p.operations.notify = fm_contracts::operation_preferences::OperationPreferences::default().notify;
+                p.runtime = Default::default();
+                p.runtime.keep_background_after_close = Some(true);
+                p.extensions.remove(fm_settings::runtime_preferences::SEARCH_LAUNCHER_ENABLED);
+            }, cx));
         }, cx);
         use fm_settings::localization::tr;
         let gpu = window.graphics_rendering_status();

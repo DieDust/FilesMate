@@ -4,12 +4,13 @@ use std::{
     io::Read,
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command as ProcessCommand, Stdio},
+    process::{Child, ChildStdout, Command as ProcessCommand, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -19,6 +20,10 @@ use windows::Win32::{
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
+static SUPERVISOR: OnceLock<Result<SyncSender<Work>, String>> = OnceLock::new();
+const IDLE_LIFETIME: Duration = Duration::from_secs(4);
+const WORKER_LIFETIME: Duration = Duration::from_secs(45);
+const WORKER_INVENTORIES: usize = 16;
 
 pub fn helper_slot_busy() -> bool {
     BUSY.load(Ordering::Acquire)
@@ -71,6 +76,26 @@ impl Drop for Slot {
         BUSY.store(false, Ordering::Release);
     }
 }
+
+struct Work {
+    executable: PathBuf,
+    request: Request,
+    commands: Receiver<Command>,
+    events: SyncSender<Event>,
+    cancel: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+    stopped: Arc<AtomicBool>,
+    _slot: Slot,
+}
+
+fn supervisor() -> Result<&'static SyncSender<Work>, String> {
+    SUPERVISOR.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("fm-shell-supervisor".into())
+            .spawn(move || supervise(rx)).map_err(|e| e.to_string())?;
+        Ok(tx)
+    }).as_ref().map_err(Clone::clone)
+}
 pub struct Session {
     token: u64,
     mode: Mode,
@@ -83,6 +108,9 @@ pub struct Session {
 impl Session {
     pub fn token(&self) -> u64 {
         self.token
+    }
+    pub fn is_interactive(&self) -> bool {
+        self.mode == Mode::Interactive
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
@@ -189,28 +217,18 @@ pub fn start(executable: &Path, request: Request) -> Result<Session, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let pid = Arc::new(AtomicU32::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
-    let worker_stopped = stopped.clone();
     let token = request.token;
     let mode = request.mode;
-    let worker_cancel = cancel.clone();
-    let worker_pid = pid.clone();
-    let executable = executable.to_path_buf();
-    std::thread::Builder::new()
-        .name("fm-shell-supervisor".into())
-        .spawn(move || {
-            let _slot = slot;
-            supervise(
-                executable,
-                request,
-                commands,
-                events,
-                worker_cancel,
-                worker_pid,
-            );
-            drop(_slot);
-            worker_stopped.store(true, Ordering::Release);
-        })
-        .map_err(|e| e.to_string())?;
+    supervisor()?.try_send(Work {
+        executable: executable.to_path_buf(),
+        request,
+        commands,
+        events,
+        cancel: cancel.clone(),
+        pid: pid.clone(),
+        stopped: stopped.clone(),
+        _slot: slot,
+    }).map_err(|e| e.to_string())?;
     Ok(Session {
         token,
         mode,
@@ -236,75 +254,97 @@ fn stop(child: &mut Child) -> bool {
     }
     false
 }
-fn supervise(
+struct Worker {
     executable: PathBuf,
-    request: Request,
-    commands: Receiver<Command>,
-    events: SyncSender<Event>,
-    cancel: Arc<AtomicBool>,
-    pid: Arc<AtomicU32>,
-) {
-    let token = request.token;
-    let mut invocation = false;
-    let mut child: Option<Child> = None;
-    let mut job = None;
-    let mut writer = None;
-    let result = (|| -> Result<(), String> {
-        if cancel.load(Ordering::Acquire) {
-            let _ = events.try_send(Event::Closed { token });
-            return Ok(());
-        }
-        validate_owner(&request)?;
-        // The executable waits for a framed request before loading any COM extension.
-        child = Some(
-            ProcessCommand::new(executable)
-                .arg("--fm-native-menu-host-v1")
-                .creation_flags(0x08000000)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?,
-        );
-        let process = child.as_mut().unwrap();
-        job = Some(Job::bind(process)?);
-        pid.store(process.id(), Ordering::Release);
-        let mut input = process.stdin.take().ok_or("Missing helper input")?;
-        let mut output = process.stdout.take().ok_or("Missing helper output")?;
-        let (writes, write_rx) = mpsc::sync_channel::<Command>(4);
-        let (write_errors, error_rx) = mpsc::sync_channel(1);
-        let initial = request.clone();
-        writer = Some(
-            std::thread::Builder::new()
-                .name("fm-shell-output".into())
-                .spawn(move || {
-                    let result = (|| {
-                        write_frame(&initial, &mut input, REQUEST_LIMIT)?;
-                        while let Ok(command) = write_rx.recv() {
-                            write_frame(&command, &mut input, REQUEST_LIMIT)?;
-                        }
-                        Ok::<(), String>(())
-                    })();
-                    if let Err(e) = result {
-                        let _ = write_errors.try_send(e);
+    mode: Mode,
+    created: Instant,
+    inventories: usize,
+    child: Child,
+    _job: Job,
+    output: ChildStdout,
+    writes: Option<SyncSender<Input>>,
+    write_error: Receiver<String>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn launch(executable: &Path, mode: Mode) -> Result<Self, String> {
+        let mut child = ProcessCommand::new(executable)
+            .arg("--fm-native-menu-host-v1")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn().map_err(|e| e.to_string())?;
+        let pipes = (|| {
+            let job = Job::bind(&child)?;
+            let mut input = child.stdin.take().ok_or("Missing helper input")?;
+            let output = child.stdout.take().ok_or("Missing helper output")?;
+            let (writes, receive) = mpsc::sync_channel::<Input>(4);
+            let (write_errors, write_error) = mpsc::sync_channel(1);
+            let writer = std::thread::Builder::new().name("fm-shell-output".into()).spawn(move || {
+                while let Ok(message) = receive.recv() {
+                    if let Err(error) = write_frame(&message, &mut input, REQUEST_LIMIT) {
+                        let _ = write_errors.try_send(error);
+                        break;
                     }
-                })
-                .map_err(|e| e.to_string())?,
-        );
+                }
+            }).map_err(|error| error.to_string())?;
+            Ok::<_, String>((job, output, writes, write_error, writer))
+        })();
+        match pipes {
+            Ok((_job, output, writes, write_error, writer)) => Ok(Self {
+                executable: executable.into(), mode, created: Instant::now(), inventories: 0, child, _job,
+                output, writes: Some(writes), write_error, writer: Some(writer),
+            }),
+            Err(error) => {
+                if !stop(&mut child) { QUARANTINED.store(true, Ordering::Release); }
+                Err(error)
+            }
+        }
+    }
+
+    fn within_reuse_budget(&self) -> bool {
+        self.created.elapsed() < WORKER_LIFETIME && self.inventories < WORKER_INVENTORIES
+    }
+
+    fn accepts(&mut self, work: &Work) -> bool {
+        self.mode.can_reuse_worker() && self.mode == work.request.mode && self.executable == work.executable
+            && self.within_reuse_budget() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send(&self, input: Input) -> Result<(), String> {
+        self.writes.as_ref().ok_or("Helper input is closed")?.try_send(input).map_err(|e| e.to_string())
+    }
+
+    fn transact(&mut self, work: &Work, invocation: &mut bool) -> Result<bool, String> {
+        let Work { request, commands, events, cancel, pid, .. } = work;
+        let token = request.token;
+        pid.store(self.child.id(), Ordering::Release);
+        self.send(Input::Open(request.clone()))?;
+        self.inventories += 1;
         let mut buffer = Vec::new();
         let mut deadline = Instant::now() + Duration::from_secs(15);
         let mut closing = None;
         let mut ready = false;
+        let mut classic_only = false;
         let mut selected = None;
         let mut terminal = false;
+        let mut popup_requested = false;
         loop {
-            if let Ok(error) = error_rx.try_recv() {
+            if let Ok(error) = self.write_error.try_recv() {
                 return Err(format!("Helper input failed: {error}"));
             }
-            if (cancel.load(Ordering::Acquire) || validate_owner(&request).is_err())
+            if (cancel.load(Ordering::Acquire) || validate_owner(request).is_err())
                 && closing.is_none()
             {
-                let _ = writes.try_send(Command::Close { token });
+                // A query still inside third-party discovery cannot process Close.
+                // No user verb has been admitted, so release the isolated worker slot now.
+                if request.mode == Mode::Interactive && !ready {
+                    let _ = events.try_send(Event::Closed { token });
+                    return Ok(false);
+                }
+                self.send(Input::Command(Command::Close { token }))?;
                 closing = Some(Instant::now());
             }
             if closing.is_none() {
@@ -317,7 +357,11 @@ fn supervise(
                             return Err("Native menu projection is not enabled".into());
                         }
                         Command::Expand {..} => {deadline=Instant::now()+Duration::from_secs(15);}
-                        Command::Show { .. } | Command::Choose { .. } | Command::ChooseNode { .. } => {
+                        Command::Show { .. } => {
+                            popup_requested = true;
+                            deadline = Instant::now() + Duration::from_secs(600);
+                        }
+                        Command::Choose { .. } | Command::ChooseNode { .. } => {
                             deadline = Instant::now() + Duration::from_secs(600)
                         }
                         Command::Invoke { offset, .. }
@@ -326,18 +370,18 @@ fn supervise(
                             return Err("No matching user-selected command to authorize".into());
                         }
                         Command::Invoke { .. } => {
-                            invocation = true;
+                            *invocation = true;
                             deadline = Instant::now() + Duration::from_secs(600);
                         }
                         _ => {}
                     }
-                    writes.try_send(command).map_err(|e| e.to_string())?;
+                    self.send(Input::Command(command))?;
                 }
             }
             let mut available = 0;
             let peek = unsafe {
                 PeekNamedPipe(
-                    output.as_raw_handle(),
+                    self.output.as_raw_handle(),
                     std::ptr::null_mut(),
                     0,
                     std::ptr::null_mut(),
@@ -347,11 +391,8 @@ fn supervise(
             };
             if peek != 0 && available > 0 {
                 let mut chunk = vec![0; available.min(64 * 1024) as usize];
-                let count = output.read(&mut chunk).map_err(|e| e.to_string())?;
+                let count = self.output.read(&mut chunk).map_err(|e| e.to_string())?;
                 buffer.extend_from_slice(&chunk[..count]);
-                if buffer.len() > RESPONSE_LIMIT + 4 {
-                    return Err("Helper output exceeds frame budget".into());
-                }
                 while buffer.len() >= 4 {
                     let size = u32::from_le_bytes(buffer[..4].try_into().unwrap()) as usize;
                     if size == 0 || size > RESPONSE_LIMIT {
@@ -376,38 +417,54 @@ fn supervise(
                         ..
                     } = &mut event
                     {
-                        *invocation_may_have_started |= invocation;
+                        *invocation_may_have_started |= *invocation;
                     }
                     match &event {
-                        Event::Ready(_) => {
+                        Event::ClassicReady(_) if !ready && request.mode == Mode::Interactive => {
+                            classic_only = true;
                             ready = true;
                             deadline = Instant::now() + Duration::from_secs(120);
                         }
+                        Event::Ready(_) if !ready => {
+                            ready = true;
+                            deadline = Instant::now() + Duration::from_secs(120);
+                        }
+                        Event::Ready(_) if classic_only && selected.is_none() => {
+                            classic_only = false;
+                        }
+                        Event::ClassicReady(_) | Event::Ready(_) => return Err("Unexpected inventory response".into()),
                         Event::Expanded {..} | Event::ExpansionFailed {..} => {deadline=Instant::now()+Duration::from_secs(120);}
                         Event::Selected { offset, .. } => {
                             selected = Some(*offset);
                             deadline = Instant::now() + Duration::from_secs(30);
                         }
-                        Event::InvokeStarted { .. } => invocation = true,
+                        Event::InvokeStarted { .. } => *invocation = true,
                         Event::Closed { .. } | Event::Submitted { .. } | Event::Failed { .. } => {
                             terminal = true;
                             deadline = Instant::now() + Duration::from_secs(2);
                         }
                     }
-                    events
-                        .try_send(event)
-                        .map_err(|_| "Native menu result queue is full/closed")?;
+                    let closed = matches!(event, Event::Closed { .. });
+                    if closed && request.mode.can_reuse_worker() {
+                        // The receipt comes after the old menu and its identity leases are gone.
+                        let _ = events.try_send(event);
+                        let normal_close = closing.is_some()
+                            || (request.mode == Mode::PopupOnly && popup_requested);
+                        return Ok(normal_close && ready && !classic_only && !*invocation
+                            && selected.is_none() && buffer.is_empty());
+                    }
+                    events.try_send(event).map_err(|_| "Native menu result queue is full/closed")?;
                 }
             }
-            if let Some(status) = process.try_wait().map_err(|e| e.to_string())? {
+            if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
                 if available > 0 {
                     continue;
                 } // Drain the receipt written immediately before exit.
                 if terminal && status.success() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if terminal {
-                    return Ok(());
+                    return Ok(false);
                 } // A typed failure already explains this exit.
                 return Err(format!(
                     "Native menu helper exited without a terminal receipt ({status})"
@@ -416,9 +473,9 @@ fn supervise(
             if closing
                 .is_some_and(|started: Instant| started.elapsed() >= Duration::from_millis(300))
             {
-                if !invocation {
+                if !*invocation {
                     let _ = events.try_send(Event::Closed { token });
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(
                     "Menu closed after invocation authorization; external outcome is unknown"
@@ -426,7 +483,7 @@ fn supervise(
                 );
             }
             if Instant::now() >= deadline {
-                return Err(if invocation {
+                return Err(if *invocation {
                     "Shell invocation timed out; external outcome is unknown"
                 } else {
                     "Native Shell menu timed out"
@@ -435,38 +492,73 @@ fn supervise(
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-    })();
-    if let Some(process) = child.as_mut() {
-        if !stop(process) {
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.writes.take();
+        if !stop(&mut self.child) {
             QUARANTINED.store(true, Ordering::Release);
         }
-    }
-    drop(job); // Only our helper is in this job; spawned external applications break away.
-    if let Some(writer) = writer {
-        let _ = crate::cancel_thread_io(&writer);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !writer.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        if let Some(writer) = self.writer.take() {
+            let _ = crate::cancel_thread_io(&writer);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !writer.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if writer.is_finished() {
+                let _ = writer.join();
+            } else {
+                QUARANTINED.store(true, Ordering::Release);
+            }
         }
-        if writer.is_finished() {
-            let _ = writer.join();
-        } else {
-            QUARANTINED.store(true, Ordering::Release);
+    }
+}
+
+fn supervise(queue: Receiver<Work>) {
+    let mut worker: Option<Worker> = None;
+    loop {
+        let work = match queue.recv_timeout(IDLE_LIFETIME) {
+            Ok(work) => work,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                worker = None;
+                let Ok(work) = queue.recv() else { break; };
+                work
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let token = work.request.token;
+        let mut invocation = false;
+        let result = (|| {
+            if work.cancel.load(Ordering::Acquire) {
+                let _ = work.events.try_send(Event::Closed { token });
+                return Ok(false);
+            }
+            validate_owner(&work.request)?;
+            if !worker.as_mut().is_some_and(|worker| worker.accepts(&work)) {
+                worker = None;
+                if QUARANTINED.load(Ordering::Acquire) {
+                    return Err("Owned helper cleanup was not confirmed; further launches quarantined".into());
+                }
+                worker = Some(Worker::launch(&work.executable, work.request.mode)?);
+            }
+            worker.as_mut().unwrap().transact(&work, &mut invocation)
+        })();
+        if !matches!(result, Ok(true)) || worker.as_ref().is_some_and(|worker| !worker.within_reuse_budget()) {
+            worker = None;
         }
-    }
-    pid.store(0, Ordering::Release);
-    if let Err(message) = result {
-        let _ = events.try_send(Event::Failed {
-            token,
-            message,
-            invocation_may_have_started: invocation,
-        });
-    }
-    if QUARANTINED.load(Ordering::Acquire) {
-        let _ = events.try_send(Event::Failed {
-            token,
-            message: "Owned helper cleanup was not confirmed; further launches quarantined".into(),
-            invocation_may_have_started: invocation,
-        });
+        work.pid.store(0, Ordering::Release);
+        if let Err(message) = result {
+            let _ = work.events.try_send(Event::Failed { token, message, invocation_may_have_started: invocation });
+        }
+        if QUARANTINED.load(Ordering::Acquire) {
+            let _ = work.events.try_send(Event::Failed { token,
+                message: "Owned helper cleanup was not confirmed; further launches quarantined".into(),
+                invocation_may_have_started: invocation });
+        }
+        let stopped = work.stopped.clone();
+        drop(work);
+        stopped.store(true, Ordering::Release);
     }
 }

@@ -15,6 +15,7 @@ pub(super) struct Layout {
     tree: Result<MenuTree, String>,
     quick: Vec<String>,
     pins: Rc<BTreeMap<u64, String>>,
+    pub(super) shows_shell_items: bool,
 }
 
 impl LayoutCache {
@@ -29,15 +30,22 @@ impl LayoutCache {
 
 impl Layout {
     fn compile(preferences: &ContextMenuPreferences) -> Self {
+        fn shows_shell_items(tree: &MenuTree, parent: Option<tree::NodeId>) -> bool {
+            tree.children(parent).into_iter().any(|node| match &node.kind {
+                tree::Kind::Command(key) => key == WINDOWS_EXTENSIONS || key.starts_with("shell:"),
+                _ => shows_shell_items(tree, Some(node.id)),
+            })
+        }
         let custom = preferences.tree.is_some() || !preferences.layout.is_empty();
         let tree = preferences.effective_tree();
+        let shows_shell_items = tree.as_ref().is_ok_and(|tree| shows_shell_items(tree, None));
         let pins = super::pinned::label_map(preferences, tree.as_ref().ok());
         let quick = preferences.quick_keys().into_iter().filter(|key| tree.as_ref().is_ok_and(|tree| {
             tree.children(None).iter().any(|item| {
                 matches!(&item.kind, tree::Kind::Command(command) if command == key)
             })
         })).collect();
-        Self { preferences: preferences.clone(), custom, tree, quick, pins }
+        Self { preferences: preferences.clone(), custom, tree, quick, pins, shows_shell_items }
     }
 
     pub(super) fn pinned(&self) -> super::pinned::Pinned {

@@ -60,7 +60,7 @@ pub(crate) struct State {
     pub navigation_drop_notice: Option<(u64,String)>,
     // Animation belongs to one exact committed order, never a later preference edit.
     pub pin_drop_motion: Option<(u64,Vec<u64>,Vec<u64>)>,
-    pub reference_kinds: std::rc::Rc<RefCell<std::collections::HashMap<(fm_contracts::FileId,std::path::PathBuf),Option<bool>>>>,
+    pub reference_kinds: crate::reference_surfaces::ReferenceKinds,
     pub insertion: crate::insertion_motion::Motion,
     pub file_tab_hover: crate::file_tab_hover::State,
     pub system_toggles: fm_platform_windows::system_integration::toggle_controls::Controls,
@@ -693,14 +693,16 @@ impl Browser {
             let external_owner = owner.clone();
             let file_can_drop = item.is_none_or(|(_, bookmark)| {
                 bookmark.unavailable.is_none() && kinds.borrow()
-                    .get(&(bookmark.directory.id, bookmark.directory.path.clone())).copied().flatten() != Some(false)
+                    .get(&(bookmark.directory.id, bookmark.directory.path.clone()))
+                    .and_then(crate::reference_surfaces::ReferenceKind::value) != Some(false)
             });
             let face = row.relative().top(px(offset))
                 .when(lifted, |face| face.opacity(0.))
                 .when_some(item, |row, (_, bookmark)| {
                     let payload = navigation::PinDrag { source, surface: bookmarks::Surface::Bar, id: bookmark.id,
                         original: bookmarks.clone(), label: bookmark.label.clone(),
-                        directory: kinds.borrow().get(&(bookmark.directory.id, bookmark.directory.path.clone())).copied().flatten(),
+                        directory: kinds.borrow().get(&(bookmark.directory.id, bookmark.directory.path.clone()))
+                            .and_then(crate::reference_surfaces::ReferenceKind::value),
                         theme: theme.clone() };
                     row.on_drag(payload, |drag: &navigation::PinDrag, _, _, cx| navigation::pin_drag_view(drag, cx))
                 });

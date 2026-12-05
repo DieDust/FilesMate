@@ -4,6 +4,7 @@ use fm_platform_windows::shell_menu::{self, Event, Request, Session, Snapshot};
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,10 +31,12 @@ pub struct Controller {
     branches:std::collections::BTreeMap<u32,ProjectedBranch>,
     expanding:std::collections::BTreeSet<u32>,
     session: Option<Session>,
+    started_at: Option<Instant>,
     binding: Option<Binding>,
     token: u64,
     phase: Phase,
     snapshot: Option<Snapshot>,
+    classic_only: bool,
     selected: Option<u32>,
     effects: ExternalEffects,
 }
@@ -42,10 +45,12 @@ impl Default for Controller {
         Self {
             branches:Default::default(),expanding:Default::default(),
             session: None,
+            started_at: None,
             binding: None,
             token: 0,
             phase: Phase::Closed,
             snapshot: None,
+            classic_only: false,
             selected: None,
             effects: ExternalEffects::default(),
         }
@@ -57,6 +62,9 @@ impl Controller {
     }
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
+    }
+    pub fn inventory_pending(&self) -> bool {
+        self.classic_only || self.phase == Phase::Constructing
     }
     pub fn branches(&self)->&std::collections::BTreeMap<u32,ProjectedBranch>{&self.branches}
     pub fn expansion_pending(&self) -> bool { !self.expanding.is_empty() }
@@ -84,6 +92,25 @@ impl Controller {
     }
     pub fn binding(&self) -> Option<Binding> {
         self.binding
+    }
+    /// Keep an untouched projected menu briefly after dismissal. This drops
+    /// the popup's authority until a new exact selection capture adopts it.
+    pub fn park_for_reopen(&mut self, binding: Binding) -> Option<Instant> {
+        if self.binding != Some(binding) || binding.menu_generation == 0
+            || !matches!(self.phase, Phase::Constructing | Phase::Ready)
+            || self.selected.is_some() || !self.branches.is_empty() || !self.expanding.is_empty()
+            || self.effects.files_may_have_changed
+            || self.session.as_ref().is_none_or(|session| !session.is_interactive() || session.is_stopped())
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let expires = (self.started_at? + Duration::from_secs(12)).min(now + Duration::from_secs(4));
+        if expires <= now {
+            return None;
+        }
+        self.binding = Some(Binding { menu_generation: 0, ..binding });
+        Some(expires)
     }
     /// The host has compared the complete actor-captured selection with the
     /// inventory target. Only an untouched inventory may enter the live menu.
@@ -129,11 +156,13 @@ impl Controller {
         request.token = token;
         let session = shell_menu::start(helper, request)?;
         self.session = Some(session);
+        self.started_at = Some(Instant::now());
         self.binding = Some(binding);
         self.token = token;
         self.phase = Phase::Constructing;
         self.branches.clear();self.expanding.clear();
         self.snapshot = None;
+        self.classic_only = false;
         self.selected = None;
         self.effects = ExternalEffects::default();
         Ok(())
@@ -205,6 +234,7 @@ impl Controller {
         }
         self.branches.clear();self.expanding.clear();
         self.snapshot = None;
+        self.classic_only = false;
         self.selected = None;
         if !matches!(
             self.phase,
@@ -246,9 +276,21 @@ impl Controller {
             return;
         }
         match event {
-            Event::Ready(snapshot) if self.phase == Phase::Constructing => {
+            Event::ClassicReady(snapshot) | Event::Ready(snapshot) if self.phase == Phase::Constructing => {
+                self.classic_only = matches!(event, Event::ClassicReady(_));
                 self.snapshot = Some(snapshot.clone());
                 self.phase = Phase::Ready;
+            }
+            Event::Ready(snapshot) if self.classic_only && matches!(self.phase, Phase::Ready | Phase::Showing) => {
+                self.classic_only = false;
+                if self.snapshot.as_ref().is_some_and(|base| snapshot.items.starts_with(&base.items)
+                    && snapshot.allocated_commands >= base.allocated_commands)
+                {
+                    self.snapshot = Some(snapshot.clone());
+                } else {
+                    self.close();
+                    self.phase = Phase::Failed("Windows changed the menu during inventory".into());
+                }
             }
             Event::Expanded {node,items,truncated,..} if self.phase==Phase::Ready && items.iter().all(|(id,_)|self.projected_item(*id).is_none()) && self.expanding.remove(node) => {
                 self.branches.insert(*node,ProjectedBranch{items:items.clone(),truncated:*truncated,error:false});
@@ -321,6 +363,37 @@ mod tests {
             context_menu3: true,
             native_required: true,
         })
+    }
+    #[test]
+    fn packaged_inventory_extends_the_live_classic_ids() {
+        let Event::Ready(mut original) = ready() else { unreachable!() };
+        let item = |id, label: &str| shell_menu::Item {
+            id, label: label.into(), enabled: true, checked: false, separator: false,
+            owner_drawn: false, owner_drawn_text: false, canonical_verb: None,
+            icon: None, submenu: false,
+        };
+        original.items.push(item(1, "Classic"));
+        original.total_top_level = 1;
+        let mut valid = original.clone();
+        valid.items.push(item(6, "Packaged"));
+        valid.total_top_level += 1;
+        valid.allocated_commands += 1;
+
+        let mut live = controller();
+        live.accept(&Event::ClassicReady(original.clone()));
+        assert_eq!(live.phase(), &Phase::Ready);
+        assert!(live.inventory_pending());
+        live.accept(&Event::Ready(valid.clone()));
+        assert!(!live.inventory_pending());
+        assert_eq!(live.projected_item(0), original.items.first());
+        assert_eq!(live.projected_item(1), valid.items.last());
+
+        let mut changed = controller();
+        changed.accept(&Event::ClassicReady(original));
+        valid.items.swap(0, 1);
+        changed.accept(&Event::Ready(valid));
+        assert!(matches!(changed.phase(), Phase::Failed(_)));
+        assert!(changed.snapshot().is_none());
     }
     #[test]
     fn native_shell_menu_recapture_changes_only_revision_after_native_selection() {

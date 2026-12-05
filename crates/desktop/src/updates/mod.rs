@@ -1,5 +1,7 @@
 //! FilesMate's GitHub release channel and in-app installation coordinator.
 mod release;
+mod mirrors;
+mod windows_proxy;
 mod transfer;
 mod ui;
 pub(crate) use release::current_notes;

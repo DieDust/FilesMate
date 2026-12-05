@@ -1,5 +1,4 @@
-//! Compatibility for the exact legacy registered Shell command, not general CLI cleanup.
-//! Keep the registration/journal unchanged. Authorize/inspect the recovered path normally.
+//! Decode exact registered Shell commands. The recovered path still requires normal read admission.
 use std::path::{Component, Path, Prefix};
 
 pub(crate) fn normalize_registered_open(args: &mut [String]) -> bool {
@@ -15,13 +14,19 @@ pub(crate) fn registered_open_literal(args:&[String])->Option<std::path::PathBuf
     literal_registered_open(args,&raw_command_line()?).map(std::path::PathBuf::from)
 }
 fn literal_registered_open(args:&[String],raw:&str)->Option<String>{
-    if args.len()!=4||args[1]!="--installed"||args[2]!="--open"
-        ||args[0].contains(['"','\0','\r','\n']) {return None;}
-    let prefix=format!("\"{}\" --installed --open \"",args[0]);
-    let literal=raw.strip_prefix(&prefix)?.strip_suffix('"')?;
-    if literal.contains(['"','\0','\r','\n'])||!filesystem_absolute(literal){return None;}
+    let literal = raw_registered_path(args, raw)?;
     if args[3]!=literal&&recover_registered_open(args,raw).as_deref()!=Some(literal){return None;}
     Some(literal.to_owned())
+}
+
+fn raw_registered_path<'a>(args: &[String], raw: &'a str) -> Option<&'a str> {
+    if args.len() != 4 || !matches!(args[1].as_str(), "--installed" | "--portable")
+        || args[2] != "--open" || args[0].contains(['"', '\0', '\r', '\n']) {
+        return None;
+    }
+    let prefix = format!("\"{}\" {} --open \"", args[0], args[1]);
+    let path = raw.strip_prefix(&prefix)?.strip_suffix('"')?;
+    (!path.contains(['"', '\0', '\r', '\n']) && filesystem_absolute(path)).then_some(path)
 }
 
 fn filesystem_absolute(path: &str) -> bool {
@@ -31,17 +36,7 @@ fn filesystem_absolute(path: &str) -> bool {
 }
 
 pub(crate) fn recover_registered_open(args: &[String], raw: &str) -> Option<String> {
-    // Both existing registration producers use this precise four-argument contract.
-    // Private/profile flags, extra arguments, aliases, and unquoted commands stay untouched.
-    if args.len() != 4 || args[1] != "--installed" || args[2] != "--open"
-        || !args[3].ends_with('"') || args[0].contains(['"', '\0', '\r', '\n']) {
-        return None;
-    }
-    let prefix = format!("\"{}\" --installed --open \"", args[0]);
-    let literal = raw.strip_prefix(&prefix)?.strip_suffix('"')?;
-    if literal.contains(['"', '\0', '\r', '\n']) || !filesystem_absolute(literal) {
-        return None;
-    }
+    let literal = raw_registered_path(args, raw)?;
     let slashes = literal.bytes().rev().take_while(|b| *b == b'\\').count();
     if slashes == 0 || slashes % 2 == 0 { return None; }
     // Match the actual Windows/Rust decoding, rather than trimming a suspicious value.
@@ -74,6 +69,15 @@ mod tests {
         (vec![exe.into(),"--installed".into(),"--open".into(),decoded],format!("\"{exe}\" --installed --open \"{path}\""))
     }
     #[test] fn root_legacy_literal_is_recovered_exactly(){let(a,r)=pair(r"C:\");assert_eq!(recover_registered_open(&a,&r).as_deref(),Some(r"C:\"));}
+    #[test]
+    fn portable_registration_preserves_drive_roots_and_literal_percent_names() {
+        for path in [r"E:\", r"E:\便携测试\%APPDATA%"] {
+            let (mut args, raw) = pair(path);
+            args[1] = "--portable".into();
+            let raw = raw.replacen(" --installed ", " --portable ", 1);
+            assert_eq!(literal_registered_open(&args, &raw).as_deref(), Some(path));
+        }
+    }
     #[test] fn spaces_unicode_and_symbols_preserved(){for p in [r"C:\folder with spaces\",r"C:\目录 & 100% [1]\",r"C:\a+b;=\"]{let(a,r)=pair(p);assert_eq!(recover_registered_open(&a,&r).as_deref(),Some(p));}}
     #[test] fn unc_and_extended_parse_only(){for p in [r"\\server\share\",r"\\server\share\folder with spaces\",r"\\?\C:\",r"\\?\UNC\server\share\"]{let(a,r)=pair(p);assert_eq!(recover_registered_open(&a,&r).as_deref(),Some(p));}}
     #[test] fn odd_multiple_trailing_slashes_preserved(){let p=r"C:\test\\\";let(a,r)=pair(p);assert_eq!(recover_registered_open(&a,&r).as_deref(),Some(p));}

@@ -1,8 +1,8 @@
 use fm_contracts::LocatedFile;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
-// v2 requires lazy projection; legacy v1 must fail before native COM setup.
-pub const VERSION: u16 = 2;
+// v4 frames allow sequential menus in the same isolated process.
+pub const VERSION: u16 = 4;
 pub const REQUEST_LIMIT: usize = 32 * 1024;
 pub const RESPONSE_LIMIT: usize = 512 * 1024;
 pub const ID_FIRST: u32 = 1;
@@ -13,6 +13,11 @@ pub enum Mode {
     Interactive,
     /// An explicit native popup needs no projected labels, icons or submenus.
     PopupOnly,
+}
+impl Mode {
+    pub(crate) fn can_reuse_worker(self) -> bool {
+        matches!(self, Self::Interactive | Self::PopupOnly)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
@@ -88,7 +93,14 @@ impl Command {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Input {
+    Open(Request),
+    Command(Command),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: u32,
     pub label: String,
@@ -109,7 +121,7 @@ pub struct Item {
 
 pub(crate) const MENU_ICON_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuIcon {
     pub width: u32,
     pub height: u32,
@@ -183,6 +195,7 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Event {
+    ClassicReady(Snapshot),
     Ready(Snapshot),
     Expanded { token:u64, node:u32, items:Vec<(u32,Item)>, truncated:bool },
     ExpansionFailed { token:u64, node:u32, message:String },
@@ -208,7 +221,7 @@ pub enum Event {
 impl Event {
     pub fn token(&self) -> u64 {
         match self {
-            Self::Ready(snapshot) => snapshot.token,
+            Self::ClassicReady(snapshot) | Self::Ready(snapshot) => snapshot.token,
             Self::Expanded {token,..} | Self::ExpansionFailed {token,..} | Self::Selected { token, .. }
             | Self::InvokeStarted { token }
             | Self::Submitted { token }
@@ -221,7 +234,7 @@ impl Event {
             return Err("Stale or mismatched Shell menu response".into());
         }
         match self {
-            Self::Ready(s)
+            Self::ClassicReady(s) | Self::Ready(s)
                 if s.items.len() > 128
                     || s.items.iter().any(|i| i.label.len() > 8192 || i.canonical_verb.as_ref().is_some_and(|v| v.len() > 1024))
                     || !icon_bytes(s.items.iter().map(icon_size))

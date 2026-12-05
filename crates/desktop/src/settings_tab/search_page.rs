@@ -165,7 +165,7 @@ impl Browser {
         // The process-owned registration reports conflicts in the shared feedback surface.
         let hotkey_settings = self.render_global_hotkey_settings(inner, frame, window, cx);
         let launcher=self.settings_card("settings-search-launcher",
-            fm_settings::localization::tr("快捷键与后台搜索"),width,hotkey_settings,cx);
+            fm_settings::localization::tr("搜索快捷键"),width,hotkey_settings,cx);
         let advanced = self.settings_disclosure(
             53640,
             fm_settings::localization::tr("高级查询选项"),

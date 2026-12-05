@@ -15,6 +15,10 @@ Run **Package Windows releases** with an existing release tag from the Actions t
 
 [Package Windows releases](https://github.com/DieDust/FilesMate/actions/workflows/package-windows.yml) · [Runtime inputs](../installer/runtime/README.md)
 
+Installers can be fetched through a mirror after FilesMate verifies the installer size and SHA-256 from GitHub or the signed update record. To let a mirror provide the version check as well, publish `FilesMate-Update-x64.json` on the prerelease named `update-channel`, after attaching the versioned installer. The **Attach** job refreshes this record when the `FILESMATE_UPDATE_SIGNING_SEED` Actions secret contains the Base64-encoded Ed25519 seed matching the public key in `crates/desktop/src/updates/publisher-ed25519.pub`.
+
+The Windows release account can also sign locally with `python installer/build/Sign-Update.py sign <tag> <installer.exe> FilesMate-Update-x64.json --notes <release-notes.md>`. The local signing key uses Windows DPAPI in the release account. The public key is part of the application image. Keep the publisher key available for future releases.
+
 To try the desktop build in a disposable profile, place a text file named `.filesmate-portable` containing `FilesMate portable v1` beside the executable. Launch from that writable folder. Settings and other profile files are written to the adjacent `FilesMateData` directory.
 
 ## Runtime components

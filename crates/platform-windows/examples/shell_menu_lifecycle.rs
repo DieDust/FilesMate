@@ -38,7 +38,7 @@ fn main() -> Result<(), String> {
     let mut cases = Vec::new();
     for (i, timeout) in [false, true].into_iter().enumerate() {
         let request = Request {
-            version: 1,
+            version: shell_menu::VERSION,
             token: i as u64 + 20,
             parent_pid: std::process::id(),
             owner: 0,

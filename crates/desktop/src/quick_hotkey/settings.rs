@@ -193,7 +193,7 @@ impl Browser {
         true
     }
     pub(crate) fn apply_global_hotkey(&mut self,cx:&mut Context<Self>) {
-        if self.pref_hotkey.read(cx).buffer.marked.is_some() {return;}
+        if !enabled(&self.preferences.read(cx).prefs) || self.pref_hotkey.read(cx).buffer.marked.is_some() {return;}
         let value=self.pref_hotkey.read(cx).buffer.text.clone();
         #[cfg(all(windows,feature="lertaro-runtime"))]
         if self.set_remote_hotkey(vec![value.clone()], cx) { return; }
@@ -246,7 +246,8 @@ impl Browser {
         let access = local || crate::search_process::manager();
         #[cfg(not(all(windows,feature="lertaro-runtime")))]
         let access = local;
-        let editable=access && self.preferences.read(cx).sidebar_writable();
+        let launcher = launcher_enabled(&self.preferences.read(cx).prefs);
+        let editable=access && launcher && self.preferences.read(cx).sidebar_writable();
         let is_enabled=enabled(&self.preferences.read(cx).prefs);
         let available=editable && is_enabled;
         let toggle=self.settings_toggle_available(53642,tr("全局搜索快捷键"),is_enabled,editable,
@@ -276,10 +277,6 @@ impl Browser {
         let alternative = self.settings_management_button(53647, alternative_label, Action::Secondary, available,
             |s, cx| s.use_alternative_hotkey(cx), cx);
         let status=status_text(cx);
-        let resident=self.preferences.read(cx).prefs.search.keep_launcher_after_close;
-        let keep=self.settings_toggle(53649,tr("settings.search.launcher.keep"),resident,|host,cx|{
-            host.preferences.update(cx,|s,cx|s.change(|p|p.search.keep_launcher_after_close=!p.search.keep_launcher_after_close,cx));
-        },cx);
         let open = self.settings_search_command("search-window", open_label, |s, cx| s.open_search(cx), cx);
         let rules=tr("settings.search.hotkey.rules").to_owned();
         let hint=rules.clone();let theme=self.theme.read(cx).clone();
@@ -325,11 +322,18 @@ impl Browser {
             .gap(px(d.card_gap))
             .child(status_row)
             .child(controls);
-        let launcher=self.settings_content_row(tr("settings.search.launcher.keep"),
-            tr("settings.search.launcher.keep_help"),width,d.toggle_width,keep,cx);
-
-        self.settings_stack(cx).id("global-launcher-content").w(px(width)).max_w_full().gap(px(d.card_gap / 2.))
-            .child(shortcut).child(self.settings_divider(cx)).child(launcher)
+        let label = tr("关闭启动器时清空搜索框");
+        let clear_query = self.preferences.read(cx).prefs.search.clear_launcher_query_on_close;
+        let toggle = self.settings_toggle_available(53649, label, clear_query,
+            launcher && self.preferences.read(cx).sidebar_writable(), |host, cx| {
+                host.preferences.update(cx, |state, cx| state.change(|prefs| {
+                    prefs.search.clear_launcher_query_on_close = !prefs.search.clear_launcher_query_on_close;
+                }, cx));
+            }, cx);
+        self.settings_stack(cx).id("global-launcher-content").w(px(width)).max_w_full()
+            .child(shortcut)
+            .child(self.settings_divider(cx))
+            .child(self.settings_content_row(label, "", width, d.toggle_width, toggle, cx))
             .into_any_element()
     }
 }

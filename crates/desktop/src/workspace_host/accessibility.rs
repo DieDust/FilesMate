@@ -41,14 +41,19 @@ impl Host {
   if requests.is_empty(){return}let host=cx.weak_entity();
   w.defer(cx,move|w,cx|{let _=host.update(cx,|host,cx|{for mut request in requests {
    let Some(a)=&host.accessibility else{continue};
-   if request.epoch!=a.epoch {record(serde_json::json!({"event":"workspace_accessibility_stale"}));continue}
+   let current_epoch = request.epoch == a.epoch;
    match a.routes.get(&request.request.target_node).cloned() {
     Some(Target::Host(id))=>{
+     if !current_epoch { continue; }
      if request.request.action==Action::Focus {if let Some(f)=host.accessibility_focus.get(&id){w.focus(f)}}
      else if request.request.action==Action::Click {host.accessible_command(id,w,cx);}
     },
     Some(Target::Panel{panel,local,epoch})=>{
      if let Some(content)=host.accessible_panel(panel,cx) {
+      if !current_epoch && !content.read(cx).accepts_file_menu_click(local, request.request.action) {
+       record(serde_json::json!({"event":"workspace_accessibility_stale"}));
+       continue;
+      }
       request.epoch=epoch;request.request.target_node=local;
       content.update(cx,|browser,cx|{browser.accessibility_pending.push(request);browser.accessibility_actions(w,cx);});
      }

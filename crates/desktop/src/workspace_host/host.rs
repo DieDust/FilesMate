@@ -374,8 +374,7 @@ impl Host {
             panel.content.update(cx,|s,cx|request_split(s,cx));
         }
     }
-    pub(crate) fn request_window_close(&mut self, window:&mut Window, cx:&mut Context<Self>)->bool {
-        if app_lifecycle::background_on_close(window,cx) {self.closing=false;return false;}
+    pub(crate) fn request_window_close(&mut self, _window:&mut Window, cx:&mut Context<Self>)->bool {
         if app_lifecycle::compact_owns_window_close(cx){return false;}
         self.can_close(cx)
     }

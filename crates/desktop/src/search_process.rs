@@ -329,8 +329,7 @@ pub(super) fn install(profile: &Plan, request: &ProfileRequest, args: &[String],
         }
     } else { (Default::default(), false) };
     let launcher_mode = if launcher() {
-        crate::lertaro_startup::read_small_record(&profile.settings_directory.join(LAUNCHER_MODE_FILE))
-            .ok().flatten().and_then(|data| serde_json::from_slice(&data).ok())
+        read_launcher_mode(&profile.settings_directory)
     } else { None };
     cx.set_global(Link {
         channel, launch, listener, settings: profile.settings_directory.clone(),
@@ -340,6 +339,26 @@ pub(super) fn install(profile: &Plan, request: &ProfileRequest, args: &[String],
     });
     lifecycle::refresh_runtime();
     Ok(())
+}
+
+fn read_launcher_mode(settings: &std::path::Path) -> Option<GlobalSearchMode> {
+    crate::lertaro_startup::read_small_record(&settings.join(LAUNCHER_MODE_FILE))
+        .ok().flatten().and_then(|data| serde_json::from_slice(&data).ok())
+}
+
+#[cfg(feature = "native-search-default")]
+pub(super) fn migrate_launcher_mode(directory: &std::path::Path, cx: &mut App) {
+    const MIGRATED: &str = "search_launcher_mode_migrated_v1";
+    let settings = shared_preferences::entity(cx);
+    let state = settings.read(cx);
+    if state.sidebar_writable() && !state.prefs.extensions.contains_key(MIGRATED)
+        && let Some(mode) = read_launcher_mode(directory)
+    {
+        settings.update(cx, |state, cx| state.change(|prefs| {
+            prefs.search.global_mode = mode;
+            prefs.extensions.insert(MIGRATED.into(), true.into());
+        }, cx));
+    }
 }
 
 pub(super) fn launcher_mode(cx: &App) -> Option<GlobalSearchMode> {
@@ -613,7 +632,8 @@ pub(super) fn tick(cx: &mut App) {
                 answer_query_history_clear(request, cx);
                 continue;
             }
-            Ok(Command::ShowLauncher) if launcher() => {
+            Ok(Command::ShowLauncher) if launcher()
+                && quick_hotkey::launcher_enabled(&settings::entity(cx).read(cx).prefs) => {
                 quick_hotkey::open(cx);
                 Reply::Accepted
             }
@@ -645,14 +665,15 @@ pub(super) fn tick(cx: &mut App) {
             thread.unpark();
         }
     }
-    if launcher()
-        && !settings::entity(cx).read(cx).prefs.search.keep_launcher_after_close
-        && link.manager.as_ref().map_or(link.created.elapsed() >= Duration::from_secs(12), |manager| {
-            !manager.alive() || !link.attached_manager_shown
-        })
-        && quick_hotkey::idle(cx)
-    {
-        app_lifecycle::request_exit(cx);
+    if launcher() {
+        let prefs = &settings::entity(cx).read(cx).prefs;
+        let enabled = quick_hotkey::launcher_enabled(prefs);
+        let can_stop = link.manager.as_ref().map_or(link.created.elapsed() >= Duration::from_secs(12), |manager| {
+            !manager.alive() || (enabled && !link.attached_manager_shown)
+        });
+        if (!enabled || !prefs.keep_background_after_close()) && can_stop && quick_hotkey::idle(cx) {
+            app_lifecycle::request_exit(cx);
+        }
     }
 }
 

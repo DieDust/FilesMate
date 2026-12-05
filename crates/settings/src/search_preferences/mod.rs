@@ -47,8 +47,9 @@ pub struct SearchPreferences {
     #[serde(default,deserialize_with="live_resume_intents::read_intents")]
     pub live_resume_intents: LiveResumeIntents,
     pub global_hotkey: String,
-    /// Independent launcher residency; does not rewrite general background/tray preferences.
+    /// Legacy launcher residency used to migrate the window-close policy.
     pub keep_launcher_after_close: bool,
+    pub clear_launcher_query_on_close: bool,
     /// Preserve the old key when upgrading a profile with the structural-loss guard.
     #[serde(rename = "native_index_low_io")]
     _legacy_native_index_low_io: bool,
@@ -77,6 +78,7 @@ impl Default for SearchPreferences {
             global_mode: GlobalSearchMode::Files,
             global_hotkey: crate::global_hotkey::default_value(),
             keep_launcher_after_close: true,
+            clear_launcher_query_on_close: false,
             _legacy_native_index_low_io: false,
             ranking: default_ranking::value(),
             usage: vec![],
@@ -391,7 +393,7 @@ mod resident_pref_tests {
         let mut old:crate::Preferences=serde_json::from_str(r#"{"runtime":{"background_after_close":false,"tray_left_action":"show_menu"}}"#).unwrap();
         assert!(old.search.keep_launcher_after_close);
         assert!(!old.runtime.background_after_close);
-        assert_eq!(old.runtime.tray_left_action,crate::runtime_preferences::TrayLeftAction::ShowMenu);
+        assert_eq!(old.runtime.tray_left_action,crate::runtime_preferences::TrayLeftAction::RestoreWindow);
         old.search.keep_launcher_after_close=false;
         let saved:crate::Preferences=serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(!saved.search.keep_launcher_after_close);

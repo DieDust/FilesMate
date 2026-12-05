@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 [dependencies]
 async-channel = "=2.5.0"
+base64 = "=0.22.1"
 miniz_oxide = { version = "=0.9.1", optional = true }
+ring = "=0.17.14"
 rusqlite = { workspace = true, features = ["limits"] }
 sha2 = "=0.10.9"
 similar = { version = "=3.2.1", default-features = false, features = ["std"] }

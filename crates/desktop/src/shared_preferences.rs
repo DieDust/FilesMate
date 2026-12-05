@@ -402,6 +402,10 @@ impl State {
             self.compatibility_ack(&written,&result);let revision=written.revision;
             match result {
                 Ok(warning) => {
+                    #[cfg(all(windows, feature = "native-search-default"))]
+                    if revision > self.saved {
+                        crate::native_search_runtime::reload_preferences(&written.preferences);
+                    }
                     self.saved = self.saved.max(revision);
                     if self.last_save_failure.as_ref().is_some_and(|(failed,_)| *failed<=revision) {self.last_save_failure=None;}
                     if revision == self.revision {

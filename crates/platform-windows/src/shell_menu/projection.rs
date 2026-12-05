@@ -88,12 +88,24 @@ pub fn admit_owner_drawn_text<'a>(
 }
 impl Projection{
  pub fn new(root:usize,items:&[Item],d:&impl Driver)->Result<Self,String>{
-  if items.len()>MAX_ROWS{return Err("Root row budget exceeded".into());}
   let mut s=Self{root,nodes:BTreeMap::new(),branches:BTreeMap::new(),initialized:Vec::new(),next:MAX_ROWS as u32,closed:false};
-  for(i,expected)in items.iter().enumerate(){let(mut item,child)=d.read(root,i as u32)?;if !same(expected,&item){return Err("Root changed during capture".into());}
-    item.owner_drawn_text = expected.owner_drawn_text;
-   s.nodes.insert(i as u32,Node{parent:None,menu:root,position:i as u32,child,item,depth:1});}
+  s.append_root_items(items,d)?;
   Ok(s)
+ }
+ pub fn append_root_items(&mut self, items: &[Item], driver: &impl Driver) -> Result<(), String> {
+  let start = self.nodes.range(..MAX_ROWS as u32).count();
+  if self.closed || start + items.len() > MAX_ROWS || self.nodes.len() + items.len() > MAX_NODES {
+   return Err("Root row budget exceeded or projection closed".into());
+  }
+  let mut additions = Vec::with_capacity(items.len());
+  for (position, expected) in (start as u32..).zip(items) {
+   let (mut item, child) = driver.read(self.root, position)?;
+   if !same(expected, &item) { return Err("Root changed during capture".into()); }
+   item.owner_drawn_text = expected.owner_drawn_text;
+   additions.push((position, Node {parent: None, menu: self.root, position, child, item, depth: 1}));
+  }
+  self.nodes.extend(additions);
+  Ok(())
  }
  fn current(&self,id:u32,d:&impl Driver)->Result<Node,String>{
   if self.closed{return Err("Projection closed".into());}let n=self.nodes.get(&id).ok_or("Unknown projected entry")?.clone();

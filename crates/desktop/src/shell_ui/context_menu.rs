@@ -39,7 +39,7 @@ impl Browser {
     }
     /// Caller rebuilds current from this panel and its pending-selection/menu epochs;
     /// never pass the model's captured context back as the live context. Existing
-    /// capture_action rechecks the directory revision and resolves selected identities.
+    /// capture_action verifies the selection again for commands that require a fresh capture.
     pub(crate) fn dispatch_file_context_command(
         &mut self,
         model: &MenuModel,
@@ -79,7 +79,7 @@ impl Browser {
                 self.system_command(SystemCommand::CopyPath, CommandOrigin::Menu, None, cx)
             }
             MenuCommand::Properties => {
-                self.system_command(SystemCommand::Properties, CommandOrigin::Menu, None, cx)
+                self.open_properties(current, self.captured_tag_files(), cx)?;
             }
             MenuCommand::Tags => {
                 let files = self.captured_tag_files();
@@ -100,7 +100,14 @@ impl Browser {
                     return Err(Disabled::HostRejected);
                 }
             }
-            MenuCommand::Collect => self.collect_selected(cx),
+            MenuCommand::Collect => {
+                let files = self.captured_tag_files();
+                if files.len() != current.selected {
+                    return Err(Disabled::StaleContext);
+                }
+                let revision = self.preferences.read(cx).prefs.collection.revision;
+                self.finish_collect(current.binding.ticket, current.binding.revision, revision, files, cx);
+            }
             MenuCommand::LockOwners => {
                 let files=self.captured_tag_files();
                 if files.len()!=current.selected || files.len()>64 { return Err(Disabled::StaleContext); }
@@ -115,6 +122,23 @@ impl Browser {
         Ok(()) // Existing coordinator reports completion/failure asynchronously.
     }
     pub(crate) fn render_shell_menu_preference(&self, width: f32, ui:Entity<crate::settings_tab::appearance::SettingsUi>, frame: &crate::semantic::Frame, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        self.render_context_menu_editor(width,ui,frame,window,cx)
+        use fm_settings::localization::tr;
+        use crate::settings_tab::settings_search::{
+            NATIVE_CONTEXT_MENU, NATIVE_CONTEXT_MENU_CONTROL, NATIVE_CONTEXT_MENU_LABEL,
+        };
+
+        let windows_menu = self.preferences.read(cx).prefs.context_menu.windows_native_menu;
+        let label = tr(NATIVE_CONTEXT_MENU_LABEL);
+        let control = self.settings_toggle_available(
+            NATIVE_CONTEXT_MENU_CONTROL, label, windows_menu, self.preferences.read(cx).sidebar_writable(),
+            |host, cx| host.toggle_windows_native_menu(cx),
+            cx,
+        );
+        let row = self.settings_content_row(label, tr("适用于文件、文件夹和目录列表的空白处。"),
+            width, self.settings_design(cx).toggle_width, control, cx).id(NATIVE_CONTEXT_MENU);
+        div().w_full().flex().flex_col().gap_2()
+            .child(self.settings_search_reveal(NATIVE_CONTEXT_MENU, row, cx))
+            .when(!windows_menu, |body| body.child(self.render_context_menu_editor(width, ui, frame, window, cx)))
+            .into_any_element()
     }
 }

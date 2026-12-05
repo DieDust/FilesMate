@@ -1,4 +1,4 @@
-use super::{Owner, release::{self, Available}};
+use super::{Owner, mirrors, release::{self, Available}, windows_proxy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,7 +22,7 @@ fn stage_id() -> Result<String, String> {
     }
     Ok(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
-fn fetch(url: &str, maximum: u64, timeout: &str, json: bool) -> Result<Child, String> {
+fn fetch(url: &str, maximum: u64, connect: &str, timeout: &str, json: bool) -> Result<Child, String> {
     // Use the OS downloader with its normal TLS and proxy configuration. The
     // local curl profile is irrelevant to code downloads, so disable it.
     let mut system = [0u16; 32768];
@@ -33,25 +33,53 @@ fn fetch(url: &str, maximum: u64, timeout: &str, json: bool) -> Result<Child, St
     let mut command = Command::new(curl);
     command.args(["--disable", "--silent", "--show-error", "--fail",
         "--location", "--max-redirs", "4", "--proto", "=https", "--proto-redir", "=https",
-        "--connect-timeout", "12", "--max-time", timeout, "--max-filesize", &maximum.to_string(),
+        "--connect-timeout", connect, "--max-time", timeout, "--max-filesize", &maximum.to_string(),
         "--user-agent", "FilesMate-Rust-Update"]);
     if json { command.args(["--header", "Accept: application/vnd.github+json"]); }
+    if timeout == "900" { command.args(["--speed-limit", "16384", "--speed-time", "20"]); }
+    windows_proxy::apply(&mut command);
     command.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
         .creation_flags(0x08000000).spawn().map_err(|_| "无法启动系统下载组件".into())
 }
 
-pub(super) fn check(current: &str) -> Result<Option<Available>, String> {
-    const CAP: u64 = 2 * 1024 * 1024;
-    let mut child = fetch(release::RELEASES, CAP, "25", true)?;
+fn manifest(url: &str, limit: u64, connect: &str, timeout: &str, github_api: bool) -> Result<Vec<u8>, String> {
+    let mut child = fetch(url, limit, connect, timeout, github_api)?;
     let mut bytes = Vec::new();
-    let result = child.stdout.take().unwrap().take(CAP + 1).read_to_end(&mut bytes);
-    if result.is_err() || bytes.len() as u64 > CAP {
+    let result = child.stdout.take().unwrap().take(limit + 1).read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() as u64 > limit {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("读取 GitHub 发布信息失败".into());
+        return Err("读取发布信息失败".into());
     }
-    if !child.wait().is_ok_and(|exit| exit.success()) { return Err("暂时无法连接 GitHub，请稍后重试".into()); }
-    release::select(&bytes, current).map_err(str::to_owned)
+    if !child.wait().is_ok_and(|exit| exit.success()) { return Err("暂时无法连接更新源".into()); }
+    Ok(bytes)
+}
+
+pub(super) fn check(current: &str) -> Result<Option<Available>, String> {
+    check_using(current, manifest)
+}
+
+pub(super) fn check_using(current: &str,
+    mut read: impl FnMut(&str, u64, &str, &str, bool) -> Result<Vec<u8>, String>,
+) -> Result<Option<Available>, String> {
+    release::version(current).ok_or("此版本未加入 Rust 测试版更新通道")?;
+    let origin = read(release::RELEASES, 2 * 1024 * 1024, "7", "12", true)
+        .and_then(|bytes| release::select(&bytes, current).map_err(str::to_owned));
+    let origin_error = match origin { Ok(result) => return Ok(result), Err(error) => error };
+    let mut invalid = None;
+    let mut signed_current = false;
+    for prefix in mirrors::PREFIXES {
+        let Ok(bytes) = read(&format!("{prefix}{}", mirrors::MANIFEST), mirrors::LIMIT, "5", "8", false) else {
+            continue;
+        };
+        match mirrors::select(&bytes, current, Some(prefix)) {
+            Ok(Some(result)) => return Ok(Some(result)),
+            Ok(None) => signed_current = true,
+            Err(error) => invalid = Some(error),
+        }
+    }
+    if signed_current { return Ok(None); }
+    Err(invalid.map_or_else(|| format!("{origin_error}，备用更新镜像暂时不可用"), str::to_owned))
 }
 
 pub(super) fn ensure_regular_path(path: &Path) -> Result<(), String> {
@@ -175,6 +203,51 @@ impl Write for HashWriter<'_> {
 }
 fn hash_writer(hash: &mut Sha256) -> HashWriter<'_> { HashWriter(hash) }
 
+fn download_from(url: &str, partial: &Path, available: &Available, progress: &AtomicU64) -> Result<(), String> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(partial).map_err(|e| e.to_string())?;
+    let mut child = fetch(url, available.bytes, "7", "900", false)?;
+    let mut source = child.stdout.take().unwrap();
+    let mut hash = Sha256::new();
+    let stream = (|| {
+        let mut chunk = [0; 65536];
+        let mut total = 0;
+        loop {
+            let n = source.read(&mut chunk).map_err(|_| "下载中断，请重试")?;
+            if n == 0 { break; }
+            total += n as u64;
+            if total > available.bytes { return Err("下载超出发布记录中的大小"); }
+            file.write_all(&chunk[..n]).map_err(|_| "安装包写入失败")?;
+            hash.update(&chunk[..n]);
+            progress.store(total, Ordering::Release);
+        }
+        Ok(total)
+    })();
+    drop(source);
+    if stream.is_err() { let _ = child.kill(); }
+    let completed = child.wait().is_ok_and(|exit| exit.success());
+    if stream? != available.bytes || !completed || format!("{:x}", hash.finalize()) != available.sha {
+        return Err("下载的安装包未通过校验".into());
+    }
+    file.sync_all().map_err(|e| e.to_string())
+}
+
+fn download_verified(partial: &Path, available: &Available, progress: &AtomicU64) -> Result<(), String> {
+    let mut last_error = String::new();
+    for url in mirrors::downloads(available) {
+        progress.store(0, Ordering::Release);
+        match download_from(&url, partial, available, progress) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+        match fs::remove_file(partial) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("更新源及备用镜像都未提供可用安装包：{last_error}"))
+}
+
 pub(super) fn download(owner: Owner, available: Available, progress: Arc<AtomicU64>) -> Result<Downloaded, String> {
     ensure_regular_path(&owner.updates)?;
     fs::create_dir_all(&owner.updates).map_err(|e| format!("无法准备更新目录：{e}"))?;
@@ -185,32 +258,7 @@ pub(super) fn download(owner: Owner, available: Available, progress: Arc<AtomicU
     let installer = stage.join("setup.exe");
     let request = stage.join("request.json");
     let result = (|| {
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&partial).map_err(|e| e.to_string())?;
-        let mut child = fetch(&available.asset_url, available.bytes, "900", false)?;
-        let mut source = child.stdout.take().unwrap();
-        let mut hash = Sha256::new();
-        let stream = (|| {
-            let mut chunk = [0; 65536];
-            let mut total = 0;
-            loop {
-                let n = source.read(&mut chunk).map_err(|_| "下载中断，请重试")?;
-                if n == 0 { break; }
-                total += n as u64;
-                if total > available.bytes { return Err("下载超出发布记录中的大小"); }
-                file.write_all(&chunk[..n]).map_err(|_| "安装包写入失败")?;
-                hash.update(&chunk[..n]);
-                progress.store(total, Ordering::Release);
-            }
-            Ok(total)
-        })();
-        drop(source);
-        if stream.is_err() { let _ = child.kill(); }
-        let completed = child.wait().is_ok_and(|exit| exit.success());
-        if stream? != available.bytes || !completed || format!("{:x}", hash.finalize()) != available.sha {
-            return Err("下载的安装包未通过校验，请重试".into());
-        }
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file);
+        download_verified(&partial, &available, &progress)?;
         fs::rename(&partial, &installer).map_err(|e| e.to_string())?;
         let mut file = OpenOptions::new().create_new(true).write(true).open(&request).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut file, &Request {

@@ -255,7 +255,12 @@ impl Browser {
             }, cx);
             return;
         }
-        if explicit.is_none() && self.reuse_open_directory(index, &file, destination, cx) { return; }
+        let source = self.tabs[index].session.id;
+        if explicit.is_none() && self.reuse_open_directory(index, &file, destination, cx) {
+            // An accepted click on the open directory still supersedes older asynchronous Opens.
+            self.operations.update(cx, |hub, _| hub.navigation_intents.navigated(source));
+            return;
+        }
         match destination {
             OpenTarget::CurrentTab => {
                 self.navigate_expected_at(index, file.path, Some(file.id), cx)

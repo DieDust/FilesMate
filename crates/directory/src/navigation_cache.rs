@@ -34,14 +34,24 @@ impl Catalog {
         let baseline=self.navigation_refresh_pending(root)?;
         let eligible=matches!(state,LoadState::Complete|LoadState::Empty|LoadState::Partial(_))
             || (baseline&&matches!(state,LoadState::Unknown|LoadState::Loading|LoadState::Cancelled));
+        // Immediate children alone can rule out reuse. Check the parent
+        // index before summing paths and metadata across a large subtree.
+        let too_many_children = self.foreground_retirement.borrow().enabled
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM node WHERE parent=?1 LIMIT 1 OFFSET ?2)",
+                params![root.0, next.measure_nodes().saturating_sub(2) as i64],
+                |row| row.get::<_, bool>(0),
+            ).unwrap_or(false);
         let measure_timer=fm_contracts::directory_timing::enabled().then(std::time::Instant::now);
-        let measurement=if eligible {
-            self.db.query_row(MEASURE,params![root.0,next.measure_nodes()as i64,NODE_CHARGE as i64],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?))).map_err(err)
-        }else{Ok((0,0))};
+        let measurement=if eligible && !too_many_children {
+            self.db.query_row(MEASURE,params![root.0,next.measure_nodes()as i64,NODE_CHARGE as i64],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?))).map(Some).map_err(err)
+        }else{Ok(None)};
         if let Some(t)=measure_timer {fm_contracts::directory_timing::emit("retirement_measure",Path::new(""),serde_json::json!({"root":root.0,"eligible":eligible,"ok":measurement.is_ok(),"measurement":measurement.as_ref().ok(),"limit":next.measure_nodes(),"duration_ms":t.elapsed().as_secs_f64()*1000.}));}
-        let measured=measurement.as_ref().ok().copied();
+        let measured=measurement.as_ref().ok().copied().flatten();
+        let oversized = too_many_children || measured.is_some_and(|(count, bytes)|
+            count >= next.measure_nodes() || bytes > next.bytes_limit());
         let bytes=match measurement {
-            Ok((count,bytes))if count<next.measure_nodes()&&bytes<=next.bytes_limit()=>bytes,
+            Ok(Some((_,bytes))) if !oversized => bytes,
             Ok(_)=>0,
             Err(error)=>{
                 // The panel has already been removed; a cache bookkeeping error
@@ -51,6 +61,10 @@ impl Catalog {
             }
         };
         let evicted=next.retain(root.0,bytes);
+        if oversized && self.try_defer_oversized_retirement(root).unwrap_or(false) {
+            *self.navigation_roots.borrow_mut() = next;
+            return Ok(());
+        }
         // Reserve the bounded retirement slot for the largest eviction.
         // Retained roots already include NODE_CHARGE per row in their charge.
         let deferred = {

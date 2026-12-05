@@ -1,4 +1,4 @@
-//! Prepare the real Shell inventory for the exact item under the pointer.
+//! Prepare the Shell inventory for a confirmed selection or menu request.
 use super::{Binding, Browser, Duration, Instant, mpsc};
 use fm_application::native_shell_menu::{Controller, Phase};
 use fm_contracts::{Cancel, ExecutionScope, LocatedFile, item_interaction::ItemKey};
@@ -7,14 +7,15 @@ use gpui::Context;
 use std::path::{Component, Prefix};
 
 const DWELL: Duration = Duration::from_millis(140);
-const BUILD_BUDGET: Duration = Duration::from_millis(1200);
-const INVENTORY_LIFETIME: Duration = Duration::from_secs(7);
+const BUILD_BUDGET: Duration = Duration::from_millis(2500);
+const INVENTORY_LIFETIME: Duration = Duration::from_secs(4);
 
 type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
 
 #[derive(Default)]
 pub(crate) struct WarmMenu {
     pending: Option<Pending>,
+    retained: Option<Retained>,
 }
 
 struct Pending {
@@ -24,18 +25,38 @@ struct Pending {
     scope: ExecutionScope,
     due: Instant,
     started: Option<Instant>,
+    ready_at: Option<Instant>,
     cancel: Cancel,
     roots: Option<Roots>,
     controller: Controller,
     exhausted: bool,
 }
 
+struct Retained {
+    binding: Binding,
+    files: Vec<LocatedFile>,
+    expires: Instant,
+    controller: Controller,
+}
+
+impl Retained {
+    fn matches(&self, binding: Binding) -> bool {
+        self.binding == (Binding { menu_generation: 0, ..binding })
+            && Instant::now() < self.expires
+    }
+}
+
 pub(super) enum Prepared {
     Roots(Roots, Cancel),
-    Native(Controller),
+    Native { controller: Controller, reopened: bool },
 }
 
 impl WarmMenu {
+    pub(super) fn inventory_pending(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.controller.inventory_pending())
+            || self.retained.as_ref().is_some_and(|menu| menu.controller.inventory_pending())
+    }
+
     fn stage(
         &mut self,
         binding: Binding,
@@ -43,7 +64,8 @@ impl WarmMenu {
         owner_hwnd: i64,
         scope: ExecutionScope,
     ) {
-        if self.pending.as_ref().is_some_and(|last| {
+        if self.retained.as_ref().is_some_and(|menu| menu.matches(binding) && menu.files == files)
+            || self.pending.as_ref().is_some_and(|last| {
             last.binding.ticket == binding.ticket
                 && last.binding.query_generation == binding.query_generation
                 && (files.len() == 1 || last.binding.selection_epoch == binding.selection_epoch)
@@ -60,6 +82,7 @@ impl WarmMenu {
             scope,
             due: Instant::now() + DWELL,
             started: None,
+            ready_at: None,
             cancel: Cancel::default(),
             roots: None,
             controller: Controller::default(),
@@ -68,10 +91,17 @@ impl WarmMenu {
     }
 
     pub(super) fn clear(&mut self) {
+        self.retained = None;
         if let Some(mut pending) = self.pending.take() {
             pending.cancel.cancel();
             pending.controller.close();
         }
+    }
+
+    pub(super) fn retain(&mut self, controller: Controller, files: Vec<LocatedFile>, expires: Instant) {
+        let Some(binding) = controller.binding() else { return; };
+        self.clear();
+        self.retained = Some(Retained { binding, files, expires, controller });
     }
 
     pub(super) fn expedite(&mut self) {
@@ -81,6 +111,16 @@ impl WarmMenu {
     }
 
     fn poll(&mut self, current: Option<Binding>, available: bool) {
+        if let Some(menu) = &mut self.retained {
+            menu.controller.poll(menu.binding);
+            if !available || current.is_none_or(|binding| !menu.matches(binding))
+                || !matches!(menu.controller.phase(), Phase::Constructing | Phase::Ready)
+                || menu.controller.is_stopped()
+            {
+                self.retained = None;
+            }
+            return;
+        }
         let Some(pending) = &mut self.pending else {
             return;
         };
@@ -101,12 +141,14 @@ impl WarmMenu {
         pending.controller.poll(pending.binding);
         let now = Instant::now();
         if let Some(started) = pending.started {
-            let budget = if pending.controller.phase() == &Phase::Ready {
-                INVENTORY_LIFETIME
+            let expires = if pending.controller.phase() == &Phase::Ready
+                && !pending.controller.inventory_pending()
+            {
+                *pending.ready_at.get_or_insert(now) + INVENTORY_LIFETIME
             } else {
-                BUILD_BUDGET
+                started + BUILD_BUDGET
             };
-            if now.duration_since(started) >= budget
+            if now >= expires
                 || matches!(pending.controller.phase(), Phase::Failed(_))
             {
                 pending.cancel.cancel();
@@ -124,7 +166,7 @@ impl WarmMenu {
             );
             pending.started = Some(now);
             if std::thread::Builder::new()
-                .name("fm-shell-hover-roots".into())
+                .name("fm-shell-menu-roots".into())
                 .spawn(move || {
                     let _ = tx.send(shell_menu::capture_roots_scoped(&files, &scope, &cancel));
                 })
@@ -164,6 +206,14 @@ impl WarmMenu {
     }
 
     pub(super) fn take(&mut self, binding: Binding, files: &[LocatedFile]) -> Option<Prepared> {
+        if let Some(mut menu) = self.retained.take() {
+            if menu.matches(binding) && menu.files == files {
+                menu.controller.poll(menu.binding);
+                if !menu.controller.is_stopped() && menu.controller.adopt_prepared(binding) {
+                    return Some(Prepared::Native { controller: menu.controller, reopened: true });
+                }
+            }
+        }
         let mut pending = self.pending.take()?;
         if pending.exhausted
             || pending.binding.owner != binding.owner
@@ -176,7 +226,7 @@ impl WarmMenu {
             return None;
         }
         if pending.controller.adopt_prepared(binding) {
-            return Some(Prepared::Native(pending.controller));
+            return Some(Prepared::Native { controller: pending.controller, reopened: false });
         }
         pending
             .roots
@@ -193,20 +243,27 @@ impl Drop for WarmMenu {
 impl Browser {
     pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
         let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
-        if view.selected < 2 { return; }
+        if view.selected == 0 {
+            if !self.file_context_requested() { self.file_context_warm.clear(); }
+            return;
+        }
         let Some(index) = view.primary_index else { return; };
         if let Some(key) = self.interaction_key(index) {
-            self.prepare_file_context_for_pointer(index, key, cx);
+            self.prepare_file_context_for_item(index, key, cx);
         }
     }
 
-    pub(crate) fn prepare_file_context_for_pointer(
+    pub(super) fn prepare_file_context_for_item(
         &mut self,
         index: usize,
         key: ItemKey,
         cx: &Context<Self>,
     ) {
         if self.file_context_requested() {
+            return;
+        }
+        if self.preferences.read(cx).prefs.context_menu.windows_native_menu {
+            self.file_context_warm.clear();
             return;
         }
         let Some(row) = self
@@ -221,6 +278,10 @@ impl Browser {
         let Some(mut binding) = self.file_context_binding(cx) else {
             return;
         };
+        if row.selected && self.file_context_warm.retained.as_ref().is_some_and(|menu| menu.matches(binding)) {
+            // The actor will compare every file before adopting the inventory.
+            return;
+        }
         let tab = &self.tabs[self.active];
         let Some(view) = &tab.view else {
             return;
@@ -273,7 +334,7 @@ impl Browser {
     }
 
     pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
-        if self.file_context_warm.pending.is_none() { return; }
+        if self.file_context_warm.pending.is_none() && self.file_context_warm.retained.is_none() { return; }
         let current = self.file_context_binding(cx);
         let hub = self.operations.read(cx);
         self.file_context_warm.poll(

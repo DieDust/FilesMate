@@ -4,8 +4,36 @@ use crate::*;
 #[path="reference_drag_feedback.rs"] mod feedback;
 use fm_settings::bookmarks::Surface;
 use crate::navigation_drop::{ReferenceDropPreview,reference_incoming_preview,reference_target_open};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock}};
 
 pub(crate) const BOOKMARK_SLOT_WIDTH: f32 = 7.;
+
+pub(crate) type ReferenceKinds = Rc<RefCell<HashMap<(FileId, PathBuf), ReferenceKind>>>;
+
+#[derive(Clone)]
+pub(crate) enum ReferenceKind {
+    Ready(Option<bool>),
+    Pending {
+        result: Arc<OnceLock<Option<bool>>>,
+        complete: async_channel::Receiver<()>,
+    },
+}
+
+impl ReferenceKind {
+    pub(crate) fn value(&self) -> Option<bool> {
+        match self {
+            Self::Ready(value) => *value,
+            Self::Pending { result, .. } => result.get().copied().flatten(),
+        }
+    }
+
+    pub(crate) async fn wait(self) -> Option<bool> {
+        if let Self::Pending { complete, .. } = &self {
+            let _ = complete.recv().await;
+        }
+        self.value()
+    }
+}
 
 impl Browser {
     pub(crate) fn reference_drop_slot(&self, surface: Surface, before: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
@@ -163,48 +191,74 @@ impl Browser {
         let state = self.preferences.read(cx);
         let pin = state.prefs.navigation.references(surface).iter().find(|pin| pin.id == id)?;
         let file = &pin.directory;
-        let known = self.functionality.reference_kinds.borrow().get(&(file.id, file.path.clone())).copied().flatten();
+        let known = self.cached_reference_kind(file);
         (pin.unavailable.is_none() && known != Some(false)).then(|| file.clone())
+    }
+
+    pub(crate) fn cached_reference_kind(&self, file: &LocatedFile) -> Option<bool> {
+        self.functionality.reference_kinds.borrow().get(&(file.id, file.path.clone()))
+            .and_then(ReferenceKind::value)
+            .or_else(|| self.tabs.iter().any(|tab| tab.kind == TabKind::Directory
+                && !tab.unavailable && !tab.relocating && tab.directory_projection_current()
+                && tab.root_file.as_ref() == Some(file)).then_some(true))
     }
 
     /// Metadata is queried off the UI thread and compared to the saved identity.
     /// Unknown/offline objects show a neutral type, never a Pin in place of type.
     pub(crate) fn reference_directory_kind(&self, pin:&fm_settings::Pin, cx:&mut Context<Self>)->Option<bool> {
-        let key=(pin.directory.id,pin.directory.path.clone());
-        if !self.functionality.reference_kinds.borrow().contains_key(&key) {
-            let mut kinds = self.functionality.reference_kinds.borrow_mut();
-            if kinds.len() >= 2 * fm_settings::PIN_LIMIT {
-                let navigation = &self.preferences.read(cx).prefs.navigation;
-                kinds.retain(|(id, path), _| navigation.references(Surface::Sidebar).iter()
-                    .chain(navigation.references(Surface::Bar))
-                    .any(|p| p.directory.id == *id && p.directory.path == *path));
-            }
-            kinds.insert(key.clone(), None);
-            drop(kinds);
-            let expected=pin.directory.clone();
-            let task=cx.background_executor().spawn(async move {
-                fm_platform_windows::inspect(&expected.path).ok()
-                    .filter(|entry| entry.file == expected && !entry.is_link)
-                    .map(|entry| entry.is_dir)
-            });
-            let completed = key.clone();
-            cx.spawn(async move|owner,cx| {
-                let kind=task.await;
-                let _=owner.update(cx,|s,cx|{
-                    let navigation=&s.preferences.read(cx).prefs.navigation;
-                    if navigation.references(Surface::Sidebar).iter().chain(navigation.references(Surface::Bar)).any(|p|p.directory.id==completed.0 && p.directory.path==completed.1) {
-                        s.functionality.reference_kinds.borrow_mut().insert(completed, kind);
-                        if let Some(menu) = s.current_chrome_menu() {
-                            menu.update(cx, |menu, cx| {
-                                if menu.row_icon.is_some() { cx.notify(); }
-                            });
-                        }
-                        cx.notify();
-                    }
-                });
-            }).detach();
+        self.cached_reference_kind(&pin.directory)
+            .or_else(|| self.probe_reference_kind(&pin.directory, false, cx).value())
+    }
+
+    pub(crate) fn probe_reference_kind(&self, file: &LocatedFile, retry: bool, cx: &mut Context<Self>) -> ReferenceKind {
+        let key = (file.id, file.path.clone());
+        let mut kinds = self.functionality.reference_kinds.borrow_mut();
+        if let Some(kind) = kinds.get(&key)
+            && (!retry || !matches!(kind, ReferenceKind::Ready(None)))
+        {
+            return kind.clone();
         }
-        self.functionality.reference_kinds.borrow().get(&key).copied().flatten()
+        if kinds.len() >= 2 * fm_settings::PIN_LIMIT {
+            let navigation = &self.preferences.read(cx).prefs.navigation;
+            kinds.retain(|(id, path), _| navigation.references(Surface::Sidebar).iter()
+                .chain(navigation.references(Surface::Bar))
+                .any(|pin| pin.directory.id == *id && pin.directory.path == *path));
+        }
+        let (signal, complete) = async_channel::bounded(1);
+        let result = Arc::new(OnceLock::new());
+        let probe = ReferenceKind::Pending { result: result.clone(), complete };
+        kinds.insert(key.clone(), probe.clone());
+        drop(kinds);
+
+        let expected = file.clone();
+        let measured = result.clone();
+        cx.background_executor().spawn(async move {
+            let kind = fm_platform_windows::inspect(&expected.path).ok()
+                .filter(|entry| entry.file == expected && !entry.is_link)
+                .map(|entry| entry.is_dir);
+            let _ = measured.set(kind);
+            signal.close();
+        }).detach();
+        let completed = probe.clone();
+        cx.spawn(async move |owner, cx| {
+            let kind = completed.wait().await;
+            let _ = owner.update(cx, |s, cx| {
+                let mut kinds = s.functionality.reference_kinds.borrow_mut();
+                if !matches!(kinds.get(&key), Some(ReferenceKind::Pending { result: current, .. })
+                    if Arc::ptr_eq(current, &result)) {
+                    return;
+                }
+                kinds.insert(key, ReferenceKind::Ready(kind));
+                drop(kinds);
+                if let Some(menu) = s.current_chrome_menu() {
+                    menu.update(cx, |menu, cx| {
+                        if menu.row_icon.is_some() { cx.notify(); }
+                    });
+                }
+                cx.notify();
+            });
+        }).detach();
+        probe
     }
 
     pub(crate) fn bookmark_menu_icons(&self, cx: &mut Context<Self>) -> crate::chrome_ui::menu::RowIcon {
@@ -217,7 +271,7 @@ impl Browser {
         let kinds = self.functionality.reference_kinds.clone();
         std::rc::Rc::new(move |id, size| {
             let key = files.get(&id)?;
-            let kind = kinds.borrow().get(key).copied().flatten()?;
+            let kind = kinds.borrow().get(key).and_then(ReferenceKind::value)?;
             let name = key.1.file_name().unwrap_or(key.1.as_os_str()).to_string_lossy();
             Some(crate::ui_icons::file_icon(&name, kind, size).into_any_element())
         })

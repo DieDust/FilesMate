@@ -211,8 +211,8 @@ pub enum Command {
         ticket:Ticket, revision:u64, query_generation:u64, request:u64,
         row:RowId, expected:Entry, reply:SyncSender<DirectoryUpdate>,
     },
-    /// Drag capture bound to the selection observed when its source was made.
-    /// The original Capture remains unversioned for its existing callers.
+    /// Capture the selection observed at dispatch. A whole-selection capture
+    /// survives background publication only if its membership and versions agree.
     CaptureSelection {
         ticket: Ticket,
         revision: u64,
@@ -471,7 +471,7 @@ impl Client {
     /// Interactive directory browsing uses the filesystem's enumerated date
     /// fields. Verification for file operations continues in the normal path.
     pub fn start_for_browsing(cache: PathBuf, tag_root: Option<PathBuf>) -> Result<Self, String> {
-        Self::start_mode(cache, tag_root, false, cfg!(windows), None)
+        Self::start_mode(cache, tag_root, false, true, None)
     }
     /// Wake the current recipient after admitting the first paintable page of
     /// a browse. The caller still drains the existing bounded reply channel.
@@ -479,7 +479,7 @@ impl Client {
         cache: PathBuf, tag_root: Option<PathBuf>, ready: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let wake = BrowseReady { notify: Arc::new(ready), ongoing: false };
-        Self::start_mode(cache, tag_root, false, cfg!(windows), Some(wake))
+        Self::start_mode(cache, tag_root, false, true, Some(wake))
     }
     /// Notify an interactive viewport after delivering both its first content
     /// and later rows. Notification follows the existing bounded queue.
@@ -487,7 +487,7 @@ impl Client {
         cache: PathBuf, tag_root: Option<PathBuf>, notify: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let wake = BrowseReady { notify: Arc::new(notify), ongoing: true };
-        Self::start_mode(cache, tag_root, false, cfg!(windows), Some(wake))
+        Self::start_mode(cache, tag_root, false, true, Some(wake))
     }
     /// Cap-only from creation: there can be no queued legacy panel command when
     /// scoped authority is issued. Default start remains the legacy service.
@@ -495,7 +495,7 @@ impl Client {
     pub fn start_scoped(cache:PathBuf)->std::result::Result<Self,String>{Self::start_scoped_with_tag_catalog(cache,None)}
     #[cfg(feature="experimental-compact-index")]
     pub fn start_scoped_with_tag_catalog(cache:PathBuf,tag_root:Option<PathBuf>)->std::result::Result<Self,String>{Self::start_mode(cache,tag_root,true,false,None)}
-    fn start_mode(cache:PathBuf,tag_root:Option<PathBuf>,scoped:bool,native_date_display:bool,
+    fn start_mode(cache:PathBuf,tag_root:Option<PathBuf>,scoped:bool,interactive_browse:bool,
         browse_ready: Option<BrowseReady>) -> Result<Self, String> {
         if tag_root.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("Tag catalog root must be absolute".into());
@@ -547,7 +547,10 @@ impl Client {
                         }
                     }
                     let mut catalog = Catalog::open_with_tag_catalog(&cache.join("catalog-v2.sqlite"), tag_root)?;
-                    catalog.native_date_display = native_date_display;
+                    catalog.native_date_display = interactive_browse && cfg!(windows);
+                    if interactive_browse {
+                        catalog.enable_browse_retirement();
+                    }
                     Ok::<_, String>((Arc::new(lease), catalog))
                 })();
                 match result {
@@ -1474,6 +1477,7 @@ fn run(
     let mut watch_refresh=HashMap::<u64,watch_refresh::Refresh>::new();
     let mut unscoped_watch_loss=HashMap::<u64,u64>::new();
     let mut foreground_open:Option<(u64,Instant)>=None;
+    let mut release_pages_at = None;
     loop {
         #[cfg(feature="experimental-compact-test-hooks")] test_dispatch_hold(&retire_queue);
         #[cfg(feature="experimental-compact-index")]
@@ -1875,6 +1879,9 @@ fn run(
             .unwrap_or_default();
         close.extend(panels.iter().filter_map(|(id, p)| p.dead.then_some(*id)));
         for id in close {
+            if panels.contains_key(&id) {
+                release_pages_at = Some(Instant::now() + Duration::from_secs(3));
+            }
             #[cfg(feature="experimental-compact-index")] if let Ok(mut q)=retire_queue.lock(){q.retire.installed.remove(&id);}
             if foreground_session.load(Ordering::Acquire)==id {foreground_session.store(0,Ordering::Release);foreground_open=None;}
             handle(
@@ -1935,6 +1942,19 @@ fn run(
                         // With no directory owners, only watch maintenance needs a timer.
                         if panels.is_empty() && reads.waiting.is_empty() {250} else {25}
                     }else{2};
+                    if release_pages_at.is_some_and(|at| Instant::now() >= at)
+                        && wait_ms >= 25
+                        && foreground_open.is_none()
+                        && reads.waiting.is_empty()
+                        && panels.values().all(|p| !p.dirty && !p.projection_dirty)
+                    {
+                        release_pages_at = None;
+                        let released = catalog.release_page_cache().is_ok();
+                        if fm_contracts::directory_timing::enabled() {
+                            fm_contracts::directory_timing::emit("catalog_idle_page_release", std::path::Path::new(""),
+                                serde_json::json!({"released":released,"panels":panels.len()}));
+                        }
+                    }
                     let began=fm_contracts::directory_timing::enabled().then(Instant::now);
                     thread::park_timeout(Duration::from_millis(wait_ms));
                     let command=rx.try_recv();
@@ -1969,12 +1989,6 @@ fn run(
         }
         promote_waiting_roots(&mut reads,#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue);
         if foreground.load(Ordering::Acquire)!=handled_epoch {continue;}
-        // Foreground root IO and a delivered usable View precede old-tree cleanup.
-        // One SQL batch is the maximum per actor loop; no work is joined here.
-        if !foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue) && reads.waiting.is_empty() && reads.opens.is_empty()
-            && panels.values().all(|p|p.foreground_view_sent && !p.projection_dirty && !p.dirty && p.pending.is_none()) {
-            let _ = catalog.pump_foreground_retirement();
-        }
         // A shared root is recursive if any panel needs descendants. Mode changes
         // retain the native unwatch barrier and trigger bounded gap recovery.
         if let Some(w)=&mut watcher {
@@ -2521,6 +2535,14 @@ fn run(
             &&!foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue){
             reads.alphabet.step(&catalog,&panels,||foreground.load(Ordering::Acquire)!=handled_epoch);
         }
+        // Publish ready directory work first, then give old trees one bounded slice.
+        if public_queue_empty && foreground.load(Ordering::Acquire) == handled_epoch
+            && !foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue)
+            && reads.waiting.is_empty() && reads.opens.is_empty()
+            && panels.values().all(|p|p.foreground_view_sent && !p.projection_dirty && !p.dirty && p.pending.is_none())
+        {
+            let _ = catalog.pump_foreground_retirement();
+        }
     }
     #[cfg(feature="experimental-compact-index")] if let Ok(mut q)=retire_queue.lock(){q.retire.disconnected=true;q.retire.pending.clear();}
     // Close SQLite before the final cache lease can remove its files on Windows.
@@ -2889,16 +2911,29 @@ fn handle_queued(
         command=>command,
     };
     // Check selection on the actor, before the catalog snapshots any rows.
-    // Normalize to the original Capture path: it still owns all session/data
-    // checks, limits, catalog resolution, native verification and replies.
     let command = match command {
         Command::CaptureSelection { ticket, revision, expected_selection_revision,
             request, one, reply } => {
-            let current = panels.get(&ticket.session).filter(|p| p.ticket == ticket
-                && p.revision == revision && !p.cancel.is_cancelled());
-            if current.is_some_and(|p| p.selection_revision != expected_selection_revision) {
+            let Some(p) = panels.get(&ticket.session).filter(|p| p.ticket == ticket
+                && p.revision == revision && !p.cancel.is_cancelled()) else {
+                let _ = reply.send(DirectoryUpdate::Captured { ticket, request,
+                    result: Err("captured source session/revision changed; no partial operation".into()) });
+                return;
+            };
+            if p.selection_revision != expected_selection_revision {
                 let _ = reply.send(DirectoryUpdate::Captured { ticket, request,
                     result: Err("captured source selection changed; no partial operation".into()) });
+                return;
+            }
+            if one.is_none() {
+                match c.capture_entries(ticket.session, None) {
+                    Ok(entries) => resolution::capture(reads, p, entries,
+                        resolution::CaptureScope::Selection { root: p.root, selection_revision: p.selection_revision },
+                        request, reply),
+                    Err(message) => {
+                        let _ = reply.send(DirectoryUpdate::Captured { ticket, request, result: Err(message) });
+                    }
+                }
                 return;
             }
             Command::Capture { ticket, revision, request, one, reply }
@@ -2948,7 +2983,7 @@ fn handle_queued(
         }) {
             Ok(entries)=>{
                 if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("bound_directory_open_capture",&p.path,serde_json::json!({"ticket":ticket,"request":request,"requested_revision":revision,"current_revision":p.revision,"query_generation":query_generation,"row":row,"projection_rebased":revision!=p.revision}));}
-                resolution::capture_open(reads,p,entries,request,reply);
+                resolution::capture(reads,p,entries,resolution::CaptureScope::OpenDirectory,request,reply);
             },
             Err(message)=>{let _=reply.send(DirectoryUpdate::Captured{ticket,request,result:Err(message)});},
         }
@@ -2989,7 +3024,7 @@ fn handle_queued(
     {
         if let Some(p)=panels.get(&ticket.session).filter(|p|p.ticket==ticket && p.revision==revision && !p.cancel.is_cancelled()) {
             match c.capture_entries(ticket.session,one) {
-                Ok(entries)=>resolution::capture(reads,p,entries,request,reply),
+                Ok(entries)=>resolution::capture(reads,p,entries,resolution::CaptureScope::Projection,request,reply),
                 Err(message)=>{let _=reply.send(DirectoryUpdate::Captured{ticket,request,result:Err(message)});}
             }
         } else {

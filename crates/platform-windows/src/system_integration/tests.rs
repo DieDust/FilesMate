@@ -62,3 +62,21 @@ impl Registry for ExternalRace {
     assert!(!launch_supported(&[],true));
 }
 
+#[test]
+fn portable_folder_integration_accepts_only_ordinary_portable_launches() {
+    let args = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+    for values in [&[][..], &["--portable"][..], &["--portable", "--open", r"E:\QA folder"][..]] {
+        assert_eq!(LaunchMode::folder_launch(&args(values), true), Some(LaunchMode::Portable));
+        assert!(!launch_supported(&args(values), true));
+    }
+    for values in [
+        &["--installed"][..],
+        &["--portable", "--settings-dir", r"E:\QA"][..],
+        &["--portable", "--portable"][..],
+        &["--open", "relative"][..],
+    ] {
+        assert_eq!(LaunchMode::folder_launch(&args(values), true), None);
+    }
+    assert_eq!(LaunchMode::folder_launch(&args(&["--portable"]), false), None);
+}
+

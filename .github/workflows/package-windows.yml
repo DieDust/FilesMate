@@ -134,7 +134,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: filesmate-publish-update-channel
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: FilesMate-Windows-x64-${{ needs.package.outputs.tag }}
@@ -159,3 +165,41 @@ jobs:
           gh release upload "$TAG" "FilesMate-Rust-Polish${polish}-Upgrade-x64.exe#Windows x64 Installer" \
             "FilesMate-Polish${polish}-Portable-x64.zip" SHA256SUMS.txt
           gh release edit "$TAG" --notes-file release-notes.md
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Refresh the signed mirror update record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.package.outputs.tag }}
+          FILESMATE_UPDATE_SIGNING_SEED: ${{ secrets.FILESMATE_UPDATE_SIGNING_SEED }}
+        shell: bash
+        run: |
+          if [ -z "$FILESMATE_UPDATE_SIGNING_SEED" ]; then
+            echo "::warning::The official release is attached. Configure FILESMATE_UPDATE_SIGNING_SEED to publish the signed mirror record."
+            exit 0
+          fi
+          python -m pip install --disable-pip-version-check cryptography==47.0.0
+          polish=${TAG##*.polish}
+          update_record=FilesMate-Update-x64.json
+          previous=()
+          if gh release view update-channel >/dev/null 2>&1; then
+            assets=$(gh release view update-channel --json assets --jq '.assets[].name')
+            if grep -Fxq "$update_record" <<< "$assets"; then
+              gh release download update-channel --pattern "$update_record" --output previous-update.json
+              previous=(--previous previous-update.json)
+            fi
+          fi
+          python installer/build/Sign-Update.py sign "$TAG" \
+            "installer-out/FilesMate-Rust-Polish${polish}-Upgrade-x64.exe" "$update_record" \
+            --notes installer-out/release-notes.md "${previous[@]}"
+          if [ ! -f "$update_record" ]; then
+            echo "The signed update channel already points to a newer release."
+            exit 0
+          fi
+          if ! gh release view update-channel >/dev/null 2>&1; then
+            gh release create update-channel --prerelease --title "FilesMate signed update channel" \
+              --notes "Signed Windows x64 update metadata for FilesMate."
+          fi
+          gh release upload update-channel "$update_record" --clobber

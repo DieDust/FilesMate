@@ -1,5 +1,5 @@
 use super::*;
-use crate::{native_search_runtime as runtime, search_process_index::Control, settings_tab::management::Action, ui_elided_label, ui_style};
+use crate::{native_search_runtime as runtime, settings_tab::management::Action, ui_elided_label, ui_style};
 use fm_index::native_filename_index::{LiveCheck, LiveJournalStage, LivePhase};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
@@ -292,8 +292,7 @@ impl Browser {
             writable && source.can_rebuild && (matches!(source.phase, LivePhase::Ready | LivePhase::Retrying)
                 || source.phase == LivePhase::Queued && source.ready),
             move |host, cx| {
-                let command = if retry { Control::NativeRetry(root.clone()) } else { Control::NativeRebuild(root.clone()) };
-                host.submit_native_index(command, cx);
+                host.show_native_index_result(runtime::request_scan(root.clone(), retry), cx);
             }, cx);
         let remove = custom.then(|| {
             let root = source.root.clone();
@@ -315,13 +314,11 @@ impl Browser {
             .into_any_element()
     }
 
-    fn submit_native_index(&mut self, command: Control, cx: &mut Context<Self>) {
-        self.index_management.notice = UiText::default();
-        if !self.send_index_control(command, cx, |host, _, _| {
-            host.index_management.notice = UiText::message("已提交");
-        }) {
-            self.index_management.notice = UiText::message("索引暂不可用");
-        }
+    fn show_native_index_result(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.index_management.notice = match result {
+            Ok(()) => UiText::message("已提交"),
+            Err(error) => error.into(),
+        };
         cx.notify();
     }
 
@@ -354,7 +351,7 @@ impl Browser {
                     .is_some_and(|tab| tab.kind == TabKind::Settings && tab.session.id == session)
                     && let Some(path) = selected {
                     match choice {
-                        FolderChoice::Storage => host.submit_native_index(Control::NativeSetLocation(path), cx),
+                        FolderChoice::Storage => host.show_native_index_result(runtime::set_location(path), cx),
                         FolderChoice::Scope => host.update_native_scope(path, true, cx),
                     }
                 }

@@ -15,6 +15,8 @@ pub const WINDOWS_EXTENSIONS: &str = "windows-extensions";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextMenuPreferences {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub windows_native_menu: bool,
     pub third_party: ThirdPartyMode,
     pub hidden_entries: Vec<String>,
     pub known_entries: Vec<String>,
@@ -24,6 +26,17 @@ pub struct ContextMenuPreferences {
     pub tree: Option<TreeDocument>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub quick_commands: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+#[test]
+fn windows_native_menu_is_opt_in_and_persists() {
+    let legacy: ContextMenuPreferences = serde_json::from_str("{}").unwrap();
+    assert!(!legacy.windows_native_menu);
+    assert!(serde_json::to_value(&legacy).unwrap().get("windows_native_menu").is_none());
+    let native = ContextMenuPreferences { windows_native_menu: true, ..legacy };
+    let reloaded: ContextMenuPreferences = serde_json::from_value(serde_json::to_value(&native).unwrap()).unwrap();
+    assert_eq!(reloaded, native);
 }
 
 impl ContextMenuPreferences {

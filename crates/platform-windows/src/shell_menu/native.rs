@@ -134,7 +134,6 @@ unsafe extern "system" fn window_proc(
                 state.closed.store(true, Ordering::Release);
             }
             let _ = unsafe { EndMenu() };
-            unsafe { PostQuitMessage(0) };
             return Some(LRESULT(0));
         }
         if is_menu_message(message) {
@@ -229,6 +228,7 @@ pub(super) struct NativeMenu {
     menu: Menu,
     context: IContextMenu,
     prepared: Option<Prepared>,
+    directory_selection: bool,
     allocated: u32,
     packaged: packaged::Commands,
     closed: Arc<AtomicBool>,
@@ -247,10 +247,20 @@ impl Drop for NativeMenu {
     }
 }
 impl NativeMenu {
-    pub fn build(request: Request, closed: Arc<AtomicBool>) -> Result<Self, String> {
+    pub(super) fn build_classic(request: Request, closed: Arc<AtomicBool>) -> Result<(Self, Option<packaged::Probe>), String> {
+        use fm_contracts::directory_timing::Span;
+        let trace_path = request.files.first().ok_or("Empty Shell selection")?.path.clone();
+        let lease_span = Span::new("shell_menu_verify_selection", &trace_path);
         let prepared = prepare(&request)?;
+        let directory_selection = prepared.paths.iter().all(|path| {
+            prepared.leases.get(path).and_then(|file| file.metadata().ok())
+                .is_some_and(|metadata| metadata.is_dir())
+        });
         let window = owner_window(&request)?;
-        let packaged = (request.mode != Mode::Audit).then(|| packaged::Probe::start(&prepared, request.target, closed.clone())).flatten();
+        let packaged = (request.mode != Mode::Audit)
+            .then(|| packaged::Probe::start(&prepared, request.target, closed.clone())).flatten();
+        drop(lease_span);
+        let bind_span = Span::new("shell_menu_bind", &trace_path);
         let pidls = prepared.paths.iter().map(|path| Pidl::parse(path)).collect::<Result<Vec<_>, _>>()?;
         let (folder, context) = if request.target == Target::DirectoryBackground {
             let desktop = unsafe { SHGetDesktopFolder() }.map_err(|e| e.to_string())?;
@@ -277,6 +287,7 @@ impl NativeMenu {
                 .map_err(|e| e.to_string())?;
             (folder, context)
         };
+        drop(bind_span);
         let menu = Menu(unsafe { CreatePopupMenu() }.map_err(|e| e.to_string())?);
         let mut native = Self {
             request,
@@ -284,6 +295,7 @@ impl NativeMenu {
             menu,
             window,
             prepared: Some(prepared),
+            directory_selection,
             allocated: 0,
             packaged: packaged::Commands::default(),
             projection: RefCell::new(None),
@@ -305,25 +317,27 @@ impl NativeMenu {
         } else {
             CMF_NORMAL
         };
+        let query_span = Span::new("shell_menu_classic_query", &trace_path);
         let result = unsafe {
             native
                 .context
                 .QueryContextMenu(native.menu.0, 0, ID_FIRST, ID_LAST, flags)
         };
+        drop(query_span);
         result.ok().map_err(|e| e.to_string())?;
         native.allocated = result.0 as u32 & 0xffff;
         if native.allocated > ID_LAST {
             return Err("Shell handler returned command IDs outside its allocation".into());
         }
-        if let Some(probe) = packaged {
-            native.packaged = probe.populate(native.menu.0, &mut native.allocated);
-            FORWARD.with(|slot| {
-                if let Some(state) = &*slot.borrow() {
-                    *state.static_submenus.borrow_mut() = std::mem::take(&mut native.packaged.submenus);
-                }
-            });
-        }
-        Ok(native)
+        Ok((native, packaged))
+    }
+    pub(super) fn populate_packaged(&mut self, probe: packaged::Probe) {
+        self.packaged = probe.populate(self.menu.0, &mut self.allocated);
+        FORWARD.with(|slot| {
+            if let Some(state) = &*slot.borrow() {
+                *state.static_submenus.borrow_mut() = std::mem::take(&mut self.packaged.submenus);
+            }
+        });
     }
     pub fn hwnd(&self) -> HWND {
         self.window.0
@@ -400,12 +414,34 @@ impl NativeMenu {
         }
     }
     pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.snapshot_from(0, MENU_ICON_BYTES)
+    }
+    pub(super) fn append_packaged_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
+        let icon_bytes = snapshot.items.iter().filter_map(|item| item.icon.as_ref()).map(|icon| icon.bgra.len()).sum();
+        let addition = self.snapshot_from(snapshot.items.len(), MENU_ICON_BYTES.saturating_sub(icon_bytes))?;
+        let mut projection = self.projection.borrow_mut().take().ok_or("Projection unavailable")?;
+        let driver = ProjectionDriver { window: self.window.0, closed: &self.closed };
+        let result = projection.append_root_items(&addition.items, &driver);
+        *self.projection.borrow_mut() = Some(projection);
+        result?;
+        snapshot.items.extend(addition.items);
+        snapshot.application_names.extend(addition.application_names);
+        snapshot.registered_verbs.extend(addition.registered_verbs);
+        snapshot.allocated_commands = addition.allocated_commands;
+        snapshot.total_top_level = addition.total_top_level;
+        snapshot.truncated = addition.truncated;
+        Ok(())
+    }
+    fn snapshot_from(&self, start: usize, mut bytes_left: usize) -> Result<Snapshot, String> {
+        use fm_contracts::directory_timing::Span;
+        let trace_path = self.request.files.first().map(|file| file.path.as_path()).unwrap_or(std::path::Path::new(""));
+        let item_span = Span::new("shell_menu_read_items", trace_path);
         let count = unsafe { GetMenuItemCount(Some(self.menu.0)) };
         if count < 0 {
             return Err("Cannot enumerate the constructed native menu".into());
         }
         let mut items = Vec::new();
-        for index in 0..(count as u32).min(128) {
+        for index in start as u32..(count as u32).min(128) {
             let mut item = menu_item(self.menu.0, index)?.0;
             // Query metadata only for allocated leaves, never dynamic submenu IDs.
             if !item.separator && !item.submenu && item.id >= ID_FIRST
@@ -428,11 +464,11 @@ impl NativeMenu {
             self.menu.0.0 as usize, &mut items, ID_FIRST, self.allocated,
             &ProjectionDriver { window: self.window.0, closed: &self.closed },
         );
+        drop(item_span);
+        let artwork_span = Span::new("shell_menu_read_artwork", trace_path);
         let target = match self.request.target {
             Target::DirectoryBackground => crate::shell_inventory::Target::DirectoryBackground,
-            Target::Items if self.prepared.as_ref().is_some_and(|prepared| prepared.paths.iter().all(|path|
-                prepared.leases.get(path).and_then(|file| file.metadata().ok()).is_some_and(|metadata| metadata.is_dir())
-            )) => crate::shell_inventory::Target::Directory,
+            Target::Items if self.directory_selection => crate::shell_inventory::Target::Directory,
             Target::Items => crate::shell_inventory::Target::Files {
                 extensions: self.request.files.iter()
                     .filter_map(|file| file.path.extension()?.to_str())
@@ -444,11 +480,10 @@ impl NativeMenu {
         let sources = crate::shell_inventory::command_sources(&target, items.iter()
             .filter(|item| !item.separator)
             .map(|item| (item.label.clone(), item.canonical_verb.clone())));
-        let mut bytes_left = MENU_ICON_BYTES;
         let mut registry_icons = std::collections::BTreeMap::new();
         for (position, item) in items.iter_mut().enumerate().filter(|(_, item)| !item.separator) {
             if bytes_left < 256 { break; }
-            let icon = super::menu_icon::bitmap(self.window.0, self.menu.0, position as u32)
+            let icon = super::menu_icon::bitmap(self.window.0, self.menu.0, (start + position) as u32)
                 .or_else(|| {
                     let location = sources.get(&item.label)?.icon.as_ref()?;
                     registry_icons.entry(location).or_insert_with(|| {
@@ -465,6 +500,7 @@ impl NativeMenu {
         }
         let application_names = sources.iter().map(|(label, source)| (label.clone(), source.name.clone())).collect();
         let registered_verbs = sources.into_iter().map(|(label, source)| (label, source.verb)).collect();
+        drop(artwork_span);
         Ok(Snapshot {
             token: self.request.token,
             items,

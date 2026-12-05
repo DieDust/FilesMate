@@ -977,9 +977,7 @@ impl Browser {
         let middle_control = control_hit.clone();
         let context_name = name_hit.clone(); let context_item = item_hit.clone();
         let context_control = control_hit.clone();
-        let warm_name = name_hit.clone();
-        let warm_item = item_hit.clone();
-        let warm_control = control_hit.clone();
+        let context_file = e.file.clone();
         self.register_directory_item_hits(index,expected,name_hit.clone(),item_hit.clone());
         // On search rows, a painted name or icon can originate a file drag.
         // The row ends at the last Details column. The viewport owns any space after it.
@@ -1116,19 +1114,6 @@ impl Browser {
                         cx.stop_propagation();
                     }
                 }))
-                .on_mouse_move(cx.listener(move |host, event: &MouseMoveEvent, window, cx| {
-                    if !editing_name && event.pressed_button.is_none() && window.is_window_active()
-                        && let Some(key) = expected
-                    {
-                        let position = Some(event.position);
-                        let name = crate::item_interaction::name_contains(&warm_name, position);
-                        let item = crate::item_interaction::name_contains(&warm_item, position);
-                        let control = crate::item_interaction::name_contains(&warm_control, position);
-                        if control_policy::context_targets_item(name, item, control) {
-                            host.prepare_file_context_for_pointer(index, key, cx);
-                        }
-                    }
-                }))
                 .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                     // The painted row includes gutters; only actual item/control pixels
                     // own a file menu. Blank space bubbles to the directory menu.
@@ -1136,8 +1121,11 @@ impl Browser {
                     let item=crate::item_interaction::name_contains(&context_item,Some(e.position));
                     let control=crate::item_interaction::name_contains(&context_control,Some(e.position));
                     if !control_policy::context_targets_item(name,item,control) {return;}
-                    if let Some(key)=expected {s.open_file_context(index,key,e.position,w,cx);}
-                    cx.stop_propagation();
+                    if let Some(key) = expected
+                        && s.open_file_context(index, key, &context_file, e.position, w, cx)
+                    {
+                        cx.stop_propagation();
+                    }
                 }))
                 .on_key_down(cx.listener(move |s,event:&KeyDownEvent,w,cx| {
                     if !keyboard_focus.is_focused(w) {return;}

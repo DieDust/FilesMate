@@ -3172,8 +3172,7 @@ impl Browser {
                     let applied_rows=v.cached_rows.len();
                     t.scan_progress.view(&v);
                     #[cfg(windows)]
-                    let prepare_menu = active_session == Some(t.session.id) && selection_epoch_changed
-                        && v.selected > 1;
+                    let prepare_menu = active_session == Some(t.session.id) && selection_epoch_changed;
                     t.view = Some(v);
                     let owner = t.session.id;
                     let cached_after=t.cache.len();
@@ -4021,6 +4020,17 @@ impl Browser {
             }
         }
     }
+    fn directory_capture_command(&self, view: &ViewSummary, request: u64, one: Option<RowId>) -> DirectoryCommand {
+        let reply = self.directories.reply.clone();
+        if one.is_some() {
+            DirectoryCommand::Capture { ticket: view.ticket, revision: view.revision, request, one, reply }
+        } else {
+            DirectoryCommand::CaptureSelection {
+                ticket: view.ticket, revision: view.revision,
+                expected_selection_revision: view.selection_revision, request, one, reply,
+            }
+        }
+    }
     fn capture_action_inner(&mut self, action: CapturedAction, cx: &mut Context<Self>) {
         if let CapturedAction::Clipboard(cut) = action {
             self.capture_file_clipboard(cut, cx);
@@ -4060,8 +4070,10 @@ impl Browser {
             DirectoryCommand::CaptureOpenDirectory {ticket:view.ticket,revision:view.revision,
                 query_generation:view.query_generation,request,row,expected,reply:self.directories.reply.clone()}
         } else {
-            DirectoryCommand::Capture {ticket:view.ticket,revision:view.revision,request,
-                one:match &action {CapturedAction::System(_,one,_)=>*one,_=>None},reply:self.directories.reply.clone()}
+            self.directory_capture_command(view, request, match &action {
+                CapturedAction::System(_, one, _) => *one,
+                _ => None,
+            })
         };
         if fm_contracts::directory_timing::enabled() {fm_contracts::directory_timing::emit("ui_capture_queued",std::path::Path::new(""),serde_json::json!({"ticket":view.ticket,"request":request,"bound_open":bound_open_capture}));}
         match self.send_directory_command(command, cx) {
@@ -4662,11 +4674,19 @@ impl Browser {
         });
         cx.notify();
     }
-    fn toggle_search(&self, cx: &mut Context<Self>) {
+    fn toggle_search(&mut self, cx: &mut Context<Self>) {
+        if !quick_hotkey::launcher_enabled(&self.preferences.read(cx).prefs) {
+            self.open_global_search_page(cx);
+            return;
+        }
         let at=fm_platform_windows::quick_hotkey::placement::Invocation::capture(self.native_handle);
         cx.defer(move|cx|quick_hotkey::toggle_at(at,cx));
     }
-    fn open_search(&self, cx: &mut Context<Self>) {
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        if !quick_hotkey::launcher_enabled(&self.preferences.read(cx).prefs) {
+            self.open_global_search_page(cx);
+            return;
+        }
         let at=fm_platform_windows::quick_hotkey::placement::Invocation::capture(self.native_handle);
         cx.defer(move |cx| {
             #[cfg(all(windows, feature = "lertaro-runtime"))]
@@ -4946,7 +4966,9 @@ impl Browser {
                 .accessibility_frame
                 .as_ref()
                 .and_then(|f| f.borrow().routes.get(&target).cloned());
-            if item.epoch != self.accessibility_epoch || route.is_none() {
+            if route.is_none()
+                || item.epoch != self.accessibility_epoch && !self.accepts_file_menu_click(target, item.request.action)
+            {
                 record(
                     serde_json::json!({"event":"accessibility_stale","node":target.0,"captured_epoch":item.epoch,"current_epoch":self.accessibility_epoch}),
                 );
@@ -4960,6 +4982,21 @@ impl Browser {
                 serde_json::json!({"event":"accessibility_action","node":target.0,"action":format!("{action:?}")}),
             );
             match route {
+                semantic::Route::FileContextCommand { generation, command }
+                    if self.file_menu_accessibility_current(generation) =>
+                {
+                    if action == Action::Focus {
+                        if let Some(focus) = self.accessibility_frame.as_ref()
+                            .and_then(|frame| frame.borrow().focus_handles.get(&target).cloned()) {
+                            w.focus(&focus);
+                        }
+                    } else if action == Action::Click {
+                        self.accessibility_dispatch = true;
+                        self.activate_accessible_file_context_command(command, cx);
+                        self.accessibility_dispatch = false;
+                    }
+                }
+                semantic::Route::FileContextCommand { .. } => {}
                 semantic::Route::InlineCreate { session } => {
                     // Selecting the pending item commits its editor, just like activating its icon.
                     if self.inline_create_visible() && self.tabs[self.active].session.id==session
@@ -5923,7 +5960,11 @@ impl Render for Browser {
                         .children(alphabet),
                     )
                     .child(self.render_horizontal_scrollbar(self.tabs[self.active].geometry, width, &frame, cx))
-                    .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,_,cx| {
+                    .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
+                        if !page_search && s.open_directory_background_shell(e.position,w,cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if s.is_primary {
                             s.approved_chrome.anchors.insert("directory-blank-menu",e.position);
                             s.queue_main_menu("directory-blank-menu",cx);
@@ -7039,7 +7080,8 @@ fn main() {
         }
     }
     #[cfg(all(windows,feature="lertaro-runtime"))]
-    let process_part = search_process::Part::from_args(&args, compact_launch.is_none() && normal_read_scope
+    let process_part = search_process::Part::from_args(&args, !cfg!(feature = "native-search-default")
+        && compact_launch.is_none() && normal_read_scope
         && lertaro_startup::external_mode(&args) && !lertaro_startup::selected(&args));
     #[cfg(all(windows,feature="lertaro-runtime"))]
     let launcher_process = process_part == search_process::Part::Launcher;
@@ -7241,7 +7283,7 @@ fn main() {
         if native_default {
             native_search_runtime::enable();
         }
-        if native_default && launcher_process {
+        if native_default {
             match native_search_runtime::start(&profile, &loaded.snapshot.preferences) {
                 Ok(runtime) => Some(runtime),
                 Err(error) => {
@@ -7259,7 +7301,7 @@ fn main() {
             lertaro_startup::set_borrowed_mode();
         }
         #[cfg(feature = "experimental-native-filename-index")]
-        if let Some(storage) = &native_snapshot && launcher_process {
+        if let Some(storage) = &native_snapshot && !manager_process {
             let started = Instant::now();
             let quick_limit = search_ui::QUICK_FILE_LIMIT as u32 + 1;
             if let Err(error) = fm_application::lertaro_query::configure_native_snapshot(storage, quick_limit) {
@@ -7418,6 +7460,10 @@ fn main() {
             None => settings::State::observe_snapshot(loaded.snapshot, &settings_directory, theme.clone()),
         });
         cx.set_global(settings::Shared(preferences));
+        #[cfg(all(windows, feature = "native-search-default"))]
+        if normal_read_scope {
+            search_process::migrate_launcher_mode(&settings_directory, cx);
+        }
         if let Err(error)=launch(cx){eprintln!("initial Browser: {error}");cx.quit();}
     });
     fm_platform_windows::shell_commands::handoff::shutdown_default_open();

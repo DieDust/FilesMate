@@ -15,9 +15,18 @@ struct Origin {window:AnyWindowHandle,hwnd:isize,focus:Option<FocusHandle>}
 struct Service {enabled:bool,origin:Option<Origin>,pending:Option<PendingChange>,staged:Option<StagedBinding>,native:Option<Hotkey>,launch:Launch,folder_default:PathBuf,quick_draft:Option<fm_query::suggestions::SavedSearch>,observed:Option<Snapshot>,error:Option<String>,details:std::collections::BTreeMap<isize,std::rc::Weak<std::cell::Cell<bool>>>}
 impl Global for Service {}
 const HOTKEY_ENABLED: &str = "quick_hotkey_enabled";
+pub(crate) const LAUNCHER_SETTING: &str = "settings-search-launcher-enabled";
+pub(crate) const LAUNCHER_LABEL: &str = "启用搜索启动器";
+pub(crate) const LAUNCHER_DETAIL: &str = "开启后可通过全局快捷键或托盘打开独立搜索窗口。";
+pub(crate) const LAUNCHER_CONTROL: u64 = 53413;
+
+pub(crate) fn launcher_enabled(prefs: &fm_settings::Preferences) -> bool {
+    prefs.search_launcher_enabled()
+}
 
 pub(crate) fn enabled(prefs: &fm_settings::Preferences) -> bool {
-    prefs.extensions.get(HOTKEY_ENABLED).and_then(serde_json::Value::as_bool).unwrap_or(true)
+    launcher_enabled(prefs)
+        && prefs.extensions.get(HOTKEY_ENABLED).and_then(serde_json::Value::as_bool).unwrap_or(true)
 }
 
 fn start_preferred(preferences: &fm_settings::Preferences) -> (Option<Hotkey>, Option<String>) {
@@ -113,7 +122,25 @@ fn refresh_enabled(cx: &mut App) -> bool {
 }
 
 impl Browser {
+    pub(crate) fn toggle_search_launcher(&mut self, cx: &mut Context<Self>) {
+        use fm_settings::runtime_preferences::SEARCH_LAUNCHER_ENABLED;
+
+        self.preferences.update(cx, |state, cx| {
+            if !state.sidebar_writable() { return; }
+            state.change(|prefs| {
+                let keep_background = prefs.keep_background_after_close();
+                prefs.runtime.keep_background_after_close.get_or_insert(keep_background);
+                if launcher_enabled(prefs) {
+                    prefs.extensions.insert(SEARCH_LAUNCHER_ENABLED.to_owned(), false.into());
+                } else {
+                    prefs.extensions.remove(SEARCH_LAUNCHER_ENABLED);
+                }
+            }, cx);
+        });
+    }
+
     pub(crate) fn toggle_global_hotkey(&self, cx: &mut Context<Self>) {
+        if !launcher_enabled(&self.preferences.read(cx).prefs) { return; }
         let local = cx.try_global::<Service>().is_some_and(|service| service.pending.is_none());
         #[cfg(all(windows,feature="lertaro-runtime"))]
         let editable = local || crate::search_process::manager();
@@ -132,6 +159,21 @@ impl Browser {
 }
 pub(crate) fn snapshot()->Option<Snapshot>{STATUS.get().and_then(|s|s.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|s|s.snapshot()))}
 pub(crate) fn poll(cx:&mut App){
+ let launcher = launcher_enabled(&crate::settings::entity(cx).read(cx).prefs);
+ if !launcher {
+  if cx.try_global::<Service>().is_some() {
+   let service = cx.global_mut::<Service>();
+   drop(service.pending.take());
+   drop(service.staged.take());
+  }
+  if let Some(handle) = cx.try_global::<IndependentSearchWindow>().map(|search| search.0) {
+   let _ = handle.update(cx, |browser, _, cx| {
+    if browser.quick_presentation.interactive() {
+     browser.quick_dismiss_with_duration(false, Duration::ZERO, cx);
+    }
+   });
+  }
+ }
  settings::poll_change(cx);
  #[cfg(all(windows,feature="lertaro-runtime"))]
  if crate::search_process::launcher() { settings::poll_remote_binding(cx); }
@@ -139,7 +181,7 @@ pub(crate) fn poll(cx:&mut App){
  let Some(service)=cx.try_global::<Service>() else{return};
  let current=snapshot();let request=service.native.as_ref().and_then(Hotkey::take_invocation);let changed=changed_preference||service.observed!=current;
  if changed {cx.global_mut::<Service>().observed=current.clone();record(serde_json::json!({"event":"quick_hotkey_status","status":current}));for handle in cx.windows(){let _=handle.update(cx,|_,w,_|w.refresh());}lifecycle::refresh_runtime();}
- if let Some(at)=request.filter(|_|!app_lifecycle::exiting()){toggle_at(at,cx);}
+ if let Some(at)=request.filter(|_|launcher && !app_lifecycle::exiting()){toggle_at(at,cx);}
 }
 fn activate(handle:WindowHandle<Browser>,at:Invocation,first:bool,cx:&mut App)->bool {
  handle.update(cx,|s,w,cx|{
@@ -186,6 +228,7 @@ pub(crate) fn return_source(restore:bool,cx:&mut App) {
  });
 }
 pub(crate) fn toggle_at(at:Invocation,cx:&mut App) {
+ if !launcher_enabled(&crate::settings::entity(cx).read(cx).prefs) { return; }
  if let Some(handle)=cx.try_global::<IndependentSearchWindow>().map(|s|s.0) {
   if handle.update(cx,|s,_,cx| {
    if s.search_panel.read(cx).composing(cx){return true;}
@@ -195,11 +238,18 @@ pub(crate) fn toggle_at(at:Invocation,cx:&mut App) {
  open_at(at,cx);
 }
 pub(crate) fn open(cx:&mut App){
+    if !launcher_enabled(&crate::settings::entity(cx).read(cx).prefs) {
+        if let Some(handle) = app_lifecycle::primary_window(cx) {
+            let _ = handle.update(cx, |browser, _, cx| browser.open_global_search_page(cx));
+        }
+        return;
+    }
     #[cfg(all(windows,feature="lertaro-runtime"))]
     if crate::search_process::request_launcher(cx) { return; }
     open_at(Invocation::capture(0),cx);
 }
 pub(crate) fn open_at(at:Invocation,cx:&mut App){
+ if !launcher_enabled(&crate::settings::entity(cx).read(cx).prefs) { return; }
  if let Some(handle)=cx.try_global::<IndependentSearchWindow>().map(|s|s.0) {
   if handle.update(cx,|s,_,_|!s.quick_presentation.interactive() && host_search::quick_foreground()!=s.native_handle).unwrap_or(false){remember_source(cx);}
   if activate(handle,at,false,cx){return;}
