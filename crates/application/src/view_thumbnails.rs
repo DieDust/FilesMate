@@ -25,6 +25,7 @@ pub const MAX_REQUESTS: usize = 256;
 pub const MAX_EVENTS: usize = 16;
 pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub const CACHE_ITEMS: usize = 128;
+const CACHE_IDLE_GRACE: Duration = Duration::from_secs(3);
 static PERSIST_THUMBNAILS: AtomicBool = AtomicBool::new(true);
 
 pub fn persist_thumbnails(enabled: bool) {
@@ -189,6 +190,7 @@ struct State {
     events: VecDeque<Event>,
     cache: VecDeque<Cached>,
     bytes: usize,
+    idle_since: Option<Instant>,
     wakers: HashMap<u64, Waker>,
     discovery_epoch: u64,
     discovery_stats: (usize, usize, usize),
@@ -252,6 +254,21 @@ impl State {
         self.cache.retain(|c| !matches(&c.key));
         self.bytes = self.cache.iter().map(|c| c.pixels.bgra.len()).sum();
     }
+    fn take_idle_cache(&mut self, now: Instant, immediate: bool) -> Option<VecDeque<Cached>> {
+        if !self.active.is_empty()
+            || (!immediate && self.cache.is_empty() && self.discovery_stats == (0, 0, 0))
+        {
+            self.idle_since = None;
+            return None;
+        }
+        let idle_since = *self.idle_since.get_or_insert(now);
+        if !immediate && now.saturating_duration_since(idle_since) < CACHE_IDLE_GRACE {
+            return None;
+        }
+        self.idle_since = None;
+        self.bytes = 0;
+        Some(std::mem::take(&mut self.cache))
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -263,6 +280,15 @@ struct DiskState {
     enabled: Option<bool>,
     cache: Option<disk_cache::Cache>,
 }
+
+impl DiskState {
+    fn release_page_cache(&self) {
+        if let Some(cache) = self.cache.as_ref() {
+            cache.release_page_cache();
+        }
+    }
+}
+
 impl Shared {
     fn maintain_disk(&self) {
         let enabled = PERSIST_THUMBNAILS.load(Ordering::Acquire);
@@ -337,14 +363,12 @@ impl Service {
         let retired = {
             let mut state = driver.shared.state.lock().unwrap();
             state.prune();
-            if !state.active.is_empty() { return; }
-            state.bytes = 0;
-            std::mem::take(&mut state.cache)
+            state.take_idle_cache(Instant::now(), true)
         };
-        drop(retired);
-        if let Ok(disk) = driver.shared.disk.try_lock() {
-            if let Some(cache) = disk.cache.as_ref() {
-                cache.release_page_cache();
+        if let Some(retired) = retired {
+            drop(retired);
+            if let Ok(disk) = driver.shared.disk.try_lock() {
+                disk.release_page_cache();
             }
         }
     }
@@ -454,6 +478,9 @@ impl Service {
             if state.active.contains_key(&token) {
                 state.queue.push_front(token);
             }
+        }
+        if !state.active.is_empty() {
+            state.idle_since = None;
         }
         shared.changed.notify_all();
         failed
@@ -624,10 +651,18 @@ fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, video: bool) {
     loop {
         shared.maintain_disk();
         if !video {
-            let (owners, epoch) = {
-                let state = shared.state.lock().unwrap();
-                (state.owners.clone(), state.discovery_epoch)
+            let (owners, epoch, retired) = {
+                let mut state = shared.state.lock().unwrap();
+                let retired = state.take_idle_cache(Instant::now(), false);
+                (state.owners.clone(), state.discovery_epoch, retired)
             };
+            if let Some(retired) = retired {
+                drop(retired);
+                folders = discovery::Store::default();
+                if let Ok(disk) = shared.disk.lock() {
+                    disk.release_page_cache();
+                }
+            }
             folders.maintain(&owners, epoch);
             shared.state.lock().unwrap().discovery_stats = folders.stats();
         }

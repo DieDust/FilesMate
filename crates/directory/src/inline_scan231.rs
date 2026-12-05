@@ -1,5 +1,6 @@
 //! Bounded complete native membership; all reconciliation remains in Catalog.
 use super::*;
+use super::snapshot_stage_row::{StageRow, sort_key};
 
 // Only the four stage loans can retain these rows. Large directories still use
 // the streaming file stage, with no per-directory resident cache.
@@ -99,28 +100,10 @@ impl Payload {
         self.validate_retention()?;
         tx.execute_batch("DELETE FROM stage; DELETE FROM bad;").map_err(err)?;
         let mut statement = tx.prepare("INSERT INTO stage VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").map_err(err)?;
+        let mut encoded = StageRow::default();
         for entry in &self.rows {
-            insert(&mut statement, entry)?;
+            encoded.insert(&mut statement, entry, &sort_key(&entry.name))?;
         }
         Ok(())
     }
-}
-
-fn insert(statement: &mut rusqlite::Statement<'_>, entry: &Entry) -> Result<()> {
-    let base = raw(Path::new(entry.file.path.file_name().ok_or("missing native filename")?));
-    let kind = if entry.is_dir {
-        String::new()
-    } else {
-        entry.file.path.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default()
-    };
-    let path = raw(&entry.file.path);
-    let key = entry.name.to_lowercase();
-    let volume = entry.file.id.volume as i64;
-    let object = entry.file.id.object as i64;
-    let size = entry.size.min(i64::MAX as u64) as i64;
-    let modified = entry.modified_ms as i64;
-    let details = serde_json::to_string(&entry.details).map_err(err)?;
-    statement.execute(params![base, path, entry.name, key, kind, volume, object,
-        entry.is_dir, entry.is_link, size, modified, details]).map_err(err)?;
-    Ok(())
 }

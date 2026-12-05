@@ -5441,6 +5441,15 @@ impl Render for Browser {
             None => state,
         };
         let top = self.render_toolbar(compact, viewport_width - sidebar_width, w, cx);
+        let tab_motion_at = Instant::now();
+        let tab_motion_duration = ui_style::motion_duration(&t, ui_style::MotionRole::Selection)
+            .min(Duration::from_millis(140));
+        let tabs = &self.tabs;
+        if self.approved_chrome.tab_turn.advance(tabs[self.active].session.id,
+            tab_motion_at, tab_motion_duration, |id| tabs.iter().any(|tab| tab.session.id == id))
+        {
+            w.request_animation_frame();
+        }
         let tab_divider = chrome_ui::TabStripDivider::default();
         // Caption space is independent of the scrolling, compressible tabs.
         let tab_metrics = chrome_ui::metrics(&t);
@@ -5545,7 +5554,11 @@ impl Render for Browser {
                         // face from leaving its joined outline in the source strip.
                         let source_placeholder = tab_detach::source_placeholder(cx.entity_id(), tab_session, cx);
                         let hint_folder = tab.root_file.clone().filter(|_| is_directory && target_id.is_some());
-                        let face_divider = if source_placeholder { chrome_ui::TabStripDivider::default() } else { tab_divider.clone() };
+                        let face_divider = if source_placeholder {
+                            chrome_ui::TabStripDivider::default()
+                        } else {
+                            tab_divider.clone().with_lift(self.approved_chrome.tab_turn.lift(tab_session, tab_motion_at))
+                        };
                         let icon = if pane_labels.is_empty() {
                             navigation::tab_icon_slot(tab.kind, drive_letter, &t)
                         } else {

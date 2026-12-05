@@ -5,6 +5,7 @@ use super::thumbnail_model::{Demand, Model, Scope, Snapshot, Token, Visible};
 use super::{folder_cover::Candidate, thumbnail_picture::Picture};
 use crate::{Browser, TabKind};
 use fm_contracts::{DIRECTORY_PANELS, DirectoryRow, Entry};
+use fm_settings::view_preferences::ThumbnailFit;
 use gpui::*;
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
@@ -176,11 +177,15 @@ pub fn stats(owner: u64, cx: &App) -> (usize, usize) {
         .and_then(|g| g.owners.get(&owner))
         .map_or((0, 0), |o| (o.model.rows(), o.model.bytes()))
 }
-// Reuse the same raster while scrolling or making small zoom changes.
-fn decode_edge(side: f32, scale: f32) -> u32 {
+// Bucket sizes avoid re-decoding on small zoom changes. A contained image
+// needs its on-screen size plus a modest sampling margin. Crops and folder
+// composites keep the larger rasters that their layouts already use.
+fn decode_edge(side: f32, scale: f32, needs_crop: bool) -> u32 {
     let pixels = side * scale;
-    [256, 384, super::thumbnail_model::MAX_PHYSICAL_EDGE].into_iter()
-        .find(|edge| *edge as f32 >= pixels).unwrap_or(super::thumbnail_model::MAX_PHYSICAL_EDGE)
+    let buckets: &[u32] = if needs_crop { &[256, 384] } else { &[96, 144, 192, 256, 384] };
+    let requested = if !needs_crop && pixels < 192. { (pixels * 1.25).min(192.) } else { pixels };
+    buckets.iter().copied().find(|edge| *edge as f32 >= requested)
+        .unwrap_or(super::thumbnail_model::MAX_PHYSICAL_EDGE)
 }
 
 pub(super) fn snapshot(
@@ -190,6 +195,7 @@ pub(super) fn snapshot(
     row: &DirectoryRow,
     edge: f32,
     scale: f32,
+    fit: ThumbnailFit,
     cx: &App,
 ) -> Option<Snapshot<Picture>> {
     if !row.available || row.entry.is_link || edge < 32. || (row.entry.is_dir && edge < 48.) {
@@ -205,7 +211,7 @@ pub(super) fn snapshot(
             index,
             row.id,
             &row.entry,
-            decode_edge(edge, scale),
+            decode_edge(edge, scale, row.entry.is_dir || fit == ThumbnailFit::Cover),
         )
         .map(super::thumbnail_model::display)
 }
@@ -503,7 +509,8 @@ impl Browser {
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         }
-        let edge = decode_edge(g.icon_size, scale);
+        let cover = g.kind == super::LayoutKind::Icons
+            && self.preferences.read(cx).prefs.view.thumbnail_fit == ThumbnailFit::Cover;
         let mut visible = vec![];
         for index in indices {
             let row = tab.cache.get(&index);
@@ -517,7 +524,7 @@ impl Browser {
                 index,
                 row: row.map(|r| r.id),
                 entry: row.map(|r| r.entry.clone()),
-                physical_edge: edge,
+                physical_edge: decode_edge(g.icon_size, scale, cover || row.is_some_and(|r| r.entry.is_dir)),
                 allow_start: row.is_some_and(|r| !r.entry.is_dir || g.icon_size >= 48.),
             });
         }

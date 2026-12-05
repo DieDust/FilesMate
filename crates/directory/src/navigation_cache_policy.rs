@@ -23,6 +23,9 @@ impl Roots {
     }
     pub(crate) fn bytes_limit(&self)->usize{self.bytes_limit}
     pub(crate) fn measure_nodes(&self)->usize{self.bytes_limit/NODE_CHARGE+1}
+    pub(crate) fn charge(&self, id: i64) -> Option<usize> {
+        self.order.iter().find(|(root, _)| *root == id).map(|(_, bytes)| *bytes)
+    }
     #[cfg(test)]pub(crate) fn with_limits(roots:usize,bytes:usize)->Self{Self{roots_limit:roots,bytes_limit:bytes,..Default::default()}}
     #[cfg(test)]pub(crate) fn usage(&self)->(usize,usize){(self.order.len(),self.bytes)}
     #[cfg(test)]pub(crate) fn ids(&self)->Vec<i64>{self.order.iter().map(|r|r.0).collect()}

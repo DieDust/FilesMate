@@ -91,6 +91,7 @@ impl Element for ThumbnailIcon {
             &self.row,
             self.edge,
             w.scale_factor(),
+            self.fit,
             cx,
         );
         // No directory IO or decoding here. A bound snapshot is the only

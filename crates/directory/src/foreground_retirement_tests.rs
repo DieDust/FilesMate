@@ -27,10 +27,56 @@ fn drain(c:&Catalog){for _ in 0..100 {if !c.foreground_retirement_pending(){retu
  let(c,root,other)=setup(300);c.set_state(other,LoadState::Complete).unwrap();c.close_panel(1).unwrap();c.close_panel(2).unwrap();assert!(c.entry(other).is_err());assert!(c.entry(root).is_ok());assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring",[],|r|r.get::<_,i64>(0)).unwrap(),1);drain(&c);fk(&c);
 }
 #[test]fn fg_retire_rejects_oversized_debt_without_marking(){
- let(c,root,_)=setup(3);c.db.execute("DELETE FROM panel WHERE id=1",[]).unwrap();assert!(!c.try_defer_retirement(root,foreground_retirement::DEBT_NODES+1,100).unwrap());assert!(!c.try_defer_retirement(root,4,foreground_retirement::DEBT_BYTES+1).unwrap());assert!(!c.foreground_retirement_pending());assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring",[],|r|r.get::<_,i64>(0)).unwrap(),0);fk(&c);
+ let(c,root,_)=setup(3);c.db.execute("DELETE FROM panel WHERE id=1",[]).unwrap();assert!(!c.try_defer_retirement(root,foreground_retirement::DEBT_NODES+1,100,&[]).unwrap());assert!(!c.try_defer_retirement(root,4,foreground_retirement::DEBT_BYTES+1,&[]).unwrap());assert!(!c.foreground_retirement_pending());assert_eq!(c.db.query_row("SELECT count(*) FROM navigation_retiring",[],|r|r.get::<_,i64>(0)).unwrap(),0);fk(&c);
+}
+#[test]
+fn fg_retire_depth_limit_does_not_occupy_the_job_slot() {
+    let (c, root, _) = setup(0);
+    let mut parent = root.0;
+    for depth in 1..=64 {
+        c.db.execute("INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state)
+            VALUES(?1,x'00',x'00','branch','','',1,?2,1,0,0,0,'\"Complete\"')",
+            params![parent, depth + 1]).unwrap();
+        parent = c.db.last_insert_rowid();
+    }
+    c.db.execute("DELETE FROM panel WHERE id=1", []).unwrap();
+    assert!(!c.try_defer_retirement(root, 65, 64 * 1024, &[]).unwrap());
+    assert!(!c.foreground_retirement_pending());
+    assert!(c.entry(RowId(parent)).is_ok());
+    fk(&c);
 }
 #[test]fn fg_retire_disabled_preserves_synchronous_close(){
  let(c,root,_)=setup(300);c.foreground_retirement.borrow_mut().enabled=false;c.close_panel(1).unwrap();assert!(!c.foreground_retirement_pending());assert!(c.entry(root).is_err());fk(&c);
+}
+#[test]
+fn fg_retire_older_cache_victim_is_quarantined_before_reopen() {
+    let (c, victim, retained) = setup(300);
+    let smaller = c.open_panel_entry(4, &sort_metadata_tests::entry(800001, "E:/fg-retire-small".into(), true)).unwrap();
+    c.set_state(smaller, LoadState::Empty).unwrap();
+    c.db.execute("INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,state)
+                  SELECT ?2,path,base,name,key,kind,volume,object+900000,dir,link,size,modified,state FROM node WHERE parent=?1",
+                 params![victim.0, retained.0]).unwrap();
+    let charge = |root: RowId| c.db.query_row(navigation_cache::MEASURE,
+        params![root.0, 1000, navigation_cache_policy::NODE_CHARGE as i64], |row| row.get::<_, usize>(1)).unwrap();
+    let budget = charge(victim) + charge(retained) - 1;
+    *c.navigation_roots.borrow_mut() = navigation_cache_policy::Roots::with_limits(3, budget);
+    c.close_panel(4).unwrap();
+    c.close_panel(1).unwrap();
+    assert_eq!(c.navigation_roots.borrow().ids(), vec![smaller.0, victim.0]);
+    c.set_state(retained, LoadState::Complete).unwrap();
+    c.close_panel(2).unwrap();
+    assert_eq!(c.navigation_roots.borrow().ids(), vec![retained.0]);
+    assert!(c.foreground_retirement_pending());
+    assert!(c.entry(smaller).is_err());
+
+    let entry = c.entry(victim).unwrap();
+    let reopened = c.open_panel_entry(3, &entry).unwrap();
+    assert_ne!(reopened, victim);
+    drain(&c);
+    assert!(c.entry(victim).is_err());
+    assert!(c.entry(retained).is_ok());
+    assert_eq!(c.root(3).unwrap(), reopened);
+    fk(&c);
 }
 #[test]fn fg_retire_late_metadata_state_and_scan_are_rejected(){
  let(mut c,root,_)=setup(3);let row=RowId(c.db.query_row("SELECT id FROM node WHERE parent=? LIMIT 1",[root.0],|r|r.get(0)).unwrap());let expected=c.entry(row).unwrap();let root_entry=c.entry(root).unwrap();c.close_panel(1).unwrap();

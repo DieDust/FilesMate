@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 #[path="snapshot_scan.rs"] mod snapshot_scan;
+#[path = "snapshot_stage_row.rs"] mod snapshot_stage_row;
 #[path="inline_scan231.rs"]mod inline_scan231;
 #[cfg(test)]#[path="inline231_tests.rs"]mod inline231_tests;
 #[cfg(test)]#[path="inline232_owner_tests.rs"]mod inline232_owner_tests;
@@ -67,13 +68,16 @@ fn state_text(s: &LoadState) -> String {
 fn state_read(s: String) -> LoadState {
     serde_json::from_str(&s).unwrap_or(LoadState::Failed("cache state invalid".into()))
 }
-#[cfg(windows)]
 pub(crate) fn raw(path: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    encode_path(path, &mut bytes);
+    bytes
+}
+#[cfg(windows)]
+fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
+    bytes.clear();
+    bytes.extend(path.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
 }
 #[cfg(windows)]
 fn path(bytes: Vec<u8>) -> PathBuf {
@@ -86,8 +90,9 @@ fn path(bytes: Vec<u8>) -> PathBuf {
     ))
 }
 #[cfg(not(windows))]
-pub(crate) fn raw(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().as_bytes().to_vec()
+fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    bytes.extend_from_slice(path.to_string_lossy().as_bytes());
 }
 #[cfg(not(windows))]
 fn path(bytes: Vec<u8>) -> PathBuf {

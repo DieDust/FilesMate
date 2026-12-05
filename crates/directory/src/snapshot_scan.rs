@@ -1,5 +1,7 @@
 //! Full membership transaction with explicitly unverified directory metadata.
 use super::*;
+#[cfg(windows)]
+use super::snapshot_stage_row::{StageRow, sort_key};
 use crate::read_failure;
 use std::time::Instant;
 
@@ -20,9 +22,13 @@ impl Progress<'_> {
     }
 
     #[cfg(windows)]
-    fn native_entry(&mut self, entry: &Entry, key: &str) {
+    fn native_entry(&mut self, entry: &Entry, key: Option<&str>) {
         if let Self::Dates { window, .. } = self {
-            window.observe(entry, key);
+            if let Some(key) = key {
+                window.observe(entry, key);
+            } else {
+                window.observe(entry, &sort_key(&entry.name));
+            }
         } else {
             self.name(entry);
         }
@@ -128,7 +134,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                     result.map(|row|row.map(|r|r.into_entry())).map(|row|{
                         if let Some(entry) = row.as_ref() {
                             read_failure::scan_progress();
-                            progress.native_entry(entry, &entry.name.to_lowercase());
+                            progress.native_entry(entry, None);
                         }
                         row
                     })
@@ -181,7 +187,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                 };
                 let entry = row.into_entry();
                 read_failure::scan_progress();
-                progress.native_entry(&entry, &entry.name.to_lowercase());
+                progress.native_entry(&entry, None);
                 held += prefetch_bytes(&entry);
                 prefetched.push(entry);
             }
@@ -198,6 +204,7 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
         // Reuse bytecode across a large directory; the same private transaction
         // and cancellation boundary still cover the complete membership.
         let mut insert = tx.prepare("INSERT INTO stage VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").map_err(err)?;
+        let mut encoded = StageRow::default();
         loop {
             if cancel.is_cancelled() {
                 return Err(read_failure::cancelled("snapshot.before_next",&stage.entry.file.path,"directory snapshot cancelled"));
@@ -224,40 +231,12 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                 return Err(read_failure::cancelled("snapshot.after_resolve",&stage.entry.file.path,"directory snapshot cancelled during verification"));
             }
             read_failure::scan_progress();
-            let key = e.name.to_lowercase();
+            let key = sort_key(&e.name);
             if !already_observed {
-                progress.native_entry(&e, &key);
+                progress.native_entry(&e, Some(&key));
             }
             let insertion_started = diagnostic.then(Instant::now);
-            let base = raw(Path::new(
-                e.file.path.file_name().ok_or("missing native filename")?,
-            ));
-            let kind = if e.is_dir {
-                String::new()
-            } else {
-                e.file
-                    .path
-                    .extension()
-                    .map(|s| s.to_string_lossy().to_lowercase())
-                    .unwrap_or_default()
-            };
-            insert.execute(
-                params![
-                    base,
-                    raw(&e.file.path),
-                    e.name,
-                    key,
-                    kind,
-                    e.file.id.volume as i64,
-                    e.file.id.object as i64,
-                    e.is_dir,
-                    e.is_link,
-                    e.size.min(i64::MAX as u64) as i64,
-                    e.modified_ms as i64,
-                    serde_json::to_string(&e.details).map_err(err)?
-                ],
-            )
-            .map_err(err)?;
+            encoded.insert(&mut insert, &e, &key)?;
             inserting_ms += insertion_started.map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
             count += 1;
         }

@@ -22,7 +22,7 @@ INSERT OR IGNORE INTO navigation_refresh SELECT id FROM node WHERE dir=1 AND id 
 pub(super) const INVALIDATE_DIRECTORY_STATE:&str="WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE n.dir=1)
 UPDATE node SET state=?2 WHERE dir=1 AND id IN(SELECT id FROM scope)";
 impl Catalog {
-    fn evict_inactive(tx:&rusqlite::Transaction<'_>,root:i64)->Result<()> {
+    pub(super) fn evict_inactive(tx:&rusqlite::Transaction<'_>,root:i64)->Result<()> {
         tx.execute("DELETE FROM node WHERE id=?1 AND parent IS NULL AND NOT EXISTS(SELECT 1 FROM panel WHERE root=?1)",[root]).map(|_|()).map_err(err)
     }
     pub(super) fn retire_navigation_root(&self,root:RowId)->Result<()> {
@@ -51,13 +51,25 @@ impl Catalog {
             }
         };
         let evicted=next.retain(root.0,bytes);
-        // Only defer this exact oversized root, never a batch of older cache victims.
-        if evicted.as_slice()==[root.0] {
-            if let Some((nodes,measured_bytes))=measured {
-                if nodes < next.measure_nodes() && self.try_defer_retirement(root,nodes,measured_bytes).unwrap_or(false) {
-                    *self.navigation_roots.borrow_mut()=next;return Ok(());
-                }
-            }
+        // Reserve the bounded retirement slot for the largest eviction.
+        // Retained roots already include NODE_CHARGE per row in their charge.
+        let deferred = {
+            let current = self.navigation_roots.borrow();
+            evicted.iter().copied().filter_map(|victim| {
+                let (nodes, bytes) = if victim == root.0 {
+                    measured?
+                } else {
+                    let bytes = current.charge(victim)?;
+                    (bytes / NODE_CHARGE, bytes)
+                };
+                (nodes < next.measure_nodes()).then_some((RowId(victim), nodes, bytes))
+            }).max_by_key(|(_, _, bytes)| *bytes)
+        };
+        if let Some((victim, nodes, bytes)) = deferred
+            && self.try_defer_retirement(victim, nodes, bytes, &evicted).unwrap_or(false)
+        {
+            *self.navigation_roots.borrow_mut() = next;
+            return Ok(());
         }
         let tx=self.db.unchecked_transaction().map_err(err)?;
         for id in evicted {Self::evict_inactive(&tx,id)?;}

@@ -43,8 +43,13 @@ fn directory_sort_grouping_and_unknown_direction_are_independent() {
         let descending = order_clause(key, true, EntryGrouping::FoldersFirst);
         assert!(ascending.contains("dir DESC,"));
         assert!(descending.contains("dir DESC,"));
-        assert!(ascending.ends_with("key COLLATE FM_NATURAL,id"));
-        assert!(descending.ends_with("key COLLATE FM_NATURAL,id"));
+        if key == SortKey::Name {
+            assert_eq!(ascending, "dir DESC,key COLLATE FM_NATURAL ASC,id");
+            assert_eq!(descending, "dir DESC,key COLLATE FM_NATURAL DESC,id");
+        } else {
+            assert!(ascending.ends_with("key COLLATE FM_NATURAL,id"));
+            assert!(descending.ends_with("key COLLATE FM_NATURAL,id"));
+        }
         if key.requires_exact_metadata() {
             assert!(ascending.starts_with("CASE WHEN"));
             assert!(descending.starts_with("CASE WHEN"));

@@ -19,24 +19,23 @@ pub(super)fn eligible(tx:&rusqlite::Transaction<'_>,before:i64,first_enabled:boo
 }
 pub(super)fn publish(tx:rusqlite::Transaction<'_>,id:RowId,stage:&ScanStage,root_link:bool,cancel:&Cancel,work:Option<(u64,i64)>,frontier:&mut FrontierPublication,steps:&mut diagnostics::ScanApplyTiming)->Result<ScanPublication>{
  #[cfg(test)]HITS.with(|h|h.set(h.get()+1));
- let (count,source)=match &stage.inline{
+ let source=match &stage.inline{
   Some(payload)=>{
    payload.copy_into(&tx)?;
-   (payload.rows.len() as i64,"temp.stage")
+   "temp.stage"
   },
-  None=>(tx.query_row("SELECT count(*) FROM incoming.stage",[],|r|r.get::<_, i64>(0)).map_err(err)?,"incoming.stage"),
+  None=>"incoming.stage",
  };
- if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("catalog_pristine_import",&stage.entry.file.path,serde_json::json!({"entries":count,"carrier":if stage.inline.is_some(){"bounded_memory"}else{"file"}}));}
- steps.mark(2);steps.mark(3);steps.membership_noop(count==0);steps.mark(4);
+ steps.mark(2);steps.mark(3);steps.mark(4);
  // Use one bulk statement for both carriers. Row-at-a-time insertion into
  // the indexed catalog can take substantially longer than filling scratch rows.
- if count>0{
-  tx.execute(&format!(
-   "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
-    SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM {source} WHERE true"),
-   params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
-  steps.mark(8);
- }
+ let count=tx.execute(&format!(
+  "INSERT INTO node(parent,path,base,name,key,kind,volume,object,dir,link,size,modified,details,state)
+   SELECT ?,path,base,name,key,kind,volume,object,dir,link,size,modified,details,? FROM {source} WHERE true"),
+  params![id.0,state_text(&LoadState::Unknown)]).map_err(err)?;
+ if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("catalog_pristine_import",&stage.entry.file.path,serde_json::json!({"entries":count,"carrier":if stage.inline.is_some(){"bounded_memory"}else{"file"}}));}
+ steps.membership_noop(count==0);
+ if count>0 {steps.mark(8);}
  steps.mark(9);
  tx.execute("DELETE FROM issue WHERE parent=?",[id.0]).map_err(err)?;steps.mark(10);
  let state=if count==0{LoadState::Empty}else{LoadState::Complete};

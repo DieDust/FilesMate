@@ -13,6 +13,7 @@ pub(crate) use metrics::address_bookmark_fits;
 pub mod model;
 pub mod parts;
 pub mod popovers;
+pub(crate) mod tab_turn;
 pub mod view_cards;
 
 pub use controls::*;

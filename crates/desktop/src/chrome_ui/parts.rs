@@ -90,19 +90,56 @@ pub fn tab_width(label: &str, t: &ThemeSnapshot, window: &Window) -> f32 {
 struct TabJoin {
     bounds: Bounds<Pixels>,
     visible: Bounds<Pixels>,
-    surface: Hsla,
+}
+
+type TabHover = (TabJoin, Hsla);
+
+#[derive(Clone, Copy)]
+struct RaisedTab {
+    join: TabJoin,
+    lift: f32,
+}
+
+#[derive(Default)]
+struct TabStripPaint {
+    active: Option<RaisedTab>,
+    hover: Option<TabHover>,
+    lowering: Vec<RaisedTab>,
 }
 
 #[derive(Clone, Default)]
-pub struct TabStripDivider(std::rc::Rc<std::cell::RefCell<Option<TabJoin>>>,std::rc::Rc<std::cell::RefCell<Option<TabJoin>>>);
-
-fn reset_tab_hover(divider:&TabStripDivider){
-    // Neither record may survive a frame in which its tab is removed or clipped.
-    divider.0.borrow_mut().take();divider.1.borrow_mut().take();
+pub struct TabStripDivider {
+    paint: std::rc::Rc<std::cell::RefCell<TabStripPaint>>,
+    lift: Option<f32>,
 }
-fn record_tab_hover(divider:&TabStripDivider,bounds:Bounds<Pixels>,visible:Bounds<Pixels>,mouse:Point<Pixels>,hover_surface:Hsla){
-    if visible.size.width>px(0.) && visible.contains(&mouse){
-        *divider.1.borrow_mut()=Some(TabJoin{bounds,visible,surface:hover_surface});
+
+impl TabStripDivider {
+    pub(crate) fn with_lift(mut self, lift: Option<f32>) -> Self {
+        self.lift = lift;
+        self
+    }
+}
+
+fn reset_tab_paint(divider: &TabStripDivider) {
+    // Rebuild from visible faces each frame so a closed tab leaves no outline.
+    let mut paint = divider.paint.borrow_mut();
+    paint.active = None;
+    paint.hover = None;
+    paint.lowering.clear();
+}
+
+fn record_tab_face(divider: &TabStripDivider, join: TabJoin, active: bool,
+    mouse: Point<Pixels>, hover_surface: Hsla) {
+    if join.visible.size.width <= px(0.) || join.visible.size.height <= px(0.) {
+        return;
+    }
+    let mut paint = divider.paint.borrow_mut();
+    if active {
+        paint.active = Some(RaisedTab { join, lift: divider.lift.unwrap_or(1.) });
+    } else if let Some(lift) = divider.lift.filter(|lift| *lift > 0.) {
+        paint.lowering.push(RaisedTab { join, lift });
+    } else if join.visible.contains(&mouse) {
+        paint.hover = Some((join, hover_surface));
     }
 }
 
@@ -121,21 +158,23 @@ mod hover_record_tests {
  fn bounds(left:f32)->Bounds<Pixels>{Bounds::new(point(px(left),px(0.)),size(px(100.),px(32.)))}
  #[test]fn later_non_hovered_tab_does_not_erase_middle_hover(){
   let divider=TabStripDivider::default();let first=bounds(100.);let next=bounds(200.);let mouse=point(px(150.),px(10.));let color=rgb(0x334455).into();
-  record_tab_hover(&divider,first,first,mouse,color);record_tab_hover(&divider,next,next,mouse,color);
-  assert_eq!(divider.1.borrow().as_ref().map(|j|j.bounds),Some(first));
+  record_tab_face(&divider,TabJoin{bounds:first,visible:first},false,mouse,color);
+  record_tab_face(&divider,TabJoin{bounds:next,visible:next},false,mouse,color);
+  assert_eq!(divider.paint.borrow().hover.as_ref().map(|(join,_)|join.bounds),Some(first));
  }
  #[test]fn a_new_frame_without_hover_has_no_stale_join(){
-  let divider=TabStripDivider::default();let first=bounds(100.);record_tab_hover(&divider,first,first,point(px(150.),px(10.)),rgb(0x334455).into());
-  reset_tab_hover(&divider);assert!(divider.1.borrow().is_none());
+  let divider=TabStripDivider::default();let first=bounds(100.);
+  record_tab_face(&divider,TabJoin{bounds:first,visible:first},false,point(px(150.),px(10.)),rgb(0x334455).into());
+  reset_tab_paint(&divider);assert!(divider.paint.borrow().hover.is_none());
  }
  #[test]fn a_removed_active_tab_cannot_leave_a_stale_separator_gap(){
   let divider=TabStripDivider::default();let b=bounds(100.);
-  *divider.0.borrow_mut()=Some(TabJoin{bounds:b,visible:b,surface:rgb(0x334455).into()});
-  reset_tab_hover(&divider);assert!(divider.0.borrow().is_none());
+  record_tab_face(&divider,TabJoin{bounds:b,visible:b},true,point(px(150.),px(10.)),rgb(0x334455).into());
+  reset_tab_paint(&divider);assert!(divider.paint.borrow().active.is_none());
  }
  #[test]fn clipped_or_off_surface_pointer_does_not_create_hover(){
   let divider=TabStripDivider::default();let first=bounds(100.);let clipped=Bounds::new(point(px(150.),px(0.)),size(px(50.),px(32.)));
-  record_tab_hover(&divider,first,clipped,point(px(120.),px(10.)),rgb(0x334455).into());assert!(divider.1.borrow().is_none());
+  record_tab_face(&divider,TabJoin{bounds:first,visible:clipped},false,point(px(120.),px(10.)),rgb(0x334455).into());assert!(divider.paint.borrow().hover.is_none());
  }
  #[test]fn inactive_hover_leaves_space_on_all_four_edges(){
   let face=bounds(100.);
@@ -176,12 +215,11 @@ fn tab_body(
     decorate: Option<SegmentDecorator<'_>>,
 ) -> Stateful<Div> {
     let joined = divider.is_some();
-    let surface = ui_style::browser_frame(t);
     tab_face(label, icon, close, active, width, t, divider, show_separator, group, decorate)
         .id(id)
         .cursor_pointer()
         .hover(move |d| {
-            if joined { d } else if active { d.bg(surface) } else {
+            if joined || active { d } else {
                 let mut hover: Hsla = rgb(t.text).into();
                 hover.a = 0.04 * t.background_alpha.clamp(0., 1.);
                 d.bg(hover)
@@ -218,8 +256,6 @@ fn tab_face(
     let width = tab_face_width(width, active);
     let joined = active && divider.is_some();
     let label: SharedString = label.into();
-    let surface = ui_style::browser_frame(t);
-    let hover_divider=divider.clone().filter(|_|!active);
     let hover_surface=ui_style::surface(t,t.hover);
     let title = if group.is_empty() {
         div().min_w_0().flex_1().child(crate::ui_elided_label::label(label, TAB_TITLE_SIZE,
@@ -232,7 +268,6 @@ fn tab_face(
                     let segment = div().id(("pane-tab-segment", index as u64)).min_w_0().flex_1().flex().items_center()
                     .when(*selected, |mut d| { d.style().flex_grow = Some(1.55); d })
                     .h(px(23.)).px(px(4.)).rounded_md()
-                    .when(focused, |d| d.bg(ui_style::surface(t, t.selected)))
                     .text_color(rgb(if focused { t.text } else { t.muted }))
                     .font_weight(if focused { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .child(div().flex_1().min_w_0()
@@ -262,8 +297,7 @@ fn tab_face(
         .rounded_t(px(m.card_radius))
         .when(!active, |d| d.rounded(px(m.card_radius.min(m.tab_height * 0.5))))
         .when(active && !joined, |d| d.border_t_1().border_l_1().border_r_1())
-        .border_color(rgb(t.border))
-        .when(active && !joined, |d| d.bg(surface))
+        .border_color(rgb(if active && !joined { active_tab_border(t) } else { t.border }))
         .when(!active, |d| d.bg(transparent_black()))
         .when(!active && show_separator, |d| d.child(
             div().absolute().right(px(0.)).top(relative(0.31)).h(relative(0.38))
@@ -271,24 +305,17 @@ fn tab_face(
         .child(icon)
         .child(title)
         .child(close)
-        .when_some(hover_divider,|d,divider|d.child(canvas(move|bounds,window,_|{
-            let visible=bounds.intersect(&window.content_mask().bounds);
-            record_tab_hover(&divider,bounds,visible,window.mouse_position(),hover_surface);
-        },|_,_,_,_|{}).absolute().top_0().left_0().size_full()))
-        .when_some(divider.filter(|_| active), |d, divider| d.child(canvas(
+        .when_some(divider, |d, divider| d.child(canvas(
             move |bounds, window, _| {
                 let visible = bounds.intersect(&window.content_mask().bounds);
-                *divider.0.borrow_mut() = (visible.size.width > px(0.)).then_some(TabJoin { bounds, visible, surface });
+                record_tab_face(&divider, TabJoin { bounds, visible }, active, window.mouse_position(), hover_surface);
             }, |_, _, _, _| {},
         ).absolute().top(px(0.)).left(px(0.)).size_full()))
 }
 
 // Paint the joined outline below the tab contents, outside the tabs' horizontal
-// scroll mask. The lower arcs are part of the tab surface, rather than squares
-// covering an already painted border; this also keeps translucent skins uniform.
-fn tab_join_path(bounds: Bounds<Pixels>, top_radius: Pixels, foot_radius: Pixels,
-    stroke: Option<Pixels>) -> Option<Path<Pixels>> {
-    let mut path = match stroke { Some(w) => PathBuilder::stroke(w), None => PathBuilder::fill() };
+// scroll mask. The lower arcs meet the separator with horizontal tangents.
+fn trace_tab_join(path: &mut PathBuilder, bounds: Bounds<Pixels>, top_radius: Pixels, foot_radius: Pixels) {
     let k = 0.552_284_8;
     let top_radius = top_radius.min(bounds.size.height * 0.5).min(bounds.size.width * 0.5).max(px(0.));
     let foot_radius = foot_radius.min(bounds.size.height * 0.5).max(px(0.));
@@ -309,7 +336,21 @@ fn tab_join_path(bounds: Bounds<Pixels>, top_radius: Pixels, foot_radius: Pixels
     path.cubic_bezier_to(point(right + foot_radius, bottom),
         point(right, bottom - foot_radius + foot_radius * k),
         point(right + foot_radius - foot_radius * k, bottom));
-    if stroke.is_none() { path.close(); }
+}
+
+fn active_tab_border(theme: &ThemeSnapshot) -> u32 {
+    ui_style::blend(theme.text, theme.border, 0.38)
+}
+
+fn tab_outer_shadow(bounds: Bounds<Pixels>, top_radius: Pixels, foot_radius: Pixels, spread: Pixels) -> Option<Path<Pixels>> {
+    // The hole follows the tab itself, so the shadow never tints its interior.
+    let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::default().with_fill_rule(FillRule::EvenOdd)));
+    let outside = Bounds::new(bounds.origin - point(spread, spread),
+        size(bounds.size.width + spread * 2., bounds.size.height + spread));
+    trace_tab_join(&mut path, outside, top_radius + spread, foot_radius - spread);
+    path.close();
+    trace_tab_join(&mut path, bounds, top_radius, foot_radius);
+    path.close();
     path.build().ok()
 }
 
@@ -335,47 +376,62 @@ pub fn tab_drag_preview(label: impl Into<SharedString>, icon: AnyElement,
             t, None, false, &[], None).border_0().bg(transparent_black()))
 }
 
-fn paint_tab_shape(join: TabJoin, top_radius: Pixels, border: u32, separator: u32, tint: Hsla, window: &mut Window) {
+fn paint_tab_shape(tab: RaisedTab, top_radius: Pixels, border: u32, separator: u32,
+    active: bool, window: &mut Window) {
+    // The page pivots at the separator. Move only its painted upper edge.
+    let drop = px(3.5 * (1. - tab.lift));
+    let bounds = Bounds::new(tab.join.bounds.origin + point(px(0.), drop),
+        size(tab.join.bounds.size.width, tab.join.bounds.size.height - drop));
+    let opacity = if active { 0.48 + 0.52 * tab.lift } else { 0.80 * tab.lift };
     let foot_radius = top_radius.min(px(tab_strip_layout::ACTIVE_TAB_FOOT)).max(px(0.));
-    if let Some(path) = tab_join_path(join.bounds, top_radius, foot_radius, None) {
-        // The tint fades into the adjoining browser frame at the bottom edge.
-        window.paint_path(path, linear_gradient(180., linear_color_stop(tint, 0.),
-            linear_color_stop(join.surface, 1.)));
+    for (spread, alpha) in [(2.8, 0.055), (1.3, 0.10)] {
+        if let Some(path) = tab_outer_shadow(bounds, top_radius, foot_radius, px(spread)) {
+            window.paint_path(path, linear_gradient(180.,
+                linear_color_stop(hsla(0., 0., 0., alpha * tab.lift), 0.),
+                linear_color_stop(hsla(0., 0., 0., 0.), 1.)));
+        }
     }
     // One device pixel, with tangent endpoints meeting the straight separator.
     // Adding half the stroke to the foot compensates the inset of the outline.
     let hair = px(1. / window.scale_factor().max(1.));
     let half = hair * 0.5;
-    let outline = Bounds::new(join.bounds.origin + point(half, half),
-        size(join.bounds.size.width - hair, join.bounds.size.height - hair));
-    if let Some(path) = tab_join_path(outline, (top_radius - half).max(px(0.)), foot_radius + half, Some(hair)) {
-        window.paint_path(path, linear_gradient(180., linear_color_stop(rgb(border), 0.),
-            linear_color_stop(rgb(separator), 1.)));
+    let outline = Bounds::new(bounds.origin + point(half, half),
+        size(bounds.size.width - hair, bounds.size.height - hair));
+    let mut stroke = PathBuilder::stroke(hair);
+    trace_tab_join(&mut stroke, outline, (top_radius - half).max(px(0.)), foot_radius + half);
+    if let Ok(path) = stroke.build() {
+        window.paint_path(path, linear_gradient(180.,
+            linear_color_stop(Hsla::from(rgb(border)).opacity(opacity), 0.),
+            linear_color_stop(Hsla::from(rgb(separator)).opacity(if active { 1. } else { opacity }), 1.)));
     }
 }
 
-fn paint_tab_join(bounds: Bounds<Pixels>, join: Option<TabJoin>, top_radius: Pixels,
-    border: u32, active_border: u32, active_tint: Hsla, window: &mut Window) {
-    let hair = px(1. / window.scale_factor().max(1.));
-    let Some(join) = join else {
-        window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
-            size(bounds.size.width, hair)), rgb(border)));
-        return;
-    };
+fn paint_tab_in_strip(bounds: Bounds<Pixels>, tab: RaisedTab, top_radius: Pixels,
+    border: u32, active_border: u32, active: bool, window: &mut Window) -> Option<(Pixels, Pixels)> {
+    let join = tab.join;
     let foot_radius = top_radius.min(px(tab_strip_layout::ACTIVE_TAB_FOOT)).max(px(0.));
-    let Some((left,right))=tab_join_geometry::span((f32::from(bounds.left()),f32::from(bounds.right())),
+    let (left,right)=tab_join_geometry::span((f32::from(bounds.left()),f32::from(bounds.right())),
         (f32::from(join.bounds.left()),f32::from(join.bounds.right())),
-        (f32::from(join.visible.left()),f32::from(join.visible.right())),f32::from(foot_radius)) else{
+        (f32::from(join.visible.left()),f32::from(join.visible.right())),f32::from(foot_radius))?;
+    let (left,right)=(px(left),px(right));
+    let mask = ContentMask { bounds: Bounds::new(point(left, bounds.top()), size(right - left, bounds.size.height)) };
+    window.with_content_mask(Some(mask), |window| {
+        paint_tab_shape(tab, top_radius, active_border, border, active, window);
+    });
+    Some((left, right))
+}
+
+fn paint_tab_join(bounds: Bounds<Pixels>, selected: Option<RaisedTab>, top_radius: Pixels,
+    border: u32, active_border: u32, window: &mut Window) {
+    let hair = px(1. / window.scale_factor().max(1.));
+    let Some((join, (left, right))) = selected.and_then(|tab|
+        paint_tab_in_strip(bounds, tab, top_radius, border, active_border, true, window)
+            .map(|span| (tab.join, span))) else {
         // A clipped/removed active tab leaves an ordinary continuous separator.
         window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
             size(bounds.size.width, hair)), rgb(border)));
         return;
     };
-    let (left,right)=(px(left),px(right));
-    let mask = ContentMask { bounds: Bounds::new(point(left, bounds.top()), size(right - left, bounds.size.height)) };
-    window.with_content_mask(Some(mask), |window| {
-        paint_tab_shape(join, top_radius, active_border, border, active_tint, window);
-    });
     if left > bounds.left() {
         window.paint_quad(fill(Bounds::new(point(bounds.left(), bounds.bottom() - hair),
             size(left - bounds.left() + if join.visible.left() <= join.bounds.left() { hair * 0.5 } else { px(0.) }, hair)), rgb(border)));
@@ -412,9 +468,7 @@ fn tab_strip_body(
 ) -> Stateful<Div> {
     let m = super::metrics(t);
     let border = t.border;
-    let active_border = ui_style::blend(t.accent, border, 0.42);
-    let base = ui_style::blend(t.sidebar, t.panel, 0.35);
-    let active_tint = ui_style::surface(t, ui_style::blend(t.accent, base, 0.12));
+    let active_border = active_tab_border(t);
     let top_radius = px(m.card_radius);
     let hover_radius = px(m.control_radius);
     div()
@@ -426,16 +480,20 @@ fn tab_strip_body(
         // The shell already owns the canvas behind this strip.
         .when(divider.is_none(), |d| d.border_b_1().border_color(rgb(t.border)))
         .when_some(divider, |d, divider| {let prepaint_divider=divider.clone();d.child(canvas(
-            move |bounds, _, _| {reset_tab_hover(&prepaint_divider);bounds},
+            move |bounds, _, _| {reset_tab_paint(&prepaint_divider);bounds},
             move |bounds, _, window, _| {
-                if let Some(hover) = *divider.1.borrow()
+                let paint = divider.paint.borrow();
+                if let Some((hover, surface)) = paint.hover
                     && let Some((fill_bounds, clip)) = tab_hover_geometry(hover.bounds, hover.visible.intersect(&bounds)) {
                     let radius = hover_radius.min(fill_bounds.size.height * 0.5).min(fill_bounds.size.width * 0.5);
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        window.paint_quad(fill(fill_bounds, hover.surface).corner_radii(radius));
+                        window.paint_quad(fill(fill_bounds, surface).corner_radii(radius));
                     });
                 }
-                paint_tab_join(bounds, *divider.0.borrow(), top_radius, border, active_border, active_tint, window);
+                for &tab in &paint.lowering {
+                    let _ = paint_tab_in_strip(bounds, tab, top_radius, border, active_border, false, window);
+                }
+                paint_tab_join(bounds, paint.active, top_radius, border, active_border, window);
             },
         ).absolute().top(px(0.)).left(px(0.)).size_full())})
         .child(

@@ -363,6 +363,45 @@ fn byte_and_item_cache_limits_evict_oldest() {
     assert!(state.bytes <= CACHE_BYTES);
 }
 #[test]
+fn decoded_cache_expires_after_viewport_leases_end() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let request = request(1, 1);
+    let token = request.token;
+    state.store(
+        Key {
+            id: request.entry.file.id,
+            path: request.entry.file.path.clone(),
+            size: 1,
+            modified_ms: 1,
+            stamp: 1,
+            edge: token.physical_edge,
+        },
+        Arc::new(Pixels { width: 1, height: 1, bgra: vec![0; 4] }),
+    );
+    state.active.insert(token, Work {
+        request,
+        candidates: Vec::new(),
+        manifest_sent: false,
+        nonempty_sent: false,
+        folder_video: None,
+        discovery_done: true,
+    });
+
+    assert!(state.take_idle_cache(now, true).is_none());
+    assert!(state.take_idle_cache(now, false).is_none());
+    state.remove(token);
+
+    assert!(state.take_idle_cache(now, false).is_none());
+    assert!(state.take_idle_cache(now + CACHE_IDLE_GRACE / 2, false).is_none());
+    assert_eq!(state.bytes, 4);
+    let retired = state.take_idle_cache(now + CACHE_IDLE_GRACE, false).unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(state.bytes, 0);
+    assert!(state.take_idle_cache(now + CACHE_IDLE_GRACE * 2, false).is_none());
+}
+
+#[test]
 fn release_last_service_cancels_blocked_decode_and_disconnects_receiver() {
     let fake = Fake::new();
     fake.block.store(true, Ordering::Release);

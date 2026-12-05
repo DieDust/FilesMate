@@ -59,7 +59,7 @@ const USED_DB_BYTES:i64=384*1024*1024;
 pub(super) struct State {pub(super) enabled:bool,job:Option<RetireJob>,halted:bool,debt:usize}
 impl Default for State {fn default()->Self{Self{enabled:configured_enabled(std::env::var_os("FM_EXPERIMENT_FOREGROUND_RETIRE").as_deref(),crate::FOREGROUND_RETIRE_PRODUCT_DEFAULT.load(std::sync::atomic::Ordering::Acquire)),job:None,halted:false,debt:0}}}
 impl Catalog {
- pub(super) fn try_defer_retirement(&self,root:RowId,nodes:usize,bytes:usize)->Result<bool>{
+ pub(super) fn try_defer_retirement(&self,root:RowId,nodes:usize,bytes:usize,evicted:&[i64])->Result<bool>{
   let mut state=self.foreground_retirement.borrow_mut();
   if !state.enabled{return Ok(false);}
   let rejected=|reason:&str|{if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_rejected",Path::new(""),serde_json::json!({"root":root.0,"reason":reason,"nodes":nodes,"bytes":bytes,"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES}));}false};
@@ -67,8 +67,20 @@ impl Catalog {
   if nodes>DEBT_NODES||bytes==0||bytes>DEBT_BYTES{return Ok(rejected("debt_limit"));}
   let used=self.db.query_row("SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size",[],|r|r.get::<_,i64>(0)).map_err(err)?;
   if used>USED_DB_BYTES{return Ok(rejected("database_headroom"));}
+  // Check directory depth before admitting a job so a deep branch cannot
+  // reserve the only retirement slot without being able to drain it.
+  let too_deep:bool=self.db.query_row("WITH RECURSIVE parents(id,depth) AS (
+      VALUES(?1,0) UNION ALL
+      SELECT n.id,p.depth+1 FROM parents p JOIN node n ON n.parent=p.id
+      WHERE n.dir=1 AND p.depth+1<?2
+    ) SELECT EXISTS(SELECT 1 FROM parents p JOIN node n ON n.parent=p.id WHERE p.depth=?2-1)",
+    params![root.0,MAX_DEPTH as i64],|r|r.get(0)).map_err(err)?;
+  if too_deep{return Ok(rejected("depth_limit"));}
   let job=RetireJob::begin(self,root)?;
-  self.db.execute("INSERT INTO navigation_retiring(root) VALUES(?)",[root.0]).map_err(err)?;
+  let tx=self.db.unchecked_transaction().map_err(err)?;
+  tx.execute("INSERT INTO navigation_retiring(root) VALUES(?)",[root.0]).map_err(err)?;
+  for &other in evicted.iter().filter(|&&id|id!=root.0) {Self::evict_inactive(&tx,other)?;}
+  tx.commit().map_err(err)?;
   state.job=Some(job);state.debt=bytes;state.halted=false;
   if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("retirement_admitted",Path::new(""),serde_json::json!({"root":root.0,"nodes":nodes,"debt_bytes":bytes,"debt_cap":DEBT_BYTES,"node_cap":DEBT_NODES,"used_database_bytes":used,"used_database_admission_cap":USED_DB_BYTES}));}
   Ok(true)

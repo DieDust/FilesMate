@@ -76,6 +76,9 @@ fn order_clause_inner(sort: SortKey, descending: bool, grouping: EntryGrouping, 
     };
     let direction = if descending { "DESC" } else { "ASC" };
     let ties = if native_dates { "base,id" } else { "id" };
+    if sort == SortKey::Name {
+        return format!("{group}{column} {direction},{ties}");
+    }
     format!("{unknown}{group}{value} {direction},key COLLATE FM_NATURAL,{ties}")
 }
 

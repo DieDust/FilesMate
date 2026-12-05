@@ -27,6 +27,7 @@ pub struct State {
     pub(crate) tab_strip_scroll_epoch: u64,
     pub(crate) tab_strip_reveal: Option<(u64, usize, usize, u32)>,
     pub(crate) tab_strip_reveal_extent: f32,
+    pub(crate) tab_turn: crate::chrome_ui::tab_turn::Motion,
     subscription: Option<Subscription>,
     return_focus: Option<FocusHandle>,
     pending_tab_picker: bool,

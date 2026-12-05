@@ -89,6 +89,7 @@ pub struct Reader {
     file: File,
     root: Entry,
     buffer: Box<[u64; BYTES / 8]>,
+    name_buffer: Vec<u16>,
     offset: Option<usize>,
     done: bool,
     cancel: Cancel,
@@ -185,6 +186,7 @@ impl Reader {
             file,
             root: root.clone(),
             buffer: Box::new([0; BYTES / 8]),
+            name_buffer: Vec::new(),
             offset: None,
             done: false,
             cancel: cancel.clone(),
@@ -229,6 +231,7 @@ impl Reader {
                 self.offset.unwrap(),
                 &self.root.file.path,
                 self.root.file.id.volume,
+                &mut self.name_buffer,
             )?;
             self.offset = next;
             if let Some(row) = row {
@@ -250,6 +253,7 @@ fn decode(
     offset: usize,
     root: &Path,
     volume: u64,
+    name_buffer: &mut Vec<u16>,
 ) -> io::Result<(Option<SnapshotRecord>, Option<usize>)> {
     if offset % 8 != 0 || offset > bytes.len() || bytes.len() - offset < HEADER {
         return Err(invalid("unaligned/truncated directory record"));
@@ -266,10 +270,10 @@ fn decode(
     if len == 0 || len % 2 != 0 || len > bound - HEADER {
         return Err(invalid("invalid UTF-16 filename length"));
     }
-    let wide = b[HEADER..HEADER + len]
-        .chunks_exact(2)
-        .map(|v| u16::from_le_bytes([v[0], v[1]]))
-        .collect::<Vec<_>>();
+    name_buffer.clear();
+    name_buffer.extend(b[HEADER..HEADER + len].chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]])));
+    let wide = name_buffer.as_slice();
     let next = if step == 0 { None } else { Some(offset + step) };
     if wide == [46] || wide == [46, 46] {
         return Ok((None, next));
@@ -283,7 +287,7 @@ fn decode(
     if object == 0 || size > i64::MAX as u64 {
         return Err(invalid("missing file identity or invalid size"));
     }
-    let name = OsString::from_wide(&wide);
+    let name = OsString::from_wide(wide);
     Ok((
         Some(SnapshotRecord {
             path: root.join(&name),
@@ -363,21 +367,21 @@ mod tests {
     #[test]
     fn rejects_truncation_offsets_missing_identity_and_parent_escape() {
         for n in [0, 1, HEADER - 1] {
-            assert!(decode(&vec![0; n], 0, Path::new("E:\\fixture"), 7).is_err());
+            assert!(decode(&vec![0; n], 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
         }
         let mut b = record(&[97], 9);
         b[0..4].copy_from_slice(&8u32.to_le_bytes());
-        assert!(decode(&b, 0, Path::new("E:\\fixture"), 7).is_err());
+        assert!(decode(&b, 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
         for name in [vec![47, 97], vec![97, 0], vec![92, 97], vec![97, 58]] {
-            assert!(decode(&record(&name, 9), 0, Path::new("E:\\fixture"), 7).is_err());
+            assert!(decode(&record(&name, 9), 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
         }
-        assert!(decode(&record(&[97], 0), 0, Path::new("E:\\fixture"), 7).is_err());
+        assert!(decode(&record(&[97], 0), 0, Path::new("E:\\fixture"), 7, &mut Vec::new()).is_err());
     }
     #[test]
     fn retains_real_file_id_utf16_and_reparse_attribute_without_following() {
         let mut b = record(&[0xD800, 97], 0x123456789AB);
         b[56..60].copy_from_slice(&0x410u32.to_le_bytes());
-        let (v, next) = decode(&b, 0, Path::new("E:\\fixture"), 42).unwrap();
+        let (v, next) = decode(&b, 0, Path::new("E:\\fixture"), 42, &mut Vec::new()).unwrap();
         let v = v.unwrap();
         assert_eq!(
             v.id,
