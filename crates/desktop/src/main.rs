@@ -7224,10 +7224,12 @@ fn main() {
         let _ = TRACE.set(path);
     }
     #[cfg(feature="experimental-compact-hot-display")] fm_application::initialize_hot_diagnostics();
-    record(serde_json::json!({"event":"operation_scope","mode":if user_operations {"user_captured"} else {"isolated_samples"},"isolated_roots":if user_operations {Vec::<PathBuf>::new()} else {sample_roots.clone()}}));
-    fm_application::set_decoder_observer(|metrics| {
-        record(serde_json::json!({"event":"decoder_resources","metrics":metrics}))
-    });
+    if TRACE.get().is_some() {
+        record(serde_json::json!({"event":"operation_scope","mode":if user_operations {"user_captured"} else {"isolated_samples"},"isolated_roots":if user_operations {&[][..]} else {&sample_roots}}));
+        fm_application::set_decoder_observer(|metrics| {
+            record(serde_json::json!({"event":"decoder_resources","metrics":metrics}))
+        });
+    }
     // Only initial startup is fatal. Later windows retain their existing
     // allocation/error policy, and this runtime is passed through exactly once.
     // Bind the ordinary multi-source index before any shared directory service starts.
@@ -7313,8 +7315,10 @@ fn main() {
     });
     application.run(move |cx| {
         preview_window::pdf_navigation::configure_positions(settings_directory.join("pdf-reading-positions.json"), loaded.writable, cx);
-        record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
-        record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));
+        if TRACE.get().is_some() {
+            record(serde_json::json!({"event":"profile_routed","mode":format!("{:?}",profile.mode),"data_dir":profile.data_directory,"settings_dir":profile.settings_directory}));
+            record(serde_json::json!({"event":"settings_loaded","snapshot":loaded.snapshot,"notice":loaded.notice,"writable":loaded.writable}));
+        }
         ui_icons::system::configure(loaded.snapshot.preferences.use_system_file_icons, cx);
         let theme = cx.new(|_| loaded.snapshot.preferences.theme(loaded.snapshot.revision));
         let browser_theme=theme.clone();

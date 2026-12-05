@@ -106,43 +106,31 @@ fn path(bytes: Vec<u8>) -> PathBuf {
 }
 /// Natural ordering without integer parsing/overflow, including arbitrarily long digit runs.
 pub fn natural(a: &str, b: &str) -> Ordering {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
-            let (sa, sb) = (i, j);
-            while i < a.len() && a[i].is_ascii_digit() {
-                i += 1;
-            }
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            let mut za = sa;
-            let mut zb = sb;
-            while za < i && a[za] == b'0' {
-                za += 1;
-            }
-            while zb < j && b[zb] == b'0' {
-                zb += 1;
-            }
-            let c = (i - za)
-                .cmp(&(j - zb))
-                .then_with(|| a[za..i].cmp(&b[zb..j]))
-                .then_with(|| (i - sa).cmp(&(j - sb)));
-            if c != Ordering::Equal {
-                return c;
-            }
-        } else {
-            let c = a[i].cmp(&b[j]);
-            if c != Ordering::Equal {
-                return c;
-            }
-            i += 1;
-            j += 1;
-        }
+    fn digits(bytes: &[u8]) -> (&[u8], usize) {
+        let length = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let run = &bytes[..length];
+        let zeroes = run.iter().take_while(|&&byte| byte == b'0').count();
+        (&run[zeroes..], length)
     }
-    a.len().cmp(&b.len())
+
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let shared = a.iter().zip(b).take_while(|(left, right)| left == right).count();
+    let (Some(left), Some(right)) = (a.get(shared), b.get(shared)) else {
+        return a.len().cmp(&b.len());
+    };
+    let (left_digit, right_digit) = (left.is_ascii_digit(), right.is_ascii_digit());
+    // The first difference can be inside a shared digit run, as in 12a and 123.
+    if !(left_digit && right_digit
+        || (left_digit || right_digit) && shared > 0 && a[shared - 1].is_ascii_digit())
+    {
+        return left.cmp(right);
+    }
+    let start = a[..shared]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_digit())
+        .map_or(0, |index| index + 1);
+    let ((left, left_count), (right, right_count)) = (digits(&a[start..]), digits(&b[start..]));
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right)).then(left_count.cmp(&right_count))
 }
 /// Four bounded stages. Complete native membership can use the inline carrier
 /// within its row and byte limits. The remaining scans stream to disk stages.

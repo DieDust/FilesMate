@@ -56,3 +56,12 @@ fn directory_sort_grouping_and_unknown_direction_are_independent() {
         }
     }
 }
+#[test]
+fn natural_order_compares_entire_numeric_runs_after_a_shared_prefix() {
+    let mut names = ["图12a.jpg", "图0002.jpg", "图123.jpg", "图2.jpg", "图000.jpg", "图0.jpg",
+        "图100000000000000000000000000000.jpg", "图99999999999999999999999999999.jpg"];
+    names.sort_by(|a, b| crate::catalog::natural(a, b));
+    assert_eq!(names, ["图0.jpg", "图000.jpg", "图2.jpg", "图0002.jpg", "图12a.jpg",
+        "图123.jpg", "图99999999999999999999999999999.jpg",
+        "图100000000000000000000000000000.jpg"]);
+}

@@ -3,7 +3,7 @@ use fm_application::preview_model::{pdf, pdf_reader, pdf_text};
 use fm_contracts::{Entry, LocatedFile};
 use gpui::{App, Global, Keystroke};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs::File, io::{Read, Write}, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
+use std::{cell::OnceCell, collections::VecDeque, fs::File, io::{Read, Write}, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 use super::markdown_view::layout;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode { Thumbnails, Outline }
@@ -128,24 +128,32 @@ impl Writer {
 }
 #[derive(Default)]
 struct Positions {
-    entries: Entries,
+    path: PathBuf,
+    entries: OnceCell<Entries>,
     writer: Option<Writer>,
     revision: u64,
     queued: bool,
 }
 impl Global for Positions {}
 
+impl Positions {
+    fn entries(&self) -> &Entries {
+        self.entries.get_or_init(|| {
+            (|| {
+                let mut bytes = Vec::new();
+                File::open(&self.path).ok()?.take(POSITION_FILE_LIMIT).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 >= POSITION_FILE_LIMIT { return None; }
+                let saved: Snapshot = serde_json::from_slice(&bytes).ok()?;
+                (saved.schema == 1).then(|| saved.entries.into_iter().filter(|(_, position)| position.valid())
+                    .take(POSITION_LIMIT).collect())
+            })().unwrap_or_default()
+        })
+    }
+}
+
 pub(crate) fn configure_positions(path: PathBuf, writable: bool, cx: &mut App) {
-    let entries = (|| {
-        let mut bytes = Vec::new();
-        File::open(&path).ok()?.take(POSITION_FILE_LIMIT).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 >= POSITION_FILE_LIMIT { return None; }
-        let saved: Snapshot = serde_json::from_slice(&bytes).ok()?;
-        (saved.schema == 1).then(|| saved.entries.into_iter().filter(|(_, position)| position.valid())
-            .take(POSITION_LIMIT).collect())
-    })().unwrap_or_default();
-    let writer = writable.then(|| Writer { path, written: Arc::new(Mutex::new(0)) });
-    cx.set_global(Positions { entries, writer, ..Default::default() });
+    let writer = writable.then(|| Writer { path: path.clone(), written: Arc::new(Mutex::new(0)) });
+    cx.set_global(Positions { path, writer, ..Default::default() });
     cx.on_app_quit(|cx| {
         let save = snapshot(cx);
         let executor = cx.background_executor().clone();
@@ -159,20 +167,21 @@ pub(crate) fn configure_positions(path: PathBuf, writable: bool, cx: &mut App) {
 
 fn snapshot(cx: &App) -> Option<(Writer, u64, Entries)> {
     let positions = cx.try_global::<Positions>()?;
-    Some((positions.writer.clone()?, positions.revision, positions.entries.clone()))
+    Some((positions.writer.clone()?, positions.revision, positions.entries.get()?.clone()))
 }
 
 pub(crate) fn last_position(document: &Document, cx: &App) -> Option<Resume> {
-    cx.try_global::<Positions>()?.entries.iter().find_map(|(key, position)| (key == document).then_some(*position))
+    cx.try_global::<Positions>()?.entries().iter().find_map(|(key, position)| (key == document).then_some(*position))
 }
 
 pub(crate) fn remember_position(document: Document, position: Resume, cx: &mut App) {
     if !position.valid() { return; }
     let positions = cx.default_global::<Positions>();
-    if positions.entries.front().is_some_and(|(key, saved)| *key == document && *saved == position) { return; }
-    positions.entries.retain(|(key, _)| key.file != document.file);
-    positions.entries.push_front((document, position));
-    positions.entries.truncate(POSITION_LIMIT);
+    if positions.entries().front().is_some_and(|(key, saved)| *key == document && *saved == position) { return; }
+    let entries = positions.entries.get_mut().expect("initialized reading positions");
+    entries.retain(|(key, _)| key.file != document.file);
+    entries.push_front((document, position));
+    entries.truncate(POSITION_LIMIT);
     positions.revision += 1;
     if positions.writer.is_none() || positions.queued { return; }
     positions.queued = true;

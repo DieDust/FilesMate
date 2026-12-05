@@ -89,8 +89,22 @@ fn native(request:&Request)->io::Result<Frame>{
   let source=describe(&request.file,&lease,width,height)?;
   let plan=match &request.operation{Operation::Fit{edge}=>model::fit(width,height,*edge)?,Operation::Region(view)=>{if source!=view.source{return Err(changed());}model::Plan{rect:view.region.model(),width:view.width,height:view.height}}};
   model::region(plan.rect,width,height)?;let bytes=model::output_bytes(plan.width,plan.height)?;
-  let clip=factory.CreateBitmapClipper().map_err(io::Error::other)?;let rect=WICRect{X:plan.rect.x as i32,Y:plan.rect.y as i32,Width:plan.rect.width as i32,Height:plan.rect.height as i32};clip.Initialize(&frame,&rect).map_err(io::Error::other)?;
-  let bitmap:IWICBitmapSource=if(plan.width,plan.height)==(plan.rect.width,plan.rect.height){clip.cast().map_err(io::Error::other)?}else{let scaler=factory.CreateBitmapScaler().map_err(io::Error::other)?;scaler.Initialize(&clip,plan.width,plan.height,WICBitmapInterpolationModeFant).map_err(io::Error::other)?;scaler.cast().map_err(io::Error::other)?};
+  let bitmap: IWICBitmapSource = if (plan.rect.width, plan.rect.height) == (width, height) {
+      frame.cast().map_err(io::Error::other)?
+  } else {
+      let clip = factory.CreateBitmapClipper().map_err(io::Error::other)?;
+      let rect = WICRect { X: plan.rect.x as i32, Y: plan.rect.y as i32,
+          Width: plan.rect.width as i32, Height: plan.rect.height as i32 };
+      clip.Initialize(&frame, &rect).map_err(io::Error::other)?;
+      clip.cast().map_err(io::Error::other)?
+  };
+  let bitmap = if (plan.width, plan.height) == (plan.rect.width, plan.rect.height) {
+      bitmap
+  } else {
+      let scaler = factory.CreateBitmapScaler().map_err(io::Error::other)?;
+      scaler.Initialize(&bitmap, plan.width, plan.height, WICBitmapInterpolationModeFant).map_err(io::Error::other)?;
+      scaler.cast().map_err(io::Error::other)?
+  };
   let converter=factory.CreateFormatConverter().map_err(io::Error::other)?;converter.Initialize(&bitmap,&GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,None,0.,WICBitmapPaletteTypeCustom).map_err(io::Error::other)?;
   let mut bgra=vec![0;bytes];let output:IWICBitmapSource=converter.cast().map_err(io::Error::other)?;
   let returned=(Interface::vtable(&output).CopyPixels)(Interface::as_raw(&output),std::ptr::null(),plan.width*4,bytes as u32,bgra.as_mut_ptr());
