@@ -760,7 +760,7 @@ impl App {
         self.platform.set_quit_on_last_window_closed(quit);
     }
 
-    /// Release temporary graphics driver allocations after the application goes idle.
+    /// Release idle graphics allocations and retire the renderer when all native windows close.
     #[cfg(target_os = "windows")]
     pub fn trim_graphics_memory(&self) {
         self.platform.trim_graphics_memory();

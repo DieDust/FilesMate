@@ -1142,6 +1142,11 @@ namespace FilesMate.Setup
                 expectedInstalledTable = "20f3deb78e2180af40333923de53780f6fe7d693b329ea8c35d3b1fb2c3e998c";
                 hasTrayExit = true;
             }
+            else if (owner.Version == "0.1.0-test-beta.20261206.polish313") {
+                expectedTable = "4945f4990d9061230108c199f326cfe3a9979bbe700f6b7774f00c4f883d6cd8";
+                expectedInstalledTable = "b4b9778c228a64aa7aa2a927acfe0359e610e52a3031799bdfb1d2a8e994826e";
+                hasTrayExit = true;
+            }
             else throw new InvalidDataException("此包不支持这个旧版本："+owner.Version);
             foreach (var item in owner.Files)
                 if (!File.Exists(Path.Combine(root, item.Path))) throw new IOException("原安装缺少文件：" + item.Path);

@@ -220,6 +220,10 @@ impl DirectWriteTextSystem {
         Ok(())
     }
 
+    pub(crate) fn detach_gpu(&self) {
+        self.0.write().components.gpu_state = None;
+    }
+
     pub(crate) fn handle_gpu_lost(&self, directx_devices: &DirectXDevices) {
         self.0.write().handle_gpu_lost(directx_devices);
     }

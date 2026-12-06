@@ -60,6 +60,10 @@ impl VSyncRequests {
         std::mem::take(&mut self.state.lock().windows)
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state.lock().stopped
+    }
+
     pub(crate) fn stop(&self) {
         let mut state = self.state.lock();
         state.stopped = true;

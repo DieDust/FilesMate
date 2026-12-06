@@ -1,7 +1,7 @@
 // Modified by the FilesMate contributors.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     ffi::OsStr,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -37,8 +37,6 @@ pub(crate) use ole_apartment::{OleApartment, OleBound};
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
-    frame_requests: Arc<VSyncRequests>,
-    vsync_started: Cell<bool>,
     // The below members will never change throughout the entire lifecycle of the app.
     icon: HICON,
     background_executor: BackgroundExecutor,
@@ -55,6 +53,7 @@ pub(crate) struct WindowsPlatform {
 struct WindowsPlatformInner {
     state: RefCell<WindowsPlatformState>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    text_system: std::sync::Weak<DirectWriteTextSystem>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: flume::Receiver<Runnable>,
@@ -70,6 +69,7 @@ pub(crate) struct WindowsPlatformState {
     // NOTE: standard cursor handles don't need to close.
     pub(crate) current_cursor: Option<HCURSOR>,
     directx_devices: Option<DirectXDevices>,
+    frame_requests: Option<Arc<VSyncRequests>>,
 }
 
 #[derive(Default)]
@@ -95,6 +95,7 @@ impl WindowsPlatformState {
             quit_on_last_window_closed: true,
             current_cursor,
             directx_devices,
+            frame_requests: None,
             menus: Vec::new(),
         }
     }
@@ -125,6 +126,7 @@ impl WindowsPlatform {
         let mut context = PlatformWindowCreateContext {
             inner: None,
             raw_window_handles: Arc::downgrade(&raw_window_handles),
+            text_system: Arc::downgrade(&text_system),
             validation_number,
             main_receiver: Some(main_receiver),
             directx_devices,
@@ -169,8 +171,6 @@ impl WindowsPlatform {
             inner,
             handle,
             raw_window_handles,
-            frame_requests: Arc::default(),
-            vsync_started: Cell::new(false),
             icon,
             background_executor,
             foreground_executor,
@@ -269,15 +269,20 @@ impl WindowsPlatform {
             .map(|hwnd| hwnd.as_raw())
     }
 
-    fn begin_vsync_thread(&self, mut directx_device: DirectXDevices) {
-        if self.vsync_started.replace(true) {
-            return;
+    fn stop_vsync_thread(&self) {
+        if let Some(frame_requests) = self.inner.state.borrow_mut().frame_requests.take() {
+            frame_requests.stop();
         }
+    }
+
+    fn begin_vsync_thread(
+        &self,
+        mut directx_device: DirectXDevices,
+        frame_requests: Arc<VSyncRequests>,
+    ) {
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
-        let text_system = Arc::downgrade(&self.text_system);
-        let frame_requests = self.frame_requests.clone();
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
@@ -289,13 +294,16 @@ impl WindowsPlatform {
                         VSyncWake::CheckDevice => {}
                         VSyncWake::Frame => vsync_provider.wait_for_vsync(),
                     }
+                    if frame_requests.is_stopped() {
+                        break;
+                    }
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
                             validation_number,
                             &all_windows,
-                            &text_system,
+                            &frame_requests,
                         );
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
@@ -369,7 +377,7 @@ impl Platform for WindowsPlatform {
             }
         }
 
-        self.frame_requests.stop();
+        self.stop_vsync_thread();
         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
             callback();
         }
@@ -386,7 +394,23 @@ impl Platform for WindowsPlatform {
     }
 
     fn trim_graphics_memory(&self) {
-        if let Some(devices) = &self.inner.state.borrow().directx_devices {
+        if !self.raw_window_handles.read().is_empty() {
+            if let Some(devices) = &self.inner.state.borrow().directx_devices {
+                devices.trim_memory();
+            }
+            return;
+        }
+
+        // A new window will create a fresh frame queue and attach its own device.
+        // Leave the platform window and CPU font data available in the background.
+        self.stop_vsync_thread();
+        let devices = self.inner.state.borrow_mut().directx_devices.take();
+        if let Some(devices) = devices {
+            self.text_system.detach_gpu();
+            unsafe {
+                devices.device_context.ClearState();
+                devices.device_context.Flush();
+            }
             devices.trim_memory();
         }
     }
@@ -475,12 +499,20 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         let devices = self.graphics_devices()?;
+        let existing_frames = self.inner.state.borrow().frame_requests.clone();
+        let frames = existing_frames.clone().unwrap_or_default();
         let window = WindowsWindow::new(
-            handle, options, self.generate_creation_info(devices.clone()), self.frame_requests.clone(),
+            handle,
+            options,
+            self.generate_creation_info(devices.clone()),
+            frames.clone(),
         )?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(handle.into());
-        self.begin_vsync_thread(devices);
+        if existing_frames.is_none() {
+            self.inner.state.borrow_mut().frame_requests = Some(frames.clone());
+            self.begin_vsync_thread(devices, frames);
+        }
 
         Ok(Box::new(window))
     }
@@ -750,6 +782,7 @@ impl WindowsPlatformInner {
         Ok(Rc::new(Self {
             state,
             raw_window_handles: context.raw_window_handles.clone(),
+            text_system: context.text_system.clone(),
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.take().unwrap(),
             _ole_apartment: context.ole_apartment.clone(),
@@ -856,18 +889,40 @@ impl WindowsPlatformInner {
     }
 
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let mut lock = self.state.borrow_mut();
-        let directx_devices = lparam.0 as *const DirectXDevices;
-        let directx_devices = unsafe { &*directx_devices };
-        lock.directx_devices = Some(directx_devices.clone());
+        // The sending thread keeps the reset alive until SendMessageW returns.
+        let reset = unsafe { (lparam.0 as *const DeviceReset<'_>).as_ref()? };
+        let mut state = self.state.borrow_mut();
+        let frames = state.frame_requests.as_ref()?;
+        if !Arc::ptr_eq(frames, reset.frames) {
+            return Some(0);
+        }
+        let windows = self.raw_window_handles.upgrade()?.read().clone();
+        if windows.is_empty() {
+            return Some(0);
+        }
+        state.directx_devices = Some(reset.devices.clone());
+        drop(state);
 
-        Some(0)
+        if let Some(text_system) = self.text_system.upgrade() {
+            text_system.handle_gpu_lost(reset.devices);
+        }
+        for window in windows {
+            unsafe {
+                SendMessageW(
+                    window.as_raw(),
+                    WM_GPUI_GPU_DEVICE_LOST,
+                    Some(WPARAM(self.validation_number)),
+                    Some(LPARAM(reset.devices as *const _ as _)),
+                );
+            }
+        }
+        Some(1)
     }
 }
 
 impl Drop for WindowsPlatform {
     fn drop(&mut self) {
-        self.frame_requests.stop();
+        self.stop_vsync_thread();
         unsafe {
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
@@ -894,6 +949,7 @@ pub(crate) struct WindowCreationInfo {
 struct PlatformWindowCreateContext {
     inner: Option<Result<Rc<WindowsPlatformInner>>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    text_system: std::sync::Weak<DirectWriteTextSystem>,
     validation_number: usize,
     main_receiver: Option<flume::Receiver<Runnable>>,
     directx_devices: Option<DirectXDevices>,
@@ -1094,64 +1150,69 @@ fn check_device_lost(device: &ID3D11Device) -> bool {
     }
 }
 
+struct DeviceReset<'a> {
+    devices: &'a DirectXDevices,
+    frames: &'a Arc<VSyncRequests>,
+}
+
 fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
     validation_number: usize,
     all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
-    text_system: &std::sync::Weak<DirectWriteTextSystem>,
+    frames: &Arc<VSyncRequests>,
 ) {
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
+    if frames.is_stopped() {
+        return;
+    }
 
+    let mut recreated = false;
     try_to_recover_from_device_lost(
         || {
             DirectXDevices::new()
                 .context("Failed to recreate new DirectX devices after device lost")
         },
-        |new_devices| *directx_devices = new_devices,
-        || {
-            log::error!("Failed to recover DirectX devices after multiple attempts.");
-            // Do something here?
-            // At this point, the device loss is considered unrecoverable.
-            // std::process::exit(1);
+        |new_devices| {
+            *directx_devices = new_devices;
+            recreated = true;
         },
+        || log::error!("Failed to recover DirectX devices after multiple attempts."),
     );
-    log::info!("DirectX devices successfully recreated.");
+    if !recreated || frames.is_stopped() {
+        return;
+    }
 
-    unsafe {
+    // Deliver the reset on the UI thread, which owns both the live session and its windows.
+    let reset = DeviceReset { devices: directx_devices, frames };
+    let accepted = unsafe {
         SendMessageW(
             platform_window,
             WM_GPUI_GPU_DEVICE_LOST,
             Some(WPARAM(validation_number)),
-            Some(LPARAM(directx_devices as *const _ as _)),
-        );
+            Some(LPARAM(&reset as *const _ as _)),
+        ).0 == 1
+    };
+    if !accepted {
+        return;
     }
+    log::info!("DirectX devices successfully recreated.");
 
-    if let Some(text_system) = text_system.upgrade() {
-        text_system.handle_gpu_lost(&directx_devices);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    if frames.is_stopped() {
+        return;
     }
     if let Some(all_windows) = all_windows.upgrade() {
         for window in all_windows.read().iter() {
             unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(WPARAM(validation_number)),
-                    Some(LPARAM(directx_devices as *const _ as _)),
-                );
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
+                PostMessageW(
+                    Some(window.as_raw()),
                     WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(WPARAM(validation_number)),
-                    None,
-                );
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                ).log_err();
             }
         }
     }
