@@ -5,6 +5,7 @@ mod windows_proxy;
 mod transfer;
 mod ui;
 pub(crate) use release::current_notes;
+pub(crate) use ui::structured_notes_view;
 
 use crate::{app_lifecycle, diagnostics, settings, App, Browser, Duration, Global, Instant, OperationHub};
 use fm_settings::{profile_paths, Preferences};

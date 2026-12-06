@@ -40,8 +40,36 @@ pub(super) fn plan(
     Ok(Some(destination))
 }
 
+pub(super) fn plan_rename(
+    source: &LocatedFile,
+    target: &LocatedFile,
+    target_path: &Path,
+    name: &OsStr,
+) -> io::Result<Option<PathBuf>> {
+    let Some(name) = name.to_str() else { return Ok(None); };
+    validate_name(name)?;
+    let destination = target.path.join(name);
+    if source.id.volume != target.id.volume
+        || !matches!(fs::symlink_metadata(&destination), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let local = platform::ntfs::volume(target_path).is_ok_and(|volume| {
+        volume.serial == source.id.volume
+            && ["NTFS", "FAT", "FAT32", "exFAT"].iter().any(|fs| volume.filesystem.eq_ignore_ascii_case(fs))
+    });
+    Ok(local.then_some(destination))
+}
+
 fn handle_at(file: &File, expected: &Path) -> bool {
     platform::path_of_handle(file).is_ok_and(|path| path_key(&path) == path_key(expected))
+}
+
+fn handle_at_exact_name(file: &File, expected: &Path) -> bool {
+    platform::path_of_handle(file).is_ok_and(|path| {
+        path.file_name() == expected.file_name()
+            && path.parent().zip(expected.parent()).is_some_and(|(a, b)| path_key(a) == path_key(b))
+    })
 }
 
 impl Coordinator {
@@ -64,12 +92,11 @@ impl Coordinator {
             id: source.id,
             path: destination,
         };
-        let inverse = Inverse::MoveBackIdentity {
+        self.metadata_budget(transaction, Inverse::MoveBackIdentity {
             file: file.clone(),
             original: source.path.clone(),
-            parent,
-        };
-        self.metadata_budget(transaction, inverse.metadata_len()?)?;
+            parent: parent.clone(),
+        }.metadata_len()?)?;
         progress(OperationProgress {
             operation: request.captured.id,
             completed_bytes: 0,
@@ -80,8 +107,12 @@ impl Coordinator {
             }),
         });
         let lease = self.rename_identity(source, &file.path, cancel, "before_rename")?;
-        transaction.inverse.push(inverse);
-        self.confirm_identity_rename(&lease, &file.path)?;
+        let file = self.renamed_file(&lease, source, file.path)?;
+        transaction.inverse.push(Inverse::MoveBackIdentity {
+            file: file.clone(),
+            original: source.path.clone(),
+            parent,
+        });
         transaction.relocations.push(history::HistoryRelocation {
             source: source.clone(),
             destination: file.clone(),
@@ -110,12 +141,27 @@ impl Coordinator {
         check(cancel)?;
         self.log(serde_json::json!({"event":event,"source":source,"destination":destination}))?;
         if let Err(error) = mutations::rename_leased(&lease, destination) {
-            if !handle_at(&lease, &source.path) {
+            if !handle_at_exact_name(&lease, &source.path) {
                 self.uncertain = true;
             }
             return Err(error);
         }
         Ok(lease)
+    }
+
+    pub(super) fn renamed_file(
+        &mut self, lease: &File, source: &LocatedFile, destination: PathBuf,
+    ) -> io::Result<LocatedFile> {
+        // FAT may move a directory entry to fit the new name. Query the renamed
+        // handle instead of assuming its file ID still matches the old entry.
+        if handle_at_exact_name(lease, &destination)
+            && let Ok(id) = platform::identity(lease)
+            && id.volume == source.id.volume
+        {
+            return Ok(LocatedFile { id, path: destination });
+        }
+        self.uncertain = true;
+        Err(error("rename destination could not be verified; inspect journal, no retry"))
     }
 
     pub(super) fn confirm_identity_rename(

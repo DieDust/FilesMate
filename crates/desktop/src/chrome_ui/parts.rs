@@ -379,7 +379,7 @@ pub fn tab_drag_preview(label: impl Into<SharedString>, icon: AnyElement,
 fn paint_tab_shape(tab: RaisedTab, top_radius: Pixels, border: u32, separator: u32,
     active: bool, window: &mut Window) {
     // The page pivots at the separator. Move only its painted upper edge.
-    let drop = px(3.5 * (1. - tab.lift));
+    let drop = px(4.5 * (1. - tab.lift));
     let bounds = Bounds::new(tab.join.bounds.origin + point(px(0.), drop),
         size(tab.join.bounds.size.width, tab.join.bounds.size.height - drop));
     let opacity = if active { 0.48 + 0.52 * tab.lift } else { 0.80 * tab.lift };

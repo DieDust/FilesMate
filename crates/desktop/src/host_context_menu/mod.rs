@@ -929,8 +929,12 @@ impl Browser {
     }
 
     fn can_request_full_menu(&self, current: MenuContext, cx: &Context<Self>) -> bool {
-        !current.selection_pending && !current.selected_unavailable && !current.mutation_blocked
+        !current.selection_pending && !current.selected_unavailable
             && current.selected > 0 && current.selected == self.file_context.files.len()
+            && current.selected <= NATIVE_ITEM_LIMIT
+            && self.file_context.files.first().is_some_and(|first| {
+                self.file_context.files.iter().all(|file| file.path.parent() == first.path.parent())
+            })
             && self.file_context.screen.is_some() && self.file_context_selection_matches(cx)
     }
 
@@ -1232,6 +1236,10 @@ impl Browser {
                 None=>{
                     if current.selection_pending || current.selected_unavailable || current.mutation_blocked {
                         self.close_file_context(cx);
+                        if current.mutation_blocked {
+                            let reason = self.operations.read(cx).shell_block_reason().unwrap_or("请等待当前文件操作结束");
+                            self.operation_error(fm_settings::localization::tr(reason).into(), cx);
+                        }
                     } else if self.file_context.authorization_capture.is_none() && self.file_context.authorization_verified.is_none() {
                         if self.pending_operations.len()>=4 {self.close_file_context(cx);return;}
                         let original=self.file_context.binding.unwrap();

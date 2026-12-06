@@ -131,12 +131,14 @@ impl HistoryPanel{
         if self.record_count() == 0 {
             if self.active_operation { return rows; }
             let title = if self.hidden_records.is_empty() { tr("暂无操作记录") } else { tr("history.card.hidden_empty") };
-            return rows.child(div().w_full().min_w_0().min_h(px(100.))
-                .flex().flex_col().items_center().justify_center().text_center().gap(px(t.gap))
-                .child(div().size(px(28.)).flex_none().rounded(px(crate::ui_style::Metrics::new(t).control_radius))
-                    .flex().items_center().justify_center().bg(crate::ui_style::surface(t, t.hover))
-                    .child(crate::ui_style::glyph(Glyph::History, 16., t.muted)))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title)));
+            return rows.child(div().w_full().min_w_0().min_h(px(116.)).py(px(18.))
+                .flex().flex_col().items_center().justify_center().text_center().gap(px(8.))
+                .child(div().size(px(40.)).flex_none().rounded_full()
+                    .flex().items_center().justify_center()
+                    .bg(rgba((t.accent << 8) | 0x10))
+                    .border_1().border_color(rgba((t.border << 8) | 0x55))
+                    .child(crate::ui_style::glyph(Glyph::History, 18., t.muted)))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(t.muted)).child(title)));
         }
         let today = local_today();
         let receipts = self.snapshot.as_ref().map(|view| view.recent.as_slice()).unwrap_or(&[]);
@@ -151,11 +153,17 @@ impl HistoryPanel{
             let action = HistoryAction::ToggleGroup(group);
             let label = format("history.card.group_title", &[("group", name.to_owned()), ("count", entries.len().to_string())]);
             let header = self.button(("history-date-group", group), "", action.clone(), true, t, cx)
-                .flex().items_center().gap(px(t.gap)).border_0().bg(rgba(0))
+                .w_full().px(px(6.)).py(px(4.)).rounded(px(crate::ui_style::CornerRadii::new(t).row))
+                .flex().items_center().gap(px(6.)).border_0().bg(rgba(0))
                 .text_size(px(t.details_font_size)).text_color(rgb(t.muted))
                 .hover(|row| row.bg(crate::ui_style::surface(t, t.hover)))
-                .child(crate::ui_style::glyph(if open { Glyph::ChevronDown } else { Glyph::ChevronRight }, 12., t.muted))
-                .child(name).child(entries.len().to_string());
+                .child(crate::ui_style::glyph(if open { Glyph::ChevronDown } else { Glyph::ChevronRight }, 11., t.muted))
+                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                .child(div().px(px(6.)).py(px(0.5)).rounded_full()
+                    .bg(crate::ui_style::surface(t, t.canvas))
+                    .font_family("Consolas").text_size(px((t.details_font_size - 1.).max(10.5)))
+                    .child(entries.len().to_string()))
+                .child(div().flex_1().h(px(1.)).bg(rgba((t.border << 8) | 0x45)));
             rows = rows.child(self.disclosure(9_200_020 + group as u64, &label, action, open, header, cx));
             if open {
                 for entry in entries {
@@ -240,23 +248,25 @@ impl HistoryPanel{
         let action = HistoryAction::SelectReceipt(k, self.receipt_selection.snapshot_revision);
         let header_id: SharedString = format!("history-receipt-{}-{}", k.0, k.1).into();
         let header = self.button(header_id.clone(), "", action.clone(), true, t, cx)
-            .min_w_0().flex_1().flex().items_center().gap(px(7.)).p(px(5.))
+            .min_w_0().flex_1().flex().items_center().gap(px(8.)).px(px(6.)).py(px(5.))
+            .rounded(px(crate::ui_style::CornerRadii::new(t).row))
             .border_0().bg(rgba(0)).hover(|row| row.bg(crate::ui_style::surface(t, t.hover)))
-            .child(div().size(px(24.)).flex_none().rounded(px(crate::ui_style::Metrics::new(t).control_radius)).bg(rgba((accent<<8)|0x12)).flex().items_center().justify_center().child(crate::ui_style::glyph(icon,16.,accent)))
+            .child(div().size(px(26.)).flex_none().rounded(px(7.)).bg(rgba((accent<<8)|0x14)).flex().items_center().justify_center().child(crate::ui_style::glyph(icon,14.,accent)))
             .child(description)
-            .child(crate::ui_style::glyph(if complete { Glyph::Check } else if danger { Glyph::Info } else { Glyph::History },13.,color))
-            .child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(time_caption(entry.recorded_at_ms,false)))
-            .child(crate::ui_style::glyph(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }, 12., t.muted));
+            .child(div().size(px(20.)).flex_none().rounded_full().bg(rgba((color<<8)|0x18)).flex().items_center().justify_center()
+                .child(crate::ui_style::glyph(if complete { Glyph::Check } else if danger { Glyph::Info } else { Glyph::History },11.,color)))
+            .child(div().flex_none().font_family("Consolas").text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(time_caption(entry.recorded_at_ms,false)))
+            .child(crate::ui_style::glyph(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }, 11., t.muted));
         let line = div().w_full().min_w_0().flex().items_center().gap(px(3.)).p(px(3.))
             .child(self.record_selector((k, None), 9_250_000 + index as u64, t, cx))
             .child(self.disclosure(9_200_300 + index as u64, &caption, action, expanded, header, cx));
         let anchor = self.pending_reveal.as_ref()
             .filter(|(target, _)| *target == k)
             .map(|(_, anchor)| anchor.clone());
-        let row=div().id(header_id).w_full().min_w_0().flex_none().rounded(px(crate::ui_style::Metrics::new(t).card_radius)).border_1()
+        let row=div().id(header_id).w_full().min_w_0().flex_none().rounded(px(crate::ui_style::CornerRadii::new(t).surface)).border_1()
             .anchor_scroll(anchor)
-            .border_color(if expanded{rgba((accent<<8)|0x70)}else{rgba((t.border<<8)|0x60)})
-            .bg(if expanded{rgba((accent<<8)|0x0a)}else{rgba(0)}).flex().flex_col().child(line)
+            .border_color(if expanded{rgba((accent<<8)|0x68)}else{rgba((t.border<<8)|0x58)})
+            .bg(if expanded{Hsla::from(rgba((accent<<8)|0x08))}else{crate::ui_style::surface(t, t.canvas)}).flex().flex_col().child(line)
             .when(expanded,|d|d.child(self.render_receipt_details(entry,t,cx)));
         if let Some(frame)=&self.semantic_frame{
             crate::semantic::element(row,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,

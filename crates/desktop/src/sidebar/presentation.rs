@@ -181,7 +181,7 @@ pub(crate) fn group(
                     .mx(px(metrics(t).padding))
                     .h(px(1.))
                     .flex_none()
-                    .bg(rgb(t.border)),
+                    .bg(rgb(ui_style::blend(t.border, t.sidebar, 0.48))),
             )
         })
         .child(header)
@@ -272,18 +272,19 @@ pub(crate) fn drive(
         )
         .when(density.sidebar_labels(), |d| {
             d.children(bar.map(|fraction| {
+                        let fill_color = if fraction >= 0.90 { t.danger } else { t.accent };
                         div()
                             .h(px(4.))
                             .flex_none()
                             .w_full()
                             .rounded_full()
-                            .bg(ui_style::surface(t, t.border))
+                            .bg(ui_style::surface(t, ui_style::blend(t.border, t.panel, 0.65)))
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(fraction))
                                     .rounded_full()
-                                    .bg(rgb(t.accent)),
+                                    .bg(rgb(fill_color)),
                             )
                     }))
         })

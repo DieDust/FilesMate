@@ -88,6 +88,35 @@ fn completed_rename_updates_the_same_row_with_no_watch_notification_or_scan() {
 }
 
 #[test]
+fn completed_folder_rename_relocates_expanded_rows_without_rescanning_parent() {
+    let f = Fixture::new();
+    let parent = f.base.join("root");
+    let _silent = SilentWatch::new(parent.clone());
+    f.expand(Expansion::All);
+    let initial = view(&f.rx, |v| v.rows == 3 && v.state == LoadState::Complete);
+    let old = &initial.cached_rows.iter().find(|(_, row)| row.entry.is_dir).unwrap().1;
+    let new_path = parent.join("移动后的目录");
+    let (started, gate) = crate::io_pool::block_test_scan(parent.clone());
+    let _release = Release(gate);
+    std::fs::rename(&old.entry.file.path, &new_path).unwrap();
+    let new = fm_platform_windows::locate(&new_path).unwrap();
+    f.client.send(Command::FileOperationChanged {
+        paths: vec![parent, old.entry.file.path.clone(), new_path.clone()],
+        rename: Some((old.entry.file.clone(), new)),
+    }).unwrap();
+    let updated = view(&f.rx, |v| {
+        v.cached_rows.len() == 3
+            && v.cached_rows.iter().all(|(_, row)| row.entry.file.path.starts_with(&new_path))
+    });
+    assert_eq!(updated.rows, initial.rows);
+    let row_ids = |view: &ViewSummary| {
+        view.cached_rows.iter().map(|(_, row)| row.id.0).collect::<BTreeSet<_>>()
+    };
+    assert_eq!(row_ids(&updated), row_ids(&initial));
+    assert!(started.try_recv().is_err(), "renamed folder must appear before its parent is scanned");
+}
+
+#[test]
 fn completed_creates_copies_moves_and_removals_refresh_without_watcher_events() {
     let f = Fixture::new();
     let root = f.base.join("root");

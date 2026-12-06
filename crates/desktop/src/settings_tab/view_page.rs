@@ -38,9 +38,9 @@ impl Browser {
         let p = self.preferences.read(cx).prefs.clone();
         let defaults = fm_settings::Preferences::default();
         let inner = d.panel(width).content;
-        let current_mode = if p.view.default_recursive { ViewMode::List } else { p.view.mode };
-        let modes = div().w(px(inner)).max_w_full().min_w_0().flex_none()
-            .flex().flex_row().flex_wrap().gap(px(d.card_gap / 2.))
+        let current_mode = if p.view.default_recursive { ViewMode::List } else { p.view.mode }; let theme = self.theme.read(cx).clone(); let selected_mode_id = if p.view.default_recursive { 53904 } else { match current_mode { ViewMode::Details => 53900, ViewMode::List => 53901, ViewMode::Icons => 53902, ViewMode::TypeCards => 53903 } }; let mode_group = ui_style::ChoiceGroup::new("settings-default-view-mode", Some(selected_mode_id), &theme).segmented_track();
+        let modes = div().flex().flex_row().flex_wrap().items_center().p(px(3.)).gap(px(2.))
+            .min_w_0()
             .children([
                 (53900, ViewMode::Details, false, tr("详细列表")),
                 (53901, ViewMode::List, false, tr("列表视图")),
@@ -48,18 +48,18 @@ impl Browser {
                 (53903, ViewMode::TypeCards, false, tr("类型卡片")),
                 (53904, ViewMode::List, true, tr("递归视图")),
             ].into_iter().map(|(id, mode, tree, label)| {
-                let choice = self.settings_radio_choice(id, label, tree == p.view.default_recursive && mode == current_mode,
+                let choice = self.settings_segment_radio_choice(id, label, tree == p.view.default_recursive && mode == current_mode, true,
                     move |host, cx| host.preferences.update(cx, |state, cx| state.change(|p| {
                         p.view.mode = if tree { ViewMode::Details } else { mode };
                         p.view.default_recursive = tree;
                     }, cx)), cx);
-                div().min_w_0().max_w_full().flex_none().child(choice)
+                mode_group.item(id, choice)
             }));
         let preview = self.settings_view_page_example(
             current_mode, p.view.default_recursive, inner, window, cx,
         );
         let default_view = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap))
-            .child(self.settings_keyboard_choices((53900..=53904).collect(), modes, cx))
+            .child(self.settings_keyboard_choices((53900..=53904).collect(), div().w(px(inner)).max_w_full().min_w_0().flex_none().flex().items_center().child(mode_group.finish(modes)), cx))
             .child(preview)
             .child(self.settings_divider(cx))
             .child(self.folder_view_scope_row(inner, cx));
@@ -206,17 +206,17 @@ impl Browser {
                         .when(crate::TRACE.get().is_some(), |d| d.child(canvas(
                             |bounds, _, _| view_layout_trace("card", vec![bounds]), |_, _, _, _| {},
                         ).absolute().top(px(0.)).left(px(0.)).size_full())))
-                    .child(self.settings_card(
+                    .child(self.settings_card_with_icon(
                         "settings-thumbnails",
-                        fm_settings::localization::tr("缩略图"),
+                        fm_settings::localization::tr("缩略图"), Some(crate::ui_catalog::Glyph::Picture),
                         width,
                         thumbnails,
                         cx,
                     )),
             )
-            .child(self.settings_card("settings-other-view", fm_settings::localization::tr("其他显示方式"), width, other_view, cx)
+            .child(self.settings_card_with_icon("settings-other-view", fm_settings::localization::tr("其他显示方式"), Some(crate::ui_catalog::Glyph::View), width, other_view, cx)
                 .mt(px(d.section_gap)))
-            .child(self.settings_card("settings-quick-preview", tr("快速预览"), width, quick_preview, cx)
+            .child(self.settings_card_with_icon("settings-quick-preview", tr("快速预览"), Some(crate::ui_catalog::Glyph::Preview), width, quick_preview, cx)
                 .mt(px(d.section_gap)))
             .child(div().w(px(width)).min_w_0().mt(px(d.section_gap)).child(file_list))
             // The footer must retain its natural control height in the

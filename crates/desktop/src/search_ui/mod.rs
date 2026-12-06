@@ -780,7 +780,11 @@ impl SearchPanel {
                 && (f32::from(w.viewport_size().height) - extent.window_height).abs() > 1. {
                 crate::ui_scale::resize_content(w, size(w.viewport_size().width, px(extent.window_height)));
             }
-            let outer_radius = if roles.card_radius > 0. { roles.card_radius + 6. } else { 0. };
+            let outer_radius = if roles.card_radius > 0. {
+                ui_style::CornerRadii::new(&t).surface.max(12.)
+            } else {
+                0.
+            };
             s.quick_shell.sync(w, outer_radius);
             let mut results = div()
                 .id("quick-search-results")
@@ -969,10 +973,13 @@ impl SearchPanel {
                             .when(list_active, |d| d.child(quick_keycap("→", &t)).child(fm_settings::localization::tr("操作")))
                     };
                 }
-                // Center within the full band below the divider, including the shell's bottom inset.
+                let footer_bg = ui_style::blend(t.sidebar, t.canvas, 0.52);
                 div().id("quick-results-continuation").relative().h(px(footer_height + shell_padding)).flex_none()
-                    .mx(px(style.inset())).px(px(style.row_padding()))
-                    .border_t_1().border_color(quick_hairline(&t))
+                    .w_full()
+                    .px(px(style.inset() + style.row_padding()))
+                    .when(results_visible, |bar| bar.rounded_b(px((outer_radius - 1.).max(0.)))
+                        .bg(ui_style::surface(&t, footer_bg))
+                        .border_t_1().border_color(quick_hairline(&t)))
                     .flex().items_center().gap(px(style.gap)).text_size(px(roles.quick_details_size))
                     .line_height(relative(1.25))
                     .child(left)
@@ -1007,8 +1014,10 @@ impl SearchPanel {
                         .h(px(extent.result_height)).min_w_0().overflow_hidden()
                         .flex().flex_col().gap(px(m.gap)).p(px(m.gap * 1.5))
                         .rounded(px(roles.card_radius)).border_1()
-                        .border_color(rgb(t.border)).bg(rgb(quick_query_well(&t)))
-                        .child(div().text_color(rgb(t.muted)).child(label));
+                        .border_color(quick_hairline(&t)).bg(rgb(quick_query_well(&t)))
+                        .shadow(vec![ui_style::elevation::control(&t)])
+                        .child(div().text_size(px(roles.quick_details_size)).font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.muted)).child(label));
                     let accessible_label = if let Some(text) = text {
                         details = details
                             .child(div().min_w_0().line_clamp(2).font_weight(FontWeight::SEMIBOLD).child(text.name.to_owned()))
@@ -2442,6 +2451,7 @@ impl SearchPanel {
             || (key == "search-clear-query" && kind != Kind::Icon)
             || kind == Kind::QuickLink
             || matches!(action, Action::Popup(Flyout::Sort) | Action::Sort(_));
+        let row_action = self.surface == Surface::Quick && kind == Kind::Icon && quick_icon_action(key);
         let icon = command
             .as_ref()
             .and_then(|p| p.spec.icon)
@@ -2454,8 +2464,8 @@ impl SearchPanel {
             .map(|icon| {
                 ui_style::glyph(
                     icon,
-                    roles.command_icon_size,
-                    if disabled || history_row {
+                    if row_action { (roles.command_icon_size - 2.).max(14.) } else { roles.command_icon_size },
+                    if disabled || history_row || row_action {
                         t.muted
                     } else if kind == Kind::Primary {
                         t.canvas
@@ -2496,7 +2506,8 @@ impl SearchPanel {
         let menu_choice = popup == Some(Flyout::Sort);
         let light_choice = kind == Kind::QuickChoice || (kind == Kind::Choice
             && self.surface == Surface::Quick && popup == Some(Flyout::Matching));
-        let card_surface = !menu_choice && (is_choice || (matches!(&action, Action::Popup(_)) && kind != Kind::Icon));
+        let card_surface = !menu_choice && (is_choice || (matches!(&action, Action::Popup(_))
+            && !matches!(kind, Kind::Icon | Kind::Footer)));
         if !disabled && checkable && (kind != Kind::Tab || self.popup.is_none()) {
             self.choice_focus.push(focus.clone());
         }
@@ -2911,14 +2922,36 @@ impl SearchPanel {
             .gap(px(m.gap))
             .min_w_0();
         if quick {
+            let outer_r = if ui_style::Metrics::new(&t).card_radius > 0. {
+                ui_style::CornerRadii::new(&t).surface.max(12.)
+            } else {
+                0.
+            };
+            let input = self.query.read(cx);
+            let query_focused = input.focus.is_focused(w);
+            let idle = input.buffer.text.trim().is_empty() && self.popup.is_none();
+            let well_radius = ui_style::inset_radius(outer_r, style.inset()).max(8.);
+            let well_border = if query_focused {
+                rgba((t.accent << 8) | if idle { 0x35 } else { 0x5c }).into()
+            } else {
+                quick_hairline(&t)
+            };
+            let well_fill = if t.skin == fm_contracts::Skin::Light {
+                t.panel
+            } else {
+                quick_query_well(&t)
+            };
             row = row.h(px(style.header_height())).px(px(style.query_padding())).gap(px(style.gap))
-                .rounded(px(ui_style::Metrics::new(&t).control_radius))
-                .bg(ui_style::surface(&t, quick_query_well(&t)))
-                .child(div().w(px(style.glyph_slot)).flex_none().flex().justify_center()
+                .rounded(px(well_radius))
+                .border_1().border_color(well_border)
+                .bg(ui_style::surface(&t, well_fill))
+                .when(!idle, |well| well.shadow(vec![ui_style::elevation::control(&t)]))
+                .child(div().w(px(style.glyph_slot)).h_full().flex_none().flex().items_center().justify_center()
                     .child(self.button("search-submit", fm_settings::localization::tr("搜索"),
                         Action::Submit, false, Kind::Icon, false, None, m, w, cx)));
         }
-        row = row.child(div().flex_1().min_w_0().flex().flex_col().child(query));
+        row = row.child(div().flex_1().min_w_0().flex().flex_col()
+            .when(quick, |field| field.h_full().justify_center()).child(query));
         if !quick && self.surface==Surface::Local && self.local_scope_owner.is_some() {
             let label=if self.surface==Surface::Local {"搜本目录正文"} else if self.quick_folder_chip.is_some() {"搜范围正文"} else {"搜正文…"};
             row=row.child(self.button("search-scoped-body",label,Action::StartScopedBody,false,Kind::Quiet,false,None,m,w,cx));
@@ -3025,10 +3058,11 @@ impl SearchPanel {
                 .flex_col()
                 .gap(px(padding))
                 .p(px(padding))
-                .rounded(px(crate::chrome_ui::metrics(&t).card_radius))
+                .rounded(px(crate::chrome_ui::metrics(&t).card_radius.max(12.)))
                 .border_1()
-                .border_color(rgb(t.border))
-                .bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
+                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+                .bg(ui_style::floating_material(&t))
+                .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Floating))
                 .text_color(rgb(t.text))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_,_,cx|cx.stop_propagation())
@@ -3761,7 +3795,7 @@ impl SearchPanel {
             let mut lane = div().flex_none().w(px(action_width)).flex().justify_end();
             if show && (reveal.is_some() || copy.is_some()) {
                 let available = self.host.is_some();
-                let mut controls = row_action_capsule(&t, gap);
+                let mut controls = div().flex_none().flex().items_center().gap(px(gap));
                 for (key, label, command) in [
                     (reveal_key, "打开所在位置", reveal),
                     (copy_key, "复制完整路径", copy),
@@ -3785,27 +3819,53 @@ impl SearchPanel {
             f32::from(w.text_system().shape_line(text.to_owned().into(), px(font_size), &[run], None).width)
                 .ceil()
         };
-        let height = (size * 1.35).ceil().max(17.);
-        let badge_size = size * 0.90;
-        let badge_pad = 4.;
-        let badge_width = (measure(kind, badge_size, w.text_style().font().weight) + 2. * badge_pad)
-            .clamp(height, type_limit);
+        let height = (size * 1.45).ceil().max(19.);
+        let badge_size = (size * 0.86).max(10.5);
+        let badge_pad = 5.;
+        // Uniform column widths keep all right-hand format badges (PDF/PNG/TXT/ZIP/JSON)
+        // centered in a single razor-sharp vertical rail across every row (including row 1 `↵`).
+        let badge_col_width = (measure("JSON", badge_size, FontWeight::SEMIBOLD) + 2. * badge_pad + 4.)
+            .clamp(44., type_limit.max(46.));
         let (fill, ink) = ui_style::type_badge_palette(&t, filename, directory, selected);
-        trailing = trailing.child(div().w(px(badge_width)).h(px(height)).px(px(badge_pad))
-            .flex_none().flex().items_center().rounded_full().bg(ui_style::surface(&t, fill))
-            .line_height(px(height)).text_color(rgb(ink))
-            .child(label(kind.to_owned(), badge_size, Elide::Tail)
-                .with_inherited_line_height().align_center_ink()));
-        let mut used_width = badge_width;
+        trailing = trailing.child(
+            div()
+                .w(px(badge_col_width))
+                .h(px(height))
+                .px(px(badge_pad))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(rgba((ink << 8) | 0x2a))
+                .bg(ui_style::surface(&t, fill))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(height - 2.))
+                .text_color(rgb(ink))
+                .child(label(kind.to_owned(), badge_size, Elide::Tail)
+                    .with_inherited_line_height().align_center_ink()),
+        );
+        let mut used_width = badge_col_width;
         if action_width > 0. {
             used_width += action_width + gap;
         }
+        let key_size = (size * 0.84).max(10.);
+        let key_pad = 4.;
+        let key_col_width = (measure("Ctrl+9", key_size, FontWeight::MEDIUM) + 2. * key_pad + 4.).max(44.);
+        let mut key_slot = div()
+            .w(px(key_col_width))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center();
         if let Some(hint) = hint {
-            let key_size = size * 0.86;
-            let key_pad = 3.;
             let is_return = hint == "↵";
-            let key_width = if is_return { height } else {
-                (measure(hint, key_size, FontWeight::MEDIUM) + 2. * key_pad + 2.).max(height)
+            let key_width = if is_return {
+                (height + 8.).min(key_col_width)
+            } else {
+                (measure(hint, key_size, FontWeight::MEDIUM) + 2. * key_pad + 2.)
+                    .clamp(height, key_col_width)
             };
             let key = quick_keycap_shell(&t).w(px(key_width)).h(px(height));
             let key = if is_return {
@@ -3815,9 +3875,10 @@ impl SearchPanel {
                     .child(label(hint, key_size, Elide::Tail)
                         .with_inherited_line_height().align_center_ink())
             };
-            trailing = trailing.child(key);
-            used_width += key_width + gap;
+            key_slot = key_slot.child(key);
         }
+        trailing = trailing.child(key_slot);
+        used_width += key_col_width + gap;
         (trailing, used_width)
     }
 
@@ -3882,6 +3943,14 @@ impl SearchPanel {
         let selected = self.quick_result_active(&row.key, w, cx)
             || (!self.quick_list_active(w, cx) && row.selected);
         let row_height=style.row+quick_modes::excerpt_height(&t,excerpt.as_ref().map_or(0,|(_,n)|*n));
+        let narrow = row.narrow.filter(|_| row.open.is_some() && self.host.is_some());
+        let hint = self.register_quick_result(quick_interaction::ResultRow {
+            focus: format!("quick-result-{index}"), key: row.key.clone(), entry: row.entry.clone(), slot,
+            open: open.clone(), reveal: row.reveal.clone(), copy: row.copy_path.clone(),
+            open_with: row.open_with, properties: row.properties, narrow: narrow.clone(),
+            select: row.select, context: row.context, excerpt: None,
+        });
+        let primary_visual = selected || (!self.quick_list_active(w, cx) && hint == Some("↵"));
         let mut content = self.track_result_hover(row_surface, row.key.clone(), cx)
             .track_focus(&focus)
             .tab_stop(open.is_some() && self.host.is_some())
@@ -3891,11 +3960,15 @@ impl SearchPanel {
             .flex()
             .flex_col()
             .px(px(style.row_padding()))
-            .rounded(px(roles.row_radius))
+            .rounded(px(roles.row_radius.max(8.)))
             .border_1()
-            .border_color(transparent_black())
-            .when(hovered && !selected, |d| d.bg(rgb(quick_hover_ink(&t))))
-            .when(selected, |d| {
+            .border_color(if primary_visual {
+                rgba((t.accent << 8) | 0x3a).into()
+            } else {
+                transparent_black()
+            })
+            .when(hovered && !primary_visual, |d| d.bg(rgb(quick_hover_ink(&t))))
+            .when(primary_visual, |d| {
                 d.bg(rgb(quick_selected_ink(&t)))
             })
             .text_color(rgb(if row.open.is_some() && self.host.is_some() {
@@ -3907,36 +3980,29 @@ impl SearchPanel {
         // Launcher hierarchy: filename first, directly actionable directory below.
         // The same two-line geometry owns paint, scroll and keyboard page sizes.
         let name=div().min_w_0().truncate().line_height(px((roles.quick_name_size*1.25).ceil())).text_size(px(roles.quick_name_size))
-            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(
+            .when(primary_visual, |d| d.font_weight(FontWeight::SEMIBOLD)).child(
             crate::ui_elided_label::label(row.title.clone(),roles.quick_name_size,
                 crate::ui_elided_label::Elide::Middle).with_inherited_line_height()
                 .with_search_matches(row.title_matches,rgb(t.accent).into()).with_name_hit(name_hit.clone(),row.title.len()));
-        let narrow = row.narrow.filter(|_| row.open.is_some() && self.host.is_some());
-        let hint = self.register_quick_result(quick_interaction::ResultRow {
-            focus: format!("quick-result-{index}"), key: row.key.clone(), entry: row.entry.clone(), slot,
-            open: open.clone(), reveal: row.reveal.clone(), copy: row.copy_path.clone(),
-            open_with: row.open_with, properties: row.properties, narrow: narrow.clone(),
-            select: row.select, context: row.context, excerpt: None,
-        });
         let app = row.kind == fm_settings::localization::tr("应用程序");
         let (filename, kind) = if app {
             ("application.exe", fm_settings::localization::tr("quick.result.app"))
         } else { (row.entry.name.as_str(), row.kind.as_str()) };
         let (actions, trailing_width) = self.quick_row_trailing(&row.key, &format!("quick-result-{index}"),
-            &index.to_string(), (filename, row.entry.is_dir, kind), hint, selected && open.is_some(),
+            &index.to_string(), (filename, row.entry.is_dir, kind), hint, primary_visual && open.is_some(),
             (row.reveal, row.copy_path), list_width, m, w, cx);
         let path_width = (list_width - 2. * style.row_padding() - 2. - style.glyph_slot - 2. * style.gap
             - trailing_width).max(0.);
         let parent = if let Some(((run, folder), target)) = narrow.zip(row.file.path.parent())
             .zip(self.quick_interaction.path_target(&row.key, w)) {
-            self.quick_result_path(index, folder, run, target, path_width, selected, m, w, cx)
+            self.quick_result_path(index, folder, run, target, path_width, primary_visual, m, w, cx)
         } else {
-            self.result_location(&format!("quick-path-{index}"), row.location.clone(), selected, m, cx)
+            self.result_location(&format!("quick-path-{index}"), row.location.clone(), primary_visual, m, cx)
         };
         let columns = quick_modes::result_columns(
             style, row.icon, name, parent, excerpt.map(|(card, _)| card), actions);
         content = content.relative().child(columns)
-            .when(selected, |d| d.child(quick_selection_mark(&t, row_height)))
+            .when(primary_visual, |d| d.child(quick_selection_mark(&t, row_height)))
             .child(self.focus_measure(
             &format!("quick-result-{index}"),
             &self.quick_scroll,
@@ -3946,7 +4012,7 @@ impl SearchPanel {
             content = content
                 .cursor_pointer()
                 .hover(|s| {
-                    s.bg(rgb(if selected { quick_selected_ink(&t) } else { quick_hover_ink(&t) }))
+                    s.bg(rgb(if primary_visual { quick_selected_ink(&t) } else { quick_hover_ink(&t) }))
                 })
                 .focus(|s| s.border_color(rgb(t.accent)))
                 .active(|s| s.bg(rgb(quick_pressed_ink(&t))))
@@ -4223,6 +4289,7 @@ impl Render for SearchPanel {
                     .min_w_0().flex_shrink_0().flex().flex_col().gap(px(m.gap / 2.))
                     .p(px(m.gap))
                     .rounded(px(ui_style::Metrics::new(&t).card_radius))
+                    .border_1().border_color(quick_hairline(&t))
                     .bg(ui_style::surface(&t, quick_query_well(&t)))
                     .on_mouse_down(MouseButton::Left, |_,_,cx|cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_,_,cx|cx.stop_propagation())
@@ -4368,11 +4435,11 @@ pub(crate) fn row_action_capsule(theme: &ThemeSnapshot, gap: f32) -> Div {
 
 pub(crate) fn row_action_feedback(button: Stateful<Div>, theme: &ThemeSnapshot) -> Stateful<Div> {
     let base = quick_selected_ink(theme);
-    let edge = rgb(theme.accent);
-    let hover = rgb(ui_style::blend(theme.accent, base, 0.28));
-    let press = rgb(ui_style::blend(theme.accent, base, 0.45));
+    let edge = rgba((theme.accent << 8) | 0x70);
+    let hover = rgb(ui_style::blend(theme.accent, base, 0.14));
+    let press = rgb(ui_style::blend(theme.accent, base, 0.24));
     button.border_1().border_color(transparent_black())
-        .hover(|d| d.bg(hover).border_color(edge))
+        .hover(|d| d.bg(hover))
         .focus(|d| d.bg(hover).border_color(edge))
         .active(|d| d.bg(press).border_color(edge))
 }
@@ -4413,7 +4480,8 @@ fn quick_section(
     let heading = div().flex_none().h(px(quick_section_height(style))).px(px(style.row_padding()))
         .flex().items_center().gap(px(style.gap))
         .text_size(px(style.details)).text_color(rgb(quick_detail_ink(theme, false)))
-        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(label));
+        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(div().flex_1().h(px(1.)).bg(quick_hairline(theme)));
     crate::semantic::element(heading, 54760 + slot as u64, 54100,
         fm_platform_windows::accessibility::Role::Label, label, None, None, frame).into_any_element()
 }
@@ -4450,10 +4518,10 @@ fn quick_pressed_ink(t: &ThemeSnapshot) -> u32 {
     if quick_contrast(t.text, pressed) >= 4.5 { pressed } else { base }
 }
 fn quick_selection_mark(t: &ThemeSnapshot, row_height: f32) -> Div {
-    let height = row_height.min(24.);
+    let height = (row_height - 10.).clamp(14., 24.);
     let ink = if quick_contrast(t.accent, quick_selected_ink(t)) >= 3. { t.accent } else { t.text };
-    div().absolute().left(px(1.)).top(px((row_height - height) / 2.))
-        .w(px(2.)).h(px(height)).rounded(px(1.)).bg(rgb(ink))
+    div().absolute().left(px(1.5)).top(px((row_height - height) / 2.))
+        .w(px(2.5)).h(px(height)).rounded_full().bg(rgb(ink))
 }
 fn quick_return_mark(size: f32, ink: u32) -> impl IntoElement {
     canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -4477,7 +4545,9 @@ fn quick_keycap_shell(t: &ThemeSnapshot) -> Div {
 
 fn quick_keycap(label: &'static str, t: &ThemeSnapshot) -> Div {
     quick_keycap_shell(t).min_w(px(20.)).h(px((t.details_font_size * 1.5).ceil().max(20.)))
-        .px(px(4.)).child(label)
+        .px(px(5.)).font_family("Consolas")
+        .shadow(vec![ui_style::elevation::control(t)])
+        .child(label)
 }
 fn quick_detail_ink(t:&ThemeSnapshot,selected:bool)->u32 {
     let (base,hover)=if selected {

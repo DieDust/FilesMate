@@ -13,6 +13,46 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[path="popup_policy.rs"]
 pub(crate) mod popup_policy;
 #[derive(Default)]
+pub(crate) struct ViewTransition {
+    last_session: Option<u64>,
+    last_directory: Option<std::path::PathBuf>,
+    epoch: u64,
+    direction: i8,
+}
+
+impl ViewTransition {
+    /// Returns `(epoch, direction)` where `epoch == 0` skips initial launch flash,
+    /// `direction > 0` enters deeper/forward, `< 0` returns to parent/back, `0` switches tab/page.
+    pub(crate) fn observe(&mut self, session: u64, directory: &std::path::Path) -> (u64, i8) {
+        match (self.last_session, self.last_directory.as_deref()) {
+            (None, _) => {
+                self.last_session = Some(session);
+                self.last_directory = Some(directory.to_path_buf());
+            }
+            (Some(prev_session), _) if prev_session != session => {
+                self.last_session = Some(session);
+                self.last_directory = Some(directory.to_path_buf());
+                self.epoch = self.epoch.wrapping_add(1).max(1);
+                self.direction = 0;
+            }
+            (Some(_), Some(prev_dir)) if prev_dir != directory => {
+                self.direction = if !prev_dir.as_os_str().is_empty() && directory.starts_with(prev_dir) {
+                    1
+                } else if !directory.as_os_str().is_empty() && prev_dir.starts_with(directory) {
+                    -1
+                } else {
+                    1
+                };
+                self.last_directory = Some(directory.to_path_buf());
+                self.epoch = self.epoch.wrapping_add(1).max(1);
+            }
+            _ => {}
+        }
+        (self.epoch, self.direction)
+    }
+}
+
+#[derive(Default)]
 pub struct State {
     popup: Option<Entity<MenuView>>,
     commands: Option<Rc<RefCell<BTreeMap<u64, semantic::Command>>>>,
@@ -28,6 +68,7 @@ pub struct State {
     pub(crate) tab_strip_reveal: Option<(u64, usize, usize, u32)>,
     pub(crate) tab_strip_reveal_extent: f32,
     pub(crate) tab_turn: crate::chrome_ui::tab_turn::Motion,
+    pub(crate) view_transition: ViewTransition,
     subscription: Option<Subscription>,
     return_focus: Option<FocusHandle>,
     pending_tab_picker: bool,

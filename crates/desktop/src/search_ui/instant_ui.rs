@@ -68,10 +68,11 @@ impl SearchPanel {
         let y=bounds.map_or(80.,|b|f32::from(b.bottom())+4.).min((f32::from(w.viewport_size().height)-120.).max(8.));
         let height=(f32::from(w.viewport_size().height)-y-8.).min(620.).max(80.);
         let epoch=self.popup_epoch;let body=self.popup_body(popup,m,w,cx);
+        let border = ui_style::blend(t.border, t.panel, 0.72);
         let panel=div().id("instant-filter-editor").w(px(width)).max_h(px(height))
-            .p(px(crate::chrome_ui::popup_padding(&t))).rounded(px(ui_style::Metrics::new(&t).card_radius))
-            .border_1().border_color(rgb(t.border)).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
-            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover))
+            .p(px(crate::chrome_ui::popup_padding(&t))).rounded(px(ui_style::Metrics::new(&t).card_radius.max(12.)))
+            .border_1().border_color(rgb(border)).bg(ui_style::floating_material(&t))
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Floating))
             .text_size(px(t.details_font_size)).text_color(rgb(t.text)).occlude()
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation())
@@ -82,6 +83,7 @@ impl SearchPanel {
             }))
             .child(div().id("search-flyout-scroll").max_h(px((height-20.).max(60.)))
                 .min_h_0().overflow_y_scroll().track_scroll(&self.popup_scroll).child(body));
+        let panel = ui_style::appear_menu(self.popup_animation.id("instant-filter-entry"), panel, &t, true);
         deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(x),px(y))).child(panel))
             .with_priority(100).into_any_element()
     }

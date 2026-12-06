@@ -13,6 +13,7 @@ const TILE_GAP: f32 = 3.;
 const CAPSULE_WIDTH: f32 = 31.;
 const CAPSULE_HEIGHT: f32 = 74.;
 const TRACK_WIDTH: f32 = 42.;
+const TRACK_HOVER_MARGIN: f32 = 6.;
 const TRACK_PADDING: f32 = 3.;
 const TRACK_BORDER: f32 = 1.;
 const TRACK_VERTICAL_GUTTER: f32 = 14.;
@@ -83,6 +84,8 @@ pub(super) struct Rail {
     scope_bounds: Cell<Option<Bounds<Pixels>>>,
     scope_dismiss: Cell<Option<Instant>>,
     track_bounds: Cell<Option<Bounds<Pixels>>>,
+    edge_bounds: Cell<Option<Bounds<Pixels>>>,
+    window_hovered: Cell<bool>,
     scroll: ScrollHandle,
     motion: Cell<u64>,
     flash: Cell<Option<(usize, u64)>>,
@@ -112,6 +115,7 @@ impl Rail {
         self.gesture.set(None);
         self.clear_scope();
         self.track_bounds.set(None);
+        self.edge_bounds.set(None);
         self.flash.set(None);
     }
 
@@ -119,6 +123,15 @@ impl Rail {
         self.hover_letter.set(None);
         self.scope_bounds.set(None);
         self.scope_dismiss.set(None);
+    }
+
+    fn keeps_edge_open(&self, pointer: Point<Pixels>) -> bool {
+        self.edge_bounds.get().is_some_and(|bounds| {
+            pointer.x >= bounds.left() - px(TRACK_HOVER_MARGIN)
+                && pointer.x <= bounds.right() + px(EDGE)
+                && pointer.y >= bounds.top() && pointer.y <= bounds.bottom()
+        }) || self.hover_letter.get().zip(self.scope_bounds.get())
+            .is_some_and(|((_, letter), menu)| scope_passage(pointer, letter, menu))
     }
 
     fn data(&self, scope: Scope) -> Positions {
@@ -189,42 +202,50 @@ fn scope_passage(pointer: Point<Pixels>, letter: Bounds<Pixels>, menu: Bounds<Pi
             && pointer.y <= letter.bottom().max(menu.bottom()) + px(4.))
 }
 
-fn hide_scope_later(rail: Rc<Rail>, cx: &mut Context<Browser>) {
+fn hide_scope_later(rail: Rc<Rail>, window: &Window, cx: &mut Context<Browser>) {
     if rail.scope_dismiss.get().is_some() { return; }
     let stamp = Instant::now();
     rail.scope_dismiss.set(Some(stamp));
-    cx.spawn(async move |host, cx| {
+    cx.spawn_in(window, async move |host, cx| {
         Timer::after(Duration::from_millis(200)).await;
-        let _ = host.update(cx, |_, cx| {
+        let _ = host.update_in(cx, |_, window, cx| {
             if rail.scope_dismiss.get() == Some(stamp) {
                 rail.clear_scope();
-                hide_edge_later(rail.clone(), cx);
+                hide_edge_later(rail.clone(), window, cx);
                 cx.notify();
             }
         });
     }).detach();
 }
 
-fn hide_edge_later(rail: Rc<Rail>, cx: &mut Context<Browser>) {
+fn pointer_over_edge(rail: &Rail, window: &Window) -> bool {
+    window.is_window_hovered() && rail.keeps_edge_open(window.mouse_position())
+}
+
+fn hide_edge_later(rail: Rc<Rail>, window: &Window, cx: &mut Context<Browser>) {
     if rail.mode.get() != AlphabetDisplay::Automatic || !rail.edge_open.get()
-        || rail.grid_open.get() || rail.gesture.get().is_some() || rail.hover_letter.get().is_some() {
+        || rail.grid_open.get() || rail.gesture.get().is_some() || rail.hover_letter.get().is_some()
+        || rail.dismiss.get().is_some() || pointer_over_edge(&rail, window) {
         return;
     }
     let stamp = Instant::now();
     rail.dismiss.set(Some(stamp));
     let fade = rail.animate.get();
-    cx.spawn(async move |host, cx| {
+    cx.spawn_in(window, async move |host, cx| {
         Timer::after(Duration::from_millis(165)).await;
-        let closing = host.update(cx, |_, cx| {
+        let closing = host.update_in(cx, |_, window, cx| {
             if rail.dismiss.get() != Some(stamp) { return false; }
+            if pointer_over_edge(&rail, window) { rail.show_edge(); return false; }
             if fade { rail.fading.set(true); } else { rail.close(); }
             cx.notify();
             fade
         }).unwrap_or(false);
         if closing {
             Timer::after(Duration::from_millis(110)).await;
-            let _ = host.update(cx, |_, cx| {
-                if rail.dismiss.get() == Some(stamp) { rail.close(); cx.notify(); }
+            let _ = host.update_in(cx, |_, window, cx| {
+                if rail.dismiss.get() != Some(stamp) { return; }
+                if pointer_over_edge(&rail, window) { rail.show_edge(); } else { rail.close(); }
+                cx.notify();
             });
         }
     }).detach();
@@ -382,21 +403,25 @@ impl Browser {
         let state = rail.clone();
         let owner = cx.weak_entity();
         let mut options = div().id(("alphabet-letter-options", group)).relative()
-            .w(px(112.)).p_1().flex().flex_col().gap_1().occlude()
-            .rounded(px(ui_style::CornerRadii::new(theme).surface)).border_1().border_color(rgb(theme.border))
-            .bg(ui_style::role_surface(theme, ui_style::SurfaceRole::Floating)).shadow(vec![alphabet_shadow(theme)])
+            .w(px(116.)).p(px(5.)).flex().flex_col().gap(px(3.)).occlude()
+            .rounded(px(ui_style::CornerRadii::new(theme).surface.max(10.)))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.70)))
+            .bg(ui_style::floating_material(theme))
+            .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
             .child(canvas(move |bounds, _, _| { observe.scope_bounds.set(Some(bounds)); bounds },
                 move |bounds, _, window, _| {
                     let rail = state.clone();
                     let owner = owner.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture || rail.hover_letter.get().map(|(key, _)| key) != Some(group) { return; }
                         if scope_passage(event.position, trigger, bounds) {
                             rail.scope_dismiss.set(None);
+                            let fading = rail.fading.get();
                             rail.show_edge();
+                            if fading { let _ = owner.update(cx, |_, cx| cx.notify()); }
                         } else {
                             let rail = rail.clone();
-                            let _ = owner.update(cx, |_, cx| hide_scope_later(rail, cx));
+                            let _ = owner.update(cx, |_, cx| hide_scope_later(rail, window, cx));
                         }
                     });
                 }).absolute().inset_0().size_full())
@@ -540,6 +565,13 @@ impl Browser {
         let docked = pin && projection.is_some();
         let grid = rail.grid_open.get();
         let show_edge = pin || rail.edge_open.get();
+        if rail.window_hovered.replace(window.is_window_hovered()) && !window.is_window_hovered() && show_edge {
+            if rail.hover_letter.get().is_some() {
+                hide_scope_later(rail.clone(), window, cx);
+            } else {
+                hide_edge_later(rail.clone(), window, cx);
+            }
+        }
         if projection.is_none() {
             rail.projection.set(None);
             rail.clear_scope();
@@ -572,7 +604,8 @@ impl Browser {
             .when(docked, |d| d.w(px(TRACK_WIDTH)).h_full().flex_shrink_0()
                 .border_l_1().border_color(rgba((theme.border << 8) | 0x45))
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
-            .when(!docked, |d| d.absolute().top_0().bottom_0().right(px(EDGE)))
+            .when(!docked, |d| d.absolute().top_0().bottom_0().right(px(EDGE))
+                .w(px(TRACK_WIDTH)).items_end())
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
                 if key_focus.is_focused(window) { host.key_alphabet(&keyboard, event, cx); }
             }));
@@ -600,16 +633,28 @@ impl Browser {
         if show_edge {
             index = index.child(self.render_alphabet_track(projection?, rail.clone(), viewport_height, docked, colors,
                 theme, focus, frame, cx));
+            if !docked {
+                index = index.child(self.alphabet_edge_hover(&rail, cx));
+            }
         } else {
             let hover = rail.clone();
             let press = rail.clone();
             let key = rail.clone();
             let mouse_focus = focus.clone();
             let edge = div().id("alphabet-edge-trigger").w(px(CAPSULE_WIDTH)).h(px(CAPSULE_HEIGHT))
-                .flex_none().cursor_pointer().rounded_full().border_1().border_color(rgb(colors.border))
-                .bg(rgb(colors.surface)).flex().flex_col().items_center().justify_center().gap(px(4.))
-                .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.label))
-                .child("A").child(div().h(px(10.)).w(px(1.)).rounded_full().bg(rgb(colors.border))).child("Z")
+                .flex_none().cursor_pointer().rounded_full().border_1()
+                .border_color(rgb(ui_style::blend(colors.border, colors.surface, 0.72)))
+                .bg(ui_style::floating_material(theme))
+                .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
+                .hover(move |d| {
+                    d.bg(rgb(colors.hover))
+                        .border_color(rgb(ui_style::blend(colors.selected, colors.border, 0.50)))
+                })
+                .flex().flex_col().items_center().justify_center().gap(px(4.))
+                .text_size(px(11.5)).font_weight(FontWeight::BOLD).text_color(rgb(colors.label))
+                .child("A")
+                .child(div().h(px(12.)).w(px(2.)).rounded_full().bg(rgb(ui_style::blend(colors.selected, colors.border, 0.45))))
+                .child("Z")
                 .on_hover(cx.listener(move |host, over: &bool, _, cx| {
                     if *over && host.alphabet_eligible(cx) { hover.show_edge(); cx.notify(); }
                 }))
@@ -633,19 +678,71 @@ impl Browser {
             .children(grid_panel).into_any_element())
     }
 
+    fn alphabet_edge_hover(&self, rail: &Rc<Rail>, cx: &Context<Self>) -> AnyElement {
+        let measured = rail.clone();
+        let state = rail.clone();
+        let owner = cx.weak_entity();
+        canvas(move |bounds, _, _| measured.edge_bounds.set(Some(bounds)), move |_, _, window, _| {
+            let rail = state.clone();
+            let owner = owner.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture { return; }
+                if rail.keeps_edge_open(event.position) {
+                    if rail.dismiss.get().is_some() {
+                        let fading = rail.fading.get();
+                        rail.show_edge();
+                        if fading { let _ = owner.update(cx, |_, cx| cx.notify()); }
+                    }
+                } else if rail.dismiss.get().is_none() && rail.gesture.get().is_none()
+                    && rail.hover_letter.get().is_none() {
+                    let _ = owner.update(cx, |_, cx| hide_edge_later(rail.clone(), window, cx));
+                }
+            });
+        }).absolute().inset_0().size_full().into_any_element()
+    }
+
     fn alphabet_feedback(&self, rail: &Rail, theme: &ThemeSnapshot, colors: RailColors) -> Option<AnyElement> {
-        let (group, raw) = rail.gesture.get().filter(|gesture| gesture.moved)
-            .and_then(|gesture| Some((gesture.target?, gesture.raw?)))
-            .or_else(|| rail.flash.get().filter(|_| rail.hover_letter.get().is_none()).map(|(group, _)| (group, group)))?;
+        let (group, raw, flash_key) = rail.gesture.get().filter(|gesture| gesture.moved)
+            .and_then(|gesture| Some((gesture.target?, gesture.raw?, gesture.target? as u64)))
+            .or_else(|| rail.flash.get().filter(|_| rail.hover_letter.get().is_none())
+                .map(|(group, seq)| (group, group, seq)))?;
         let bounds = rail.track_bounds.get()?;
         let row_y = bounds.top() + bounds.size.height * ((raw as f32 + 0.5) / GROUPS as f32);
-        let indicator = div().size(px(47.)).flex().items_center().justify_center().rounded(px(15.))
-            .shadow(vec![alphabet_shadow(theme)]).bg(rgb(colors.selected))
-            .text_color(rgb(colors.selected_label)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD)
-            .child(alphabet_jump::label(group as u8));
+        let scope = rail.landed.get().filter(|(key, _)| *key == group).map(|(_, scope)| scope);
+        let indicator = div().relative().size(px(54.)).flex().flex_col().items_center().justify_center()
+            .rounded(px(16.))
+            .border_1().border_color(rgba(0xffffff38))
+            .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
+            .bg(rgb(colors.selected))
+            .text_color(rgb(colors.selected_label))
+            .child(div().text_size(px(24.)).line_height(relative(1.05)).font_weight(FontWeight::BOLD)
+                .child(alphabet_jump::label(group as u8)))
+            .when_some(scope, |d, scope| {
+                d.child(div().mt(px(2.)).flex().items_center().justify_center()
+                    .child(ui_style::glyph(
+                        if scope == Scope::Folders { ui_catalog::Glyph::Folder } else { ui_catalog::Glyph::Document },
+                        10.,
+                        colors.selected_label,
+                    )))
+            });
+        let loupe: AnyElement = if rail.animate.get() {
+            let duration = Duration::from_millis(u64::from(theme.animation_ms.min(110)));
+            indicator
+                .with_animation(
+                    ("alphabet-loupe", flash_key),
+                    Animation::new(duration),
+                    |element, progress| {
+                        let remaining = (1. - progress).powi(3);
+                        element.opacity(1. - 0.55 * remaining).left(px(7. * remaining))
+                    },
+                )
+                .into_any_element()
+        } else {
+            indicator.into_any_element()
+        };
         Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(Corner::TopRight)
-            .position(point(bounds.left() - px(PANEL_GAP), row_y - px(23.)))
-            .snap_to_window_with_margin(px(8.)).child(indicator)).with_priority(78).into_any_element())
+            .position(point(bounds.left() - px(PANEL_GAP + 2.), row_y - px(27.)))
+            .snap_to_window_with_margin(px(8.)).child(loupe)).with_priority(78).into_any_element())
     }
 
     fn letter_button(&self, projection: Projection, rail: &Rc<Rail>, group: usize, track_row: Option<(f32, RailColors)>,
@@ -669,17 +766,33 @@ impl Browser {
                 |(_, c)| (c.label, c.muted_label, c.hover, c.hover_label, c.selected, c.selected_label));
         let mut button = div().id(("alphabet-letter", group)).relative().flex_none()
             .w(px(if track { TRACK_WIDTH - 10. } else { TILE })).h(px(track_row.map_or(TILE, |(height, _)| height)))
-            .flex().items_center().justify_center().rounded(px(8.))
-            .text_size(px(13.)).font_weight(FontWeight::MEDIUM)
+            .flex().items_center().justify_center()
+            .when(track, |d| d.rounded_full())
+            .when(!track, |d| d.rounded(px(9.)))
+            .text_size(px(if track { if selected { 12.5 } else { 11.5 } } else { 13. }))
+            .font_weight(if selected { FontWeight::BOLD } else if enabled { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .text_color(rgb(if enabled { label } else { muted_label }))
-            .when(!track && enabled, |d| d.bg(rgb(ui_style::blend(theme.accent, theme.raised, 0.06))))
+            .when(!track && enabled && !selected, |d| d
+                .border_1()
+                .border_color(rgb(ui_style::blend(theme.border, theme.raised, 0.42)))
+                .bg(rgb(ui_style::blend(theme.accent, theme.raised, 0.06))))
             .when(enabled, |d| d.cursor_pointer())
             .when(enabled && !selected, |d| d.hover(move |d| d.bg(rgb(hover_bg)).text_color(rgb(hover_label))))
-            .when(selected, |d| d.bg(rgb(selected_bg)).text_color(rgb(selected_label)))
+            .when(selected, |d| d.bg(rgb(selected_bg)).text_color(rgb(selected_label))
+                .shadow(vec![ui_style::elevation::control(theme)]))
             .child(letter.clone())
-            .when_some(scope, |d, scope| d.child(div().absolute().right(px(2.)).bottom(px(2.))
-                .child(ui_style::glyph(if scope == Scope::Folders { ui_catalog::Glyph::Folder } else { ui_catalog::Glyph::Document },
-                    9., if selected { selected_label } else { theme.accent }))))
+            .when_some(scope, |d, scope| {
+                if track {
+                    d.child(div().absolute().right(px(3.)).bottom(px(2.)).size(px(4.)).rounded_full()
+                        .bg(rgb(if selected { selected_label } else { theme.accent })))
+                } else {
+                    d.child(div().absolute().right(px(3.)).bottom(px(2.))
+                        .child(ui_style::glyph(
+                            if scope == Scope::Folders { ui_catalog::Glyph::Folder } else { ui_catalog::Glyph::Document },
+                            9., if selected { selected_label } else { theme.accent },
+                        )))
+                }
+            })
             .child(canvas(move |bounds, _, _| capture.set(Some(bounds)), |_, _, _, _| {})
                 .absolute().inset_0().size_full())
             .when(track, |d| d.on_hover(cx.listener(move |_, over: &bool, window, cx| {
@@ -726,19 +839,18 @@ impl Browser {
     fn render_alphabet_track(&self, projection: Projection, rail: Rc<Rail>, height: f32,
         docked: bool, colors: RailColors, theme: &ThemeSnapshot, focus: FocusHandle, frame: &semantic::Frame,
         cx: &mut Context<Self>) -> AnyElement {
-        let hover = rail.clone();
         let drag_host = cx.weak_entity();
         let drag_state = rail.clone();
         let measured = rail.clone();
         let capture = canvas(move |bounds, _, _| { measured.track_bounds.set(Some(bounds)); bounds }, move |bounds, _, window, _| {
             let weak = drag_host.clone();
             let state = drag_state.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || state.gesture.get().is_none() { return; }
                 let _ = weak.update(cx, |host, cx| {
                     if event.pressed_button != Some(MouseButton::Left) {
                         state.gesture.set(None);
-                        hide_edge_later(state.clone(), cx);
+                        hide_edge_later(state.clone(), window, cx);
                         cx.notify();
                     } else {
                         let visible = state.scroll.bounds();
@@ -751,7 +863,7 @@ impl Browser {
             });
             let weak = drag_host.clone();
             let state = drag_state.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || event.button != MouseButton::Left { return; }
                 let Some(gesture) = state.gesture.take() else { return; };
                 let _ = weak.update(cx, |host, cx| {
@@ -759,7 +871,7 @@ impl Browser {
                         host.activate_letter(projection, &state, group, !gesture.moved, cx);
                     }
                     if !state.scroll.bounds().contains(&event.position) {
-                        hide_edge_later(state.clone(), cx);
+                        hide_edge_later(state.clone(), window, cx);
                     }
                     cx.notify();
                 });
@@ -795,21 +907,16 @@ impl Browser {
             }
         };
         let track_height = layout.height;
-        let surface_radius = ui_style::CornerRadii::new(theme).surface;
+        let pill_radius = (TRACK_WIDTH / 2.).min(18.);
         let scroll_hover = rail.clone();
         let track = div().id("alphabet-track").relative().flex_none().occlude()
             .flex().flex_col().justify_center().p(px(TRACK_PADDING))
             .h(px(track_height)).min_h_0().overflow_hidden()
             .when(docked, |d| d.w_full())
-            .when(!docked, |d| d.w(px(TRACK_WIDTH)).rounded(px(surface_radius))
-                .border_1().border_color(rgb(colors.border)).bg(rgb(colors.surface)).shadow(vec![alphabet_shadow(theme)]))
-            .on_hover(cx.listener(move |_, over: &bool, _, cx| {
-                if *over {
-                    let fading = hover.fading.get();
-                    hover.show_edge();
-                    if fading { cx.notify(); }
-                } else { hide_edge_later(hover.clone(), cx); }
-            }))
+            .when(!docked, |d| d.w(px(TRACK_WIDTH)).rounded(px(pill_radius))
+                .border_1().border_color(rgb(ui_style::blend(colors.border, colors.surface, 0.72)))
+                .bg(ui_style::floating_material(theme))
+                .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating)))
             .on_scroll_wheel(cx.listener(move |_, _: &ScrollWheelEvent, _, cx| {
                 if scroll_hover.hover_letter.get().is_some() {
                     scroll_hover.clear_scope();
@@ -823,18 +930,23 @@ impl Browser {
         if docked {
             track.into_any_element()
         } else if rail.fading.get() {
-            track.with_animation("alphabet-track-dismiss", Animation::new(Duration::from_millis(110)),
-                |d, value| d.opacity(1. - value)).into_any_element()
+            track.with_animation("alphabet-track-dismiss", Animation::new(Duration::from_millis(115)),
+                |d, value| {
+                    let eased = 1. - (1. - value).powi(3);
+                    d.opacity(1. - eased).left(px(5. * eased))
+                }).into_any_element()
         } else if rail.animate.get() && rail.mode.get() == AlphabetDisplay::Automatic {
             let start_height = CAPSULE_HEIGHT.min(track_height);
-            let duration = Duration::from_millis(u64::from(theme.animation_ms.min(165)));
+            let duration = Duration::from_millis(u64::from(theme.animation_ms.min(155)));
             // The overlay centers the changing frame. The full-height track stays
             // aligned behind the clip as the frame grows in both directions.
             track.with_animation(("alphabet-track-expand", rail.motion.get()),
                 Animation::new(duration).with_easing(|t| 1. - (1. - t).powi(3)),
-                move |d, value| d.h(px(start_height + (track_height - start_height) * value))
+                move |d, value| d.opacity(0.68 + 0.32 * value)
+                    .left(px(4. * (1. - value)))
+                    .h(px(start_height + (track_height - start_height) * value))
                     .w(px(CAPSULE_WIDTH + (TRACK_WIDTH - CAPSULE_WIDTH) * value))
-                    .rounded(px(CAPSULE_WIDTH / 2. + (surface_radius - CAPSULE_WIDTH / 2.) * value)))
+                    .rounded(px(CAPSULE_WIDTH / 2. + (pill_radius - CAPSULE_WIDTH / 2.) * value)))
                 .into_any_element()
         } else {
             track.into_any_element()
@@ -863,9 +975,11 @@ impl Browser {
         let needs_name = !self.alphabet_name_sorted();
         let message = if needs_name { tr("alphabet.name_sort_required") } else { tr("读取字母索引…") };
         let mut panel = div().id("alphabet-sort-hint").relative().w(px((width - 16.).clamp(1., 214.)))
-            .flex().flex_col().gap_2().p_2().occlude()
-            .rounded(px(ui_style::CornerRadii::new(theme).surface))
-            .border_1().border_color(rgb(theme.border)).bg(rgb(floating)).shadow(vec![alphabet_shadow(theme)])
+            .flex().flex_col().gap_2().p(px(10.)).occlude()
+            .rounded(px(ui_style::CornerRadii::new(theme).surface.max(10.)))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, floating, 0.70)))
+            .bg(ui_style::floating_material(theme))
+            .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
             .child(div().text_size(px(12.)).text_color(rgb(theme.muted)).child(message));
         if needs_name {
             let label = tr("alphabet.use_name_sort");
@@ -911,10 +1025,15 @@ impl Browser {
             Availability::Ready(_) => div().child(tr("字母定位")).font_weight(FontWeight::SEMIBOLD).into_any_element(),
         };
         let panel = div().id("alphabet-grid").relative().w(px(panel_width)).flex_none().flex().flex_col()
-            .p(px(8.)).gap(px(6.)).occlude().rounded(px(ui_style::CornerRadii::new(theme).surface))
-            .border_1().border_color(rgb(theme.border)).bg(rgb(floating)).shadow(vec![alphabet_shadow(theme)])
+            .p(px(9.)).gap(px(6.)).occlude()
+            .rounded(px(ui_style::CornerRadii::new(theme).surface.max(12.)))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, floating, 0.70)))
+            .bg(ui_style::floating_material(theme))
+            .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(div().min_h(px(27.)).flex().items_center().justify_center().text_size(px(12.)).child(header))
+            .child(div().min_h(px(26.)).pb(px(3.)).border_b_1()
+                .border_color(rgb(ui_style::blend(theme.border, floating, 0.45)))
+                .flex().items_center().justify_center().text_size(px(12.)).child(header))
             .child(keys).child(dismiss);
         ui_style::appear_menu("alphabet-grid-reveal", panel, theme, false)
     }
@@ -931,13 +1050,6 @@ pub(crate) fn toolbar_face(item: &fm_settings::toolbar_layout::Item, theme: &The
         .when(selected, |d| d.bg(rgb(theme.selected)).text_color(rgb(theme.accent)))
         .when(item.icon_visible(), |d| d.child("A–Z"))
         .when_some(caption, |d, caption| d.child(caption))
-}
-
-fn alphabet_shadow(theme: &ThemeSnapshot) -> BoxShadow {
-    BoxShadow {
-        color: hsla(0., 0., 0., if theme.skin == fm_contracts::Skin::Light { 0.13 } else { 0.24 }),
-        offset: point(px(0.), px(3.)), blur_radius: px(11.), spread_radius: px(0.),
-    }
 }
 
 #[cfg(test)]
@@ -988,6 +1100,25 @@ mod tests {
         assert!(scope_passage(point(px(199.), px(224.)), letter, menu));
         assert!(scope_passage(point(px(165.), px(230.)), letter, menu));
         assert!(!scope_passage(point(px(195.), px(260.)), letter, menu));
+    }
+
+    #[test]
+    fn hover_lane_stays_open_above_and_below_letters_and_after_scope_closes() {
+        let rail = Rail::default();
+        rail.edge_bounds.set(Some(Bounds::new(point(px(200.), px(10.)), size(px(42.), px(600.)))));
+        let top = point(px(242.), px(16.));
+        let bottom = point(px(245.), px(603.));
+        let inactive_letter = point(px(208.), px(295.));
+        let scope = point(px(165.), px(230.));
+        rail.hover_letter.set(Some((4, Bounds::new(point(px(200.), px(200.)), size(px(32.), px(20.))))));
+        rail.scope_bounds.set(Some(Bounds::new(point(px(86.), px(176.)), size(px(112.), px(72.)))));
+        assert!(rail.keeps_edge_open(scope));
+        rail.clear_scope();
+        for pointer in [top, bottom, inactive_letter] {
+            assert!(rail.keeps_edge_open(pointer));
+        }
+        assert!(!rail.keeps_edge_open(scope));
+        assert!(!rail.keeps_edge_open(point(px(210.), px(2.))));
     }
 
     #[test]

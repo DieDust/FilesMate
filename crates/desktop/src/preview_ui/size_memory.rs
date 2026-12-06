@@ -2,6 +2,31 @@
 //! The adapter must supply a genuine user-resize gesture, not generic bounds changes.
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(crate) struct Size { pub width:f32, pub height:f32 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReaderWindow { Pdf, Document, Image, Archive }
+
+impl ReaderWindow {
+    pub(crate) fn initial_size(self, display: Option<Size>) -> Size {
+        let (fallback, maximum, width_fraction, height_fraction) = match self {
+            Self::Pdf => (Size { width: 1000., height: 720. }, Size { width: 1440., height: 980. }, 0.73, 0.76),
+            Self::Document => (Size { width: 860., height: 640. }, Size { width: 1140., height: 820. }, 0.66, 0.70),
+            Self::Image => (Size { width: 720., height: 560. }, Size { width: 920., height: 740. }, 0.56, 0.64),
+            Self::Archive => (Size { width: 730., height: 510. }, Size { width: 1000., height: 650. }, 0.59, 0.59),
+        };
+        let Some(display) = display.filter(|display| {
+            display.width.is_finite() && display.width > 0. &&
+                display.height.is_finite() && display.height > 0.
+        }) else {
+            return fallback;
+        };
+        Size {
+            width: (display.width * width_fraction).round().clamp(360., maximum.width),
+            height: (display.height * height_fraction).round().clamp(180., maximum.height),
+        }
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(crate) struct Record { pub schema:u32, pub size:Size }
 impl Record {
@@ -72,4 +97,13 @@ pub(crate) fn restore(record:Record,work_physical:[i64;2],frame_physical:[i64;2]
  #[test]fn small_work_area_and_invalid_geometry_do_not_overflow(){let record=Record{schema:1,size:size(1200.,800.)};assert_eq!(restore(record,[200,100],[16,48],1.),Some(size(184.,52.)));for(work,frame,dpi)in[([0,600],[16,48],1.),([800,600],[-1,48],1.),([800,600],[16,700],1.),([800,600],[16,48],f32::NAN),([i64::MAX,600],[16,48],1.)]{assert!(restore(record,work,frame,dpi).is_none());}}
  #[test]fn duplicate_commits_do_not_churn_writer_revision(){let mut m=Memory::default();let mut s=Session::new(owner(),None);assert_eq!(commit(&mut s,&mut m,size(900.,600.)).unwrap().revision,1);assert!(commit(&mut s,&mut m,size(900.,600.)).is_none());assert_eq!(commit(&mut s,&mut m,size(950.,650.)).unwrap().revision,2);}
  #[test]fn independent_windows_share_only_committed_dimensions_not_owner_or_position(){let mut m=Memory::default();let mut a=Session::new(owner(),None);commit(&mut a,&mut m,size(900.,600.));let b=Session::new(Owner{window:9,epoch:12},m.record());assert_eq!(b.owner,Owner{window:9,epoch:12});assert_eq!(a.owner,owner());assert!(!b.automatic_preview_size_allowed());}
+ #[test]fn reader_defaults_scale_with_the_current_display_and_keep_a_maximum(){
+  assert_eq!(ReaderWindow::Pdf.initial_size(None),size(1000.,720.));
+  assert_eq!(ReaderWindow::Pdf.initial_size(Some(size(1280.,720.))),size(934.,547.));
+  assert_eq!(ReaderWindow::Pdf.initial_size(Some(size(5120.,2880.))),size(1440.,980.));
+  assert_eq!(ReaderWindow::Document.initial_size(Some(size(1280.,720.))),size(845.,504.));
+  assert_eq!(ReaderWindow::Document.initial_size(Some(size(f32::INFINITY,720.))),size(860.,640.));
+  assert_eq!(ReaderWindow::Image.initial_size(Some(size(2400.,1600.))),size(920.,740.));
+  assert_eq!(ReaderWindow::Archive.initial_size(Some(size(2400.,1600.))),size(1000.,650.));
+ }
 }

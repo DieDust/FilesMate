@@ -5,8 +5,6 @@ use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 use std::{rc::Rc, sync::Arc, time::{Duration,Instant}};
 
-pub(super) const FIT_CONTROL: u64 = 173;
-
 impl PreviewWindow {
     pub(super) fn start_animation_clock(&mut self,cx:&mut Context<Self>) {
         self.animation_task=None;
@@ -27,6 +25,24 @@ impl PreviewWindow {
                 if !keep {break;}
             }
         }));
+    }
+    pub(super) fn set_image_zoom_percent(&mut self, percent: u16, cx: &mut Context<Self>) {
+        if !self.available || self.mode != PaneMode::Preview || self.image.is_none() || self.media.is_some() || self.pdf_page_size.is_some() {
+            return;
+        }
+        let target = (f32::from(percent) / 100.).clamp(0.25, 4.0);
+        self.image_zoom = target;
+        self.image_detail.fit = false;
+        self.image_pan.borrow_mut().cancel_drag();
+        self.image_detail.cancel_pending();
+        self.image_detail.layer.borrow_mut().wanted = None;
+        self.schedule_image_resolution(cx);
+        cx.notify();
+    }
+    pub(super) fn step_image_zoom_percent(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let current = (self.image_actual_zoom() * 100.).round().clamp(25., 400.) as i16;
+        let next = (current + delta).clamp(25, 400) as u16;
+        self.set_image_zoom_percent(next, cx);
     }
     pub(super) fn image_action(&mut self,action:image_tools::Action,cx:&mut Context<Self>) {
         if !self.available || self.mode!=PaneMode::Preview || self.image.is_none() || self.media.is_some() || self.pdf_page_size.is_some() {return;}
@@ -59,17 +75,16 @@ impl PreviewWindow {
         if !self.image_animated {self.image_pan.borrow_mut().cancel_drag();self.schedule_image_resolution(cx);}
         cx.notify();
     }
-    pub(super) fn image_controls(&self,theme:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->(Div, Option<Div>) {
+    pub(super) fn image_controls(&self,theme:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->(Vec<AnyElement>, Option<AnyElement>, Option<Div>) {
         let weak=cx.entity().downgrade();let file=self.file.clone();let generation=self.load_generation;
         let run:image_tools::OnAction=Rc::new(move|action,w,cx|{let _=weak.update(cx,|s,cx|{
             if s.file==file && s.load_generation==generation {let index=match action{image_tools::Action::ZoomOut=>0,image_tools::Action::ResetZoom=>1,image_tools::Action::ZoomIn=>2,image_tools::Action::TogglePlaying=>3,image_tools::Action::SeekTo(_)=>4,image_tools::Action::ToggleLoop=>5,image_tools::Action::Fit=>6,image_tools::Action::StepFrame(false)=>7,image_tools::Action::StepFrame(true)=>8};w.focus(&s.image_focus[index]);s.image_action(action,cx);}
         });});
         let mut decorate=|visual:Stateful<Div>,state:image_tools::ControlState| {
             use image_tools::Kind;
-            let id=match state.kind {Kind::ZoomOut=>120,Kind::Zoom=>121,Kind::ZoomIn=>122,Kind::PlayPause=>123,Kind::Timeline=>124,Kind::Loop=>125,Kind::Elapsed=>126,Kind::Duration=>127,Kind::Metadata=>169,Kind::Fit=>FIT_CONTROL,Kind::PreviousFrame=>171,Kind::NextFrame=>172};
+            let id=match state.kind {Kind::ZoomOut=>120,Kind::Zoom=>121,Kind::ZoomIn=>122,Kind::PlayPause=>123,Kind::Timeline=>124,Kind::Loop=>125,Kind::Elapsed=>126,Kind::Duration=>127,Kind::Metadata=>169,Kind::PreviousFrame=>171,Kind::NextFrame=>172};
             let enabled=state.enabled;let timeline=state.kind==Kind::Timeline;
             let focus=match id {120..=125=>Some(self.image_focus[(id-120)as usize].clone()),
-                FIT_CONTROL=>Some(self.image_focus[6].clone()),
                 171..=172=>Some(self.image_focus[(id-164)as usize].clone()),_=>None};
             let interactive=focus.is_some();
             let mut visual=visual;
@@ -112,15 +127,15 @@ impl PreviewWindow {
                 (dimensions.clone(), dimensions)
             })
         });
-        let tools = image_tools::image_toolbar(theme, image_tools::ImageState {
-            native_pixels, show_fit: true, fitted: if native_pixels { self.image_detail.fit } else { self.image_zoom == 1. },
+        let (tools, metadata_footer) = image_tools::image_vertical_capsule(theme, image_tools::ImageState {
+            native_pixels,
             zoom, enabled: self.available,
             can_zoom_out: zoom > minimum, can_zoom_in: zoom < maximum,
         }, image_tools::ImageLabels {
             zoom_out: tr("preview.image.zoom_out").into(), reset_zoom: tr("preview.image.reset_zoom").into(),
             zoom_in: tr("preview.image.zoom_in").into(),
         }, details, run.clone(), &mut decorate);
-        (tools, transport)
+        (tools, metadata_footer, transport)
     }
     pub(super) fn image_picture(&self,image:Arc<RenderImage>,width:f32,height:f32,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         let theme = self.theme.read(cx).clone();
@@ -136,21 +151,53 @@ impl PreviewWindow {
         let bounds=Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));let measure_bounds=bounds.clone();let down_bounds=bounds.clone();let wheel_bounds=bounds.clone();let paint_bounds=bounds.clone();
         let layout_pan=self.image_pan.clone();let paint_pan=self.image_pan.clone();let zoom_field=self.image_zoom;let file=self.file.clone();let generation=self.load_generation;
         let layout_file=file.clone();let down_file=file.clone();let wheel_file=file.clone();let paint_file=file.clone();let owner=cx.entity().downgrade();let layout_owner=owner.clone();
-        let viewport=body_style::panel(div(), &theme, theme.raised)
+        let frame_border = rgba((theme.border << 8) | 0x88);
+        let frame_shadow = crate::ui_style::elevation::control(&theme);
+        let viewport=div()
             .id("preview-image-viewport").relative().size_full().flex_shrink_0().overflow_hidden()
+            .bg(rgb(theme.canvas))
             .on_scroll_wheel(cx.listener(move|s,event:&ScrollWheelEvent,_,cx|{
                 if s.file!=wheel_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
-                let delta=event.delta.pixel_delta(px(40.));let m=event.modifiers;let current=s.image_actual_zoom();
+                let delta=event.delta.pixel_delta(px(40.));let m=event.modifiers;
+                // Plain wheel without modifiers switches previous/next image when fitted
+                if !m.control && !m.platform && !m.alt && !m.shift && s.image_detail.fit {
+                    let y = f32::from(delta.y);
+                    if y.abs() >= 1. {
+                        let now = Instant::now();
+                        let ready = s.image_wheel_switch_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(140));
+                        if ready {
+                            let forward = y < 0.;
+                            if s.navigation_reason(forward).is_none() {
+                                s.image_wheel_switch_at = Some(now);
+                                s.navigate_file(forward, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                let current=s.image_actual_zoom();
                 let maximum=if s.image_pixel_dimensions().is_some(){16.}else{4.};
                 let Some(zoom)=super::image_wheel::target(current,s.image_min_zoom(),maximum,[f32::from(delta.x),f32::from(delta.y)],super::image_wheel::Modifiers{control:m.control,alt:m.alt,shift:m.shift,platform:m.platform})else{return;};
-                cx.stop_propagation();if (zoom-current).abs()<f32::EPSILON{return;}
+                cx.stop_propagation();
+                s.zoom_pill.pulse_expand_app(cx);
+                if (zoom-current).abs()<f32::EPSILON{return;}
                 let b=wheel_bounds.get();s.image_pan.borrow_mut().zoom_at(PanPoint{x:f32::from(event.position.x-b.left()),y:f32::from(event.position.y-b.top())},zoom);
                 s.image_zoom=zoom;s.image_detail.fit=false;s.image_detail.cancel_pending();s.image_detail.layer.borrow_mut().wanted=None;s.schedule_image_resolution(cx);cx.notify();
             }))
-            .on_mouse_down(MouseButton::Left,cx.listener(move|s,event:&MouseDownEvent,w,cx|{
+            .on_mouse_down(MouseButton::Left,cx.listener({let down_file=down_file.clone();let down_bounds=down_bounds.clone();move|s,event:&MouseDownEvent,w,cx|{
                 if s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
                 let bounds=down_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
                 if s.image_pan.borrow_mut().begin(local){w.focus(&s.focus);super::record(serde_json::json!({"event":"image_pan_gesture","phase":"begin","file":s.file,"generation":generation,"pointer":[local.x,local.y]}));cx.stop_propagation();}
+            }}))
+            .on_mouse_down(MouseButton::Middle,cx.listener(move|s,event:&MouseDownEvent,w,cx|{
+                if s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
+                let bounds=down_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
+                if s.image_pan.borrow_mut().begin(local){w.focus(&s.focus);cx.stop_propagation();}
+            }))
+            .on_mouse_down(MouseButton::Right,cx.listener(|s,event:&MouseDownEvent,w,cx|{
+                s.open_preview_menu_at(Some(event.position), w, cx);
+                cx.stop_propagation();
             }))
             .child(canvas(move|bounds,w,cx|{
                 measure_bounds.set(bounds);let viewport=PanSize{width:f32::from(bounds.size.width),height:f32::from(bounds.size.height)};let dpi=w.scale_factor();
@@ -185,15 +232,21 @@ impl PreviewWindow {
                 w.on_mouse_event(move|event:&MouseMoveEvent,phase,_,cx|{
                     if phase!=DispatchPhase::Capture||!moving.borrow().dragging(){return;}
                     let bounds=move_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
-                    let _=move_owner.update(cx,|s,cx|{if s.file!=move_file||s.load_generation!=generation||s.mode!=PaneMode::Preview||!s.available{return;}if s.image_pan.borrow_mut().move_to(local,event.pressed_button==Some(MouseButton::Left)){cx.notify();}cx.stop_propagation();});
+                    let held = matches!(event.pressed_button, Some(MouseButton::Left | MouseButton::Middle));
+                    let _=move_owner.update(cx,|s,cx|{if s.file!=move_file||s.load_generation!=generation||s.mode!=PaneMode::Preview||!s.available{return;}if s.image_pan.borrow_mut().move_to(local,held){cx.notify();}cx.stop_propagation();});
                 });
                 let ending=paint_pan.clone();let end_bounds=paint_bounds.clone();let end_file=paint_file.clone();let end_owner=owner.clone();
                 w.on_mouse_event(move|event:&MouseUpEvent,phase,_,cx|{
-                    if phase!=DispatchPhase::Capture||event.button!=MouseButton::Left||!ending.borrow().dragging(){return;}
+                    if phase!=DispatchPhase::Capture||!matches!(event.button, MouseButton::Left | MouseButton::Middle)||!ending.borrow().dragging(){return;}
                     let bounds=end_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
                     let _=end_owner.update(cx,|s,cx|{if s.file!=end_file||s.load_generation!=generation{return;}let mut pan=s.image_pan.borrow_mut();pan.move_to(local,true);pan.cancel_drag();let geometry=pan.geometry();drop(pan);if let Some(g)=geometry{super::record(serde_json::json!({"event":"image_pan_gesture","phase":"end","file":s.file,"generation":generation,"origin":[g.origin.x,g.origin.y]}));}s.image_detail.force=true;s.image_detail.layer.borrow_mut().wanted=None;cx.notify();cx.stop_propagation();});
                 });
                 let painted=Bounds::new(point(bounds.left()+px(g.origin.x),bounds.top()+px(g.origin.y)),size(px(g.image.width),px(g.image.height)));
+                let framed = painted.size.width <= bounds.size.width + px(1.) && painted.size.height <= bounds.size.height + px(1.);
+                let corners = if framed { Corners::all(px(6.)) } else { Corners::default() };
+                if framed {
+                    w.paint_shadows(painted, corners, &[frame_shadow]);
+                }
                 let cached=paint_layer.borrow().ready.clone().filter(|cached|Some(&cached.view.source)==paint_source.as_ref());
                 if let Some(cached)=cached{
                     let region=cached.view.region;let scale=zoom/dpi;
@@ -203,11 +256,60 @@ impl PreviewWindow {
                     }
                     // Base and region must not alpha-composite the same source twice.
                     let strips=[Bounds::new(painted.origin,size(painted.size.width,tile.top()-painted.top())),Bounds::new(point(painted.left(),tile.bottom()),size(painted.size.width,painted.bottom()-tile.bottom())),Bounds::new(point(painted.left(),tile.top()),size(tile.left()-painted.left(),tile.size.height)),Bounds::new(point(tile.right(),tile.top()),size(painted.right()-tile.right(),tile.size.height))];
-                    for strip in strips{if strip.size.width>px(0.)&&strip.size.height>px(0.){w.with_content_mask(Some(ContentMask{bounds:strip}),|w|{let _=w.paint_image(painted,Corners::default(),image.clone(),frame_index,false);});}}
-                    let _=w.paint_image(tile,Corners::default(),cached.image,0,false);
-                }else{let _=w.paint_image(painted,Corners::default(),image.clone(),frame_index,false);}
+                    for strip in strips{if strip.size.width>px(0.)&&strip.size.height>px(0.){w.with_content_mask(Some(ContentMask{bounds:strip}),|w|{let _=w.paint_image(painted,corners,image.clone(),frame_index,false);});}}
+                    let _=w.paint_image(tile,if framed && tile == painted { corners } else { Corners::default() },cached.image,0,false);
+                }else{let _=w.paint_image(painted,corners,image.clone(),frame_index,false);}
+                if framed {
+                    w.paint_quad(fill(painted, transparent_black()).corner_radii(px(6.)).border_widths(px(1.)).border_color(frame_border));
+                }
             }).w_full().h_full());
-        let label=if native_source.is_some(){format!("图片预览画布 · {:.2}% · {}",self.image_actual_zoom()*100.,if self.image_detail.current(){"细节已就绪"}else{"细节读取中"})}else{"图片预览画布，可按住左键平移".into()};
+        let can_prev = self.navigation_reason(false).is_none();
+        let can_next = self.navigation_reason(true).is_none();
+        let edge_arrow = |forward: bool, theme: &ThemeSnapshot, cx: &mut Context<Self>| {
+            let group_name: SharedString = if forward { "image-nav-next".into() } else { "image-nav-prev".into() };
+            let icon = if forward { super::floating_capsule::CapsuleIcon::Right } else { super::floating_capsule::CapsuleIcon::Left };
+            let tip = if forward { "下一张图片 (→ / ↓ / 滚轮)" } else { "上一张图片 (← / ↑ / 滚轮)" };
+            let hint_theme = theme.clone();
+            let hover_border = rgba((theme.accent << 8) | 0x88);
+            let btn = div()
+                .id(if forward { "preview-image-edge-next" } else { "preview-image-edge-prev" })
+                .size(px(38.))
+                .rounded_full()
+                .border_1()
+                .border_color(super::floating_capsule::pill_border(theme, false))
+                .bg(super::floating_capsule::pill_fill(theme))
+                .shadow(super::floating_capsule::pill_shadows(theme, true))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .opacity(0.)
+                .group_hover(group_name.clone(), |s| s.opacity(0.96))
+                .hover(move |s| s.opacity(1.).border_color(hover_border))
+                .occlude()
+                .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: tip.to_owned(), theme: hint_theme.clone() }).into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                    if !event.is_keyboard() { s.navigate_file(forward, cx); }
+                    cx.stop_propagation();
+                }))
+                .child(super::floating_capsule::vector_glyph(icon, theme.text));
+            div()
+                .group(group_name)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(!forward, |d| d.left_0().pl(px(14.)).justify_start())
+                .when(forward, |d| d.right_0().pr(px(62.)).justify_end())
+                .w(px(if forward { 112. } else { 76. }))
+                .flex()
+                .items_center()
+                .child(btn)
+        };
+        let viewport = viewport
+            .when(can_prev, |d| d.child(edge_arrow(false, &theme, cx)))
+            .when(can_next, |d| d.child(edge_arrow(true, &theme, cx)));
+        let label=if native_source.is_some(){format!("图片预览画布 · {:.2}% · {}",self.image_actual_zoom()*100.,if self.image_detail.current(){"细节已就绪"}else{"细节读取中"})}else{"图片预览画布，可按住左键或中键平移".into()};
         body_style::workspace(&theme).w(px(width)).h(px(height)).flex_shrink_0().p(px(inset))
             .child(semantic::element(viewport,170,1,fm_platform_windows::accessibility::Role::Image,label,None,None,frame))
             .into_any_element()

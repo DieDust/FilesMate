@@ -27,7 +27,7 @@ impl Browser {
         let t = self.theme.read(cx);
         div().w(px(d.field)).h(px(d.control_height - 2.)).flex_none()
             .flex().items_center().justify_center()
-            .child(ui_style::glyph(Glyph::ChevronDown, d.field, t.muted).line_height(px(d.field)))
+            .child(ui_style::glyph(Glyph::ChevronDown, 10.5, t.muted).line_height(px(11.)))
     }
     pub(crate) fn active_settings_presentation(&self) -> Option<Entity<SettingsUi>> {
         let tab = self.tabs.get(self.active)?;
@@ -82,8 +82,9 @@ impl Browser {
         let trigger_bounds = Rc::new(Cell::new(None));
         let click_bounds = trigger_bounds.clone();
         let trigger = self.settings_visual_action(id, &format!("{label}：{current}"), Role::Button, SettingsActionState::Expanded(open), true,
-            div().w_full().min_w_0().h(px(d.control_height)).px(px(d.card_gap)).rounded(px(crate::ui_style::CornerRadii::new(&t).control)).border_1().border_color(rgb(t.border))
-                .bg(ui_style::surface(&t, t.panel)).flex().items_center().gap(px(d.card_gap / 2.))
+            div().w_full().min_w_0().h(px(d.control_height)).px(px(d.card_gap)).rounded(px(crate::ui_style::CornerRadii::new(&t).control)).border_1()
+                .border_color(rgb(if open { t.accent } else { ui_style::blend(t.border, t.panel, 0.72) }))
+                .bg(ui_style::surface(&t, t.raised)).flex().items_center().gap(px(d.card_gap / 2.))
                 .child(self.settings_picker_value(current.to_owned(), crate::ui_elided_label::Elide::Tail, cx)
                     .id("settings-picker-value")
                     .when(!open, |value| value.tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())))
@@ -129,8 +130,10 @@ impl Browser {
         let outside = page.clone();
         let scroll_keys = scroll.clone();
         let options = div().id(("settings-picker-panel", id)).relative().w(px(width)).min_w_0().p(px(inset))
-            .rounded(px(crate::ui_style::CornerRadii::new(&t).surface)).border_1().border_color(rgb(t.border))
-            .bg(rgb(t.panel)).shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover)).occlude()
+            .rounded(px(crate::ui_style::CornerRadii::new(&t).surface)).border_1()
+            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+            .bg(ui_style::floating_material(&t))
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Floating)).occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(list.id(("settings-picker-options", generation)).max_h(px(height)).overflow_y_scroll().track_scroll(&scroll))
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {

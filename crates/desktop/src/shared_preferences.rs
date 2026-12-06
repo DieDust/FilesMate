@@ -250,11 +250,21 @@ impl State {
         Ok((revision, edit))
     }
 
-    pub(crate) fn remember_preview_window_size(&mut self,file:&fm_contracts::LocatedFile,record:crate::preview_window::size_memory::Record,cx:&mut Context<Self>)->Result<u64,String>{
+    pub(crate) fn preview_window_size(
+        &mut self, file: &fm_contracts::LocatedFile, directory: bool, cx: &mut Context<Self>,
+    ) -> Option<crate::preview_window::size_memory::Record> {
+        let (record, adopt) = crate::preview_window::size_preferences::resolve(&self.prefs, file, directory)?;
+        if adopt {
+            let _ = self.remember_preview_window_size(file, directory, record, cx);
+        }
+        Some(record)
+    }
+
+    pub(crate) fn remember_preview_window_size(&mut self,file:&fm_contracts::LocatedFile,directory:bool,record:crate::preview_window::size_memory::Record,cx:&mut Context<Self>)->Result<u64,String>{
         if self.compact_closing {return Err("settings closing".into());}
         if self.compatibility_pending.is_some()||!self.collection_writable{return Err("设置暂不可写，预览尺寸仅在本窗口保留".into());}
-        if crate::preview_window::size_preferences::read(&self.prefs,file)==Some(record){return Ok(self.revision);}
-        let mut preferences=self.prefs.clone();crate::preview_window::size_preferences::put(&mut preferences,file,record)?;preferences.validate()?;
+        if crate::preview_window::size_preferences::read(&self.prefs,file,directory)==Some(record){return Ok(self.revision);}
+        let mut preferences=self.prefs.clone();crate::preview_window::size_preferences::put(&mut preferences,file,directory,record)?;preferences.validate()?;
         let revision=self.revision.checked_add(1).ok_or("设置版本已达上限")?;
         let snapshot=Snapshot{schema:fm_settings::SCHEMA,revision,preferences};
         // Preserve the newest legitimate preference in memory even if the bounded

@@ -59,6 +59,22 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderKey { pub revision: u64, pub page: u32, pub rotation: Rotation, pub edge: u32 }
 
+/// One equal-height or equal-width slice in display orientation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct Band {
+    pub index: u16,
+    pub count: u16,
+    pub vertical: bool,
+}
+
+impl Band {
+    pub const MAX_COUNT: u16 = 1024;
+
+    pub fn valid(self) -> bool {
+        (2..=Self::MAX_COUNT).contains(&self.count) && self.index < self.count
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     page: u32, pages: u32, mode: Mode, rotation: Rotation, revision: u64,

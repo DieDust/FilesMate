@@ -132,14 +132,30 @@ impl Document {
         let page=unsafe{(self.api.load_page)(self.doc,index as i32)};
         if page.is_null(){return Err(bad("PDFium page unavailable"))} Ok(Page{doc:self,page})
     }
-    pub fn raster(&self,index:u32,edge:u32)->io::Result<Raster>{
-        fm_platform_windows::pdf_preview::validate_edge(edge)?;let page=self.page(index)?;
-        let (w,h)=page.size()?;let (width,height)=fm_platform_windows::pdf_preview::fit_page(w,h,edge)?;
+    pub fn raster(&self, index: u32, edge: u32, band: Option<crate::decoder::PdfBand>) -> io::Result<Raster> {
+        let page = self.page(index)?;
+        let (w, h) = page.size()?;
+        let rotation = band.map_or(0, |band| i32::from(band.rotation / 90));
+        let (mut clip_width, mut clip_height) = if rotation % 2 == 0 { (w, h) } else { (h, w) };
+        if let Some(tile) = band {
+            let long_edge = if tile.band.vertical { &mut clip_height } else { &mut clip_width };
+            *long_edge /= f32::from(tile.band.count);
+        }
+        let (width, height) = fm_platform_windows::pdf_preview::fit_page(clip_width, clip_height, edge)?;
+        let (mut x, mut y, mut full_width, mut full_height) = (0, 0, width as i32, height as i32);
+        if let Some(tile) = band {
+            let (offset, length) = if tile.band.vertical { (&mut y, &mut full_height) } else { (&mut x, &mut full_width) };
+            *offset = -*length * i32::from(tile.band.index);
+            *length *= i32::from(tile.band.count);
+        }
         let mut bgra=vec![255;width as usize*height as usize*4];
         let bitmap=unsafe{(self.api.bitmap)(width as i32,height as i32,4,bgra.as_mut_ptr().cast(),width as i32*4)};
         if bitmap.is_null(){return Err(bad("PDFium bitmap unavailable"))}
         // Ordinary page content only. No interactive forms or document actions.
-        unsafe{(self.api.render)(bitmap,page.page,0,0,width as i32,height as i32,0,0);(self.api.close_bitmap)(bitmap);}
+        unsafe {
+            (self.api.render)(bitmap, page.page, x, y, full_width, full_height, rotation, 0);
+            (self.api.close_bitmap)(bitmap);
+        }
         self.check_source()?;
         Ok(Raster{bgra,width,height,pages:self.pages,width_dip:w,height_dip:h})
     }

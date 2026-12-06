@@ -19,6 +19,7 @@ pub mod sidebar;
 mod toolbar;
 pub mod toolbar_layout;
 pub mod view_preferences;
+pub mod markdown_preview_preferences;
 pub mod directory_sort_memory;
 pub use toolbar::{Toolbar, ToolbarAction};
 mod navigation;
@@ -169,6 +170,7 @@ pub struct Preferences {
     pub name_size: f32,
     pub details_size: f32,
     pub reduce_motion: bool,
+    pub folder_transition_animation: bool,
     /// Missing in older profiles: retain the existing FilesMate icon presentation.
     pub use_system_file_icons: bool,
     pub background_opacity: u8,
@@ -179,6 +181,7 @@ pub struct Preferences {
     pub recursive_click: recursive_preferences::RecursiveClick,
     /// Start audio and video when they open in the standalone Quick Preview.
     pub preview_media_autoplay: bool,
+    pub markdown_preview: markdown_preview_preferences::MarkdownPreviewPreferences,
     pub columns: Vec<Column>,
     pub view: view_preferences::ViewPreferences,
     #[serde(default, deserialize_with = "search_preferences::read")]
@@ -213,6 +216,7 @@ impl Default for Preferences {
             name_size: 13.,
             details_size: 12.,
             reduce_motion: false,
+            folder_transition_animation: true,
             use_system_file_icons: false,
             background_opacity: 100,
             sort: SortKey::Name,
@@ -221,6 +225,7 @@ impl Default for Preferences {
             recursive_depth: 1,
             recursive_click: Default::default(),
             preview_media_autoplay: true,
+            markdown_preview: Default::default(),
             columns: vec![
                 Column::Name,
                 Column::Location,

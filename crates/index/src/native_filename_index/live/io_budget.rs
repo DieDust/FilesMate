@@ -1,5 +1,6 @@
 //! Pace the live writer's file I/O without pacing foreground SQLite queries.
 use super::Shared;
+use fm_contracts::{Cancel, ReadGuard, volume_reads};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
     cell::{Cell, RefCell},
@@ -19,6 +20,46 @@ const BURST: Duration = Duration::from_millis(80);
 thread_local! {
     static WRITER: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
     static CATALOG_READ: Cell<bool> = const { Cell::new(false) };
+    static VOLUME_CANCEL: RefCell<Option<[Cancel; 2]>> = const { RefCell::new(None) };
+}
+
+pub(super) struct VolumeWork {
+    _scope: VolumeScope,
+    _leases: [ReadGuard; 2],
+}
+
+impl VolumeWork {
+    pub(super) fn enter(root: &Path, storage: &Path) -> Option<Self> {
+        let session = Cancel::default();
+        let source = volume_reads().enter(root, true, &session).ok()?;
+        let output = volume_reads().enter(storage, true, &session).ok()?;
+        Some(Self {
+            _scope: with_volume_cancel(Some([source.cancel.clone(), output.cancel.clone()])),
+            _leases: [source, output],
+        })
+    }
+}
+
+pub(super) fn volume_cancel() -> Option<[Cancel; 2]> {
+    VOLUME_CANCEL.with(|scope| scope.borrow().clone())
+}
+
+pub(super) fn volume_cancelled() -> bool {
+    VOLUME_CANCEL.with(|scope| {
+        scope.borrow().as_ref().is_some_and(|tokens| tokens.iter().any(Cancel::is_cancelled))
+    })
+}
+
+pub(super) struct VolumeScope(Option<[Cancel; 2]>);
+
+pub(super) fn with_volume_cancel(cancel: Option<[Cancel; 2]>) -> VolumeScope {
+    VolumeScope(VOLUME_CANCEL.replace(cancel))
+}
+
+impl Drop for VolumeScope {
+    fn drop(&mut self) {
+        VOLUME_CANCEL.replace(self.0.take());
+    }
 }
 
 pub(super) struct WriterScope(Option<Arc<Shared>>);
@@ -65,7 +106,7 @@ fn wait_for_io(bytes: usize, timeline: &Mutex<Timeline>, rate: u64) {
             .unwrap_or_else(|error| error.into_inner())
             .reserve(Instant::now(), bytes, rate);
         while let Some(delay) = through.checked_duration_since(Instant::now()) {
-            if delay.is_zero() || shared.stopped() {
+            if delay.is_zero() || shared.interrupted() {
                 break;
             }
             thread::sleep(delay.min(Duration::from_millis(20)));

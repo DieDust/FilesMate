@@ -3,6 +3,128 @@ use crate::{Browser, semantic};
 use crate::shared_preferences::skin_editor::{EditorClosed, SkinEditor};
 use super::{appearance::SettingsUi, category::Category};
 use gpui::{prelude::*, *};
+pub(super) fn skin_preview_thumbnail(palette: &fm_contracts::skin::Palette, height: f32) -> Div {
+    let window = palette.window.rgb();
+    let panel = palette.panel.rgb();
+    let sidebar = palette.sidebar_color().rgb();
+    let border = palette.border.rgb();
+    let selected = palette.selected.rgb();
+    let accent = palette.accent.rgb();
+    let text = palette.text.rgb();
+    let muted = palette.secondary_text.rgb();
+    div()
+        .w_full()
+        .h(px(height))
+        .rounded(px(6.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(crate::ui_style::blend(border, panel, 0.72)))
+        .bg(rgb(window))
+        .flex()
+        .flex_col()
+        // Mini titlebar with lifted active tab + top accent indicator + window dots
+        .child(
+            div()
+                .h(px(12.))
+                .w_full()
+                .flex_none()
+                .px(px(4.))
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(
+                    div()
+                        .h(px(9.))
+                        .w(px(28.))
+                        .rounded_t(px(3.))
+                        .bg(rgb(panel))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(1.5))
+                        .child(div().w(px(14.)).h(px(1.5)).rounded_full().bg(rgb(accent))),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.5))
+                        .child(div().size(px(3.5)).rounded_full().bg(rgb(crate::ui_style::blend(muted, window, 0.45))))
+                        .child(div().size(px(3.5)).rounded_full().bg(rgb(crate::ui_style::blend(muted, window, 0.45))))
+                        .child(div().size(px(3.5)).rounded_full().bg(rgb(crate::ui_style::blend(accent, window, 0.65)))),
+                ),
+        )
+        // Mini workspace split: sidebar + main file panel
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .border_t_1()
+                .border_color(rgb(crate::ui_style::blend(border, panel, 0.55)))
+                .child(
+                    div()
+                        .w(relative(0.28))
+                        .h_full()
+                        .flex_none()
+                        .bg(rgb(sidebar))
+                        .border_r_1()
+                        .border_color(rgb(crate::ui_style::blend(border, sidebar, 0.50)))
+                        .p(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(5.))
+                                .rounded(px(2.))
+                                .bg(rgb(selected))
+                                .flex()
+                                .items_center()
+                                .pl(px(1.5))
+                                .child(div().w(px(2.)).h(px(3.)).rounded_full().bg(rgb(accent))),
+                        )
+                        .child(div().w(relative(0.75)).h(px(3.)).rounded_full().bg(rgb(crate::ui_style::blend(muted, sidebar, 0.35)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(rgb(panel))
+                        .p(px(5.))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(8.))
+                                .rounded(px(3.))
+                                .bg(rgb(selected))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().size(px(4.)).rounded_full().bg(rgb(accent)))
+                                .child(div().w(relative(0.55)).h(px(2.5)).rounded_full().bg(rgb(crate::ui_style::blend(text, selected, 0.65)))),
+                        )
+                        .child(
+                            div()
+                                .w(relative(0.78))
+                                .h(px(2.5))
+                                .ml(px(4.))
+                                .rounded_full()
+                                .bg(rgb(crate::ui_style::blend(muted, panel, 0.45))),
+                        ),
+                ),
+        )
+}
+
 impl Browser {
     pub(crate) fn close_settings_skin_editors(&mut self, cx: &mut Context<Self>) {
         let pages: Vec<_> = self.tabs.iter().filter_map(|tab| tab.workspace_settings.as_ref()
@@ -52,9 +174,7 @@ impl Browser {
             let id = builtin.id;
             let document = fm_settings::skin::builtin_skins::document(id);
             let palette = document.palette(t.skin);
-            let preview = div().w_full().min_h(px(64.)).rounded(px(6.)).border_1()
-                .border_color(rgb(palette.border.rgb())).bg(rgb(palette.panel.rgb()))
-                .p(px(12.)).child(div().w_full().h(px(12.)).rounded(px(3.)).bg(rgb(palette.accent.rgb())));
+            let preview = skin_preview_thumbnail(palette, 64.);
             cards = cards.child(self.settings_selection_tile(53850 + index as u64,
                 fm_settings::localization::tr(builtin.name), selected_builtin == Some(id), true, tile, preview,
                 move |s, cx| { s.preferences.update(cx, |state, cx| {
@@ -65,9 +185,7 @@ impl Browser {
             let id = entry.id;
             let palette = entry.document.palette(t.skin);
             let selected = selected_builtin.is_none() && p.custom_skin.as_ref() == Some(&entry.document);
-            let preview = div().w_full().min_h(px(64.)).rounded(px(6.)).border_1()
-                .border_color(rgb(palette.border.rgb())).bg(rgb(palette.panel.rgb()))
-                .p(px(12.)).child(div().w_full().h(px(12.)).rounded(px(3.)).bg(rgb(palette.accent.rgb())));
+            let preview = skin_preview_thumbnail(palette, 64.);
             cards = cards.child(self.settings_selection_tile(53860 + index as u64, &entry.document.name,
                 selected, true, tile, preview, move |s, cx| {
                     s.preferences.update(cx, |state, cx| {

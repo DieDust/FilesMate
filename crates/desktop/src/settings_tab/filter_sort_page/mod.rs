@@ -44,22 +44,32 @@ impl Browser {
             (Section::Categories, tr("文件类别")),
             (Section::Extensions, tr("扩展名")),
         ];
+        let active_tab_id = tabs
+            .iter()
+            .enumerate()
+            .find_map(|(i, (value, _))| (*value == section).then_some(780001 + i as u64));
+        let group = ui_style::ChoiceGroup::new("settings-filter-sort-tabs", active_tab_id, &t);
         let mut choices = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap(px(d.card_gap / 2.));
         for (i, (value, label)) in tabs.into_iter().enumerate() {
             let target = page.clone();
-            choices = choices.child(self.settings_radio_choice(
-                780001 + i as u64,
-                label,
-                section == value,
-                move |host, cx| {
-                    host.filter_sort_section(&target, value, cx);
-                },
-                cx,
+            let id = 780001 + i as u64;
+            choices = choices.child(group.item(
+                id,
+                self.settings_radio_choice(
+                    id,
+                    label,
+                    section == value,
+                    move |host, cx| {
+                        host.filter_sort_section(&target, value, cx);
+                    },
+                    cx,
+                ),
             ));
         }
         let mut body = div()
@@ -69,7 +79,7 @@ impl Browser {
             .flex()
             .flex_col()
             .gap(px(d.card_gap))
-            .child(self.settings_keyboard_choices(vec![780001, 780002, 780003], choices, cx))
+            .child(self.settings_keyboard_choices(vec![780001, 780002, 780003], group.finish(choices), cx))
             ;
         if page
             .read(cx)

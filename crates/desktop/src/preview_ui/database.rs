@@ -244,16 +244,24 @@ impl PreviewWindow {
         let Some(db) = &self.database else { return div() };
         use fm_platform_windows::accessibility::Role;
         let m = ui_style::Metrics::new(t);
-        let sidebar = div().id("preview-db-tables").flex_none().w(px(156.)).h_full()
-            .rounded(px(m.control_radius)).overflow_y_scroll().bg(ui_style::surface(t, t.sidebar))
-            .child(div().p(px(t.gap)).font_weight(FontWeight::SEMIBOLD).child(tr("preview.db.tables")))
+        let nav_bg = body_style::navigation_color(t);
+        let nav_sel = body_style::navigation_selection(t);
+        let active_ink = markdown_view::colors::readable(t.accent, nav_sel, 4.5);
+        let sidebar = div().id("preview-db-tables").flex_none().w(px(164.)).h_full()
+            .overflow_y_scroll().bg(rgb(nav_bg))
+            .border_r_1().border_color(body_style::navigation_border(t))
+            .py(px(6.)).px(px(6.)).flex().flex_col().gap(px(2.))
+            .child(div().px(px(8.)).py(px(6.)).text_size(px((t.details_font_size - 0.5).max(11.5)))
+                .font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child(tr("preview.db.tables")))
             .children(db.tables.names.iter().enumerate().map(|(i, name)| {
                 let focus = &db.focus[i];
                 let keyboard = focus.clone();
                 let selected = db.active == Some(i);
-                let tab = div().id(("preview-db-table", i)).mx(px(4.)).p(px(6.)).truncate().cursor_pointer()
+                let tab = div().id(("preview-db-table", i)).relative().px(px(10.)).py(px(6.)).truncate().cursor_pointer()
                     .rounded(px(m.row_radius)).border_1().border_color(transparent_black())
-                    .when(selected, |d| d.bg(rgb(t.selected)))
+                    .text_size(px(t.details_font_size))
+                    .when(selected, |d| d.bg(rgb(nav_sel)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(active_ink))
+                        .child(div().absolute().left(px(2.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(rgb(t.accent))))
                     .hover(|d| d.bg(ui_style::command_hover_surface(t, selected)))
                     .focus(|d| d.border_color(rgb(t.accent)))
                     .track_focus(focus).tab_stop(true)
@@ -271,34 +279,40 @@ impl PreviewWindow {
                 semantic::element(tab, TABLE_BASE + i as u64, 1, Role::Button, name.clone(),
                     Some(semantic::Route::Preview), Some(focus.clone()), frame).selected(selected)
             }))
-            .when(db.tables.truncated, |d| d.child(div().p(px(t.gap)).text_color(rgb(t.muted))
+            .when(db.tables.truncated, |d| d.child(div().p(px(t.gap)).text_size(px(11.5)).text_color(rgb(t.muted))
                 .child(tr("preview.db.table_limit"))));
+        let header_fill = ui_style::blend(t.accent, t.panel, 0.09);
+        let stripe_fill = ui_style::blend(t.sidebar, t.panel, 0.30);
+        let line = common_header::divider_color(t);
         let data = if let Some(sample) = &db.sample {
-            let cell = |value: &str| div().w(px(136.)).flex_none().truncate()
-                .p(px(6.)).border_r_1().border_color(common_header::divider_color(t))
+            let cell = |value: &str| div().w(px(140.)).flex_none().truncate()
+                .px(px(10.)).py(px(6.)).border_r_1().border_color(line)
+                .text_size(px(t.details_font_size))
                 .child(value.to_owned());
             let status = format(if sample.truncated { "preview.db.partial" } else { "preview.db.rows" },
                 &[("count", sample.rows.len().to_string())]);
-            div().flex_1().min_w_0().min_h_0().flex().flex_col()
+            div().flex_1().min_w_0().min_h_0().flex().flex_col().bg(rgb(t.panel))
                 .child(div().id("preview-db-data").flex_1().min_h_0().min_w_0().overflow_scroll()
                     .track_scroll(&db.scroll)
-                    .child(div().w(px(136. * sample.columns.len() as f32)).flex_none()
-                        .child(div().flex().bg(ui_style::surface(t, t.sidebar)).font_weight(FontWeight::SEMIBOLD)
+                    .child(div().w(px(140. * sample.columns.len() as f32)).flex_none()
+                        .child(div().flex().bg(rgb(header_fill)).border_b_1().border_color(line).font_weight(FontWeight::SEMIBOLD)
                             .children(sample.columns.iter().map(|column| cell(column))))
                         .children(sample.rows.iter().enumerate().map(|(i, row)| {
-                            let data = div().flex().when(i % 2 == 0, |d| d.bg(ui_style::surface(t, t.raised)))
+                            let data = div().flex().border_b_1().border_color(rgba((t.border << 8) | 0x44))
+                                .when(i % 2 == 1, |d| d.bg(rgb(stripe_fill)))
                                 .children(row.iter().map(|value| cell(value)));
                             semantic::element(data, DATA_BASE + 1 + i as u64, 1, Role::Label,
                                 row.join(" · "), None, None, frame)
                         }))))
-                .child(semantic::element(div().flex_none().py(px(4.)).text_color(rgb(t.muted)).child(status.clone()),
+                .child(semantic::element(common_header::footer_bar(t).child(status.clone()),
                     DATA_BASE, 1, Role::Label, status, None, None, frame))
         } else {
-            div().flex_1().min_w_0().p(px(t.gap)).text_color(rgb(t.muted))
+            div().flex_1().min_w_0().flex().items_center().justify_center().bg(rgb(t.panel))
+                .p(px(t.gap * 2.)).text_color(rgb(t.muted))
                 .child(semantic::element(div().child(tr(db.status)), DATA_BASE, 1, Role::Label,
                     tr(db.status), None, None, frame))
         };
-        div().size_full().min_h_0().min_w_0().flex().gap(px(t.gap)).p(px(t.gap))
+        div().size_full().min_h_0().min_w_0().flex().bg(rgb(t.panel))
             .child(sidebar).child(data)
     }
 }

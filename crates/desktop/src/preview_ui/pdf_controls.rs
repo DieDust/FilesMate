@@ -1,139 +1,51 @@
-//! Shared PDF toolbar composition. Owners supply real commands, editable input,
-//! native popup lifetime and accessibility routes; no hidden state lives here.
+//! Shared PDF menu items. Hosts keep each command tied to the active document.
 use crate::chrome_ui::model::{Item, Model};
 use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 
-#[path = "pdf_toolbar_layout.rs"]
-pub(super) mod popup_layout;
-
-/// Pagination is previous / input / page count / jump / next. Zoom is
-/// minus / percentage / plus. Fixed arrays make the two complete groups explicit
-/// at both call sites. Child controls retain their existing size and routes.
-pub(crate) struct Groups {
-    /// Compact hosts move jump and +/- zoom commands into their native More menu.
-    pub compact: bool,
-    pub navigation: AnyElement,
-    pub pagination: [AnyElement; 5],
-    pub zoom: [AnyElement; 3],
-    /// Empty in a narrow Inspector. These same commands remain in the native
-    /// More menu; a wide popup may additionally show them inline.
-    pub secondary: Vec<AnyElement>,
-    pub overflow: AnyElement,
+pub(crate) fn page_rail(
+    theme: &ThemeSnapshot, page_count: u32, previous: AnyElement, page: AnyElement, next: AnyElement,
+) -> Div {
+    let digits = page_count.max(1).ilog10() + 1;
+    let width = (digits as f32 * theme.details_font_size * 0.72 + 18.).max(38.);
+    let muted = super::markdown_view::colors::readable(theme.muted, theme.raised, 4.5);
+    super::floating_capsule::horizontal_shell(theme)
+        .gap(px(4.))
+        .child(previous)
+        .child(div().w(px(width)).child(page))
+        .child(div().text_color(rgb(muted)).text_size(px((theme.details_font_size - 0.5).max(11.5)))
+            .px(px(2.)).line_height(relative(1.15)).child(format!("/ {page_count}")))
+        .child(next)
 }
 
-fn atomic(controls: impl IntoIterator<Item = AnyElement>, gap: f32) -> Div {
-    // The default flex direction is a non-wrapping row. Only the outer toolbar
-    // can wrap; it sees whole groups rather than individual buttons or labels.
-    div()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .gap(px(gap))
-        .children(controls)
+/// Vertical floating search + pagination items for Standalone Space PDF preview.
+/// Zoom controls live in the unified top-bar `ZoomPill`.
+pub(crate) fn vertical_page_items(
+    theme: &ThemeSnapshot,
+    current_page: u32,
+    page_count: u32,
+    search_toggle: AnyElement,
+    previous: AnyElement,
+    page: AnyElement,
+    next: AnyElement,
+) -> Vec<AnyElement> {
+    let readout = super::floating_capsule::vertical_counter_readout(
+        theme,
+        page,
+        current_page as usize,
+        page_count as usize,
+    );
+    vec![
+        search_toggle,
+        super::floating_capsule::vertical_divider(theme).into_any_element(),
+        previous,
+        readout,
+        next,
+    ]
 }
 
-fn pagination(controls: impl IntoIterator<Item = AnyElement>, gap: f32) -> Div {
-    // Match InputRole::PdfControl's font and centered line box, so the page
-    // number and total share a baseline at every theme size and display scale.
-    let font_size = crate::ui_style::Typography::BODY;
-    atomic(controls, gap)
-        .text_size(px(font_size))
-        .line_height(px((font_size * 1.5).ceil()))
-}
-
-pub(crate) fn toolbar(theme: &ThemeSnapshot, groups: Groups) -> Div {
-    if groups.compact {
-        let [previous, input, count, _jump, next] = groups.pagination;
-        let [_minus, percentage, _plus] = groups.zoom;
-        return div()
-            .min_w_0()
-            .w_full()
-            .min_h(px(34.))
-            .px(px(theme.gap * 1.5)).py(px(theme.gap * 0.5))
-            .border_b_1().border_color(rgb(theme.border))
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .gap(px(3.))
-            .child(groups.navigation)
-            .child(pagination([previous, input, count, next], 3.))
-            .child(div().flex_1().min_w_0())
-            .child(atomic([percentage, groups.overflow], 3.));
-    }
-    let gap = theme.gap * 0.5;
-    let pagination = pagination(groups.pagination, gap);
-    let zoom = atomic(groups.zoom, gap);
-    let mut actions = atomic([zoom.into_any_element()], gap);
-    if !groups.secondary.is_empty() {
-        actions = actions.child(atomic(groups.secondary, gap));
-    }
-    actions = actions.child(groups.overflow);
-    div()
-        .min_w_0()
-        .w_full()
-        .flex()
-        .items_center()
-        .px(px(theme.gap * 1.5)).py(px(theme.gap * 0.5))
-        .border_b_1().border_color(rgb(theme.border))
-        .flex_shrink_0()
-        .gap(px(gap))
-        .child(groups.navigation)
-        .child(pagination)
-        .child(div().flex_1().min_w_0())
-        .child(actions)
-}
-
-/// The floating reader gives paging its own group beside reading and zoom tools.
-pub(crate) struct PopupGroups {
-    pub navigation: AnyElement,
-    pub pagination: [AnyElement; 4],
-    pub zoom: [AnyElement; 3],
-    pub overflow: AnyElement,
-    pub fullscreen: AnyElement,
-    pub text: super::pdf_text_controls::Parts,
-}
-pub(super) fn popup_toolbar(theme: &ThemeSnapshot, plan: popup_layout::Plan, groups: PopupGroups) -> Div {
-    use super::common_header::{tool_row, tool_strip};
-    use popup_layout::Arrangement;
-
-    let radii = crate::ui_style::CornerRadii::new(theme);
-    let segments = crate::ui_style::ChoiceGroup::new(
-        "pdf-page-text-segment", Some(if groups.text.showing_text { 141 } else { 151 }), theme,
-    ).transparent_segments(radii.control);
-    let [page, text] = groups.text.modes;
-    let track = div().flex().items_center().gap(px(super::header_layout::TOOL_GAP))
-        .child(segments.item(151, page)).child(segments.item(141, text));
-    let reading = div().flex().items_center().flex_none().gap(px(plan.gap))
-        .child(groups.navigation).child(segments.finish(track));
-    let font_size = crate::ui_style::Typography::BODY;
-    let pages = pagination(groups.pagination, plan.gap);
-    let [minus, percent, plus] = groups.zoom;
-    let zoom = atomic(plan.zoom_steps.then_some(minus), plan.gap).child(percent)
-        .children(plan.zoom_steps.then_some(plus));
-    let actions = [groups.text.toggle, groups.fullscreen, groups.overflow];
-    let row = || tool_row(theme).gap(px(plan.gap));
-    let strip = tool_strip(theme).bg(crate::ui_style::surface(theme, super::common_header::chrome_color(theme)))
-        .border_b_1();
-    let strip = if plan.arrangement == Arrangement::Wrapped {
-        strip.child(row().justify_between().child(reading).child(atomic(actions, plan.gap)))
-            .child(row().justify_between().child(pages).child(zoom))
-    } else {
-        let trailing = atomic([zoom.into_any_element()].into_iter().chain(actions), plan.gap);
-        let row = if plan.arrangement == Arrangement::Centered {
-            row().child(div().flex().flex_1().min_w_0().child(reading))
-                .child(pages)
-                .child(div().flex().flex_1().min_w_0().justify_end().child(trailing))
-        } else {
-            row().justify_between().child(reading).child(pages).child(trailing)
-        };
-        strip.child(row)
-    };
-    div().w_full().min_w_0().flex().flex_col().flex_none()
-        .font(crate::ui_style::font(theme)).text_size(px(font_size))
-        .text_color(rgb(theme.text)).child(strip).children(groups.text.search)
+pub(crate) fn floating_page_rail(rail: Div, theme: &ThemeSnapshot, _compact: bool) -> Div {
+    super::common_header::bottom_center_hud(rail.into_any_element(), theme)
 }
 
 /// These are the product's native menu Items, including their captured IDs,

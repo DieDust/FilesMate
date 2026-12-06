@@ -384,6 +384,7 @@ impl Surface {
     pub fn pages(
         &mut self,
         layout: &model::Layout,
+        bands: &[super::pdf_reader_host::BandBox],
         theme: &ThemeSnapshot,
         label: impl Fn(u32) -> String,
         mut decorate: impl FnMut(PaintInfo, AnyElement) -> AnyElement,
@@ -399,8 +400,8 @@ impl Surface {
                 let fallback=model::Key{edge:1,..page.key};
                 self.images.get(&fallback)
             }).or_else(|| self.images.get(&model::Key { kind: model::Kind::Thumbnail, edge: 1, ..page.key }));
-            let info = paint_info(page, cached.as_ref());
-            let visual = match cached {
+            let mut info = paint_info(page, cached.as_ref());
+            let background = match cached {
                 Some((_, cached)) => paper_image(cached.image, theme),
                 None => div()
                     .size_full()
@@ -412,13 +413,23 @@ impl Surface {
                     .child(label(page.page))
                     .into_any_element(),
             };
+            let mut visual = div().relative().size_full().overflow_hidden().child(background);
+            for band in bands.iter().filter(|band| band.key.page == page.page) {
+                if let Some((_, detail)) = self.images.get(&model::Key { edge: 1, ..band.key }) {
+                    let edge = detail.actual_edge();
+                    info.actual_edge = Some(info.actual_edge.unwrap_or(0).max(edge));
+                    visual = visual.child(div().absolute().left(px(band.left)).top(px(band.top))
+                        .w(px(band.size.width)).h(px(band.size.height))
+                        .child(img(detail.image).size_full().object_fit(ObjectFit::Fill)));
+                }
+            }
             content = content.child(
-                body_style::panel(div().absolute(), theme, theme.raised)
+                body_style::paper(div().absolute(), theme, theme.raised)
                     .left(px(page.left))
                     .top(px(page.top))
                     .w(px(page.size.width))
                     .h(px(page.size.height))
-                    .child(decorate(info, visual)),
+                    .child(decorate(info, visual.into_any_element())),
             );
         }
         content.into_any_element()
@@ -469,19 +480,27 @@ impl Surface {
             let button = div()
                 .id(("pdf-reader-thumbnail", number as usize))
                 .relative().size_full()
-                .flex().flex_col().rounded(px(crate::ui_style::CornerRadii::new(theme).row)).px(px(8.)).pt(px(4.))
+                .flex().flex_col().items_center()
+                .rounded(px(crate::ui_style::CornerRadii::new(theme).control)).px(px(8.)).pt(px(5.))
                 .font(crate::ui_style::font(theme))
-                .when(selected, |d| d.bg(rgb(selection)).child(div().absolute().left(px(2.))
-                    .top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(rgb(active_caption))))
+                .when(selected, |d| d.bg(rgb(selection)))
                 .cursor_pointer()
-                .hover(|d| if selected { d } else { d.bg(rgb(crate::ui_style::blend(theme.text, navigation, 0.06))) })
+                .hover(|d| if selected { d } else { d.bg(rgb(crate::ui_style::blend(theme.text, navigation, 0.055))) })
                 .on_click(move |_, window, cx| select(number, window, cx))
-                .child(body_style::panel(div().w_full().h(px(page.size.height)).flex_none(), theme, theme.raised).child(visual))
-                .child(div().h(px(model::THUMBNAIL_CAPTION_HEIGHT-4.)).flex_none()
-                    .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
-                    .text_color(rgb(if selected { active_caption } else { caption }))
-                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .flex().items_center().justify_center().child(number.saturating_add(1).to_string()))
+                .child(body_style::paper(div().w_full().h(px(page.size.height)).flex_none(), theme, theme.raised)
+                    .when(selected, |d| d.border_2().border_color(rgb(theme.accent)))
+                    .child(visual))
+                .child(div().h(px(model::THUMBNAIL_CAPTION_HEIGHT - 5.)).flex_none()
+                    .flex().items_center().justify_center()
+                    .child(
+                        div()
+                            .px(px(7.)).py(px(0.5)).rounded_full()
+                            .when(selected, |d| d.bg(rgba((theme.accent << 8) | 0x1c)))
+                            .font_family("Consolas").text_size(px((theme.details_font_size - 1.).max(11.)))
+                            .text_color(rgb(if selected { active_caption } else { caption }))
+                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(number.saturating_add(1).to_string())
+                    ))
                 .into_any_element();
             content = content.child(
                 div()
@@ -503,12 +522,17 @@ fn paper_image(image: Arc<RenderImage>, theme: &ThemeSnapshot) -> AnyElement {
 }
 
 pub(crate) fn overview_tile(visual: AnyElement, page: u32, selected: bool, theme: &ThemeSnapshot) -> Div {
-    div().relative().size_full().cursor_pointer().rounded(px(6.)).border_1()
+    div().relative().size_full().cursor_pointer()
+        .rounded(px(crate::ui_style::CornerRadii::new(theme).control)).border_1()
         .border_color(rgb(if selected { theme.accent } else { theme.border }))
+        .shadow(vec![crate::ui_style::elevation::control(theme)])
         .overflow_hidden().hover(|d| d.border_color(rgb(theme.accent)))
         .child(visual)
-        .child(div().absolute().bottom(px(4.)).right(px(4.)).px(px(6.)).rounded(px(5.))
-            .bg(rgb(theme.panel)).text_color(rgb(theme.text)).text_size(px(theme.details_font_size))
+        .child(div().absolute().bottom(px(5.)).right(px(5.)).px(px(7.)).py(px(1.)).rounded_full()
+            .border_1().border_color(super::common_header::divider_color(theme))
+            .bg(crate::ui_style::floating_material(theme)).text_color(rgb(theme.text))
+            .text_size(px((theme.details_font_size - 0.5).max(11.)))
+            .font_weight(FontWeight::MEDIUM)
             .child((page + 1).to_string()))
 }
 

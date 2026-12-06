@@ -226,8 +226,10 @@ impl Browser {
             let direction=if header && label.ends_with('\u{25b4}') {Some(Glyph::SortAscending)}
                 else if header && label.ends_with('\u{25be}') {Some(Glyph::SortDescending)} else {None};
             let plain=if direction.is_some(){label.trim_end_matches([' ', '\u{25b4}', '\u{25be}'])}else if matches!(presentation, Presentation::DocumentWrap(_)) { fm_settings::localization::tr("换行") } else{label};
-            let text=div().min_w_0().truncate().child(plain.to_owned());
-            content=content.child(div().flex_1().min_w_0().flex().items_center().gap(px(m.gap/2.))
+            let text=div().min_w_0().when(document_font.is_some(), |d| d.whitespace_nowrap())
+                .when(document_font.is_none(), |d| d.truncate()).child(plain.to_owned());
+            content=content.child(div().min_w_0().flex().items_center().gap(px(m.gap/2.))
+                .when(document_font.is_none(), |d| d.flex_1())
                 .when(matches!(presentation,Presentation::Header(true, _)),|d|d.justify_end())
                 .child(text).when_some(direction,|d,icon|d.child(ui_style::glyph(icon,10.,t.muted))));
         }
@@ -267,7 +269,7 @@ impl Browser {
             } else {
                 m.gap * 1.5
             }))
-            .when_some(document_font, |d, font| d.w(px(font * 2. + m.gap)).px(px(m.gap * 0.5)).rounded(px(height * 0.5)).justify_center())
+            .when_some(document_font, |d, font| d.min_w(px(font * 2. + m.gap)).px(px(m.gap)).rounded(px(height * 0.5)).justify_center())
             .when(header, |d| d.flex_shrink().pl(px(leading.max(0.))).pr(px(m.gap))
                 .h(px(height)).max_h_full())
             .when(!header, |d| d.h(px(height)))

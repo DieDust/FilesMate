@@ -109,7 +109,12 @@ impl SkinEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let save = matches!(action, Action::Save);
-        let ink = if save { t.on_accent } else { t.text };
+        let face = ui_style::button::Face::new(
+            t,
+            if save { ui_style::button::Tone::Primary } else { ui_style::button::Tone::Neutral },
+            true,
+        );
+        let ink = face.ink;
         let icon = match action {
             Action::Reset => Some(EditorIcon::Reset),
             Action::Import => Some(EditorIcon::Import),
@@ -128,8 +133,9 @@ impl SkinEditor {
             .font_weight(FontWeight(600.))
             .rounded(px(8. * s))
             .border_1()
-            .border_color(rgb(if save { t.accent } else { t.border }))
-            .bg(ui_style::surface(t, if save { t.accent } else { t.panel }))
+            .border_color(rgb(if save { face.border } else { ui_style::blend(face.border, t.panel, 0.75) }))
+            .bg(ui_style::surface(t, if save { face.fill } else { t.raised }))
+            .when(save, |d| d.shadow(vec![ui_style::elevation::control(t)]))
             .text_color(rgb(ink))
             .when(!save, |d| d.hover(|d| d.bg(ui_style::surface(t, t.hover))))
             .children(icon.map(|icon| (self.adapters.icon)(icon, T::ICON, ink)))

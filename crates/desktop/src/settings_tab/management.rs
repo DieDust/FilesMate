@@ -139,10 +139,17 @@ impl Browser {
         let theme = self.theme.read(cx);
         let design = self.settings_design(cx);
         let primary = role == Action::Primary;
-        let background = match (primary, enabled) {
-            (true, true) => theme.accent,
-            (true, false) => theme.selected,
-            (false, _) => theme.panel,
+        let destructive = role == Action::Destructive;
+        let background = match (role, enabled) {
+            (Action::Primary, true) => theme.accent,
+            (Action::Primary, false) => theme.selected,
+            (Action::Destructive, true) => ui_style::blend(theme.danger, theme.panel, 0.08),
+            _ => theme.raised,
+        };
+        let border = match (role, enabled) {
+            (Action::Primary, _) => background,
+            (Action::Destructive, true) => ui_style::blend(theme.danger, theme.border, 0.42),
+            _ => ui_style::blend(theme.border, theme.panel, 0.72),
         };
         let foreground = match (role, enabled) {
             (_, false) => theme.disabled,
@@ -154,10 +161,11 @@ impl Browser {
         let face = div().min_w_0().max_w_full().min_h(px(design.control_height))
             .px(px(design.card_gap)).py(px(3.))
             .rounded(px(ui_style::CornerRadii::new(theme).control)).border_1()
-            .border_color(rgb(if primary { background } else { theme.border }))
+            .border_color(rgb(border))
             .bg(ui_style::surface(theme, background)).text_color(rgb(foreground))
+            .when(primary && enabled, |d| d.shadow(vec![ui_style::elevation::control(theme)]))
             .flex().items_center().justify_center().text_size(px(design.field))
-            .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .font_weight(if primary || destructive { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .line_height(relative(1.35)).child(label.to_owned());
         self.settings_visual_action(id, label, Role::Button, state, enabled, face, action, cx)
     }

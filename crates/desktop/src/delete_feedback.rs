@@ -225,10 +225,11 @@ impl Browser {
         let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
             .child(n.title.clone()),897621 + offset,1,Role::Label,n.title,None,None,frame);
         let mut body = crate::notification_card::surface(&theme, "delete-feedback", width)
-            .gap(px(theme.gap * 0.8)).p(px(theme.gap * 1.3))
-            .child(div().flex().items_center().gap(px(theme.gap))
-                .child(div().size(px(29.)).flex_none().rounded_full().flex().items_center().justify_center()
-                    .bg(rgba((accent << 8) | 0x21))
+            .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
+            .child(div().flex().items_center().gap(px(10.))
+                .child(div().size(px(32.)).flex_none().rounded_full().flex().items_center().justify_center()
+                    .bg(rgba((accent << 8) | 0x1a))
+                    .border_1().border_color(rgba((accent << 8) | 0x2c))
                     .child(ui_style::glyph(if n.error { ui_catalog::Glyph::Info } else {
                         active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
                     }, 15., accent)))
@@ -237,10 +238,10 @@ impl Browser {
             let count = label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
                 "{done}/{total} items processed", "{done}/{total} 件処理済み")
                 .replace("{done}", &done.to_string()).replace("{total}", &total.to_string());
-            let meter = div().id("recycle-progress").w_full().h(px(5.)).rounded_full().overflow_hidden()
-                .bg(rgb(theme.border)).child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(accent)));
+            let meter = div().id("recycle-progress").w_full().h(px(6.)).rounded_full().overflow_hidden()
+                .bg(rgba((theme.border << 8) | 0x85)).child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(accent)));
             body = body.child(div().w_full().min_w_0().flex().flex_col().gap(px(5.))
-                .child(semantic::element(div().font_weight(FontWeight::MEDIUM).child(count.clone()),
+                .child(semantic::element(div().font_family("Consolas").font_weight(FontWeight::MEDIUM).child(count.clone()),
                     897625 + offset, 1, Role::Label, count, None, None, frame))
                 .when_some(items, |d, items|
                     d.child(crate::operation_dialog::subtitle(crate::operation_dialog::batch_status(items), &theme)))
@@ -253,11 +254,12 @@ impl Browser {
         }
         if !n.details.is_empty() {
             let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
-            body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(29. + theme.gap))
+            body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(32. + 10.))
                 .max_h(px(82.)).overflow_y_scroll().child(
                     semantic::element(detail,897622 + offset,1,Role::Label,n.details,None,None,frame)));
         }
-        let mut actions = div().flex().items_center().justify_end().gap(px(theme.gap));
+        let mut actions = div().w_full().pt(px(6.)).border_t_1().border_color(rgba((theme.border << 8) | 0x52))
+            .flex().items_center().justify_end().gap(px(theme.gap));
         if n.retry{
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
             actions=actions.child(self.settings_button(897624 + offset,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{

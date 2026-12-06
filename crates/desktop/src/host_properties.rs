@@ -60,9 +60,9 @@ fn properties_rows(t:&ThemeSnapshot,rows:Vec<(String,String)>,width:f32)->Div {
  let stacked=width<340.;
  div().w_full().min_w_0().flex_none().flex().flex_col()
   .children(rows.into_iter().map(|(label,value)|{
-   div().w_full().min_w_0().flex().py(px(3.)).gap(px(if stacked{2.}else{10.})).when(stacked,|d|d.flex_col())
-    .child(div().when(!stacked,|d|d.w(px(72.))).flex_none().text_color(rgb(t.muted)).child(label))
-    .child(div().min_w_0().when(!stacked,|d|d.flex_1()).child(value))
+   div().w_full().min_w_0().flex().py(px(4.)).gap(px(if stacked{2.}else{10.})).when(stacked,|d|d.flex_col())
+    .child(div().when(!stacked,|d|d.w(px(74.))).flex_none().text_color(rgb(t.muted)).child(label))
+    .child(div().min_w_0().when(!stacked,|d|d.flex_1()).font_weight(FontWeight::MEDIUM).child(value))
   }))
 }
 #[path="properties_plain_size.rs"]mod plain_size;
@@ -264,12 +264,15 @@ impl Browser{
   let focus=self.semantic_focus(id,cx);let click_focus=focus.clone();let key_focus=focus.clone();
   let run:semantic::Command=std::rc::Rc::new(move|s,cx|{if enabled{action(s,cx)}});
   let click=run.clone();let key=run.clone();
-  let button=div().id(("properties-action",id)).flex_shrink_0().min_w_0()
+  let face=ui_style::button::Face::new(&t,ui_style::button::Tone::Neutral,enabled);
+  let button=face.feedback(div().id(("properties-action",id)).flex_shrink_0().min_w_0()
    .h(px(metrics.control_height.max(t.font_size*1.5+6.))).px(px(chrome_ui::popup_row_padding(&t)))
-   .flex().items_center().justify_center().rounded(px(metrics.control_radius)).border_1().border_color(rgb(t.border))
-   .bg(ui_style::surface(&t,t.raised)).text_color(rgb(if enabled{t.text}else{t.disabled}))
-   .track_focus(&focus).tab_stop(enabled).child(label.to_owned()).when(enabled,|d|d.cursor_pointer()
-    .hover(|d|d.bg(ui_style::command_hover_surface(&t,false)))
+   .flex().items_center().justify_center().rounded(px(metrics.control_radius)).border_1()
+   .border_color(rgb(ui_style::blend(face.border,t.panel,0.75)))
+   .bg(ui_style::surface(&t,if enabled{t.raised}else{face.fill}))
+   .font_weight(FontWeight::MEDIUM).text_color(rgb(face.ink))
+   .track_focus(&focus).tab_stop(enabled).child(label.to_owned()))
+   .when(enabled,|d|d
     .on_click(cx.listener(move|s,e:&ClickEvent,w,cx|{if !e.is_keyboard(){w.focus(&click_focus);click(s,cx);}cx.stop_propagation();}))
     .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if key_focus.is_focused(w)&&matches!(e.keystroke.key.as_str(),"enter"|"space"){
      if !e.is_held{key(s,cx);}cx.stop_propagation();}})));
@@ -340,10 +343,12 @@ impl Browser{
   let focus_ring=focus_ids.into_iter().map(|id|self.semantic_focus(id,cx)).collect::<Vec<_>>();
   let full_name=if single {state.files[0].path.to_string_lossy().into_owned()}else{title.clone()};
   let name_theme=t.clone();
-  let card=div().id("properties-card").w(px(width)).max_h(px(height)).min_h_0()
-   .p(px(pad)).rounded(px(ui_style::Metrics::new(&t).card_radius)).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
-   .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text)).border_1().border_color(rgb(t.border))
-   .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).flex().flex_col().gap(px(pad))
+  let divider=ui_style::blend(t.border,t.panel,0.56);
+  let footer_bg=ui_style::blend(t.sidebar,t.panel,0.42);
+  let card=div().id("properties-card").w(px(width)).max_h(px(height)).min_h_0().overflow_hidden()
+   .rounded(px(ui_style::Metrics::new(&t).card_radius.max(10.))).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
+   .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text)).border_1().border_color(rgb(ui_style::blend(t.border,t.panel,0.72)))
+   .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).flex().flex_col()
    .on_key_down(cx.listener(move|_,event:&KeyDownEvent,window,cx|{
     if event.keystroke.key=="tab"{
      let current=focus_ring.iter().position(|focus|focus.is_focused(window)).unwrap_or(0);
@@ -351,16 +356,18 @@ impl Browser{
      window.focus(&focus_ring[next]);cx.stop_propagation();
     }
    }))
-   .child(div().w_full().min_w_0().flex_none().flex().items_center().gap(px(9.)).pl(px(rowpad)).pb(px(6.)).border_b_1().border_color(rgba((t.border<<8)|0x80))
-    .child(div().size(px(34.)).flex_none().rounded(px(crate::ui_style::Metrics::new(&t).control_radius)).bg(rgba((t.accent<<8)|0x12)).flex().items_center().justify_center()
+   .child(div().w_full().min_w_0().flex_none().flex().items_center().gap(px(10.)).px(px(pad)).pt(px(pad)).pb(px(10.)).border_b_1().border_color(rgb(divider))
+    .child(div().size(px(36.)).flex_none().rounded(px(crate::ui_style::Metrics::new(&t).control_radius.max(8.)))
+     .border_1().border_color(rgb(ui_style::blend(t.accent,t.panel,0.18)))
+     .bg(ui_style::surface(&t,ui_style::blend(t.accent,t.panel,0.11))).flex().items_center().justify_center()
      .child(if single{ui_icons::bundled_file_icon(&title,is_folder,24.).into_any_element()}else{ui_style::glyph(crate::ui_catalog::Glyph::Document,22.,t.accent).into_any_element()}))
     .child(div().min_w_0().flex_1().flex().flex_col()
      .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(if single{"快速信息"}else{"多项选择摘要"}))
      .child(div().id("properties-display-name").w_full().min_w_0().h(px((t.font_size*1.55).ceil())).overflow_hidden().child(properties_name_line(title,&t))
       .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:full_name.clone(),theme:name_theme.clone()}).into())))
     .child(self.properties_action(71800,"关闭",true,move|s,cx|{if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.close_properties(cx);}},cx)))
-   .child(body)
-   .child(div().flex_shrink_0().w_full().flex().flex_wrap().items_center().justify_end().gap(px(pad)).border_t_1().border_color(rgb(t.border)).pt(px(pad))
+   .child(div().w_full().min_w_0().min_h_0().flex_1().px(px(pad)).py(px(8.)).child(body))
+   .child(div().flex_shrink_0().w_full().flex().flex_wrap().items_center().justify_end().gap(px(8.)).px(px(pad)).py(px(10.)).bg(ui_style::surface(&t,footer_bg)).border_t_1().border_color(rgb(divider))
     .when(size_busy,|d|d.child(self.properties_action(71801,"取消大小统计",true,move|s,cx|{
      if let Some(state)=s.properties.as_mut().filter(|v|v.generation==generation){state.size=None;state.shared=None;state.size_label="已停止本次属性统计，大小未知".into();cx.notify();}
     },cx)))
@@ -373,7 +380,7 @@ impl Browser{
   // Block native caption and tab-strip hit testing behind the modal, not just bubbled GPUI clicks.
   Some(div().absolute().inset_0().occlude().p(px(16.)).flex().items_center().justify_center().bg(rgba(0x00000045))
    .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
-   .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation()).child(card).into_any_element())
+   .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation()).child(ui_style::appear(("properties-card",generation),card,&t)).into_any_element())
  }
 }
 #[cfg(test)]mod tests{

@@ -275,7 +275,12 @@ pub(super) fn collect(
     let workers = thread::available_parallelism().map_or(1, |workers| workers.get().min(DIRECTORY_WORKERS));
     thread::scope(|tasks| {
         for _ in 0..workers {
-            tasks.spawn(|| read_directories(scope, shared, &capture, &wake, limit));
+            let cancel = super::io_budget::volume_cancel();
+            let (capture, wake) = (&capture, &wake);
+            tasks.spawn(move || {
+                let _volume = super::io_budget::with_volume_cancel(cancel);
+                read_directories(scope, shared, capture, wake, limit);
+            });
         }
     });
     let capture = capture.into_inner().unwrap_or_else(|error| error.into_inner());
@@ -298,7 +303,7 @@ fn read_directories(
         let mut parent = {
             let mut state = capture.lock().unwrap_or_else(|error| error.into_inner());
             loop {
-                if shared.stopped() || state.error.is_some() { return; }
+                if shared.interrupted() || state.error.is_some() { return; }
                 if let Some(next) = state.directories.pop() {
                     state.directory_bytes -= next.charge();
                     state.active += 1;

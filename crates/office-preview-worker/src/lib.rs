@@ -10,6 +10,7 @@ pub enum DocumentKind {
     Word,
     LegacyWord,
     Spreadsheet,
+    Csv,
     LegacySpreadsheet,
     Presentation,
     LegacyPresentation,
@@ -21,6 +22,7 @@ impl DocumentKind {
             "docx" => Some(Self::Word),
             "doc" => Some(Self::LegacyWord),
             "xlsx" => Some(Self::Spreadsheet),
+            "csv" => Some(Self::Csv),
             "xls" => Some(Self::LegacySpreadsheet),
             "pptx" => Some(Self::Presentation),
             "ppt" => Some(Self::LegacyPresentation),
@@ -33,6 +35,7 @@ impl DocumentKind {
             Self::Word => "document.docx",
             Self::LegacyWord => "document.doc",
             Self::Spreadsheet => "document.xlsx",
+            Self::Csv => "document.csv",
             Self::LegacySpreadsheet => "document.xls",
             Self::Presentation => "document.pptx",
             Self::LegacyPresentation => "document.ppt",
@@ -40,11 +43,11 @@ impl DocumentKind {
     }
 
     pub fn has_content_view(self) -> bool {
-        matches!(self, Self::Word | Self::Spreadsheet | Self::Presentation)
+        matches!(self, Self::Word | Self::Spreadsheet | Self::Csv | Self::Presentation)
     }
 
     pub fn prefers_content_view(self) -> bool {
-        matches!(self, Self::Word | Self::Spreadsheet)
+        matches!(self, Self::Spreadsheet)
     }
 
     pub fn handler_ids(self) -> (&'static str, &'static str) {
@@ -53,7 +56,7 @@ impl DocumentKind {
                 "84F66100-FF7C-4FB4-B0C0-02CD7FB668FE",
                 "0C7FEF07-DCD9-4120-9647-D1CE32F289CD",
             ),
-            Self::Spreadsheet | Self::LegacySpreadsheet => (
+            Self::Spreadsheet | Self::Csv | Self::LegacySpreadsheet => (
                 "00020827-0000-0000-C000-000000000046",
                 "E260F96C-8EF4-4C24-A2B9-455F1D116531",
             ),
@@ -156,6 +159,15 @@ mod tests {
             assert_eq!(kind.handler_ids(), modern.handler_ids());
             assert!(!kind.has_content_view());
         }
+    }
+
+    #[test]
+    fn csv_keeps_its_format_and_opens_in_the_spreadsheet_provider() {
+        let kind = DocumentKind::from_path(Path::new("ledger.CSV")).unwrap();
+        assert_eq!(kind.snapshot_name(), "document.csv");
+        assert_eq!(kind.handler_ids(), DocumentKind::Spreadsheet.handler_ids());
+        assert!(kind.has_content_view());
+        assert!(!kind.prefers_content_view());
     }
 
     #[test]

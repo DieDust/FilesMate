@@ -217,10 +217,14 @@ impl Browser {
         let mut last = None;
         for (index, (record, day, _)) in visits.into_iter().enumerate() {
             if last != Some(day) {
+                let first = last.is_none();
                 last = Some(day);
-                rows = rows.child(div().w_full().px(px(8.)).py(px(5.)).rounded(px(5.))
-                    .bg(rgb(theme.canvas)).text_color(rgb(theme.muted))
-                    .text_size(px(design.description)).font_weight(FontWeight::MEDIUM).child(format_date(record.opened_at_ms)));
+                rows = rows.child(div().w_full().when(!first, |d| d.mt(px(6.))).mb(px(2.))
+                    .px(px(10.)).py(px(5.)).rounded(px(ui_style::CornerRadii::new(&theme).row))
+                    .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.45)))
+                    .bg(ui_style::surface(&theme, theme.canvas)).text_color(rgb(theme.muted))
+                    .text_size(px(design.description)).font_weight(FontWeight::SEMIBOLD)
+                    .child(format_date(record.opened_at_ms)));
             }
             let label = record.file.path.file_name().unwrap_or(record.file.path.as_os_str()).to_string_lossy().into_owned();
             let path = record.file.path.to_string_lossy();

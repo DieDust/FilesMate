@@ -217,7 +217,7 @@ impl Input {
             InputRole::InlineName => self.inline_name_size.unwrap_or(t.font_size),
             InputRole::ChromeField => crate::chrome_ui::ChromeRoles::NAVIGATION,
             InputRole::Standard | InputRole::LocalQuery => t.font_size,
-            InputRole::PdfControl => crate::ui_style::Typography::BODY,
+            InputRole::PdfControl => if self.chrome { (t.details_font_size - 0.5).clamp(11.5, 13.) } else { 11. },
             InputRole::PreviewFind => t.details_font_size,
             InputRole::SettingsQuery => crate::ui_style::Typography::BODY,
             InputRole::SettingsControl => crate::ui_style::Typography::BODY,
@@ -454,7 +454,7 @@ impl Render for Input {
             .key_context("TextInput")
             .w_full()
             .h(px(if self.role == InputRole::PreviewFind { PREVIEW_FIND_HEIGHT
-            } else if self.role == InputRole::PdfControl { 28.
+            } else if self.role == InputRole::PdfControl { if self.chrome { 26. } else { 17. }
             } else if self.role == InputRole::QuickQuery {
                 crate::ui_style::Metrics::new(&t).quick_query_height
             } else if self.role == InputRole::ChromeField {
@@ -469,23 +469,29 @@ impl Render for Input {
             } else if self.role == InputRole::SettingsControl {
                 crate::ui_style::Typography::CONTROL_HEIGHT
             } else { crate::ui_style::Metrics::new(&t).input_height }))
-            .px(px(if self.role == InputRole::PdfControl { 4. } else if self.role == InputRole::QuickQuery { 0. } else if self.role == InputRole::InlineName { INLINE_NAME_INSET } else if self.role == InputRole::SettingsQuery { 2. } else { 8. }))
+            .px(px(if self.role == InputRole::PdfControl { if self.chrome { 4. } else { 1. } } else if self.role == InputRole::QuickQuery { 0. } else if self.role == InputRole::InlineName { INLINE_NAME_INSET } else if self.role == InputRole::SettingsQuery { 2. } else { 8. }))
             .font(crate::ui_style::font(&t))
             .text_size(px(self.font_size(cx)))
             .flex()
             .items_center()
             .overflow_hidden()
             .rounded(px(if self.role == InputRole::PreviewFind { crate::ui_style::CornerRadii::new(&t).control
-            } else if self.role == InputRole::PdfControl { crate::ui_style::CornerRadii::new(&t).control
+            } else if self.role == InputRole::PdfControl { 13.
             } else if self.chrome && self.role != InputRole::ChromeField {
                 crate::ui_style::Metrics::new(&t).address_radius
             } else {
                 0.
             }))
             .when(!matches!(self.role, InputRole::QuickQuery | InputRole::ChromeField | InputRole::SettingsQuery)
-                && (self.role != InputRole::PreviewFind || self.chrome), |d| d.bg(crate::ui_style::surface(&t, t.panel)))
+                && (!matches!(self.role, InputRole::PreviewFind | InputRole::PdfControl) || self.chrome), |d| d.bg(crate::ui_style::surface(&t, t.panel)))
             .when(self.chrome && self.role != InputRole::ChromeField, |d| d.border_1()
-                .border_color(rgb(if self.role == InputRole::PreviewFind && self.focus.is_focused(w) { t.accent } else { t.border })))
+                .border_color(if matches!(self.role, InputRole::PreviewFind | InputRole::PdfControl) && self.focus.is_focused(w) {
+                    rgb(t.accent).into()
+                } else if self.role == InputRole::PdfControl {
+                    rgba((t.border << 8) | 0xa8)
+                } else {
+                    rgb(t.border).into()
+                }))
             .text_color(rgb(t.text))
             .cursor_text()
             .when(self.edit_menu.is_some(), |body| body

@@ -13,7 +13,7 @@ pub const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_BLOCKED_KEYS: usize = 128;
 /// Caption belongs below the paper, outside its raster rectangle.
 pub const THUMBNAIL_CAPTION_HEIGHT: f32 = 24.;
-pub const THUMBNAIL_PAPER_FRACTION: f32 = 0.66;
+pub const THUMBNAIL_PAPER_FRACTION: f32 = 0.76;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode { #[default] Single, Continuous, Spread, Overview }
@@ -31,15 +31,17 @@ pub struct Key {
     /// Physical decoder request, not DIP size or actual returned raster edge.
     pub edge: u32,
     pub kind: Kind,
+    pub band: Option<pdf::Band>,
 }
 impl Key {
     pub fn valid(self) -> bool {
         matches!(self.rotation, 0 | 90 | 180 | 270) && self.edge > 0
             && self.edge <= if self.kind == Kind::Thumbnail { 500 } else { pdf::MAX_RENDER_EDGE }
+            && self.band.is_none_or(|band| self.kind == Kind::Full && band.valid())
     }
     pub fn covers(self, desired: Self) -> bool {
         self.valid() && desired.valid() && self.page == desired.page && self.rotation == desired.rotation
-            && self.kind == desired.kind && self.edge >= desired.edge
+            && self.kind == desired.kind && self.band == desired.band && self.edge >= desired.edge
     }
 }
 
@@ -166,11 +168,16 @@ impl Reader {
             let mut row_width = self.gap * (row_end - row - 1) as f32;
             let mut row_height = 0.;
             for page in row..row_end {
-                let painting = Painting::new(self.page_size(page)?, paper_viewport, signature.zoom, signature.rotation)?;
+                let native = self.page_size(page)?;
+                let painting = Painting::new(native, paper_viewport, signature.zoom, signature.rotation)?;
+                let size = if thumbnail && painting.page_size.height > paper_viewport.width * 1.6 {
+                    let height = paper_viewport.width * 1.6;
+                    Size::new(painting.page_size.width * height / painting.page_size.height, height)
+                } else { painting.page_size };
                 let top = if signature.mode == Mode::Single { f64::from(painting.offset.y) } else { height };
-                slots.push(Slot { page, top, row_bottom: top, size: painting.page_size });
-                row_width += painting.page_size.width;
-                row_height = f32::max(row_height, painting.page_size.height);
+                slots.push(Slot { page, top, row_bottom: top, size });
+                row_width += size.width;
+                row_height = f32::max(row_height, size.height);
             }
             if signature.mode == Mode::Overview { row_height = 148.; }
             let bottom = slots[first_slot].top + f64::from(row_height);
@@ -236,7 +243,7 @@ impl Reader {
             };
             pages.push(PageBox { page: slot.page, top: slot.top as f32, left: x,
                 size: slot.size, key: Key { page: slot.page, rotation: geometry.signature.rotation.degrees(),
-                    edge: thumbnail_edge.unwrap_or(painting.render_edge), kind: if thumbnail_edge.is_some() { Kind::Thumbnail } else { Kind::Full } },
+                    edge: thumbnail_edge.unwrap_or(painting.render_edge), kind: if thumbnail_edge.is_some() { Kind::Thumbnail } else { Kind::Full }, band: None },
                 painting, estimated_size: self.native[slot.page as usize].is_none() });
         }
         let last = geometry.slots[stop - 1];
@@ -434,7 +441,7 @@ mod tests {
         assert!(layout.pages.len() <= MAX_OVERVIEW_PAGES);
         assert!(layout.pages.iter().all(|slot| slot.key.kind == Kind::Thumbnail && slot.key.edge <= 160));
     }
-    fn key(page: u32, edge: u32) -> Key { Key { page, edge, rotation: 0, kind: Kind::Full } }
+    fn key(page: u32, edge: u32) -> Key { Key { page, edge, rotation: 0, kind: Kind::Full, band: None } }
     fn begin<T>(cache: &mut Cache<T>, key: Key, bytes: usize) -> Ticket { match cache.begin(key, bytes) { Begin::Start(ticket) => ticket, other => panic!("{other:?}") } }
     #[test]
     fn mixed_pages_spacers_jump_rotation_and_dpi_are_consistent() {

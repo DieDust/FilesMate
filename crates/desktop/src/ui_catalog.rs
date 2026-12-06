@@ -62,6 +62,8 @@ pub enum Glyph {
     Calendar,
     Tag,
     Hidden,
+    OpenPane,
+    ClosePane,
 }
 impl Glyph {
     pub fn text(self) -> &'static str {
@@ -126,6 +128,8 @@ impl Glyph {
             Self::PreviousFile => "\u{e76b}",
             Self::NextFile => "\u{e76c}",
             Self::PreviewClose => Self::Close.text(),
+            Self::OpenPane => "\u{e8a0}",
+            Self::ClosePane => "\u{e89f}",
         }
     }
 }

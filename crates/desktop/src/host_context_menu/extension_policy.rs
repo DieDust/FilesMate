@@ -89,10 +89,13 @@ fn canonical_guid(verb: &str) -> Option<u128> {
 }
 
 #[derive(Default)]
-struct CanonicalCommands(BTreeSet<(u128, bool, bool, String)>);
+struct CanonicalCommands<'a> {
+    guids: BTreeSet<(u128, bool, bool, String)>,
+    illustrated_leaves: Vec<(&'a fm_platform_windows::shell_menu::Item, String)>,
+}
 
-impl CanonicalCommands {
-    fn include(&mut self, entry: &fm_platform_windows::shell_menu::Item) -> bool {
+impl<'a> CanonicalCommands<'a> {
+    fn include(&mut self, entry: &'a fm_platform_windows::shell_menu::Item) -> bool {
         let invokable = if entry.submenu {
             entry.enabled && !entry.owner_drawn
         } else {
@@ -101,11 +104,28 @@ impl CanonicalCommands {
         if !invokable {
             return true;
         }
-        // Classic and packaged enumeration can report the same Explorer command.
-        // Retain the first live row and never infer identity from its caption.
-        entry.canonical_verb.as_deref().and_then(canonical_guid).is_none_or(|command| {
-            self.0.insert((command, entry.submenu, entry.checked, entry.label.replace('&', "")))
-        })
+        let caption = entry.label.replace('&', "").split_whitespace().collect::<Vec<_>>().join(" ");
+        let verb = entry.canonical_verb.as_deref().map(str::trim).filter(|verb| !verb.is_empty());
+        if let Some(command) = verb.and_then(canonical_guid) {
+            return self.guids.insert((command, entry.submenu, entry.checked, caption));
+        }
+        // Classic registrations sometimes omit a verb or give each alias a
+        // fresh command ID. Match the complete visible leaf and any disclosed
+        // verb. Dynamic submenus and unrelated same-caption commands survive.
+        if !entry.submenu && let Some(icon) = &entry.icon {
+            if self.illustrated_leaves.iter().any(|(prior, label)| {
+                *label == caption && prior.checked == entry.checked
+                    && prior.icon.as_ref() == Some(icon)
+                    && match (prior.canonical_verb.as_deref().map(str::trim).filter(|s| !s.is_empty()), verb) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    }
+            }) {
+                return false;
+            }
+            self.illustrated_leaves.push((entry, caption));
+        }
+        true
     }
 }
 
@@ -154,7 +174,7 @@ pub(super) fn projected_rows<'a>(
         rows.push(Item::command(
             id,
             fm_settings::localization::tr("显示完整 Windows 菜单"),
-        ).enabled(available));
+        ));
     }
     rows
 }
@@ -184,17 +204,35 @@ mod canonical_command_tests {
     #[test]
     fn same_caption_keeps_different_or_undisclosed_commands() {
         let mut seen = CanonicalCommands::default();
-        for (index, verb) in [
+        let commands: Vec<_> = [
             Some("{1FA0E654-C9F2-4A1F-9800-B9A75D744B01}"),
             Some("packaged:b4e9a1201b3c4f62a8d07b3fa5a2c9e1"),
             Some("edit"),
             Some("edit"),
             None,
             None,
-        ].into_iter().enumerate() {
-            assert!(seen.include(&command(index as u32, verb)));
+        ].into_iter().enumerate().map(|(index, verb)| command(index as u32, verb)).collect();
+        for item in &commands {
+            assert!(seen.include(item));
         }
         assert_eq!(canonical_guid("packaged:{aabbccdd--0033-4455-6677-8899aabbccdd}"), None);
+    }
+
+    #[test]
+    fn matching_caption_and_icon_hide_an_alias_without_merging_other_verbs() {
+        use fm_platform_windows::shell_menu::MenuIcon;
+        let mut first = command(1, Some("vendor.edit"));
+        first.icon = Some(MenuIcon { width: 1, height: 1, bgra: vec![0, 0, 0, 255] });
+        let mut alias = first.clone();
+        alias.id = 2;
+        alias.canonical_verb = None;
+        let mut different = first.clone();
+        different.id = 3;
+        different.canonical_verb = Some("vendor.inspect".into());
+        let mut seen = CanonicalCommands::default();
+        assert!(seen.include(&first));
+        assert!(!seen.include(&alias));
+        assert!(seen.include(&different));
     }
 }
 

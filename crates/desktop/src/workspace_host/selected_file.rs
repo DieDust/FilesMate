@@ -247,9 +247,36 @@ pub(crate) fn begin(s: &Browser, ticket: Ticket, cancel: Cancel, lane: model::Da
     let _ = s.selected_file.borrow_mut().begin(ticket, cancel, lane);
 }
 pub(crate) fn is_active(s: &Browser) -> bool { super::shared_inspector::active(s) }
+pub(crate) fn document_mode(s: &Browser, cx: &App) -> model::markdown::Mode {
+    if let Some((_, file)) = s.tabs[s.active].primary.as_ref() {
+        if preview_window::is_epub(&file.path) || crate::office_native::eligible(&file.path) {
+            return model::markdown::Mode::Rendered;
+        }
+        if preview_window::json_reader::is_json(&file.path) {
+            return preview_window::json_reader::preferred_mode(cx);
+        }
+        if let Some(mode) = preview_window::markdown_view::preferred_mode(&file.path, cx) {
+            return mode;
+        }
+    }
+    s.selected_file.borrow().document_mode()
+}
+
 /// Bind the approved host control to this route; the floating card uses the same state.
 pub(crate) fn set_document_mode(s: &Browser, mode: model::markdown::Mode, cx: &mut Context<Browser>) {
-    if !s.selected_file.borrow().current().is_some_and(|value| matches!(value.preview, model::Field::Ready(model::Preview::Markdown(_)))) { return; }
+    let Some(current) = s.selected_file.borrow().current() else { return; };
+    if !matches!(current.preview, model::Field::Ready(model::Preview::Markdown(_))) { return; }
+    if preview_window::json_reader::is_json(&current.selection.file.path) {
+        if s.selected_file.borrow().markdown_navigation.json.available() {
+            preview_window::json_reader::save_mode(mode, cx);
+            cx.notify();
+        }
+        return;
+    }
+    if preview_window::markdown_view::save_mode(&current.selection.file.path, mode, cx) {
+        cx.notify();
+        return;
+    }
     s.selected_file.borrow_mut().set_document_mode(mode);
     let handle = *s.quick_preview.borrow();
     if let Some(handle) = handle { let _ = handle.update(cx, |card, _, cx| card.set_document_mode(mode, cx)); }

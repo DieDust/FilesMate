@@ -269,15 +269,16 @@ impl MediaView {
                 .text_color(rgb(t.muted)).text_size(px(small_font)).child(self.waveform_message.clone()),185,1,
                 fm_platform_windows::accessibility::Role::Label,self.waveform_message.clone(),None,None,&frame).into_any_element()
         };
-        let player = body_style::panel(div(), &t, t.raised).w_full().flex_1().min_w_0().min_h_0()
-            .flex().flex_col().p(px(t.gap)).gap(px(t.gap * 0.75))
-            .child(graph).child(transport);
+        let player = body_style::paper(div(), &t, t.raised).w_full().flex_1().min_w_0().min_h_0()
+            .flex().flex_col().p(px(t.gap * 1.25)).gap(px(t.gap))
+            .child(div().w_full().flex_1().min_h_0().rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55))).px(px(t.gap * 0.75)).py(px(t.gap * 0.5))
+                .flex().flex_col().child(graph))
+            .child(transport);
         body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
             .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
             .child(div().w_full().min_w_0().min_h_0().flex_1().flex().flex_col().p(px(inset)).child(player))
-            .child(div().w_full().min_w_0().h(px(common.footer_height)).flex_shrink_0().flex().items_center()
-                .px(px(inset)).border_t_1().border_color(crate::preview_window::common_header::divider_color(&t))
-                .bg(rgb(t.raised)).gap(px(t.gap*0.5))
+            .child(crate::preview_window::common_header::footer_bar(&t)
                 .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(if failed{t.danger}else{t.muted}))
                     .child(crate::ui_elided_label::label(footer.clone(),small_font,crate::ui_elided_label::Elide::Middle)),183,1,
                     fm_platform_windows::accessibility::Role::Label,footer,None,None,&frame))

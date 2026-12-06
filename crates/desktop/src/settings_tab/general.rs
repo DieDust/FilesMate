@@ -88,14 +88,13 @@ impl Browser {
             .map(|title| self.settings_text_width(title, d.field, FontWeight::SEMIBOLD, window, cx))
             .fold(0., f32::max);
         let title_column = (inner >= title_width + d.column_gap + startup_width).then_some(title_width);
-        let group = ui_style::ChoiceGroup::new("settings-startup-target", selected.map(|i| 53400 + i), &t);
-        let mut choices = div().w_full().min_w_0().flex().flex_wrap().items_center()
-            .gap(px(d.card_gap / 2.));
+        let group = ui_style::ChoiceGroup::new("settings-startup-target", selected.map(|i| 53400 + i), &t).segmented_track();
+        let mut choices = div().flex().flex_wrap().items_center().p(px(3.)).gap(px(2.));
         for (index, label) in startup_labels.into_iter().enumerate() {
             let active = selected == Some(index as u64);
             let enabled = !(index == 2 && picking);
             let state = page.clone();
-            choices = choices.child(group.item(53400 + index as u64, self.settings_available_radio_choice(
+            choices = choices.child(group.item(53400 + index as u64, self.settings_segment_radio_choice(
                 53400 + index as u64, label, active, enabled,
                 move |host, cx| {
                     state.update(cx, |ui, _| { ui.dismiss_picker(false); if index != 2 { ui.startup_picker = None; } });
@@ -106,12 +105,58 @@ impl Browser {
                     }
                 }, cx)));
         }
-        let actions = self.settings_keyboard_choices(vec![53400, 53401, 53402], group.finish(choices), cx);
-        let mut opening_controls = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap / 2.))
+        let actions = self.settings_keyboard_choices(
+            vec![53400, 53401, 53402],
+            div().flex().items_center().child(group.finish(choices)),
+            cx,
+        );
+        let mut opening_controls = div().w_full().min_w_0().flex().flex_col().gap(px(d.card_gap * 0.65))
             .child(actions);
         if let Some(StartupTarget::Directory(path)) = &prefs.workspace.startup {
             let detail = fm_settings::localization::format("启动文件夹：{}", &[("0", format!("{}", path.display()))]);
-            opening_controls = opening_controls.child(self.settings_note(&detail, cx).truncate());
+            let hint = detail.clone();
+            let hint_theme = t.clone();
+            opening_controls = opening_controls.child(
+                div()
+                    .id("settings-startup-directory-note")
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(ui_style::CornerRadii::new(&t).control))
+                    .border_1()
+                    .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                    .bg(ui_style::surface(&t, t.canvas))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_color(rgb(t.muted))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into()
+                    })
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .flex_none()
+                            .rounded(px(ui_style::CornerRadii::new(&t).row))
+                            .bg(rgba((t.accent << 8) | 0x16))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui_style::glyph(Glyph::Folder, 12., t.accent)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family("Consolas")
+                            .child(crate::ui_elided_label::label(
+                                detail,
+                                d.description,
+                                crate::ui_elided_label::Elide::Middle,
+                            )),
+                    ),
+            );
         }
         let startup_opening = self.startup_row(opening_title, title_column, opening_controls, cx)
             .id(STARTUP_OPENING_REVEAL);

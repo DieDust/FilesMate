@@ -87,6 +87,16 @@ pub fn borrow_directory_scope(directory: IndexDirectoryScope) -> Result<IndexDir
     backend::borrow_directory_scope(directory)
 }
 
+pub fn release_native_readers_on(volumes: &[PathBuf]) -> Result<(), String> {
+    #[cfg(feature = "experimental-native-filename-index")]
+    return backend::release_native_readers_on(volumes);
+    #[cfg(not(feature = "experimental-native-filename-index"))]
+    {
+        let _ = volumes;
+        Ok(())
+    }
+}
+
 #[cfg(feature = "experimental-native-filename-index")]
 pub fn configure_native_snapshot(storage: &std::path::Path, quick_limit: u32) -> Result<(), String> {
     publish_native_snapshots(&[storage.to_owned()], quick_limit)?;

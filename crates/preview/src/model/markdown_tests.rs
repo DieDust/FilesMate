@@ -36,18 +36,30 @@ fn six_headings_duplicate_unicode_anchors_and_references() {
 }
 #[test]
 fn syntect_formats_real_rust_python_javascript_json_and_falls_back() {
-    let source = "```rust\nfn main() { let answer = 42; println!(\"hello\"); }\n```\n```python\ndef greet(name):\n    return \"hi\" + name\n```\n```javascript\nconst answer = 42;\n```\n```json\n{\"enabled\": true, \"count\": 7}\n```\n```unknown-grammar\nraw text\n```\n";
-    let document = parse(source, false, || false).unwrap(); let mut languages = 0;
-    for block in &document.blocks {
-        if let BlockKind::Code { language, text, tokens } = &block.kind {
-            if &**language == "unknown-grammar" { assert!(tokens.is_empty()); assert!(text.contains("raw text")); }
-            else { assert!(!tokens.is_empty(), "missing highlights for {language}");
-                assert!(tokens.iter().map(|token| token.light).collect::<std::collections::BTreeSet<_>>().len() > 1); languages += 1;
-                for token in tokens { assert!(text.get(token.range.clone()).is_some()); }
-            }
+    // Each sample receives its own document budget, including on cold debug runs.
+    for (language, code) in [
+        ("rust", "fn main() { let answer = 42; println!(\"hello\"); }"),
+        ("python", "def greet(name):\n    return \"hi\" + name"),
+        ("javascript", "const answer = 42;"),
+        ("json", "{\"enabled\": true, \"count\": 7}"),
+        ("unknown-grammar", "raw text"),
+    ] {
+        let source = format!("```{language}\n{code}\n```\n");
+        let document = parse(&source, false, || false).unwrap();
+        let BlockKind::Code { language: actual_language, text, tokens } = &document.blocks[0].kind else {
+            panic!("expected code block for {language}");
+        };
+        assert_eq!(&**actual_language, language);
+        assert_eq!(text.trim_end(), code);
+        assert_eq!(&*document.source, source);
+        if language == "unknown-grammar" {
+            assert!(tokens.is_empty());
+        } else {
+            assert!(!tokens.is_empty(), "missing highlights for {language}");
+            assert!(tokens.iter().map(|token| token.light).collect::<std::collections::BTreeSet<_>>().len() > 1);
+            assert!(tokens.iter().all(|token| text.get(token.range.clone()).is_some()));
         }
     }
-    assert_eq!(languages, 4); assert_eq!(&*document.source, source);
 }
 #[test]
 fn html_and_unsafe_references_remain_inert() {

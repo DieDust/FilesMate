@@ -96,6 +96,41 @@ fn results(snapshot: &Snapshot, query: &str) -> Vec<PathBuf> {
 }
 
 #[test]
+fn eject_pause_releases_the_native_index_watch_and_repairs_the_gap_on_resume() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let source = fixture.root("eject-source");
+    let peer = fixture.root("unrelated");
+    fs::write(source.root.join("old-name.txt"), b"data").unwrap();
+    let exclusive = |path: &Path| {
+        fs::OpenOptions::new().access_mode(1).share_mode(0)
+            .custom_flags(0x0200_0000).open(path)
+    };
+    let index = LiveIndex::start(vec![source.clone(), peer.clone()]).unwrap();
+    wait_for(|| ready(&index) && index.status().iter().all(|status| status.watching));
+    assert_eq!(exclusive(&source.root).unwrap_err().raw_os_error(), Some(32));
+
+    // Ordinary file commands must not invalidate a live index watch.
+    let pause = fm_contracts::file_reads().pause(std::slice::from_ref(&source.root), &fm_contracts::Cancel::default()).unwrap();
+    assert_eq!(exclusive(&source.root).unwrap_err().raw_os_error(), Some(32));
+    drop(pause);
+
+    let pause = fm_contracts::volume_reads().pause(std::slice::from_ref(&source.root), &fm_contracts::Cancel::default()).unwrap();
+    drop(exclusive(&source.root).expect("safe-eject admission must wait for the native handle to close"));
+    fs::rename(source.root.join("old-name.txt"), source.root.join("after-pause.txt")).unwrap();
+    thread::sleep(WATCH_INTERVAL * 3);
+    assert!(!index.status().iter().find(|status| status.root == source.root).unwrap().watching);
+    assert_eq!(exclusive(&peer.root).unwrap_err().raw_os_error(), Some(32));
+    drop(pause);
+
+    wait_for(|| index.status().iter().find(|status| status.root == source.root).unwrap().watching);
+    wait_for(|| Snapshot::open(&source.storage).is_ok_and(|snapshot| {
+        results(&snapshot, "after-pause") == [source.root.join("after-pause.txt")]
+            && results(&snapshot, "old-name").is_empty()
+    }));
+}
+
+#[test]
 fn filename_watch_ignores_content_and_times_and_reports_names_and_attributes() {
     use std::io::Write;
 

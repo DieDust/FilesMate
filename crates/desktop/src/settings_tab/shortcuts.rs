@@ -229,30 +229,33 @@ impl Browser {
             SettingsActionState::Checked(false),
             writable,
             div()
-                .min_w(px(design.control_height * 2.1))
+                .min_w(px(design.control_height * 2.2))
                 .max_w_full()
-                .min_h(px(design.control_height))
-                .px(px(design.card_gap))
+                .min_h(px(design.control_height - 2.))
+                .px(px(11.))
                 .py(px(3.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(design.field))
+                .when(!capturing, |d| d.font_family("Consolas").font_weight(FontWeight::MEDIUM))
+                .when(capturing, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .text_size(px((design.field - 0.5).max(12.)))
                 .rounded(px(ui_style::CornerRadii::new(&theme).control))
                 .border_1()
                 .border_color(rgb(if capturing {
                     theme.accent
                 } else {
-                    theme.border
+                    ui_style::blend(theme.border, theme.panel, 0.72)
                 }))
                 .bg(ui_style::surface(
                     &theme,
                     if capturing {
-                        theme.selected
+                        ui_style::blend(theme.accent, theme.panel, 0.14)
                     } else {
                         theme.raised
                     },
                 ))
+                .when(writable && !capturing, |d| d.shadow(vec![ui_style::elevation::control(&theme)]))
                 .text_color(rgb(if !writable {
                     theme.disabled
                 } else if capturing {

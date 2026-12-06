@@ -205,6 +205,10 @@ impl Browser {
         } else {
             inner
         };
+        let theme = self.theme.read(cx).clone();
+        let stat_border = rgb(ui_style::blend(theme.border, theme.panel, 0.56));
+        let stat_bg = ui_style::surface(&theme, theme.canvas);
+        let stat_radius = ui_style::CornerRadii::new(&theme).control;
         let stats = div()
             .w_full()
             .min_w_0()
@@ -219,11 +223,17 @@ impl Browser {
                             .w(px(if index == 2 { inner } else { stat_width }))
                             .max_w_full()
                             .min_w_0()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(stat_radius))
+                            .border_1()
+                            .border_color(stat_border)
+                            .bg(stat_bg)
                             .flex_none().flex()
                             .flex_col()
-                            .gap(px(d.card_gap / 3.))
+                            .gap(px(4.))
                             .child(self.settings_note(label, cx))
-                            .child(self.settings_subtitle(&value, cx))
+                            .child(self.settings_subtitle(&value, cx).when(index < 2, |el| el.font_family("Consolas")))
                     }),
             );
         let stats = semantic::element(

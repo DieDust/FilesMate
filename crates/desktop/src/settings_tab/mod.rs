@@ -240,7 +240,7 @@ impl Browser {
             .child(self.settings_note(tr("名称始终保留。超出窗口的列可横向滚动。"), cx))
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(tr("自动名称列宽"), "", inner, design.toggle_width, auto, cx));
-        let visibility_group = self.settings_card("settings-column-visibility", tr("显示列"), width, visibility_body, cx);
+        let visibility_group = self.settings_card_with_icon("settings-column-visibility", tr("显示列"), Some(crate::ui_catalog::Glyph::View), width, visibility_body, cx);
         let visibility_group = if let Some(ui) = reveal_ui {
             self.settings_reveal_on_expand(52369, Category::ViewPreview.index(), ui, visibility_group, cx)
                 .into_any_element()
@@ -265,7 +265,7 @@ impl Browser {
                 }, cx)));
         content
             .child(visibility_group)
-            .child(self.settings_card("settings-column-order", tr("详情与搜索结果列"), width, column_order, cx))
+            .child(self.settings_card_with_icon("settings-column-order", tr("详情与搜索结果列"), Some(crate::ui_catalog::Glyph::Sort), width, column_order, cx))
             .into_any_element()
     }
 }

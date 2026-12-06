@@ -94,15 +94,16 @@ impl Navigation {
             .min_w_0()
             .flex_none()
             .gap(px(theme.gap * 0.5))
-            .px(px(theme.gap * 0.5))
-            .h(px(31.))
+            .px(px((theme.gap * 1.25).max(10.)))
+            .h(px(34.))
+            .bg(ui_style::surface(theme, super::common_header::chrome_color(theme)))
             .border_b_1()
-            .border_color(rgb(theme.border));
+            .border_color(super::common_header::divider_color(theme));
         bar = if slides {
             bar.child(control(
                 TOGGLE,
                 tr("preview.office.slides"),
-                Some(Glyph::View),
+                Some(if self.hidden { Glyph::OpenPane } else { Glyph::ClosePane }),
                 true,
                 !self.hidden,
                 theme,
@@ -111,7 +112,8 @@ impl Navigation {
                 route,
             ))
         } else {
-            bar.child(div().child(tr("preview.office.sheets")))
+            bar.child(div().font_weight(FontWeight::MEDIUM).text_size(px(theme.details_font_size))
+                .text_color(rgb(theme.muted)).child(tr("preview.office.sheets")))
         };
         bar.child(
             div()
@@ -214,8 +216,8 @@ impl Navigation {
                 .flex()
                 .min_h_0()
                 .border_r_1()
-                .border_color(rgb(theme.border))
-                .bg(rgb(theme.raised))
+                .border_color(super::body_style::navigation_border(theme))
+                .bg(rgb(super::body_style::navigation_color(theme)))
                 .child(list)
                 .child(worksheet::rail(
                     true,

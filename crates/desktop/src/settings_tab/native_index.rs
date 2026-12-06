@@ -74,6 +74,19 @@ fn total_usage(view: &runtime::View, bytes_for: impl Fn(&runtime::Source) -> Opt
     }
 }
 
+fn format_count_commas(value: u64) -> String {
+    let raw = value.to_string();
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
 fn source_usage(source: &runtime::Source, scanning: bool) -> String {
     let allocated = source.storage_allocated_bytes;
     let logical = source.storage_bytes;
@@ -159,7 +172,117 @@ impl Browser {
         let usage = semantic::element(usage_row, STORAGE_USAGE, 1, Role::Label, usage, None, None, frame);
         let location = self.settings_management_header(width, address.child(usage),
             vec![(open_width, open_location), (change_width, choose_location)], cx);
+        let kpi_theme = self.theme.read(cx).clone();
+        let kpi_radii = ui_style::CornerRadii::new(&kpi_theme);
+        let total_entries: u64 = view.sources.iter().filter_map(|s| s.indexed_entries).sum();
+        let ready_count = view.sources.iter().filter(|s| s.ready).count();
+        let watching_count = view.sources.iter().filter(|s| s.ready && s.watching).count();
+        let entries_value = if !view.started {
+            "—".to_owned()
+        } else if total_entries > 0 {
+            format_count_commas(total_entries)
+        } else if view.sources.iter().any(|s| matches!(s.phase, LivePhase::Enumerating | LivePhase::Finalizing)) {
+            tr("扫描中…").to_owned()
+        } else {
+            "0".to_owned()
+        };
+        let entries_sub = if watching_count > 0 {
+            tr("已就绪 · 实时可检索")
+        } else if ready_count > 0 {
+            tr("已就绪 · 定期校对")
+        } else {
+            tr("等待建立索引")
+        };
+        let scope_total = view.drives.len().max(view.roots.len());
+        let scope_value = format!("{} / {}", view.roots.len(), scope_total);
+        let scope_sub = if watching_count > 0 {
+            tr("磁盘变更实时同步")
+        } else if !view.roots.is_empty() {
+            tr("已选监控范围")
+        } else {
+            tr("尚未选择目录")
+        };
+        let kpi_tile = |icon: crate::ui_catalog::Glyph, title: &str, val: String, sub: &str, tint: u32| {
+            div()
+                .flex_1()
+                .min_w(px(140.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(kpi_radii.control))
+                .border_1()
+                .border_color(rgb(ui_style::blend(kpi_theme.border, kpi_theme.panel, 0.56)))
+                .bg(ui_style::surface(&kpi_theme, kpi_theme.canvas))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .size(px(22.))
+                                .flex_none()
+                                .rounded(px(kpi_radii.row))
+                                .bg(rgba((tint << 8) | 0x18))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ui_style::glyph(icon, 12., tint)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px((kpi_theme.details_font_size - 0.5).max(11.5)))
+                                .text_color(rgb(kpi_theme.muted))
+                                .child(title.to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.15))
+                        .text_color(rgb(kpi_theme.text))
+                        .child(val),
+                )
+                .child(
+                    div()
+                        .text_size(px((kpi_theme.details_font_size - 1.).max(11.)))
+                        .text_color(rgb(kpi_theme.muted))
+                        .child(sub.to_owned()),
+                )
+        };
+        let kpi_strip = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(kpi_tile(
+                crate::ui_catalog::Glyph::Search,
+                tr("已索引条目"),
+                entries_value,
+                entries_sub,
+                kpi_theme.accent,
+            ))
+            .child(kpi_tile(
+                crate::ui_catalog::Glyph::Folder,
+                tr("索引磁盘占用"),
+                allocated.clone(),
+                tr("含主库与变更日志"),
+                0x2b8a78,
+            ))
+            .child(kpi_tile(
+                crate::ui_catalog::Glyph::Refresh,
+                tr("监控范围"),
+                scope_value,
+                scope_sub,
+                0x7c5fd4,
+            ));
         div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
+            .child(kpi_strip)
             .child(location)
             .child(self.settings_divider(cx))
             .child(scope)
@@ -209,7 +332,6 @@ impl Browser {
         let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
         let action_width = button_width(action)
             + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
-        let layout = d.content_row(width, action_width);
         let label = if source.memory_ready {
             tr("可搜索 · 正在保存索引")
         } else if let Some(progress) = journal {
@@ -279,13 +401,26 @@ impl Browser {
             accessible_label.push_str(" · ");
             accessible_label.push_str(error);
         }
-        let theme = self.theme.read(cx);
-        let progress = semantic::element(div().w(px(layout.label)).max_w_full().min_w_0().flex_none().flex().flex_col()
-            .gap(px(d.card_gap / 4.))
+        let theme = self.theme.read(cx).clone();
+        let dot_color = if source.phase == LivePhase::Retrying {
+            theme.danger
+        } else if scanning {
+            0xc88a1e
+        } else if source.ready {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        let card_inner = (width - 26.).max(0.);
+        let card_layout = d.content_row(card_inner, action_width);
+        let progress = semantic::element(div().w(px(card_layout.label)).max_w_full().min_w_0().flex_none().flex().flex_col()
+            .gap(px(4.))
             .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), true, cx))
-            .child(self.settings_note(&status, cx).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.text)))
-            .child(self.settings_note(&detail, cx))
-            .children(error_detail.map(|error| self.settings_note(error, cx))), CONTROL + 128 + index as u64,
+            .child(div().flex().items_center().gap(px(6.))
+                .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot_color)))
+                .child(self.settings_note(&status, cx).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.text))))
+            .child(self.settings_note(&detail, cx).font_family("Consolas"))
+            .children(error_detail.map(|error| self.settings_note(error, cx).text_color(rgb(theme.danger)))), CONTROL + 128 + index as u64,
             1, fm_platform_windows::accessibility::Role::Label, accessible_label, None, None, frame);
         let root = source.root.clone();
         let rebuild = self.settings_management_button(CONTROL + 32 + index as u64, action, Action::Secondary,
@@ -299,18 +434,20 @@ impl Browser {
             self.settings_management_button(CONTROL + 64 + index as u64, remove_label, Action::Secondary, writable,
                 move |host, cx| host.update_native_scope(root.clone(), false, cx), cx)
         });
-        div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
-            .when(index > 0, |row| row.child(self.settings_divider(cx)))
-            .child(div().w_full().min_w_0().flex()
-                .gap(px(if layout.stacked { d.card_gap / 2. } else { layout.gap }))
-                .py(px(1.))
-                .when(layout.stacked, |row| row.flex_col())
-                .when(!layout.stacked, |row| row.items_center())
-                .child(progress)
-                .child(div().w(px(layout.action)).min_w_0().max_w_full().flex_none()
-                    .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
-                    .when(!layout.stacked, |actions| actions.justify_end())
-                    .children(remove).child(rebuild)))
+        div().w_full().min_w_0().flex_none()
+            .px(px(12.)).py(px(10.))
+            .rounded(px(ui_style::CornerRadii::new(&theme).control))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
+            .bg(ui_style::surface(&theme, theme.canvas))
+            .flex()
+            .gap(px(if card_layout.stacked { d.card_gap / 2. } else { card_layout.gap }))
+            .when(card_layout.stacked, |row| row.flex_col())
+            .when(!card_layout.stacked, |row| row.items_center())
+            .child(progress)
+            .child(div().w(px(card_layout.action)).min_w_0().max_w_full().flex_none()
+                .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
+                .when(!card_layout.stacked, |actions| actions.justify_end())
+                .children(remove).child(rebuild))
             .into_any_element()
     }
 

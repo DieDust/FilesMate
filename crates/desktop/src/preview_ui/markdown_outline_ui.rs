@@ -46,11 +46,18 @@ impl Controller {
         }
         node
     }
-    fn action(&self, kind: a11y::Kind, scroll: &ScrollHandle, focus: FocusHandle) -> a11y::Run {
+    fn action(&self, kind: a11y::Kind, scroll: &ScrollHandle, focus: FocusHandle, preference: Option<&std::path::Path>) -> a11y::Run {
         let shared = self.state.clone(); let epoch = shared.borrow().epoch(); let scroll = scroll.clone();
-        Rc::new(move |action, data, window, _| {
+        let preference = preference.map(std::path::Path::to_owned);
+        Rc::new(move |action, data, window, cx| {
             let Some(request) = a11y::Request::native(action, data) else { return false };
             let effect = a11y::apply(&mut shared.borrow_mut(), epoch, kind, request, f32::from(scroll.max_offset().height));
+            if let Some(path) = &preference
+                && matches!(effect, a11y::Effect::Changed | a11y::Effect::Unchanged)
+            {
+                let open = shared.borrow().directory_open();
+                super::change_display_preferences(path, cx, |prefs| prefs.outline_open = Some(open));
+            }
             match effect {
                 a11y::Effect::Focus | a11y::Effect::Changed => window.focus(&focus),
                 a11y::Effect::Scroll(top) => {
@@ -120,8 +127,9 @@ impl Measurement {
 
 fn button(id: ElementId, focus: FocusHandle, run: a11y::Run, theme: &ThemeSnapshot, radius: f32) -> Stateful<Div> {
     let mouse_focus = focus.clone(); let key_focus = focus.clone(); let keys = run.clone();
+    let hover_bg = crate::ui_style::role_surface(theme, crate::ui_style::SurfaceRole::ControlHover);
     div().id(id).min_w_0().track_focus(&focus).tab_stop(true).cursor_pointer()
-        .rounded(px(radius)).hover(|style| style.bg(rgb(theme.raised)))
+        .rounded(px(radius)).hover(move |style| style.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| { window.focus(&mouse_focus); cx.stop_propagation(); })
         .on_click(move |_, window, cx| { run(Action::Click, None, window, cx); cx.stop_propagation(); })
         .on_key_down(move |event, window, cx| {
@@ -137,7 +145,8 @@ fn button(id: ElementId, focus: FocusHandle, run: a11y::Run, theme: &ThemeSnapsh
         })
 }
 
-fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, plan: super::layout::Navigation, cx: &App, decorate: &a11y::Decorate) -> Option<Div> {
+fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, plan: super::layout::Navigation,
+    preference: Option<&std::path::Path>, cx: &App, decorate: &a11y::Decorate) -> Option<Div> {
     let state = controller.state.borrow();
     if state.model.entries().is_empty() { return None }
     let surface = body_style::navigation_color(theme);
@@ -146,54 +155,95 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
     let selected = body_style::navigation_selection(theme);
     let active_ink = super::colors::readable(theme.accent, selected, 4.5);
     let label = fm_settings::localization::tr("preview.pdf.outline.title").to_owned();
+    let total_headings = state.model.entries().len();
     let header_focus = controller.focus(usize::MAX - 1, false, cx);
-    let header_run = controller.action(a11y::Kind::Directory, scroll, header_focus.clone());
+    let header_run = controller.action(a11y::Kind::Directory, scroll, header_focus.clone(), preference);
     let corners = crate::ui_style::CornerRadii::new(theme);
+    let open = state.directory_open();
+    let badge_fill = crate::ui_style::blend(theme.text, surface, 0.065);
+    let badge_ink = super::colors::readable(theme.muted, badge_fill, 4.5);
+    let header_hint = if open { "收起文档目录".to_owned() } else { "展开文档目录".to_owned() };
+    let header_hint_theme = theme.clone();
+    // Segoe Fluent: OpenPane (\u{e8a0}) arrow points LEFT (collapse left drawer);
+    // ClosePane (\u{e89f}) arrow points RIGHT (expand left drawer).
+    let pane_glyph = if open { crate::ui_catalog::Glyph::OpenPane } else { crate::ui_catalog::Glyph::ClosePane };
     let header = button("markdown-directory-toggle".into(), header_focus.clone(), header_run.clone(), theme, corners.control)
-        .w_full().h(px((theme.details_font_size * 2.15).max(25.))).flex_shrink_0()
-        .flex().items_center().gap(px(theme.gap * 0.75)).text_color(rgb(theme.muted))
-        .when(!state.directory_open(), |d| d.justify_center())
-        .when(state.directory_open(), |d| d.px(px(theme.gap * 0.75)))
-        .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::View, theme.details_font_size, theme.muted))
-        .when(state.directory_open(), |d| d
-            .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
-            .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::ChevronDown, 10., theme.muted)));
+        .w_full().h(px(30.)).flex_shrink_0()
+        .flex().items_center().gap(px(6.)).text_color(rgb(theme.muted))
+        .when(!open, |d| d.justify_center())
+        .when(open, |d| d.px(px(8.)).justify_between())
+        .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: header_hint.clone(), theme: header_hint_theme.clone() }).into())
+        .when(open, |d| d
+            .child(div().min_w_0().flex_1().flex().items_center().gap(px(6.)).overflow_hidden()
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px((theme.details_font_size - 0.5).max(12.)))
+                    .text_color(rgb(theme.text)).child(label.clone()))
+                .child(div().flex_none().px(px(6.)).py(px(1.)).rounded_full()
+                    .bg(rgb(badge_fill)).font_family("Consolas")
+                    .text_size(px(10.5)).line_height(relative(1.2))
+                    .text_color(rgb(badge_ink))
+                    .child(total_headings.to_string())))
+            .child(div().size(px(22.)).flex_none().flex().items_center().justify_center()
+                .child(crate::ui_style::glyph(pane_glyph, 13., theme.muted))))
+        .when(!open, |d| d
+            .child(crate::ui_style::glyph(pane_glyph, 13.5, theme.muted)));
     let header = decorate(header.into_any_element(), controller.control(a11y::Kind::Directory, label.clone(), None), Some(header_run), Some(header_focus));
-    let mut body = div().min_w_0().w(px(plan.drawn)).h_full().flex_shrink_0().flex().flex_col().gap(px(theme.gap))
-        .p(px(theme.gap * if state.directory_open() { 1. } else { 0.5 }))
-        .border_r_1().border_color(body_style::navigation_border(theme)).bg(rgb(surface)).occlude().child(header);
+    let header_wrap = div().w_full().flex_none()
+        .when(open, |d| d.pb(px(6.)).mb(px(2.)).border_b_1().border_color(body_style::navigation_border(theme)))
+        .child(header);
+    let mut body = div().min_w_0().w(px(plan.drawn)).h_full().flex_shrink_0().flex().flex_col().gap(px(4.))
+        .px(px(if open { 8. } else { 5. })).py(px(8.))
+        .border_r_1().border_color(body_style::navigation_border(theme)).bg(rgb(surface)).occlude()
+        .when(plan.overlay && open, |d| d.shadow(crate::ui_style::elevation::shadows(theme, crate::ui_style::elevation::Elevation::Popover)))
+        .child(header_wrap);
     if !state.directory_open() { return Some(body) }
     let tree_id = controller.ids.get().node(a11y::Kind::Tree).unwrap();
+    let guide_color = rgba((theme.border << 8) | 0x60);
     let mut rows = div().id("markdown-directory-scroll").w_full().min_w_0().min_h_0()
         .flex_1()
-        .overflow_y_scroll().track_scroll(&controller.directory_scroll).flex().flex_col().gap(px(2.));
+        .overflow_y_scroll().track_scroll(&controller.directory_scroll).flex().flex_col().gap(px(2.))
+        .py(px(2.));
     for entry in state.model.visible() {
         let block = entry.block;
         let active = state.active_visible() == Some(block);
         let parent = entry.parent.and_then(|block| controller.ids.get().node(a11y::Kind::Heading(block))).unwrap_or(tree_id);
         let title = if entry.title.is_empty() { fm_settings::localization::tr("preview.pdf.outline.untitled").to_owned() } else { entry.title.clone() };
+        let indent = super::layout::indentation(entry.depth, plan.drawn, theme.details_font_size, theme.gap);
+        let row_font = if entry.depth == 0 { theme.details_font_size } else { (theme.details_font_size - 0.5).max(12.) };
+        let inactive_ink = if entry.depth == 0 {
+            theme.text
+        } else {
+            super::colors::readable(crate::ui_style::blend(theme.text, theme.muted, 0.35), surface, 4.5)
+        };
         let mut row = div().relative().min_w_0().w_full().flex_shrink_0().flex().items_center()
-            .gap(px(theme.gap * 0.25)).rounded(px(corners.control))
-            .pl(px(super::layout::indentation(entry.depth, plan.drawn, theme.details_font_size, theme.gap) + theme.gap * 0.4))
+            .gap(px(2.)).rounded(px(corners.control))
+            .pl(px(indent + 6.)).pr(px(4.))
+            .when(entry.depth > 0 && !active, |d| d.child(
+                div().absolute().left(px((indent - 2.).max(6.))).top(px(4.)).bottom(px(4.))
+                    .w(px(1.)).bg(guide_color)
+            ))
             .when(active, |d| d.bg(rgb(selected)).child(div().absolute().left(px(2.)).top(px(5.)).bottom(px(5.))
-                .w(px(2.)).rounded(px(1.)).bg(rgb(theme.accent))));
+                .w(px(2.5)).rounded_full().bg(rgb(theme.accent))));
         if state.model.has_children(block) {
-            let kind = a11y::Kind::Fold(block); let focus = controller.focus(block, true, cx); let run = controller.action(kind, scroll, focus.clone());
-            let visual = button(("markdown-directory-fold", block).into(), focus.clone(), run.clone(), theme, corners.control)
-                .size(px(theme.details_font_size * 1.5)).flex_shrink_0().flex().items_center().justify_center()
-                .font_family("Segoe Fluent Icons").text_color(rgb(theme.muted)).child(if state.model.is_collapsed(block) { "\u{e974}" } else { "\u{e972}" });
+            let kind = a11y::Kind::Fold(block); let focus = controller.focus(block, true, cx); let run = controller.action(kind, scroll, focus.clone(), None);
+            let visual = button(("markdown-directory-fold", block).into(), focus.clone(), run.clone(), theme, corners.row)
+                .size(px(18.)).flex_shrink_0().flex().items_center().justify_center()
+                .font_family("Segoe Fluent Icons").text_size(px(10.5))
+                .text_color(rgb(if active { active_ink } else { theme.muted }))
+                .child(if state.model.is_collapsed(block) { "\u{e974}" } else { "\u{e972}" });
             row = row.child(decorate(visual.into_any_element(), controller.row_control(kind, title.clone(), parent, tree_id), Some(run), Some(focus)));
-        } else { row = row.child(div().w(px(theme.details_font_size * 1.5)).flex_shrink_0()); }
-        let kind = a11y::Kind::Heading(block); let focus = controller.focus(block, false, cx); let run = controller.action(kind, scroll, focus.clone());
+        } else { row = row.child(div().w(px(14.)).flex_shrink_0()); }
+        let kind = a11y::Kind::Heading(block); let focus = controller.focus(block, false, cx); let run = controller.action(kind, scroll, focus.clone(), None);
         let title_hint = title.clone(); let hint_theme = theme.clone();
-        let visual = button(("markdown-directory-title", block).into(), focus.clone(), run.clone(), theme, corners.control)
-            .flex_1().min_w_0().min_h(px((theme.details_font_size * 1.95).max(23.)))
-            .flex().items_center().px(px(theme.gap * 0.4)).overflow_hidden()
-            .text_color(rgb(if active { active_ink } else { theme.text }))
+        let visual = button(("markdown-directory-title", block).into(), focus.clone(), run.clone(), theme, corners.row)
+            .flex_1().min_w_0().min_h(px(27.))
+            .flex().items_center().px(px(4.)).overflow_hidden()
+            .text_color(rgb(if active { active_ink } else { inactive_ink }))
+            .when(entry.depth == 0 && !active, |style| style.font_weight(FontWeight::MEDIUM))
             .when(active, |style| style.font_weight(FontWeight::SEMIBOLD).hover(|d| d.bg(rgb(selected))))
             // This shared label shapes against the final bounded row width,
             // preserving the complete model/native title while painting a tail ellipsis.
-            .child(crate::ui_elided_label::label(title.clone(), theme.details_font_size, crate::ui_elided_label::Elide::Tail).with_inherited_line_height())
+            .child(crate::ui_elided_label::label(title.clone(), row_font, crate::ui_elided_label::Elide::Tail).with_inherited_line_height())
             .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: title_hint.clone(), theme: hint_theme.clone() }).into());
         rows = rows.child(row.child(decorate(visual.into_any_element(), controller.row_control(kind, title, parent, tree_id), Some(run), Some(focus))));
     }
@@ -205,7 +255,7 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
 
 fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, cx: &App, decorate: &a11y::Decorate) -> AnyElement {
     let epoch = controller.state.borrow().epoch(); let focus = controller.focus(usize::MAX, false, cx);
-    let run = controller.action(a11y::Kind::Scrollbar, scroll, focus.clone()); let press_run = run.clone(); let key_run = run.clone();
+    let run = controller.action(a11y::Kind::Scrollbar, scroll, focus.clone(), None); let press_run = run.clone(); let key_run = run.clone();
     let mouse_focus = focus.clone(); let key_focus = focus.clone();
     let maximum = f32::from(scroll.max_offset().height).max(0.); let value = (-f32::from(scroll.offset().y)).clamp(0., maximum);
     let mut control = controller.control(a11y::Kind::Scrollbar, "Markdown vertical scrollbar".into(), None);
@@ -220,10 +270,9 @@ fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, c
             let height = f32::from(bounds.size.height); let geometry = crate::scrollbar::Geometry::new(height, height + maximum);
             let top = geometry.thumb_top(-f32::from(paint_scroll.offset().y));
             if maximum > 0. {
-                let width = crate::scrollbar::animated_width("markdown-rail-width", bounds, paint_grab.get().is_some(),
-                    theme.animation_ms, theme.reduce_motion, window);
-                window.paint_quad(fill(Bounds::new(point(bounds.left() + (bounds.size.width - px(width)) / 2., bounds.top() + px(top)),
-                    size(px(width), px(geometry.thumb))), rgb(theme.muted)).corner_radii(px(width / 2.)));
+                let width = px(if paint_grab.get().is_some() { 7. } else { 4. });
+                window.paint_quad(fill(Bounds::new(point(bounds.left() + (bounds.size.width - width) / 2., bounds.top() + px(top)),
+                    size(width, px(geometry.thumb))), rgb(theme.muted)).corner_radii(width / 2.));
             }
             let drag = paint_grab.clone(); let scroll = paint_scroll.clone(); let state = paint_state.clone(); let action = run.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -253,20 +302,25 @@ fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, c
             };
             key_run(Action::SetValue, Some(&ActionData::NumericValue(next as f64)), window, cx); cx.stop_propagation();
         });
-    decorate(visual.into_any_element(), control, Some(controller.action(a11y::Kind::Scrollbar, scroll, focus.clone())), Some(focus))
+    decorate(visual.into_any_element(), control, Some(controller.action(a11y::Kind::Scrollbar, scroll, focus.clone(), None)), Some(focus))
 }
 
 pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
-    theme: &ThemeSnapshot, width: f32, cx: &App, decorate: &a11y::Decorate) -> Div {
+    theme: &ThemeSnapshot, width: f32, path: &std::path::Path, cx: &App, decorate: &a11y::Decorate) -> Div {
+    let preferences = super::display_preferences(path, cx);
+    let preference_path = preferences.map(|_| path);
     let mut state = controller.state.borrow_mut();
     let entries = !state.model.entries().is_empty();
     let compact = super::layout::navigation(width, theme.details_font_size, theme.gap, state.directory_open(), entries).compact;
     state.responsive(compact);
+    if let Some(open) = preferences.and_then(|prefs| prefs.outline_open) {
+        state.sync_directory_open(open);
+    }
     let plan = super::layout::navigation(width, theme.details_font_size, theme.gap, state.directory_open(), entries);
     drop(state);
-    let framed = width - plan.reserve > theme.details_font_size * 36.;
+    let framed = width - plan.reserve > theme.details_font_size * 42.;
     let (workspace, body) = if framed {
-        (body_style::workspace(theme), body_style::panel(body, theme, theme.panel))
+        (body_style::workspace(theme), body_style::paper(body, theme, theme.panel))
     } else {
         (div().bg(rgb(theme.panel)), body.bg(rgb(theme.panel)))
     };
@@ -279,11 +333,11 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
             let height = f32::from(bounds.size.height); let changed = height.is_finite() && (height - measured.get()).abs() > 0.5;
             if changed { measured.set(height); } changed
         }, |_, changed, window, _| { if changed { window.request_animation_frame(); } }).absolute().top_0().left_0().size_full())
-        .children(if plan.overlay { None } else { directory(controller, scroll, theme, plan, cx, decorate) })
+        .children(if plan.overlay { None } else { directory(controller, scroll, theme, plan, preference_path, cx, decorate) })
         .when(plan.overlay, |d| d.child(div().w(px(plan.reserve)).h_full().flex_shrink_0()))
         .child(div().w_full().min_w_0().flex_1().min_h_0().flex()
             .child(div().id("markdown-rendered-body-scroll").flex_1().min_w_0().h_full().min_h_0().overflow_y_scroll().track_scroll(scroll)
                 .child(content))
             .child(rail(controller, scroll, theme, cx, decorate)))
-        .children(if plan.overlay { directory(controller, scroll, theme, plan, cx, decorate).map(|d| d.absolute().top_0().left_0()) } else { None })
+        .children(if plan.overlay { directory(controller, scroll, theme, plan, preference_path, cx, decorate).map(|d| d.absolute().top_0().left_0()) } else { None })
 }

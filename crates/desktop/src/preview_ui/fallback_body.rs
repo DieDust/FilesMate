@@ -72,40 +72,19 @@ impl PreviewWindow {
         semantic::element(visual, 128 + action as u64, 1, fm_platform_windows::accessibility::Role::Button,
             label, enabled.then_some(semantic::Route::Preview), Some(focus), frame).disabled(!enabled).into_any_element()
     }
-    pub(super) fn default_open_button(&self, theme: &ThemeSnapshot, label: &'static str, show_label: bool,
-        frame: &semantic::Frame, cx: &Context<Self>) -> AnyElement {
-        let metrics = super::common_header::metrics(theme);
-        let enabled = self.available;
-        let hover = crate::ui_style::command_hover_surface(theme, false);
-        let hint_theme = theme.clone();
-        let visual = div().id("preview-open-default").h(px(metrics.action_edge))
-            .min_w(px(metrics.action_edge)).flex_none().flex().items_center().justify_center()
-            .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
-            .font(crate::ui_style::font(theme)).text_size(px(metrics.mode_font))
-            .text_color(rgb(if enabled { theme.text } else { theme.muted }))
-            .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Open, metrics.title_icon,
-                if enabled { theme.accent } else { theme.muted }))
-            .when(show_label, |d| d.px(px(theme.gap * 0.75)).gap(px(theme.gap * 0.5))
-                .border_1().border_color(super::common_header::divider_color(theme))
-                .bg(crate::ui_style::surface(theme, theme.panel))
-                .child(div().whitespace_nowrap().child(label)))
-            .when(enabled, |d| d.hover(move |d| d.bg(hover)))
-            .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint {
-                text: label.to_owned(), theme: hint_theme.clone(),
-            }).into());
-        self.file_action_button(0, label, visual, enabled, frame, cx)
-    }
     pub(super) fn fallback_body(&self,detail:&str,theme:&ThemeSnapshot,frame:&semantic::Frame,w:&mut Window,cx:&mut Context<Self>)->Div {
         let tr = fm_settings::localization::tr;
         let metrics = super::common_header::metrics(theme);
         let label = tr("preview.unavailable.copy_path");
-        let hover = crate::ui_style::role_surface(theme, crate::ui_style::SurfaceRole::ControlHover);
-        let visual = div().id("preview-copy-path").h(px(metrics.recovery_height))
-            .min_w(px(metrics.secondary_width)).px(px(theme.gap * 1.5)).flex().items_center().justify_center()
-            .font(crate::ui_style::font(theme)).rounded(px(metrics.code_radius))
-            .border_1().border_color(rgb(theme.border)).text_size(px(theme.details_font_size))
-            .text_color(rgb(theme.text)).bg(crate::ui_style::surface(theme, theme.panel))
-            .hover(move |d| d.bg(hover)).child(label);
+        let face = crate::ui_style::button::Face::new(theme, crate::ui_style::button::Tone::Neutral, true);
+        let visual = face.feedback(div().id("preview-copy-path").h(px(metrics.recovery_height.clamp(30., 34.)))
+            .min_w(px(metrics.secondary_width)).px(px(theme.gap * 1.6)).flex().items_center().justify_center()
+            .gap(px(6.)).font(crate::ui_style::font(theme))
+            .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
+            .border_1().border_color(rgb(face.border)).text_size(px(theme.details_font_size))
+            .text_color(rgb(face.ink)).bg(rgb(face.fill)))
+            .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Copy, 14., face.ink))
+            .child(label);
         let actions = vec![self.file_action_button(1, label, visual, true, frame, cx)];
         let office=crate::office_native::eligible(&self.file.path);
         let office_detail=office.then(||{

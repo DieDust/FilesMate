@@ -1000,15 +1000,11 @@ impl Coordinator {
                     }
                     return Err(e);
                 }
-                let restored = LocatedFile {
-                    id: file.id,
-                    path: original.clone(),
-                };
-                if !same_tree(
-                    &relocate_manifest(stamp, &restored),
-                    &manifest_owned(&restored, &Cancel::default(), Some(&lease))?,
-                    true,
-                ) {
+                let restored = self.renamed_file(&lease, file, original.clone())?;
+                let stamp = rename_manifest(stamp, &restored);
+                if !manifest_owned(&restored, &Cancel::default(), Some(&lease))
+                    .is_ok_and(|current| same_tree(&stamp, &current, true))
+                {
                     self.uncertain = true;
                     return Err(error("history renamed content changed; no retry"));
                 }
@@ -1016,7 +1012,7 @@ impl Coordinator {
                     restored.clone(),
                     Inverse::MoveBack {
                         file: restored.clone(),
-                        stamp: relocate_manifest(stamp, &restored),
+                        stamp,
                         original: file.path.clone(),
                         parent: old_parent,
                     },
@@ -1028,8 +1024,7 @@ impl Coordinator {
                 let _target = self.target(parent)?;
                 let old = platform::locate(file.path.parent().ok_or_else(|| error("parent missing"))?)?;
                 let lease = self.rename_identity(file, original, cancel, "before_history_rename")?;
-                self.confirm_identity_rename(&lease, original)?;
-                let restored = LocatedFile { id: file.id, path: original.clone() };
+                let restored = self.renamed_file(&lease, file, original.clone())?;
                 let inverse = Inverse::MoveBackIdentity { file: restored.clone(), original: file.path.clone(), parent: old };
                 Ok((restored, inverse, None))
             }

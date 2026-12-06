@@ -176,10 +176,13 @@ impl CompressionView {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(7.))
+                            .px(px(8.))
+                            .py(px(1.5))
                             .rounded_full()
-                            .bg(rgb(theme.selected))
+                            .bg(rgba((theme.accent << 8) | 0x16))
+                            .font_family("Consolas")
                             .text_size(px(theme.details_font_size))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.accent))
                             .child(count.to_string()),
                     ),
@@ -587,22 +590,46 @@ impl CompressionView {
                 theme,
             ))
             .when(savings > 0 && before > 0, |panel| {
-                panel.child(
-                    dialog::subtitle(
-                        format(
-                            "compression.savings",
-                            &[
-                                ("bytes", format_size(savings)),
-                                (
-                                    "percent",
-                                    format!("{:.1}", 100. * savings as f64 / before as f64),
-                                ),
-                            ],
-                        ),
-                        theme,
+                let ratio = (after as f32 / before as f32).clamp(0., 1.);
+                panel
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(rgba((theme.border << 8) | 0x70))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(rgb(theme.accent)),
+                            ),
                     )
-                    .text_color(rgb(theme.accent)),
-                )
+                    .child(
+                        div()
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(rgba((theme.accent << 8) | 0x14))
+                            .border_1()
+                            .border_color(rgba((theme.accent << 8) | 0x2a))
+                            .font_family("Consolas")
+                            .text_size(px(theme.details_font_size))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.accent))
+                            .child(format(
+                                "compression.savings",
+                                &[
+                                    ("bytes", format_size(savings)),
+                                    (
+                                        "percent",
+                                        format!("{:.1}", 100. * savings as f64 / before as f64),
+                                    ),
+                                ],
+                            )),
+                    )
             })
             .when_some(self.results[self.selected].pdf(), |panel, stats| {
                 let note = if stats.ghostscript {
@@ -986,6 +1013,7 @@ fn size_line(label: &'static str, bytes: Option<u64>, color: u32, theme: &ThemeS
             div()
                 .flex_none()
                 .whitespace_nowrap()
+                .font_family("Consolas")
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(color))
                 .child(bytes.map_or_else(|| "—".into(), format_size)),

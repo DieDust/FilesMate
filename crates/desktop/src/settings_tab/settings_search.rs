@@ -55,6 +55,7 @@ pub(super) const SEARCH_SCOPE: &str = "settings-search-scope";
 pub(super) const BODY_SNIPPETS: &str = "settings-body-snippets";
 pub(super) const SEARCH_RESULT_ORDER: &str = "search-result-order";
 pub(super) const REDUCE_MOTION: &str = "settings-reduce-motion";
+pub(super) const FOLDER_TRANSITION: &str = "settings-folder-transition";
 pub(super) const APPLICATION_SCALE: &str = "settings-application-scale";
 pub(super) const ALPHABET: &str = "settings-alphabet";
 pub(super) const RECURSIVE_DEPTH: &str = "settings-recursive-depth";
@@ -68,6 +69,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("主题与皮肤", "浅色 深色 森林 theme dark light skin", Category::Appearance, "settings-appearance", None),
     ("字体与字号", "字体 字号 文字 名称 详情 font size", Category::Appearance, "settings-font", None),
     ("减少动态效果", "动效 动画 减少动态 motion animation reduce", Category::Appearance, REDUCE_MOTION, Some(52363)),
+    ("ui.folder_transition.title", "目录切换 文件夹过渡 动效 folder directory transition animation 資料夾切換 フォルダー 切り替え", Category::Appearance, FOLDER_TRANSITION, Some(52364)),
     ("窗口材质", "背景 透明度 opacity material", Category::Appearance, "settings-material", None),
     ("排序", "升序 降序 名称 大小 修改 类型 sort order", Category::Files, "settings-file-order", None),
     ("配置备份", "备份 保存 backup config save", Category::Files, "settings-config-backup", None),
@@ -243,7 +245,7 @@ impl Browser {
         let outline = focus.clone();
         let theme = self.theme.read(cx);
         let accent = theme.focus;
-        let radius = ui_style::CornerRadii::new(theme).row;
+        let radius = ui_style::CornerRadii::new(theme).surface;
         panel.track_focus(&focus).tab_stop(false).relative().child(canvas(move |bounds, window, cx| {
             if reveal.phase == RevealPhase::Active { return; }
             let old = scroll.offset();
@@ -288,12 +290,13 @@ impl Browser {
             });
         }, move |bounds, (), window, cx| {
             if outline.contains_focused(window, cx) {
-                let bounds = Bounds::from_corners(
-                    point(bounds.left() - px(5.), bounds.top()),
-                    point(bounds.right() + px(5.), bounds.bottom()),
+                let inset = px(0.5);
+                let rect = Bounds::from_corners(
+                    point(bounds.left() + inset, bounds.top() + inset),
+                    point(bounds.right() - inset, bounds.bottom() - inset),
                 );
-                window.paint_quad(quad(bounds, px(radius), rgba((accent << 8) | 0x0b),
-                    px(1.), rgb(accent), BorderStyle::Solid));
+                window.paint_quad(quad(rect, px(radius), rgba((accent << 8) | 0x08),
+                    px(1.5), rgb(accent), BorderStyle::Solid));
             }
         }).absolute().top_0().left_0().size_full())
     }

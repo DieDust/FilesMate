@@ -163,6 +163,9 @@ pub(super) fn publish_native(
     let mut paths = paths.to_vec();
     paths.sort_unstable();
     paths.dedup();
+    // Keep storage admission through publication so an eject can find and
+    // release every cached connection just opened by this refresh.
+    let mut reads = Vec::with_capacity(paths.len());
     let mut next = Vec::<(Config, Arc<super::native::Source>)>::with_capacity(paths.len());
     for path in &paths {
         let changes = live.and_then(|index| index.changes_for(path));
@@ -171,6 +174,7 @@ pub(super) fn publish_native(
         }) {
             (config.clone(), Arc::clone(reader))
         } else {
+            reads.push(fm_contracts::volume_reads().enter(path, false, &Cancel::default())?);
             let (config, reader) = super::native::Source::open(path, quick_limit, changes)?;
             (config, Arc::new(reader))
         };
@@ -204,6 +208,17 @@ pub(super) fn publish_native(
 
 pub(super) fn native_limit() -> Option<u32> {
     state().lock().ok()?.native_limit
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn release_native_readers_on(volumes: &[PathBuf]) -> Result<(), String> {
+    let catalog = state().lock().map_err(|error| error.to_string())?;
+    for source in &catalog.sources {
+        if let Mode::Native(Some(reader)) = &source.state.mode {
+            reader.release_device_cache(volumes)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "experimental-native-filename-index")]

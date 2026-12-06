@@ -5242,7 +5242,7 @@ impl Browser {
                 semantic::Route::Markdown{session,file,run,..}=>{
                     if crate::preview_window::markdown_view::outline_a11y::host_matches(session,self.tabs[self.active].session.id,
                         self.tabs[self.active].primary.as_ref().is_some_and(|(_,current)|*current==file),
-                        self.tabs[self.active].preview_mode==crate::preview_window::PaneMode::Preview && self.selected_file.borrow().document_mode()==fm_application::preview_model::markdown::Mode::Rendered) {
+                        self.tabs[self.active].preview_mode==crate::preview_window::PaneMode::Preview && workspace_host::selected_file::document_mode(self,cx)==fm_application::preview_model::markdown::Mode::Rendered) {
                         run(action,item.request.data.as_ref(),w,cx);
                     }
                 }
@@ -5918,6 +5918,22 @@ impl Render for Browser {
         let drop_root_external = if page_search || !self.directory_projection_current() { None } else { self.tabs[self.active].root_file.clone() };
         let drop_root_internal = drop_root_external.clone();
         let drop_root_hint = drop_root_external.clone();
+        let (view_epoch, view_dir) = {
+            let tab = &self.tabs[self.active];
+            let session = tab.session.id;
+            let directory = tab.session.directory.clone();
+            self.approved_chrome.view_transition.observe(session, &directory)
+        };
+        let list = if view_epoch > 0 && (view_dir == 0 || self.preferences.read(cx).prefs.folder_transition_animation) {
+            ui_style::appear_content_switch(
+                ("dir-view-transition", view_epoch),
+                view_dir,
+                div().relative().flex_1().min_h_0().w_full().flex().flex_col().child(list),
+                &t,
+            )
+        } else {
+            list
+        };
         let table = div().flex().flex_col().flex_1().min_w_0().min_h_0()
             .child(div().relative().flex().flex_1().min_w_0().min_h_0()
                 .child(div()

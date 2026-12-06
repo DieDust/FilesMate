@@ -385,6 +385,10 @@ impl Scope {
         }
         Ok(entry.file.id)
     }
+
+    fn volume_work(&self) -> Option<io_budget::VolumeWork> {
+        io_budget::VolumeWork::enter(&self.root.root, &self.root.storage)
+    }
 }
 
 fn validate_path_shape(path: &Path) -> Result<()> {
@@ -431,8 +435,12 @@ impl Shared {
         self.stop.load(Ordering::Acquire)
     }
 
+    fn interrupted(&self) -> bool {
+        self.stopped() || io_budget::volume_cancelled()
+    }
+
     fn checkpoint(&self) -> Result<()> {
-        if self.stopped() {
+        if self.interrupted() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Native index stopped").into());
         }
         Ok(())
@@ -664,18 +672,35 @@ impl DirtyDirectories {
     }
 }
 
+struct WatchedRoot {
+    // Drop the overlapped I/O and directory handle before releasing admission.
+    watch: watch::Watch,
+    directory: FileId,
+    read: fm_contracts::ReadGuard,
+}
+
 fn watch_roots(scopes: &[Scope], shared: &Shared) {
     let mut watchers = scopes
         .iter()
-        .map(|_| (None::<(watch::Watch, FileId)>, Instant::now()))
+        .map(|_| (None::<WatchedRoot>, Instant::now()))
         .collect::<Vec<_>>();
     while !shared.stopped() {
         for (index, (watch, retry_at)) in watchers.iter_mut().enumerate() {
             let scope = &scopes[index];
-            if let Some((active, directory)) = watch {
+            if let Some(active) = watch {
+                if active.read.cancel.is_cancelled() {
+                    *watch = None;
+                    *retry_at = Instant::now();
+                    shared.edit(|mail| {
+                        mail[index].watching = Some(false);
+                        mail[index].status.watching = false;
+                        mail[index].require_rescan();
+                    });
+                    continue;
+                }
                 if Instant::now() >= *retry_at {
                     *retry_at = Instant::now() + WATCH_RETRY;
-                    if scope.inspect_root().ok() != Some(*directory) {
+                    if scope.inspect_root().ok() != Some(active.directory) {
                         *watch = None;
                         shared.edit(|mail| {
                             mail[index].status.ready = false;
@@ -686,7 +711,7 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
                         continue;
                     }
                 }
-                match active.poll() {
+                match active.watch.poll() {
                     Ok(watch::Poll::Pending) => {}
                     Ok(watch::Poll::Rescan) => shared.edit(|mail| mail[index].require_rescan()),
                     Ok(watch::Poll::Changes(paths)) => {
@@ -720,11 +745,14 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
                     }
                 }
             } else if Instant::now() >= *retry_at {
+                let Ok(read) = fm_contracts::volume_reads().enter(
+                    &scope.root.root, true, &fm_contracts::Cancel::default(),
+                ) else { continue; };
                 *retry_at = Instant::now() + WATCH_RETRY;
                 *watch = scope.inspect_root().ok().and_then(|directory| {
                     watch::Watch::open(&scope.root.root)
                         .ok()
-                        .map(|watch| (watch, directory))
+                        .map(|watch| WatchedRoot { watch, directory, read })
                 });
                 shared.edit(|mail| {
                     let changed = mail[index].watching != Some(watch.is_some());
@@ -742,7 +770,7 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
         watch::wait_for_change(
             watchers
                 .iter()
-                .filter_map(|(slot, _)| slot.as_ref().map(|(watch, _)| watch)),
+                .filter_map(|(slot, _)| slot.as_ref().map(|root| &root.watch)),
             WATCH_INTERVAL,
         );
     }
@@ -835,6 +863,10 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
     // Read every existing snapshot before beginning any slow filesystem work.
     for (index, scope) in scopes.iter().enumerate() {
         if shared.stopped() { return; }
+        let Some(_volume) = scope.volume_work() else {
+            shared.edit(|mail| mail[index].bootstrap = Bootstrap::Complete);
+            continue;
+        };
         if let Ok(Some(saved)) = store::reusable(scope) {
             let backlog = store::posting_backlog(scope).unwrap_or_default();
             let has_wal = store::has_wal(scope);
@@ -874,12 +906,16 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
             start.status.check = Some(LiveCheck::Full);
             budget.saturating_sub(used)
         };
-        let captured = baseline::collect(scope, shared, free, |entries, skipped| {
-            shared.edit(|mail| {
-                mail[index].status.entries = entries;
-                mail[index].status.skipped = skipped;
-            });
-        });
+        let captured = if let Some(_volume) = scope.volume_work() {
+            baseline::collect(scope, shared, free, |entries, skipped| {
+                shared.edit(|mail| {
+                    mail[index].status.entries = entries;
+                    mail[index].status.skipped = skipped;
+                });
+            })
+        } else {
+            Err("Native index volume is paused for removal".into())
+        };
         if shared.stopped() { return; }
         shared.edit(|mail| {
             let mail = &mut mail[index];
@@ -926,7 +962,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             // A volume can fill its USN journal even when there are no
             // filename notifications or while its next replay is scheduled later.
             for &index in indices {
-                recovery[index].refresh_pressure(&scopes[index], now);
+                if let Some(_volume) = scopes[index].volume_work() {
+                    recovery[index].refresh_pressure(&scopes[index], now);
+                }
             }
         }
         let sample_disk = now >= storage_available && {
@@ -953,6 +991,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             if shared.stopped() {
                 break 'scan;
             }
+            let Some(_volume) = scope.volume_work() else { continue; };
             let capacity_pressure = recovery[index].under_pressure();
             let job = (|| {
                 let mut mailboxes = shared.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -1136,6 +1175,18 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             } else {
                 pacing::io_delay(now.duration_since(started), capacity_pressure)
             };
+            if io_budget::volume_cancelled() {
+                shared.edit(|mail| {
+                    let slot = &mut mail[index];
+                    slot.in_flight.take();
+                    slot.require_rescan();
+                    slot.status.scanning = false;
+                    slot.status.phase = LivePhase::Queued;
+                    slot.status.journal_progress = None;
+                    slot.force_full |= forced;
+                });
+                continue;
+            }
             let Some(completed) = completed else { continue; };
             if shared.stopped() {
                 break 'scan;
@@ -1218,6 +1269,8 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
     for &index in indices {
         // A clean exit preserves any already verified, cursor-only progress.
         // On a failed save the previous durable cursor is still usable.
-        let _ = recovery[index].save_position(&scopes[index]);
+        if let Some(_volume) = scopes[index].volume_work() {
+            let _ = recovery[index].save_position(&scopes[index]);
+        }
     }
 }

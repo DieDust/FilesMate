@@ -113,9 +113,9 @@ pub fn read(file: &LocatedFile, cancel: &Cancel) -> io::Result<Payload> {
     read_at(file, cancel, 0, &mut |_| {})
 }
 #[derive(Clone, Copy, Debug)]
-pub struct PdfOptions { pub edge: u32, pub rotation: u16 }
+pub struct PdfOptions { pub edge: u32, pub rotation: u16, pub band: Option<model::pdf::Band> }
 impl Default for PdfOptions {
-    fn default() -> Self { Self { edge: 1400, rotation: 0 } }
+    fn default() -> Self { Self { edge: 1400, rotation: 0, band: None } }
 }
 pub fn read_at(
     file: &LocatedFile, cancel: &Cancel, page: u32,
@@ -141,7 +141,7 @@ fn read_at_impl(
     observe: &mut impl FnMut(decoder::Metrics), in_decoder_worker: bool,
 ) -> io::Result<Payload> {
     fm_platform_windows::pdf_preview::validate_edge(pdf.edge)?;
-    if ![0,90,180,270].contains(&pdf.rotation) {
+    if ![0,90,180,270].contains(&pdf.rotation) || pdf.band.is_some_and(|band| !band.valid()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid PDF rendering options"));
     }
     if cancel.is_cancelled() {
@@ -321,7 +321,7 @@ fn read_at_impl(
     }
     if head[..length].starts_with(b"%PDF-") {
         drop(source);
-        let frame = decoder::render_sized(file, page, pdf.edge, cancel, observe)?;
+        let frame = decoder::render_pdf(file, page, pdf, cancel, observe)?;
         fm_platform_windows::pdf_preview::validate_png(&frame.png, pdf.edge)?;
         let mut reader =
             image::ImageReader::with_format(Cursor::new(&frame.png), image::ImageFormat::Png);
@@ -333,7 +333,9 @@ fn read_at_impl(
         // The decoder enforces actual PNG pixels after WinRT's DIP-based render.
         let decoded = reader.decode().map_err(io::Error::other)?;
         if cancel.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "preview cancelled")); }
-        let decoded = match pdf.rotation { 90 => decoded.rotate90(), 180 => decoded.rotate180(), 270 => decoded.rotate270(), _ => decoded };
+        let decoded = if pdf.band.is_some() { decoded } else {
+            match pdf.rotation { 90 => decoded.rotate90(), 180 => decoded.rotate180(), 270 => decoded.rotate270(), _ => decoded }
+        };
         let page_size = frame.page_size.ok_or_else(|| io::Error::other("PDF page dimensions missing"))?;
         let mut bgra = decoded.to_rgba8().into_raw();
         for pixel in bgra.chunks_exact_mut(4) {
@@ -535,7 +537,8 @@ mod tests {
         image::RgbaImage::from_pixel(40, 20, image::Rgba([255, 0, 0, 255]))
             .save(&photo)
             .unwrap();
-        let payload = read(
+        // The unit-test executable has no --preview-worker entry point.
+        let payload = read_thumbnail_in_worker(
             &fm_platform_windows::locate(&photo).unwrap(),
             &Cancel::default(),
         )

@@ -73,14 +73,58 @@ pub(super) fn style_sample(theme: &ThemeSnapshot, width: f32, inline: bool, d: D
                 .child(file_row(tr("资料"), tr("文件夹"), true, false))
                 .child(file_row(tr("方案.docx"), "DOCX", false, false))));
 
+    let chrome = div()
+        .w_full()
+        .h(px(20.))
+        .flex_none()
+        .px(px(inset))
+        .bg(ui_style::surface(theme, theme.canvas))
+        .border_b_1()
+        .border_color(rgb(ui_style::blend(theme.border, theme.canvas, 0.56)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(crate::ui_icons::brand(12.))
+                .child(
+                    div()
+                        .text_size(px((d.description - 1.5).max(10.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.muted))
+                        .child("FilesMate"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(ui_style::blend(theme.muted, theme.canvas, 0.45))))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(ui_style::blend(theme.muted, theme.canvas, 0.45))))
+                .child(div().size(px(5.)).rounded_full().bg(rgb(ui_style::blend(theme.accent, theme.canvas, 0.65)))),
+        );
+
     div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
         .child(div().text_size(px(d.description)).font_weight(FontWeight::MEDIUM)
             .line_height(relative(1.4)).text_color(rgb(theme.muted)).child(tr("样式预览")))
         .child(div().w_full().min_w_0().flex_none()
-            .overflow_hidden().rounded(px(radius.control))
-            .border_1().border_color(rgb(theme.border))
+            .overflow_hidden().rounded(px(radius.control.max(8.)))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.72)))
             .bg(ui_style::surface(theme, theme.panel))
-            .text_size(px(d.description)).text_color(rgb(theme.text)).flex().flex_row()
-            .when(width >= 160., |body| body.child(sidebar))
-            .child(folder))
+            .shadow(vec![ui_style::elevation::control(theme)])
+            .text_size(px(d.description)).text_color(rgb(theme.text)).flex().flex_col()
+            .child(chrome)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .when(width >= 160., |body| body.child(sidebar))
+                    .child(folder),
+            ))
 }

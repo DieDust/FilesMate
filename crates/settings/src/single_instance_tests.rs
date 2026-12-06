@@ -357,13 +357,13 @@ fn activation_completion_keeps_expiry_rejection_and_cancellation_boundaries() {
     for (expired,restored,expected) in [(false,true,true),(false,false,false),(true,true,false)] {
         let (tx,rx)=mpsc::sync_channel(1);
         let now=Instant::now();let deadline=if expired {now-Duration::from_secs(1)}else{now+Duration::from_secs(60)};
-        Activation{reply:tx,deadline,open:None}.complete(restored);assert_eq!(rx.try_recv().unwrap()==Reply::Accepted,expected);
+        Activation{reply:tx,deadline,target:Target::Activate}.complete(restored);assert_eq!(rx.try_recv().unwrap()==Reply::Accepted,expected);
     }
     let (tx,rx)=mpsc::sync_channel(1);
-    drop(Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(60),open:None});
+    drop(Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(60),target:Target::Activate});
     assert_eq!(rx.try_recv(),Err(mpsc::TryRecvError::Disconnected));
     let (tx,rx)=mpsc::sync_channel(1);drop(rx);
-    Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(60),open:None}.complete(true);
+    Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(60),target:Target::Activate}.complete(true);
 }
 #[test]
 fn folder_default_request_reaches_existing_primary() {

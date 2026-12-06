@@ -101,12 +101,15 @@ impl Browser {
             limits.push(self.settings_content_row(label, if network { tr("thumbnail.limit.network_hint") } else { "" },
                 width, 172., picker, cx));
         }
-        div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(gap))
+        let mut body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(gap))
             .child(sources)
             .child(self.settings_divider(cx))
             .child(self.settings_content_row(fit_label, "", width, 172., fit, cx))
             .child(self.settings_divider(cx))
-            .child(self.settings_content_row(persist_label, "", width, d.toggle_width, persist, cx))
-            .children(limits)
+            .child(self.settings_content_row(persist_label, "", width, d.toggle_width, persist, cx));
+        for row in limits {
+            body = body.child(self.settings_divider(cx)).child(row);
+        }
+        body
     }
 }

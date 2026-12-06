@@ -143,7 +143,7 @@ impl Browser {
         let (sender, receiver) = async_channel::bounded(26);
         let probe = cx.background_executor().spawn(async move {
             locations::capacity::scan(paths, |path, result| {
-                let eject = result.ok().and_then(|_| locations::eject::detect(&path));
+                let eject = locations::eject::detect_available(&path);
                 sender.try_send((path, result, eject)).is_ok()
             });
         });
@@ -185,24 +185,29 @@ impl Browser {
         self.workspace_policy.home.ejecting = true;
         let status = fm_settings::localization::tr("drive.eject.working").to_string();
         self.operations.update(cx, |hub, cx| { hub.message = status; cx.notify(); });
-        let task_path = path.clone();
-        let task = cx.background_executor().spawn(async move { locations::eject::request(&task_path, &target) });
+        let task = cx.background_executor().spawn(async move {
+            locations::eject::request(&path, &target, fm_application::lertaro_query::release_native_readers_on)
+        });
         cx.spawn(async move |host, cx| {
             let result = task.await;
             let _ = host.update(cx, |host, cx| {
                 host.workspace_policy.home.ejecting = false;
-                host.refresh_home(cx);
                 let message = match result {
-                    Ok(()) => fm_settings::localization::tr("drive.eject.done").to_string(),
-                    Err(Failure::Changed) => fm_settings::localization::tr("drive.eject.changed").to_string(),
+                    Ok(()) => {
+                        host.refresh_home(cx);
+                        fm_settings::localization::tr("drive.eject.done").to_string()
+                    }
+                    Err(Failure::Changed) => {
+                        host.refresh_home(cx);
+                        fm_settings::localization::tr("drive.eject.changed").to_string()
+                    }
+                    Err(Failure::OwnedBusy(reason)) => {
+                        record(serde_json::json!({"event":"drive_eject_local_busy","reason":reason}));
+                        fm_settings::localization::tr("drive.eject.owned_busy").to_string()
+                    }
                     Err(Failure::Busy(detail)) => {
-                        let text = if detail.is_empty() {
-                            fm_settings::localization::tr("drive.eject.busy").to_string()
-                        } else {
-                            fm_settings::localization::format("drive.eject.busy_detail", &[("detail", detail)])
-                        };
-                        host.open_drive_lock_owners_with_note(path, text.clone(), cx);
-                        text
+                        record(serde_json::json!({"event":"drive_eject_windows_busy","detail":detail}));
+                        fm_settings::localization::tr("drive.eject.busy").to_string()
                     }
                     Err(Failure::Refused { code, detail }) => fm_settings::localization::format(
                         "drive.eject.refused", &[("code", code.to_string()), ("detail", detail)]),
@@ -372,7 +377,11 @@ impl Browser {
         .min_w_0()
         .p(px(theme.gap * 1.5))
         .min_h(px((theme.font_size.max(theme.details_font_size) * 2.).ceil() + theme.gap * 3.))
-        .border_1().border_color(rgb(theme.border)).rounded(px(metrics.control_radius))
+        .bg(ui_style::surface(&theme, theme.panel))
+        .border_1()
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
+        .rounded(px(metrics.card_radius.min(10.)))
+        .shadow(vec![ui_style::elevation::control(&theme)])
         .track_focus(&focus);
         let card = navigation::folder_navigation_button(card, run.clone(), None, cx)
         .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
@@ -554,6 +563,20 @@ impl Browser {
             .when(prefs.show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
                 vec![drives.into_any_element()], "", Some(refresh), &theme)))
             .children(lower);
+        let (home_epoch, _) = self
+            .approved_chrome
+            .view_transition
+            .observe(owner, std::path::Path::new(""));
+        let body = if home_epoch > 0 {
+            ui_style::appear_content_switch(
+                ("home-view-transition", home_epoch),
+                0,
+                div().relative().w_full().min_w_0().flex_none().child(body),
+                &theme,
+            )
+        } else {
+            body.into_any_element()
+        };
         let content = home_content(header, body, "", "", &theme);
         let status = crate::chrome_ui::status(self.workspace_policy.home.message.clone(),
             self.render_main_recent(frame, cx), &theme);

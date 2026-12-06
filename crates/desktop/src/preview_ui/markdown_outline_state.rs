@@ -61,6 +61,12 @@ impl State {
         self.directory_open && self.model.visible().any(|entry| entry.block == block)
     }
     pub(crate) fn directory_open(&self) -> bool { self.directory_open }
+    pub(crate) fn sync_directory_open(&mut self, open: bool) {
+        if self.directory_open != open {
+            self.directory_open = open;
+            self.invalidate();
+        }
+    }
     /// A narrow host starts as a rail. Explicit user opening then shows a left drawer.
     /// Resizing back restores the wide preference without replacing document IDs or scroll.
     pub(crate) fn responsive(&mut self, compact: bool) {
@@ -73,8 +79,7 @@ impl State {
     pub(crate) fn set_directory_open(&mut self, epoch: u64, open: bool) -> Option<bool> {
         if !self.live(epoch) || self.model.entries().is_empty() { return None }
         let changed = self.directory_open != open;
-        self.directory_open = open;
-        if changed { self.invalidate(); }
+        self.sync_directory_open(open);
         Some(changed)
     }
     pub(crate) fn set_collapsed(&mut self, epoch: u64, block: usize, collapsed: bool) -> Option<bool> {
@@ -189,6 +194,22 @@ mod tests {
         assert_eq!(state.active_visible(), Some(1));
         measure(&mut state, [12., 128., 745., 1200.], 745., 1200.);
         assert_eq!(state.active_visible(), Some(2));
+    }
+    #[test]
+    fn shared_outline_choice_preserves_document_epoch_and_heading_folds() {
+        let mut state = state();
+        let epoch = state.epoch();
+        assert!(state.toggle(epoch, 0));
+        state.responsive(true);
+        assert!(!state.directory_open());
+        state.sync_directory_open(true);
+        assert!(state.directory_open());
+        assert!(state.model.is_collapsed(0));
+        state.responsive(false);
+        state.sync_directory_open(false);
+        assert!(!state.directory_open());
+        assert!(state.model.is_collapsed(0));
+        assert_eq!(state.epoch(), epoch);
     }
     #[test]
     fn intro_before_first_heading_has_no_invented_active_row() {

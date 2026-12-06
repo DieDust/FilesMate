@@ -228,6 +228,54 @@ impl Browser {
         };
         let navigation_category = category.navigation_destination();
         let navigation_choices = crate::ui_style::ChoiceGroup::new("settings-navigation-choice", Some(navigation_category.navigation_id()), &t).navigation_surface();
+        let brand_header = div()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .pb(px(12.))
+            .mb(px(8.))
+            .px(px(if measured.compact { 0. } else { 8. }))
+            .border_b_1()
+            .border_color(rgb(crate::ui_style::blend(t.border, t.sidebar, 0.45)))
+            .flex()
+            .items_center()
+            .when(measured.compact, |d| d.justify_center())
+            .gap(px(9.))
+            .child(
+                div()
+                    .size(px(28.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .bg(crate::ui_style::surface(&t, crate::ui_style::blend(t.accent, t.sidebar, 0.10)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ui_icons::brand(20.)),
+            )
+            .when(!measured.compact, |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .truncate()
+                                .child("FilesMate"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .truncate()
+                                .child(fm_settings::localization::tr("设置")),
+                        ),
+                )
+            });
         let mut navigation = div()
             .id("settings-navigation")
             .w(px(layout.navigation_width))
@@ -240,7 +288,8 @@ impl Browser {
             .border_r_1()
             .border_color(rgb(crate::ui_style::blend(t.border, t.panel, 0.57)))
             .px(px(if measured.compact { 3. } else { 8. }))
-            .pt(px(layout.padding));
+            .pt(px(layout.padding))
+            .child(brand_header);
         navigation = navigation.child(self.settings_keyboard_choices(Category::NAVIGATION.into_iter().map(|c| c.navigation_id()).collect(), navigation_choices.finish(
             div()
                 .flex_1()
@@ -298,10 +347,15 @@ impl Browser {
         let inline_header = title_width + search_width + design.column_gap <= layout.content_width;
         let title_id = crate::settings_tab::settings_search::PAGE_HEADING;
         let heading = self.settings_heading(title, "", cx)
+            .relative()
             .min_h(px(design.control_height)).justify_center().px(px(6.))
             .w(px(if inline_header { title_width } else { layout.content_width }))
             .id(title_id);
-        let heading = self.settings_search_reveal(title_id, heading, cx);
+        let heading = crate::ui_style::appear_header(
+            ("settings-header-entry", category.index()),
+            self.settings_search_reveal(title_id, heading, cx),
+            &t,
+        );
         let header_content = div().w(px(layout.content_width)).max_w_full().min_w_0()
             .flex().flex_col().gap(px(design.card_gap / 2.))
             .when(category == Category::FilterSort, |body| {

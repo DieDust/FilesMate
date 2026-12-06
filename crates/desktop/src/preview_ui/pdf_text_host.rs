@@ -39,6 +39,7 @@ pub(crate) enum Action {
     Find,
     PreviousHit,
     NextHit,
+    JumpHit(usize),
     SelectAll,
     CopySelection,
     SelectionEnd,
@@ -800,6 +801,19 @@ impl Controller {
                     } else {
                         (self.active_hit + n - 1) % n
                     };
+                    self.pending_jump = None;
+                    self.select_hit();
+                    return self
+                        .active_document_search()
+                        .and_then(|s| s.hits.get(self.active_hit))
+                        .map(|h| h.page);
+                }
+            }
+            Action::JumpHit(one_based) => {
+                let n = self.search_hit_count();
+                if n > 0 && one_based >= 1 {
+                    self.text_open = false;
+                    self.active_hit = (one_based - 1).min(n - 1);
                     self.pending_jump = None;
                     self.select_hit();
                     return self

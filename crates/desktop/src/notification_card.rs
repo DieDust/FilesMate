@@ -7,8 +7,10 @@ use gpui::{prelude::*, *};
 pub(crate) enum Position { Operations, Updates, ReleaseNotes }
 
 pub(crate) fn surface(theme: &ThemeSnapshot, id: &'static str, width: f32) -> Stateful<Div> {
-    div().id(id).w(px(width)).min_w_0().flex_none().flex().flex_col().occlude()
-        .border_1().border_color(rgb(theme.border)).rounded(px(ui_style::Metrics::new(theme).card_radius))
+    let radius = ui_style::CornerRadii::new(theme).surface.max(12.);
+    let border = ui_style::blend(theme.border, theme.panel, 0.72);
+    div().id(id).w(px(width)).min_w_0().flex_none().flex().flex_col().overflow_hidden().occlude()
+        .border_1().border_color(rgb(border)).rounded(px(radius))
         .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
         .bg(ui_style::floating_material(theme))
         .font(ui_style::font(theme)).text_color(rgb(theme.text)).text_size(px(ui_style::Typography::BODY))

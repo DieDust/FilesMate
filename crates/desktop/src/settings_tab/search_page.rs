@@ -50,15 +50,13 @@ impl Browser {
             SearchScope::Subtree => 52371,
             SearchScope::Global => 52372,
         };
-        let scope_group = ui_style::ChoiceGroup::new("settings-search-scope", Some(selected), &t);
+        let scope_group = ui_style::ChoiceGroup::new("settings-search-scope", Some(selected), &t).segmented_track();
         let scope = div().id("settings-scope")
-            .w(px(inner)).max_w_full().min_w_0().flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(d.card_gap / 2.))
-            .child(self.settings_subtitle(fm_settings::localization::tr("默认搜索范围"), cx)
-                .mr(px(d.card_gap / 2.)).flex_none())
+            .p(px(3.))
+            .gap(px(2.))
             .children(
                 [
                     (
@@ -80,11 +78,10 @@ impl Browser {
                 .into_iter()
                 .map(|(scope, id, label, detail)| {
                     let hint = detail.to_owned(); let hint_theme = t.clone();
-                    let pill = ui_style::choice_group_card(&t, ui_style::ChoiceCardState { selected: p.search_scope == scope, enabled: true })
-                        .min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_gap))
-                        .rounded(px(ui_style::Metrics::new(&t).control_radius))
+                    let pill = ui_style::choice_segment_item(&t, ui_style::ChoiceCardState { selected: p.search_scope == scope, enabled: true })
+                        .min_w_0().max_w_full().min_h(px((d.control_height - 4.).max(28.))).px(px((d.card_padding - 2.).max(12.)))
                         .flex().items_center().gap(px(d.card_gap / 2.))
-                        .child(div().id(("settings-scope-hint", id)).min_w_0().text_size(px(d.field)).font_weight(FontWeight::MEDIUM)
+                        .child(div().id(("settings-scope-hint", id)).min_w_0().text_size(px(d.field))
                             .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())
                             .child(label));
                     scope_group.item(
@@ -105,7 +102,11 @@ impl Browser {
                     )
                 }),
             );
-        let scope = self.settings_keyboard_choices(vec![52370, 52371, 52372], scope_group.finish(scope), cx);
+        let scope = self.settings_keyboard_choices(
+            vec![52370, 52371, 52372],
+            div().flex().items_center().child(scope_group.finish(scope)),
+            cx,
+        );
         let scope = self.settings_search_reveal(super::settings_search::SEARCH_SCOPE,
             div().id(super::settings_search::SEARCH_SCOPE).min_w_0().w_full().flex().flex_col()
                 .gap(px(d.card_gap / 2.))
@@ -164,8 +165,14 @@ impl Browser {
             snippet_setting.id(super::settings_search::BODY_SNIPPETS), cx);
         // The process-owned registration reports conflicts in the shared feedback surface.
         let hotkey_settings = self.render_global_hotkey_settings(inner, frame, window, cx);
-        let launcher=self.settings_card("settings-search-launcher",
-            fm_settings::localization::tr("搜索快捷键"),width,hotkey_settings,cx);
+        let launcher = self.settings_card_with_icon(
+            "settings-search-launcher",
+            fm_settings::localization::tr("搜索快捷键"),
+            Some(crate::ui_catalog::Glyph::Keyboard),
+            width,
+            hotkey_settings,
+            cx,
+        );
         let advanced = self.settings_disclosure(
             53640,
             fm_settings::localization::tr("高级查询选项"),
@@ -266,14 +273,21 @@ impl Browser {
         let rank = self.render_search_ranking(inner, cx);
         let order_card = super::settings_search::SEARCH_RESULT_ORDER;
         let ranking = self.settings_search_reveal(order_card,
-            self.settings_card(order_card, fm_settings::localization::tr("搜索结果排序"), width, rank, cx), cx);
+            self.settings_card_with_icon(
+                order_card,
+                fm_settings::localization::tr("搜索结果排序"),
+                Some(crate::ui_catalog::Glyph::Sort),
+                width,
+                rank,
+                cx,
+            ), cx);
         let locations_title = fm_settings::localization::tr(if disk_index { "磁盘索引" } else { "索引位置" });
         self.settings_sections(cx)
             .gap(px(d.card_gap * 1.5))
-            .child(self.settings_card("settings-index-locations", locations_title, width, locations, cx))
+            .child(self.settings_card_with_icon("settings-index-locations", locations_title, Some(crate::ui_catalog::Glyph::Folder), width, locations, cx))
             .children(management)
             .child(launcher)
-            .child(self.settings_card("settings-query", fm_settings::localization::tr("搜索行为"), width, query, cx))
+            .child(self.settings_card_with_icon("settings-query", fm_settings::localization::tr("搜索行为"), Some(crate::ui_catalog::Glyph::Search), width, query, cx))
             .child(ranking)
             .into_any_element()
     }

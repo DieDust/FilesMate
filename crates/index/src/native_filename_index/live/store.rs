@@ -214,7 +214,7 @@ pub(super) fn publish(
         4096,
         Some({
             let shared = shared.clone();
-            move || shared.stopped()
+            move || shared.interrupted()
         }),
     )?;
     let tx = db

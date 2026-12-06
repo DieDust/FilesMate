@@ -414,13 +414,15 @@ pub(crate) fn heading(title: impl Into<SharedString>, glyph: Glyph, theme: &Them
         .gap(px(10.))
         .child(
             div()
-                .size(px(32.))
+                .size(px(34.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(ui_style::Metrics::new(theme).control_radius))
-                .bg(ui_style::surface(theme, theme.selected))
+                .rounded(px(ui_style::Metrics::new(theme).control_radius.max(8.)))
+                .border_1()
+                .border_color(rgb(ui_style::blend(theme.accent, theme.panel, 0.18)))
+                .bg(ui_style::surface(theme, ui_style::blend(theme.accent, theme.panel, 0.11)))
                 .child(ui_style::glyph(glyph, 17., theme.accent)),
         )
         .child(
@@ -471,7 +473,11 @@ pub(crate) fn panel(
 ) -> AnyElement {
     let height = (f32::from(window.viewport_size().height) - 32.).max(1.);
     let pad = if width < 410. { 12. } else { 18. };
-    div()
+    let outer_radius = ui_style::CornerRadii::new(theme).surface.max(12.);
+    let inner_radius = (outer_radius - 1.).max(0.);
+    let footer_bg = ui_style::blend(theme.sidebar, theme.panel, 0.42);
+    let divider = ui_style::blend(theme.border, theme.panel, 0.56);
+    let dialog = div()
         .id(id)
         .w(px(width))
         .max_h(px(height))
@@ -479,9 +485,9 @@ pub(crate) fn panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(ui_style::Metrics::new(theme).card_radius))
+        .rounded(px(outer_radius))
         .border_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.72)))
         .bg(rgb(theme.panel))
         .text_color(rgb(theme.text))
         .font(ui_style::font(theme))
@@ -491,6 +497,7 @@ pub(crate) fn panel(
         .child(
             div()
                 .flex_none()
+                .rounded_t(px(inner_radius))
                 .px(px(pad))
                 .pt(px(pad))
                 .pb(px(10.))
@@ -509,11 +516,13 @@ pub(crate) fn panel(
         .child(
             div()
                 .flex_none()
+                .rounded_b(px(inner_radius))
                 .px(px(pad))
-                .py(px(10.))
+                .py(px(11.))
+                .bg(ui_style::surface(theme, footer_bg))
                 .border_t_1()
-                .border_color(rgb(theme.border))
+                .border_color(rgb(divider))
                 .child(footer),
-        )
-        .into_any_element()
+        );
+    ui_style::appear((id, 1_u64), dialog, theme)
 }

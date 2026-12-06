@@ -27,6 +27,7 @@ pub(crate) mod retention;
 #[path = "preview_ui/markdown.rs"]
 pub(crate) mod markdown_view;
 #[path = "preview_ui/text_reader.rs"] pub(crate) mod text_reader;
+#[path = "preview_ui/json_reader.rs"] pub(crate) mod json_reader;
 #[path = "preview_ui/header_layout.rs"] mod header_layout;
 #[path = "preview_ui/display_target.rs"] mod display_target;
 #[path = "preview_ui/size_memory.rs"] pub(crate) mod size_memory;
@@ -44,6 +45,8 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/native_visibility_trace.rs"] mod native_visibility_trace;
 #[path = "preview_ui/content_layout.rs"] mod content_layout;
 #[path = "preview_ui/common_header.rs"] pub(crate) mod common_header;
+#[path = "preview_ui/floating_capsule.rs"] pub(crate) mod floating_capsule;
+#[path = "preview_ui/zoom_pill.rs"] pub(crate) mod zoom_pill;
 #[path = "preview_ui/body_style.rs"] pub(crate) mod body_style;
 #[path = "preview_ui/catalog_body.rs"] pub(crate) mod catalog_body;
 #[path = "preview_ui/archive_status.rs"] mod archive_status;
@@ -417,6 +420,16 @@ pub struct PreviewWindow {
     image_zoom: f32,
     image_detail: image_detail_host::Host,
     image_pan: std::rc::Rc<std::cell::RefCell<image_pan::State>>,
+    capsule_drag: floating_capsule::CapsuleDrag,
+    zoom_pill: zoom_pill::ZoomPillState,
+    reader_zoom_input: Entity<crate::input::Input>,
+    scrubber: floating_capsule::ScrubberState,
+    pin_epoch: u64,
+    search_flyout_epoch: u64,
+    search_hit_input: Entity<crate::input::Input>,
+    tree_search_open: bool,
+    tree_search_query: Entity<crate::input::Input>,
+    image_wheel_switch_at: Option<std::time::Instant>,
     image_focus: [FocusHandle; 9],
     fallback_focus: [FocusHandle;2],
     fallback_actions: Vec<u8>,
@@ -500,6 +513,7 @@ pub struct PreviewWindow {
     data_ticket: Option<Ticket>,
     document: Option<Arc<fm_application::preview_model::markdown::Document>>,
     catalog: Option<fm_application::PreviewCatalog>,
+    archive_tree: catalog_body::ArchiveTree,
     folder_size: crate::folder_size_preview::State,
     markdown_images: markdown_view::ImageCache,
     markdown_navigation: markdown_view::Navigation,
@@ -513,7 +527,7 @@ pub struct PreviewWindow {
     markdown_actions: Vec<(markdown_view::outline_a11y::Run, fm_platform_windows::accessibility::Action, Option<fm_platform_windows::accessibility::ActionData>)>,
     epoch: u64,
     focus: FocusHandle,
-    button_focus: [FocusHandle; 32],
+    button_focus: [FocusHandle; 33],
     focus_visibility: semantic::FocusVisibility,
     follow_data: Option<crate::workspace_host::selected_file::Shared>,
     follow_registration: Option<(std::rc::Rc<std::cell::RefCell<Option<WindowHandle<Self>>>>, WindowHandle<Self>)>,
@@ -540,6 +554,7 @@ impl PreviewWindow {
         self.cancel_image_detail();
         self.animation_task = None;
         self.image_gesture.reset();
+        self.capsule_drag.cancel_drag();
         self.image_resize_task = None;
         self.pdf_text.cancel();
         self.cancel_pdf_render();
@@ -570,9 +585,7 @@ impl PreviewWindow {
     fn remember_pdf_position(&mut self, cx: &mut Context<Self>) {
         self.pdf_reading_changed = true;
         if let (Some(document), Some(anchor)) = (self.pdf_document(), self.pdf_reader.reading_anchor()) {
-            pdf_navigation::remember_position(document, pdf_navigation::Resume {
-                anchor, layout: self.pdf_reader.reading_mode(), zoom: self.pdf.mode(),
-            }, cx);
+            pdf_navigation::remember_position(document, anchor, cx);
         }
     }
     fn reset_pdf(&mut self, cx: &mut Context<Self>) {
@@ -692,16 +705,23 @@ impl PreviewWindow {
         }));
     }
     fn pdf_action(&mut self, action: pdf::Action, cx: &mut Context<Self>) {
+        self.apply_pdf_action(action, false, cx);
+    }
+
+    fn apply_pdf_action(&mut self, action: pdf::Action, bottom: bool, cx: &mut Context<Self>) {
         if self.mode != PaneMode::Preview || !self.available || self.pdf_page_size.is_none() { return; }
         let old_page = self.pdf.page();
         let old_rotation = self.pdf.rotation();
         let prior_zoom = self.pdf.mode();
         let changed = self.pdf.apply(action);
+        pdf_navigation::remember_zoom(action, changed, self.pdf.mode(), cx);
         if !changed && !matches!(action, pdf::Action::Jump(_)) {
             if matches!(action,pdf::Action::FitWidth) {self.update_pdf_geometry(false);self.update_pdf_reader(cx);}
             return;
         }
-        self.pdf_input_error = None; self.page = self.pdf.page();
+        self.pdf_input_error = None;
+        self.pdf_read_error = None;
+        self.page = self.pdf.page();
         let anchor = (self.pdf.mode() != prior_zoom).then(|| self.pdf_reader.reading_anchor()).flatten();
         if old_page != self.page { self.pdf_scroll.set_offset(point(px(0.), px(0.))); }
         self.update_pdf_geometry(old_page == self.page);
@@ -716,7 +736,7 @@ impl PreviewWindow {
         if let Some(anchor) = anchor {
             self.pdf_reader.restore_anchor(anchor);
         } else {
-            self.pdf_reader.jump(self.pdf.page(), &self.pdf);
+            self.pdf_reader.jump_to(self.pdf.page(), bottom, &self.pdf);
         }
         self.update_pdf_reader(cx);
         if old_page != self.page || matches!(action, pdf::Action::Jump(_)) {
@@ -801,6 +821,7 @@ impl PreviewWindow {
     }
     fn set_pdf_reader_mode(&mut self, mode: fm_application::preview_model::pdf_reader::Mode, cx: &mut Context<Self>) {
         if self.page_disabled_reason(26).is_some() { return; }
+        pdf_navigation::remember_layout(mode, cx);
         if self.pdf_reader.set_mode(mode) {
             if self.pdf_text.text_enabled() { self.pdf_text_action(pdf_text_host::Action::ShowPage, cx); }
             self.update_pdf_geometry(false);
@@ -813,6 +834,14 @@ impl PreviewWindow {
             self.pdf_reader.set_mode(self.pdf_reader.reading_mode());
         }
         self.pdf_action(pdf::Action::Jump(page.saturating_add(1)), cx);
+    }
+
+    fn pdf_jump_edge(&mut self, bottom: bool, cx: &mut Context<Self>) {
+        if self.pdf_reader.mode() == fm_application::preview_model::pdf_reader::Mode::Overview {
+            self.pdf_reader.set_mode(self.pdf_reader.reading_mode());
+        }
+        let page = if bottom { self.pdf.pages() } else { 1 };
+        self.apply_pdf_action(pdf::Action::Jump(page), bottom, cx);
     }
     pub(crate) fn enter_pdf_fullscreen(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !w.is_fullscreen() { self.toggle_pdf_fullscreen(w, cx); }
@@ -867,7 +896,7 @@ impl PreviewWindow {
         self.data_ticket = None; self.loading = false; self.loading_hint = false; self.loading_task = None;
         let Some(pixels) = pixels else { self.pdf_read_error = Some(UiText::message("preview.pdf.page_unavailable")); return; };
         let edge = pixels.width.max(pixels.height);
-        let key = Key { page, rotation: self.pdf.rotation().degrees(), edge: self.pdf_request_edge, kind: Kind::Full };
+        let key = Key { page, rotation: self.pdf.rotation().degrees(), edge: self.pdf_request_edge, kind: Kind::Full, band: None };
         let pinned = self.pinned; let retention = &mut self.retention;
         let rebound = self.pdf_reader.bind(&self.file, self.pdf_document_generation,
             |cache| retention.as_mut().is_some_and(|retention| retention.retain(pinned, base.saturating_add(cache))), cx);
@@ -892,12 +921,9 @@ impl PreviewWindow {
         self.displayed = Some((self.file.clone(), page)); self.pages = pages; self.page = page;
         self.pdf.set_pages(pages.unwrap_or(0)); self.pdf.apply(pdf::Action::Jump(page.saturating_add(1)));
         if rebound {
-            if let Some(position) = self.pdf_document().and_then(|document| pdf_navigation::last_position(&document, cx))
-                .filter(|position| position.anchor.page < self.pdf.pages())
-            {
-                position.apply(&mut self.pdf, &mut self.pdf_reader);
-                self.page = self.pdf.page();
-            }
+            let document = self.pdf_document();
+            pdf_navigation::restore_reading(document.as_ref(), &mut self.pdf, &mut self.pdf_reader, cx);
+            self.page = self.pdf.page();
         }
         self.pdf_page_size = native_dip.map(|(w, h)| pdf::Size::new(w, h));
         self.pdf_decoded = Some((page, self.pdf.rotation(), edge));
@@ -944,13 +970,57 @@ impl PreviewWindow {
         let pdf_page_input = cx.new(|cx| {
             let mut input = crate::input::Input::pdf("preview.pdf.page_number", theme.clone(), cx);
             input.set_pdf_page_alignment();
+            input.chrome = false;
             input
         });
         cx.subscribe(&pdf_page_input, |s, _, _: &crate::input::Submitted, cx| s.submit_pdf_page(cx)).detach();
-        let pdf_zoom_input = cx.new(|cx| crate::input::Input::pdf_zoom(theme.clone(), cx));
+        let pdf_zoom_input = cx.new(|cx| {
+            let mut input = crate::input::Input::pdf_zoom(theme.clone(), cx);
+            input.chrome = false;
+            input
+        });
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Submitted, cx| s.submit_pdf_zoom(cx)).detach();
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Cancelled, cx| s.sync_pdf_zoom_input(cx)).detach();
         cx.subscribe(&pdf_zoom_input, |s, _, _: &crate::input::Blurred, cx| s.sync_pdf_zoom_input(cx)).detach();
+        let reader_zoom_input = cx.new(|cx| {
+            let mut input = crate::input::Input::pdf_zoom(theme.clone(), cx);
+            input.chrome = false;
+            input
+        });
+        cx.subscribe(&reader_zoom_input, |s, _, _: &crate::input::Submitted, cx| s.submit_reader_or_image_zoom(cx)).detach();
+        cx.subscribe(&reader_zoom_input, |s, _, _: &crate::input::Cancelled, cx| s.sync_reader_or_image_zoom_now(cx)).detach();
+        cx.subscribe(&reader_zoom_input, |s, _, _: &crate::input::Blurred, cx| s.sync_reader_or_image_zoom_now(cx)).detach();
+        let search_hit_input = cx.new(|cx| {
+            let mut input = crate::input::Input::pdf("0", theme.clone(), cx);
+            input.set_pdf_page_alignment();
+            input.chrome = false;
+            input
+        });
+        cx.subscribe(&search_hit_input, |s, _, _: &crate::input::Submitted, cx| s.submit_search_hit_jump(cx)).detach();
+        let tree_search_query = cx.new(|cx| {
+            let mut query = crate::input::Input::preview_find("preview.find.placeholder", theme.clone(), cx);
+            query.chrome = false;
+            query
+        });
+        cx.observe(&tree_search_query, |s, input, cx| {
+            if !s.tree_search_open { return; }
+            let text = input.read(cx).buffer.text.clone();
+            if let Some(catalog) = s.catalog.as_ref().filter(|c| c.archive) {
+                s.archive_tree.set_search(&text, catalog);
+                cx.notify();
+            } else if s.markdown_navigation.json.available() {
+                s.markdown_navigation.json.set_search(&text);
+                cx.notify();
+            }
+        }).detach();
+        cx.subscribe(&tree_search_query, |s, _, _: &crate::input::Submitted, cx| {
+            if s.catalog.as_ref().is_some_and(|c| c.archive) {
+                s.archive_tree.step_search_state(true);
+            } else if s.markdown_navigation.json.available() {
+                s.markdown_navigation.json.step_search_state(true);
+            }
+            cx.notify();
+        }).detach();
         let pdf_query=cx.new(|cx| {
             let mut query = crate::input::Input::preview_find("preview.pdf.search.placeholder",theme.clone(),cx);
             query.chrome = false;
@@ -1028,6 +1098,16 @@ impl PreviewWindow {
             image_zoom: 1.,
             image_detail: Default::default(),
             image_pan: Default::default(),
+            capsule_drag: Default::default(),
+            zoom_pill: Default::default(),
+            reader_zoom_input,
+            scrubber: Default::default(),
+            pin_epoch: 0,
+            search_flyout_epoch: 0,
+            search_hit_input,
+            tree_search_open: false,
+            tree_search_query,
+            image_wheel_switch_at: None,
             image_focus: std::array::from_fn(|_|cx.focus_handle()),
             fallback_focus: std::array::from_fn(|_|cx.focus_handle()),
             fallback_actions: Vec::new(),
@@ -1084,7 +1164,7 @@ impl PreviewWindow {
             theme,
             selection,
             selection_subscription: Some(selection_subscription),
-            shared_data: None, data_selection: None, data_ticket: None, document: None, catalog: None, folder_size:Default::default(), markdown_images: Default::default(), markdown_navigation: Default::default(), local_document_mode: Default::default(),
+            shared_data: None, data_selection: None, data_ticket: None, document: None, catalog: None, archive_tree: Default::default(), folder_size:Default::default(), markdown_images: Default::default(), markdown_navigation: Default::default(), local_document_mode: Default::default(),
             bridge: None,
             hwnd: 0,
             commands: vec![],
@@ -1214,20 +1294,34 @@ impl PreviewWindow {
         self.follow_registration = Some((slot, handle));
     }
     pub fn document(&self) -> Option<Arc<fm_application::preview_model::markdown::Document>> { self.document.clone() }
-    pub fn document_mode(&self) -> fm_application::preview_model::markdown::Mode {
+    pub fn document_mode(&self, cx: &App) -> fm_application::preview_model::markdown::Mode {
         if is_epub(&self.file.path) || crate::office_native::eligible(&self.file.path) {
             return fm_application::preview_model::markdown::Mode::Rendered;
         }
-        self.shared_preview_data().map_or(self.local_document_mode, |data| data.borrow().document_mode())
+        if json_reader::is_json(&self.file.path) { return json_reader::preferred_mode(cx); }
+        markdown_view::preferred_mode(&self.file.path, cx)
+            .unwrap_or_else(|| self.shared_preview_data().map_or(self.local_document_mode, |data| data.borrow().document_mode()))
     }
     pub fn set_document_mode(&mut self, mode: fm_application::preview_model::markdown::Mode, cx: &mut Context<Self>) {
-        if self.document_mode() != mode { self.animate_next = true; self.content_revision = self.content_revision.wrapping_add(1); }
+        if self.document_mode(cx) != mode { self.animate_next = true; self.content_revision = self.content_revision.wrapping_add(1); }
+        if json_reader::is_json(&self.file.path) {
+            json_reader::save_mode(mode, cx);
+            cx.notify();
+            return;
+        }
+        if markdown_view::save_mode(&self.file.path, mode, cx) {
+            cx.notify();
+            return;
+        }
         self.local_document_mode = mode;
         if let Some(data) = self.shared_preview_data() {
             let owner = { let mut data = data.borrow_mut(); data.set_document_mode(mode); data.owner.clone() };
             if let Some(owner) = owner { cx.defer(move |cx| { let _ = owner.update(cx, |_, cx| cx.notify()); }); }
         }
         cx.notify();
+    }
+    fn wrap_text(&self, cx: &App) -> bool {
+        markdown_view::display_preferences(&self.file.path, cx).map_or(self.code_wrap, |prefs| prefs.wrap)
     }
     fn drain_native_visibility_trace(&mut self) {
         let Some(observer) = self.native_visibility_trace.as_mut() else { return; };
@@ -1272,7 +1366,7 @@ impl PreviewWindow {
         let owner = cx.entity().downgrade();
         let revision = self.content_revision;
         let file = self.file.clone();
-        let scroll = self.markdown_navigation.scroll(self.document_mode()).clone();
+        let scroll = self.markdown_navigation.scroll(self.document_mode(cx)).clone();
         // The scroll viewport includes the real title and border in its complement.
         // Measure the unconstrained card here, after text and long paths wrap.
         body.relative().child(canvas(|_,_,_| (), move |bounds,_,w,cx| {
@@ -1310,7 +1404,8 @@ impl PreviewWindow {
         self.information_needs_fit=false;
         if self.mode==PaneMode::Information{self.information_restore_size=Some(size(px(preferred.size.width),px(preferred.size.height)));}
         let settings=crate::shared_preferences::entity(cx);
-        if let Err(error)=settings.update(cx,|settings,cx|settings.remember_preview_window_size(&self.file,preferred,cx)){
+        let directory = self.information.as_ref().is_some_and(|info| info.file == self.file && info.is_dir);
+        if let Err(error)=settings.update(cx,|settings,cx|settings.remember_preview_window_size(&self.file,directory,preferred,cx)){
             record(serde_json::json!({"event":"preview_size_save_pending","hwnd":self.hwnd,"error":error}));
         }
         true
@@ -1328,7 +1423,7 @@ impl PreviewWindow {
                 let markdown_route = self.markdown_frame.as_ref().and_then(|frame| frame.borrow().routes.get(&request.request.target_node).cloned());
                 if let Some(semantic::Route::Markdown{session,file,run,..}) = markdown_route {
                     if markdown_view::outline_a11y::host_matches(session,self.session.id,file==self.file,
-                        self.mode==PaneMode::Preview && self.document_mode()==fm_application::preview_model::markdown::Mode::Rendered) {
+                        self.mode==PaneMode::Preview && self.document_mode(cx)==fm_application::preview_model::markdown::Mode::Rendered) {
                         if request.request.action==Action::Focus {self.focus_visibility.keyboard.set(true);}
                         self.markdown_actions.push((run,request.request.action,request.request.data));
                     }
@@ -1380,12 +1475,13 @@ impl PreviewWindow {
                         110 => self.commands.push(27),
                         111 => self.commands.push(25),
                         157 => self.commands.push(31),
+                        158 => self.commands.push(32),
                         130 => self.commands.push(28),
                         128..=129 => self.fallback_actions.push((node-128)as u8),
-                        120..=125 | 171..=172 | image_host::FIT_CONTROL => if let Some(action) = match node {
+                        120..=125 | 171..=172 => if let Some(action) = match node {
                             120=>Some(image_tools::Action::ZoomOut),121=>Some(image_tools::Action::ResetZoom),122=>Some(image_tools::Action::ZoomIn),
                             123=>Some(image_tools::Action::TogglePlaying),125=>Some(image_tools::Action::ToggleLoop),
-                            image_host::FIT_CONTROL=>Some(image_tools::Action::Fit),171=>Some(image_tools::Action::StepFrame(false)),172=>Some(image_tools::Action::StepFrame(true)),_=>None,
+                            171=>Some(image_tools::Action::StepFrame(false)),172=>Some(image_tools::Action::StepFrame(true)),_=>None,
                         } {self.image_actions.push(action);},
                         80..=86 => self.commands.push((node - 80) as u8 + 10),
                         OFFICE_VIEW => dirty |= self.switch_office_view(cx),
@@ -1409,7 +1505,7 @@ impl PreviewWindow {
                         }
                     }
                 } else if node == text_reader::NODE_BASE+self.markdown_navigation.reader.borrow().generation && request.request.action == Action::SetValue {
-                    if self.mode==PaneMode::Preview && !self.code_wrap {
+                    if self.mode==PaneMode::Preview && !self.wrap_text(cx) {
                         if let Some(ActionData::NumericValue(value))=request.request.data {dirty|=self.markdown_navigation.reader.borrow().set(value);}
                     }
                 } else if node == 140 && request.request.action == Action::SetValue {
@@ -1463,6 +1559,7 @@ impl PreviewWindow {
                           if let Some((_, image)) = self.pdf_reader.surface.images.get(&fm_application::preview_model::pdf_reader::Key {
                             page, rotation: self.pdf.rotation().degrees(), edge: 1,
                             kind: fm_application::preview_model::pdf_reader::Kind::Full,
+                            band: None,
                         }) {
                             self.displayed = Some((self.file.clone(), page));
                             self.pdf_decoded = Some((page, self.pdf.rotation(), image.actual_edge()));
@@ -1535,6 +1632,7 @@ impl PreviewWindow {
                         self.content_revision += 1;
                     }
                     self.displayed = Some((self.file.clone(), page));
+                    self.archive_tree.clear();
                     self.catalog = catalog;
                     self.begin_folder_size(ticket,cx);
                     self.document = document;
@@ -1602,6 +1700,10 @@ impl PreviewWindow {
         self.displayed = None;
         self.document = None;
         self.catalog = None;
+        self.archive_tree.clear();
+        self.tree_search_open = false;
+        self.zoom_pill.reset();
+        self.scrubber.reset();
         self.text.clear();
         self.clear_image(cx);
         if let Some(retention) = &mut self.retention { retention.clear(); }
@@ -1742,6 +1844,10 @@ impl PreviewWindow {
         self.displayed = None;
         self.document = None;
         self.catalog = None;
+        self.archive_tree.clear();
+        self.tree_search_open = false;
+        self.zoom_pill.reset();
+        self.scrubber.reset();
         self.cancel_preview();
         self.session.cancel(Lane::Directory);
         self.clear_media(cx);
@@ -1825,7 +1931,9 @@ impl PreviewWindow {
             // Commit an already finished native gesture to the outgoing file.
             self.drain_size_memory(cx);
             let settings = crate::shared_preferences::entity(cx);
-            self.user_size_record = size_preferences::read(&settings.read(cx).prefs, &file);
+            let directory = self.selection.read(cx).information.as_ref()
+                .is_some_and(|info| info.file == file && info.is_dir);
+            self.user_size_record = settings.update(cx, |settings, cx| settings.preview_window_size(&file, directory, cx));
             self.preview_size_pending = !self.steady_navigation;
             self.information_restore_size = None;
             if let Some(observer) = &self.size_observer {
@@ -1916,6 +2024,7 @@ impl PreviewWindow {
             edge: self.pdf_painting.map_or_else(|| self.pdf_viewport.map_or(1400, |viewport|
                 (viewport.width.max(viewport.height) * viewport.scale * self.image_zoom).ceil().clamp(500., 2000.) as u32), |painting| painting.render_edge),
             rotation: self.pdf.rotation().degrees(),
+            band: None,
         };
         self.pdf_request_edge = options.edge;
         self.image_request_edge = options.edge;
@@ -2018,6 +2127,7 @@ impl PreviewWindow {
             }
             if let Some(retention) = &mut self.retention { let _ = retention.retain(false, retention.bytes()); }
             self.pinned = false;
+            self.pin_epoch = self.pin_epoch.wrapping_add(1);
             cx.defer(move |cx| {
                 let rebound = owner.update(cx, |s, cx| {
                     let previous = *s.quick_preview.borrow();
@@ -2045,8 +2155,11 @@ impl PreviewWindow {
             record(serde_json::json!({"event":"preview_topmost_failed","pinned":true,"error":error.to_string()}));
             return;
         }
-        self.local_document_mode = self.document_mode();
+        if !text_reader::is_markdown(&self.file.path) {
+            self.local_document_mode = self.document_mode(cx);
+        }
         self.pinned = true;
+        self.pin_epoch = self.pin_epoch.wrapping_add(1);
         self.release_following();
         if let (Some(data), Some(ticket)) = (&self.shared_data, self.data_ticket.take()) {
             data.borrow_mut().detach(ticket);
@@ -2061,7 +2174,7 @@ impl PreviewWindow {
         }
         if command==29{return (!self.folder_size.running||self.folder_size.cancelling).then(||fm_settings::localization::tr("统计已结束或正在取消"));}
         if command==28 {return (self.mode!=PaneMode::Preview||self.loading||!(text_reader::supported(&self.file.path)||self.fallback_hex().is_some())).then(||fm_settings::localization::tr("preview.code.not_ready"));}
-        if command == 30 { return None; }
+        if matches!(command, 25 | 30 | 32) { return None; }
         if matches!(command, 17 | 18) {
             return (self.mode != PaneMode::Preview || self.document.is_none())
                 .then(|| fm_settings::localization::tr("Markdown 预览尚未就绪"));
@@ -2245,7 +2358,7 @@ impl PreviewWindow {
             22 => self.pdf_action(pdf::Action::FitWidth, cx),
             23 => self.pdf_action(pdf::Action::RotateClockwise, cx),
             24 => self.submit_pdf_page(cx),
-            25 => self.open_pdf_menu(w, cx),
+            25 => self.open_preview_menu(w, cx),
             26 => self.set_pdf_reader_mode(if self.pdf_reader.mode() == fm_application::preview_model::pdf_reader::Mode::Single {
                 fm_application::preview_model::pdf_reader::Mode::Continuous
             } else { fm_application::preview_model::pdf_reader::Mode::Single }, cx),
@@ -2257,7 +2370,14 @@ impl PreviewWindow {
                 cx.notify();
             }
             31 => self.toggle_pdf_fullscreen(w, cx),
-            28 => {self.code_wrap=!self.code_wrap;self.epoch=self.epoch.wrapping_add(1);cx.notify();}
+            32 => w.zoom_window(),
+            28 => {
+                if !markdown_view::change_display_preferences(&self.file.path, cx, |prefs| prefs.wrap = !prefs.wrap) {
+                    self.code_wrap = !self.code_wrap;
+                }
+                self.epoch = self.epoch.wrapping_add(1);
+                cx.notify();
+            }
             _ => self.close(w, cx),
         }
     }
@@ -2267,14 +2387,26 @@ impl PreviewWindow {
         self.pdf_menu_focus.borrow_mut().clear();
         self.pdf_menu_requests.clear();
     }
-    fn open_pdf_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        use crate::chrome_ui::{menu::{MenuEvent, MenuView}, model::Item};
+    fn open_preview_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_preview_menu_at(None, w, cx);
+    }
+    pub(super) fn open_preview_menu_at(&mut self, custom_anchor: Option<Point<Pixels>>, w: &mut Window, cx: &mut Context<Self>) {
+        use crate::chrome_ui::{Icon, menu::{MenuEvent, MenuView}, model::Item};
+        use crate::ui_catalog::Glyph;
         if self.pdf_menu.is_some() {
-            self.discard_pdf_menu(); w.focus(&self.button_focus[25]); cx.notify(); return;
+            self.discard_pdf_menu();
+            if custom_anchor.is_none() {
+                w.focus(&self.button_focus[25]);
+                cx.notify();
+                return;
+            }
         }
-        if self.page_disabled_reason(25).is_some() { return; }
         let tr = fm_settings::localization::tr;
-        let mut model = pdf_controls::overflow_model(pdf_controls::Overflow {
+        let previewing = self.mode == PaneMode::Preview;
+        let pdf_ready = previewing && self.available && self.pdf_page_size.is_some();
+        let image_ready = previewing && self.available && self.image.is_some() && self.media.is_none() && !pdf_ready;
+        let mut icons = std::collections::BTreeMap::<u64, Icon>::new();
+        let mut model = if pdf_ready { pdf_controls::overflow_model(pdf_controls::Overflow {
             fit: vec![
                 Item::command(320021, tr("preview.pdf.fit_page")).selected(self.pdf.mode() == pdf::Mode::FitPage).radio(320021),
                 Item::command(320022, tr("preview.pdf.fit_width")).selected(self.pdf.mode() == pdf::Mode::FitWidth).radio(320021),
@@ -2282,41 +2414,136 @@ impl PreviewWindow {
             rotate: Item::command(320023, tr("preview.pdf.rotate_clockwise")),
             reading_mode: Some(pdf_controls::reading_modes(320040, self.pdf_reader.mode())),
             thumbnails: Some(Item::command(320027, tr("preview.pdf.thumbnails")).selected(self.pdf_reader.thumbnails_enabled())),
-            jump: Some(Item::command(320024, tr("preview.pdf.jump"))),
-        });
-        model.items.extend([
-            Item::separator(),
-            pdf_controls::quality_menu(320047, self.pdf.quality()),
-            Item::command(320030,tr("preview.pdf.text.title")),
-            Item::command(320031,tr("preview.pdf.outline.title")),
-            Item::command(320032,tr("preview.pdf.search.placeholder")),
-            Item::command(320033,tr("compression.command")),
-        ]);
-        model.items.push(Item::separator());
-        if !self.pdf_toolbar_plan(self.theme.read(cx), w).zoom_steps {
-            model.items.push(Item::heading(fm_settings::localization::format("preview.pdf.status",&[
-                ("page",self.pdf.page_number().to_string()),("pages",self.pdf.pages().to_string()),
-                ("percent",format!("{:.0}",self.pdf.effective_percent())),("degrees",self.pdf.rotation().degrees().to_string())
-            ])));
+            jump: Some(Item::command(320024, tr("preview.pdf.jump")).shortcut("Ctrl+G")),
+        }) } else { crate::chrome_ui::model::Model::plain(Vec::new()) };
+        if pdf_ready {
+            icons.extend([
+                (320021, Icon::Shared(Glyph::RestoreWindow)),
+                (320022, Icon::Shared(Glyph::View)),
+                (320023, Icon::Shared(Glyph::Rotate)),
+                (320040, Icon::Shared(Glyph::View)),
+                (320027, Icon::RightPane),
+                (320024, Icon::Shared(Glyph::PageJump)),
+                (320020, Icon::Shared(Glyph::Add)),
+                (320019, Icon::Shared(Glyph::Minimize)),
+                (320047, Icon::Shared(Glyph::Settings)),
+                (320032, Icon::Shared(Glyph::Search)),
+                (320030, Icon::Shared(Glyph::Document)),
+                (320031, Icon::List),
+                (320033, Icon::Compress),
+                (320035, Icon::Shared(if w.is_fullscreen() { Glyph::RestoreWindow } else { Glyph::Maximize })),
+            ]);
+            model.items.extend([
+                Item::separator(),
+                Item::command(320020, tr("preview.pdf.zoom_in")).shortcut("Ctrl++").enabled(self.page_disabled_reason(20).is_none()),
+                Item::command(320019, tr("preview.pdf.zoom_out")).shortcut("Ctrl+-").enabled(self.page_disabled_reason(19).is_none()),
+                pdf_controls::quality_menu(320047, self.pdf.quality()),
+                Item::separator(),
+                Item::command(320032, tr("preview.find.label")).shortcut("Ctrl+F"),
+                Item::command(320030, tr("preview.pdf.text.title")).selected(self.pdf_text.text_enabled()),
+                Item::command(320031, tr("preview.pdf.outline.title")).selected(self.pdf_text.navigation.outline()),
+                Item::separator(),
+                Item::command(320033, tr("compression.command")),
+                Item::command(320035, tr(if w.is_fullscreen() { "preview.pdf.exit_fullscreen" } else { "preview.pdf.fullscreen" })).shortcut("F11"),
+            ]);
         }
-        model.items.extend([
-            Item::command(320019,tr("preview.pdf.zoom_out")).enabled(self.pdf.effective_percent()>f32::from(pdf::MIN_PERCENT)),
-            Item::command(320020,tr("preview.pdf.zoom_in")).enabled(self.pdf.effective_percent()<f32::from(pdf::MAX_PERCENT))]);
-        let bounds = self.pdf_menu_bounds.get();
-        let anchor = bounds.map_or(point(px(12.), px(72.)), |bounds| bounds.bottom_left());
+        if image_ready {
+            icons.extend([
+                (320051, Icon::Shared(Glyph::RestoreWindow)),
+                (320052, Icon::Shared(Glyph::View)),
+                (320054, Icon::Shared(Glyph::Add)),
+                (320053, Icon::Shared(Glyph::Minimize)),
+                (320033, Icon::Compress),
+            ]);
+            model.items.extend([
+                Item::command(320051, tr("preview.image.fit")).shortcut("0").selected(self.image_detail.fit),
+                Item::command(320052, "100%").shortcut("1").enabled(self.image_pixel_dimensions().is_some()),
+                Item::separator(),
+                Item::command(320054, tr("preview.image.zoom_in")).shortcut("Ctrl++"),
+                Item::command(320053, tr("preview.image.zoom_out")).shortcut("Ctrl+-"),
+                Item::separator(),
+                Item::command(320033, tr("compression.command")),
+            ]);
+        }
+        let json_tree = self.markdown_navigation.json.available()
+            && self.document_mode(cx) == fm_application::preview_model::markdown::Mode::Rendered;
+        if self.page_disabled_reason(28).is_none() && !image_ready && !pdf_ready && !json_tree
+            && self.catalog.is_none() && self.media.is_none() {
+            icons.insert(320036, Icon::List);
+            model.items.push(Item::command(320036, tr("换行")).selected(self.wrap_text(cx)));
+        }
+        let can_choose_document_mode = previewing && self.document.is_some()
+            && (text_reader::is_markdown(&self.file.path) || self.markdown_navigation.json.available());
+        if can_choose_document_mode {
+            use fm_application::preview_model::markdown::Mode;
+            let rendered = self.document_mode(cx) == Mode::Rendered;
+            let kind = if json_reader::is_json(&self.file.path) { "preview.json.tree" } else { "渲染" };
+            icons.insert(320055, Icon::Tree);
+            icons.insert(320056, Icon::Shared(Glyph::Document));
+            model.items.push(Item::command(320055, tr(kind)).selected(rendered).radio(320055));
+            model.items.push(Item::command(320056, tr("源码")).selected(!rendered).radio(320055));
+        }
+        if previewing && self.reader_zoom != 100 {
+            icons.insert(320037, Icon::Shared(Glyph::RestoreWindow));
+            model.items.push(Item::command(320037, tr("preview.reader.reset_zoom")).shortcut("Ctrl+0"));
+        }
+        if !model.items.is_empty() { model.items.push(Item::separator()); }
+        if self.shows_default_open() {
+            icons.insert(320034, Icon::Shared(Glyph::Open));
+            model.items.push(Item::command(320034, tr("preview.unavailable.open")).enabled(self.available));
+        }
+        if !self.aggregate {
+            icons.insert(320038, Icon::Shared(if previewing { Glyph::Info } else { Glyph::Preview }));
+            model.items.push(Item::command(320038, tr(if previewing { "信息" } else { "预览" })));
+            if previewing {
+                icons.insert(320039, Icon::Shared(Glyph::Copy));
+                model.items.push(Item::command(320039, tr("preview.unavailable.copy_path")));
+            }
+        }
+        model.items.push(Item::separator());
+        icons.insert(320050, Icon::Shared(Glyph::Refresh));
+        model.items.push(Item::command(320050, tr("刷新")).shortcut("F5"));
+        let bounds = if custom_anchor.is_some() { None } else { self.pdf_menu_bounds.get() };
+        let anchor = custom_anchor.unwrap_or_else(|| bounds.map_or(point(px(12.), px(44.)), |bounds| bounds.bottom_left()));
+        let from_context = custom_anchor.is_some();
         let theme = self.theme.read(cx).clone();
-        let menu = cx.new(|cx| { let mut menu = MenuView::new(theme, model, anchor, cx); menu.opener_bounds = bounds; menu.pdf_overflow=true; menu });
-        let file = self.file.clone(); let generation = self.pdf_document_generation;
+        let menu = cx.new(|cx| {
+            let mut menu = MenuView::new(theme, model, anchor, cx);
+            menu.icons = icons;
+            menu.opener_bounds = bounds;
+            menu.pdf_overflow = !from_context;
+            menu
+        });
+        let file = self.file.clone(); let generation = self.load_generation;
         self.pdf_menu_subscription = Some(cx.subscribe_in(&menu, w, move |s, _, event: &MenuEvent, w, cx| {
-            let live = s.available && s.file == file && s.pdf_document_generation == generation;
+            let live = s.file == file && s.load_generation == generation;
             let invoke = match event { MenuEvent::Invoke(id) => Some(*id), _ => None };
-            s.discard_pdf_menu(); w.focus(&s.button_focus[25]);
+            s.discard_pdf_menu();
+            if from_context { w.focus(&s.focus); } else { w.focus(&s.button_focus[25]); }
             if live {
                 match invoke {
                     Some(320030) => s.pdf_text_action(pdf_text_host::Action::ToggleText, cx),
                     Some(320031) => s.pdf_text_action(pdf_text_host::Action::ToggleOutline, cx),
-                    Some(320032) => s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx),
+                    Some(320032) => {
+                        if !s.pdf_text.search_expanded() {
+                            s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx);
+                        }
+                        w.focus(&s.pdf_query.read(cx).focus);
+                    }
                     Some(320033) => crate::file_compression::start(s.file.path.clone(),s.theme.clone(),w,cx),
+                    Some(320034) => s.fallback_action(0,cx),
+                    Some(320035) => s.toggle_pdf_fullscreen(w,cx),
+                    Some(320036) => s.activate_button(28,w,cx),
+                    Some(320037) => s.activate_button(30,w,cx),
+                    Some(320038) => s.set_mode(if s.mode == PaneMode::Preview { PaneMode::Information } else { PaneMode::Preview }, cx),
+                    Some(320039) => s.fallback_action(1,cx),
+                    Some(320050) => s.refresh(cx),
+                    Some(320051) => s.image_action(image_tools::Action::Fit,cx),
+                    Some(320052) => s.image_action(image_tools::Action::ResetZoom,cx),
+                    Some(320053) => s.image_action(image_tools::Action::ZoomOut,cx),
+                    Some(320054) => s.image_action(image_tools::Action::ZoomIn,cx),
+                    Some(320055) => s.activate_button(17,w,cx),
+                    Some(320056) => s.activate_button(18,w,cx),
                     Some(320048) => pdf_controls::set_quality(pdf::Quality::Standard, cx),
                     Some(320049) => pdf_controls::set_quality(pdf::Quality::High, cx),
                     Some(320019) => s.pdf_action(pdf::Action::ZoomOut, cx),
@@ -2324,7 +2551,7 @@ impl PreviewWindow {
                     Some(320021) => s.pdf_action(pdf::Action::FitPage, cx),
                     Some(320022) => s.pdf_action(pdf::Action::FitWidth, cx),
                     Some(320023) => s.pdf_action(pdf::Action::RotateClockwise, cx),
-                    Some(320024) => s.submit_pdf_page(cx),
+                    Some(320024) => w.focus(&s.pdf_page_input.read(cx).focus),
                     Some(320027) => {s.pdf_text.navigation.toggle_mode(pdf_navigation::Mode::Thumbnails);s.pdf_reader.set_thumbnails(s.pdf_text.navigation.thumbnails());s.update_pdf_reader(cx);}
                     Some(320041..=320044) => {
                         use fm_application::preview_model::pdf_reader::Mode;
@@ -2338,7 +2565,7 @@ impl PreviewWindow {
         }));
         w.focus(&menu.focus_handle(cx)); self.pdf_menu = Some(menu); cx.notify();
     }
-    fn pdf_surface(&mut self, theme: &ThemeSnapshot, frame: &semantic::Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
+    fn pdf_surface(&mut self, w: &Window, theme: &ThemeSnapshot, frame: &semantic::Frame, width:f32, cx: &mut Context<Self>) -> AnyElement {
         use fm_application::preview_model::pdf_reader::{Kind, Mode};
         let generation = self.pdf_document_generation;
         let overview = self.pdf_reader.mode() == Mode::Overview;
@@ -2378,7 +2605,7 @@ impl PreviewWindow {
         let overview_owner = cx.weak_entity();
         let selected = self.pdf.page();
         let body = if let Some(plan) = &plan {
-            self.pdf_reader.surface.pages(&plan.body, theme, page_label, |info, visual| {
+            self.pdf_reader.surface.pages(&plan.body, &plan.bands, theme, page_label, |info, visual| {
                 if overview {
                     let page = info.page;
                     let focus = overview_focus[&page].clone();
@@ -2414,13 +2641,36 @@ impl PreviewWindow {
         let zoom_owner=cx.entity().downgrade();
         let zoom:pdf_reader::OnZoom=std::rc::Rc::new(move|inward,cx|zoom_owner.update(cx,|s,cx|{
             if s.pdf_document_generation!=generation||!s.available||s.mode!=PaneMode::Preview||s.pdf_page_size.is_none(){return false;}
+            s.zoom_pill.pulse_expand_app(cx);
             s.pdf_action(if inward{pdf::Action::ZoomIn}else{pdf::Action::ZoomOut},cx);true
         }).unwrap_or(false));
         let main_focus = self.focus.clone();
         // Sidebar allocation is already removed by flex; reserve the page insets
         // and a stable 8-DIP scroll gutter outside the measured scrollport.
-        let body = div().min_w_0().min_h_0().flex_1().flex().flex_col().pl(px(theme.gap))
+        let pdf_flyout = self.pdf_search_flyout(w, theme, frame, cx);
+        let wheel_pdf_owner = cx.weak_entity();
+        let on_pdf_capsule_wheel: std::rc::Rc<dyn Fn(f32, &mut Window, &mut App)> = std::rc::Rc::new(move |dy, _, cx| {
+            let _ = wheel_pdf_owner.update(cx, |s, cx| {
+                s.turn_page(dy < 0., cx);
+            });
+        });
+        let pager = (self.pdf.pages() > 0).then(|| {
+            let items = self.pdf_vertical_capsule_items(theme, frame, cx);
+            floating_capsule::vertical_overlay_with_flyout(
+                &self.capsule_drag,
+                ("preview-pdf-capsule", self.content_revision),
+                theme,
+                items,
+                pdf_flyout,
+                Some(on_pdf_capsule_wheel),
+            )
+        });
+        let body = div().relative().min_w_0().min_h_0().flex_1().flex().flex_col()
             .on_mouse_down(MouseButton::Left, move |_, w, _| w.focus(&main_focus))
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                s.open_preview_menu_at(Some(e.position), w, cx);
+                cx.stop_propagation();
+            }))
             .child(self.pdf_reader.surface.viewport_zoom("preview-pdf-reader-body".into(), body, body_measure, theme, zoom));
         let navigation_content=if self.pdf_reader.thumbnails_enabled() {
             let select_owner = cx.entity().downgrade();
@@ -2461,7 +2711,13 @@ impl PreviewWindow {
             self.pdf_reader.surface.viewport(Kind::Thumbnail, "preview-pdf-reader-thumbnails".into(), thumbnails, thumb_measure)
         } else {if !overview { self.pdf_thumb_focus.clear(); } outline};
         let body=if self.pdf_text.text_enabled(){self.pdf_text_body(theme,frame,text_action.clone(),cx)}else{body.into_any_element()};
-        let surface=pdf_navigation_ui::compose(body,navigation_content,navigation_layout,theme,|kind|self.pdf_navigation_button(kind,theme,frame,cx));
+        let mut stage = div().relative().flex_1().min_h_0().flex().flex_col().child(body);
+        if let Some(overlay) = pager {
+            stage = stage.child(overlay.observer).child(overlay.capsule).children(overlay.flyout);
+        }
+        let surface=pdf_navigation_ui::compose_compact(
+            stage.into_any_element(),
+            navigation_content,navigation_layout,theme);
         let surface=pdf_reader::reading_transition(surface,self.pdf_reader.layout_revision(),theme);
         let text_focus=self.pdf_text_focus.clone();let keyboard=text_focus.clone();let panel_open=self.pdf_text.text_enabled();
         div().flex().flex_col().flex_1().min_h_0().min_w_0()
@@ -2469,16 +2725,17 @@ impl PreviewWindow {
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if !panel_open&&keyboard.is_focused(w)&&(e.keystroke.modifiers.control||e.keystroke.modifiers.platform){let a=match e.keystroke.key.as_str(){"c"=>pdf_text_host::Action::CopySelection,"a"=>pdf_text_host::Action::SelectAll,_=>return};s.pdf_text_action(a,cx);cx.stop_propagation();}}))
             .child(surface).into_any_element()
     }
-    fn pdf_navigation_button(&mut self,kind:pdf_navigation_ui::Kind,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
+    fn pdf_navigation_button(&mut self,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
+        use pdf_text_host::Action::ToggleNavigation;
         let owner=cx.entity().downgrade();let generation=self.pdf_document_generation;
         let run:pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{
             if s.pdf_document_generation==generation{s.pdf_text_action(a,cx);}
         });});
         let focuses=&mut self.pdf_outline_focus;
-        pdf_navigation_ui::control(t,kind,&self.pdf_text.navigation,&run,|visual,c|{
-            let index=c.kind as u32;let id=153+u64::from(index);let focus=focuses.entry(u32::MAX-index).or_insert_with(||cx.focus_handle()).clone();let keyboard=focus.clone();let pointer=focus.clone();let a=c.action;
-            let visual=visual.track_focus(&focus).tab_stop(true).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if keyboard.is_focused(w)&&!e.is_held&&!e.keystroke.modifiers.modified()&&matches!(e.keystroke.key.as_str(),"enter"|"space"){s.pdf_text_action(a,cx);cx.stop_propagation();}}));
-            semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,Some(semantic::Route::Preview),Some(focus),frame).checked(c.selected).when_some(c.expanded,|e,open|e.expanded(open)).into_any_element()
+        pdf_navigation_ui::control(t,&self.pdf_text.navigation,&run,|visual,c|{
+            let focus=focuses.entry(u32::MAX).or_insert_with(||cx.focus_handle()).clone();let keyboard=focus.clone();let pointer=focus.clone();
+            let visual=visual.track_focus(&focus).tab_stop(true).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if keyboard.is_focused(w)&&!e.is_held&&!e.keystroke.modifiers.modified()&&matches!(e.keystroke.key.as_str(),"enter"|"space"){s.pdf_text_action(ToggleNavigation,cx);cx.stop_propagation();}}));
+            semantic::element(visual,153,1,fm_platform_windows::accessibility::Role::Button,c.label,Some(semantic::Route::Preview),Some(focus),frame).expanded(c.expanded).into_any_element()
         })
     }
     fn pdf_text_outline(&mut self,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement{
@@ -2630,49 +2887,509 @@ impl PreviewWindow {
         let jump=self.pdf_text.dispatch_app(action,&query,|bytes|retention.as_mut().is_some_and(|r|r.retain(pinned,base.saturating_add(bytes))),cx);
         record(serde_json::json!({"event":"pdf_text_action","host":"popup","action":format!("{:?}",action),"hits":self.pdf_text.search_hit_count(),"jump":jump,"query":self.pdf_text.search_query(),"active_hit":self.pdf_text.active_hit_index(),"active_page":self.pdf.page(),"status":format!("{:?}",self.pdf_text.search_status())}));
         if matches!(action, pdf_text_host::Action::ToggleSearch) {
+            if self.pdf_text.search_expanded() {
+                self.search_flyout_epoch = self.search_flyout_epoch.wrapping_add(1);
+            }
             self.focus_request = Some(if self.pdf_text.search_expanded() { 140 } else { 152 });
         }
         if let Some(page)=jump{self.open_pdf_page(page,cx);}
         cx.notify();
     }
-    fn pdf_toolbar_plan(&self, theme: &ThemeSnapshot, w: &mut Window) -> pdf_controls::popup_layout::Plan {
-        use pdf_controls::popup_layout::{TextWidths, plan};
-
-        let font = crate::ui_style::Typography::BODY;
+    fn pdf_vertical_capsule_items(&self, theme: &ThemeSnapshot, frame: &semantic::Frame,
+        cx: &mut Context<Self>) -> Vec<AnyElement> {
         let tr = fm_settings::localization::tr;
-        let page_total = self.pdf.pages().to_string();
-        let page_number = "8".repeat(page_total.len());
-        let percent = format!("{}%", "8".repeat(pdf::MAX_PERCENT.to_string().len()));
-        let label = |value: &str, w: &mut Window| common_header::label_width(value, font, theme, w);
-        let mode = label(tr("preview.pdf.view.page"), w).max(label(tr("preview.pdf.text.show"), w));
-        let width = f32::from(w.viewport_size().width);
-        plan(width, common_header::tool_inset(theme), theme.gap, common_header::metrics(theme).action_edge, TextWidths {
-            mode,
-            page_number: label(&page_number, w).max(label(&page_total, w)),
-            page_total: label(&format!("/ {page_total}"), w),
-            percent: label(&percent, w),
+        let field = self.pdf_page_input.read(cx);
+        let input = semantic::element(self.pdf_page_input.clone(), 104, 1,
+            fm_platform_windows::accessibility::Role::TextInput, tr("preview.pdf.jump_accessible"),
+            Some(semantic::Route::InputEntity(self.pdf_page_input.clone())), Some(field.focus.clone()), frame)
+            .value(field.buffer.text.clone());
+        let search_open = self.pdf_text.search_expanded();
+        let search_owner = cx.weak_entity();
+        let search_toggle = floating_capsule::vector_button(
+            "preview-pdf-capsule-find",
+            floating_capsule::CapsuleIcon::Search,
+            "查找文档内容 · Ctrl+F",
+            true,
+            search_open,
+            true,
+            theme,
+            move |w, cx| {
+                let _ = search_owner.update(cx, |s, cx| {
+                    s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx);
+                    if s.pdf_text.search_expanded() {
+                        w.focus(&s.pdf_query.read(cx).focus);
+                    }
+                });
+            },
+        );
+        let search_focus = self.pdf_text_button_focus[8].clone();
+        let search_el = semantic::element(
+            search_toggle, 152, 1,
+            fm_platform_windows::accessibility::Role::Button,
+            tr("preview.pdf.search.find_document"),
+            Some(semantic::Route::Preview),
+            Some(search_focus),
+            frame,
+        )
+        .checked(search_open)
+        .expanded(search_open)
+        .into_any_element();
+        pdf_controls::vertical_page_items(
+            theme,
+            self.pdf.page_number(),
+            self.pdf.pages(),
+            search_el,
+            self.button(74, tr("上一页"), 3, frame, cx).into_any_element(),
+            input.into_any_element(),
+            self.button(75, tr("下一页"), 4, frame, cx).into_any_element(),
+        )
+    }
+
+    fn sync_reader_or_image_zoom_input(&self, percent: u16, w: &Window, cx: &mut Context<Self>) {
+        if self.reader_zoom_input.read(cx).focus.is_focused(w) { return; }
+        let text = format!("{percent}%");
+        if self.reader_zoom_input.read(cx).buffer.text == text { return; }
+        self.reader_zoom_input.update(cx, |input, cx| {
+            let end = text.len();
+            input.buffer = TextBuffer { text, selection: end..end, anchor: end, ..Default::default() };
+            cx.notify();
+        });
+    }
+
+    fn sync_reader_or_image_zoom_now(&self, cx: &mut Context<Self>) {
+        let image_mode = self.mode == PaneMode::Preview && self.image.is_some()
+            && self.media.is_none() && self.pdf_page_size.is_none();
+        let percent = if image_mode {
+            (self.image_actual_zoom() * 100.).round().clamp(1., 1600.) as u16
+        } else {
+            self.reader_zoom
+        };
+        let text = format!("{percent}%");
+        self.reader_zoom_input.update(cx, |input, cx| {
+            let end = text.len();
+            input.buffer = TextBuffer { text, selection: end..end, anchor: end, ..Default::default() };
+            cx.notify();
+        });
+    }
+
+    fn submit_reader_or_image_zoom(&mut self, cx: &mut Context<Self>) {
+        let draft = self.reader_zoom_input.read(cx).buffer.text.trim().to_owned();
+        let digits = draft.strip_suffix('%').unwrap_or(&draft).trim_end();
+        let image_mode = self.mode == PaneMode::Preview && self.image.is_some()
+            && self.media.is_none() && self.pdf_page_size.is_none();
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(percent) = digits.parse::<u16>() {
+                if image_mode {
+                    self.set_image_zoom_percent(percent.clamp(25, 400), cx);
+                } else {
+                    self.reader_zoom = percent.clamp(70, 200);
+                    cx.notify();
+                }
+            }
+        }
+        self.sync_reader_or_image_zoom_now(cx);
+    }
+
+    fn sync_search_hit_input(&self, current: usize, w: &Window, cx: &mut Context<Self>) {
+        if self.search_hit_input.read(cx).focus.is_focused(w) { return; }
+        let text = current.to_string();
+        if self.search_hit_input.read(cx).buffer.text == text { return; }
+        self.search_hit_input.update(cx, |input, cx| {
+            let end = text.len();
+            input.buffer = TextBuffer { text, selection: end..end, anchor: end, ..Default::default() };
+            cx.notify();
+        });
+    }
+
+    fn submit_search_hit_jump(&mut self, cx: &mut Context<Self>) {
+        let raw = self.search_hit_input.read(cx).buffer.text.trim().to_owned();
+        let Ok(one_based) = raw.parse::<usize>() else { return; };
+        if one_based == 0 { return; }
+        if self.pdf_page_size.is_some() && self.pdf_text.search_expanded() {
+            self.pdf_text_action(pdf_text_host::Action::JumpHit(one_based), cx);
+        } else if self.tree_search_open {
+            if self.catalog.as_ref().is_some_and(|c| c.archive) {
+                self.archive_tree.jump_search_state(one_based);
+            } else if self.markdown_navigation.json.available() {
+                self.markdown_navigation.json.jump_search_state(one_based);
+            }
+            cx.notify();
+        } else if self.markdown_navigation.rendered_reader.borrow().find_is_open() {
+            text_reader::find_ui::jump_to_hit(&self.markdown_navigation.rendered_reader, one_based, cx);
+        } else if self.markdown_navigation.reader.borrow().find_is_open() {
+            text_reader::find_ui::jump_to_hit(&self.markdown_navigation.reader, one_based, cx);
+        }
+    }
+
+    fn toggle_tree_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.tree_search_open = !self.tree_search_open;
+        if self.tree_search_open {
+            self.search_flyout_epoch = self.search_flyout_epoch.wrapping_add(1);
+            let query = self.tree_search_query.read(cx).buffer.text.clone();
+            if let Some(catalog) = self.catalog.as_ref().filter(|c| c.archive) {
+                self.archive_tree.set_search(&query, catalog);
+            } else if self.markdown_navigation.json.available() {
+                self.markdown_navigation.json.set_search(&query);
+            }
+            w.focus(&self.tree_search_query.read(cx).focus);
+        } else {
+            self.archive_tree.clear_search();
+            self.markdown_navigation.json.clear_search();
+            w.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn image_gallery_position(&self) -> Option<(usize, usize)> {
+        if let Some(pos) = self.gallery.as_ref().and_then(gallery::Gallery::position) {
+            return (pos.1 > 1).then_some(pos);
+        }
+        self.navigation
+            .as_ref()
+            .filter(|nav| nav.file == self.file && nav.total > 1)
+            .map(|nav| (nav.position.saturating_add(1).min(nav.total), nav.total))
+    }
+
+    fn header_zoom_pill(
+        &self,
+        t: &ThemeSnapshot,
+        w: &Window,
+        frame: &semantic::Frame,
+        pdf_ready: bool,
+        image_metadata: bool,
+        reader_zoomable: bool,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if width < 500. {
+            return None;
+        }
+        if pdf_ready {
+            let focus = self.pdf_zoom_input.read(cx).focus.clone();
+            let input_focused = focus.is_focused(w);
+            if !input_focused { self.sync_pdf_zoom_input(cx); }
+            let current = self.pdf.effective_percent().round().clamp(
+                f32::from(pdf::MIN_PERCENT),
+                f32::from(pdf::MAX_PERCENT),
+            ) as u16;
+            let label = fm_settings::localization::format("preview.pdf.status", &[
+                ("page", self.pdf.page_number().to_string()), ("pages", self.pdf.pages().to_string()),
+                ("percent", format!("{:.0}", self.pdf.effective_percent())),
+                ("degrees", self.pdf.rotation().degrees().to_string()),
+            ]);
+            let input = semantic::element(self.pdf_zoom_input.clone(), 107, 1,
+                fm_platform_windows::accessibility::Role::TextInput, label,
+                Some(semantic::Route::InputEntity(self.pdf_zoom_input.clone())), Some(focus), frame)
+                .value(self.pdf_zoom_input.read(cx).buffer.text.clone())
+                .into_any_element();
+            let set_owner = cx.weak_entity();
+            let step_owner = cx.weak_entity();
+            return Some(zoom_pill::render(
+                &self.zoom_pill,
+                t,
+                zoom_pill::Props {
+                    current,
+                    min: pdf::MIN_PERCENT,
+                    max: pdf::MAX_PERCENT,
+                    step: 10,
+                    enabled: self.available,
+                    input,
+                    input_focused,
+                    on_set: std::rc::Rc::new(move |pct, _, cx| {
+                        let _ = set_owner.update(cx, |s, cx| {
+                            s.pdf_action(pdf::Action::Percent(pct), cx);
+                        });
+                    }),
+                    on_step: std::rc::Rc::new(move |delta, _, cx| {
+                        let _ = step_owner.update(cx, |s, cx| {
+                            let cur = s.pdf.effective_percent().round() as i16;
+                            let next = (cur + delta).clamp(pdf::MIN_PERCENT as i16, pdf::MAX_PERCENT as i16) as u16;
+                            s.pdf_action(pdf::Action::Percent(next), cx);
+                        });
+                    }),
+                },
+            ));
+        }
+        if image_metadata {
+            let current = (self.image_actual_zoom() * 100.).round().clamp(1., 1600.) as u16;
+            self.sync_reader_or_image_zoom_input(current, w, cx);
+            let input_focused = self.reader_zoom_input.read(cx).focus.is_focused(w);
+            let set_owner = cx.weak_entity();
+            let step_owner = cx.weak_entity();
+            return Some(zoom_pill::render(
+                &self.zoom_pill,
+                t,
+                zoom_pill::Props {
+                    current: current.clamp(25, 400),
+                    min: 25,
+                    max: 400,
+                    step: 10,
+                    enabled: self.available,
+                    input: self.reader_zoom_input.clone().into_any_element(),
+                    input_focused,
+                    on_set: std::rc::Rc::new(move |pct, _, cx| {
+                        let _ = set_owner.update(cx, |s, cx| s.set_image_zoom_percent(pct, cx));
+                    }),
+                    on_step: std::rc::Rc::new(move |delta, _, cx| {
+                        let _ = step_owner.update(cx, |s, cx| s.step_image_zoom_percent(delta, cx));
+                    }),
+                },
+            ));
+        }
+        if reader_zoomable {
+            let current = self.reader_zoom;
+            self.sync_reader_or_image_zoom_input(current, w, cx);
+            let input_focused = self.reader_zoom_input.read(cx).focus.is_focused(w);
+            let set_owner = cx.weak_entity();
+            let step_owner = cx.weak_entity();
+            return Some(zoom_pill::render(
+                &self.zoom_pill,
+                t,
+                zoom_pill::Props {
+                    current,
+                    min: 70,
+                    max: 200,
+                    step: 10,
+                    enabled: self.available,
+                    input: self.reader_zoom_input.clone().into_any_element(),
+                    input_focused,
+                    on_set: std::rc::Rc::new(move |pct, _, cx| {
+                        let _ = set_owner.update(cx, |s, cx| {
+                            s.reader_zoom = pct.clamp(70, 200);
+                            cx.notify();
+                        });
+                    }),
+                    on_step: std::rc::Rc::new(move |delta, _, cx| {
+                        let _ = step_owner.update(cx, |s, cx| {
+                            s.reader_zoom = (s.reader_zoom as i16 + delta).clamp(70, 200) as u16;
+                            cx.notify();
+                        });
+                    }),
+                },
+            ));
+        }
+        None
+    }
+
+    fn pdf_search_flyout(
+        &self,
+        w: &Window,
+        _t: &ThemeSnapshot,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> Option<floating_capsule::SearchFlyoutProps> {
+        if !self.pdf_text.search_expanded() {
+            return None;
+        }
+        let query_focus = self.pdf_query.read(cx).focus.clone();
+        let query_focused = query_focus.is_focused(w);
+        let query_text = self.pdf_query.read(cx).buffer.text.clone();
+        let query_chars = floating_capsule::visual_units(query_text.trim());
+        let query_input = semantic::element(
+            self.pdf_query.clone(),
+            140,
+            1,
+            fm_platform_windows::accessibility::Role::TextInput,
+            fm_settings::localization::tr("preview.pdf.search.placeholder"),
+            Some(semantic::Route::InputEntity(self.pdf_query.clone())),
+            Some(query_focus),
+            frame,
+        )
+        .focus_outline(false)
+        .value(query_text)
+        .into_any_element();
+        let current = self.pdf_text.active_hit_index();
+        let total = self.pdf_text.search_hit_count();
+        self.sync_search_hit_input(current, w, cx);
+        let index_focused = self.search_hit_input.read(cx).focus.is_focused(w);
+        let status_note = if self.pdf_text.search_busy() {
+            "正在查找…".to_owned()
+        } else if matches!(self.pdf_text.search_status(), pdf_text_host::SearchStatus::Complete) && total == 0 {
+            "未找到匹配项".to_owned()
+        } else {
+            String::new()
+        };
+        let can_nav = !self.pdf_text.search_busy() && total > 0;
+        let doc_gen = self.pdf_document_generation;
+        let prev_owner = cx.weak_entity();
+        let next_owner = cx.weak_entity();
+        let close_owner = cx.weak_entity();
+        Some(floating_capsule::SearchFlyoutProps {
+            id: "preview-pdf-search-flyout",
+            epoch: self.search_flyout_epoch,
+            query_input,
+            query_focused,
+            query_chars,
+            index_input: self.search_hit_input.clone().into_any_element(),
+            index_focused,
+            total_hits: total,
+            status_note,
+            can_navigate: can_nav,
+            on_prev: std::rc::Rc::new(move |_, cx| {
+                let _ = prev_owner.update(cx, |s, cx| {
+                    if s.pdf_document_generation == doc_gen {
+                        s.pdf_text_action(pdf_text_host::Action::PreviousHit, cx);
+                    }
+                });
+            }),
+            on_next: std::rc::Rc::new(move |_, cx| {
+                let _ = next_owner.update(cx, |s, cx| {
+                    if s.pdf_document_generation == doc_gen {
+                        s.pdf_text_action(pdf_text_host::Action::NextHit, cx);
+                    }
+                });
+            }),
+            on_close: std::rc::Rc::new(move |w, cx| {
+                let _ = close_owner.update(cx, |s, cx| {
+                    if s.pdf_document_generation == doc_gen {
+                        s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx);
+                        w.focus(&s.focus);
+                    }
+                });
+            }),
         })
     }
 
-    fn pdf_text_tools(&self,t:&ThemeSnapshot,mode_width:f32,w:&Window,frame:&semantic::Frame,cx:&mut Context<Self>)->pdf_text_controls::Parts{
+    fn reader_search_flyout(
+        &self,
+        reader: &text_reader::Shared,
+        w: &Window,
+        _t: &ThemeSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Option<floating_capsule::SearchFlyoutProps> {
+        let (query_entity, current, total, can_nav, status_note) =
+            text_reader::find_ui::flyout_parts(reader, cx)?;
+        let query_focused = query_entity.read(cx).focus.is_focused(w);
+        let query_chars = floating_capsule::visual_units(query_entity.read(cx).buffer.text.trim());
+        self.sync_search_hit_input(current, w, cx);
+        let index_focused = self.search_hit_input.read(cx).focus.is_focused(w);
+        let prev_reader = reader.clone();
+        let next_reader = reader.clone();
+        let close_reader = reader.clone();
+        Some(floating_capsule::SearchFlyoutProps {
+            id: "preview-text-search-flyout",
+            epoch: self.search_flyout_epoch,
+            query_input: query_entity.into_any_element(),
+            query_focused,
+            query_chars,
+            index_input: self.search_hit_input.clone().into_any_element(),
+            index_focused,
+            total_hits: total,
+            status_note,
+            can_navigate: can_nav,
+            on_prev: std::rc::Rc::new(move |w, cx| {
+                text_reader::find_ui::native(
+                    &prev_reader,
+                    text_reader::find_ui::Kind::Previous,
+                    fm_platform_windows::accessibility::Action::Click,
+                    None,
+                    w,
+                    cx,
+                );
+            }),
+            on_next: std::rc::Rc::new(move |w, cx| {
+                text_reader::find_ui::native(
+                    &next_reader,
+                    text_reader::find_ui::Kind::Next,
+                    fm_platform_windows::accessibility::Action::Click,
+                    None,
+                    w,
+                    cx,
+                );
+            }),
+            on_close: std::rc::Rc::new(move |w, cx| {
+                text_reader::find_ui::native(
+                    &close_reader,
+                    text_reader::find_ui::Kind::Close,
+                    fm_platform_windows::accessibility::Action::Click,
+                    None,
+                    w,
+                    cx,
+                );
+            }),
+        })
+    }
+
+    fn tree_search_flyout(
+        &self,
+        w: &Window,
+        _t: &ThemeSnapshot,
+        is_archive: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<floating_capsule::SearchFlyoutProps> {
+        if !self.tree_search_open {
+            return None;
+        }
+        let query_focused = self.tree_search_query.read(cx).focus.is_focused(w);
+        let query_text = self.tree_search_query.read(cx).buffer.text.trim().to_owned();
+        let query_chars = floating_capsule::visual_units(&query_text);
+        let (current, total) = if is_archive {
+            self.archive_tree.search_counts()
+        } else {
+            self.markdown_navigation.json.search_counts()
+        };
+        self.sync_search_hit_input(current, w, cx);
+        let index_focused = self.search_hit_input.read(cx).focus.is_focused(w);
+        let status_note = if !query_text.is_empty() && total == 0 {
+            "未找到匹配项".to_owned()
+        } else {
+            String::new()
+        };
+        let prev_owner = cx.weak_entity();
+        let next_owner = cx.weak_entity();
+        let close_owner = cx.weak_entity();
+        Some(floating_capsule::SearchFlyoutProps {
+            id: if is_archive { "preview-archive-search-flyout" } else { "preview-json-search-flyout" },
+            epoch: self.search_flyout_epoch,
+            query_input: self.tree_search_query.clone().into_any_element(),
+            query_focused,
+            query_chars,
+            index_input: self.search_hit_input.clone().into_any_element(),
+            index_focused,
+            total_hits: total,
+            status_note,
+            can_navigate: total > 0,
+            on_prev: std::rc::Rc::new(move |w, cx| {
+                let _ = prev_owner.update(cx, |s, cx| {
+                    if is_archive { s.archive_tree.step_search(false, w); }
+                    else { s.markdown_navigation.json.step_search(false, w); }
+                    cx.notify();
+                });
+            }),
+            on_next: std::rc::Rc::new(move |w, cx| {
+                let _ = next_owner.update(cx, |s, cx| {
+                    if is_archive { s.archive_tree.step_search(true, w); }
+                    else { s.markdown_navigation.json.step_search(true, w); }
+                    cx.notify();
+                });
+            }),
+            on_close: std::rc::Rc::new(move |w, cx| {
+                let _ = close_owner.update(cx, |s, cx| {
+                    if s.tree_search_open { s.toggle_tree_search(w, cx); }
+                });
+            }),
+        })
+    }
+
+    fn pdf_text_tools(&self,t:&ThemeSnapshot,w:&Window,frame:&semantic::Frame,cx:&mut Context<Self>)->pdf_text_controls::Parts{
         use pdf_text_controls::{Kind,State};
         let focus=self.pdf_query.read(cx).focus.clone();
         let query_focused = focus.is_focused(w);
         let input=semantic::element(self.pdf_query.clone(),140,1,fm_platform_windows::accessibility::Role::TextInput,fm_settings::localization::tr("preview.pdf.search.placeholder"),Some(semantic::Route::InputEntity(self.pdf_query.clone())),Some(focus),frame).focus_outline(false).value(self.pdf_query.read(cx).buffer.text.clone()).into_any_element();
         let generation=self.pdf_document_generation;let owner=cx.entity().downgrade();
         let run:pdf_text_host::OnAction=std::rc::Rc::new(move|a,_,cx|{let _=owner.update(cx,|s,cx|{if s.pdf_document_generation==generation{s.pdf_text_action(a,cx);}});});
-        let state=State{text_enabled:self.pdf_text.text_enabled(),outline_enabled:self.pdf_text.outline_enabled(),search_expanded:self.pdf_text.search_expanded(),query_focused,hit_count:self.pdf_text.search_hit_count(),current_hit:self.pdf_text.active_hit_index(),pending:self.pdf_text.search_busy(),status:self.pdf_text.search_status(),progress:self.pdf_text.search_progress()};
+        let state=State{search_expanded:self.pdf_text.search_expanded(),query_focused,hit_count:self.pdf_text.search_hit_count(),current_hit:self.pdf_text.active_hit_index(),pending:self.pdf_text.search_busy(),status:self.pdf_text.search_status(),progress:self.pdf_text.search_progress()};
         pdf_text_controls::parts(t,state,input,run,|visual,c|{
-            let id=match c.kind {Kind::Page=>151,Kind::Text=>141,Kind::Outline=>145,Kind::Find=>142,Kind::Previous=>143,Kind::Next=>144,Kind::SearchToggle=>152,Kind::CloseSearch=>156};
-            let focus=self.pdf_text_button_focus[match id {151=>7,152=>8,156=>9,_=>(id-141)as usize}].clone();let keyboard=focus.clone();let action=c.action;let enabled=c.enabled;
+            let id=match c.kind {Kind::Find=>142,Kind::Previous=>143,Kind::Next=>144,Kind::SearchToggle=>152,Kind::CloseSearch=>156};
+            let focus=self.pdf_text_button_focus[match id {152=>8,156=>9,_=>(id-141)as usize}].clone();let keyboard=focus.clone();let action=c.action;let enabled=c.enabled;
             let pointer_focus=focus.clone();
-            let visual=visual.track_focus(&focus).tab_stop(enabled).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer_focus)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if enabled&&keyboard.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){if let Some(a)=action{s.pdf_text_action(a,cx);}cx.stop_propagation();}}));
-            semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,enabled.then_some(semantic::Route::Preview),Some(focus),frame).segment_focus(matches!(c.kind,Kind::Page|Kind::Text|Kind::Outline|Kind::SearchToggle)).checked(c.selected).disabled(!enabled)
+            let visual=visual.track_focus(&focus).tab_stop(enabled).on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer_focus)).on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if enabled&&keyboard.is_focused(w)&&!e.is_held&&matches!(e.keystroke.key.as_str(),"enter"|"space"){s.pdf_text_action(action,cx);cx.stop_propagation();}}));
+            semantic::element(visual,id,1,fm_platform_windows::accessibility::Role::Button,c.label,enabled.then_some(semantic::Route::Preview),Some(focus),frame).segment_focus(c.kind==Kind::SearchToggle).checked(c.selected).disabled(!enabled)
                 .when(c.kind == Kind::SearchToggle, |button| button.expanded(c.selected)).into_any_element()
         },|visual,label|{
             let label=if label.is_empty(){fm_settings::localization::tr("preview.pdf.search.find_document").to_owned()}else{label};
             semantic::element(visual,148,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame).into_any_element()
-        },Some(mode_width))
+        },true)
     }
     fn pdf_text_body(&self,t:&ThemeSnapshot,frame:&semantic::Frame,run:pdf_text_host::OnAction,cx:&mut Context<Self>)->AnyElement{
         self.pdf_text.body_with(t,&self.pdf_text_focus,run,|a,label,visual|{
@@ -2701,23 +3418,30 @@ impl PreviewWindow {
         } else {
             self.page_disabled_reason(command)
         };
+        let pdf_hold = self.mode == PaneMode::Preview && self.available
+            && self.pdf_page_size.is_some() && matches!(command, 3 | 4);
+        let reason = if pdf_hold && self.pdf_reader.surface.body_scroll.max_offset().height > px(0.) {
+            None
+        } else { reason };
         let enabled = reason.is_none();
+        let short_pdf = cx.weak_entity();
+        let long_pdf = cx.weak_entity();
         let checked = match command {
             0 => self.pinned,
             7 => self.mode == PaneMode::Preview,
             8 => self.mode == PaneMode::Information,
-            17 => self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered,
-            18 => self.document_mode() == fm_application::preview_model::markdown::Mode::Source,
+            17 => self.document_mode(cx) == fm_application::preview_model::markdown::Mode::Rendered,
+            18 => self.document_mode(cx) == fm_application::preview_model::markdown::Mode::Source,
             21 => self.pdf.mode() == pdf::Mode::FitPage,
             22 => self.pdf.mode() == pdf::Mode::FitWidth,
             26 => self.pdf_reader.mode() == fm_application::preview_model::pdf_reader::Mode::Continuous,
             27 => self.pdf_text.navigation.open(),
-            28 => self.code_wrap,
+            28 => self.wrap_text(cx),
             _ => false,
         };
         let background = if checked && matches!(command, 0 | 17 | 18 | 22) { base.selected }
             else if matches!(command, 17 | 18) { base.canvas }
-            else if self.pdf_page_size.is_some() && matches!(command, 3 | 4 | 19 | 20 | 25) { common_header::chrome_color(&base) }
+            else if matches!(command, 0 | 2..=6 | 25 | 31 | 32) { common_header::chrome_color(&base) }
             else { base.raised };
         let t = markdown_view::colors::surface(&base, background);
         use crate::ui_catalog::{self, CommandId, CommandState};
@@ -2737,51 +3461,88 @@ impl PreviewWindow {
         let presentation =
             ui_catalog::resolve(identity, CommandState::enabled(enabled).checked(checked));
         // The card owns density; command identity/glyphs still come from the catalog.
-        let body = if command==28 {div().whitespace_nowrap().child(fm_settings::localization::tr("换行")).into_any_element()}
+        let body = if matches!(command, 17 | 18) {
+            div().whitespace_nowrap().child(label.to_owned()).into_any_element()
+        } else if command==28 {div().whitespace_nowrap().child(fm_settings::localization::tr("换行")).into_any_element()}
         else if command==29 {div().child(label.to_owned()).into_any_element()}
         else if command==30 {div().whitespace_nowrap().child(format!("{}%", self.reader_zoom)).into_any_element()}
-        else if command==31 {
-            let icon = if label == fm_settings::localization::tr("preview.pdf.exit_fullscreen") {
+        else if matches!(command, 3 | 4) && self.pdf_page_size.is_some() {
+            let icon = if command == 3 {
+                floating_capsule::CapsuleIcon::Up
+            } else {
+                floating_capsule::CapsuleIcon::Down
+            };
+            floating_capsule::vector_glyph(icon, if enabled { t.text } else { t.disabled }).into_any_element()
+        }
+        else if command == 0 {
+            let icon_color = if !enabled { t.disabled } else if checked { t.accent } else { t.text };
+            let glyph = crate::chrome_ui::controls::caption_icon(crate::ui_catalog::Glyph::Pin, icon_color);
+            if self.pin_epoch > 0 && !t.reduce_motion && t.animation_ms > 0 {
+                glyph
+                    .with_animation(
+                        ("preview-pin-motion", self.pin_epoch),
+                        Animation::new(Duration::from_millis(185)),
+                        move |el, progress| {
+                            // Subtle tactile pin press & spring settle
+                            let dip = (progress * std::f32::consts::PI).sin() * if checked { 2.2 } else { -1.6 };
+                            el.relative().top(px(dip))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                glyph.into_any_element()
+            }
+        }
+        else if command == 2 {
+            let icon_color = if !enabled { t.disabled } else { t.text };
+            crate::chrome_ui::controls::caption_icon(crate::ui_catalog::Glyph::Close, icon_color).into_any_element()
+        }
+        else if matches!(command, 31 | 32) {
+            let icon = if label == fm_settings::localization::tr("preview.pdf.exit_fullscreen")
+                || label == fm_settings::localization::tr("还原窗口") {
                 crate::ui_catalog::Glyph::RestoreWindow
             } else { crate::ui_catalog::Glyph::Maximize };
-            crate::ui_style::glyph(icon, 14., t.text).into_any_element()
+            crate::chrome_ui::controls::caption_icon(icon, t.text).into_any_element()
         }
         else if command==22 {
             div().whitespace_nowrap().child(label.to_owned()).into_any_element()
         }
         else if matches!(command,19|20) {
-            crate::ui_style::glyph(if command==19 {crate::ui_catalog::Glyph::Minimize}else{crate::ui_catalog::Glyph::Add},12.,t.muted).into_any_element()
+            let icon = if command == 19 {
+                floating_capsule::CapsuleIcon::Minus
+            } else {
+                floating_capsule::CapsuleIcon::Plus
+            };
+            floating_capsule::vector_glyph(icon, if enabled { t.text } else { t.disabled }).into_any_element()
         } else if command >= 19 {
             if matches!(command, 25..=27) {
                 crate::ui_style::glyph(match command {
                     25 => crate::ui_catalog::Glyph::More,
                     26 => crate::ui_catalog::Glyph::Document,
                     _ => crate::ui_catalog::Glyph::View,
-                }, 12., if enabled { t.text } else { t.muted }).into_any_element()
+                }, 13.5, if enabled { t.text } else { t.muted }).into_any_element()
             } else {
                 match command {
-                    23 => crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::Rotate, 16.).into_any_element(),
-                    24 => crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::PageJump, 16.).into_any_element(),
+                    23 => crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::Rotate, 14.).into_any_element(),
+                    24 => crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::PageJump, 14.).into_any_element(),
                     _ => div().child(fm_settings::localization::tr("preview.pdf.fit_page_short")).into_any_element(),
                 }
             }
         } else if let Some(icon) = presentation.spec.icon {
-            crate::ui_style::glyph(
-                icon,
-                if matches!(command, 2 | 5 | 6) {
-                    12.
-                } else {
-                    16.
-                },
-                if command == 0 && enabled { if checked { t.accent } else { t.text } } else { t.muted },
-            )
-            .into_any_element()
+            let icon_color = if !enabled {
+                t.disabled
+            } else if command == 0 && checked {
+                t.accent
+            } else {
+                t.text
+            };
+            crate::ui_style::glyph(icon, 13., icon_color).into_any_element()
         } else if matches!(command, 17 | 18 | 22 | 27) {
             div().flex_shrink_0().whitespace_nowrap().child(presentation.spec.label).into_any_element()
         } else {
             crate::ui_style::command_content(&presentation, true, &t).into_any_element()
         };
-        let label = if command >= 19 || command == 0 && self.pinned {
+        let label = if command >= 17 || command == 0 && self.pinned {
             label.to_owned()
         } else {
             presentation.spec.label.to_owned()
@@ -2792,12 +3553,23 @@ impl PreviewWindow {
         let hint = semantic_label.clone();
         let hint_theme = t.clone();
         let metrics = crate::ui_style::Metrics::new(&t);
-        let button_radius = if matches!(command, 17 | 18 | 28) {
-            metrics.control_radius.min(header_layout::document_choice_height(metrics.control_height) * 0.5)
+        let pdf_vertical_btn = self.pdf_page_size.is_some() && matches!(command, 3 | 4 | 19 | 20);
+        let button_radius = if pdf_vertical_btn {
+            floating_capsule::VERTICAL_BUTTON_EDGE * 0.5
+        } else if matches!(command, 17 | 18 | 28) {
+            common_header::metrics(&t).mode_height * 0.5
         } else {
             metrics.control_radius
         };
-        let edge=if matches!(command,0|2|5|6|31) || self.pdf_page_size.is_some() && matches!(command,3|4|19..=27) {common_header::metrics(&t).action_edge}else{metrics.control_height};
+        let edge = if pdf_vertical_btn {
+            floating_capsule::VERTICAL_BUTTON_EDGE
+        } else if matches!(command, 0 | 2..=6 | 25 | 31 | 32) || self.pdf_page_size.is_some() && matches!(command, 19..=27) {
+            common_header::title_action_edge(&t)
+        } else {
+            metrics.control_height
+        };
+        let close_danger = command == 2;
+        let danger_face = close_danger.then(|| crate::ui_style::button::Face::new(&t, crate::ui_style::button::Tone::Danger, enabled));
         semantic::element(
             div()
                 .id(("preview-button", id))
@@ -2832,9 +3604,30 @@ impl PreviewWindow {
                 })
                 .when(enabled, |d| {
                     d.cursor_pointer()
-                        .track_focus(&focus)
-                        .when(!matches!(command,17|18), |d| d.hover(|s| s.bg(crate::ui_style::command_hover_surface(&t, checked))))
-                        .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        .track_focus(&focus).tab_stop(true)
+                        .when(!matches!(command,17|18), |d| {
+                            if let Some(danger) = danger_face.as_ref() {
+                                danger.feedback(d)
+                            } else {
+                                d.hover(|s| s.bg(crate::ui_style::command_hover_surface(&t, checked)))
+                            }
+                        })
+                        .when(pdf_hold, |d| floating_capsule::with_hold(
+                            d, self.scrubber.hold(command == 4),
+                            move |w, cx| {
+                                let _ = short_pdf.update(cx, |s, cx| {
+                                    w.focus(&s.focus);
+                                    s.turn_page(command == 4, cx);
+                                });
+                            },
+                            move |w, cx| {
+                                let _ = long_pdf.update(cx, |s, cx| {
+                                    w.focus(&s.focus);
+                                    s.pdf_jump_edge(command == 4, cx);
+                                });
+                            },
+                        ))
+                        .when(!pdf_hold, |d| d.on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                             if e.is_keyboard() {
                                 cx.stop_propagation();
                                 return;
@@ -2842,7 +3635,7 @@ impl PreviewWindow {
                             w.focus(&s.button_focus[command as usize]);
                             s.activate_button(command, w, cx);
                             cx.stop_propagation();
-                        }))
+                        })))
                         .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                             if matches!(e.keystroke.key.as_str(), "enter" | "space") {
                                 if !e.is_held && !e.keystroke.modifiers.modified() {
@@ -2908,13 +3701,15 @@ impl Render for PreviewWindow {
         let shown_document = (!office_showing && !self.office_find && !workbook_content)
             .then(|| self.office_pages.document().cloned()
             .or_else(|| self.document.clone())).flatten();
-        let rendered_document = if self.mode == PaneMode::Preview && self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered {
+        let rendered_document = if self.mode == PaneMode::Preview && self.document_mode(cx) == fm_application::preview_model::markdown::Mode::Rendered {
             shown_document.as_ref()
         } else { None };
         self.markdown_images.sync(rendered_document, cx);
         self.markdown_navigation.sync(shown_document.as_ref());
+        let json_available = self.markdown_navigation.json.sync(&self.file.path, shown_document.as_ref());
+        let is_json = json_reader::is_json(&self.file.path);
         let markdown_images = self.markdown_images.images.clone();
-        self.markdown_navigation.outline.set_rendered(self.mode==PaneMode::Preview && self.document_mode()==fm_application::preview_model::markdown::Mode::Rendered);
+        self.markdown_navigation.outline.set_rendered(self.mode==PaneMode::Preview && self.document_mode(cx)==fm_application::preview_model::markdown::Mode::Rendered);
         for (run,action,data) in std::mem::take(&mut self.markdown_actions) {run(action,data.as_ref(),w,cx);}
         self.markdown_navigation.reader.borrow_mut().active=false;
         for command in [3, 4, 5, 6] {
@@ -2968,7 +3763,6 @@ impl Render for PreviewWindow {
                 360011 if self.folder_size.running && !self.folder_size.cancelling => Some(self.button_focus[29].clone()),
                 128..=129 => Some(self.fallback_focus[(node-128)as usize].clone()),
                 120..=125 => Some(self.image_focus[(node-120)as usize].clone()),
-                image_host::FIT_CONTROL => Some(self.image_focus[6].clone()),
                 171..=172 => Some(self.image_focus[(node-164)as usize].clone()),
                 100..=103 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 81) as usize].clone()),
                 107 if self.pdf_page_size.is_some() => Some(self.pdf_zoom_input.read(cx).focus.clone()),
@@ -2983,7 +3777,8 @@ impl Render for PreviewWindow {
                 141..=147 if self.pdf_page_size.is_some() => Some(self.pdf_text_button_focus[(node-141)as usize].clone()),
                 105..=106 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 82) as usize].clone()),
                 109..=110 if self.pdf_page_size.is_some() => Some(self.button_focus[(node - 83) as usize].clone()),
-                111 if self.pdf_page_size.is_some() => Some(self.button_focus[25].clone()),
+                111 => Some(self.button_focus[25].clone()),
+                158 => Some(self.button_focus[32].clone()),
                 320000..=320100 => self.pdf_menu_focus.borrow().get(&node).cloned(),
                 400000..=499999 => self.pdf_thumb_focus.get(&((node - 400000) as u32)).cloned(),
                 80..=86 if self.mode == PaneMode::Preview => self.media.as_ref().and_then(|m| {
@@ -3042,7 +3837,7 @@ impl Render for PreviewWindow {
             && self.pdf_query.read(cx).focus.is_focused(w)
         {
             let owner = if self.mode == PaneMode::Information {
-                &self.button_focus[8]
+                &self.button_focus[25]
             } else {
                 &self.pdf_text_button_focus[8]
             };
@@ -3087,8 +3882,9 @@ impl Render for PreviewWindow {
         let is_code=text_reader::is_standalone_code(&self.file.path,code_lines.is_some());
         if let Some(observer)=&self.size_observer{observer.allow(self.mode==PaneMode::Preview&&!self.aggregate);}
         self.drain_size_memory(cx);
-        let audio_only = !self.aggregate && crate::media_controls::is_audio_file(&self.file.path)
-            && !self.information.as_ref().is_some_and(|info| info.is_dir);
+        let single_file = !self.aggregate && !self.information.as_ref().is_some_and(|info| info.is_dir);
+        let reading_window = single_file.then(|| reading_window(&self.file.path)).flatten();
+        let audio_only = single_file && crate::media_controls::is_audio_file(&self.file.path);
         let audio_preview = self.mode == PaneMode::Preview && audio_only;
         let video = !self.aggregate && self.media.as_ref().is_some_and(|media| !media.read(cx).audio_only());
         let media_preview = self.mode == PaneMode::Preview && (audio_only || video);
@@ -3103,7 +3899,10 @@ impl Render for PreviewWindow {
             self.information_restore_size = None;
             self.content_height = None;
             let remembered = self.user_size_record;
-            let preferred = initial_preview_size(remembered, audio_only, &t, w.content_scale());
+            let reading_size = reading_window.map(|reader| {
+                reader.initial_size(w.display(cx).map(|display| preview_dimensions(display.bounds().size)))
+            });
+            let preferred = initial_preview_size(remembered, audio_only, reading_size, &t, w.content_scale());
             let (file, hwnd) = (self.file.clone(), self.hwnd);
             let window = w.window_handle();
             // WM_SIZE must run after GPUI releases the window and render context.
@@ -3134,6 +3933,15 @@ impl Render for PreviewWindow {
         }
         if audio_preview {
             self.auto_size_pending = false;
+        }
+        if self.auto_size_pending && reading_window.is_some() && !self.loading && self.mode == PaneMode::Preview
+            && (self.pdf_page_size.is_some() || self.document.is_some()
+                || workbook_content || office_showing || self.office_pages.document().is_some()
+                || self.catalog.as_ref().is_some_and(|catalog| catalog.archive)
+                || text_reader::supported(&self.file.path) && !self.failed_preview())
+        {
+            self.auto_size_pending = false;
+            self.content_height = None;
         }
         if self.auto_size_pending&&!self.loading&&self.mode==PaneMode::Preview&&self.user_size_locked(){self.auto_size_pending=false;}
         if self.auto_size_pending && !self.loading && self.mode == PaneMode::Preview
@@ -3211,111 +4019,103 @@ impl Render for PreviewWindow {
         if self.animation_reduce_motion!=t.reduce_motion {self.animation_reduce_motion=t.reduce_motion;if t.reduce_motion {self.animation_playback.playing=false;self.animation_task=None;}}
         let image_metadata=self.mode==PaneMode::Preview && self.image.is_some()
             && self.media.is_none() && self.pdf_page_size.is_none();
-        let (image_toolbar, animation_transport) = if image_metadata {
-            let (toolbar, transport) = self.image_controls(&t, &frame, cx);
-            (Some(toolbar), transport)
-        } else { (None, None) };
+        let (image_capsule_items, image_footer, animation_transport) = if image_metadata {
+            let (items, footer, transport) = self.image_controls(&t, &frame, cx);
+            (Some(items), footer, transport)
+        } else { (None, None, None) };
         let page_hint = self.page_hint();
         let unsupported=self.unsupported_document();
         let binary_reading=self.fallback_hex().is_some();
-        let markdown_controls = self.mode == PaneMode::Preview && shown_document.is_some() && !is_code && !unsupported;
+        use fm_application::preview_model::markdown::Mode as DocumentMode;
+        let document_mode = if is_json && !json_available { DocumentMode::Source } else { self.document_mode(cx) };
+        let json_tree = self.mode == PaneMode::Preview && json_available && document_mode == DocumentMode::Rendered;
+        let wrap = self.wrap_text(cx);
+        let markdown_controls = self.mode == PaneMode::Preview && shown_document.is_some() && !is_json && !is_code && !unsupported;
         let source_fallback = shown_document.as_ref().is_some_and(|document| document.source_only());
         let markdown_reading = markdown_controls && !source_fallback
-            && self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered;
+            && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
         let office_find = self.office_find && self.office_text_searchable(cx);
-        let text_reading = office_find || !office_showing && !workbook_content
+        let text_reading = office_find || !json_tree && !office_showing && !workbook_content
             && self.mode==PaneMode::Preview && !self.loading && self.available && !self.aggregate
             && (!unsupported||binary_reading) && !self.failed_preview() && self.image.is_none() && self.media.is_none() && self.catalog.is_none()
             && (binary_reading || text_reader::supported(&self.file.path) && (self.document.is_none()
-                || is_code || source_fallback || self.document_mode()==fm_application::preview_model::markdown::Mode::Source));
+                || is_code || source_fallback || document_mode==fm_application::preview_model::markdown::Mode::Source));
         let rendered_find = markdown_reading && !office_showing && !crate::office_native::eligible(&self.file.path);
-        let reader_zoomable = text_reading || markdown_reading || workbook_content
+        let reader_zoomable = text_reading || markdown_reading || json_tree || workbook_content
             || self.mode == PaneMode::Preview && self.available && self.catalog.is_some();
         let mut reader_theme = t.clone();
         let reader_scale = f32::from(self.reader_zoom) / 100.;
         reader_theme.font_size *= reader_scale;
         reader_theme.details_font_size *= reader_scale;
-        let reader = if rendered_find { &self.markdown_navigation.rendered_reader } else { &self.markdown_navigation.reader };
+        let reader = if rendered_find { self.markdown_navigation.rendered_reader.clone() } else { self.markdown_navigation.reader.clone() };
         let width = f32::from(w.viewport_size().width);
         let markdown_width = self.office_navigation.body_width(self.pdf_viewport.map_or(width, |v| v.width),slide_reading);
         let preview_metrics = common_header::metrics(&t);
         let tr = fm_settings::localization::tr;
-        let can_switch_format = markdown_controls && !is_epub(&self.file.path) && !crate::office_native::eligible(&self.file.path);
+        let can_switch_format = width >= 470. && self.mode == PaneMode::Preview
+            && (json_available || markdown_controls && !is_epub(&self.file.path) && !crate::office_native::eligible(&self.file.path));
         let document_toolbar_plan = markdown_view::layout::toolbar(
             text_reader::find_model::toolbar_budget((markdown_width - t.gap * 2.5).max(0.), t.gap, true),
             preview_metrics.mode_font, t.gap);
-        let switches = [tr("渲染"), tr("源码")];
+        let switches = [tr(if is_json {"preview.json.tree"} else {"渲染"}), tr("源码")];
         let format_width = can_switch_format.then(|| {
             let labels = switches.map(|label| common_header::label_width(label, document_toolbar_plan.font, &t, w));
             header_layout::document_choice_width(labels[0].max(labels[1]), t.gap)
         });
         self.document_choice_width = format_width.unwrap_or(document_toolbar_plan.item);
         self.document_choice_font = document_toolbar_plan.font;
-        let mode_labels = [tr("预览"), tr("信息")]
-            .into_iter().map(|label| common_header::label_width(label, preview_metrics.mode_font, &t, w)).sum();
-        let default_open_label = tr("preview.unavailable.open");
-        let default_open_width = self.shows_default_open().then(|| {
-            common_header::label_width(default_open_label, preview_metrics.mode_font, &t, w)
-        });
-        let position = self.gallery.as_ref().and_then(gallery::Gallery::position)
-            .or_else(|| self.navigation.as_ref().filter(|nav| nav.file == self.file && nav.total > 1 && !self.aggregate)
-                .map(|nav| (nav.position, nav.total)));
-        let counter = position.map(|(index, total)| format!("{index} / {total}"));
-        let counter_width = counter.as_ref().map_or(0., |s|
-            common_header::label_width(s, t.details_font_size, &t, w) + t.gap * 0.75);
-        let header_plan = header_layout::plan(width - counter_width, t.gap, preview_metrics.action_edge, preview_metrics.title_font,
-            mode_labels, format_width, default_open_width);
-        let folder_footer=self.folder_footer(&t,&frame,cx);
-        let archive_footer=self.archive_status();
+        let folder_footer = self.folder_footer(&t, &frame, cx);
+        let archive_footer = self.archive_status();
         let content_height = self.content_height.unwrap_or_else(||
-            (f32::from(w.viewport_size().height) - metrics.control_height - t.gap * 4.).max(metrics.control_height));
+            (f32::from(w.viewport_size().height) - common_header::title_height(&t)).max(metrics.control_height));
         let (type_icon, metadata) = common_header::file_details(&self.file, self.information.as_ref(), self.aggregate);
+        let is_dir_identity = !self.aggregate && self.information.as_ref().is_some_and(|info| info.file == self.file && info.is_dir);
         let display_name = if self.aggregate { tr("多选预览").to_owned() } else { name.clone() };
         let title_hint = if self.aggregate { display_name.clone() }
             else { format!("{}\n{metadata}", self.file.path.display()) };
-        let title = semantic::element(common_header::identity(&t, display_name.clone(),
-            if video { "" } else { &metadata }, type_icon, title_hint.clone()),
+        let title = semantic::element(common_header::identity(&t, display_name.clone(), "", type_icon, is_dir_identity, title_hint.clone()),
             98, 1, fm_platform_windows::accessibility::Role::Label, display_name, None, None, &frame)
             .description(Some(title_hint));
-        let pdf_corners = self.pdf_chrome(&t);
-        let modes = pane_tabs_in_surface(self.mode,&t,[90,91,92],&frame,
-            [semantic::Route::Preview,semantic::Route::Preview],[self.button_focus[7].clone(),self.button_focus[8].clone()],
-            Self::set_mode,None,true,false,header_plan.compact_modes,
-            Some(pdf_corners.map_or(metrics.control_radius, |corners| corners.control)),cx);
-        let (previous, next) = (
-            self.button(77,fm_settings::localization::tr("\u{4e0a}\u{4e00}\u{4e2a}\u{6587}\u{4ef6}"),5,&frame,cx).into_any_element(),
-            self.button(78,fm_settings::localization::tr("\u{4e0b}\u{4e00}\u{4e2a}\u{6587}\u{4ef6}"),6,&frame,cx).into_any_element(),
-        );
-        let navigation = div().flex().items_center().gap(px(t.gap * 0.25)).child(previous)
-            .when_some(counter, |d, label| d.child(div().flex_none().whitespace_nowrap()
-                .text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label)))
-            .child(next).into_any_element();
-        let window_controls = [
-            self.button(70,fm_settings::localization::tr(if self.pinned {"preview.window.unpin"}else{"preview.window.topmost"}),0,&frame,cx).into_any_element(),
-            self.button(72,fm_settings::localization::tr("\u{5173}\u{95ed}\u{9884}\u{89c8}"),2,&frame,cx).into_any_element(),
-        ];
+        let pdf_ready = self.mode == PaneMode::Preview && self.pdf_page_size.is_some();
+        let menu_bounds = self.pdf_menu_bounds.clone();
+        let more = div().relative().flex_none().child(self.button(111, tr("更多选项"), 25, &frame, cx))
+            .child(canvas(move |bounds, _, _| { menu_bounds.set(Some(bounds)); }, |_, _, _, _| {})
+                .absolute().left_0().top_0().size_full()).into_any_element();
+        let pdf_toggle = (pdf_ready && self.pdf_reader.mode() != fm_application::preview_model::pdf_reader::Mode::Overview)
+            .then(|| self.pdf_navigation_button(&t, &frame, cx));
+        let zoom = self.header_zoom_pill(&t, w, &frame, pdf_ready, image_metadata, reader_zoomable, width, cx);
+        let mut actions = Vec::new();
+        actions.extend(self.gallery_return_button(&t, cx));
+        actions.extend(pdf_toggle);
+        actions.extend(zoom);
+        if !actions.is_empty() {
+            actions.push(common_header::action_divider(&t));
+        }
+        if !image_metadata && (self.gallery.as_ref().and_then(gallery::Gallery::position).is_some()
+            || self.navigation.as_ref().is_some_and(|nav| nav.file == self.file && nav.total > 1)) {
+            actions.push(self.button(77, tr("上一个文件"), 5, &frame, cx).into_any_element());
+            actions.push(self.button(78, tr("下一个文件"), 6, &frame, cx).into_any_element());
+        }
+        actions.push(more);
+        actions.push(common_header::action_divider(&t));
+        actions.extend([
+            self.button(70,tr(if self.pinned {"preview.window.unpin"}else{"preview.window.topmost"}),0,&frame,cx).into_any_element(),
+            self.button(158,tr(if w.is_maximized() {"还原窗口"} else {"最大化窗口"}),32,&frame,cx).into_any_element(),
+            self.button(72,tr("关闭预览"),2,&frame,cx).into_any_element(),
+        ]);
         let format_selector = can_switch_format.then(|| {
+            let pill_radius = preview_metrics.mode_height * 0.5;
             let choices = crate::ui_style::ChoiceGroup::new(("preview-document-mode", self.session.id),
-                Some(if self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered { 95 } else { 96 }), &t)
-                .transparent_segments(metrics.control_radius);
-            div().flex_shrink_0().rounded(px(metrics.control_radius))
-                .border_1().border_color(common_header::divider_color(&t)).bg(rgb(t.canvas))
-                .child(choices.finish(div().flex().items_center().p(px(header_layout::CHOICE_INSET))
+                Some(if document_mode == fm_application::preview_model::markdown::Mode::Rendered { 95 } else { 96 }), &t)
+                .transparent_segments(pill_radius);
+            common_header::segmented_track(&t)
+                .child(choices.finish(div().flex().items_center()
                     .child(choices.item(95, self.button(95, switches[0], 17, &frame, cx)))
                     .child(choices.item(96, self.button(96, switches[1], 18, &frame, cx)))))
                 .into_any_element()
         });
-        let (header_format, toolbar_format) = if header_plan.inline_format {
-            (format_selector, None)
-        } else {
-            (None, format_selector)
-        };
         let header = common_header::header(&t, common_header::Contents {
-            title: title.into_any_element(), modes: modes.into_any_element(),
-            format: header_format, navigation, window: window_controls,
-            default_open: default_open_width.map(|_| {
-                self.default_open_button(&t, default_open_label, header_plan.label_default_open, &frame, cx)
-            }),
+            title: title.into_any_element(), format: format_selector, actions,
         });
         let default_open_notice = self.default_open_error.as_ref().map(|error| {
             let label = fm_settings::localization::format("preview.default_open.failed", &[("error", error.clone())]);
@@ -3330,29 +4130,6 @@ impl Render for PreviewWindow {
             ).into_any_element();
             common_header::type_toolbar(&t, Some(message), None)
         });
-        let source_tools = text_reading && !office_find;
-        let reader_tools = (source_tools || rendered_find).then(|| {
-            div().flex_1().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
-                .when(source_tools, |tools| tools.child(self.button(130, tr(if self.code_wrap { "preview.code.wrap_on" } else { "preview.code.wrap_off" }), 28, &frame, cx)))
-                .child(text_reader::find_tools(reader, text_reader::Binding {
-                    session: self.session.id, file: self.file.clone(), frame: frame.clone(), parent: 73,
-                }, &t, cx))
-                .when(binary_reading && !reader.borrow().find_is_open(), |d| d.child(div().min_w_0().truncate().text_color(rgb(t.muted)).child(tr("十六进制"))))
-                .into_any_element()
-        });
-        let zoom_reset = (reader_zoomable && self.reader_zoom != 100).then(|| {
-            self.button(READER_ZOOM_RESET, tr("preview.reader.reset_zoom"), 30, &frame, cx)
-                .into_any_element()
-        });
-        let right_tools = (toolbar_format.is_some() || zoom_reset.is_some()).then(|| {
-            div().flex().items_center().gap(px(t.gap * 0.5))
-                .children(zoom_reset).children(toolbar_format).into_any_element()
-        });
-        let type_toolbar = (reader_tools.is_some() || right_tools.is_some())
-            .then(|| common_header::type_toolbar(&t, reader_tools, right_tools)
-                .when(reader.borrow().find_is_open(), |row| row.h_auto()
-                    .min_h(px(common_header::metrics(&t).toolbar_height)).py(px(4.))));
-        let preview_find_bar = office_find.then(|| text_reader::find_bar(reader, &t)).flatten();
         let workbook_footer = (!office_showing && !self.office_find).then(|| self.workbook_footer(&t, &frame, cx)).flatten();
         let slide_actions = slide_reading.then(|| {
             let owner=cx.weak_entity();
@@ -3367,76 +4144,16 @@ impl Render for PreviewWindow {
         });
         let office_toolbar=slide_actions.as_ref().map(|(action,route)|
             self.office_navigation.toolbar(&self.office_pages,true,&t,&frame,action,route));
-        let mut page_toolbar = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .gap(px(t.gap))
-            .child(self.button(74, fm_settings::localization::tr("上一页"), 3, &frame, cx))
-            .child(semantic::element(
-                div()
-                    .min_w_0()
-                    .text_size(px(t.details_font_size))
-                    .text_color(rgb(t.muted))
-                    .child(page_hint.clone()),
-                76,
-                1,
-                fm_platform_windows::accessibility::Role::Label,
-                page_hint,
-                None,
-                None,
-                &frame,
-            ))
-            .child(self.button(75, fm_settings::localization::tr("下一页"), 4, &frame, cx));
-        if self.pdf_page_size.is_some() {
-            let plan = self.pdf_toolbar_plan(&t, w);
-            let input_focus = self.pdf_page_input.read(cx).focus.clone();
-            let input = semantic::element(self.pdf_page_input.clone(), 104, 1,
-                fm_platform_windows::accessibility::Role::TextInput, fm_settings::localization::tr("preview.pdf.jump_accessible"),
-                Some(semantic::Route::InputEntity(self.pdf_page_input.clone())), Some(input_focus), &frame)
-                .value(self.pdf_page_input.read(cx).buffer.text.clone());
-            let zoom_focus = self.pdf_zoom_input.read(cx).focus.clone();
-            if !zoom_focus.is_focused(w) { self.sync_pdf_zoom_input(cx); }
-            if !plan.zoom_steps && [19, 20].into_iter().any(|command| self.button_focus[command].is_focused(w)) {
-                w.focus(&zoom_focus);
-            }
-            let zoom_input = semantic::element(self.pdf_zoom_input.clone(), 107, 1,
-                fm_platform_windows::accessibility::Role::TextInput, fm_settings::localization::format("preview.pdf.status", &[
-                    ("page",self.pdf.page_number().to_string()),("pages",self.pdf.pages().to_string()),
-                    ("percent",format!("{:.0}",self.pdf.effective_percent())),("degrees",self.pdf.rotation().degrees().to_string())]),
-                Some(semantic::Route::InputEntity(self.pdf_zoom_input.clone())), Some(zoom_focus), &frame)
-                .value(self.pdf_zoom_input.read(cx).buffer.text.clone());
-            let more_bounds = self.pdf_menu_bounds.clone();
-            let more = div().relative().flex_shrink_0()
-                .child(self.button(111, fm_settings::localization::tr("preview.pdf.more_options"), 25, &frame, cx))
-                .child(canvas(move |bounds, _, _| { more_bounds.set(Some(bounds)); }, |_, _, _, _| {})
-                    .absolute().left_0().top_0().size_full()).into_any_element();
-            let tr=fm_settings::localization::tr;
-            let count_ink = markdown_view::colors::readable(t.muted, common_header::chrome_color(&t), 4.5);
-            page_toolbar = pdf_controls::popup_toolbar(&t, plan, pdf_controls::PopupGroups {
-                navigation:self.pdf_navigation_button(pdf_navigation_ui::Kind::Toggle,&t,&frame,cx),
-                pagination:[
-                    self.button(74,fm_settings::localization::tr("上一页"),3,&frame,cx).into_any_element(),
-                    div().w(px(plan.page_number_width)).flex_none().child(input).into_any_element(),
-                    div().w(px(plan.page_total_width)).flex_none().text_color(rgb(count_ink))
-                        .child(format!("/ {}", self.pdf.pages())).into_any_element(),
-                    self.button(75,fm_settings::localization::tr("下一页"),4,&frame,cx).into_any_element(),
-                ],zoom:[
-                    self.button(100,tr("preview.pdf.zoom_out"),19,&frame,cx).into_any_element(),
-                    div().w(px(plan.percent_width)).flex_none().child(zoom_input).into_any_element(),
-                    self.button(101,tr("preview.pdf.zoom_in"),20,&frame,cx).into_any_element(),
-                ],
-                text:self.pdf_text_tools(&t,plan.mode_width,w,&frame,cx),
-                overflow:more,
-                fullscreen:self.button(157,tr(if w.is_fullscreen() {"preview.pdf.exit_fullscreen"} else {"preview.pdf.fullscreen"}),31,&frame,cx).into_any_element(),
-            });
-        }
+        let page_toolbar = (self.mode == PaneMode::Preview && self.pages.is_some() && !pdf_ready).then(||
+            div().flex().items_center().justify_center().flex_shrink_0().gap(px(t.gap))
+                .child(self.button(74, tr("上一页"), 3, &frame, cx))
+                .child(div().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(page_hint))
+                .child(self.button(75, tr("下一页"), 4, &frame, cx)));
         let measure = cx.entity().downgrade();
         let measured_viewport = self.pdf_viewport;
         let measured_scale = w.scale_factor();
         let content_scroll = if self.mode == PaneMode::Preview && self.pdf_page_size.is_some() { self.pdf_scroll.clone() }
-            else { self.markdown_navigation.scroll(self.document_mode()).clone() };
+            else { self.markdown_navigation.scroll(document_mode).clone() };
         let pdf_image = if self.mode == PaneMode::Preview { self.image.clone().zip(self.pdf_painting) } else { None };
         let pdf_loading_label = if self.pdf_page_size.is_some() {
             if let Some((_, page)) = &self.displayed {
@@ -3447,6 +4164,8 @@ impl Render for PreviewWindow {
             }
         } else { fm_settings::localization::tr("正在读取预览…").to_owned() };
         let database_view = self.mode == PaneMode::Preview && self.database.is_some();
+        let archive_view = self.mode == PaneMode::Preview && self.available
+            && self.catalog.as_ref().is_some_and(|catalog| catalog.archive);
         let content = div()
             .id("preview-card-scroll")
             .relative()
@@ -3455,11 +4174,16 @@ impl Render for PreviewWindow {
             .min_w_0()
             .w_full()
             .overflow_scroll()
-            .when(image_metadata || markdown_reading || text_reading || media_preview || database_view || workbook_content,|d|d.overflow_hidden())
+            .when(image_metadata || markdown_reading || text_reading || json_tree || media_preview || database_view || workbook_content,|d|d.overflow_hidden())
             .when(media_preview, |d| d.flex().flex_col())
-            .when(!image_metadata && !markdown_reading && !text_reading && !media_preview && !workbook_content,|d|d.track_scroll(&content_scroll))
+            .when(!image_metadata && !markdown_reading && !text_reading && !json_tree && !media_preview && !workbook_content && !archive_view,|d|d.track_scroll(&content_scroll))
+            .when(archive_view, |d| d.overflow_hidden())
             .when(self.catalog.is_some() && self.mode == PaneMode::Preview, |d| d.bg(rgb(t.canvas)))
             .when(!text_reading && !workbook_content,|d|d.on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, _| w.focus(&s.focus))))
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                s.open_preview_menu_at(Some(e.position), w, cx);
+                cx.stop_propagation();
+            }))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -3495,7 +4219,7 @@ impl Render for PreviewWindow {
                     .flex_col()
                     .gap(px(t.gap * 0.5))
                     .min_w_0()
-                    .when(image_metadata || markdown_reading || text_reading || database_view || workbook_content,|d|d.h_full().min_h_0())
+                    .when(image_metadata || markdown_reading || text_reading || json_tree || database_view || workbook_content || archive_view,|d|d.h_full().min_h_0())
                     .when(media_preview, |d| d.flex_1().min_h_0())
                     .when_some(
                         if self.mode == PaneMode::Preview {
@@ -3552,23 +4276,28 @@ impl Render for PreviewWindow {
                                 } else if self.mode == PaneMode::Information && !self.aggregate {
                                     self.information_body(&t,cx)
                                 } else if let Some(catalog) = self.catalog.as_ref().filter(|_|self.available) {
+                                    if catalog.archive {
+                                        self.archive_tree.render(catalog, self.content_revision as u64, width, &reader_theme, cx)
+                                    } else {
                                     let tr=fm_settings::localization::tr;
                                     let rows=catalog.entries.iter().map(|entry|catalog_body::CatalogRow{
                                         name:entry.name.clone(),is_dir:entry.is_dir,size:entry.size,
                                         type_label:match entry.kind.as_str(){"Directory"=>tr("\u{6587}\u{4ef6}\u{5939}"),"Symbolic link"=>tr("preview.catalog.link"),"Unavailable"=>tr("preview.catalog.unavailable"),_=>tr("\u{6587}\u{4ef6}")}.into(),
                                     }).collect::<Vec<_>>();
-                                    let detail=fm_settings::localization::format(if catalog.truncated {if catalog.archive {"preview.catalog.archive_partial"}else{"preview.catalog.partial"}}else{"preview.catalog.total"},
+                                    let detail=fm_settings::localization::format(if catalog.truncated {"preview.catalog.partial"}else{"preview.catalog.total"},
                                         &[("shown",rows.len().to_string()),("total",catalog.total.to_string())]);
                                     let mut footer=String::new();
                                     if catalog.issues>0 {footer.push_str(" · ");footer.push_str(&fm_settings::localization::format("preview.catalog.issues",&[("count",catalog.issues.to_string())]));}
                                     if let Some(issue)=catalog.diagnostics.first() {footer.push_str("\n");footer.push_str(issue);}
-                                    catalog_body::render_listing(&name,&detail,None,&rows,if catalog.archive { "" } else { &footer },
-                                        if catalog.archive {catalog_body::ListingKind::Archive}else{catalog_body::ListingKind::Directory},&reader_theme)
+                                    catalog_body::render_directory(&name,&detail,&rows,&footer,&reader_theme)
+                                    }
                                 } else if self.mode == PaneMode::Preview && !self.loading && (unsupported || self.failed_preview()) {
                                     self.fallback_body(&body_text,&t,&frame,w,cx)
+                                } else if json_tree {
+                                    self.markdown_navigation.json.render(&reader_theme, &frame, 73, self.session.id, &self.file, cx)
                                 } else if self.mode == PaneMode::Preview && shown_document.is_some() && !self.office_find {
                                     { let mut body_theme = reader_theme.clone(); body_theme.panel = t.raised; body_theme.radius=common_header::metrics(&t).code_radius;
-                                        let body=markdown_view::render_with_options(shown_document.as_ref().unwrap(), self.document_mode(), &body_theme, &markdown_images, &self.markdown_navigation,self.code_wrap,is_code,markdown_width,w,cx,&frame,73,self.session.id,&self.file);
+                                        let body=markdown_view::render_with_options(shown_document.as_ref().unwrap(), document_mode, &body_theme, &markdown_images, &self.markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,73,self.session.id,&self.file);
                                         if let Some((action,route))=&slide_actions {
                                             let focus=self.office_navigation.focus.get_or_insert_with(||cx.focus_handle()).clone();
                                             div().size_full().min_h_0().min_w_0().child(self.office_navigation.with_body(
@@ -3576,7 +4305,7 @@ impl Render for PreviewWindow {
                                         }else{body}
                                     }
                                 } else if text_reading {
-                                    text_reader::render(&body_text,&[],&reader_theme,self.code_wrap,&self.markdown_navigation.reader,w,cx,text_reader::Binding{session:self.session.id,file:self.file.clone(),frame:frame.clone(),parent:73})
+                                    text_reader::render(&body_text,&[],&reader_theme,wrap,&self.markdown_navigation.reader,w,cx,text_reader::Binding{session:self.session.id,file:self.file.clone(),frame:frame.clone(),parent:73})
                                 } else {
                                     preview_text(
                                         &body_text,
@@ -3596,7 +4325,8 @@ impl Render for PreviewWindow {
                         },
                     ),
             )
-            .when(!office_showing && self.loading_hint && self.mode == PaneMode::Preview, |d| {
+            .when(!office_showing && self.loading_hint && self.mode == PaneMode::Preview
+                && (self.pdf_page_size.is_none() || self.displayed.as_ref().is_none_or(|(_, shown)| *shown != self.page)), |d| {
                 d.child(semantic::element(
                     div()
                         .absolute()
@@ -3622,7 +4352,7 @@ impl Render for PreviewWindow {
         // A single shared appearance for accepted non-media content. No animation
         // is attached to frame/position updates or the window closing path.
         let content = if self.mode == PaneMode::Preview && self.pdf_page_size.is_some() {
-            self.pdf_surface(&t, &frame, f32::from(w.viewport_size().width),cx)
+            self.pdf_surface(w, &t, &frame, f32::from(w.viewport_size().width), cx)
         } else { content.into_any_element() };
         let office_switch = office_switch_visible.then(|| self.office_view_control(&t, &frame, cx));
         if text_reading && std::mem::take(&mut self.office_find_focus) {
@@ -3641,46 +4371,406 @@ impl Render for PreviewWindow {
                     .w_full().child(content).child(anchor)).into_any_element()
         } else { content };
         let error = self.pdf_input_error.as_ref().or(self.pdf_read_error.as_ref()).map(fm_settings::localization::render);
+        let pdf_page_mismatch = self.displayed.as_ref().is_none_or(|(_, shown)| *shown != self.page);
         let notice = if let Some(error) = error { Some((112, error, true)) }
-            else if self.mode == PaneMode::Preview && self.pdf_page_size.is_some() && self.pdf_reader.busy() && !self.pdf_reader.speculative() {
+            else if self.mode == PaneMode::Preview && self.pdf_page_size.is_some()
+                && self.pdf_reader.busy() && !self.pdf_reader.speculative() && pdf_page_mismatch
+            {
                 Some((79, pdf_loading_label.clone(), false))
-            } else if self.mode == PaneMode::Preview && self.pdf_painting.is_some_and(|painting| painting.limited) {
-                Some((108, fm_settings::localization::tr("preview.pdf.quality_limit").to_owned(), false))
             } else { None };
-        let reader_rail=if text_reading && !self.code_wrap {
+        let reader_rail=if text_reading && !wrap {
             let reader=self.markdown_navigation.reader.clone();let generation=reader.borrow().generation;let id=text_reader::NODE_BASE+generation;
             let owner=cx.entity().downgrade();let focus=self.focus.clone();
             Some(text_reader::rail(reader.clone(),id,semantic::Route::TextScroll{session:self.session.id,file:self.file.clone(),generation,state:reader},focus,&frame,&t,
                 std::rc::Rc::new(move|cx|{let _=owner.update(cx,|_,cx|cx.notify());})))
         }else{None};
         let zoom_owner = cx.weak_entity();
+        let scroll_scrubber = self.scrubber.clone();
         let zoom_wheel = reader_zoomable.then(|| {
             canvas(|bounds, _, _| bounds, move |_, bounds, w, _| {
                 let owner = zoom_owner.clone();
+                let scrubber = scroll_scrubber.clone();
                 w.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
                     if phase != DispatchPhase::Capture || !bounds.contains(&event.position) { return; }
                     let mods = event.modifiers;
+                    if !mods.control && !mods.platform && !mods.alt {
+                        scrubber.pulse();
+                    }
                     let delta = event.delta.pixel_delta(px(1.));
                     let Some(up) = zoom_wheel::direction([f32::from(delta.x), f32::from(delta.y)],
                         mods.control, mods.platform, mods.alt, mods.shift) else { return };
                     let _ = owner.update(cx, |view, cx| {
                         view.reader_zoom = view.reader_zoom.saturating_add_signed(if up { 10 } else { -10 }).clamp(70, 200);
+                        view.zoom_pill.pulse_expand_app(cx);
                         cx.notify();
                     });
                     cx.stop_propagation();
                 });
             }).absolute().inset_0()
         });
-        let content = div().relative().flex_1().min_w_0().min_h_0().w_full().flex().flex_col()
+        let source_footer = (text_reading && !office_find && !binary_reading)
+            .then(|| {
+                let kind = text_reader::type_label(&self.file.path, false);
+                let line_count = reader.borrow().line_count();
+                let char_count = reader.borrow().char_count();
+                let lines = fm_settings::localization::format("preview.code.lines", &[
+                    ("lines", line_count.to_string()),
+                ]);
+                let left_text = if kind.is_empty() { lines } else { format!("{kind} · {lines}") };
+                let right_text = if self.reader_zoom != 100 {
+                    format!("{char_count} 字符 · {} · {}%", if wrap { "自动换行" } else { "不换行" }, self.reader_zoom)
+                } else {
+                    format!("{char_count} 字符 · {}", if wrap { "自动换行" } else { "不换行" })
+                };
+                let status = semantic::element(
+                    div().id("preview-text-status").flex_none().child(left_text.clone()),
+                    133, 1, fm_platform_windows::accessibility::Role::Label, left_text, None, None, &frame);
+                common_header::footer_bar(&t)
+                    .child(status)
+                    .child(div().flex_none().font_family("Consolas").child(right_text))
+                    .into_any_element()
+            });
+        // Unified draggable right-edge vertical capsule & left-expanding search flyout
+        // for Standalone Space Preview (PDF owns its own capsule inside pdf_surface;
+        // Image, Archive, JSON, Text & Markdown all share the exact same unified design language).
+        let _ = image_capsule_items;
+        let mut capsule_flyout: Option<floating_capsule::SearchFlyoutProps> = None;
+        let mut capsule_wheel: Option<std::rc::Rc<dyn Fn(f32, &mut Window, &mut App)>> = None;
+        let vertical_capsule_items: Option<Vec<AnyElement>> = if image_metadata {
+            self.image_gallery_position().map(|(pos, total)| {
+                let prev_enabled = self.navigation_reason(false).is_none();
+                let next_enabled = self.navigation_reason(true).is_none();
+                let prev_owner = cx.weak_entity();
+                let next_owner = cx.weak_entity();
+                let wheel_owner = cx.weak_entity();
+                capsule_wheel = Some(std::rc::Rc::new(move |dy, _, cx| {
+                    let _ = wheel_owner.update(cx, |s, cx| {
+                        let forward = dy < 0.;
+                        if s.navigation_reason(forward).is_none() {
+                            s.navigate_file(forward, cx);
+                        }
+                    });
+                }));
+                let readout = floating_capsule::vertical_counter_readout(
+                    &t,
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.0))
+                        .text_color(rgb(t.text))
+                        .child(pos.to_string())
+                        .into_any_element(),
+                    pos,
+                    total,
+                );
+                vec![
+                    floating_capsule::vector_button(
+                        "preview-image-capsule-prev",
+                        floating_capsule::CapsuleIcon::Up,
+                        "上一张图片",
+                        prev_enabled,
+                        false,
+                        true,
+                        &t,
+                        move |_, cx| {
+                            let _ = prev_owner.update(cx, |s, cx| s.navigate_file(false, cx));
+                        },
+                    ).into_any_element(),
+                    readout,
+                    floating_capsule::vector_button(
+                        "preview-image-capsule-next",
+                        floating_capsule::CapsuleIcon::Down,
+                        "下一张图片",
+                        next_enabled,
+                        false,
+                        true,
+                        &t,
+                        move |_, cx| {
+                            let _ = next_owner.update(cx, |s, cx| s.navigate_file(true, cx));
+                        },
+                    ).into_any_element(),
+                ]
+            })
+        } else if archive_view {
+            capsule_flyout = self.tree_search_flyout(w, &t, true, cx);
+            let search_owner = cx.weak_entity();
+            let mut items = vec![
+                floating_capsule::vector_button(
+                    "preview-archive-capsule-find",
+                    floating_capsule::CapsuleIcon::Search,
+                    "搜索压缩包条目 · Ctrl+F",
+                    true,
+                    self.tree_search_open,
+                    true,
+                    &t,
+                    move |window, cx| {
+                        let _ = search_owner.update(cx, |s, cx| s.toggle_tree_search(window, cx));
+                    },
+                ).into_any_element(),
+            ];
+            if self.archive_tree.has_expandable() {
+                let expand_one = self.archive_tree.state_handle();
+                let expand_all = self.archive_tree.state_handle();
+                let collapse_one = self.archive_tree.state_handle();
+                let collapse_all = self.archive_tree.state_handle();
+                items.push(floating_capsule::vertical_divider(&t).into_any_element());
+                items.push(
+                    floating_capsule::press_button(
+                        "preview-archive-expand",
+                        floating_capsule::CapsuleIcon::ExpandAll,
+                        "单击展开一层 · 长按展开全部",
+                        true,
+                        false,
+                        true,
+                        &t,
+                        self.scrubber.hold(false),
+                        move |window, _| catalog_body::ArchiveTree::expand_one_level_handle(&expand_one, window),
+                        move |window, _| catalog_body::ArchiveTree::expand_all_handle(&expand_all, window),
+                    ).into_any_element(),
+                );
+                items.push(
+                    floating_capsule::press_button(
+                        "preview-archive-collapse",
+                        floating_capsule::CapsuleIcon::CollapseAll,
+                        "单击收起一层 · 长按收起全部",
+                        true,
+                        false,
+                        true,
+                        &t,
+                        self.scrubber.hold(true),
+                        move |window, _| catalog_body::ArchiveTree::collapse_one_level_handle(&collapse_one, window),
+                        move |window, _| catalog_body::ArchiveTree::collapse_all_handle(&collapse_all, window),
+                    ).into_any_element(),
+                );
+            }
+            let top_tree = self.archive_tree.state_handle();
+            items.push(floating_capsule::vertical_divider(&t).into_any_element());
+            items.push(
+                floating_capsule::vector_button(
+                    "preview-archive-scroll-top",
+                    floating_capsule::CapsuleIcon::ScrollTop,
+                    "回到顶部",
+                    true,
+                    false,
+                    true,
+                    &t,
+                    move |window, _| catalog_body::ArchiveTree::scroll_to_top_handle(&top_tree, window),
+                ).into_any_element(),
+            );
+            Some(items)
+        } else if json_tree {
+            capsule_flyout = self.tree_search_flyout(w, &t, false, cx);
+            let search_owner = cx.weak_entity();
+            let mut items = vec![
+                floating_capsule::vector_button(
+                    "preview-json-capsule-find",
+                    floating_capsule::CapsuleIcon::Search,
+                    "搜索 JSON 键或值 · Ctrl+F",
+                    true,
+                    self.tree_search_open,
+                    true,
+                    &t,
+                    move |window, cx| {
+                        let _ = search_owner.update(cx, |s, cx| s.toggle_tree_search(window, cx));
+                    },
+                ).into_any_element(),
+            ];
+            if self.markdown_navigation.json.has_collapsible() {
+                let expand_one = self.markdown_navigation.json.clone();
+                let expand_all = self.markdown_navigation.json.clone();
+                let collapse_one = self.markdown_navigation.json.clone();
+                let collapse_all = self.markdown_navigation.json.clone();
+                items.push(floating_capsule::vertical_divider(&t).into_any_element());
+                items.push(
+                    floating_capsule::press_button(
+                        "preview-json-expand",
+                        floating_capsule::CapsuleIcon::ExpandAll,
+                        "单击展开一层 · 长按展开全部",
+                        true,
+                        false,
+                        true,
+                        &t,
+                        self.scrubber.hold(false),
+                        move |window, _| expand_one.expand_one_level(window),
+                        move |window, _| expand_all.expand_all(window),
+                    ).into_any_element(),
+                );
+                items.push(
+                    floating_capsule::press_button(
+                        "preview-json-collapse",
+                        floating_capsule::CapsuleIcon::CollapseAll,
+                        "单击收起一层 · 长按收起全部",
+                        true,
+                        false,
+                        true,
+                        &t,
+                        self.scrubber.hold(true),
+                        move |window, _| collapse_one.collapse_one_level(window),
+                        move |window, _| collapse_all.collapse_all(window),
+                    ).into_any_element(),
+                );
+            }
+            let top_json = self.markdown_navigation.json.clone();
+            items.push(floating_capsule::vertical_divider(&t).into_any_element());
+            items.push(
+                floating_capsule::vector_button(
+                    "preview-json-scroll-top",
+                    floating_capsule::CapsuleIcon::ScrollTop,
+                    "回到顶部",
+                    true,
+                    false,
+                    true,
+                    &t,
+                    move |window, _| top_json.scroll_to_top(window),
+                ).into_any_element(),
+            );
+            Some(items)
+        } else if text_reading && !office_find && !binary_reading {
+            capsule_flyout = self.reader_search_flyout(&reader, w, &t, cx);
+            let find_reader = reader.clone();
+            let find_owner = cx.weak_entity();
+            let wrap_owner = cx.weak_entity();
+            let (scroll_ratio, scrollable) = reader.borrow().scroll_ratio();
+            let step_reader = reader.clone();
+            let edge_reader = reader.clone();
+            let scrub_reader = reader.clone();
+            let mut items = vec![
+                floating_capsule::vector_button(
+                    "preview-text-capsule-find",
+                    floating_capsule::CapsuleIcon::Search,
+                    "查找文本 · Ctrl+F",
+                    true,
+                    reader.borrow().find_is_open(),
+                    true,
+                    &t,
+                    move |window, cx| {
+                        let _ = find_owner.update(cx, |s, _| {
+                            s.search_flyout_epoch = s.search_flyout_epoch.wrapping_add(1);
+                        });
+                        text_reader::find_ui::toggle(&find_reader, window, cx);
+                    },
+                ).into_any_element(),
+                floating_capsule::vector_button(
+                    "preview-text-capsule-wrap",
+                    floating_capsule::CapsuleIcon::WordWrap,
+                    if wrap { "自动换行：已开启" } else { "自动换行：已关闭" },
+                    self.page_disabled_reason(28).is_none(),
+                    wrap,
+                    true,
+                    &t,
+                    move |window, cx| {
+                        let _ = wrap_owner.update(cx, |s, cx| s.activate_button(28, window, cx));
+                    },
+                ).into_any_element(),
+                floating_capsule::vertical_divider(&t).into_any_element(),
+            ];
+            items.extend(floating_capsule::vertical_scrubber_items(
+                "preview-text-scrubber",
+                &self.scrubber,
+                &t,
+                scroll_ratio,
+                scrollable,
+                std::rc::Rc::new(move |dir, window, _| {
+                    step_reader.borrow().scroll_step(dir);
+                    window.refresh();
+                }),
+                std::rc::Rc::new(move |bottom, window, _| {
+                    if bottom { edge_reader.borrow().scroll_to_bottom(); }
+                    else { edge_reader.borrow().scroll_to_top(); }
+                    window.refresh();
+                }),
+                std::rc::Rc::new(move |r, window, _| {
+                    scrub_reader.borrow().set_scroll_ratio(r);
+                    window.refresh();
+                }),
+            ));
+            Some(items)
+        } else if markdown_reading && !office_showing {
+            capsule_flyout = self.reader_search_flyout(&reader, w, &t, cx);
+            let md_scroll = self.markdown_navigation.scroll(document_mode).clone();
+            let max_y = f32::from(md_scroll.max_offset().height).max(0.);
+            let scrollable = max_y > 1.;
+            let scroll_ratio = if scrollable {
+                (-f32::from(md_scroll.offset().y) / max_y).clamp(0., 1.)
+            } else { 0. };
+            let find_reader = reader.clone();
+            let find_owner = cx.weak_entity();
+            let step_scroll = md_scroll.clone();
+            let edge_scroll = md_scroll.clone();
+            let scrub_scroll = md_scroll.clone();
+            let mut items = vec![
+                floating_capsule::vector_button(
+                    "preview-md-capsule-find",
+                    floating_capsule::CapsuleIcon::Search,
+                    "查找文档内容 · Ctrl+F",
+                    true,
+                    reader.borrow().find_is_open(),
+                    true,
+                    &t,
+                    move |window, cx| {
+                        let _ = find_owner.update(cx, |s, _| {
+                            s.search_flyout_epoch = s.search_flyout_epoch.wrapping_add(1);
+                        });
+                        text_reader::find_ui::toggle(&find_reader, window, cx);
+                    },
+                ).into_any_element(),
+                floating_capsule::vertical_divider(&t).into_any_element(),
+            ];
+            items.extend(floating_capsule::vertical_scrubber_items(
+                "preview-md-scrubber",
+                &self.scrubber,
+                &t,
+                scroll_ratio,
+                scrollable,
+                std::rc::Rc::new(move |dir, window, _| {
+                    let max = f32::from(step_scroll.max_offset().height).max(0.);
+                    let vp = f32::from(step_scroll.bounds().size.height).max(160.);
+                    let cur = (-f32::from(step_scroll.offset().y)).clamp(0., max);
+                    let next = (cur + dir * (vp * 0.35)).clamp(0., max);
+                    step_scroll.set_offset(point(px(0.), px(-next)));
+                    window.refresh();
+                }),
+                std::rc::Rc::new(move |bottom, window, _| {
+                    let max = f32::from(edge_scroll.max_offset().height).max(0.);
+                    edge_scroll.set_offset(point(px(0.), px(if bottom { -max } else { 0. })));
+                    window.refresh();
+                }),
+                std::rc::Rc::new(move |r, window, _| {
+                    let max = f32::from(scrub_scroll.max_offset().height).max(0.);
+                    scrub_scroll.set_offset(point(px(0.), px(-(max * r.clamp(0., 1.)))));
+                    window.refresh();
+                }),
+            ));
+            Some(items)
+        } else {
+            None
+        };
+        let vertical_overlay = vertical_capsule_items.map(|items| {
+            floating_capsule::vertical_overlay_with_flyout(
+                &self.capsule_drag,
+                ("preview-capsule-entry", self.content_revision),
+                &t,
+                items,
+                capsule_flyout,
+                capsule_wheel,
+            )
+        });
+        let mut content = div().relative().flex_1().min_w_0().min_h_0().w_full().flex().flex_col()
             .children(office_notice.map(|text| crate::office_native::notice(&t, text, office_switch)))
             .child(content).children(reader_rail).children(zoom_wheel)
             .when_some(notice, |d, (id, message, error)| {
                 let hint = message.clone(); let hint_theme = t.clone();
-                d.child(semantic::element(div().id(("preview-pdf-notice", id)).absolute().top(px(4.)).right(px(4.)).size(px(20.))
-                    .flex().items_center().justify_center().rounded(px(4.))
-                    .bg(crate::ui_style::role_surface(&t, crate::ui_style::SurfaceRole::Floating))
-                    .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Info, 12., if error { t.danger } else { t.muted }))
-                    .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into()),
+                let ink = if error { t.danger } else { markdown_view::colors::readable(t.muted, t.raised, 4.5) };
+                d.child(semantic::element(
+                    common_header::status_card(&t).id(("preview-pdf-notice", id))
+                        .absolute().top(px(10.)).right(px(18.)).max_w(px(280.))
+                        .py(px(4.)).px(px(10.)).gap(px(6.))
+                        .text_size(px((t.details_font_size - 0.5).max(11.5)))
+                        .text_color(rgb(ink))
+                        .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Info, 13., ink))
+                        .child(div().min_w_0().truncate().child(message.clone()))
+                        .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into()),
                     id, 1, fm_platform_windows::accessibility::Role::Label, message, None, None, &frame))
             });
         let content = if !self.loading
@@ -3692,7 +4782,12 @@ impl Render for PreviewWindow {
         } else {
             content.into_any_element()
         };
-        let frame_radius = self.window_frame.sync(w, self.hwnd, crate::ui_style::CornerRadii::new(&t).surface);
+        let content = div().relative().flex().flex_col().flex_1().min_h_0().min_w_0()
+            .child(content)
+            .when_some(vertical_overlay, |d, overlay| {
+                d.child(overlay.observer).child(overlay.capsule).children(overlay.flyout)
+            });
+        let frame_radius = self.window_frame.sync(w, self.hwnd, crate::ui_style::CornerRadii::new(&t).surface, self.pinned);
         semantic::element(
             div()
                 .relative()
@@ -3720,6 +4815,27 @@ impl Render for PreviewWindow {
                         return;
                     }
                     if s.pdf_find_shortcut(&e.keystroke,w,cx) { cx.stop_propagation(); return; }
+                    if (archive_view || json_tree) && !e.is_held {
+                        if (mods.control || mods.platform) && !mods.alt && e.keystroke.key == "f" {
+                            if !s.tree_search_open { s.toggle_tree_search(w, cx); }
+                            else { w.focus(&s.tree_search_query.read(cx).focus); }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if s.tree_search_open && !mods.modified() && e.keystroke.key == "escape" {
+                            s.toggle_tree_search(w, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if s.tree_search_open && !mods.control && !mods.platform && !mods.alt && e.keystroke.key == "f3" {
+                            let forward = !mods.shift;
+                            if archive_view { s.archive_tree.step_search(forward, w); }
+                            else { s.markdown_navigation.json.step_search(forward, w); }
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if !e.is_held && !mods.modified() && e.keystroke.key == "escape" && w.is_fullscreen() {
                         s.toggle_pdf_fullscreen(w, cx);
                         cx.stop_propagation();
@@ -3734,6 +4850,7 @@ impl Render for PreviewWindow {
                         };
                         if let Some(zoom) = zoom {
                             s.reader_zoom = zoom;
+                            s.zoom_pill.pulse_expand_app(cx);
                             cx.notify();
                             cx.stop_propagation();
                             return;
@@ -3769,7 +4886,12 @@ impl Render for PreviewWindow {
                 }))
                 .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                     if s.pdf_menu.is_some() { return; }
-                    if s.pdf_page_input.read(cx).focus.is_focused(w) || s.pdf_zoom_input.read(cx).focus.is_focused(w) || s.pdf_query.read(cx).focus.is_focused(w) { return; }
+                    if s.pdf_page_input.read(cx).focus.is_focused(w)
+                        || s.pdf_zoom_input.read(cx).focus.is_focused(w)
+                        || s.reader_zoom_input.read(cx).focus.is_focused(w)
+                        || s.search_hit_input.read(cx).focus.is_focused(w)
+                        || s.tree_search_query.read(cx).focus.is_focused(w)
+                        || s.pdf_query.read(cx).focus.is_focused(w) { return; }
                     let pdf_focused = s.pdf_page_size.is_some() && s.available && s.mode == PaneMode::Preview
                         && !s.pdf_text.text_enabled() && (s.focus.is_focused(w) || s.pdf_text_focus.is_focused(w));
                     if pdf_focused {
@@ -3813,6 +4935,7 @@ impl Render for PreviewWindow {
                                 || (rendered_find || text_reading) && reader.borrow().body_is_focused(w)
                                 || s.button_focus.iter().chain(s.fallback_focus.iter()).any(|focus| focus.is_focused(w))
                                 || s.image_focus.iter().any(|focus| focus.is_focused(w))
+                                || s.archive_tree.is_focused(w) || s.markdown_navigation.json.is_focused(w)
                                 || s.office_view_focus.is_focused(w) || s.worksheet_focus.is_focused(w)
                                 || s.office_navigation.focus.as_ref().is_some_and(|f|f.is_focused(w))
                                 || s.workbook_tabs.focus.values().chain(s.workbook_tabs.arrows.values())
@@ -3832,23 +4955,22 @@ impl Render for PreviewWindow {
                         {
                             s.navigate_file(e.keystroke.key == "right", cx);
                         }
+                        "up" | "down" if image_metadata && !e.keystroke.modifiers.modified() && s.focus.is_focused(w) => {
+                            s.navigate_file(e.keystroke.key == "down", cx);
+                        }
                         _ => return,
                     }
                     cx.stop_propagation();
                 }))
                 .when(!w.is_fullscreen() || self.pdf_page_size.is_none(), |d| d.child(header))
-                .when_some(self.gallery_return_button(&t, cx), |d, button|
-                    d.child(common_header::type_toolbar(&t, Some(button), None)))
                 .children(default_open_notice)
-                .children(office_toolbar).children(type_toolbar).children(preview_find_bar)
-                .children(image_toolbar)
-                .when(
-                    self.mode == PaneMode::Preview && self.pages.is_some(),
-                    |d| d.child(page_toolbar),
-                )
+                .children(office_toolbar)
+                .children(page_toolbar)
                 .child(content)
                 .children(animation_transport.map(|transport| div().w_full().flex_none()
                     .px(px(body_style::inset(&t))).pb(px(t.gap * 0.7)).child(transport)))
+                .children(image_footer)
+                .children(source_footer)
                 .children(workbook_footer)
                 .when_some(folder_footer,|d,footer|d.child(footer))
                 .when_some(archive_footer, |d, (status,accessible)| {
@@ -3856,18 +4978,6 @@ impl Render for PreviewWindow {
                     d.child(semantic::element(catalog_body::status_bar(&status, &t).id("preview-archive-status")
                         .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:hint.clone(),theme:theme.clone()}).into()),
                         134, 1, fm_platform_windows::accessibility::Role::Label, accessible, None, None, &frame))
-                })
-                .when(self.mode==PaneMode::Preview && is_code && !unsupported && !self.loading && !self.failed_preview(),|d| {
-                    let kind = text_reader::type_label(&self.file.path, false);
-                    let lines = fm_settings::localization::format("preview.code.lines", &[
-                        ("lines", code_lines.unwrap_or(1).to_string()),
-                    ]);
-                    let label = if kind.is_empty() { lines } else { format!("{kind} \u{b7} {lines}") };
-                    d.child(semantic::element(div().w_full().min_w_0().h(px(common_header::metrics(&t).footer_height))
-                        .flex_shrink_0().flex().items_center().px(px(t.gap*1.25))
-                        .border_t_1().border_color(rgb(t.border)).font(crate::ui_style::font(&t))
-                        .text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),
-                        133,1,fm_platform_windows::accessibility::Role::Label,label,None,None,&frame))
                 })
                 .when_some(self.pdf_menu.clone(), |d, menu| d.child(menu)),
             1,
@@ -3885,6 +4995,7 @@ impl Drop for PreviewWindow {
     fn drop(&mut self) {
         self.release_following();
         self.image_pan.borrow_mut().cancel_drag();
+        self.capsule_drag.cancel_drag();
         self.cancel_preview();
         self.session.cancel(Lane::Directory);
         let _ = fm_platform_windows::window_observer::pin_preview(self.hwnd, false);
@@ -3903,14 +5014,39 @@ pub(crate) fn is_epub(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("epub"))
 }
 
-fn initial_preview_size(remembered: Option<size_memory::Record>, audio: bool, theme: &ThemeSnapshot, zoom: f32) -> size_memory::Size {
+fn reading_window(path: &std::path::Path) -> Option<size_memory::ReaderWindow> {
+    let extension = path.extension()?;
+    if extension.eq_ignore_ascii_case("pdf") {
+        Some(size_memory::ReaderWindow::Pdf)
+    } else if fm_preview::thumbnails::is_image(path) {
+        Some(size_memory::ReaderWindow::Image)
+    } else if fm_preview::is_archive(path) {
+        Some(size_memory::ReaderWindow::Archive)
+    } else if text_reader::supported(path) || is_epub(path) || crate::office_native::eligible(path) {
+        Some(size_memory::ReaderWindow::Document)
+    } else {
+        None
+    }
+}
+
+fn preview_dimensions(extent: Size<Pixels>) -> size_memory::Size {
+    size_memory::Size { width: f32::from(extent.width), height: f32::from(extent.height) }
+}
+
+fn initial_preview_size(
+    remembered: Option<size_memory::Record>,
+    audio: bool,
+    reading: Option<size_memory::Size>,
+    theme: &ThemeSnapshot,
+    zoom: f32,
+) -> size_memory::Size {
     if let Some(record) = remembered {
         record.size
     } else if audio {
         let extent = crate::media_controls::audio_default_size(theme).map(|axis| axis * zoom);
         size_memory::Size { width: f32::from(extent.width).max(360.), height: f32::from(extent.height).max(180.) }
     } else {
-        size_memory::Size { width: 600., height: 500. }
+        reading.unwrap_or(size_memory::Size { width: 600., height: 500. })
     }
 }
 
@@ -3925,14 +5061,19 @@ pub fn open_on_display(
 ) -> Option<WindowHandle<PreviewWindow>> {
     let display = display_target::current(cx, display);
     let preferences = crate::shared_preferences::entity(cx);
-    let prefs = &preferences.read(cx).prefs;
     let selection_state = selection.read(cx);
-    let remembered = (selection_state.count <= 1).then(|| size_preferences::read(prefs, &file)).flatten();
-    let initial_audio = selection_state.count <= 1
-        && !selection_state.information.as_ref().is_some_and(|info| info.file == file && info.is_dir)
-        && crate::media_controls::is_audio_file(&file.path);
-    let initial = initial_preview_size(remembered, initial_audio, theme.read(cx), f32::from(prefs.ui_scale_percent) / 100.);
-    let preferred = (remembered.is_some() || initial_audio).then_some(initial);
+    let single = selection_state.count <= 1;
+    let directory = selection_state.information.as_ref().is_some_and(|info| info.file == file && info.is_dir);
+    let initial_audio = single && !directory && crate::media_controls::is_audio_file(&file.path);
+    let remembered = single.then(|| preferences.update(cx, |settings, cx| settings.preview_window_size(&file, directory, cx))).flatten();
+    let reading_size = (single && !directory).then(|| reading_window(&file.path)).flatten().map(|reader| {
+        let extent = display.and_then(|id| cx.displays().into_iter().find(|display| display.id() == id))
+            .map(|display| preview_dimensions(display.bounds().size));
+        reader.initial_size(extent)
+    });
+    let prefs = &preferences.read(cx).prefs;
+    let initial = initial_preview_size(remembered, initial_audio, reading_size, theme.read(cx), f32::from(prefs.ui_scale_percent) / 100.);
+    let preferred = (remembered.is_some() || initial_audio || reading_size.is_some()).then_some(initial);
     let initial_size = size(px(initial.width), px(initial.height));
     let result = cx
         .open_window(
@@ -3969,7 +5110,7 @@ pub fn open_on_display(
                 if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                     s.hwnd = h.hwnd.get();
                     let radius = crate::ui_style::CornerRadii::new(s.theme.read(cx)).surface;
-                    s.window_frame.sync(w, s.hwnd, radius);
+                    s.window_frame.sync(w, s.hwnd, radius, s.pinned);
                     let wake=s.events.wake_handle();
                     match size_native::attach(s.hwnd,s.session.id,s.user_size_record,Arc::new(move||wake.notify())){
                         Ok(observer)=>s.size_observer=Some(observer),

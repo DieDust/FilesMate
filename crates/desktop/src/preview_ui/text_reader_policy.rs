@@ -1,11 +1,14 @@
 //! Pure boundaries used by the actual reader, not test-only UI substitutes.
+pub(crate) fn is_markdown(path: &std::path::Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md")
+            || extension.eq_ignore_ascii_case("markdown") || extension.eq_ignore_ascii_case("mdown"))
+}
+
 /// A Markdown document may consist of a single fenced or indented code block.
 /// Its block shape must not hide the rendered/source controls in either host.
 pub(crate) fn is_standalone_code(path: &std::path::Path, single_code_block: bool) -> bool {
-    let markdown = path.extension().and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("md")
-            || extension.eq_ignore_ascii_case("markdown") || extension.eq_ignore_ascii_case("mdown"));
-    single_code_block && !markdown
+    single_code_block && !is_markdown(path)
 }
 
 #[cfg(test)]
@@ -21,7 +24,7 @@ mod document_kind_tests {
     }
     #[test]
     fn markdown_extensions_are_case_insensitive_in_both_hosts() {
-        for name in ["README.MD", "Readme.MarkDown", "nested.md/notes.mD"] {
+        for name in ["README.MD", "Readme.MarkDown", "nested.md/notes.mD", "notes.MDOWn"] {
             assert!(!is_standalone_code(Path::new(name), true), "{name}");
         }
     }

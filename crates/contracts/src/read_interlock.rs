@@ -78,6 +78,17 @@ pub fn file_reads() -> &'static Arc<ReadInterlock> {
     static SHARED: OnceLock<Arc<ReadInterlock>> = OnceLock::new();
     SHARED.get_or_init(|| Arc::new(ReadInterlock::default()))
 }
+
+/// Long-lived readers that yield for device removal. An ordinary file rename
+/// must not interrupt the filename index's watch of an entire drive.
+pub fn volume_reads() -> &'static Arc<ReadInterlock> {
+    static SHARED: OnceLock<Arc<ReadInterlock>> = OnceLock::new();
+    SHARED.get_or_init(|| Arc::new(ReadInterlock::default()))
+}
+
+pub fn path_on_volume(path: &Path, volume_root: &Path) -> bool {
+    under(&path_key(path), &path_key(volume_root))
+}
 fn blocked(s: &State, key: &str, recursive: bool) -> bool {
     s.pauses
         .values()

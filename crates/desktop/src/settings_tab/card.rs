@@ -63,6 +63,7 @@ impl Browser {
     ) -> Stateful<Div> {
         let t = self.theme.read(cx);
         let m = ui_style::Metrics::new(t);
+        let divider = ui_style::blend(t.border, t.panel, 0.56);
         div()
             .id(id)
             .w_full()
@@ -72,8 +73,9 @@ impl Browser {
             .flex_col()
             .bg(crate::ui_style::surface(&t, t.panel))
             .border_1()
-            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
             .rounded(px(m.card_radius))
+            .shadow(vec![ui_style::elevation::control(&t)])
             .children(rows.into_iter().enumerate().map(|(i, row)| {
                 div()
                     .w_full()
@@ -82,7 +84,7 @@ impl Browser {
                             div()
                                 .mx(px(m.settings_row_padding_x))
                                 .h(px(1.))
-                                .bg(rgb(t.border)),
+                                .bg(rgb(divider)),
                         )
                     })
                     .child(row)

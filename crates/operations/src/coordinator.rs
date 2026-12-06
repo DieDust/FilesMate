@@ -291,6 +291,14 @@ fn relocate_manifest(tree: &[Stamp], new_root: &LocatedFile) -> Vec<Stamp> {
         })
         .collect()
 }
+
+fn rename_manifest(tree: &[Stamp], root: &LocatedFile) -> Vec<Stamp> {
+    let mut moved = relocate_manifest(tree, root);
+    if let Some(root_stamp) = moved.first_mut().filter(|stamp| stamp.relative.path.as_os_str().is_empty()) {
+        root_stamp.file.id = root.id;
+    }
+    moved
+}
 impl Coordinator {
     pub fn new(roots: Vec<PathBuf>, journal_path: &Path) -> io::Result<Self> {
         if roots.is_empty() || roots.len() > 2 {
@@ -911,6 +919,11 @@ impl Coordinator {
                         .ok_or_else(|| error("missing name"))?
                         .to_owned()
                 };
+                if self.user_captured && transfer.is_none()
+                    && let Some(destination) = identity_move::plan_rename(source, &intent.target, &target_path, &name)?
+                {
+                    return self.move_by_identity(request, source, destination, cancel, progress, tx);
+                }
                 if self.user_captured && transfer == Some(OperationKind::Move)
                     && intent.origin != CommandOrigin::ExternalDrop
                     && let Some(destination) = identity_move::plan(source, &intent.target, &source_path, &target_path, &name)?
@@ -986,12 +999,8 @@ impl Coordinator {
                     check(cancel)?;
                     self.log(serde_json::json!({"event":"before_rename","source":source,"destination":destination}))?;
                     mutations::rename_leased(&lease, &destination)?;
-                    drop(lease);
-                    let file = LocatedFile {
-                        id: source.id,
-                        path: destination,
-                    };
-                    let stamp = relocate_manifest(&initial, &file);
+                    let file = self.renamed_file(&lease, source, destination)?;
+                    let stamp = rename_manifest(&initial, &file);
                     tx.retained += bytes;
                     tx.inverse.push(Inverse::MoveBack {
                         file: file.clone(),
@@ -999,7 +1008,7 @@ impl Coordinator {
                         original: source.path.clone(),
                         parent,
                     });
-                    match manifest(&file, &Cancel::default()) {
+                    match manifest_owned(&file, &Cancel::default(), Some(&lease)) {
                         Ok(current) if same_tree(&stamp, &current, true) => {}
                         _ => {
                             self.uncertain = true;

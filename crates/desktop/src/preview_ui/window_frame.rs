@@ -3,7 +3,17 @@ use gpui::{Window, px};
 use std::mem::size_of_val;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute},
+    Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMNCRP_ENABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    },
+    UI::{
+        Controls::MARGINS,
+        WindowsAndMessaging::{
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
+    },
 };
 
 const FRAME_SUBCLASS: usize = 0x464d4652;
@@ -29,17 +39,36 @@ unsafe extern "system" {
 #[derive(Default)]
 pub(super) struct Frame {
     composition: Option<bool>,
+    shadow: Option<bool>,
 }
 
 impl Frame {
-    pub(super) fn sync(&mut self, window: &Window, hwnd: isize, radius: f32) -> f32 {
+    pub(super) fn sync(&mut self, window: &Window, hwnd: isize, radius: f32, pinned: bool) -> f32 {
         if hwnd == 0 { return 0.; }
         let radius = if unsafe { IsZoomed(hwnd) } != 0 { 0. } else { radius };
         let composited = window.set_composition_corner_radius(px(radius));
-        if self.composition != Some(composited) {
-            let handle = HWND(hwnd as *mut _);
-            let corners = if composited { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+        let shadow = pinned && radius > 0. && !window.is_fullscreen();
+        let handle = HWND(hwnd as *mut _);
+        if self.shadow != Some(shadow) || self.composition != Some(composited) {
+            let rendering = if shadow || !composited { DWMNCRP_ENABLED } else { DWMNCRP_DISABLED };
+            let corners = if composited && !shadow { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
             unsafe {
+                let _ = DwmSetWindowAttribute(handle, DWMWA_NCRENDERING_POLICY,
+                    std::ptr::from_ref(&rendering).cast(), size_of_val(&rendering) as u32);
+                if self.shadow != Some(shadow) {
+                    // The composed client fills the HWND. A one-pixel frame inset
+                    // gives DWM a frame to shadow without drawing a caption.
+                    let inset = i32::from(shadow);
+                    let margins = MARGINS {
+                        cxLeftWidth: inset,
+                        cxRightWidth: inset,
+                        cyTopHeight: inset,
+                        cyBottomHeight: inset,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(handle, &margins);
+                    let _ = SetWindowPos(handle, None, 0, 0, 0, 0,
+                        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+                }
                 let _ = DwmSetWindowAttribute(handle, DWMWA_WINDOW_CORNER_PREFERENCE,
                     std::ptr::from_ref(&corners).cast(), size_of_val(&corners) as u32);
                 let _ = DwmSetWindowAttribute(handle, DWMWA_BORDER_COLOR,
@@ -49,6 +78,7 @@ impl Frame {
                 }
             }
             self.composition = Some(composited);
+            self.shadow = Some(shadow);
         }
         if composited { radius } else { 0. }
     }

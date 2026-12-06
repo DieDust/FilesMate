@@ -81,6 +81,37 @@ pub(crate) fn raw(path: &Path) -> Vec<u8> {
     encode_path(path, &mut bytes);
     bytes
 }
+
+fn relocate_cached_descendants(
+    tx: &rusqlite::Transaction<'_>,
+    root: RowId,
+    old_root: &Path,
+    new_root: &Path,
+    cancel: &Cancel,
+) -> Result<()> {
+    let old_prefix = raw(&old_root.join(""));
+    let new_prefix = raw(&new_root.join(""));
+    let mut lookup = tx.prepare(
+        "WITH RECURSIVE descendants(id) AS (
+             SELECT id FROM node WHERE parent=?1
+             UNION ALL SELECT n.id FROM node n JOIN descendants d ON n.parent=d.id
+         ) SELECT id,path FROM node WHERE id IN (SELECT id FROM descendants)",
+    ).map_err(err)?;
+    let children = lookup.query_map([root.0], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    }).map_err(err)?.collect::<std::result::Result<Vec<_>, _>>().map_err(err)?;
+    let mut update = tx.prepare("UPDATE node SET path=? WHERE id=?").map_err(err)?;
+    for (id, old) in children {
+        if cancel.is_cancelled() {
+            return Err("root relocation cancelled".into());
+        }
+        let suffix = old.strip_prefix(old_prefix.as_slice()).ok_or("cached descendant outside relocation root")?;
+        let mut path = new_prefix.clone();
+        path.extend_from_slice(suffix);
+        update.execute(params![path, id]).map_err(err)?;
+    }
+    Ok(())
+}
 #[cfg(windows)]
 fn encode_path(path: &Path, bytes: &mut Vec<u8>) {
     use std::os::windows::ffi::OsStrExt;
@@ -490,32 +521,13 @@ impl Catalog {
         if current != *previous {
             return Err("root relocation receipt expired".into());
         }
-        let old_prefix = raw(&previous.path.join(""));
-        let new_prefix = raw(&bound.path.join(""));
         let tx = self.db.transaction().map_err(err)?;
         if previous.id != bound.id {
             // Cross-volume copy has new physical identities. Do not inherit selected children.
             tx.execute("DELETE FROM node WHERE parent=?", [root.0])
                 .map_err(err)?;
         } else {
-            let mut cursor = 0;
-            loop {
-                let child=tx.query_row("WITH RECURSIVE t(id) AS(SELECT id FROM node WHERE parent=?1 UNION ALL SELECT n.id FROM node n JOIN t ON n.parent=t.id) SELECT id,path FROM node WHERE id IN(SELECT id FROM t) AND id>?2 ORDER BY id LIMIT 1", params![root.0,cursor], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?))).optional().map_err(err)?;
-                let Some((id, old)) = child else {
-                    break;
-                };
-                cursor = id;
-                if cancel.is_cancelled() {
-                    return Err("root relocation cancelled".into());
-                }
-                if !old.starts_with(&old_prefix) {
-                    return Err("cached descendant outside relocation root".into());
-                }
-                let mut new = new_prefix.clone();
-                new.extend_from_slice(&old[old_prefix.len()..]);
-                tx.execute("UPDATE node SET path=? WHERE id=?", params![new, id])
-                    .map_err(err)?;
-            }
+            relocate_cached_descendants(&tx, root, &previous.path, &bound.path, cancel)?;
         }
         tx.execute(
             "UPDATE node SET path=?,base=?,name=?,volume=?,object=?,available=1 WHERE id=?",
@@ -540,7 +552,7 @@ impl Catalog {
         let Some((old_name, new_name)) = source.path.file_name().zip(destination.path.file_name()) else {
             return Ok(Vec::new());
         };
-        if source.id != destination.id || source.path.parent() != destination.path.parent()
+        if source.id.volume != destination.id.volume || source.path.parent() != destination.path.parent()
             || old_name == new_name
         {
             return Ok(Vec::new());
@@ -555,26 +567,28 @@ impl Catalog {
         let tx = self.db.transaction().map_err(err)?;
         let rows = {
             let mut lookup = tx.prepare(
-                "SELECT n.id,n.parent FROM node n
+                "SELECT n.id,n.parent,n.dir FROM node n
                  WHERE n.volume=?1 AND n.object=?2 AND n.path=?3 AND n.available=1
                  AND n.parent IS NOT NULL
-                 AND NOT EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id)
                  AND NOT EXISTS(SELECT 1 FROM node other WHERE other.parent=n.parent AND other.base=?4)"
             ).map_err(err)?;
             lookup.query_map(
                 params![source.id.volume as i64, source.id.object as i64, old_path, new_base],
-                |row| Ok((row.get::<_, i64>(0)?, RowId(row.get(1)?))),
+                |row| Ok((RowId(row.get(0)?), RowId(row.get(1)?), row.get::<_, bool>(2)?)),
             ).map_err(err)?.collect::<std::result::Result<Vec<_>, _>>().map_err(err)?
         };
-        for (row, _) in &rows {
+        for (row, _, directory) in &rows {
+            if *directory {
+                relocate_cached_descendants(&tx, *row, &source.path, &destination.path, &Cancel::default())?;
+            }
             tx.execute(
                 "UPDATE node SET path=?1,base=?2,name=?3,key=?4,
-                 kind=CASE WHEN dir=1 THEN '' ELSE ?5 END WHERE id=?6",
-                params![new_path, new_base, name, key, kind, row],
+                 kind=CASE WHEN dir=1 THEN '' ELSE ?5 END,object=?6 WHERE id=?7",
+                params![new_path, new_base, name, key, kind, destination.id.object as i64, row.0],
             ).map_err(err)?;
         }
         tx.commit().map_err(err)?;
-        Ok(rows.into_iter().map(|(_, parent)| parent).collect())
+        Ok(rows.into_iter().map(|(_, parent, _)| parent).collect())
     }
     pub fn close_panel(&self, panel:u64)->Result<()> {
         let root=self.db.query_row("SELECT root FROM panel WHERE id=?",[panel as i64],|r|r.get::<_,i64>(0)).optional().map_err(err)?;

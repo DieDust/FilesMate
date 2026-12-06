@@ -5,7 +5,7 @@ use image::ImageEncoder;
 fn request() -> Request {
     Request { schema: 1, nonce: 918273, file: LocatedFile {
         id: FileId { volume: 1, object: 2 }, path: "owned-protocol-fixture.pdf".into(),
-    }, page: 0, poster: false, office: false, thumbnail_edge: None, pdf_edge: Some(2000) }
+    }, page: 0, poster: false, office: false, thumbnail_edge: None, pdf_edge: Some(2000), pdf_band: None }
 }
 fn png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -17,7 +17,7 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 fn header(request: &Request, png: &[u8]) -> Header {
     Header { schema: 1, nonce: request.nonce, pages: 3, page: request.page,
         length: png.len(), error: None, text: None, pdf_edge: request.pdf_edge,
-        page_size: Some((595., 842.)) }
+        page_size: Some((595., 842.)), pdf_band: request.pdf_band }
 }
 fn packet(header: &Header, png: &[u8]) -> Vec<u8> {
     let json = serde_json::to_vec(header).unwrap();
@@ -32,6 +32,19 @@ fn pdf_response_carries_original_dip_geometry_and_real_raster() {
     assert_eq!(frame.page_size, Some((595., 842.)));
     assert_eq!((frame.page, frame.pages), (0, 3));
     assert_eq!(fm_platform_windows::pdf_preview::png_dimensions(&frame.png).unwrap(), (1000, 1400));
+}
+
+#[test]
+fn pdf_band_replies_must_match_the_requested_section() {
+    let mut request = request();
+    request.pdf_band = Some(PdfBand { band: crate::model::pdf::Band { index: 3, count: 8, vertical: true }, rotation: 90 });
+    let png = png(80, 110);
+    let mut reply = header(&request, &png);
+    assert!(decode_response(&packet(&reply, &png), &request, true).is_ok());
+    reply.pdf_band.as_mut().unwrap().band.index = 2;
+    assert!(decode_response(&packet(&reply, &png), &request, true).is_err());
+    request.pdf_band.as_mut().unwrap().band.count = 0;
+    assert!(request_kind(&request).is_err());
 }
 
 #[test]

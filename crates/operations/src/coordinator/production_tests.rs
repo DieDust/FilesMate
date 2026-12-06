@@ -242,6 +242,33 @@ fn production_identity_move_preserves_edits_and_reopens_history() {
 }
 
 #[test]
+fn production_rename_uses_owned_identity_for_files_and_nonempty_folders() {
+    let mut fixture = Fixture::new();
+    let parent = fixture.root.join("src");
+    let folder = parent.join("Folder");
+    fs::create_dir(&folder).unwrap();
+    let data = b"keep the original data";
+    fs::write(folder.join("inside.txt"), data).unwrap();
+    let file = parent.join("File.bin");
+    fs::write(&file, data).unwrap();
+    for (source, name) in [(file, "文件名已更改.bin"), (folder, "文件夹已更改")] {
+        let path = parent.join(name);
+        let original = platform::locate(&source).unwrap();
+        let request = fixture.request(FileCommand::Rename { name: name.into() }, &[source.clone()], &parent);
+        let report = fixture.run(&request);
+        complete(&report);
+        assert_eq!(report.items[0].destination.as_ref(), Some(&platform::locate(&path).unwrap()));
+        assert!(matches!(fixture.c().undo.last().unwrap().inverse.as_slice(), [Inverse::MoveBackIdentity { .. }]));
+        assert!(!source.exists());
+        complete(&fixture.history(FileCommand::Undo));
+        assert_eq!(platform::locate(&source).unwrap(), original);
+        complete(&fixture.history(FileCommand::Redo));
+        let content = if path.is_dir() { path.join("inside.txt") } else { path };
+        assert_eq!(fs::read(content).unwrap(), data);
+    }
+}
+
+#[test]
 fn production_identity_move_leaves_late_destination_collision_intact() {
     let mut fixture = Fixture::new();
     let source = fixture.root.join("src/item.txt");

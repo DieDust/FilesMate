@@ -6,10 +6,11 @@ use gpui::{prelude::*, *};
 
 pub(crate) fn surface(theme: &ThemeSnapshot) -> Div {
     div()
-        .rounded(px(ui_style::Metrics::new(theme).card_radius.min(12.)))
+        .rounded(px(ui_style::CornerRadii::new(theme).surface))
         .border_1()
-        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.42)))
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
         .bg(ui_style::surface(theme, theme.panel))
+        .shadow(vec![ui_style::elevation::control(theme)])
 }
 
 pub(crate) fn group(
@@ -38,10 +39,12 @@ pub(crate) fn group(
             div().w(px(geometry.content)).max_w_full().min_w_0().flex_none()
                 .flex().items_center().gap(px(design.card_gap * 0.75))
                 .children(icon.map(|icon| {
-                    div().size(px(design.control_height - 6.)).flex_none().flex()
+                    div().size(px(design.control_height - 5.)).flex_none().flex()
                         .items_center().justify_center()
                         .rounded(px(ui_style::CornerRadii::new(theme).row))
-                        .bg(ui_style::surface(theme, ui_style::blend(theme.selected, theme.panel, 0.56)))
+                        .border_1()
+                        .border_color(rgb(ui_style::blend(theme.accent, theme.panel, 0.16)))
+                        .bg(ui_style::surface(theme, ui_style::blend(theme.accent, theme.panel, 0.11)))
                         .child(ui_style::glyph(icon, design.field, theme.accent))
                 }))
                 .child(

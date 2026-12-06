@@ -5,15 +5,21 @@ use std::rc::Rc;
 impl Browser {
     pub(super) fn render_inline_tag_definition(&mut self,frame:&semantic::Frame,cx:&mut Context<Self>)->AnyElement {
         let t=self.theme.read(cx).clone();let ready=self.tags.ready();
-        div().id("inline-tag-definition").w_full().min_w_0().p(px(8.)).rounded(px(ui_style::CornerRadii::new(&t).surface))
-            .border_1().border_color(rgb(t.border)).bg(ui_style::surface(&t,t.panel))
-            .flex().flex_col().gap(px(6.)).key_context("TagPage TagSelectionCard")
+        let border = ui_style::blend(t.border, t.panel, 0.65);
+        div().id("inline-tag-definition").w_full().min_w_0().p(px(12.)).rounded(px(ui_style::CornerRadii::new(&t).surface.max(10.)))
+            .border_1().border_color(rgb(border)).bg(ui_style::surface(&t,t.panel))
+            .shadow(vec![ui_style::elevation::control(&t)])
+            .flex().flex_col().gap(px(8.)).key_context("TagPage TagSelectionCard")
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation())
             .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{
                 if e.keystroke.key=="escape" {s.close_tag_page(cx);cx.stop_propagation();}
             }))
-            .child(div().child(fm_settings::localization::tr("新建标签")))
+            .child(div().flex().items_center().gap(px(7.))
+                .child(div().size(px(22.)).flex_none().rounded(px(6.)).bg(rgba((t.accent << 8) | 0x16))
+                    .flex().items_center().justify_center()
+                    .child(ui_style::glyph(crate::ui_catalog::Glyph::Tag, 12., t.accent)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr("新建标签"))))
             .child(self.tag_input(frame,cx))
             .child(self.render_type_choices(Some(self.tags.definition_type), false, cx))
             .child(self.render_tag_colors(frame,cx))
@@ -32,9 +38,13 @@ impl Browser {
             let node = 70210+i as u64;
             let focus = self.semantic_focus(node,cx);
             let key_focus = focus.clone();
-            let hit = div().id(("tag-color",node)).size(px(24.)).flex().items_center().justify_center()
-                .rounded_full().border_1().border_color(rgb(if self.tags.color == color {theme.focus} else {theme.border}))
-                .child(div().size(px(16.)).rounded_full().bg(rgb(color)))
+            let active = self.tags.color == color;
+            let hit = div().id(("tag-color",node)).size(px(26.)).flex().items_center().justify_center()
+                .rounded_full().border_1()
+                .border_color(if active { rgb(theme.focus) } else { rgba((theme.border << 8) | 0x70) })
+                .bg(if active { rgba((color << 8) | 0x20) } else { rgba(0) })
+                .child(div().size(px(17.)).rounded_full().bg(rgb(color)).flex().items_center().justify_center()
+                    .when(active, |dot| dot.child(ui_style::glyph(crate::ui_catalog::Glyph::Check, 10., 0xffffff))))
                 .track_focus(&focus).tab_stop(ready)
                 .when(ready, |item| item.cursor_pointer().on_click(cx.listener(move |s,e:&ClickEvent,_,cx| {
                     if !e.is_keyboard() {s.tags.color=color;cx.notify();}
@@ -75,10 +85,16 @@ impl Browser {
         let m = ui_style::Metrics::new(&t);
         let ready = self.tags.ready();
         let can_save = ready && (!selection || self.tags.controller.as_ref().is_some_and(|controller| controller.selection().is_some()));
+        let border = ui_style::blend(t.border, t.panel, 0.65);
         div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(m.gap))
-            .p(px(m.gap)).rounded(px(m.card_radius)).border_1().border_color(rgb(t.border))
+            .p(px((m.gap * 1.35).max(12.))).rounded(px(m.card_radius.max(10.))).border_1().border_color(rgb(border))
             .bg(ui_style::surface(&t,t.panel))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.tags.editing.is_some() { tr("编辑标签") } else { tr("新建标签") }))
+            .shadow(vec![ui_style::elevation::control(&t)])
+            .child(div().flex().items_center().gap(px(8.))
+                .child(div().size(px(24.)).flex_none().rounded(px(6.)).bg(rgba((t.accent << 8) | 0x16))
+                    .flex().items_center().justify_center()
+                    .child(ui_style::glyph(crate::ui_catalog::Glyph::Tag, 13., t.accent)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.tags.editing.is_some() { tr("编辑标签") } else { tr("新建标签") })))
             .child(div().flex().flex_wrap().items_center().gap(px(m.gap))
                 .child(div().w(px(220.)).max_w_full().child(self.tag_input(frame,cx)))
                 .child(self.settings_primary_button(70202, tr(if selection { "创建并添加" } else { "保存标签" }),
@@ -275,10 +291,11 @@ impl Browser {
             files[0].path.file_name().unwrap_or(files[0].path.as_os_str()).to_string_lossy().into_owned()
         } else {format!("已选 {} 项",files.len())};
         let content=self.render_tag_editor(frame,cx);
+        let card_border = ui_style::blend(t.border, t.panel, 0.72);
         let panel=div().id("file-tag-card").w(px(width)).max_w_full().max_h(px(height)).min_w_0().min_h_0()
-            .flex().flex_col().gap(px(m.gap)).p(px(m.gap*1.5))
-            .rounded(px(m.card_radius)).border_1().border_color(rgb(t.border))
-            .bg(ui_style::surface(&t,t.panel))
+            .flex().flex_col().gap(px(m.gap)).p(px((m.gap * 1.6).max(14.)))
+            .rounded(px(m.card_radius.max(12.))).border_1().border_color(rgb(card_border))
+            .bg(ui_style::floating_material(&t))
             .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).occlude().key_context("TagPage TagSelectionCard")
             .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
@@ -287,9 +304,15 @@ impl Browser {
             .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{
                 if e.keystroke.key=="escape" {s.close_tag_card(cx);cx.stop_propagation();}
             }))
-            .child(div().flex().items_center().gap(px(m.gap)).flex_shrink_0()
+            .child(div().flex().items_center().gap(px(10.)).flex_shrink_0()
+                .pb(px(8.)).border_b_1().border_color(rgba((t.border << 8) | 0x55))
+                .child(div().size(px(32.)).flex_none().rounded(px(8.))
+                    .bg(rgba((t.accent << 8) | 0x16))
+                    .border_1().border_color(rgba((t.accent << 8) | 0x2a))
+                    .flex().items_center().justify_center()
+                    .child(ui_style::glyph(crate::ui_catalog::Glyph::Tag, 15., t.accent)))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr("编辑标签")))
+                    .child(div().text_size(px(ui_style::Typography::SECTION)).font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr("编辑标签")))
                     .child(div().w_full().min_w_0().text_color(rgb(t.muted)).child(
                          crate::ui_elided_label::label(title, t.details_font_size, crate::ui_elided_label::Elide::Middle))))
                 .when(!self.tags.error.is_empty(), |row| row.child(self.view_available_control(70203,

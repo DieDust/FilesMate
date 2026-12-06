@@ -88,31 +88,54 @@ impl Browser {
         cx: &mut Context<Self>) -> AnyElement {
         let d = self.settings_design(cx);
         let t = self.theme.read(cx).clone();
-        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 352. * d.text_scale);
+        let radii = ui_style::CornerRadii::new(&t);
+        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 392. * d.text_scale);
         let close = self.settings_visual_action(CONTROL + 24, tr("关闭新版介绍"),
             fm_platform_windows::accessibility::Role::Button,
             super::appearance::SettingsActionState::Checked(false), true,
-            div().size(px(30. * d.text_scale)).flex_none().rounded(px(8.)).flex().items_center().justify_center()
+            div().size(px(28. * d.text_scale)).flex_none().rounded(px(radii.control)).flex().items_center().justify_center()
                 .hover(|style| style.bg(rgb(t.hover)))
-                .child(ui_style::glyph(Glyph::Close, 15., t.muted)), dismiss, cx);
-        let heading = div().flex().items_center().gap(px(d.card_gap))
-            .child(div().size(px(36.)).flex_none().rounded(px(9.)).bg(rgb(t.selected))
-                .flex().items_center().justify_center().child(ui_style::glyph(Glyph::Info, 18., t.accent)))
-            .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(self.settings_subtitle(tr("新版功能介绍"), cx))
-                .child(self.settings_note(version, cx)))
+                .child(ui_style::glyph(Glyph::Close, 13.5, t.muted)), dismiss, cx);
+        let ver_label = if version.starts_with('v') { version.to_owned() } else { format!("v{version}") };
+        let heading = div().w_full().min_w_0().flex().items_start().gap(px(10.))
+            .child(div().size(px(34.)).flex_none().rounded(px(radii.control))
+                .border_1().border_color(rgba((t.accent << 8) | 0x36))
+                .bg(rgba((t.accent << 8) | 0x16))
+                .flex().items_center().justify_center().child(crate::ui_icons::brand(20.)))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
+                .child(self.settings_subtitle(tr("新版功能介绍"), cx).whitespace_nowrap())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(rgba((t.accent << 8) | 0x14))
+                                .font_family("Consolas")
+                                .text_size(px((t.details_font_size - 0.5).max(10.5)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.accent))
+                                .child(ver_label),
+                        ),
+                ))
             .child(close);
-        let max_body = (f32::from(window.viewport_size().height) * 0.38).max(d.control_height);
+        let max_body = (f32::from(window.viewport_size().height) * 0.44).max(d.control_height);
         let notes = if notes.is_empty() { tr("暂无此版本的更新说明。").to_owned() } else { notes };
         let notes = div().id((id, 1_u64)).w_full().min_w_0().max_h(px(max_body))
-            .overflow_y_scroll().flex().flex_col().gap(px(d.card_gap / 2.))
-            .children(notes.lines().filter(|line| !line.trim().is_empty()).map(|line| {
-                div().flex_none().flex().items_start().gap(px(d.card_gap * 0.75))
-                    .child(div().mt(px(8.)).size(px(5.)).flex_none().rounded_full().bg(rgb(t.accent)))
-                    .child(div().flex_1().min_w_0().whitespace_normal().child(line.to_owned()))
-            }));
+            .overflow_y_scroll()
+            .p(px(8.))
+            .rounded(px(radii.control))
+            .border_1()
+            .border_color(rgba((t.border << 8) | 0x58))
+            .bg(ui_style::surface(&t, t.canvas))
+            .child(crate::updates::structured_notes_view(&notes, &t));
         let card = crate::notification_card::surface(&t, id, width)
-            .p(px(d.card_padding)).gap(px(d.card_gap))
+            .p(px(12.)).gap(px(9.))
             .child(heading).child(notes);
         crate::notification_card::place(window, crate::notification_card::Position::ReleaseNotes,
             ui_style::appear_menu((id, 2_u64), card, &t, true), 92)
@@ -174,11 +197,19 @@ impl Browser {
                         .text_size(px(d.description)).text_color(rgb(if item == step { t.text } else { t.muted }))
                         .child(item.short_title())))
             }));
-        let heading = div().w_full().min_w_0().flex_none().flex().items_start().justify_between().gap(px(d.card_gap))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(d.card_gap / 3.))
-                .child(self.settings_section(step.label(), cx).text_size(px(d.card_title * 1.28)))
-                .child(self.settings_note(step.detail(), cx)))
-            .child(div().flex_none().whitespace_nowrap().text_size(px(d.description)).text_color(rgb(t.muted))
+        let heading = div().w_full().min_w_0().flex_none().flex().items_center().justify_between().gap(px(d.card_gap))
+            .child(div().flex_1().min_w_0().flex().items_center().gap(px(d.card_gap))
+                .child(div().size(px(40.)).flex_none().rounded(px(10.))
+                    .border_1().border_color(rgb(ui_style::blend(t.accent, t.raised, 0.20)))
+                    .bg(ui_style::surface(&t, ui_style::blend(t.accent, t.raised, 0.10)))
+                    .flex().items_center().justify_center()
+                    .child(crate::ui_icons::brand(26.)))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(d.card_gap / 3.))
+                    .child(self.settings_section(step.label(), cx).pt_0().pb_0().text_size(px(d.card_title * 1.28)))
+                    .child(self.settings_note(step.detail(), cx))))
+            .child(div().flex_none().whitespace_nowrap().px(px(8.)).py(px(3.)).rounded_full()
+                .bg(ui_style::surface(&t, ui_style::blend(t.border, t.raised, 0.35)))
+                .text_size(px(d.description - 1.)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.muted))
                 .child(format!("{} / {}", index + 1, Step::ALL.len())));
         let body = div().id(("quick-setup-step", index as u64)).w_full().min_h_0()
             .overflow_y_scroll()
@@ -195,13 +226,16 @@ impl Browser {
         #[cfg(not(all(windows, feature = "native-search-default")))]
         let indexing = false;
         let footer = div().flex_none().flex().flex_wrap().justify_between().items_center().gap(px(d.card_gap))
-            .pt(px(d.card_gap)).border_t_1().border_color(rgb(t.border))
+            .pt(px(d.card_gap)).border_t_1().border_color(rgb(ui_style::blend(t.border, t.raised, 0.52)))
             .child(close).child(div().flex().gap(px(d.card_gap)).children(back).child(forward));
         div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().justify_center()
             .p(px(d.card_gap))
             .child(div().id("quick-setup-card").w(px(width)).max_w_full().max_h(px(height)).min_h_0()
-                .rounded(px(ui_style::CornerRadii::new(&t).surface)).border_1().border_color(rgb(t.border))
-                .bg(rgb(t.raised)).shadow_md().p(px(padding)).flex().flex_col().gap(px(d.card_gap))
+                .rounded(px(ui_style::CornerRadii::new(&t).surface.max(12.)))
+                .border_1().border_color(rgb(ui_style::blend(t.border, t.raised, 0.68)))
+                .bg(ui_style::floating_material(&t))
+                .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
+                .p(px(padding)).flex().flex_col().gap(px(d.card_gap))
                 .child(steps).child(heading)
                 .child(body)
                 .when(indexing, |card| card.child(self.settings_note(tr("索引正在后台建立，可在「搜索与索引」查看进度。"), cx)))
@@ -248,19 +282,13 @@ impl Browser {
                 let palette = builtin_skins::document(id);
                 let palette = palette.palette(t.skin);
                 let selected = current == Some(id);
-                let preview = div().w_full().h(px(36.)).flex().flex_col().rounded(px(5.)).overflow_hidden()
-                    .bg(rgb(palette.window.rgb())).border_1().border_color(rgb(palette.border.rgb()))
-                    .child(div().h(px(8.)).flex_none().ml(px(4.)).w(px(24.)).rounded_t(px(3.)).bg(rgb(palette.selected.rgb())))
-                    .child(div().flex_1().min_h_0().flex().bg(rgb(palette.panel.rgb()))
-                        .child(div().w(px(18.)).flex_none().bg(rgb(palette.sidebar.unwrap_or(palette.window).rgb())))
-                        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).p(px(4.))
-                            .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(rgb(palette.accent.rgb())))
-                            .child(div().w(px(37.)).h(px(3.)).rounded_full().bg(rgb(palette.border.rgb())))));
+                let preview = super::skins_entry::skin_preview_thumbnail(palette, 48.);
                 let title = tr(skin.name);
                 let body = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled: true })
-                    .w(px(item_width)).min_w_0().p(px(d.card_gap / 2.)).rounded(px(8.))
-                    .flex().flex_col().gap(px(4.)).child(preview)
-                    .child(div().whitespace_nowrap().font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .w(px(item_width)).min_w_0().p(px(d.card_gap * 0.65)).rounded(px(9.))
+                    .flex().flex_col().gap(px(5.)).child(preview)
+                    .child(div().whitespace_nowrap().text_size(px(d.description))
+                        .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                         .child(title.to_owned()));
                 self.settings_visual_action(CONTROL + index as u64, title, fm_platform_windows::accessibility::Role::RadioButton,
                     SettingsActionState::Checked(selected), true, body, move |host, cx|

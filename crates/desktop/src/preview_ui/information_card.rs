@@ -76,24 +76,26 @@ pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,prev
     let (_,path)=fields.pop().expect("location");
     let font=theme.details_font_size;
     let gap=theme.gap;
-    let section=|| body_style::panel(div(), theme, theme.raised).w_full().min_w_0().flex().flex_col()
-        .gap(px(gap * 0.24)).px(px(gap)).py(px(gap * 0.60));
+    let divider = rgba((theme.border << 8) | 0x60);
+    let section=|| body_style::paper(div(), theme, theme.raised).w_full().min_w_0().flex().flex_col()
+        .gap(px(gap * 0.3)).px(px((gap * 1.4).max(11.))).py(px((gap * 1.05).max(8.)));
     let fields_column=|| div().w_full().min_w_0().flex().flex_col();
     let heading=|label:&'static str| div().font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(font)).line_height(relative(1.25))
-        .text_color(rgb(theme.text)).child(label);
+        .text_size(px((font - 1.).max(11.5))).line_height(relative(1.2))
+        .pb(px(gap * 0.35)).border_b_1().border_color(divider)
+        .text_color(rgb(theme.muted)).child(label);
     let show_pdf_badge = file.path.extension().and_then(|s|s.to_str())
         .is_some_and(|ext|ext.eq_ignore_ascii_case("pdf"))
         && !information.is_some_and(|info|info.file==*file && info.is_dir);
     let row=|label:&'static str,value:String| div().min_w_0().w_full().flex()
-        .items_start().gap(px(gap * 1.15)).line_height(relative(1.25))
-        .py(px(gap * 0.32))
-        .child(div().w(px((font * 8.).clamp(80., 120.))).max_w(relative(0.46))
+        .items_start().gap(px(gap * 1.15)).line_height(relative(1.3))
+        .py(px(gap * 0.42))
+        .child(div().w(px((font * 7.5).clamp(74., 112.))).max_w(relative(0.44))
             .flex_none().text_color(rgb(theme.muted)).child(label))
-        .child(div().min_w_0().flex_1().whitespace_normal()
+        .child(div().min_w_0().flex_1().whitespace_normal().font_weight(FontWeight::MEDIUM)
             .when(show_pdf_badge && label==tr("preview.info.file_type"), |d| {
                 d.flex().items_center().gap(px(gap * 0.7))
-                    .child(crate::ui_icons::folder_insert_icon(false, "pdf", (font * 1.8).clamp(20., 30.), 0, true))
+                    .child(crate::ui_icons::folder_insert_icon(false, "pdf", (font * 1.7).clamp(18., 26.), 0, true))
             }).child(value));
     let summary_group=section().child(heading(tr("常规")));
     let metadata_group=section().child(heading(tr("详细信息")));
@@ -140,22 +142,28 @@ pub(crate) fn render(file:&LocatedFile,information:Option<&FileInformation>,prev
     let for_mouse=path.clone();
     let for_key=path.clone();
     let copy=div().id("preview-info-copy-path").tab_index(0).cursor_pointer()
-        .rounded(px(crate::ui_style::CornerRadii::new(theme).control)).px(px(gap*0.65)).min_h(px(26.)).flex().items_center()
+        .rounded_full().px(px(gap * 0.9)).min_h(px(24.)).flex().items_center().gap(px(4.))
+        .text_size(px((font - 1.).max(11.5))).font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.accent))
         .hover(|d|d.bg(crate::ui_style::command_hover_surface(theme,false)))
         .focus(|d|d.border_1().border_color(rgb(theme.accent)))
         .on_click(move|event,_,cx|{if !event.is_keyboard(){cx.write_to_clipboard(ClipboardItem::new_string(for_mouse.clone()));}cx.stop_propagation();})
         .on_key_down(move|e:&KeyDownEvent,_,cx|{if !e.is_held&&!e.keystroke.modifiers.modified()&&matches!(e.keystroke.key.as_str(),"enter"|"space"){
             cx.write_to_clipboard(ClipboardItem::new_string(for_key.clone()));cx.stop_propagation();
-        }}).child(tr("复制路径"));
+        }})
+        .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Copy, 12., theme.accent))
+        .child(tr("复制路径"));
     let location=section()
         .child(div().w_full().flex().items_center().justify_between().gap(px(gap))
-            .child(heading(tr("位置")))
+            .pb(px(gap * 0.35)).border_b_1().border_color(divider)
+            .child(div().font_weight(FontWeight::SEMIBOLD)
+                .text_size(px((font - 1.).max(11.5))).line_height(relative(1.2))
+                .text_color(rgb(theme.muted)).child(tr("位置")))
             .child(copy))
-        .child(div().w_full().min_w_0().whitespace_normal().line_height(relative(1.25))
+        .child(div().w_full().min_w_0().pt(px(gap * 0.35)).whitespace_normal().line_height(relative(1.35))
             .child(path));
     body_style::workspace(theme).w_full().min_w_0().flex_none().flex().flex_col()
-        .p(px(gap * 0.75)).gap(px(gap * 0.55))
+        .p(px((gap * 1.1).max(10.))).gap(px((gap * 0.9).max(8.)))
         .font(crate::ui_style::font(theme)).text_size(px(font)).text_color(rgb(theme.text))
         .child(summary_group.child(summary))
         .children(video)

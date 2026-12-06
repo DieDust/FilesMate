@@ -539,13 +539,14 @@ fn conflict_roster(
                 .unwrap_or(pair.existing.path.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            let state = tr(if active.1 == item {
-                "conflict.current_item"
+            let (state_key, state_color) = if active.1 == item {
+                ("conflict.current_item", style.accent)
             } else if active.1 > item {
-                "conflict.settled_item"
+                ("conflict.settled_item", if style.canvas < 0x808080 { 0x8fd6ab } else { 0x0e855c })
             } else {
-                "conflict.pending_item"
-            });
+                ("conflict.pending_item", style.muted)
+            };
+            let state = tr(state_key);
             let object = tr(if pair.source_directory {
                 "文件夹"
             } else {
@@ -555,15 +556,28 @@ fn conflict_roster(
             let browser = host.clone();
             let row = div()
                 .id(("operation-conflict-item", item))
+                .relative()
                 .w_full()
                 .min_w_0()
                 .h(px(row_height))
-                .px(px(8.))
+                .px(px(9.))
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .cursor_pointer()
-                .when(highlighted, |row| row.bg(rgb(style.selected)))
+                .when(highlighted, |row| {
+                    row.bg(rgb(style.selected))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(px(2.5))
+                                .rounded_full()
+                                .bg(rgb(style.accent)),
+                        )
+                })
                 .hover(|row| row.bg(rgb(style.hover)))
                 .child(div().flex_none().child(crate::ui_icons::bundled_file_icon(
                     &name,
@@ -575,7 +589,17 @@ fn conflict_roster(
                     style.details_font_size,
                     ui_elided_label::Elide::Middle,
                 )))
-                .child(div().flex_none().child(dialog::subtitle(state, &style)))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(rgba((state_color << 8) | 0x16))
+                        .text_size(px((style.details_font_size - 0.5).max(10.5)))
+                        .text_color(rgb(state_color))
+                        .child(state),
+                )
                 .on_click(move |event: &ClickEvent, _, cx| {
                     if !event.is_keyboard() {
                         let _ =
@@ -642,6 +666,13 @@ fn compared_side(
             )
         }
     });
+    let is_incoming = index == 0;
+    let role_bg = if is_incoming {
+        rgba((theme.accent << 8) | 0x18)
+    } else {
+        rgba((theme.muted << 8) | 0x1a)
+    };
+    let role_ink = if is_incoming { theme.accent } else { theme.muted };
     let summary = div()
         .flex_1()
         .min_w_0()
@@ -663,7 +694,17 @@ fn compared_side(
                         .justify_center()
                         .child(icon),
                 )
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(label)),
+                .child(
+                    div()
+                        .px(px(7.))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(role_bg)
+                        .text_size(px(theme.details_font_size))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(role_ink))
+                        .child(label),
+                ),
         )
         .child(semantic::element(
             dialog::line(
@@ -688,6 +729,7 @@ fn compared_side(
                     theme,
                     ui_elided_label::Elide::Tail,
                 )
+                .font_family("Consolas")
                 .text_color(rgb(theme.muted)),
                 69732 + index * 2,
                 1,
@@ -703,13 +745,14 @@ fn compared_side(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .px(px(9.))
-        .py(px(7.))
+        .gap(px(9.))
+        .px(px(11.))
+        .py(px(9.))
         .border_1()
-        .border_color(rgb(theme.border))
-        .rounded(px(ui_style::Metrics::new(theme).control_radius))
-        .bg(rgb(theme.canvas))
+        .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.58)))
+        .rounded(px(ui_style::Metrics::new(theme).control_radius.max(8.)))
+        .bg(ui_style::surface(theme, theme.canvas))
+        .shadow(vec![ui_style::elevation::control(theme)])
         .child(summary)
         .when_some(thumbnail, |side, picture| {
             side.child(
@@ -718,7 +761,10 @@ fn compared_side(
                     .w(px(68.))
                     .h(px(53.))
                     .overflow_hidden()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.62)))
+                    .bg(rgb(theme.panel))
                     .child(img(picture).size_full().object_fit(ObjectFit::Contain)),
             )
         })
@@ -762,7 +808,7 @@ fn batch_progress(
         .h(px(4.))
         .rounded_full()
         .overflow_hidden()
-        .bg(rgb(theme.border))
+        .bg(rgb(ui_style::blend(theme.border, theme.panel, 0.68)))
         .child(
             div()
                 .h_full()
@@ -807,16 +853,21 @@ fn text_changes(
         ],
     );
     let row_height = (theme.details_font_size * 1.25 + 8.).ceil().max(24.);
-    let height = diff.rows.len().min(8) as f32 * row_height;
+    let total_rows = diff.rows.len();
+    let height = total_rows.min(8) as f32 * row_height;
+    let diff_radius = ui_style::CornerRadii::new(theme).control;
+    let inner_diff_radius = (diff_radius - 1.).max(0.);
     let row_theme = theme.clone();
     let row_frame = frame.clone();
     let lines = uniform_list(
         "conflict-aligned-lines",
-        diff.rows.len(),
+        total_rows,
         move |visible, _, _| {
             visible
                 .map(|index| {
                     let row = &diff.rows[index];
+                    let bottom_r = (index + 1 == total_rows && total_rows <= 8)
+                        .then_some(inner_diff_radius);
                     div()
                         .w_full()
                         .min_w_0()
@@ -828,6 +879,7 @@ fn text_changes(
                             index,
                             row.old,
                             row.changed,
+                            bottom_r,
                             &row_theme,
                             &row_frame,
                         ))
@@ -837,6 +889,7 @@ fn text_changes(
                             index,
                             row.new,
                             row.changed,
+                            bottom_r,
                             &row_theme,
                             &row_frame,
                         ))
@@ -846,7 +899,7 @@ fn text_changes(
     )
     .w_full()
     .h(px(height));
-    let header = comparison_header(theme);
+    let header = comparison_header(theme, inner_diff_radius);
     div()
         .w_full()
         .min_w_0()
@@ -873,17 +926,18 @@ fn text_changes(
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgb(theme.border))
-                .rounded(px(ui_style::Metrics::new(theme).control_radius))
+                .rounded(px(diff_radius))
                 .child(header)
                 .child(lines),
         )
 }
 
-fn comparison_header(theme: &ThemeSnapshot) -> Div {
+fn comparison_header(theme: &ThemeSnapshot, top_radius: f32) -> Div {
     div()
         .w_full()
         .min_w_0()
         .flex()
+        .rounded_t(px(top_radius))
         .bg(rgb(theme.canvas))
         .border_b_1()
         .border_color(rgb(theme.border))
@@ -914,6 +968,7 @@ fn diff_cell(
     row: usize,
     line: Option<usize>,
     changed: bool,
+    bottom_radius: Option<f32>,
     theme: &ThemeSnapshot,
     frame: &semantic::Frame,
 ) -> AnyElement {
@@ -927,6 +982,9 @@ fn diff_cell(
         .gap(px(5.))
         .px(px(6.))
         .overflow_hidden()
+        .when_some(bottom_radius, |cell, r| {
+            if old { cell.rounded_bl(px(r)) } else { cell.rounded_br(px(r)) }
+        })
         .when(old, |cell| {
             cell.border_r_1().border_color(rgb(theme.border))
         });
@@ -966,6 +1024,7 @@ fn diff_cell(
                 .w(px(40.))
                 .flex_none()
                 .text_right()
+                .font_family("Consolas")
                 .text_color(rgb(theme.muted))
                 .text_size(px(theme.details_font_size))
                 .child(number.to_string()),
@@ -1161,6 +1220,7 @@ fn replacement_impact(
     })
     .w_full()
     .h(px(list_height - 2.));
+    let dir_radius = ui_style::CornerRadii::new(theme).control;
     effect
         .child(
             div()
@@ -1172,8 +1232,8 @@ fn replacement_impact(
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgb(theme.border))
-                .rounded(px(ui_style::Metrics::new(theme).control_radius))
-                .child(comparison_header(theme).child(div().w(px(80.)).flex_none()))
+                .rounded(px(dir_radius))
+                .child(comparison_header(theme, (dir_radius - 1.).max(0.)).child(div().w(px(80.)).flex_none()))
                 .child(changes),
         )
         .into_any_element()

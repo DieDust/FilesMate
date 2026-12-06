@@ -1,7 +1,7 @@
 //! Author identity changes with source/control lifetime, not progress labels.
 pub(crate) fn directory_information_only(is_dir:bool,is_link:bool)->bool{is_dir&&is_link}
 pub(crate) fn progress_changes_author(was_running:bool,running:bool)->bool{was_running!=running}
-pub(crate)fn preview_button_command(command:u8)->bool{matches!(command,5..=8|17..=31)}
+pub(crate)fn preview_button_command(command:u8)->bool{matches!(command,5..=8|17..=32)}
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn cancellation_is_a_button_command(){assert!(preview_button_command(29));}

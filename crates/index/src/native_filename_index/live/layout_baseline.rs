@@ -69,7 +69,7 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
 }
 
 pub(super) fn cancel(shared: &Shared) -> io::Result<()> {
-    if shared.stopped() { Err(io::Error::new(io::ErrorKind::Interrupted, "Native index stopped")) } else { Ok(()) }
+    if shared.interrupted() { Err(io::Error::new(io::ErrorKind::Interrupted, "Native index stopped")) } else { Ok(()) }
 }
 
 pub(in crate::native_filename_index::live) fn capture(
@@ -251,7 +251,9 @@ fn check_directories(checks: &[DirectoryCheck], volume: u64, shared: &Shared) ->
     thread::scope(|tasks| {
         let mut pending = Vec::new();
         for chunk in checks.chunks(checks.len().div_ceil(workers)) {
+            let cancel = super::super::io_budget::volume_cancel();
             pending.push(tasks.spawn(move || {
+                let _volume = super::super::io_budget::with_volume_cancel(cancel);
                 super::super::pacing::enter_background();
                 chunk.iter().map(check).collect::<Vec<_>>()
             }));

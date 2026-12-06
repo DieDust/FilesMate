@@ -119,25 +119,26 @@ impl Browser {
             });
             swatches = swatches.child(div().w(px(swatch_width)).min_w_0().flex_none().flex().gap(px(swatch_gap)).children(cells));
         }
-        let mut scale_choices = div().min_w_0().max_w_full().flex().flex_row().flex_wrap()
-            .justify_end().gap(px(option_gap));
-        let mut scale_width = option_gap * 3.;
-        for (index, percent) in [100_u16, 125, 150, 200].into_iter().enumerate() {
-            let label = if percent == 100 { fm_settings::localization::tr("ui.scale.default").to_owned() } else { format!("{percent}%") };
-            scale_width += self.settings_text_width(&label, d.field, FontWeight::NORMAL, window, cx) + 22.;
-            scale_choices = scale_choices.child(div().min_w_0().max_w_full().flex_none().child(self.settings_available_choice(58760 + index as u64, &label,
-                p.ui_scale_percent == percent, self.preferences.read(cx).sidebar_writable(),
-                move |s, cx| { s.preferences.update(cx, |state, cx| {
+        let scale_label = |percent| if percent == 100 { tr("ui.scale.default").to_owned() } else { format!("{percent}%") };
+        let scale_writable = self.preferences.read(cx).sidebar_writable();
+        let scale_options = [100_u16, 125, 150, 200].into_iter().enumerate().map(|(index, percent)| {
+            super::components::SettingsPickerOption {
+                id: 58761 + index as u64,
+                title: scale_label(percent),
+                selected: p.ui_scale_percent == percent,
+                enabled: scale_writable,
+                run: std::rc::Rc::new(move |s, cx| s.preferences.update(cx, |state, cx| {
                     if state.sidebar_writable() { state.change(|p| p.ui_scale_percent = percent, cx); }
-                }); }, cx)));
-        }
-        let scale_control = self.settings_keyboard_choices((58760..58764).collect(), scale_choices, cx)
-            .into_any_element();
+                })),
+            }
+        }).collect();
+        let scale_control = self.settings_picker(58760, tr("ui.scale.title"), &scale_label(p.ui_scale_percent),
+            scale_options, state.clone(), cx);
         let scale_anchor = super::settings_search::APPLICATION_SCALE;
         let application_scale = self.settings_inline_row_sized(
             fm_settings::localization::tr("ui.scale.title"),
             fm_settings::localization::tr("缩放快捷键 · Ctrl+Alt+0 重置"),
-            li, scale_width, scale_control, cx,
+            li, d.field * 13., scale_control, cx,
         ).id(scale_anchor);
         let application_scale = self.settings_search_reveal(scale_anchor, application_scale, cx);
         let font_fields = self.settings_font_fields(li, frame, cx);
@@ -164,13 +165,22 @@ impl Browser {
         let animations = self.settings_inline_row_sized(fm_settings::localization::tr("减少动态效果"), "", li, d.toggle_width, motion, cx);
         let animations = self.settings_search_reveal(super::settings_search::REDUCE_MOTION,
             animations.id(super::settings_search::REDUCE_MOTION), cx);
+        let folder_motion = self.settings_toggle(52364, tr("ui.folder_transition.title"), p.folder_transition_animation,
+            |s, cx| s.preferences.update(cx, |state, cx| state.change(
+                |p| p.folder_transition_animation = !p.folder_transition_animation, cx)), cx);
+        let folder_motion = self.settings_inline_row_sized(tr("ui.folder_transition.title"),
+            tr("ui.folder_transition.detail"), li, d.toggle_width, folder_motion, cx)
+            .id(super::settings_search::FOLDER_TRANSITION);
+        let folder_motion = self.settings_search_reveal(super::settings_search::FOLDER_TRANSITION, folder_motion, cx);
         let reset = self.settings_button(53845, fm_settings::localization::tr("恢复字体与效果默认值"), true, |s, cx| {
             let defaults = fm_settings::Preferences::default();
             s.close_font_picker(cx);
             s.preferences.update(cx, |state, cx| state.change(|p| {
                 p.ui_scale_percent = defaults.ui_scale_percent;
                 p.font = defaults.font; p.name_size = defaults.name_size; p.details_size = defaults.details_size;
-                p.reduce_motion = defaults.reduce_motion; p.background_opacity = defaults.background_opacity;
+                p.reduce_motion = defaults.reduce_motion;
+                p.folder_transition_animation = defaults.folder_transition_animation;
+                p.background_opacity = defaults.background_opacity;
                 p.use_system_file_icons = defaults.use_system_file_icons;
             }, cx));
             s.sync_font_settings(cx);
@@ -180,7 +190,9 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(icons)
             .child(self.settings_divider(cx))
-            .child(animations);
+            .child(animations)
+            .child(self.settings_divider(cx))
+            .child(folder_motion);
         let dismiss = state.clone();
         self.settings_sections(cx).id("settings-appearance-body")
             .child(self.settings_card_with_icon("settings-appearance", tr("主题"), Some(crate::ui_catalog::Glyph::Theme), width, settings, cx))
@@ -262,6 +274,61 @@ impl Browser {
                     if let Err(error) = state.select_saved_skin(id, cx) { state.notice = error; cx.notify(); }
                 })) });
         }
+        let t = self.theme.read(cx).clone();
+        let tile_gap = d.card_gap * 0.6;
+        let columns = if width >= 256. { 3. } else if width >= 170. { 2. } else { 1. };
+        let tile_w = ((width - tile_gap * (columns - 1.)) / columns).floor().max(72.);
+        let label_w = (tile_w - 14.).max(24.);
+        let mut skin_cards = div().w(px(width)).max_w_full().min_w_0().flex_none()
+            .flex().flex_row().flex_wrap().gap(px(tile_gap));
+        for (index, builtin) in builtin_skins::list().iter().enumerate() {
+            let id = builtin.id;
+            let doc = builtin_skins::document(id);
+            let palette = doc.palette(t.skin);
+            let active = selected_builtin == Some(id);
+            let label = tr(builtin.name);
+            let card = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected: active, enabled: true })
+                .w(px(tile_w))
+                .min_w_0()
+                .flex_none()
+                .p(px(6.))
+                .rounded(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(super::skins_entry::skin_preview_thumbnail(palette, 40.))
+                .child(
+                    div()
+                        .w(px(label_w))
+                        .min_w_0()
+                        .flex_none()
+                        .text_size(px(d.description - 0.5))
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                        .text_color(rgb(if active { t.accent } else { t.text }))
+                        .child(crate::ui_elided_label::label(
+                            label,
+                            d.description - 0.5,
+                            crate::ui_elided_label::Elide::Tail,
+                        )),
+                );
+            skin_cards = skin_cards.child(self.settings_visual_action(
+                53870 + index as u64,
+                label,
+                fm_platform_windows::accessibility::Role::RadioButton,
+                SettingsActionState::Checked(active),
+                true,
+                card,
+                move |host, cx| {
+                    host.preferences.update(cx, |state, cx| {
+                        if let Err(error) = state.select_builtin_skin(id, cx) {
+                            state.notice = error;
+                            cx.notify();
+                        }
+                    });
+                },
+                cx,
+            ));
+        }
         let picker = self.settings_picker(53848, fm_settings::localization::tr("当前皮肤"), &current, options, page.clone(), cx);
         let editor_page = page.clone();
         let editor = self.settings_button(53844, fm_settings::localization::tr("编辑配色"), true,
@@ -271,8 +338,9 @@ impl Browser {
             move |host, cx| host.appearance_skin_io(import_page.clone(), true, cx), cx);
         let export = self.settings_button(53847, fm_settings::localization::tr("导出 JSON…"), true,
             move |host, cx| host.appearance_skin_io(page.clone(), false, cx), cx);
-        div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 2.))
+        div().w(px(width)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
             .child(self.settings_subtitle(tr("皮肤"), cx))
+            .child(skin_cards)
             .child(div().w(px(width)).max_w_full().min_w_0().flex_none()
                 .flex().flex_row().flex_wrap().items_center().gap(px(d.card_gap / 2.))
                 .child(div().w(px(width.min(168.))).min_w_0().flex_none().child(picker))

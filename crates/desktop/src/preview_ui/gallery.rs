@@ -116,10 +116,11 @@ impl PreviewWindow {
         let summary = format("preview.gallery.summary", &[
             ("shown", gallery.files.len().to_string()), ("total", gallery.count.to_string()),
         ]);
-        div().w_full().min_w_0().flex().flex_col().gap(px(theme.gap)).p(px(theme.gap))
-            .child(semantic::element(div().text_color(rgb(theme.muted)).child(summary.clone()),
+        body_style::workspace(theme).w_full().min_w_0().flex().flex_col()
+            .gap(px((theme.gap * 1.25).max(10.))).p(px(body_style::inset(theme)))
+            .child(semantic::element(div().text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(summary.clone()),
                 SUMMARY_NODE, 1, fm_platform_windows::accessibility::Role::Label, summary, None, None, frame))
-            .child(div().w_full().flex().flex_wrap().gap(px(theme.gap))
+            .child(div().w_full().flex().flex_wrap().gap(px((theme.gap * 1.15).max(10.)))
                 .children(gallery.files.iter().enumerate().map(|(index, file)| {
                     let focus = &gallery.focus[index];
                     let keyboard = focus.clone();
@@ -127,14 +128,15 @@ impl PreviewWindow {
                     let accent = theme.accent;
                     let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned();
                     let visual = match gallery.pictures[index].clone() {
-                        Some(image) => img(image).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-                        None => ui_style::glyph(Glyph::Document, 28., theme.muted).into_any_element(),
+                        Some(image) => img(image).size_full().object_fit(ObjectFit::Contain).rounded(px(4.)).into_any_element(),
+                        None => crate::ui_icons::file_icon(&name, false, 32.).into_any_element(),
                     };
-                    let tile = div().id(("preview-gallery-file", index)).w(px(128.)).max_w_full().min_w_0()
-                        .flex().flex_col().items_center().gap(px(theme.gap * 0.5)).p(px(theme.gap))
-                        .rounded(px(metrics.row_radius)).border_1().border_color(rgb(theme.border))
-                        .bg(ui_style::surface(theme, theme.raised)).cursor_pointer()
-                        .hover(move |d| d.bg(surface)).focus(move |d| d.border_color(rgb(accent)))
+                    let tile = body_style::paper(div(), theme, theme.raised)
+                        .id(("preview-gallery-file", index)).w(px(134.)).max_w_full().min_w_0()
+                        .flex().flex_col().items_center().gap(px(theme.gap * 0.65)).p(px(theme.gap))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(surface).border_color(rgb(accent)))
+                        .focus(move |d| d.border_color(rgb(accent)))
                         .track_focus(focus).tab_stop(true)
                         .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                             if !e.is_keyboard() { s.open_gallery_file(index, cx); }
@@ -147,8 +149,10 @@ impl PreviewWindow {
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(div().w_full().h(px(82.)).flex().items_center().justify_center().child(visual))
-                        .child(div().w_full().truncate().text_size(px(theme.details_font_size)).child(name.clone()));
+                        .child(div().w_full().h(px(84.)).rounded(px(metrics.row_radius))
+                            .bg(rgb(theme.canvas)).flex().items_center().justify_center().p(px(4.)).child(visual))
+                        .child(div().w_full().text_center().text_size(px(theme.details_font_size))
+                            .child(crate::ui_elided_label::label(name.clone(), theme.details_font_size, crate::ui_elided_label::Elide::Middle)));
                     semantic::element(tile, ITEM_BASE + index as u64, 1, fm_platform_windows::accessibility::Role::Button,
                         name, Some(semantic::Route::Preview), Some(focus.clone()), frame)
                 })))
@@ -156,12 +160,12 @@ impl PreviewWindow {
 
     pub(super) fn gallery_return_button(&self, theme: &ThemeSnapshot, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.gallery.as_ref()?.position()?;
-        Some(div().id("preview-gallery-return").flex().items_center().gap(px(theme.gap * 0.5))
-            .px(px(theme.gap)).py(px(theme.gap * 0.5)).cursor_pointer()
-            .rounded(px(ui_style::Metrics::new(theme).control_radius))
-            .hover(|d| d.bg(ui_style::command_hover_surface(theme, false)))
+        let face = ui_style::button::Face::new(theme, ui_style::button::Tone::Quiet, true);
+        Some(face.feedback(div().id("preview-gallery-return").h(px(28.)).flex().items_center().gap(px(5.))
+            .px(px(9.)).rounded_full())
+            .text_size(px(theme.details_font_size)).text_color(rgb(face.ink))
             .on_click(cx.listener(|s, _, w, cx| s.return_to_gallery(w, cx)))
-            .child(ui_style::glyph(Glyph::View, 15., theme.accent))
+            .child(ui_style::glyph(Glyph::Back, 13., theme.accent))
             .child(tr("preview.gallery.return")).into_any_element())
     }
 }

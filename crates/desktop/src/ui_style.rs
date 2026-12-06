@@ -26,11 +26,14 @@ pub(crate) struct CornerRadii {
 
 impl CornerRadii {
     pub fn new(theme: &ThemeSnapshot) -> Self {
-        let control = theme.radius.max(0.);
+        if theme.radius <= 0. {
+            return Self { surface: 0., control: 0., row: 0. };
+        }
+        let control = theme.radius.clamp(6., 10.);
         Self {
-            surface: if control > 0. { control + 2. } else { 0. },
+            surface: control + 4.,
             control,
-            row: control * 0.65,
+            row: (control - 2.).max(4.),
         }
     }
 }
@@ -345,11 +348,41 @@ pub(crate) fn appear_submenu(id: impl Into<ElementId>, body: AnyElement, t: &The
 pub fn appear_page<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>, body: E, t: &ThemeSnapshot,
 ) -> AnyElement {
-    let duration = motion_duration(t, MotionRole::Selection);
+    let duration = motion_duration(t, MotionRole::Selection).min(std::time::Duration::from_millis(140));
     if duration.is_zero() { return body.into_any_element(); }
     body.with_animation(id, Animation::new(duration), |element, progress| {
         let remaining = (1. - progress).powi(3);
-        element.opacity(1. - 0.18 * remaining).top(px(4. * remaining))
+        element.opacity(1. - 0.28 * remaining).top(px(8. * remaining))
+    }).into_any_element()
+}
+
+/// Crisp header caption transition paired with settings category switches.
+pub fn appear_header<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>, body: E, t: &ThemeSnapshot,
+) -> AnyElement {
+    let duration = motion_duration(t, MotionRole::Selection).min(std::time::Duration::from_millis(125));
+    if duration.is_zero() { return body.into_any_element(); }
+    body.with_animation(id, Animation::new(duration), |element, progress| {
+        let remaining = (1. - progress).powi(3);
+        element.opacity(1. - 0.26 * remaining).left(px(6. * remaining))
+    }).into_any_element()
+}
+
+/// Efficiency-first directional entrance for folder navigation and tab switching.
+/// `direction > 0`: forward/deeper; `direction < 0`: back/parent; `direction == 0`: tab switch.
+pub fn appear_content_switch<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>, direction: i8, body: E, t: &ThemeSnapshot,
+) -> AnyElement {
+    let cap_ms = if direction == 0 { 95 } else { 82 };
+    let duration = motion_duration(t, MotionRole::Popup).min(std::time::Duration::from_millis(cap_ms));
+    if duration.is_zero() { return body.into_any_element(); }
+    body.with_animation(id, Animation::new(duration), move |element, progress| {
+        let remaining = (1. - progress).powi(3);
+        match direction.cmp(&0) {
+            std::cmp::Ordering::Greater => element.opacity(1. - 0.07 * remaining).left(px(3. * remaining)),
+            std::cmp::Ordering::Less => element.opacity(1. - 0.07 * remaining).left(px(-3. * remaining)),
+            std::cmp::Ordering::Equal => element.opacity(1. - 0.15 * remaining).top(px(5. * remaining)),
+        }
     }).into_any_element()
 }
 
@@ -462,9 +495,11 @@ pub fn motion_duration(t:&ThemeSnapshot, role:MotionRole)->std::time::Duration {
     }
 }
 fn choice_base(t: &ThemeSnapshot, state: ChoiceCardState, grouped: bool) -> Div {
-    let m = Metrics::new(t);
-    div().min_w_0().border_1().rounded(px(m.control_radius))
-        .border_color(if grouped && state.selected { transparent_black() } else { rgb(if state.selected && state.enabled { t.accent } else { t.border }).into() })
+    let radii = CornerRadii::new(t);
+    let radius = radii.control;
+    let idle_border = blend(t.border, t.panel, 0.72);
+    div().min_w_0().border_1().rounded(px(radius))
+        .border_color(if grouped && state.selected { transparent_black() } else { rgb(if state.selected && state.enabled { t.accent } else { idle_border }).into() })
         .bg(if state.selected && !grouped { choice_tint(t,true) } else { transparent_black() })
         .text_color(rgb(if state.enabled { t.text } else { t.disabled }))
         .when(state.selected && state.enabled && !grouped, |d| d.shadow(vec![choice_shadow(t)]))
@@ -473,6 +508,22 @@ fn choice_base(t: &ThemeSnapshot, state: ChoiceCardState, grouped: bool) -> Div 
 }
 pub fn choice_card(t: &ThemeSnapshot, state: ChoiceCardState) -> Div { choice_base(t,state,false) }
 pub fn choice_group_card(t: &ThemeSnapshot, state: ChoiceCardState) -> Div { choice_base(t,state,true) }
+/// Borderless segment item sitting inside a `ChoiceGroup::segmented_track()` container.
+pub fn choice_segment_item(t: &ThemeSnapshot, state: ChoiceCardState) -> Div {
+    let active_ink = if !state.enabled {
+        t.disabled
+    } else if state.selected {
+        color_math::readable(t.accent, t.panel, 4.5)
+    } else {
+        blend(t.text, t.muted, 0.86)
+    };
+    div().min_w_0().rounded(px(CornerRadii::new(t).row)).border_1().border_color(transparent_black())
+        .bg(transparent_black())
+        .text_color(rgb(active_ink))
+        .when(state.selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+        .when(state.enabled, |d| d.cursor_pointer()
+            .hover(|d| d.bg(if state.selected { transparent_black() } else { role_surface(t, SurfaceRole::ControlHover) })))
+}
 mod choice_motion;
 mod choice;
 pub use choice::ChoiceGroup;

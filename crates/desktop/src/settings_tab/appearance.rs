@@ -458,10 +458,11 @@ impl Browser {
                 .gap(px(d.card_gap))
                 .px(px(d.card_gap))
                 .py(px(d.card_gap / 3.))
-                .rounded(px(m.control_radius))
+                .rounded(px(m.card_radius))
                 .border_1()
-                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.68)))
-                .bg(ui_style::surface(&t, t.raised))
+                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                .bg(ui_style::surface(&t, t.panel))
+                .shadow(vec![ui_style::elevation::control(&t)])
                 .child(
                     div()
                         .flex_1()
@@ -516,10 +517,24 @@ impl Browser {
     ) -> AnyElement {
         let theme = self.theme.read(cx);
         let design = self.settings_design(cx);
-        let body = div().min_w_0().max_w_full().min_h(px(design.control_height))
+        let dark = !ui_style::color_math::light_surface(theme.panel);
+        let chip_bg = if checked && enabled {
+            ui_style::blend(theme.accent, theme.panel, if dark { 0.16 } else { 0.08 })
+        } else {
+            theme.canvas
+        };
+        let chip_border = if checked && enabled {
+            ui_style::blend(theme.accent, theme.border, if dark { 0.45 } else { 0.36 })
+        } else {
+            ui_style::blend(theme.border, theme.panel, 0.58)
+        };
+        let body = div().min_w_0().max_w_full().min_h(px(design.control_height + 2.))
             .rounded(px(ui_style::CornerRadii::new(theme).control))
-            .px(px(design.card_gap / 2.)).flex().items_center().gap(px(design.card_gap / 2.))
+            .border_1().border_color(rgb(chip_border))
+            .bg(ui_style::surface(theme, chip_bg))
+            .px(px(10.)).py(px(4.)).flex().items_center().gap(px(8.))
             .child(div().min_w_0().text_size(px(design.description))
+                .font_weight(if checked && enabled { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(rgb(if enabled { theme.text } else { theme.disabled })).child(label.to_owned()))
             .child(self.settings_toggle_track(id, checked, enabled, cx));
         self.settings_visual_action(
@@ -765,8 +780,11 @@ impl Browser {
                             bounds.top() + bounds.size.height / 2. - px(2.),
                         );
                         w.paint_quad(
-                            fill(Bounds::new(origin, size(width, px(4.))), rgb(t.border))
-                                .corner_radii(px(2.)),
+                            fill(
+                                Bounds::new(origin, size(width, px(4.))),
+                                rgb(ui_style::blend(t.border, t.panel, 0.72)),
+                            )
+                            .corner_radii(px(2.)),
                         );
                         w.paint_quad(
                             fill(
@@ -779,9 +797,27 @@ impl Browser {
                             bounds.left() + width * ratio,
                             bounds.top() + (bounds.size.height - thumb) / 2.,
                         );
+                        let thumb_bounds = Bounds::new(center, size(thumb, thumb));
                         w.paint_quad(
-                            fill(Bounds::new(center, size(thumb, thumb)), rgb(t.accent))
+                            fill(thumb_bounds, rgb(t.raised))
                                 .corner_radii(thumb / 2.),
+                        );
+                        w.paint_quad(
+                            outline(thumb_bounds, rgb(ui_style::blend(t.border, t.accent, 0.45)), BorderStyle::default())
+                                .border_widths(px(1.5))
+                                .corner_radii(thumb / 2.),
+                        );
+                        let inner_inset = px(3.5);
+                        let inner_size = (thumb - inner_inset * 2.).max(px(6.));
+                        w.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(center.x + inner_inset, center.y + inner_inset),
+                                    size(inner_size, inner_size),
+                                ),
+                                rgb(t.accent),
+                            )
+                            .corner_radii(inner_size / 2.),
                         );
                     },
                 )

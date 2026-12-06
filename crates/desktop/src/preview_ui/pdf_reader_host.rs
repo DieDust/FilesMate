@@ -18,6 +18,57 @@ pub(crate) const THUMBNAIL_EDGE: u32 = 160;
 pub(crate) struct Plan {
     pub body: model::Layout,
     pub thumbnails: Option<model::Layout>,
+    pub bands: Vec<BandBox>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BandBox {
+    pub key: model::Key,
+    pub left: f32,
+    pub top: f32,
+    pub size: pdf::Size,
+}
+
+fn visible_bands(layout: &model::Layout, viewport: pdf::Viewport, x: f32) -> Vec<BandBox> {
+    let mut bands = Vec::new();
+    for page in &layout.pages {
+        if page.key.kind != model::Kind::Full || page.estimated_size
+            || !visible(page, layout.scroll_y, viewport.height) {
+            continue;
+        }
+        let vertical = page.size.height >= page.size.width;
+        let (length, width, origin, offset, view) = if vertical {
+            (page.size.height, page.size.width, page.top, layout.scroll_y, viewport.height)
+        } else {
+            (page.size.width, page.size.height, page.left, x, viewport.width)
+        };
+        let ratio = length / width;
+        let pixels = width * viewport.scale;
+        if ratio < 3.5 || pixels < 240. || offset + view <= origin || offset >= origin + length {
+            continue;
+        }
+        let count = (ratio * 1.7).ceil().clamp(2., f32::from(pdf::Band::MAX_COUNT)) as u16;
+        let step = length / f32::from(count);
+        let first = ((offset - origin) / step).floor().clamp(0., f32::from(count - 1)) as u16;
+        let end = ((offset + view - origin) / step).ceil().clamp(f32::from(first + 1), f32::from(count)) as u16;
+        let center = (first + end - 1) / 2;
+        let mut indices: Vec<_> = (first..end).collect();
+        indices.sort_by_key(|index| index.abs_diff(center));
+        for index in indices.into_iter().take(4) {
+            let start = f32::from(index) * step;
+            let (left, top, size) = if vertical {
+                (0., start, pdf::Size::new(width, step))
+            } else {
+                (start, 0., pdf::Size::new(step, width))
+            };
+            let edge = (size.width.max(size.height) * viewport.scale).ceil().clamp(240., 1600.) as u32;
+            let key = model::Key { edge, band: Some(pdf::Band { index, count, vertical }), ..page.key };
+            bands.push(BandBox { key, left, top, size });
+        }
+    }
+    bands.sort_by_key(|tile| tile.key.page != layout.current_page);
+    bands.truncate(6);
+    bands
 }
 #[derive(Debug)]
 pub(crate) enum Schedule {
@@ -75,10 +126,8 @@ pub(crate) struct Controller {
     attempted: BTreeSet<model::Key>,
     retry_cancelled_page: Option<u32>,
     retry_cancelled_key: Option<model::Key>,
-    jump_target: Option<u32>,
-    navigation_page: Option<u32>,
-    navigation_offset: Option<f32>,
-    navigation_waiting: bool,
+    jump_target: Option<Jump>,
+    explicit_position: Option<(u32, f32)>,
     last_focus: Option<u32>,
     thumbnail_reveal: Option<u32>,
     reveal_selected_thumbnail: bool,
@@ -87,6 +136,10 @@ pub(crate) struct Controller {
     reading_mode: model::Mode,
     layout_revision: u64,
 }
+
+#[derive(Clone, Copy)]
+struct Jump { page: u32, bottom: bool }
+
 impl Controller {
     /// The caller supplies a globally unique Session ID, distinct from its
     /// foreground Session and every other popup/Inspector controller.
@@ -107,7 +160,7 @@ impl Controller {
             retry_cancelled_page: None,
             retry_cancelled_key: None,
             jump_target: None,
-            navigation_page: None, navigation_offset: None, navigation_waiting: false,
+            explicit_position: None,
             last_focus: None,
             thumbnail_reveal: None,
             reveal_selected_thumbnail: false,
@@ -178,7 +231,7 @@ impl Controller {
         self.retry_cancelled_page = None;
         self.retry_cancelled_key = None;
         self.jump_target = None;
-        self.navigation_page=None;self.navigation_offset=None;self.navigation_waiting=false;
+        self.explicit_position = None;
         self.last_focus = None;
         self.thumbnail_reveal=None;self.reveal_selected_thumbnail=false;self.pending_anchor=None;
         self.visible_anchor = None;
@@ -258,15 +311,13 @@ impl Controller {
         self.thumbnail_reveal = Some(anchor.page);
     }
     pub fn user_scrolled(&self, measurement: Measurement) -> bool {
-        self.pending_anchor.is_none() && !self.navigation_waiting
+        self.pending_anchor.is_none() && self.jump_target.is_none()
             && self.body.is_some_and(|old| old.viewport == measurement.viewport
                 && (old.offset.y - measurement.offset.y).abs() > 0.5)
     }
     fn clear_navigation(&mut self) {
         self.jump_target = None;
-        self.navigation_page = None;
-        self.navigation_offset = None;
-        self.navigation_waiting = false;
+        self.explicit_position = None;
         self.pending_anchor = None;
     }
     pub fn reading_key(&mut self, key: ReadingKey) -> Option<pdf::Action> {
@@ -311,17 +362,6 @@ impl Controller {
         {
             self.pending_anchor = self.reading_anchor();
         }
-        if kind==model::Kind::Full && self.navigation_page.is_some() {
-            if let Some(expected)=self.navigation_offset {
-                if (measurement.offset.y-expected).abs()<=0.75 {
-                    self.navigation_waiting=false;
-                } else if !self.navigation_waiting && self.body.is_some_and(|old|old.viewport==measurement.viewport) {
-                    // A changed actual scroll offset, after the programmatic
-                    // position was acknowledged, resumes automatic page focus.
-                    self.navigation_page=None;self.navigation_offset=None;
-                }
-            }
-        }
         let slot = match kind {
             model::Kind::Full => &mut self.body,
             model::Kind::Thumbnail => &mut self.thumb,
@@ -336,14 +376,18 @@ impl Controller {
     /// Owner applies its existing pdf::State page action first. This is an
     /// explicit navigation retry for one Cancelled full key, never Failed/Budget.
     pub fn jump(&mut self, page: u32, state: &pdf::State) -> bool {
+        self.jump_to(page, false, state)
+    }
+
+    pub fn jump_to(&mut self, page: u32, bottom: bool, state: &pdf::State) -> bool {
         self.pending_anchor=None;
         if page >= self.reader.pages() {
             return false;
         }
         self.explicit_cancel();
         self.retry_cancelled_page = Some(page);
-        self.jump_target = Some(page);
-        self.navigation_page=Some(page);self.navigation_offset=None;self.navigation_waiting=false;
+        self.jump_target = Some(Jump { page, bottom });
+        self.explicit_position = None;
         self.thumbnail_reveal=Some(page);
         self.attempted
             .retain(|key| !(key.kind == model::Kind::Full && key.page == page));
@@ -359,39 +403,33 @@ impl Controller {
         self.latest = None;
         self.candidates.clear();
         let mut body = self.body?;
-        // Overflow/scrollbar updates arrive in ScrollHandle before the deferred
-        // measurement. A render must not replay an acknowledged page jump over
-        // that newer real offset. Unacknowledged jumps/reflow anchors stay pinned.
-        if !self.navigation_waiting && self.jump_target.is_none() && self.pending_anchor.is_none()
-            && self.surface.body_scroll.bounds().size.width > gpui::px(0.) {
-            let native=self.surface.offset(model::Kind::Full);
-            if self.navigation_offset.is_some_and(|expected|(body.offset.y-expected).abs()<=0.75&&(native.y-expected).abs()>0.75){
-                self.navigation_page=None;self.navigation_offset=None;
-            }
-            // Plan against the live offset during wheel, hand and rail motion.
-            // Keep the last observation for the owner's page-number publication.
-            body.offset = native;
+        // Use the live handle between deferred measurements. Rewriting its offset
+        // every paint cancels wheel easing and can discard the first input after a jump.
+        if self.surface.body_scroll.bounds().size.width > gpui::px(0.) {
+            body.offset = self.surface.offset(model::Kind::Full);
         }
-        let previous_offset=body.offset.y;
+        let mut repositioned = false;
         if let Some(anchor) = self.pending_anchor {
             if let Some(offset) = self.reader.offset_for_anchor(anchor.page, anchor.fraction, state, body.viewport) {
                 self.clear_navigation();
                 body.offset.y = offset;
-                self.surface.set_offset(model::Kind::Full, body.offset);
-                self.body = Some(body);
+                repositioned = true;
             }
         }
-        if let Some(page) = self.jump_target.or(self.navigation_page) {
-            let offset = if self.mode() == model::Mode::Single {
+        let mut jumped = None;
+        if let Some(Jump { page, bottom }) = self.jump_target {
+            let offset = if bottom {
+                Some(f32::MAX)
+            } else if self.mode() == model::Mode::Single {
                 Some(0.)
             } else {
                 self.reader.offset_for_page(page, state, body.viewport)
             };
             if let Some(y) = offset {
                 body.offset = pdf::Point::new(0., y);
-                self.surface.set_offset(model::Kind::Full, body.offset);
-                self.body = Some(body);
                 self.jump_target = None;
+                jumped = Some(page);
+                repositioned = true;
             }
         }
         let Some(mut body_layout) = self.reader.layout(state, body.viewport, body.offset.y) else {
@@ -407,15 +445,17 @@ impl Controller {
             });
             if changed {body_layout=self.reader.layout(state,body.viewport,body.offset.y)?;}
         }
-        if let Some(page)=self.navigation_page {
-            // The last short page cannot always occupy the viewport center.
-            // Preserve the explicit target while clamping its real scroll extent.
-            let offset=body_layout.scroll_y;
-            if self.navigation_offset.is_none_or(|old|(old-offset).abs()>0.75) {
-                self.navigation_waiting=(previous_offset-offset).abs()>0.75;
-            }
-            self.navigation_offset=Some(offset);body.offset.y=offset;self.body=Some(body);
-            self.surface.set_offset(model::Kind::Full,body.offset);
+        if repositioned {
+            body.offset.y = body_layout.scroll_y;
+            self.surface.set_offset(model::Kind::Full, body.offset);
+            self.body = Some(body);
+        }
+        if let Some(page) = jumped {
+            self.explicit_position = Some((page, body_layout.scroll_y));
+        }
+        // A short last page may be below the viewport's center at the limit.
+        // Keep its number selected until the user actually moves the scroll handle.
+        if let Some(page) = page_at_explicit_position(&mut self.explicit_position, body.offset.y) {
             body_layout.current_page=page;
         }
         if self.thumbnails {
@@ -441,9 +481,11 @@ impl Controller {
         if self.mode() != model::Mode::Overview {
             self.visible_anchor = Anchor::capture(&body_layout, body.viewport.height);
         }
+        let bands = visible_bands(&body_layout, body.viewport, body.offset.x);
         let plan = Plan {
             body: body_layout,
             thumbnails,
+            bands,
         };
         self.candidates = requests(
             &plan,
@@ -451,7 +493,7 @@ impl Controller {
             self.thumb.map(|m| m.viewport.height),
         );
         if self.lookahead {
-            self.candidates.retain(|c|c.key.kind==model::Kind::Thumbnail||plan.body.pages.iter().any(|p|
+            self.candidates.retain(|c|c.key.band.is_some() || c.key.kind==model::Kind::Thumbnail||plan.body.pages.iter().any(|p|
                 p.key==c.key&&visible(p,plan.body.scroll_y,body.viewport.height)));
             self.foreground_len=self.candidates.len();
             for c in &self.candidates {
@@ -563,6 +605,7 @@ impl Controller {
                     let options = PdfPreviewOptions {
                         edge: candidate.key.edge,
                         rotation: candidate.key.rotation,
+                        band: candidate.key.band,
                     };
                     if let Err(error) = runtime.preview_at_with_options(
                         file.clone(),
@@ -800,14 +843,20 @@ impl Controller {
         let old_size = self.reader.page_size(page);
         let position = self.reading_anchor();
         self.reader.set_page_size(page, size);
-        if self.mode().continuous() && old_size != Some(size) && self.navigation_page.is_none()
-            && position.is_some_and(|anchor| page <= anchor.page) {
-            self.pending_anchor = position;
+        if self.mode().continuous() && old_size != Some(size) {
+            if let Some((selected, _)) = self.explicit_position.filter(|(selected, _)| page <= *selected) {
+                self.jump_target = Some(Jump { page: selected, bottom: false });
+            } else if position.is_some_and(|anchor| page <= anchor.page) {
+                self.pending_anchor = position;
+            }
         }
         true
     }
     fn protect_current(&mut self) {
         if let Some(plan) = &self.latest {
+            for band in &plan.bands {
+                let _ = self.surface.images.get(&model::Key { edge: 1, ..band.key });
+            }
             if let Some(page) = plan
                 .body
                 .pages
@@ -825,6 +874,16 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.cancel_pending_inner();
         self.session.cancel(Lane::Preview);
+    }
+}
+
+fn page_at_explicit_position(position: &mut Option<(u32, f32)>, offset: f32) -> Option<u32> {
+    match *position {
+        Some((page, expected)) if (offset - expected).abs() <= 0.75 => Some(page),
+        _ => {
+            *position = None;
+            None
+        }
     }
 }
 fn rejected(reason: model::Reason) -> Completion {
@@ -896,15 +955,19 @@ fn visible(page: &model::PageBox, scroll: f32, viewport_height: f32) -> bool {
     page.top + page.size.height > scroll && page.top < scroll + viewport_height
 }
 fn candidate(page: &model::PageBox) -> Candidate {
-    let edge = f64::from(page.key.edge);
-    let aspect = f64::from(page.size.width) / f64::from(page.size.height);
+    candidate_for(page.key, page.size)
+}
+
+fn candidate_for(key: model::Key, size: pdf::Size) -> Candidate {
+    let edge = f64::from(key.edge);
+    let aspect = f64::from(size.width) / f64::from(size.height);
     let other = if aspect >= 1. {
         edge / aspect
     } else {
         edge * aspect
     };
     Candidate {
-        key: page.key,
+        key,
         estimated_bytes: ((edge * other.ceil().max(1.)) as usize).saturating_mul(4),
     }
 }
@@ -920,7 +983,7 @@ fn append_ahead(queue:&mut Vec<Candidate>,layout:&model::Layout,reader:&model::R
         let Some(native)=reader.page_size(page) else{break};
         let Some(p)=pdf::Painting::new(native,viewport,state.mode(),state.rotation())else{break};
         queue.push(Candidate{key:model::Key{page,rotation:state.rotation().degrees(),edge:p.render_edge,
-            kind:model::Kind::Full},estimated_bytes:p.pixel_size.width as usize*p.pixel_size.height as usize*4});
+            kind:model::Kind::Full,band:None},estimated_bytes:p.pixel_size.width as usize*p.pixel_size.height as usize*4});
     }
 }
 fn requests(plan: &Plan, body_height: f32, thumb_height: Option<f32>) -> Vec<Candidate> {
@@ -940,7 +1003,9 @@ fn requests(plan: &Plan, body_height: f32, thumb_height: Option<f32>) -> Vec<Can
                     .total_cmp(&(b.top + b.size.height * 0.5 - center).abs())
             })
     });
-    let mut result: Vec<_> = full.into_iter().map(candidate).collect();
+    let mut result: Vec<_> = plan.bands.iter().map(|band| candidate_for(band.key, band.size)).collect();
+    result.extend(full.into_iter().filter(|page| !plan.bands.iter().any(|band| band.key.page == page.page))
+        .map(candidate));
     // Exactly one deterministic overscan candidate; never drain both neighbors
     // simply because a completion causes the owner to render again.
     if let Some(page) = body
@@ -1015,6 +1080,7 @@ mod tests {
             rotation: 90,
             edge: 1600,
             kind: model::Kind::Full,
+            band: None,
         };
         assert!(valid_metadata(key, 2, 1, 600., 800.));
         assert!(!valid_metadata(key, 2, 0, 600., 800.));
@@ -1047,7 +1113,7 @@ mod tests {
             .unwrap();
         let thumbnails =
             reader.thumbnail_layout(&state, pdf::Viewport::new(150., 500., 1.75), 300., 160);
-        let plan = Plan { body, thumbnails };
+        let plan = Plan { body, thumbnails, bands: Vec::new() };
         let queue = requests(&plan, 600., Some(500.));
         assert_eq!(queue[0].key.page, plan.body.current_page);
         assert_eq!(queue[0].key.kind, model::Kind::Full);

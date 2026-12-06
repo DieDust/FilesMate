@@ -35,6 +35,17 @@ impl Browser {
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         self.settings_available_radio_choice(id, label, selected, true, action, cx)
     }
+    pub(crate) fn settings_segment_radio_choice(&self, id: u64, label: &str, selected: bool, enabled: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.read(cx).clone();
+        let d = self.settings_design(cx);
+        let body = ui_style::choice_segment_item(&t, ui_style::ChoiceCardState { selected, enabled })
+            .min_h(px((d.control_height - 4.).max(28.))).min_w_0().max_w_full()
+            .px(px((d.card_padding - 2.).max(12.))).py(px(2.))
+            .flex().items_center().justify_center()
+            .text_size(px(d.field)).line_height(relative(1.25)).child(label.to_owned());
+        self.settings_visual_action(id, label, Role::RadioButton, SettingsActionState::Checked(selected), enabled, body, action, cx)
+    }
     pub(crate) fn settings_available_radio_choice(&self, id: u64, label: &str, selected: bool, enabled: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         self.settings_choice_role(id, label, selected, enabled, Role::RadioButton, action, cx)
@@ -50,6 +61,7 @@ impl Browser {
         let body = ui_style::choice_card(&t, ui_style::ChoiceCardState { selected, enabled })
             .min_h(px(d.control_height)).min_w_0().max_w_full().px(px(d.card_padding)).py(px(3.))
             .flex().items_center().justify_center()
+            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
             .text_size(px(d.field)).line_height(relative(1.3)).child(label.to_owned());
         self.settings_visual_action(id, label, role, SettingsActionState::Checked(selected), enabled, body, action, cx)
     }
@@ -82,12 +94,15 @@ impl Browser {
     ) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
+        let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Neutral, enabled);
         self.settings_visual_action(id, label, Role::Button, SettingsActionState::Checked(false), enabled,
             div().min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_padding)).py(px(3.))
-                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control)).border_1()
-                .border_color(rgb(t.border)).bg(ui_style::surface(&t, t.panel))
-                .text_size(px(d.field)).line_height(relative(1.3))
-                .text_color(rgb(if enabled { t.text } else { t.disabled })).child(label.to_owned()), action, cx)
+                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control.min(8.5))).border_1()
+                .border_color(rgb(ui_style::blend(face.border, t.panel, 0.72)))
+                .bg(ui_style::surface(&t, if enabled { t.raised } else { face.fill }))
+                .when(enabled, |d| d.shadow(vec![ui_style::elevation::control(&t)]))
+                .text_size(px(d.field)).line_height(relative(1.3)).font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(face.ink)).child(label.to_owned()), action, cx)
     }
 
     pub(crate) fn settings_primary_button(&self, id: u64, label: &str, enabled: bool,
@@ -97,8 +112,9 @@ impl Browser {
         let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Primary, enabled);
         self.settings_visual_action(id, label, Role::Button, SettingsActionState::Primary, enabled,
             div().min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_padding)).py(px(3.))
-                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control.min(8.5)))
                 .bg(ui_style::surface(&t, face.fill))
+                .when(enabled, |d| d.shadow(vec![ui_style::elevation::control(&t)]))
                 .text_color(rgb(face.ink))
                 .text_size(px(d.field)).line_height(relative(1.3))
                 .font_weight(FontWeight::SEMIBOLD).child(label.to_owned()), action, cx)
@@ -139,10 +155,11 @@ impl Browser {
             .when(compact, |d| d.justify_center())
             .child(div().size(px(icon_size)).flex_none()
                 .flex().items_center().justify_center()
-                .child(ui_style::glyph(icon, icon_size, if selected { t.accent } else { t.text })))
+                .child(ui_style::glyph(icon, icon_size, if selected { t.accent } else { t.muted })))
             .when(!compact, |d| d.child(div().w(px(label_width)).flex_none().min_w_0()
                 .text_size(px(ui_style::Typography::NAVIGATION * design.text_scale)).line_height(relative(1.35))
-                .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .text_color(rgb(if selected { t.text } else { ui_style::blend(t.text, t.muted, 0.84) }))
+                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                 .child(label.to_owned())));
         let choice = self.settings_visual_action(id, label, Role::RadioButton,
             SettingsActionState::Checked(selected), true, body, action, cx);

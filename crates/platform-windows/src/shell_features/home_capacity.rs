@@ -51,9 +51,9 @@ unsafe extern "system" {
     fn GetThreadErrorMode() -> u32;
     fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
 }
-struct QuietProbe(u32);
+pub(super) struct QuietProbe(u32);
 impl QuietProbe {
-    fn enter() -> Result<Self, Failure> {
+    pub(super) fn enter() -> Result<Self, Failure> {
         let current = unsafe { GetThreadErrorMode() };
         let mut previous = 0;
         if unsafe { SetThreadErrorMode(current | 1, &mut previous) } == 0 {
@@ -73,6 +73,8 @@ impl Drop for QuietProbe {
 }
 
 pub fn read(path: &Path) -> Result<Capacity, Failure> {
+    let _read = fm_contracts::volume_reads().enter(path, false, &fm_contracts::Cancel::default())
+        .map_err(|_| Failure::Interrupted)?;
     let wide: Vec<_> = path.as_os_str().encode_wide().collect();
     if !path.is_absolute() || wide.is_empty() || wide.len() >= 32767 || wide.contains(&0) {
         return Err(Failure::InvalidData);

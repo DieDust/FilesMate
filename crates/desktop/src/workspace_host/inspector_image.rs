@@ -123,8 +123,17 @@ pub(super)fn body(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>
    let _=w.paint_image(tile,Corners::default(),cached.image.clone(),0,false);
   }else{let _=w.paint_image(painted,Corners::default(),base.clone(),0,false);}
  }).size_full());
- let body=div().w_full().flex_1().min_w_0().min_h_0().flex().flex_col().gap(px(t.gap*0.5))
+ let muted = preview_window::markdown_view::colors::readable(t.muted, t.raised, 4.5);
+ let pill = preview_window::floating_capsule::horizontal_shell(&t)
+  .h(px(32.)).rounded(px(16.)).px(px(12.)).max_w(px(280.))
+  .font_family("Consolas").text_size(px((t.details_font_size - 0.5).max(11.5))).text_color(rgb(muted))
+  .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(metadata));
+ let body = div().relative().w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
+  .bg(rgb(t.canvas))
   .child(semantic::element(content,54024,1,fm_platform_windows::accessibility::Role::Image,picture_label,None,None,frame))
-  .child(semantic::element(div().w_full().min_w_0().flex_shrink_0().h(px(t.details_font_size*1.6)).flex().items_center().font(crate::ui_style::font(&t)).text_size(px(t.details_font_size)).line_height(px(t.details_font_size*1.6)).text_color(rgb(t.muted)).child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(metadata)),54025,1,fm_platform_windows::accessibility::Role::Label,accessible,None,None,frame));
+  .child(preview_window::common_header::bottom_center_hud(
+      semantic::element(pill,54025,1,fm_platform_windows::accessibility::Role::Label,accessible,None,None,frame).into_any_element(),
+      &t,
+  ));
  Some(body.into_any_element())
 }

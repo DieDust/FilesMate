@@ -8,9 +8,6 @@ use gpui::{prelude::*, *};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Page,
-    Text,
-    Outline,
     Find,
     Previous,
     Next,
@@ -20,7 +17,7 @@ pub(crate) enum Kind {
 
 pub(crate) struct ControlState {
     pub kind: Kind,
-    pub action: Option<Action>,
+    pub action: Action,
     /// Full localized accessible label, including for the short arrow buttons.
     pub label: String,
     pub selected: bool,
@@ -29,8 +26,6 @@ pub(crate) struct ControlState {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
-    pub text_enabled: bool,
-    pub outline_enabled: bool,
     /// Explicit Controller::search_expanded(); query/results survive collapsing.
     pub search_expanded: bool,
     pub query_focused: bool,
@@ -121,189 +116,57 @@ fn tr(key: &'static str) -> String {
 fn control(
     theme: &ThemeSnapshot,
     kind: Kind,
-    popup_mode_width: Option<f32>,
     state: State,
     on_action: &OnAction,
     decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
 ) -> AnyElement {
-    let popup = popup_mode_width.is_some();
-    let (key, action, selected, enabled) = match kind {
-        Kind::Page => (
-            "preview.pdf.view.page",
-            Action::ShowPage,
-            !state.text_enabled,
-            true,
-        ),
-        Kind::Text => (
-            "preview.pdf.text.show",
-            Action::ToggleText,
-            state.text_enabled,
-            true,
-        ),
-        Kind::Outline => (
-            "preview.pdf.outline.show",
-            Action::ToggleOutline,
-            state.outline_enabled,
-            true,
-        ),
-        Kind::SearchToggle => (
-            "preview.pdf.search.find_document",
-            Action::ToggleSearch,
-            state.search_expanded,
-            true,
-        ),
-        Kind::Find => (
-            "preview.pdf.search.find_document",
-            Action::Find,
-            false,
-            true,
-        ),
-        Kind::CloseSearch => ("preview.find.close", Action::ToggleSearch, false, true),
-        Kind::Previous => (
-            "preview.pdf.text.previous_hit",
-            Action::PreviousHit,
-            false,
-            state.can_navigate(),
-        ),
-        Kind::Next => (
-            "preview.pdf.text.next_hit",
-            Action::NextHit,
-            false,
-            state.can_navigate(),
-        ),
+    use crate::ui_catalog::Glyph;
+    let (key, action, glyph) = match kind {
+        Kind::SearchToggle => ("preview.pdf.search.find_document", Action::ToggleSearch, Glyph::Search),
+        Kind::Find => ("preview.pdf.search.find_document", Action::Find, Glyph::Search),
+        Kind::CloseSearch => ("preview.find.close", Action::ToggleSearch, Glyph::Close),
+        Kind::Previous => ("preview.pdf.text.previous_hit", Action::PreviousHit, Glyph::Up),
+        Kind::Next => ("preview.pdf.text.next_hit", Action::NextHit, Glyph::Down),
     };
+    let selected = kind == Kind::SearchToggle && state.search_expanded;
+    let enabled = !matches!(kind, Kind::Previous | Kind::Next) || state.can_navigate();
     let mut label = tr(key);
-    if kind == Kind::SearchToggle && !state.search_expanded {
+    if kind == Kind::SearchToggle && !selected {
         let status = state.full_status();
         if !status.is_empty() {
-            label.push_str(" \u{00b7} ");
+            label.push_str(" · ");
             label.push_str(&status);
         }
     }
-    use crate::ui_catalog::Glyph;
-    let icon = match kind {
-        Kind::Find => Some(Glyph::Search),
-        Kind::Previous => Some(Glyph::Up),
-        Kind::Next => Some(Glyph::Down),
-        Kind::SearchToggle => Some(Glyph::Search),
-        Kind::CloseSearch => Some(Glyph::Close),
-        _ => None,
-    };
-    let caption = label.clone();
     let hint = label.clone();
     let hint_theme = theme.clone();
     let click = on_action.clone();
-    let mode = matches!(kind, Kind::Page | Kind::Text | Kind::Outline);
-    let toggle = kind == Kind::SearchToggle;
-    let segmented = popup && matches!(kind, Kind::Page | Kind::Text);
-    let segment_color = if selected { theme.selected } else { super::common_header::chrome_color(theme) };
-    let ink = if segmented {
-        super::markdown_view::colors::readable(if selected { theme.accent } else { theme.text }, segment_color, 4.5)
-    } else if enabled { theme.text } else { theme.muted };
-    let hover_ink = super::markdown_view::colors::readable(theme.accent, segment_color, 4.5);
-    let row = div()
-        .id(("pdf-text-toolbar", kind as usize))
-        .h(px(28.))
-        .min_w_0()
-        .px(px(if mode {
-            3.
-        } else if toggle {
-            4.
-        } else {
-            0.
+    let icon_color = if !enabled { theme.disabled } else if selected { theme.accent } else { theme.text };
+    let face = ui_style::button::Face::new(
+        theme,
+        if selected { ui_style::button::Tone::Selected } else { ui_style::button::Tone::Quiet },
+        enabled,
+    );
+    let row = face.feedback(div().id(("pdf-text-toolbar", kind as usize)).size(px(if kind == Kind::SearchToggle { 28. } else { 26. }))
+        .flex().flex_none().items_center().justify_center()
+        .rounded(px(ui_style::CornerRadii::new(theme).control))
+        .when(selected, |d| d.bg(rgb(face.fill))))
+        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into())
+        .when(enabled, |d| d.on_click(move |event, window, cx| {
+            if !event.is_keyboard() { click(action, window, cx); }
+            cx.stop_propagation();
         }))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(mode, |d| d.w(px(popup_mode_width.unwrap_or(56.))).flex_shrink_0())
-        .when(!mode, |d| d.flex_shrink_0())
-        .when(toggle, |d| d.w(px(28.)))
-        .when(!mode && !toggle, |d| d.w(px(28.)))
-        .whitespace_nowrap()
-        .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
-        .border_1()
-        .border_color(if selected && !segmented {
-            rgb(theme.border).into()
-        } else {
-            transparent_black()
-        })
-        .text_color(rgb(ink))
-        .when(selected && segmented, |d| d.font_weight(FontWeight::SEMIBOLD))
-        .when(selected && !segmented, |d| {
-            d.bg(ui_style::role_surface(
-                theme,
-                ui_style::SurfaceRole::FileSelected,
-            ))
-        })
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|d| {
-                if segmented { d.text_color(rgb(hover_ink)) }
-                else { d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::ControlHover)) }
-            })
-        })
-        .tooltip(move |_, cx| {
-            cx.new(|_| ui_style::Hint {
-                text: hint.clone(),
-                theme: hint_theme.clone(),
-            })
-            .into()
-        })
-        .when(enabled, |d| {
-            d.on_click(move |event, window, cx| {
-                if !event.is_keyboard() {
-                    click(action, window, cx);
-                }
-                cx.stop_propagation();
-            })
-        })
-        .child(if let Some(icon) = icon {
-            ui_style::glyph(icon, 16., if !enabled { theme.muted } else if selected { theme.accent } else { theme.text }).into_any_element()
-        } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_center()
-                .child(caption).into_any_element()
-        });
-    decorate(
-        row,
-        ControlState {
-            kind,
-            action: Some(action),
-            label,
-            selected,
-            enabled,
-        },
-    )
-}
-
-/// Hosts supply the real semantic Input and command decorators. The optional
-/// search tools occupy one bounded 28-DIP row; collapsing retains status on the
-/// real SearchToggle caption/tooltip rather than creating a hidden status node.
-pub(crate) fn toolbar(
-    theme: &ThemeSnapshot,
-    state: State,
-    query: AnyElement,
-    on_action: OnAction,
-    decorate_control: impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
-    decorate_status: impl FnOnce(Div, String) -> AnyElement,
-) -> AnyElement {
-    let parts = parts(theme,state,query,on_action,decorate_control,decorate_status,None);
-    div().w_full().min_w_0().flex().flex_col().flex_shrink_0().gap(px(theme.gap * 0.6))
-        .font(ui_style::font(theme)).text_size(px(ui_style::Typography::BODY)).text_color(rgb(theme.text))
-        .child(div().w_full().min_w_0().h(px(28.)).flex().items_center().gap(px(3.))
-            .children(parts.modes).child(div().flex_1().min_w_0()).child(parts.toggle))
-        .children(parts.search).into_any_element()
+        .child(ui_style::glyph(glyph, 13., icon_color));
+    decorate(row, ControlState { kind, action, label, selected, enabled })
 }
 
 pub(crate) struct Parts {
-    pub modes: [AnyElement; 2],
-    pub showing_text: bool,
     pub toggle: AnyElement,
     pub search: Option<AnyElement>,
 }
 
+/// Hosts provide the editable input and semantic routes. The search row exists
+/// only while expanded, and the closed toggle carries the last search status.
 pub(crate) fn parts(
     theme: &ThemeSnapshot,
     state: State,
@@ -311,17 +174,15 @@ pub(crate) fn parts(
     on_action: OnAction,
     mut decorate_control: impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
     decorate_status: impl FnOnce(Div, String) -> AnyElement,
-    popup_mode_width: Option<f32>,
+    wide_status: bool,
 ) -> Parts {
-    let popup = popup_mode_width.is_some();
-    let modes = [Kind::Page, Kind::Text].map(|kind| control(theme, kind, popup_mode_width, state, &on_action, &mut decorate_control));
-    let toggle = control(theme, Kind::SearchToggle, popup_mode_width, state, &on_action, &mut decorate_control);
+    let toggle = control(theme, Kind::SearchToggle, state, &on_action, &mut decorate_control);
     let search = state.search_expanded.then(|| {
         let full_status = state.full_status();
         let hint = full_status.clone();
         let hint_theme = theme.clone();
         let status = div()
-            .w(px(if popup {72.} else {40.}))
+            .w(px(if wide_status {72.} else {40.}))
             .h(px(28.))
             .min_w_0()
             .flex_shrink_0()
@@ -350,10 +211,10 @@ pub(crate) fn parts(
             else { super::common_header::divider_color(theme) };
         let search = div()
             .w_full()
-            .max_w(px(364.))
+            .max_w(px(380.))
             .min_w_0()
             .h(px(crate::input::PREVIEW_FIND_HEIGHT + 6.))
-            .px(px(3.))
+            .px(px(4.))
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -365,17 +226,15 @@ pub(crate) fn parts(
             .child(control(
                 theme,
                 Kind::Find,
-                popup_mode_width,
                 state,
                 &on_action,
                 &mut decorate_control,
             ))
             .child(div().min_w_0().flex_1().h(px(crate::input::PREVIEW_FIND_HEIGHT)).child(query))
-            .children(status)
+            .children(status.map(|status| div().font_family("Consolas").text_color(rgb(theme.muted)).child(status)))
             .child(control(
                 theme,
                 Kind::Previous,
-                popup_mode_width,
                 state,
                 &on_action,
                 &mut decorate_control,
@@ -383,21 +242,17 @@ pub(crate) fn parts(
             .child(control(
                 theme,
                 Kind::Next,
-                popup_mode_width,
                 state,
                 &on_action,
                 &mut decorate_control,
             ))
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(super::common_header::divider_color(theme)))
-            .child(control(theme, Kind::CloseSearch, popup_mode_width, state, &on_action, &mut decorate_control));
+            .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(2.)).bg(super::common_header::divider_color(theme)))
+            .child(control(theme, Kind::CloseSearch, state, &on_action, &mut decorate_control));
         let search_row = div().w_full().min_w_0().flex().items_center().justify_end()
-            .when(popup,|d|d.px(px(theme.gap * 1.25)).py(px(theme.gap * 0.5))
-                .bg(ui_style::surface(theme, super::common_header::chrome_color(theme)))
-                .border_b_1().border_color(super::common_header::divider_color(theme)))
             .child(search);
         search_row.into_any_element()
     });
-    Parts { modes, showing_text:state.text_enabled, toggle, search }
+    Parts { toggle, search }
 }
 
 #[cfg(test)]
@@ -406,8 +261,6 @@ mod tests {
     use ::core::prelude::v1::test;
     fn state(status: SearchStatus, count: usize, current: usize) -> State {
         State {
-            text_enabled: false,
-            outline_enabled: false,
             search_expanded: true,
             query_focused: false,
             hit_count: count,

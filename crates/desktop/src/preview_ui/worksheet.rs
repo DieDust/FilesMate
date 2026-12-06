@@ -129,8 +129,7 @@ impl Grid {
 
     pub(crate) fn render(&self, theme: &ThemeSnapshot, width: f32, focus: FocusHandle) -> Div {
         let Some(sheet) = &self.sheet else { return div() };
-        let inset = body_style::inset(theme).min(10.);
-        let viewport = (width - inset * 2. - RAIL - 2.).max(1.);
+        let viewport = (width - RAIL - 2.).max(1.);
         let font = theme.details_font_size;
         let mut edges = vec![0.];
         let mut content_width = 0.;
@@ -141,7 +140,7 @@ impl Grid {
             edges.push(content_width);
         }
         let geometry = Geometry {
-            row: (theme.details_font_size * 1.55 + theme.gap).ceil().max(24.),
+            row: (theme.details_font_size * 1.65 + theme.gap).ceil().max(26.),
             edges: edges.into(),
             viewport,
             columns: self.columns.clone(),
@@ -170,8 +169,9 @@ impl Grid {
         let keyboard = focus.clone();
         let horizontal = self.columns.clone();
         let vertical = rows;
-        let reader = body_style::workspace(theme).id("worksheet-reader").size_full().min_h_0().min_w_0()
-            .p(px(inset)).track_focus(&focus).tab_stop(true)
+        let reader = div().id("worksheet-reader").size_full().min_h_0().min_w_0()
+            .bg(rgb(theme.panel)).flex().flex_col()
+            .track_focus(&focus).tab_stop(true)
             .on_mouse_down(MouseButton::Left, move |_, w, _| w.focus(&focus))
             .on_key_down(move |event, w, cx| {
                 if !keyboard.is_focused(w) || event.keystroke.modifiers.modified() { return; }
@@ -191,13 +191,11 @@ impl Grid {
                 w.refresh();
                 cx.stop_propagation();
             })
-            .child(body_style::panel(div().size_full().min_h_0().flex().flex_col(), theme, theme.panel)
-                .child(grid)
-                .when(content_width > viewport + 1. && sheet.header.is_some(), |d|
-                    d.child(rail(false, self.columns.clone(), self.horizontal_grab.clone(), theme)))
-                .when(sheet.document.source_truncated, |d| d.child(
-                    div().px(px(theme.gap)).py(px(3.)).flex_none().text_size(px(theme.details_font_size))
-                        .text_color(rgb(theme.muted)).child(tr("preview.worksheet.partial")))));
+            .child(grid)
+            .when(content_width > viewport + 1. && sheet.header.is_some(), |d|
+                d.child(rail(false, self.columns.clone(), self.horizontal_grab.clone(), theme)))
+            .when(sheet.document.source_truncated, |d| d.child(
+                super::common_header::footer_bar(theme).child(tr("preview.worksheet.partial"))));
         div().size_full().child(reader)
     }
 }

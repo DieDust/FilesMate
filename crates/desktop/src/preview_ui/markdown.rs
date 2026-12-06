@@ -3,6 +3,7 @@
 //! click; rendering never constructs an HTML interpreter or a path/URI image loader.
 use fm_application::preview_model::markdown::{BlockKind, CodeToken, Document, LinkTarget, Mode, Span, SpanKind, TableAlignment};
 use fm_contracts::ThemeSnapshot;
+use fm_settings::markdown_preview_preferences::{MarkdownPreviewPreferences, Mode as DisplayMode};
 use gpui::{prelude::*, *};
 use std::{cell::{Cell, OnceCell}, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
 use super::text_reader::markdown239_landmarks::LIMIT as READING_LANDMARK_LIMIT;
@@ -13,6 +14,39 @@ use super::text_reader::markdown239_landmarks::LIMIT as READING_LANDMARK_LIMIT;
 #[path = "markdown_outline_ui.rs"] mod outline_ui;
 #[path = "markdown_outline_a11y.rs"] pub(crate) mod outline_a11y;
 #[path = "markdown_find.rs"] mod find;
+
+pub(crate) fn display_preferences(path: &std::path::Path, cx: &App) -> Option<MarkdownPreviewPreferences> {
+    if !super::text_reader::is_markdown(path) { return None; }
+    cx.try_global::<crate::shared_preferences::Shared>()
+        .map(|settings| settings.0.read(cx).prefs.markdown_preview)
+}
+
+pub(crate) fn preferred_mode(path: &std::path::Path, cx: &App) -> Option<Mode> {
+    display_preferences(path, cx).map(|preferences| match preferences.mode {
+        DisplayMode::Rendered => Mode::Rendered,
+        DisplayMode::Source => Mode::Source,
+    })
+}
+
+pub(crate) fn change_display_preferences(
+    path: &std::path::Path, cx: &mut App, change: impl FnOnce(&mut MarkdownPreviewPreferences),
+) -> bool {
+    if !super::text_reader::is_markdown(path) { return false; }
+    let Some(settings) = cx.try_global::<crate::shared_preferences::Shared>().map(|settings| settings.0.clone()) else {
+        return false;
+    };
+    settings.update(cx, |settings, cx| settings.change(|prefs| change(&mut prefs.markdown_preview), cx));
+    true
+}
+
+pub(crate) fn save_mode(path: &std::path::Path, mode: Mode, cx: &mut App) -> bool {
+    change_display_preferences(path, cx, |prefs| {
+        prefs.mode = match mode {
+            Mode::Rendered => DisplayMode::Rendered,
+            Mode::Source => DisplayMode::Source,
+        };
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct Navigation {
@@ -29,6 +63,7 @@ pub(crate) struct Navigation {
     horizontal_scrolls:std::cell::RefCell<BTreeMap<usize,ScrollHandle>>,
     table_grabs:std::cell::RefCell<BTreeMap<usize,Rc<Cell<Option<f32>>>>>,
     pub(crate) outline: outline_ui::Controller,
+    pub(crate) json: super::json_reader::Reader,
 }
 impl Navigation {
     pub(crate) fn sync(&mut self, document: Option<&Arc<Document>>) {
@@ -36,6 +71,7 @@ impl Navigation {
         if document.is_none() && self.document.upgrade().is_none() && self.anchors.is_empty()
             && self.outline.empty() && !self.outline.complete() { return; }
         self.document = document.map_or_else(std::sync::Weak::new, Arc::downgrade);
+        self.json.clear();
         self.last_mode.set(None);self.forward_block.set(None);self.rendered_block.set(None);
         self.outline.replace(document.map_or_else(outline::Outline::default, |document| outline::Outline::from_document(document)));
         self.reader.borrow_mut().reset();
@@ -153,7 +189,8 @@ fn inline(document: &Document, spans: &[Span], id: usize, theme: &ThemeSnapshot,
         let mut font = if span.style.code { gpui::font("Consolas") } else { crate::ui_style::font(theme) };
         font.weight = if span.style.strong { FontWeight::BOLD } else { weight };
         if span.style.emphasis { font.style = FontStyle::Italic; }
-        let background = if span.style.code { theme.canvas } else { theme.panel };
+        let code_bg = crate::ui_style::blend(theme.text, theme.panel, if colors::dark_surface(theme.panel) { 0.1 } else { 0.06 });
+        let background = if span.style.code { code_bg } else { theme.panel };
         let mut color = colors::readable(theme.text, background, 4.5); let mut underline = None;
         if let SpanKind::Link { target, .. } = &span.kind {
             if let Some(link) = link_binding(document, span, start..text.len(), navigation) { links.push(link); }
@@ -161,7 +198,7 @@ fn inline(document: &Document, spans: &[Span], id: usize, theme: &ThemeSnapshot,
             underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
         } else if matches!(span.kind, SpanKind::ImageAlt { .. }) { color = theme.muted; }
         runs.push(TextRun { len: text.len() - start, font, color: rgb(color).into(),
-            background_color: span.style.code.then(|| rgb(theme.canvas).into()), underline,
+            background_color: span.style.code.then(|| rgb(code_bg).into()), underline,
             strikethrough: span.style.strike.then_some(StrikethroughStyle { thickness: px(1.), color: None }) });
     }
     let ranges = links.iter().map(|link| link.range.clone()).collect();
@@ -209,10 +246,15 @@ fn code_block(source: &str, language: &str, tokens: &[CodeToken], index: usize, 
     let unit = find::Unit::Block(index);
     let text = StyledText::new(source).with_highlights(combine_highlights(highlights, search.highlights(unit, theme)));
     let text = search.track(unit, text, Some(horizontal));
-    div().min_w_0().w_full().border_1().border_color(rgb(theme.border)).rounded(px(theme.radius))
+    let header_bg = crate::ui_style::blend(theme.sidebar, theme.canvas, 0.5);
+    div().min_w_0().w_full().border_1().border_color(super::common_header::divider_color(theme))
+        .rounded(px(crate::ui_style::CornerRadii::new(theme).control))
         .bg(rgb(theme.canvas)).text_color(rgb(theme.text)).overflow_hidden().flex().flex_col()
-        .when(!language.is_empty(), |d| d.child(div().px(px(theme.gap * 1.5)).py(px(theme.gap * 0.5))
-            .border_b_1().border_color(rgb(theme.border)).text_size(px((size - 1.).max(11.)))
+        .when(!language.is_empty(), |d| d.child(div().px(px(theme.gap * 1.5)).py(px(theme.gap * 0.45))
+            .bg(rgb(header_bg))
+            .border_b_1().border_color(super::common_header::divider_color(theme))
+            .font_family("Consolas").font_weight(FontWeight::MEDIUM)
+            .text_size(px((size - 1.5).max(11.)))
             .text_color(rgb(theme.muted)).child(language)))
         .child(div().id(("markdown-code", index)).min_w_0().w_full().overflow_x_scroll().track_scroll(horizontal)
             .child(div().min_w_full().when(!wrap,|d|d.w(px(longest as f32 * size * 0.64 + theme.gap * 3.))).when(wrap,|d|d.w_full())
@@ -365,13 +407,14 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
     );
     let mut search = find::Paint { projection, matches, jump: None };
     let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
-    let reading_width = (theme.details_font_size * 55.).clamp(620., 860.);
-    let page_inset = (width * 0.032).clamp(theme.gap * 1.5, theme.gap * 3.);
-    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().max_w(px(reading_width)).flex().flex_col().gap(px(theme.gap * 1.25))
+    let reading_width = (theme.details_font_size * 54.).clamp(600., 820.);
+    let page_inset = (width * 0.036).clamp(theme.gap * 1.6, theme.gap * 3.25);
+    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().max_w(px(reading_width)).flex().flex_col().gap(px(theme.gap * 1.35))
         .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
         .font_weight(FontWeight(theme.font_weight as f32))
-        .line_height(px((theme.details_font_size * 1.6).max(18.)))
-        .text_color(rgb(theme.text)).px(px(page_inset)).py(px(page_inset)).child(measurement.root());
+        .line_height(px((theme.details_font_size * 1.68).max(20.)))
+        .text_color(rgb(theme.text)).px(px(page_inset)).pt(px(page_inset))
+        .pb(px(page_inset + super::body_style::hud_clearance(theme))).child(measurement.root());
     let mut index = 0;
     while index < document.blocks.len() {
         let block = &document.blocks[index];
@@ -397,7 +440,7 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
             }
             BlockKind::Code { language, text, tokens } => code_block(text, language, tokens, index, theme, wrap,
                 &navigation.horizontal_scroll(index), &mut search),
-            BlockKind::Rule => row.h(px(1.)).my(px(theme.gap)).bg(rgb(theme.border)),
+            BlockKind::Rule => row.h(px(1.)).my(px(theme.gap * 1.1)).bg(super::common_header::divider_color(theme)),
             BlockKind::Quote { .. } => {
                 let mut quote_theme = theme.clone(); quote_theme.text = theme.muted;
                 row.text_color(rgb(theme.muted)).child(inline(document, &block.spans, block.range.start, &quote_theme,
@@ -425,8 +468,12 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         };
         row = images(document, handles, &block.spans, row, theme, &mut search, None);
         if block.quote_depth > 0 {
+            let quote_wash = crate::ui_style::blend(theme.accent, theme.panel, if colors::dark_surface(theme.panel) { 0.09 } else { 0.05 });
+            let r = crate::ui_style::CornerRadii::new(theme).row;
             row = div().min_w_0().w_full().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
-                .border_l(px(2.)).border_color(rgb(theme.accent)).pl(px(theme.gap * 1.5)).child(row);
+                .border_l(px(3.)).border_color(rgb(theme.accent))
+                .bg(rgb(quote_wash)).rounded_r(px(r))
+                .pl(px(theme.gap * 1.5)).pr(px(theme.gap * 1.25)).py(px(theme.gap * 0.65)).child(row);
         }
         if matches!(block.kind, BlockKind::Heading(_)) { row = row.relative().child(measurement.heading(index)); }
         body = body.child(navigation.reading_landmark(row, index).id(("markdown-block", index))
@@ -458,7 +505,7 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
                 w.refresh();
                 cx.stop_propagation();
             })
-            .child(outline_ui::surface(body, &navigation.outline, &navigation.rendered, theme, width, cx, &decorate)))
+            .child(outline_ui::surface(body, &navigation.outline, &navigation.rendered, theme, width, &file.path, cx, &decorate)))
 }
 
 fn native_decorator(frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> outline_a11y::Decorate {

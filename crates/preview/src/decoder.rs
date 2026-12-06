@@ -69,6 +69,14 @@ struct Request {
     thumbnail_edge: Option<u32>,
     #[serde(default)]
     pdf_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pdf_band: Option<PdfBand>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PdfBand {
+    pub band: crate::model::pdf::Band,
+    pub rotation: u16,
 }
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -84,6 +92,8 @@ struct Header {
     pdf_edge: Option<u32>,
     #[serde(default)]
     page_size: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pdf_band: Option<PdfBand>,
 }
 #[derive(Clone, Copy)]
 enum DecodeKind { Pdf(u32), Poster, Office, Thumbnail }
@@ -96,6 +106,12 @@ impl DecodeKind {
     }
 }
 fn request_kind(request: &Request) -> io::Result<DecodeKind> {
+    if request.pdf_band.is_some_and(|tile| {
+        request.poster || request.office || request.thumbnail_edge.is_some() || request.pdf_edge.is_none()
+            || !tile.band.valid() || !matches!(tile.rotation, 0 | 90 | 180 | 270)
+    }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid PDF band"));
+    }
     match (request.poster, request.office, request.thumbnail_edge, request.pdf_edge) {
         (false, false, None, edge) => {
             let edge = edge.unwrap_or(fm_platform_windows::pdf_preview::DEFAULT_EDGE);
@@ -161,21 +177,31 @@ pub fn render_sized(
     observe: &mut impl FnMut(Metrics),
 ) -> io::Result<Frame> {
     fm_platform_windows::pdf_preview::validate_edge(edge)?;
-    render_kind(file, page, false, false, None, Some(edge), cancel, observe)
+    render_pdf(file, page, crate::PdfOptions { edge, ..Default::default() }, cancel, observe)
+}
+pub(crate) fn render_pdf(file: &LocatedFile, page: u32, options: crate::PdfOptions,
+    cancel: &Cancel, observe: &mut impl FnMut(Metrics)) -> io::Result<Frame> {
+    let band = options.band.map(|band| PdfBand { band, rotation: options.rotation });
+    let result = render_kind(file, page, false, false, None, Some(options.edge), band, cancel, observe);
+    if !cancel.is_cancelled() && result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+        // Superseded preview work may still be releasing its decoder slot.
+        return render_kind(file, page, false, false, None, Some(options.edge), band, cancel, observe);
+    }
+    result
 }
 pub fn poster(
     file: &LocatedFile,
     cancel: &Cancel,
     observe: &mut impl FnMut(Metrics),
 ) -> io::Result<Frame> {
-    render_kind(file, 0, true, false, None, None, cancel, observe)
+    render_kind(file, 0, true, false, None, None, None, cancel, observe)
 }
 pub fn office(
     file: &LocatedFile,
     cancel: &Cancel,
     observe: &mut impl FnMut(Metrics),
 ) -> io::Result<Frame> {
-    render_kind(file, 0, false, true, None, None, cancel, observe)
+    render_kind(file, 0, false, true, None, None, None, cancel, observe)
 }
 /// Shares the hardened process protocol, but never takes an interactive preview permit.
 pub fn thumbnail(file: &LocatedFile, edge: u32, cancel: &Cancel) -> io::Result<Frame> {
@@ -186,7 +212,7 @@ pub fn thumbnail_observed(file:&LocatedFile,edge:u32,cancel:&Cancel,observe:&mut
     if !(1..=crate::DISPLAY_EDGE).contains(&edge) {
         return Err(io::Error::other("thumbnail edge exceeds budget"));
     }
-    render_kind(file, 0, false, false, Some(edge), None, cancel, observe)
+    render_kind(file, 0, false, false, Some(edge), None, None, cancel, observe)
 }
 fn render_kind(
     file: &LocatedFile,
@@ -195,6 +221,7 @@ fn render_kind(
     office: bool,
     thumbnail_edge: Option<u32>,
     pdf_edge: Option<u32>,
+    pdf_band: Option<PdfBand>,
     cancel: &Cancel,
     observe: &mut impl FnMut(Metrics),
 ) -> io::Result<Frame> {
@@ -211,6 +238,7 @@ fn render_kind(
         office,
         thumbnail_edge,
         pdf_edge,
+        pdf_band,
     };
     let kind = request_kind(&request)?;
     let frame_limit = kind.limits().0;
@@ -328,7 +356,7 @@ fn decode_response(bytes: &[u8], request: &Request, successful_exit: bool) -> io
     crate::decoder_failure::read_exact(&mut input, &mut header, "消息头")?;
     let h: Header = serde_json::from_slice(&header).map_err(|_| invalid("invalid decoder header"))?;
     if request.schema != 1 || h.schema != 1 || h.nonce != request.nonce || h.page != request.page
-        || h.pdf_edge != request.pdf_edge
+        || h.pdf_edge != request.pdf_edge || h.pdf_band != request.pdf_band
         || h.text.as_ref().is_some_and(|s| s.len() > crate::office::content::WIRE)
         || (!request.office && h.text.is_some())
         || (request.office && (h.length != 0 || h.text.is_none()) && h.error.is_none()) {
@@ -404,7 +432,7 @@ pub fn worker() -> i32 {
         DecodeKind::Pdf(edge) => (|| {
             use image::ImageEncoder;
             let doc=crate::pdf_engine::Document::open(&request.file)?;
-            let mut frame=doc.raster(request.page,edge)?;
+            let mut frame=doc.raster(request.page,edge,request.pdf_band)?;
             let stats=doc.io_stats();pdf_source_io=Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
             for pixel in frame.bgra.chunks_exact_mut(4) {pixel.swap(0,2);}
             let mut png=Vec::new();
@@ -418,7 +446,7 @@ pub fn worker() -> i32 {
     };
     let header = Header {
         schema: 1, nonce: request.nonce, page: request.page, pages, length: png.len(), error, text,
-        pdf_edge: request.pdf_edge, page_size,
+        pdf_edge: request.pdf_edge, page_size, pdf_band: request.pdf_band,
     };
     let mut wire=match serde_json::to_value(&header){Ok(value)=>value,Err(_)=>return 3};
     if let Some(stats)=pdf_source_io{wire.as_object_mut().unwrap().insert("pdf_source_io".into(),stats);}

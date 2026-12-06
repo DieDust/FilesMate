@@ -22,24 +22,77 @@ pub fn route_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> boo
     true
 }
 
-/// Draw the three caption controls with the same optical size and stroke.
+/// Draw window caption and pin controls with the same crisp optical size and hairline stroke.
 pub(crate) fn caption_icon(glyph: Glyph, ink: u32) -> Div {
     div().size(px(10.)).flex_none().child(canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let p = |x, y| point(bounds.left() + px(x), bounds.top() + px(y));
-            let mut path = PathBuilder::stroke(px(1.2));
+            match glyph {
+                Glyph::Maximize => {
+                    let frame = Bounds::new(p(0.6, 0.6), size(px(8.8), px(8.8)));
+                    window.paint_quad(
+                        fill(frame, transparent_black())
+                            .corner_radii(px(1.8))
+                            .border_widths(px(1.15))
+                            .border_color(rgb(ink)),
+                    );
+                    return;
+                }
+                Glyph::RestoreWindow => {
+                    // Front window frame (bottom-left)
+                    let front = Bounds::new(p(0.6, 2.4), size(px(7.0), px(7.0)));
+                    window.paint_quad(
+                        fill(front, transparent_black())
+                            .corner_radii(px(1.5))
+                            .border_widths(px(1.15))
+                            .border_color(rgb(ink)),
+                    );
+                    // Back window top-right corner
+                    let mut back = PathBuilder::stroke(px(1.15));
+                    back.move_to(p(2.6, 2.4));
+                    back.line_to(p(2.6, 1.5));
+                    back.curve_to(p(3.5, 0.6), p(2.6, 0.6));
+                    back.line_to(p(8.5, 0.6));
+                    back.curve_to(p(9.4, 1.5), p(9.4, 0.6));
+                    back.line_to(p(9.4, 6.5));
+                    back.curve_to(p(8.5, 7.4), p(9.4, 7.4));
+                    back.line_to(p(7.6, 7.4));
+                    if let Ok(path) = back.build() {
+                        window.paint_path(path, rgb(ink));
+                    }
+                    return;
+                }
+                Glyph::Pin => {
+                    // Clean minimalist 45-degree pushpin centered optically inside 10x10
+                    // matching Maximize (0.6..9.4) and Close (1.25..8.75) on weight and clarity.
+                    let mut path = PathBuilder::stroke(px(1.2));
+                    // Rounded pin top bar
+                    path.move_to(p(5.8, 1.0));
+                    path.line_to(p(9.0, 4.2));
+                    // Tapered pin stem sides
+                    path.move_to(p(6.4, 1.6));
+                    path.line_to(p(4.2, 3.8));
+                    path.move_to(p(8.4, 3.6));
+                    path.line_to(p(6.2, 5.8));
+                    // Crisp flanged collar
+                    path.move_to(p(3.2, 2.8));
+                    path.line_to(p(7.2, 6.8));
+                    // Sharp needle down-left
+                    path.move_to(p(5.2, 4.8));
+                    path.line_to(p(1.4, 8.6));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(ink));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let mut path = PathBuilder::stroke(px(1.15));
             match glyph {
                 Glyph::Minimize => {
                     path.move_to(p(0.7, 5.));
                     path.line_to(p(9.3, 5.));
-                }
-                Glyph::Maximize => {
-                    path.move_to(p(1., 1.));
-                    path.line_to(p(9., 1.));
-                    path.line_to(p(9., 9.));
-                    path.line_to(p(1., 9.));
-                    path.close();
                 }
                 Glyph::Close => {
                     path.move_to(p(1.25, 1.25));

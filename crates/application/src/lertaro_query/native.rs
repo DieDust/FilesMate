@@ -1,6 +1,6 @@
 //! A warm read-only snapshot owned by the launcher. The manager uses its broker.
 use super::{Cancel, Config, wire};
-use fm_contracts::{Entry, LocatedFile, ViewOptions};
+use fm_contracts::{Entry, LocatedFile, ViewOptions, path_on_volume, volume_reads};
 use fm_index::{native_entry_order, native_entry_plan, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
 use fm_query::{categories::{Builtin, Category}, conditions::{Conditions, SearchQuery}, syntax::Flags};
 use std::{
@@ -65,6 +65,7 @@ impl Source {
     ) -> Result<(Config, Self), String> {
         if !(1..=1000).contains(&quick_limit) { return Err("Native launcher limit is out of bounds".into()); }
         let (root, snapshot) = if let Some(seed) = changes.as_ref().and_then(LiveChanges::memory_baseline) {
+            let _read = volume_reads().enter(seed.root(), false, &Cancel::default())?;
             let root = directory(seed.root())?;
             if root.id != seed.directory() {
                 return Err("Native snapshot root identity changed".into());
@@ -100,17 +101,28 @@ impl Source {
         if self.changes.as_ref().and_then(LiveChanges::memory_baseline).is_some() {
             return Ok(pending);
         }
+        let _read = volume_reads().enter(&self.storage, false, &Cancel::default())?;
         let mut reader = self.reader.lock().map_err(|_| "Native index read lock poisoned")?;
         ReadView::Durable(self.durable(&mut reader.snapshot)?).revision().map(|revision| revision + pending)
     }
 
     pub(super) fn release_idle_cache(&self, now: Instant) -> bool {
+        let Ok(_read) = volume_reads().enter(&self.storage, false, &Cancel::default()) else { return false; };
         let Ok(mut reader) = self.reader.try_lock() else { return false; };
         if !reader.last_query.is_some_and(|last| now.saturating_duration_since(last) >= READ_CACHE_IDLE) {
             return false;
         }
         reader.last_query = None;
         reader.snapshot.as_ref().is_some_and(|snapshot| snapshot.release_read_cache().is_ok())
+    }
+
+    pub(super) fn release_device_cache(&self, volumes: &[PathBuf]) -> Result<(), String> {
+        if volumes.iter().any(|root| path_on_volume(&self.storage, root)) {
+            let mut reader = self.reader.try_lock().map_err(|error| error.to_string())?;
+            reader.snapshot = None;
+            reader.last_query = None;
+        }
+        Ok(())
     }
 
     fn durable<'a>(&self, slot: &'a mut Option<Snapshot>) -> Result<&'a Snapshot, String> {
@@ -125,6 +137,8 @@ impl Source {
     pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
         -> Result<(u64, Vec<Entry>, Option<usize>), String>
     {
+        let source_read = volume_reads().enter(&self.root.path, true, cancel)?;
+        let storage_read = volume_reads().enter(&self.storage, false, cancel)?;
         let _timing = fm_contracts::directory_timing::Span::new("native_filename_query", &self.root.path);
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
         let search = options.search.as_ref().ok_or("Native search filters are absent")?;
@@ -196,7 +210,9 @@ impl Source {
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
         let mut candidates = Vec::with_capacity(INSPECTION_BATCH);
         let mut inline_remaining = EARLY_INSPECTIONS;
-        let within_budget = || !cancel.is_cancelled() && !lease.is_cancelled() && Instant::now() < deadline;
+        let cancelled = || source_read.cancel.is_cancelled()
+            || storage_read.cancel.is_cancelled() || lease.is_cancelled();
+        let within_budget = || !cancelled() && Instant::now() < deadline;
         let in_scope = |path: &Path| path.is_absolute() && path.to_str().is_some()
             && path.starts_with(&self.root.path)
             && scope.is_none_or(|root| path != root && path.starts_with(root));
@@ -228,7 +244,8 @@ impl Source {
                 *hits.peek_mut().expect("full result window") = ranked;
             }
         };
-        let stop = cancel.clone();
+        let source_stop = source_read.cancel.clone();
+        let storage_stop = storage_read.cancel.clone();
         let retired = lease.clone();
         let mut inspected_all = true;
         let mut offered = HashSet::new();
@@ -317,12 +334,12 @@ impl Source {
                 }
                 inspected_all
             },
-            move || stop.is_cancelled() || retired.is_cancelled(),
+            move || source_stop.is_cancelled() || storage_stop.is_cancelled() || retired.is_cancelled(),
         )?;
         if inspected_all && !candidates.is_empty() {
             inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
         }
-        if cancel.is_cancelled() || lease.is_cancelled() {
+        if cancelled() {
             return Err("Query cancelled".into());
         }
         Ok((revision + pending_revision,
@@ -334,6 +351,7 @@ impl Source {
 fn open_durable(storage: &Path) -> Result<(LocatedFile, Snapshot), String> {
     let snapshot = Snapshot::open(storage).map_err(|error| error.to_string())?;
     let root = snapshot.source_root().map_err(|error| error.to_string())?;
+    let _read = volume_reads().enter(&root, false, &Cancel::default())?;
     let root = directory(&root)?;
     if snapshot.source_identity().map_err(|error| error.to_string())?.is_some_and(|id| id != root.id) {
         return Err("Native snapshot root identity changed".into());

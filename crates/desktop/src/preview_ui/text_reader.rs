@@ -8,7 +8,7 @@ use gpui::{prelude::*, *};
 #[path="text_vertical_rail.rs"] mod vertical_rail;
 #[path="text_reader_line.rs"] mod line_content;
 #[path="text_reader_menu.rs"] mod selection_menu;
-pub(crate) use policy::is_standalone_code;
+pub(crate) use policy::{is_markdown, is_standalone_code};
 use fm_contracts::ThemeSnapshot;
 use fm_application::preview_model::markdown::CodeToken;
 use std::{cell::{Cell, RefCell}, rc::Rc};
@@ -65,6 +65,33 @@ impl State {
         self.dragging = false;
     }
     pub(crate) fn find_is_open(&self) -> bool { self.find.open }
+    pub(super) fn line_count(&self) -> usize { self.lines.len() }
+    pub(super) fn char_count(&self) -> usize { self.source.chars().count() }
+    pub(crate) fn scroll_to_top(&self) { self.set_y(0.); }
+    pub(crate) fn scroll_to_bottom(&self) {
+        let max = f32::from(self.vertical.max_offset().height).max(0.);
+        self.set_y(f64::from(max));
+    }
+    pub(crate) fn scroll_ratio(&self) -> (f32, bool) {
+        let max = f32::from(self.vertical.max_offset().height).max(0.);
+        if max <= 1. { return (0., false); }
+        let y = (-f32::from(self.vertical.offset().y)).clamp(0., max);
+        ((y / max).clamp(0., 1.), true)
+    }
+    pub(crate) fn set_scroll_ratio(&self, ratio: f32) {
+        let max = f32::from(self.vertical.max_offset().height).max(0.);
+        if max > 0. {
+            self.set_y(f64::from(max * ratio.clamp(0., 1.)));
+        }
+    }
+    pub(crate) fn scroll_step(&self, direction: f32) {
+        let max = f32::from(self.vertical.max_offset().height).max(0.);
+        if max <= 0. { return; }
+        let viewport = f32::from(self.vertical.bounds().size.height).max(160.);
+        let step = (viewport * 0.35).max(self.size.max(14.) * 4.);
+        let current = (-f32::from(self.vertical.offset().y)).clamp(0., max);
+        self.set_y(f64::from((current + direction * step).clamp(0., max)));
+    }
     pub(crate) fn body_is_focused(&self, w: &Window) -> bool {
         self.body_focus.as_ref().is_some_and(|focus| focus.is_focused(w))
     }
@@ -140,20 +167,29 @@ pub(super) fn bind_rendered_find(
     (matches, focus)
 }
 
-pub(crate) fn render(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,None,false)}
+pub(crate) fn render(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {
+    let prose = binding.file.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+    if prose {
+        let mut reader_theme = theme.clone();
+        reader_theme.details_font_size = theme.details_font_size.max(theme.font_size * 1.04);
+        render239(source,tokens,&reader_theme,wrap,shared,w,cx,binding,None,false)
+    } else {
+        render239(source,tokens,theme,wrap,shared,w,cx,binding,None,false)
+    }
+}
 pub(crate) fn render_quick(source:&str,theme:&ThemeSnapshot,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding)->Div {
     render239(source,&[],theme,true,shared,w,cx,binding,None,true)
 }
 pub(crate) fn render_markdown239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:&[(usize,usize)])->Div {render239(source,tokens,theme,wrap,shared,w,cx,binding,Some(targets),false)}
 fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shared:&Shared,w:&mut Window,cx:&mut App,binding:Binding,targets:Option<&[(usize,usize)]>,compact:bool)->Div {
-    let fill = if compact {theme.panel} else {theme.raised};
+    let fill = theme.panel;
     let palette = colors::surface(theme, fill);
     let theme = &palette;
-    let inset = if compact {0.} else {body_style::inset(theme)};
+    let gutter_divider = rgba((theme.border << 8) | 0x66);
     let internet_shortcut=binding.file.path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("url"));
     let shortcut_url=internet_shortcut.then(||policy::internet_shortcut_url(source)).flatten();
     let measured_width={let state=shared.borrow();f32::from(state.vertical.bounds().size.width)};
-    let viewport_width=if measured_width>1.{measured_width}else{f32::from(w.viewport_size().width) - inset * 2.};
+    let viewport_width=if measured_width>1.{measured_width}else{f32::from(w.viewport_size().width)};
     {let mut state=shared.borrow_mut();state.bind(binding.clone());state.sync(source,theme.details_font_size,wrap,viewport_width,theme.gap,compact,w);state.viewport_probe.set(viewport_width);state.active=true;
         if state.body_focus.is_none(){state.body_focus=Some(cx.focus_handle());}if state.open_focus.is_none(){state.open_focus=Some(cx.focus_handle());}if state.vertical_focus.is_none(){state.vertical_focus=Some(cx.focus_handle());}}
     let measured239={let mut s=shared.borrow_mut();match targets{
@@ -165,13 +201,15 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     find_ui::ensure(shared,theme,cx);
     let mut state=shared.borrow_mut();
     let size=theme.details_font_size;
-    let gutter=if compact {0.} else {(state.lines.len().to_string().len() as f32*size*0.65+theme.gap).max(28.)};
-    let font=if compact {crate::ui_style::font(theme)} else {gpui::font("Consolas")};
+    let gutter=if compact {0.} else {(state.lines.len().to_string().len() as f32*size*0.65+theme.gap+10.).max(38.)};
+    let prose = !compact && binding.file.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+    let font = if compact || prose { crate::ui_style::font(theme) } else { gpui::font("Consolas") };
     let dark=colors::dark_surface(fill);
     let mut rows=div().min_w_full().flex().flex_col().flex_shrink_0()
         .when(wrap,|d|d.w_full()).when(!wrap,|d|d.w(px(state.width+gutter+theme.gap*5.+2.)))
-        .font(font.clone()).text_size(px(size)).line_height(px(size*1.6)).text_color(rgb(theme.text))
-        .px(px(theme.gap*if compact {0.6} else {1.5})).py(px(theme.gap*if compact {0.45} else {1.}));
+        .font(font.clone()).text_size(px(size)).line_height(px(size * if prose { 1.72 } else { 1.64 })).text_color(rgb(theme.text))
+        .px(px(theme.gap*if compact {0.75} else {1.25})).pt(px(theme.gap*if compact {0.5} else {1.1}))
+        .pb(px(body_style::hud_clearance(theme)));
     if let Some(byte)=state.find.jump.take(){if let Some(index)=state.lines.partition_point(|line|line.start()<=byte).checked_sub(1){let target=state.height_prefix.get(index).copied().unwrap_or(0.);state.vertical.set_offset(point(px(0.),px(-target)));}}
     let line_count=state.lines.len();
     let scroll_y=(-f32::from(state.vertical.offset().y)).max(0.);
@@ -207,25 +245,91 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         let syntax_ranges=syntax.iter().map(|(range,_)|range.clone()).collect::<Vec<_>>();
         let segments=find_model::segments(line.len(),&syntax_ranges,&matches,selected.as_ref(),&links);
         let text_color=theme.text;
+        let active_local = state.find.active.and_then(|a| a.checked_sub(first)).filter(|&i| i < matches.len());
         let runs=segments.into_iter().map(|segment|{
             let active=segment.hit.is_some_and(|hit|state.find.active==Some(first+hit));
             let mut font=font.clone();let mut color=segment.syntax.map_or_else(||rgb(text_color).into(),|index|syntax[index].1.color.unwrap_or(rgb(text_color).into()));
             if segment.link.is_some(){color=rgb(theme.accent).into();}
             if active{font.weight=FontWeight::SEMIBOLD;}
             if let Some(syntax_index)=segment.syntax{if syntax[syntax_index].1.font_weight==Some(FontWeight::BOLD){font.weight=FontWeight::BOLD;}if syntax[syntax_index].1.font_style==Some(FontStyle::Italic){font.style=FontStyle::Italic;}}
-            TextRun{len:segment.range.len(),font,color,background_color:if segment.selected{Some(rgba((theme.accent<<8)|0x99).into())}else{segment.hit.map(|_|rgba((theme.accent<<8)|if active{0x88}else{0x33}).into())},
+            // Search hits are rendered as crisp vertically-inset rounded highlight pills behind the text
+            // so consecutive matching lines never merge into a solid wall.
+            TextRun{len:segment.range.len(),font,color,background_color:if segment.selected{Some(rgba((theme.accent<<8)|0x99).into())}else{None},
                 underline:segment.link.map(|_|UnderlineStyle{thickness:px(1.),color:Some(color),wavy:false}),strikethrough:None}
         }).collect::<Vec<_>>();
         let text=line_content::styled_line(line,runs,rgb(text_color).into());let layout=text.layout().clone();
         let landmarks=measured239.as_ref().and_then(|(m,frame,scroll)|m.borrow().line(index).map(|blocks|(m.clone(),*frame,scroll.clone(),blocks.to_vec())));
         let row_start=*start;let down_text:std::sync::Arc<str>=line.into();let move_text=down_text.clone();let row_links=links.clone();let down_state=shared.clone();let move_state=shared.clone();let up_state=shared.clone();let out_state=shared.clone();
+        let hl_layout=layout.clone();let hl_matches=matches;let hl_accent=theme.accent;
         let down_layout=layout.clone();let move_layout=layout;let down_focus=state.body_focus.as_ref().unwrap().clone();let row_height=(state.height_prefix[index+1]-state.height_prefix[index]).max(size*1.6);
         rows=rows.child(div().id(("text-reader-line",index)).relative()
             .when_some(landmarks,|row,(model,frame,scroll,blocks)|row.child(canvas(move|bounds,_,_|{let top=f32::from(bounds.top()-scroll.bounds().top()-scroll.offset().y);model.borrow_mut().record(frame,&blocks,top);},|_,_,_,_|{}).absolute().top_0().left_0().size_full()))
-            .w_full().min_w_0().min_h(px(row_height)).flex().items_start().flex_shrink_0().gap(px(theme.gap))
-            .when(!compact, |d| d.child(div().w(px(gutter)).flex_shrink_0().text_right()
-                .text_color(rgb(theme.muted)).child((index+1).to_string())))
-            .child(div().flex_1().min_w_0().when(wrap,|d|d.whitespace_normal()).when(!wrap,|d|d.whitespace_nowrap()).cursor_text().track_focus(&down_focus)
+            .w_full().min_w_0().min_h(px(row_height)).flex().items_start().flex_shrink_0().gap(px(theme.gap * 1.15))
+            .when(!compact, |d| d.child(div().w(px(gutter)).flex_shrink_0().pr(px(10.)).text_right()
+                .font_family("Consolas").text_size(px((size - 1.).max(11.5)))
+                .border_r_1().border_color(gutter_divider)
+                .text_color(rgba((theme.muted << 8) | 0xb0)).child((index+1).to_string())))
+            .child(div().relative().flex_1().min_w_0().when(wrap,|d|d.whitespace_normal()).when(!wrap,|d|d.whitespace_nowrap()).cursor_text().track_focus(&down_focus)
+                .when(!hl_matches.is_empty(), |d| {
+                    let hit_fill = rgba((hl_accent << 8) | if dark { 0x38 } else { 0x2a });
+                    let active_fill = rgba((hl_accent << 8) | if dark { 0x6c } else { 0x4e });
+                    let active_border = rgba((hl_accent << 8) | if dark { 0xd8 } else { 0xc8 });
+                    d.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                let lh = f32::from(hl_layout.line_height());
+                                if lh <= 1. {
+                                    return;
+                                }
+                                let text_bounds = hl_layout.bounds();
+                                let v_inset = (lh * 0.14).clamp(2.5, 4.0);
+                                let pill_h = (lh - v_inset * 2.).max(11.);
+                                let radius = px(4.5);
+                                let h_pad = 2.0_f32;
+                                let paint_pill = |window: &mut Window, x0: f32, x1: f32, y: f32, is_active: bool| {
+                                    if x1 <= x0 + 0.5 {
+                                        return;
+                                    }
+                                    let rect = Bounds::new(
+                                        point(px(x0), px(y + v_inset)),
+                                        gpui::size(px(x1 - x0), px(pill_h)),
+                                    );
+                                    if is_active {
+                                        window.paint_quad(
+                                            gpui::fill(rect, active_fill)
+                                                .corner_radii(radius)
+                                                .border_widths(px(1.))
+                                                .border_color(active_border),
+                                        );
+                                    } else {
+                                        window.paint_quad(gpui::fill(rect, hit_fill).corner_radii(radius));
+                                    }
+                                };
+                                for (i, range) in hl_matches.iter().enumerate() {
+                                    let Some(p0) = hl_layout.position_for_index(range.start) else { continue; };
+                                    let Some(p1) = hl_layout.position_for_index(range.end) else { continue; };
+                                    let is_active = active_local == Some(i);
+                                    let y0 = f32::from(p0.y);
+                                    let y1 = f32::from(p1.y);
+                                    if (y1 - y0).abs() <= 1.5 {
+                                        paint_pill(window, f32::from(p0.x) - h_pad, f32::from(p1.x) + h_pad, y0, is_active);
+                                    } else {
+                                        paint_pill(window, f32::from(p0.x) - h_pad, f32::from(text_bounds.right()), y0, is_active);
+                                        let mut y = y0 + lh;
+                                        while y + 1.5 < y1 {
+                                            paint_pill(window, f32::from(text_bounds.left()), f32::from(text_bounds.right()), y, is_active);
+                                            y += lh;
+                                        }
+                                        paint_pill(window, f32::from(text_bounds.left()), f32::from(p1.x) + h_pad, y1, is_active);
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
                 .on_mouse_down(MouseButton::Left,move|event,w,cx|{
                     w.focus(&down_focus);let byte=policy::clamp_byte(&down_text,down_layout.index_for_position(event.position).unwrap_or_else(|index|index));
                     if event.modifiers.control||event.modifiers.platform{if let Some(range)=row_links.iter().find(|range|range.contains(&byte)){let url=&down_text[range.clone()];if policy::safe_http_url(url){cx.open_url(url);}cx.stop_propagation();return;}}
@@ -242,7 +346,7 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     let menu_state = shared.clone();
     let cancel_menu = shared.clone();
     let menu_theme = theme.clone();
-    let reader = (if compact { div().bg(rgb(fill)) } else { body_style::panel(div(), theme, fill) })
+    let reader = div().bg(rgb(fill))
         .relative().min_w_0().min_h_0().w_full().flex_1().flex().flex_col().overflow_hidden()
         .track_focus(&focus)
         .capture_action(move |_: &crate::CancelTask, w, cx| {
@@ -250,8 +354,10 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         })
         .on_key_down(move|e,w,cx|{if reader_key(&key_state,e,w,cx){cx.stop_propagation();}else if !compact {find_ui::key(&key_state,e,w,cx);}})
         .on_mouse_down(MouseButton::Right, move |event, w, cx| {
-            selection_menu::open(&menu_state, event.position, &menu_theme, w, cx);
-            cx.stop_propagation();
+            if menu_state.borrow().selected_text().is_some() {
+                selection_menu::open(&menu_state, event.position, &menu_theme, w, cx);
+                cx.stop_propagation();
+            }
         })
         .child(div().flex().w_full().flex_1().min_w_0().min_h_0()
             .child(div().id("text-reader-vertical").flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll().track_scroll(&vertical)
@@ -279,8 +385,8 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
             if measured>1.&&(measured-previous).abs()>1.{viewport_probe.set(measured);cx.defer(|cx|cx.refresh_windows());}
         }).absolute().top_0().left_0().size_full())
         .children(selection_menu::overlay(shared, w));
-    body_style::workspace(theme).size_full().min_w_0().min_h_0().flex_1().flex().flex_col()
-        .p(px(inset)).child(reader)
+    div().bg(rgb(fill)).size_full().min_w_0().min_h_0().flex_1().flex().flex_col()
+        .child(reader)
 }
 
 /// The same actual horizontal handle is used by mouse, keyboard and public UIA.
@@ -391,12 +497,25 @@ pub(crate) fn open_button(state:Shared,binding:Binding,theme:&ThemeSnapshot,cx:&
     let hint_theme = theme.clone();
     if state.borrow().open_focus.is_none(){state.borrow_mut().open_focus=Some(cx.focus_handle());}
     let focus=state.borrow().open_focus.as_ref().unwrap().clone();let pointer=focus.clone();let keyboard=focus.clone();let click=state.clone();let key=state.clone();
-    let row=div().id(("text-find-open",state.borrow().node_base)).size(px(find_model::CONTROL_EDGE)).flex_shrink_0().flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(theme).control)).text_color(rgb(theme.accent))
-        .track_focus(&focus).tab_stop(true).cursor_pointer().on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer))
-        .hover(|d| d.bg(crate::ui_style::role_surface(theme, crate::ui_style::SurfaceRole::ControlHover)))
+    let open = state.borrow().find.open;
+    let face = crate::ui_style::button::Face::new(
+        theme,
+        if open { crate::ui_style::button::Tone::Selected } else { crate::ui_style::button::Tone::Quiet },
+        true,
+    );
+    let icon_color = if open {
+        colors::readable(theme.accent, face.fill, 4.5)
+    } else {
+        face.ink
+    };
+    let row = face.feedback(div().id(("text-find-open",state.borrow().node_base)).size(px(28.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(theme).control))
+        .when(open, |d| d.bg(rgb(face.fill)))
+        .text_color(rgb(icon_color))
+        .track_focus(&focus).tab_stop(true))
+        .on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer))
         .on_click(move|event,w,cx|{if !event.is_keyboard(){find_ui::native(&click,find_ui::Kind::Open,fm_platform_windows::accessibility::Action::Click,None,w,cx);}cx.stop_propagation();})
         .on_key_down(move|event,w,cx|{if keyboard.is_focused(w)&&!event.is_held&&!event.keystroke.modifiers.modified()&&matches!(event.keystroke.key.as_str(),"enter"|"space"){find_ui::native(&key,find_ui::Kind::Open,fm_platform_windows::accessibility::Action::Click,None,w,cx);cx.stop_propagation();}})
-        .child(crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::Search, 17.))
+        .child(crate::ui_style::glyph_inherited(crate::ui_catalog::Glyph::Search, 13.))
         .tooltip({ let hint = hint.clone(); move |_, cx| cx.new(|_| crate::ui_style::Hint { text: hint.clone(), theme: hint_theme.clone() }).into() });
     semantic(row,find_ui::Kind::Open,&hint,focus,&binding,&state).into_any_element()
 }

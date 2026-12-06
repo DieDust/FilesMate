@@ -54,25 +54,75 @@ unsafe extern "system" {
     fn DeleteObject(object: isize) -> i32;
 }
 
+const CAPTION_SHADOW_ONLY: u32 = 0xffff_fffe;
+
 /// Owns no HRGN: successful SetWindowRgn transfers ownership to Windows.
 /// Per-panel cache avoids native shape changes on every caret blink/frame.
 #[derive(Default)]
 pub(super) struct ShellState {
     attempted: Option<(isize, super::shell_shape::Shape)>,
-    composited: Option<isize>,
+    composition: Option<(isize, bool)>,
+    last_radius_tenths: Option<(isize, i32)>,
 }
 impl ShellState {
     pub fn sync(&mut self, window: &Window, radius: f32) {
+        use std::mem::size_of_val;
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+                DwmSetWindowAttribute,
+            },
+        };
         let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
         let RawWindowHandle::Win32(handle) = handle.as_raw() else { return; };
         let hwnd = handle.hwnd.get();
-        if self.composited == Some(hwnd) { return; }
-        // WS_EX_NOREDIRECTIONBITMAP identifies GPUI's premultiplied-alpha
-        // DirectComposition surface. Let its shader's fractional edge coverage
-        // reach DWM; a GDI HRGN would reduce that edge to a binary staircase.
+        let radius = if radius.is_finite() { radius.max(0.) } else { 0. };
+        let tenths = (radius * 10.).round() as i32;
+
+        // First prefer DirectComposition native anti-aliased rounded clipping (same path as PreviewWindow)
+        // so all 4 outer corners clip cleanly with zero opaque black triangular artifacts.
+        let composited = if self.last_radius_tenths == Some((hwnd, tenths)) {
+            self.composition.is_some_and(|(h, c)| h == hwnd && c)
+        } else {
+            let ok = window.set_composition_corner_radius(gpui::px(radius));
+            if ok {
+                self.last_radius_tenths = Some((hwnd, tenths));
+            }
+            ok
+        };
+
+        if self.composition != Some((hwnd, composited)) {
+            let win_hwnd = HWND(hwnd as *mut _);
+            let corners = if composited { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    win_hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    std::ptr::from_ref(&corners).cast(),
+                    size_of_val(&corners) as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    win_hwnd,
+                    DWMWA_BORDER_COLOR,
+                    std::ptr::from_ref(&CAPTION_SHADOW_ONLY).cast(),
+                    size_of_val(&CAPTION_SHADOW_ONLY) as u32,
+                );
+            }
+            self.composition = Some((hwnd, composited));
+            crate::record(serde_json::json!({
+                "event": "quick_shell_compositor_edge",
+                "hwnd": hwnd,
+                "native_region": !composited,
+                "composition_radius": if composited { Some(radius) } else { None },
+            }));
+        }
+
+        if composited {
+            return;
+        }
+        // WS_EX_NOREDIRECTIONBITMAP without DirectComposition corner API: avoid jagged GDI HRGN.
         if unsafe { GetWindowLongW(hwnd, -20) } & 0x0020_0000 != 0 {
-            self.composited = Some(hwnd);
-            crate::record(serde_json::json!({"event":"quick_shell_compositor_edge","hwnd":hwnd,"native_region":false}));
             return;
         }
         let mut client = Rect::default();
@@ -80,7 +130,6 @@ impl ShellState {
         let mut origin = Point::default();
         // Preserve the explicit GPUI_DISABLE_DIRECT_COMPOSITION compatibility
         // path, whose DXGI_ALPHA_MODE_IGNORE surface cannot expose alpha edges.
-        // The ordinary GPU composition path above never installs a window region.
         unsafe {
             if GetClientRect(hwnd, &mut client) == 0 || GetWindowRect(hwnd, &mut outer) == 0
                 || ClientToScreen(hwnd, &mut origin) == 0 { return; }

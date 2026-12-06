@@ -153,30 +153,89 @@ impl Browser {
         let layout = Layout::new(width, has_issues, &theme);
         let title = tr("批量重命名");
         let subtitle = localize("preview.catalog.total", &[("total", total.to_string())]);
+        let changed_count = counts[ResultFilter::Changed as usize];
+        let issue_count = counts[ResultFilter::Issues as usize];
+        let header_radii = ui_style::CornerRadii::new(&theme);
         let header = div()
             .flex_none()
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(layout.padding))
             .px(px(layout.padding))
-            .py(px(theme.gap))
+            .py(px(theme.gap * 1.15))
+            .bg(ui_style::surface(&theme, theme.panel))
             .border_b_1()
-            .border_color(rgb(ui_style::blend(theme.border, theme.canvas, 0.66)))
+            .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.58)))
             .child(
-                div().size(px(38.)).flex_none().flex().items_center().justify_center()
-                    .rounded(px(theme.radius))
-                    .bg(ui_style::surface(&theme, theme.selected))
-                    .child(ui_style::glyph(Glyph::Rename, 20., theme.accent)),
-            )
-            .child(
-                div().flex().flex_col().min_w_0()
-                    .child(semantic::element(
-                        div().truncate().text_size(px((theme.font_size + 5.).max(18.)))
-                            .font_weight(FontWeight::SEMIBOLD).child(title),
-                        7192, 1, Role::Label, title, None, None, frame,
-                    ))
-                    .child(div().truncate().text_size(px(theme.details_font_size))
-                        .text_color(rgb(theme.muted)).child(subtitle)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .min_w_0()
+                    .child(
+                        div().size(px(36.)).flex_none().flex().items_center().justify_center()
+                            .rounded(px(header_radii.control.max(9.)))
+                            .border_1().border_color(rgba((theme.accent << 8) | 0x38))
+                            .bg(rgba((theme.accent << 8) | 0x16))
+                            .child(ui_style::glyph(Glyph::Rename, 18., theme.accent)),
+                    )
+                    .child(
+                        div().flex().flex_col().gap(px(2.)).min_w_0()
+                            .child(semantic::element(
+                                div().truncate().text_size(px((theme.font_size + 3.5).max(16.5)))
+                                    .font_weight(FontWeight::SEMIBOLD).child(title),
+                                7192, 1, Role::Label, title, None, None, frame,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(ui_style::surface(&theme, theme.canvas))
+                                            .border_1()
+                                            .border_color(rgba((theme.border << 8) | 0x62))
+                                            .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                                            .text_color(rgb(theme.muted))
+                                            .child(subtitle),
+                                    )
+                                    .when(changed_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(rgba((theme.accent << 8) | 0x18))
+                                                .border_1()
+                                                .border_color(rgba((theme.accent << 8) | 0x44))
+                                                .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.accent))
+                                                .child(format!("将更名 {changed_count} 项")),
+                                        )
+                                    })
+                                    .when(issue_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(rgba((theme.danger << 8) | 0x18))
+                                                .border_1()
+                                                .border_color(rgba((theme.danger << 8) | 0x44))
+                                                .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.danger))
+                                                .child(format!("待处理 {issue_count} 项")),
+                                        )
+                                    }),
+                            ),
+                    ),
             );
         let rules = self.batch_rule_panel(form, frame, &theme, layout, cx);
         let preview = self.batch_result_panel(form, frame, &theme, layout, plan, counts, rows, cx);
@@ -189,8 +248,8 @@ impl Browser {
         let notice_ink = if has_issues { theme.danger } else { theme.muted };
         let footer = div().flex_none().flex().flex_wrap().items_center().justify_between()
             .gap(px(theme.gap)).px(padding).py(px(theme.gap))
-            .bg(ui_style::surface(&theme, theme.raised))
-            .border_t_1().border_color(rgb(theme.border))
+            .bg(ui_style::surface(&theme, ui_style::blend(theme.sidebar, theme.panel, 0.42)))
+            .border_t_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
             .child(semantic::element(
                 div().flex_1().min_w_0().text_size(px(theme.details_font_size)).text_color(rgb(notice_ink))
                     .child(notice.clone()),
@@ -334,8 +393,89 @@ impl Browser {
                 ).value(state.buffer.text.clone()))
         };
         let gap = px(theme.gap);
+        let radii = ui_style::CornerRadii::new(theme);
+        let panel_radius = radii.surface.max(10.);
+        let inner_top = (panel_radius - 1.).max(0.);
         let fields = || div().w_full().min_w_0().flex_none().flex().items_end().gap(gap);
+        let rule_card = |step: &'static str, heading: &'static str, active: bool| {
+            let fill = if active {
+                ui_style::blend(theme.accent, theme.canvas, 0.065)
+            } else {
+                theme.canvas
+            };
+            let border = if active {
+                rgba((theme.accent << 8) | 0x52)
+            } else {
+                rgba((theme.border << 8) | 0x60)
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(radii.control.max(8.)))
+                .border_1()
+                .border_color(border)
+                .bg(ui_style::surface(theme, fill))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .size(px(18.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(if active {
+                                            rgba((theme.accent << 8) | 0x22)
+                                        } else {
+                                            rgba((theme.border << 8) | 0x55)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if active { theme.accent } else { theme.muted }))
+                                        .child(step),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.details_font_size))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if active { theme.text } else { ui_style::blend(theme.text, theme.muted, 0.78) }))
+                                        .child(heading),
+                                ),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(rgba((theme.accent << 8) | 0x18))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.accent))
+                                    .child("已启用"),
+                            )
+                        }),
+                )
+        };
         use fm_contracts::RenameNumberPosition::{Prefix, Suffix};
+        let numbering_active = form.number_position.is_some();
         let numbering = fields().flex_wrap().children([
             (7010, "batch-number-prefix", "前置编号", Prefix),
             (7011, "batch-number-suffix", "后置编号", Suffix),
@@ -343,13 +483,17 @@ impl Browser {
             frame, theme, id, key, tr(label), ButtonStyle::Check(form.number_position == Some(position)), true,
             move |host, cx| host.toggle_batch_numbering(position, cx), cx,
         )));
-        let numbering = dialog::section(theme, form.number_position.map(|_| theme.accent)).flex_none()
+        let numbering = rule_card("1", "编号规则", numbering_active)
             .child(numbering)
-            .when(form.number_position.is_some(), |section| section.child(fields()
+            .when(numbering_active, |section| section.child(fields()
                 .child(field(5, tr("编号起点"), cx))
                 .child(field(6, tr("编号宽度"), cx))
                 .child(field(7, tr("分隔符"), cx))));
-        let replacement = dialog::section(theme, Some(theme.accent)).flex_none()
+        let replace_active = !form.inputs[0].read(cx).buffer.text.is_empty()
+            || !form.inputs[1].read(cx).buffer.text.is_empty()
+            || form.regex
+            || form.match_case;
+        let replacement = rule_card("2", "查找与替换", replace_active)
             .child(fields()
                 .child(field(0, tr("查找/正则"), cx))
                 .child(field(1, tr("替换"), cx)))
@@ -362,10 +506,14 @@ impl Browser {
                     frame, theme, 7005, "batch-case", tr("区分大小写"), ButtonStyle::Check(form.match_case), true,
                     |host, cx| { if let Some(form) = &mut host.batch_rename { form.match_case = !form.match_case; cx.notify(); } }, cx,
                 )));
-        let name = dialog::section(theme, None).flex_none()
+        let name_active = !form.inputs[2].read(cx).buffer.text.is_empty()
+            || !form.inputs[3].read(cx).buffer.text.is_empty()
+            || !form.inputs[4].read(cx).buffer.text.is_empty();
+        let name = rule_card("3", "统一名称与前后缀", name_active)
             .child(field(2, tr("统一名称"), cx))
             .child(fields().child(field(3, tr("前缀"), cx)).child(field(4, tr("后缀"), cx)));
-        let extension = dialog::section(theme, None).flex_none()
+        let ext_active = form.extension || form.case != RenameCase::Preserve;
+        let extension = rule_card("4", "扩展名与大小写", ext_active)
             .child(fields().flex_wrap()
                 .child(self.batch_button(
                     frame, theme, 7006, "batch-extension", tr("同时处理扩展名"), ButtonStyle::Check(form.extension),
@@ -389,19 +537,23 @@ impl Browser {
                     }, cx,
                 )));
         let body = div().id("batch-rules-scroll").flex_1().min_h_0().overflow_y_scroll()
-            .track_scroll(&form.review.rules_scroll).px(gap).pb(gap)
-            .flex().flex_col().gap(gap)
+            .track_scroll(&form.review.rules_scroll).p(gap)
+            .flex().flex_col().gap(px(9.))
             .child(numbering)
             .child(replacement)
             .child(name)
             .child(extension);
-        div().flex_none().min_h_0().min_w_0().flex().flex_col()
+        div().flex_none().min_h_0().min_w_0().flex().flex_col().overflow_hidden()
             .when(layout.wide, |panel| panel.w(px(layout.rules_width)))
             .when(!layout.wide, |panel| panel.h(relative(0.44)))
-            .border_1().border_color(rgb(theme.border))
-            .rounded(px(ui_style::CornerRadii::new(theme).surface))
-            .bg(ui_style::surface(theme, theme.raised))
-            .child(div().flex_none().flex().items_center().justify_between().gap(gap).p(gap)
+            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.58)))
+            .rounded(px(panel_radius))
+            .bg(ui_style::surface(theme, theme.panel))
+            .shadow(vec![ui_style::elevation::control(theme)])
+            .child(div().flex_none().flex().items_center().justify_between().gap(gap).px(px(12.)).py(px(9.))
+                .rounded_t(px(inner_top))
+                .bg(ui_style::surface(theme, ui_style::blend(theme.sidebar, theme.panel, 0.36)))
+                .border_b_1().border_color(rgba((theme.border << 8) | 0x58))
                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(tr("batch.rename.rules")))
                 .child(self.batch_button(
                     frame, theme, 7002, "batch-reset", tr("重置规则"), ButtonStyle::Plain, true,
@@ -459,11 +611,9 @@ impl Browser {
                 .child(if ready { tr("batch.rename.empty_filter") } else { tr("等待最新规则预览") })
                 .into_any_element()
         };
-        let heading = |label, ink, fill| {
-            div().flex_1().min_w_0().truncate().px(px(8.)).py(px(4.))
-                .rounded(px(ui_style::CornerRadii::new(theme).control))
-                .text_color(rgb(ink)).bg(ui_style::surface(theme, fill)).child(label)
-        };
+        let radii = ui_style::CornerRadii::new(theme);
+        let panel_radius = radii.surface.max(10.);
+        let inner_top = (panel_radius - 1.).max(0.);
         let focus_mouse = focus.clone();
         let focus_key = focus.clone();
         let results = div().id("batch-results")
@@ -490,24 +640,42 @@ impl Browser {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(div().flex_none().min_w_0().flex().items_center().gap(gap).px(gap).py(px(7.))
-                .bg(ui_style::surface(theme, theme.raised))
-                .border_b_1().border_color(rgb(theme.border))
-                .text_size(px(theme.details_font_size)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.muted))
-                .child(heading(tr("batch.rename.before"), theme.muted, theme.panel))
+            .child(div().flex_none().min_w_0().flex().items_center().gap(gap).px(px(12.)).py(px(7.))
+                .bg(ui_style::surface(theme, theme.canvas))
+                .border_b_1().border_color(rgba((theme.border << 8) | 0x62))
+                .text_size(px((theme.details_font_size - 0.5).max(11.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.muted))
+                .child(div().flex_1().min_w_0().truncate().px(px(4.)).child(tr("batch.rename.before")))
                 .child(div().w(px(22.)).flex_none())
-                .child(heading(tr("batch.rename.after"), theme.accent, theme.selected))
+                .child(div().flex_1().min_w_0().truncate().px(px(4.)).text_color(rgb(theme.accent)).child(tr("batch.rename.after")))
                 .child(div().w(px(layout.status_width)).flex_none().truncate()
                     .when(layout.status_label, |column| column.child(tr("preview.info.status")))))
             .child(result_body);
 
+        let filter_track = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(radii.control + 2.))
+            .border_1()
+            .border_color(rgba((theme.border << 8) | 0x58))
+            .bg(ui_style::surface(theme, theme.canvas))
+            .children(filters);
+
         div().flex_1().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
-            .border_1().border_color(rgb(theme.border))
-            .rounded(px(ui_style::CornerRadii::new(theme).surface))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.58)))
+            .rounded(px(panel_radius))
             .bg(ui_style::surface(theme, theme.panel))
-            .child(div().flex_none().flex().items_center().flex_wrap().gap(gap).px(gap).py(px(6.))
+            .shadow(vec![ui_style::elevation::control(theme)])
+            .child(div().flex_none().flex().items_center().flex_wrap().justify_between().gap(gap).px(px(12.)).py(px(7.))
+                .rounded_t(px(inner_top))
+                .bg(ui_style::surface(theme, ui_style::blend(theme.sidebar, theme.panel, 0.36)))
+                .border_b_1().border_color(rgba((theme.border << 8) | 0x58))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("预览")))
-                .child(div().flex().flex_wrap().items_center().gap(px(3.)).children(filters)))
+                .child(filter_track))
             .child(semantic::element(results, RESULTS_ID, 1, Role::List, tr("预览"), None, Some(focus.clone()), frame))
     }
 
@@ -524,22 +692,48 @@ impl Browser {
         });
         let click = run.clone();
         let keyboard = run.clone();
+        let is_filter = matches!(style, ButtonStyle::Filter { .. });
         let selected = matches!(style, ButtonStyle::Filter { selected: true, .. });
         let tab_stop = enabled && !matches!(style, ButtonStyle::Filter { tab_stop: false, .. });
         let check = if let ButtonStyle::Check(checked) = style { Some(checked) } else { None };
+        let checked_on = check == Some(true);
         let radius = ui_style::CornerRadii::new(theme).control;
         let prominent = matches!(style, ButtonStyle::Primary);
         use ui_style::button::{Face, Tone};
-        let tone = if prominent { Tone::Primary } else if selected { Tone::Selected } else { Tone::Neutral };
+        let tone = if prominent { Tone::Primary } else if selected || checked_on { Tone::Selected } else { Tone::Neutral };
         let face = Face::new(theme, tone, enabled);
+        let fill = if is_filter {
+            if selected { ui_style::surface(theme, theme.panel) } else { rgba(0).into() }
+        } else if prominent {
+            ui_style::surface(theme, face.fill)
+        } else if checked_on {
+            rgba((theme.accent << 8) | 0x18).into()
+        } else {
+            ui_style::surface(theme, theme.panel)
+        };
+        let border_col = if is_filter {
+            if selected { rgba((theme.border << 8) | 0x72) } else { rgba(0) }
+        } else if prominent {
+            rgba(0)
+        } else if checked_on {
+            rgba((theme.accent << 8) | 0x58)
+        } else {
+            rgba((theme.border << 8) | 0x78)
+        };
         let body = face.feedback(div().id(("batch-control", id)).track_focus(&focus).tab_stop(tab_stop)
             .min_w_0().flex_none().flex().items_center().justify_center().gap(px(6.))
             .h(px(if prominent { ui_style::Metrics::new(theme).control_height.max(34.) }
-                else { (theme.details_font_size * 1.45 + 10.).max(27.) }))
-            .px(px(if prominent { 16. } else { 7. }))
-            .rounded(px(radius)).bg(ui_style::surface(theme, face.fill)).text_color(rgb(face.ink))
+                else if is_filter { 25. }
+                else { (theme.details_font_size * 1.45 + 10.).max(28.) }))
+            .px(px(if prominent { 16. } else if is_filter { 9. } else { 9. }))
+            .rounded(px(radius))
+            .border_1().border_color(border_col)
+            .bg(fill)
+            .when(selected && is_filter, |d| d.shadow(vec![ui_style::elevation::control(theme)]))
+            .when(!is_filter && !prominent && enabled, |d| d.shadow(vec![ui_style::elevation::control(theme)]))
+            .text_color(rgb(if is_filter && selected { theme.accent } else { face.ink }))
             .text_size(px(if prominent { theme.font_size } else { theme.details_font_size }))
-            .when(prominent || selected, |button| button.font_weight(FontWeight::SEMIBOLD))
+            .when(prominent || selected || checked_on, |button| button.font_weight(FontWeight::SEMIBOLD))
             .when_some(check, |button, checked| button.child(ui_style::checkbox(checked, theme)))
             .child(div().min_w_0().truncate().child(label.to_owned()))
             .when(prominent, |button| button.child(ui_style::keycap::on_accent(APPLY_SHORTCUT, theme, &face).ml(px(3.)))))
@@ -593,6 +787,7 @@ fn result_row(
     layout: Layout, frame: &semantic::Frame,
 ) -> AnyElement {
     let original = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy().into_owned();
+    let original_icon_name = original.clone();
     let proposed = target.map_or("—", |target| target.name.as_str());
     let state = target.map(ResultFilter::of);
     let error = target.and_then(|target| target.error.as_deref());
@@ -635,31 +830,69 @@ fn result_row(
     } else {
         ui_style::blend(theme.muted, theme.panel, 0.045)
     };
-    let cell = |fill| div().flex_1().min_w_0().truncate().px(px(8.)).py(px(2.))
-        .rounded(px(ui_style::CornerRadii::new(theme).control)).bg(ui_style::surface(theme, fill));
-    let after_fill = if state == Some(ResultFilter::Issues) {
-        ui_style::blend(theme.danger, background, 0.10)
-    } else {
-        ui_style::blend(theme.accent, background, 0.075)
+    let before_cell = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(ui_style::CornerRadii::new(theme).control))
+        .child(div().flex_none().child(crate::ui_icons::bundled_file_icon(&original_icon_name, false, 16.)))
+        .child(div().flex_1().min_w_0().truncate().text_color(rgb(theme.muted)).child(before));
+    let (after_fill, after_edge) = match state {
+        Some(ResultFilter::Issues) => (
+            ui_style::blend(theme.danger, background, 0.10),
+            rgba((theme.danger << 8) | 0x44),
+        ),
+        Some(ResultFilter::Changed) => (
+            ui_style::blend(theme.accent, background, 0.09),
+            rgba((theme.accent << 8) | 0x42),
+        ),
+        _ => (
+            ui_style::blend(theme.canvas, background, 0.72),
+            rgba((theme.border << 8) | 0x48),
+        ),
+    };
+    let after_cell = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(ui_style::CornerRadii::new(theme).control))
+        .border_1()
+        .border_color(after_edge)
+        .bg(ui_style::surface(theme, after_fill))
+        .child(after);
+    let arrow_ink = match state {
+        Some(ResultFilter::Changed) => theme.accent,
+        Some(ResultFilter::Issues) => theme.danger,
+        _ => theme.muted,
     };
     let row = div().id(("batch-result", index)).h(px(layout.row_height)).w_full().min_w_0()
-        .flex().flex_col().justify_center().px(gap).bg(ui_style::surface(theme, background))
+        .flex().flex_col().justify_center().px(px(12.)).bg(ui_style::surface(theme, background))
+        .border_b_1().border_color(rgba((theme.border << 8) | 0x2e))
         .hover(|row| row.bg(ui_style::surface(theme, theme.hover)))
         .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
             text: target_hint.clone(), theme: hints_theme.clone(),
         }).into())
         .child(div().flex().items_center().gap(gap).min_w_0()
-            .child(cell(background).text_color(rgb(theme.muted)).child(before))
+            .child(before_cell)
             .child(div().w(px(22.)).flex_none().flex().justify_center()
-                .child(ui_style::glyph(Glyph::Forward, 12., theme.muted)))
-            .child(cell(after_fill).child(after))
+                .child(ui_style::glyph(Glyph::Forward, 12., arrow_ink)))
+            .child(after_cell)
             .child(div().w(px(layout.status_width)).flex_none().min_w_0().flex().items_center()
                 .when_some(state, |column, _| column.child(
-                    div().flex().items_center().gap(px(5.)).max_w_full().px(px(6.)).rounded_full()
-                        .bg(ui_style::surface(theme, ui_style::blend(state_ink, background, 0.11)))
+                    div().flex().items_center().gap(px(5.)).max_w_full().px(px(8.)).py(px(2.)).rounded_full()
+                        .border_1().border_color(rgba((state_ink << 8) | 0x36))
+                        .bg(ui_style::surface(theme, ui_style::blend(state_ink, background, 0.10)))
                         .child(div().size(px(5.)).rounded_full().bg(rgb(state_ink)).flex_none())
                         .when(layout.status_label, |pill| pill.child(div().min_w_0().truncate()
-                            .text_size(px(theme.details_font_size)).text_color(rgb(state_ink)).child(status))),
+                            .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(state_ink)).child(status))),
                 ))))
         .when_some(error, |row, error| row.child(div()
             .truncate().text_size(px(theme.details_font_size)).text_color(rgb(theme.danger)).child(error.to_owned())));
