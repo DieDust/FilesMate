@@ -139,8 +139,6 @@ impl SearchPanel {
                                 s.cancel_popup(false,cx);
                                 let host=s.host.clone();
                                 cx.defer(move|cx|{
-                                    #[cfg(all(windows, feature = "lertaro-runtime"))]
-                                    if crate::search_process::search_settings(section, cx) { return; }
                                     if let Some(host)=host.and_then(|host|host.upgrade()){
                                         host.update(cx,move|browser,cx|crate::main_menu::filter_settings::open(browser,section,cx));
                                     }else if let Some(handle)=crate::app_lifecycle::primary_window(cx){

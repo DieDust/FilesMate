@@ -8,6 +8,8 @@ pub fn registered_launch_args() -> Vec<String> {
 }
 /// Literal path from the exact registered Shell command shape, still subject to read admission.
 pub fn registered_open_literal(args:&[String])->Option<std::path::PathBuf>{shell_args::registered_open_literal(args)}
+#[cfg(windows)]
+pub mod shell_locations;
 pub mod policy;
 pub mod toggle_policy;
 pub mod toggle_controls;

@@ -1,9 +1,7 @@
 {
   "source_release": "v0.1.0-test-beta.20261130.polish236",
   "files": {
-    "filesmate-mf-waveform-worker.exe": "d80ec01b6c52a5771e7000f71d9a8838ba80f98e1a006889a6c7aef2e42b7387",
-    "filesmate-office-preview-x64.exe": "cd5198ec8960dd66d71156751f113cc8c67157f01802e78df25c0b46eb05008b",
-    "filesmate-office-preview-x86.exe": "a32ff1b71f3e92801a400628dfdee7961475ec1d0e2a9563365e08040c3ab147"
+    "filesmate-mf-waveform-worker.exe": "d80ec01b6c52a5771e7000f71d9a8838ba80f98e1a006889a6c7aef2e42b7387"
   },
   "pdfium": {
     "version": "157.0.8100.0",

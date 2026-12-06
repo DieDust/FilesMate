@@ -10,8 +10,8 @@ use std::{
 };
 const REQUEST_BYTES: u64 = 128 * 1024;
 const FRAME_BYTES: u64 = 1_004_104;
-const PDF_FRAME_BYTES: u64 = 8_100_000;
 const PDF_HEADER_BYTES: usize = 4096;
+const PDF_FRAME_BYTES: u64 = (fm_platform_windows::pdf_preview::MAX_PNG_BYTES + 2 * PDF_HEADER_BYTES) as u64;
 const MAGIC: &[u8; 8] = b"FMPRV001";
 static CHILDREN: AtomicUsize = AtomicUsize::new(0);
 static THUMBNAIL_CHILDREN: AtomicUsize = AtomicUsize::new(0);
@@ -329,7 +329,7 @@ fn decode_response(bytes: &[u8], request: &Request, successful_exit: bool) -> io
     let h: Header = serde_json::from_slice(&header).map_err(|_| invalid("invalid decoder header"))?;
     if request.schema != 1 || h.schema != 1 || h.nonce != request.nonce || h.page != request.page
         || h.pdf_edge != request.pdf_edge
-        || h.text.as_ref().is_some_and(|s| s.len() > 70_000)
+        || h.text.as_ref().is_some_and(|s| s.len() > crate::office::content::WIRE)
         || (!request.office && h.text.is_some())
         || (request.office && (h.length != 0 || h.text.is_none()) && h.error.is_none()) {
         return Err(invalid("obsolete or incompatible decoder response"));

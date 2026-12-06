@@ -1,6 +1,6 @@
-#[cfg(all(windows,feature="lertaro-runtime"))]
+#[cfg(all(windows,feature="experimental-native-filename-index"))]
 mod local_directory_query;
-#[cfg(all(windows,feature="lertaro-runtime"))]
+#[cfg(all(windows,feature="experimental-native-filename-index"))]
 pub mod lertaro_query;
 pub use fm_directory::service::FolderSizePendingReceipt;
 pub mod input_path;
@@ -95,9 +95,9 @@ pub fn configure_index_read_scope(scope:ReadScope)->Result<(),String>{
     if SHARED_DIRECTORY.get().is_some(){return Err("Index read scope must precede directory runtime".into());}
     INDEX_READ_SCOPE.set(scope).map_err(|_|"Index read scope already bound".into())
 }
-#[cfg(all(windows,feature="lertaro-runtime"))]
+#[cfg(all(windows,feature="experimental-native-filename-index"))]
 pub fn index_parent_scope_available()->bool{lertaro_query::configured()&&lertaro_query::source_ready()}
-#[cfg(not(all(windows,feature="lertaro-runtime")))]
+#[cfg(not(all(windows,feature="experimental-native-filename-index")))]
 pub fn index_parent_scope_available()->bool{false}
 /// Worker-only: resolves the exact CURRENT emitted file and its parent from the ordinary capability.
 pub fn capture_index_parent_scope(ticket:Ticket,query_generation:u64,revision:u64,file:&LocatedFile)->Result<IndexDirectoryScope,String>{
@@ -108,7 +108,7 @@ pub fn capture_index_parent_scope(ticket:Ticket,query_generation:u64,revision:u6
 pub fn capture_index_ancestor_scope(
     ticket: Ticket, query_generation: u64, revision: u64, file: &LocatedFile, levels_up: usize,
 ) -> Result<IndexDirectoryScope, String> {
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
     { return lertaro_query::capture_ancestor(ticket, query_generation, revision, file.clone(), levels_up); }
     #[allow(unreachable_code)]
     Err("此构建没有已验证的索引目录范围".into())
@@ -173,6 +173,28 @@ pub fn preview_worker() -> i32 {
     fm_preview::decoder::worker()
 }
 pub use fm_query::format_modified;
+
+pub fn reconcile_directory_file_report(report: &FileReport, verified: bool) {
+    let rename = match report.items.as_slice() {
+        [item] if verified && matches!(item.state, ItemState::Complete) && item.source_removed
+            && matches!(report.command, FileCommand::Rename { .. } | FileCommand::Undo | FileCommand::Redo) =>
+        {
+            item.source.clone().zip(item.destination.clone())
+        }
+        _ => None,
+    };
+    reconcile_directory_changes(report.changed.iter().map(|file| file.path.clone()).collect(), rename);
+}
+
+pub fn reconcile_directory_changes(paths: Vec<PathBuf>, rename: Option<(LocatedFile, LocatedFile)>) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(Ok(client)) = SHARED_DIRECTORY.get() {
+        let _ = client.directory.send(DirectoryCommand::FileOperationChanged { paths, rename });
+    }
+}
+
 #[derive(Clone)]
 pub struct DirectoryClient {
     directory: fm_directory::service::Client,
@@ -371,9 +393,9 @@ impl DirectoryClient {
         cancel: Cancel,
         mut reply: SyncSender<DirectoryUpdate>,
     ) -> Result<(), String> {
-        #[cfg(all(windows,feature="lertaro-runtime"))] if options.index_directory.is_some()&&!self.index.is_external_only(){return Err("非独立索引来源，范围查询已拒绝".into())}
+        #[cfg(all(windows,feature="experimental-native-filename-index"))] if options.index_directory.is_some()&&!self.index.is_external_only(){return Err("非独立索引来源，范围查询已拒绝".into())}
         if options.index_directory.is_some() && (scope!=SearchScope::Global||!index_parent_scope_available()){return Err("索引范围不可用，未退回全局或目录扫描".into())}
-        #[cfg(all(windows,feature="lertaro-runtime"))]
+        #[cfg(all(windows,feature="experimental-native-filename-index"))]
         if self.index.is_external_only() && scope != SearchScope::Global {
             let mut options=options;
             options.query_subtree=scope==SearchScope::Subtree;
@@ -523,6 +545,7 @@ impl DirectoryClient {
             }
         }
         let (session, open, close) = match &command {
+            DirectoryCommand::FileOperationChanged { .. } => return Err("File operation receipts belong to the local directory actor".into()),
             DirectoryCommand::Close(s) => (*s, false, true),
             DirectoryCommand::Open { ticket, .. } => (ticket.session, true, false),
             DirectoryCommand::FolderSizeValidatePending { binding, .. } | DirectoryCommand::FolderSizeCandidates { binding, .. } => (binding.ticket.session, false, false),
@@ -565,7 +588,7 @@ impl DirectoryClient {
             if matches!(command, DirectoryCommand::Compare { .. }) {
                 return Err("Folder comparison requires an ordinary directory".into());
             }
-            #[cfg(all(windows,feature="lertaro-runtime"))]
+            #[cfg(all(windows,feature="experimental-native-filename-index"))]
             if lertaro_query::configured() && matches!(&command,DirectoryCommand::SelectVisibleRow{..}) {return self.index.send(fm_index::Command::Directory(command));}
             if let DirectoryCommand::SelectVisibleRow{reply,..}=command {
                 let _=reply.try_send(Err("Bound selection intent belongs to a directory panel".into()));

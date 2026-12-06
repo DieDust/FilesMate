@@ -1,12 +1,12 @@
 use super::{embedded, move_layout_to_page, owner_session, set_active};
 use crate::{
-    Browser, TabKind, chrome_context::Menu, chrome_ui, semantic, ui_catalog::Glyph, ui_style,
+    Browser, TabKind, chrome_context::Menu, chrome_ui, input, semantic, ui_catalog::Glyph, ui_style,
 };
 use fm_contracts::{LocatedFile, SavedRoot};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::{
     NavigationPoint, SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs, SavedTab,
-    localization::tr,
+    localization::tr, pane_tab_title,
     same_pane_folder,
 };
 use gpui::{prelude::*, *};
@@ -17,6 +17,7 @@ mod drag;
 
 pub(super) type Shared = Rc<RefCell<SavedPaneFolderTabs>>;
 const STRIP_FOCUS: u64 = 64854;
+const NAME_INPUT: u64 = 64859;
 const TAB_MIN_WIDTH: f32 = 46.;
 const TAB_GAP: f32 = 2.;
 
@@ -27,12 +28,20 @@ pub(super) struct Strip {
     width: Rc<Cell<Pixels>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     motion: crate::insertion_motion::Motion,
+    rename: Rc<RefCell<Option<Rename>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) session: u64,
     pub(crate) slot: usize,
+}
+
+#[derive(Clone)]
+struct Rename {
+    target: Target,
+    id: u64,
+    input: Entity<input::Input>,
 }
 
 #[derive(Clone)]
@@ -47,6 +56,8 @@ enum Action {
     Select(u64),
     Duplicate(Option<u64>),
     Pin(u64, bool),
+    BeginRename(u64),
+    Rename(u64, Option<String>),
     Close(u64),
     Reorder(u64, Option<u64>),
     Add { input: fm_application::input_path::Target, source: OpenSource },
@@ -214,7 +225,8 @@ pub(super) fn seed_pins(browser: &Browser, index: usize, visible: usize, cx: &Ap
         if slot.was_initialized() {
             continue;
         }
-        for directory in pins.slot(logical) {
+        for pin in pins.slot(logical) {
+            let directory = &pin.directory;
             let saved = SavedTab::from_point(NavigationPoint {
                 directory: directory.clone(),
                 options: crate::folder_view_memory::options(prefs, Some(&directory.path)),
@@ -227,6 +239,7 @@ pub(super) fn seed_pins(browser: &Browser, index: usize, visible: usize, cx: &Ap
             });
             if let Some(id) = slot.append(&saved) {
                 slot.set_pinned(id, true);
+                slot.rename(id, pin.custom_title.clone());
             }
         }
         if let Some(id) = slot.tabs.first().map(|tab| tab.id) {
@@ -499,12 +512,18 @@ fn apply(
                 return false;
             };
             let directory = tab.point.directory.clone();
-            let keep_pin = pinned || slot.tabs.iter().any(|other| {
+            let other_pin = slot.tabs.iter().find(|other| {
                 other.id != id && other.pinned && same_pane_folder(&other.point.directory, &directory)
             });
+            let keep_pin = pinned || other_pin.is_some();
+            let title = if pinned { tab.custom_title.clone() }
+                else { other_pin.and_then(|other| other.custom_title.clone()) };
             let result = browser.preferences.update(cx, |state, cx| {
                 let mut pins = state.prefs.navigation.pane_folder_pins();
-                pins.set(target.slot, directory, keep_pin)?;
+                pins.set(target.slot, directory.clone(), keep_pin)?;
+                if keep_pin {
+                    pins.rename(target.slot, &directory, title)?;
+                }
                 state.change(|prefs| prefs.navigation.pane_folder_pins = Some(pins.clone()), cx);
                 (state.prefs.navigation.pane_folder_pins.as_ref() == Some(&pins))
                     .then_some(())
@@ -516,6 +535,40 @@ fn apply(
                 return false;
             }
             slot.set_pinned(id, pinned)
+        }
+        Action::BeginRename(id) => {
+            if let Some(tab) = slot.tab(id).filter(|_| browser.preferences.read(cx).sidebar_writable()) {
+                let caption = caption(tab);
+                drop(tabs);
+                begin_rename(browser, target, id, caption, cx);
+            }
+            return false;
+        }
+        Action::Rename(id, title) => {
+            let Some(tab) = slot.tab(id).filter(|tab| tab.custom_title != title) else {
+                return false;
+            };
+            if !browser.preferences.read(cx).sidebar_writable() {
+                return false;
+            }
+            if tab.pinned {
+                let directory = &tab.point.directory;
+                let result = browser.preferences.update(cx, |state, cx| {
+                    let mut pins = state.prefs.navigation.pane_folder_pins();
+                    pins.set(target.slot, directory.clone(), true)?;
+                    pins.rename(target.slot, directory, title.clone())?;
+                    state.change(|prefs| prefs.navigation.pane_folder_pins = Some(pins.clone()), cx);
+                    (state.prefs.navigation.pane_folder_pins.as_ref() == Some(&pins))
+                        .then_some(())
+                        .ok_or_else(|| tr("暂时无法修改设置").to_owned())
+                });
+                if let Err(error) = result {
+                    drop(tabs);
+                    browser.operation_error(error, cx);
+                    return false;
+                }
+            }
+            slot.rename(id, title)
         }
         Action::Close(id) => {
             let was_active = slot.active == Some(id);
@@ -621,14 +674,14 @@ fn run_owner(browser: &mut Browser, target: Target, action: Action, cx: &mut Con
     let peer = physical
         .checked_sub(1)
         .and_then(|i| tab.panes.model.peers.get(i).cloned());
-    let reorder = matches!(&action, Action::Reorder(..));
+    let stays_in_pane = matches!(&action, Action::Reorder(..) | Action::Rename(..));
     let changed = if let Some(peer) = peer {
         peer.update(cx, |peer, cx| apply(peer, &sharing, target, action, cx))
     } else {
         apply(browser, &sharing, target, action, cx)
     };
     if changed {
-        if reorder {
+        if stays_in_pane {
             browser.accessibility_epoch += 1;
             cx.notify();
         } else {
@@ -649,6 +702,68 @@ fn route(browser: &mut Browser, target: Target, action: Action, cx: &mut Context
     } else {
         run_owner(browser, target, action, cx);
     }
+}
+
+fn focus_after_render(browser: &mut Browser, focus: FocusHandle, cx: &mut Context<Browser>) {
+    browser.restore_list_focus = false;
+    if let Some(handle) = browser.session_window {
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.on_next_frame(move |window, _| window.focus(&focus));
+            });
+        });
+    }
+}
+
+fn begin_rename(browser: &mut Browser, target: Target, id: u64, caption: String, cx: &mut Context<Browser>) {
+    let input = cx.new(|cx| {
+        let mut field = input::Input::new(tr("workspace.pane_tab.title"), browser.theme.clone(), cx);
+        field.role = input::InputRole::InlineName;
+        field.inline_name_size = Some(browser.theme.read(cx).details_font_size);
+        field.buffer.text = caption;
+        field.select_all();
+        field
+    });
+    cx.subscribe(&input, |s, input, _: &input::Submitted, cx| finish_rename(s, input.entity_id(), true, cx)).detach();
+    cx.subscribe(&input, |s, input, _: &input::Cancelled, cx| finish_rename(s, input.entity_id(), false, cx)).detach();
+    cx.observe(&input, |_, _, cx| cx.notify()).detach();
+    let focus = input.read(cx).focus.clone();
+    strip(browser).rename.replace(Some(Rename { target, id, input }));
+    focus_after_render(browser, focus, cx);
+    cx.notify();
+}
+
+fn finish_rename(browser: &mut Browser, input_id: EntityId, save: bool, cx: &mut Context<Browser>) {
+    let Some((target, sharing)) = capture(browser, cx) else { return };
+    let strip = strip(browser);
+    let Some(edit) = strip.rename.borrow().clone()
+        .filter(|edit| edit.target == target && edit.input.entity_id() == input_id)
+    else { return };
+    let title = if save {
+        let original = sharing.borrow().slots[target.slot].tab(edit.id)
+            .map(|tab| crate::known_folder_labels::caption(&tab.point.directory.path));
+        let name = edit.input.read(cx).buffer.text.clone();
+        match pane_tab_title(&name) {
+            Ok(title) => title.filter(|title| Some(title) != original.as_ref()),
+            Err(error) => {
+                edit.input.update(cx, |field, cx| {
+                    field.validation_error = Some((name, error.into()));
+                    cx.notify();
+                });
+                focus_after_render(browser, edit.input.read(cx).focus.clone(), cx);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    strip.rename.take();
+    if save {
+        route(browser, target, Action::Rename(edit.id, title), cx);
+    }
+    let focus = browser.semantic_focus(STRIP_FOCUS, cx);
+    focus_after_render(browser, focus, cx);
+    cx.notify();
 }
 
 fn tab_context(
@@ -675,6 +790,13 @@ fn tab_context(
         Glyph::Copy.into(),
         true,
         move |s, cx| route(s, target, Action::Duplicate(Some(id)), cx),
+    );
+    menu.add(
+        64858,
+        tr("workspace.pane_tab.rename"),
+        Glyph::Rename.into(),
+        browser.preferences.read(cx).sidebar_writable(),
+        move |s, cx| route(s, target, Action::BeginRename(id), cx),
     );
     menu.add(
         64851,
@@ -821,10 +943,15 @@ struct TabTitle {
     width: f32,
 }
 
+fn caption(tab: &SavedPaneFolderTab) -> String {
+    tab.custom_title.clone()
+        .unwrap_or_else(|| crate::known_folder_labels::caption(&tab.point.directory.path))
+}
+
 fn tab_title(tab: &SavedPaneFolderTab, maximum_width: f32, limit: Option<u8>,
     theme: &fm_contracts::ThemeSnapshot, window: &Window) -> TabTitle
 {
-    let caption = crate::known_folder_labels::caption(&tab.point.directory.path);
+    let caption = caption(tab);
     let display = crate::ui_elided_label::limit_tab_title(&caption, limit).into_owned();
     let width = crate::ui_elided_label::tab_title_width(
         &display, theme.details_font_size, ui_style::font(theme), rgb(theme.text).into(), window,
@@ -864,7 +991,11 @@ fn row_tab(
     let node = row_node(target.slot, id);
     let path = &tab.point.directory.path;
     let TabTitle { caption, display, width } = title;
-    let hint = path.to_string_lossy().into_owned();
+    let hint = if tab.custom_title.is_some() {
+        format!("{}\n{}", caption, path.display())
+    } else {
+        path.to_string_lossy().into_owned()
+    };
     let hint_theme = theme.clone();
     let focus = browser.semantic_focus(node, cx);
     let row_focus = focus.clone();
@@ -1034,6 +1165,50 @@ fn duplicate_tab_button(
     }
 }
 
+fn rename_controls(browser: &Browser, edit: &Rename, cx: &mut Context<Browser>) -> AnyElement {
+    let field = edit.input.read(cx);
+    let field_view = if let Some(frame) = &browser.accessibility_frame {
+        semantic::element(edit.input.clone(), NAME_INPUT, 1, Role::TextInput,
+            tr("workspace.pane_tab.title"), Some(semantic::Route::InputEntity(edit.input.clone())),
+            Some(field.focus.clone()), frame)
+            .value(field.buffer.text.clone())
+            .into_any_element()
+    } else { edit.input.clone().into_any_element() };
+    let mut row = div().size_full().min_w_0().flex().items_center().gap(px(4.))
+        .child(div().flex_1().min_w_0().child(field_view));
+    let theme = browser.theme.read(cx);
+    let (radius, text, hover) = (ui_style::CornerRadii::new(theme).control, theme.text, theme.hover);
+    let input_id = edit.input.entity_id();
+    for (node, key, label, glyph, save) in [
+        (64860, "pane-folder-name-save", tr("保存名称"), Glyph::Check, true),
+        (64861, "pane-folder-name-cancel", tr("取消"), Glyph::Close, false),
+    ] {
+        let focus = browser.semantic_focus(node, cx);
+        let key_focus = focus.clone();
+        let button = div().id(key).w(px(24.)).h_full().flex_none().flex().items_center()
+            .justify_center().rounded(px(radius)).hover(|d| d.bg(rgb(hover)))
+            .cursor_pointer().track_focus(&focus).tab_stop(true)
+            .child(ui_style::glyph(glyph, 13., text))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                if !e.is_keyboard() && e.standard_click() { finish_rename(s, input_id, save, cx); }
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                if key_focus.is_focused(w) && !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    finish_rename(s, input_id, save, cx);
+                    cx.stop_propagation();
+                }
+            }));
+        row = if let Some(frame) = &browser.accessibility_frame {
+            row.child(semantic::element(button, node, 1, Role::Button, label,
+                Some(semantic::Route::Button { key, run: Rc::new(move |s, cx| finish_rename(s, input_id, save, cx)) }),
+                Some(focus), frame))
+        } else { row.child(button) };
+    }
+    row.into_any_element()
+}
+
 pub(super) fn controls(
     browser: &Browser,
     fallback: &str,
@@ -1051,6 +1226,12 @@ pub(super) fn controls(
     );
     let theme = browser.theme.read(cx).clone();
     let strip = strip(browser);
+    if let Some(edit) = strip.rename.borrow().as_ref()
+        .filter(|edit| edit.target == target && slot.tab(edit.id).is_some())
+    {
+        strip.bounds.set(Bounds::default());
+        return Some(rename_controls(browser, edit, cx));
+    }
     let prefix = slot.active.is_none() || !current_folder;
     let active = slot.active.filter(|_| current_folder);
     let reveal = active.and_then(|id| slot.tabs.iter().position(|tab| tab.id == id)

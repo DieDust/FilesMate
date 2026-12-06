@@ -4,9 +4,9 @@ use super::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_EVENTS: usize = 16_384;
+const MAX_EVENTS: usize = 65_536;
 const MAX_NESTING: usize = 64;
-const MAX_DISPLAY_BYTES: usize = 384 * 1024;
+const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
 struct List { next: Option<u32> }
 struct Item { used: bool, depth: u8, number: Option<u32>, checked: Option<bool> }
 struct Row { range: Range<usize>, header: bool, cells: Vec<TableCell> }
@@ -78,10 +78,7 @@ fn slug(value: &str) -> String {
 pub(super) fn parse(source: Arc<str>, source_truncated: bool, cancelled: &impl Fn() -> bool) -> io::Result<Document> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
     let mut state = Adapter::new();
-    let mut line_end = source.len();
-    let mut lines = 0;
-    for (index, byte) in source.bytes().enumerate() { if byte == b'\n' { lines += 1; if lines >= MAX_LINES { line_end = index + 1; break; } } }
-    for (event_index, (event, range)) in Parser::new_ext(&source[..line_end], options).into_offset_iter().enumerate() {
+    for (event_index, (event, range)) in Parser::new_ext(&source, options).into_offset_iter().enumerate() {
         if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
         if event_index >= MAX_EVENTS || state.truncated || state.blocks.len() >= MAX_BLOCKS { state.truncated = true; break; }
         match event {
@@ -99,7 +96,15 @@ pub(super) fn parse(source: Arc<str>, source_truncated: bool, cancelled: &impl F
                     Tag::List(start) => { state.flush(); state.lists.push(List { next: start.map(|value| value.min(u32::MAX as u64) as u32) }); }
                     Tag::Item => { state.flush(); state.items.push(Item { used: false, depth: state.lists.len().saturating_sub(1).min(8) as u8,
                         number: state.lists.last().and_then(|list| list.next), checked: None }); }
-                    Tag::Table(alignments) => { state.flush(); state.columns = alignments.iter().take(32).map(|alignment| match alignment { Alignment::Center => TableAlignment::Center, Alignment::Right => TableAlignment::Right, _ => TableAlignment::Left }).collect(); }
+                    Tag::Table(alignments) => {
+                        if alignments.len() > 32 { state.truncated = true; break; }
+                        state.flush();
+                        state.columns = alignments.iter().map(|alignment| match alignment {
+                            Alignment::Center => TableAlignment::Center,
+                            Alignment::Right => TableAlignment::Right,
+                            _ => TableAlignment::Left,
+                        }).collect();
+                    }
                     Tag::TableHead | Tag::TableRow => { state.finish_row(); state.row = Some(Row { range, header: matches!(tag, Tag::TableHead), cells: Vec::new() }); }
                     Tag::TableCell => { state.cell = Some(TableCell { range, spans: Vec::new() }); }
                     Tag::Strong => state.styles[0] += 1,
@@ -159,6 +164,6 @@ pub(super) fn parse(source: Arc<str>, source_truncated: bool, cancelled: &impl F
             used.insert(candidate.clone()); block.anchor = Some(candidate); *count += 1;
         }
     }
-    let render_truncated = state.truncated || line_end < source.len();
+    let render_truncated = state.truncated;
     Ok(Document { source, blocks: state.blocks, images: Vec::new(), source_truncated, render_truncated })
 }

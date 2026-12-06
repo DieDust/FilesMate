@@ -43,8 +43,8 @@ impl Browser {
         if category != Category::Tags.index() && self.tag_settings_active() {
             self.close_tag_page(cx);
         }
-        if category!=self.settings_category(cx) {self.index_management.cancel_cold_reconciliation();
-            #[cfg(all(windows,feature="lertaro-runtime"))] crate::lertaro_retired_preview::close();
+        if category != self.settings_category(cx) {
+            self.index_management.cancel_cold_reconciliation();
         }
         if matches!(Category::from_index(category), Category::General | Category::Diagnostics) {
             self.refresh_system_toggles(cx);

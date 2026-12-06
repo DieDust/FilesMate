@@ -80,6 +80,8 @@ update-signing.key
 
 ## Rust and release build output
 /target/
+/installer/setup/target/
+/installer/tools/target/
 /out/
 __pycache__/
 *.pyc

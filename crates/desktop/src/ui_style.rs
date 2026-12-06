@@ -1,6 +1,12 @@
 //! Metrics and common content rendering derived from the shared theme.
 use crate::ui_catalog::{Glyph, Presentation};
 mod typography;
+pub(crate) mod button;
+pub(crate) mod color_math;
+pub(crate) mod elevation;
+pub(crate) mod keycap;
+pub(crate) mod motion;
+pub(crate) mod toggle;
 mod popup_animation;
 pub use popup_animation::PopupAnimation;
 pub(crate) use popup_animation::SubmenuOpenings;
@@ -183,9 +189,11 @@ impl Render for Hint {
         let t = &self.theme;
         div()
             .max_w(px(360.))
-            .p(px(t.gap))
-            .rounded(px(Metrics::new(t).card_radius))
-            .bg(crate::ui_style::surface(&t, t.panel))
+            .px(px(t.gap.max(6.)))
+            .py(px((t.gap * 0.65).max(4.)))
+            .rounded(px(CornerRadii::new(t).control))
+            .bg(floating_material(t))
+            .shadow(elevation::shadows(t, elevation::Elevation::Popover))
             .border_1()
             .border_color(rgb(t.border))
             .font(font(t))
@@ -256,22 +264,15 @@ pub fn ink(t: &ThemeSnapshot, role: SurfaceRole) -> u32 {
         (ControlHover, _) => blend(t.text, t.panel, control_state::CONTROL_HOVER_ALPHA),
     }
 }
-pub(crate) fn blend(ink: u32, base: u32, alpha: f32) -> u32 {
-    let mut value=0;
-    for shift in [0,8,16] {
-        let a=((ink>>shift)&255) as f32;
-        let b=((base>>shift)&255) as f32;
-        value |= ((a*alpha+b*(1.-alpha)).round() as u32)<<shift;
-    }
-    value
-}
-// Approved main-window type families; retain the established dark palette.
+pub(crate) use fm_contracts::skin::blend;
+
 pub fn type_badge_colors(t:&ThemeSnapshot,name:&str,directory:bool)->(u32,u32) {
     type_badge_palette(t, name, directory, false)
 }
-pub(crate) fn type_badge_palette(t:&ThemeSnapshot,name:&str,directory:bool,explorer_list:bool)->(u32,u32) {
-    let ext=std::path::Path::new(name).extension().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase();
-    let tone=if directory {3} else {match ext.as_str() {
+pub(crate) fn type_badge_palette(t:&ThemeSnapshot,name:&str,directory:bool,selected:bool)->(u32,u32) {
+    let extension = std::path::Path::new(name).extension().and_then(|extension| extension.to_str())
+        .unwrap_or("").to_ascii_lowercase();
+    let tone = if directory { 3 } else { match extension.as_str() {
         "doc"|"docx"|"odt"|"rtf"=>1,
         "xls"|"xlsx"|"ods"|"csv"|"exe"|"com"=>2,
         "zip"|"7z"|"rar"|"tar"|"gz"|"js"|"ts"|"cs"|"cpp"|"py"|"html"|"css"|"json"|"xml"=>3,
@@ -279,9 +280,16 @@ pub(crate) fn type_badge_palette(t:&ThemeSnapshot,name:&str,directory:bool,explo
         "pdf"|"ppt"|"pptx"|"mp3"|"wav"|"flac"|"m4a"|"ogg"=>5,
         _=>0,
     }};
-    let colors=if t.skin==Skin::Light {[(0xeff0ee,0x89939d),(0xcde5fd,0x006fff),(0xe2f3eb,0x008566),(0xfdefe2,0xa85d17),(0xe9e5fd,0x7800ff),(0xfde6e7,0xff151b)]}else{[(0x383838,0xcfcfcf),(0x303f4b,0xafcbe2),(0x30453b,0xadd4bd),(0x463f30,0xe4ca93),(0x3e374a,0xd0bfe5),(0x48373a,0xe0b6bc)]};
-    let (fill, ink) = colors[tone];
-    if explorer_list && tone == 0 && t.skin == Skin::Light { (fill, t.muted) } else { (fill, ink) }
+    let surface = if selected { ink(t, SurfaceRole::FileSelected) } else { t.panel };
+    let light = color_math::light_surface(t.panel);
+    let tones = if light {
+        [t.muted, 0x256cbb, 0x007665, 0x996013, 0x6b3fb4, 0xc4313b]
+    } else {
+        [t.muted, 0x92c6ef, 0x7fcbb0, 0xe4c082, 0xc4acf0, 0xe7a0aa]
+    };
+    let seed = tones[tone];
+    let fill = blend(seed, surface, if light { 0.13 } else { 0.18 });
+    (fill, color_math::readable(seed, fill, 4.5))
 }
 pub fn role_surface(t: &ThemeSnapshot, role: SurfaceRole) -> Hsla { surface(t, ink(t,role)) }
 
@@ -355,7 +363,7 @@ pub fn appear<E: IntoElement + Styled + 'static>(
     }
     body.with_animation(
         id,
-        Animation::new(motion_duration(t, MotionRole::Popup)),
+        Animation::new(motion_duration(t, MotionRole::Popup)).with_easing(motion::ease_out),
         |element, progress| element.opacity(progress),
     )
     .into_any_element()
@@ -375,7 +383,7 @@ pub fn choice_tint(t: &ThemeSnapshot, selected: bool) -> Hsla {
 }
 /// Group children add only the residual needed to reach the same final tint as a single card.
 fn choice_hover_tint(t: &ThemeSnapshot, selected: bool, grouped: bool) -> Hsla {
-    if t.custom_colors { return surface(t, if selected { blend(t.hover, t.selected, 0.5) } else { t.hover }); }
+    if t.custom_colors { return surface(t, if selected { control_state::selected_hover_rgb(t.text, t.selected) } else { t.hover }); }
     if !selected { return choice_tint(t, false); }
     let mut tint = choice_tint(t, true);
     let target = control_state::hovered_selected_alpha(tint.a);
@@ -441,8 +449,7 @@ pub fn paint_sidebar_row_focus(bounds:Bounds<Pixels>,t:&ThemeSnapshot,w:&mut Win
         )));
 }
 pub fn choice_shadow(t: &ThemeSnapshot) -> BoxShadow {
-    BoxShadow { color: hsla(0.,0.,0.,if t.skin == Skin::Light { 0.06 } else { 0.16 }),
-        offset: point(px(0.),px(1.)), blur_radius:px(4.),spread_radius:px(0.) }
+    elevation::control(t)
 }
 #[derive(Clone, Copy)]
 pub enum MotionRole { Popup, Selection, Segment }

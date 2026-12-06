@@ -23,6 +23,7 @@ mod recovery_store;
 mod stamp_receipt;
 mod streams;
 mod copy_stage;
+mod copy_name;
 mod identity_move;
 mod pinned_file;
 mod tree_manifest;
@@ -682,17 +683,23 @@ impl Coordinator {
         cancel: &Cancel,
         conflict: &mut impl FnMut(FileConflict) -> ConflictChoice,
         tx: &mut Transaction,
-    ) -> io::Result<Option<PathBuf>> {
+    ) -> io::Result<Option<copy_name::Destination>> {
         if let Some(name) = name.to_str() {
             validate_name(name)?;
         }
         let parent = &request.captured.target.path;
         let path = parent.join(name);
-        if !path.try_exists()? {
-            return Ok(Some(path));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(copy_name::Destination::fixed(path))),
+            Err(e) => return Err(e),
         }
         let existing = platform::locate(&path)?;
+        let directory = initial.first().is_some_and(|entry| entry.directory);
         if existing.id == source.id {
+            if matches!(request.command, FileCommand::Transfer(OperationKind::Copy)) {
+                return copy_name::numbered(parent, name, directory, 1, cancel).map(Some);
+            }
             let case_only = matches!(request.command, FileCommand::Rename { .. })
                 && source.path.file_name().is_some_and(|old| {
                     old != name
@@ -702,7 +709,7 @@ impl Coordinator {
                             .is_some_and(|(old, name)| old.eq_ignore_ascii_case(name))
                 });
             return if case_only {
-                Ok(Some(path))
+                Ok(Some(copy_name::Destination::fixed(path)))
             } else {
                 Err(error("source and destination refer to the same object"))
             };
@@ -743,23 +750,7 @@ impl Coordinator {
                 ))
             }
             ConflictChoice::KeepBoth => {
-                let name=name.to_str().ok_or_else(||error("keep-both name requires valid Unicode; plain transfer preserves raw UTF-16"))?;
-                let stem = Path::new(name)
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                let ext = Path::new(name)
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-                for n in 1..10_000 {
-                    check(cancel)?;
-                    let p = parent.join(format!("{stem} ({n}){ext}"));
-                    if !p.try_exists()? {
-                        return Ok(Some(p));
-                    }
-                }
-                Err(error("keep-both name budget exhausted"))
+                copy_name::numbered(parent, name, directory, 1, cancel).map(Some)
             }
             ConflictChoice::Replace => {
                 let stamp = existing_stamp;
@@ -775,7 +766,7 @@ impl Coordinator {
                 tx.retained += bytes;
                 tx.inverse.push(Inverse::Restore(retired.saved));
                 if let Some(message)=retired.failure { return Err(error(message)); }
-                Ok(Some(path))
+                Ok(Some(copy_name::Destination::fixed(path)))
             }
         }
     }
@@ -957,7 +948,7 @@ impl Coordinator {
                 self.budget(bytes + tx.retained)?;
                 let metadata = metadata_bytes(&initial)?;
                 self.metadata_budget(tx, metadata.saturating_mul(3))?;
-                let Some(destination) = self.destination(
+                let Some(copy_name::Destination { path: mut destination, mut suffix }) = self.destination(
                     request,
                     item,
                     source,
@@ -1036,9 +1027,26 @@ impl Coordinator {
                     if !same_tree(&initial, &verified, false) {
                         return Err(error("copy verification failed; source retained"));
                     }
-                    self.log(serde_json::json!({"event":"before_publish","source":source,"stage":staged,"destination":destination}))?;
-                    platform::publish_no_replace(&stage, &destination)?;
-                    Ok(verified)
+                    loop {
+                        self.log(serde_json::json!({"event":"before_publish","source":source,"stage":staged,"destination":destination}))?;
+                        match copy_stage::publish_staged_copy(&stage, &destination, cancel, || {
+                            platform::verify(&intent.target)?;
+                            if !same_tree(&verified, &reader.read(&staged, cancel, None, false)?, true) {
+                                return Err(error("staged copy changed before publication; source retained"));
+                            }
+                            Ok(())
+                        }) {
+                            Ok(()) => return Ok(verified),
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && suffix.is_some() => {
+                                platform::verify(&intent.target)?;
+                                let next = copy_name::numbered(&intent.target.path, &name,
+                                    initial[0].directory, suffix.unwrap() + 1, cancel)?;
+                                destination = next.path;
+                                suffix = next.suffix;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 })();
                 let verified = match commit {
                     Ok(stamp) => stamp,

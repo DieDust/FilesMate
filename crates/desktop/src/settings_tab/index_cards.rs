@@ -25,7 +25,6 @@ impl Browser {
         if crate::native_search_runtime::enabled() {
             return self.render_native_index_locations(width, frame, _window, cx);
         }
-        #[cfg(all(windows,feature="lertaro-runtime"))] if crate::lertaro_startup::enabled(){return self.render_lertaro_source_settings(cx);}
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
         let roots = self
@@ -156,7 +155,6 @@ impl Browser {
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        #[cfg(all(windows,feature="lertaro-runtime"))] if crate::lertaro_startup::enabled(){return div().into_any_element();}
 
         let d = self.settings_design(cx);
         let inner = (width - d.card_padding * 2. - 2.).max(0.);

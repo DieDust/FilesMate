@@ -37,8 +37,8 @@ fn write(state: &mut State, phase: &str) {
     let phase=if phase=="running"&&app_lifecycle::exiting() {"exiting"} else if phase=="running"&&(app_lifecycle::launcher_only() || !state.windows.is_empty()&&state.windows.values().all(|v|v["visible"]==false)) {"background"} else {phase};
     state.last = Instant::now();
     let mut value = serde_json::json!({"schema":1,"pid":std::process::id(),"executable":std::env::current_exe().ok(),"version":env!("CARGO_PKG_VERSION"),"application_id":"FilesMate.Rust.Preview","data_directory":state.data,"phase":phase,"launcher_only":app_lifecycle::launcher_only(),"tray":app_lifecycle::native_snapshot(),"quick_hotkey":quick_hotkey::snapshot(),"system_icons":ui_icons::system::snapshot(),"exit_requested":app_lifecycle::exiting(),"safe_to_request_close":safe,"windows":state.windows.values().collect::<Vec<_>>()});
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    { value["role"] = serde_json::json!(crate::search_process::role_label()); }
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    { value["role"] = serde_json::json!("combined"); }
     if state.last_publication.as_ref().is_some_and(|(when, previous)| {
         state.last.duration_since(*when) < HEARTBEAT_INTERVAL && previous == &value
     }) {

@@ -1,11 +1,7 @@
 use super::*;
-#[cfg(all(windows,feature="lertaro-runtime"))]
-#[path="lertaro_settings.rs"] mod lertaro_settings;
 #[path = "index_management_policy.rs"]
 mod policy;
 use policy::ReadPhase;
-#[cfg(all(windows, any(feature="lertaro-runtime", feature="native-search-default")))]
-#[path="index_observer_epoch.rs"] mod observer_epoch;
 #[path = "settings_tab/index_cards.rs"]
 mod settings_cards;
 #[path = "settings_tab/exclusions.rs"]
@@ -19,8 +15,6 @@ pub(super) struct State {
     flow: fm_application::index_management_flow::Controller,
     status: Option<IndexStatus>,
 
-    #[cfg(all(windows, any(feature="lertaro-runtime", feature="native-search-default")))]
-    seen_index_revision: u64,
     was_visible: bool,
     drives: Vec<PathBuf>,
     drive_draft: HashSet<PathBuf>,
@@ -48,8 +42,6 @@ impl State {
             rx,
             flow: Default::default(),
             status: None,
-            #[cfg(all(windows, any(feature="lertaro-runtime", feature="native-search-default")))]
-            seen_index_revision: 0,
             was_visible: false,
             drives: fm_platform_windows::shell_commands::features::home::local_fixed_drives().unwrap_or_default(),
             drive_draft: HashSet::new(),
@@ -208,23 +200,8 @@ impl Browser {
     pub(super) fn poll_index_management(&mut self, cx: &mut Context<Self>) {
         #[cfg(all(windows, feature = "native-search-default"))]
         if crate::native_search_runtime::enabled() {
-            let visible = self.active_settings_presentation().is_some_and(|page| {
-                let setup = page.read(cx).quick_setup;
-                use crate::settings_tab::quick_setup::Step;
-                matches!(setup, Some(Step::Index | Step::System | Step::Menu))
-                    || setup.is_none() && self.settings_category(cx) == 2
-            });
-            let revised = crate::search_process_index::changed();
-            if observer_epoch::INDEX.observe(revised, visible, &mut self.index_management.seen_index_revision) {
-                cx.notify();
-            }
             return;
         }
-        #[cfg(all(windows,feature="lertaro-runtime"))] if crate::lertaro_startup::enabled(){
-            let unavailable=!fm_application::lertaro_query::source_ready();if self.index_management.opening!=unavailable{self.index_management.opening=unavailable;cx.notify();}crate::lertaro_retired_preview::retain_page(if self.tabs[self.active].kind==TabKind::Settings&&self.settings_category(cx)==2{Some(self.tabs[self.active].session.id)}else{None});let revised=crate::lertaro_retired_preview::changed()|crate::lertaro_live_ui::take_changed()|crate::lertaro_live_setup::changed();
-            let visible=(self.tabs[self.active].kind==TabKind::Settings && self.settings_category(cx)==2)
-                || (self.is_primary && crate::updates::receipt_open(cx));
-            if observer_epoch::INDEX.observe(revised,visible,&mut self.index_management.seen_index_revision){cx.notify();}return;}
         let pid = self.directories.client.index_pid();
         if pid != self.index_management.pid {
             self.index_management.pid = pid;
@@ -610,8 +587,6 @@ impl State {
             rx,
             flow: Default::default(),
             status: None,
-            #[cfg(all(windows,feature="lertaro-runtime"))]
-            seen_index_revision: 0,
             was_visible: false,
             drives: Vec::new(),
             drive_draft: HashSet::new(),

@@ -746,11 +746,11 @@ impl MenuView {
                 + query_height,
         )
     }
-    fn decorate(&self, row: Stateful<Div>, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    fn decorate(&self, row: Stateful<Div>, item: &Item, show_tooltips: bool, cx: &mut Context<Self>) -> AnyElement {
         // Accessibility focus must remain in the menu keyboard event tree.
         let focus = self.item_focus.borrow_mut().entry(item.id)
             .or_insert_with(|| cx.focus_handle()).clone();
-        let row = tooltips::disabled_hint(row.track_focus(&focus), item, &self.theme);
+        let row = tooltips::disabled_hint(row.track_focus(&focus), item, show_tooltips, &self.theme);
         match &self.decorator {
             Some(decorate) => decorate(
                 row,
@@ -797,6 +797,8 @@ impl MenuView {
         let items = self.model.at(&path);
         let has_icons = self.row_icon.is_some() || items.iter().any(|item| self.icons.contains_key(&item.id));
         let panel_index = path.len();
+        // A parent panel stays in view while its submenu owns the pointer path.
+        let show_tooltips = panel_index == self.navigation.branch.len();
         let owners:Vec<_>=path.iter().enumerate().filter_map(|(depth,index)|self.model.at(&path[..depth]).get(*index).map(|item|item.id)).collect();
         let radio_groups:Vec<_>=selection::groups(items).into_iter().map(|group|{
             let motion=ui_style::ChoiceGroup::new(SharedString::from(format!("menu-selection-{owners:?}-{}",group.key)),group.selected,t);
@@ -819,7 +821,7 @@ impl MenuView {
             content=content.child(div().flex_shrink_0().h(px(m.menu_height+m.gap)).px(px(super::metrics::popup_row_padding(t)))
                 .flex().items_center().gap(px(m.gap)).child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
                 .children(subtitle.map(|text|div().min_w_0().truncate().text_size(px(super::MenuRoles::SECONDARY)).text_color(rgb(t.muted)).child(text)))
-                .children(self.header_tool(owner,cx)));
+                .children(self.header_tool(owner,show_tooltips,cx)));
         }
         if let Some(state)=self.secondary.get(&owner){
             content=content.child(div().flex_shrink_0().mb(px(m.gap)).child(state.input.clone()));
@@ -856,7 +858,7 @@ impl MenuView {
                         .text_color(rgb(t.muted))
                         .child(item.label.clone());
                     let mut heading = item.clone(); heading.id = 79000 + (panel_index * 1024 + index) as u64;
-                    return self.decorate(row, &heading, cx);
+                    return self.decorate(row, &heading, show_tooltips, cx);
                 }
                 let selected = item.selected
                     || (((self.heading.is_none() && !self.pointer_tracking) || self.navigation_active) && self.navigation.quick_cursor.is_none()
@@ -1044,7 +1046,7 @@ impl MenuView {
                     Some(behavior) => behavior(row, item.id),
                     None => row,
                 };
-                let row=self.decorate(row, item, cx);
+                let row=self.decorate(row, item, show_tooltips, cx);
                 if let Some((_,group))=radio_groups.iter().find(|(members,_)|item.enabled&&members.contains(&item.id)) {
                     group.item(item.id,row)
                 } else {row}
@@ -1070,7 +1072,7 @@ impl MenuView {
                                 let id = item.id;
                                 let enabled = item.enabled;
                                 let control = tooltips::quick_action(
-                                    &item, icon.into(), self.navigation.quick_cursor == Some(index), t,
+                                    &item, icon.into(), self.navigation.quick_cursor == Some(index), show_tooltips, t,
                                 )
                                 .h(px(m.control_height))
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -1079,7 +1081,7 @@ impl MenuView {
                                     }
                                     cx.stop_propagation();
                                 }));
-                                self.decorate(control, &item, cx)
+                                self.decorate(control, &item, show_tooltips, cx)
                             }),
                     ),
             );
@@ -1157,7 +1159,7 @@ impl MenuView {
             .border_1()
             .border_color(rgb(t.border))
             .bg(ui_style::floating_material(t))
-            .shadow_md()
+            .shadow(ui_style::elevation::shadows(t, ui_style::elevation::Elevation::Popover))
             .child(content)
             .child(overflow_rail)
             .into_any_element()

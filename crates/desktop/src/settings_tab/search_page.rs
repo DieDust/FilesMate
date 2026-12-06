@@ -234,8 +234,6 @@ impl Browser {
         }
         let locations = self.render_settings_index_locations(inner, frame, window, cx);
         let disk_index = false;
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
-        let disk_index = disk_index || crate::lertaro_startup::enabled();
         #[cfg(all(windows, feature = "native-search-default"))]
         let disk_index = disk_index || crate::native_search_runtime::enabled();
         let management = (!disk_index).then(|| self.render_settings_index_status(width, frame, cx));

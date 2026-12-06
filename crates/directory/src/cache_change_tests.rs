@@ -3,6 +3,23 @@ use std::collections::{BTreeSet,HashMap};
 #[cfg(windows)] use std::os::windows::process::CommandExt;
 type Gate=Arc<(std::sync::Mutex<bool>,std::sync::Condvar)>;
 static WATCH_GATES:std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf,(mpsc::SyncSender<()>,Gate)>>> = std::sync::OnceLock::new();
+static SILENT_ROOTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct SilentWatch(PathBuf);
+impl SilentWatch {
+    fn new(root: PathBuf) -> Self {
+        SILENT_ROOTS.lock().unwrap().push(root.clone());
+        Self(root)
+    }
+}
+impl Drop for SilentWatch {
+    fn drop(&mut self) {
+        SILENT_ROOTS.lock().unwrap().retain(|root| root != &self.0);
+    }
+}
+pub(super) fn suppress(paths: &[PathBuf]) -> bool {
+    SILENT_ROOTS.lock().unwrap().iter().any(|root| paths.iter().any(|path| path.starts_with(root)))
+}
 struct Release(Gate);
 impl Drop for Release{fn drop(&mut self){*self.0.0.lock().unwrap()=true;self.0.1.notify_all();}}
 fn block_watch(root:PathBuf)->(mpsc::Receiver<()>,Release){
@@ -45,6 +62,61 @@ impl Fixture{
     }
 }
 impl Drop for Fixture{fn drop(&mut self){let _=self.client.send(Command::Close(1));}}
+
+#[test]
+fn completed_rename_updates_the_same_row_with_no_watch_notification_or_scan() {
+    let f = Fixture::new();
+    let parent = f.base.join("root/nested");
+    let _silent = SilentWatch::new(f.base.join("root"));
+    f.expand(Expansion::All);
+    let initial = view(&f.rx, |v| v.rows == 3 && v.state == LoadState::Complete);
+    let old = initial.cached_rows.iter().find(|(_, row)| row.entry.name == "old.txt").unwrap().1.clone();
+    let new_path = parent.join("改名后.md");
+    let (started, gate) = crate::io_pool::block_test_scan(parent.clone());
+    let _release = Release(gate);
+    std::fs::rename(&old.entry.file.path, &new_path).unwrap();
+    let new = fm_platform_windows::locate(&new_path).unwrap();
+    f.client.send(Command::FileOperationChanged {
+        paths: vec![parent, old.entry.file.path.clone(), new_path.clone()],
+        rename: Some((old.entry.file.clone(), new)),
+    }).unwrap();
+    let updated = view(&f.rx, |v| v.cached_rows.iter().any(|(_, row)| row.entry.file.path == new_path));
+    assert_eq!(updated.rows, initial.rows);
+    assert!(!updated.cached_rows.iter().any(|(_, row)| row.entry.file == old.entry.file));
+    assert!(updated.cached_rows.iter().any(|(_, row)| row.id == old.id && row.entry.name == "改名后.md"));
+    assert!(started.try_recv().is_err(), "rename should publish before a directory scan");
+}
+
+#[test]
+fn completed_creates_copies_moves_and_removals_refresh_without_watcher_events() {
+    let f = Fixture::new();
+    let root = f.base.join("root");
+    let child = root.join("nested");
+    let _silent = SilentWatch::new(root.clone());
+    let created = child.join("new.txt");
+    let copied = root.join("copy.txt");
+    let moved = child.join("move.txt");
+    let submit = |paths| f.client.send(Command::FileOperationChanged { paths, rename: None }).unwrap();
+    let names = |present: &str, absent: &str| {
+        view(&f.rx, |v| {
+            let found = |name| v.cached_rows.iter().any(|(_, row)| row.entry.name == name);
+            v.state == LoadState::Complete && found(present) && !found(absent)
+        })
+    };
+
+    std::fs::write(&created, b"fixture").unwrap();
+    submit(vec![child.clone(), created.clone()]);
+    names("new.txt", "copy.txt");
+    std::fs::copy(&created, &copied).unwrap();
+    submit(vec![root.clone(), created.clone(), copied.clone()]);
+    names("copy.txt", "move.txt");
+    std::fs::rename(&copied, &moved).unwrap();
+    submit(vec![child.clone(), copied, moved.clone()]);
+    names("move.txt", "copy.txt");
+    std::fs::remove_file(&moved).unwrap();
+    submit(vec![child, moved]);
+    names("new.txt", "move.txt");
+}
 
 #[test]
 fn folded_unwatched_mutations_require_real_scan_before_complete(){

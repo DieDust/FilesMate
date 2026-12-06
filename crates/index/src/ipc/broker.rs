@@ -617,6 +617,7 @@ DirectoryCommand::FolderSizeCandidates {reply,..} => {
                     one,
                 }
             }
+            DirectoryCommand::FileOperationChanged { .. } => return Err("File operation receipts belong to the local directory actor".into()),
             DirectoryCommand::RestoreSelectionMemory { .. } => return Err("Navigation selection belongs to a live directory, not search IPC".into()),
             DirectoryCommand::SelectVisibleRow { .. } | DirectoryCommand::FocusFile { .. } =>
                 return Err("Bound selection intent belongs to a directory panel".into()),

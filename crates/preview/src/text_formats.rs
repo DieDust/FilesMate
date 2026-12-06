@@ -1,6 +1,22 @@
 //! Bounded, inert text presentations. No paths, shell verbs, formulas or links run here.
 use crate::model::markdown::{self, Block, BlockKind, Document, Span, SpanKind, InlineStyle, TableAlignment, TableCell};
-use std::io;
+use fm_contracts::Cancel;
+use std::io::{self, Read};
+
+pub(crate) fn read_source(reader: impl Read, cancel: &Cancel) -> io::Result<(Vec<u8>, bool)> {
+    let mut reader = reader.take(crate::TEXT_BYTES + 1);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        if cancel.is_cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let len = reader.read(&mut buffer)?;
+        if len == 0 { break; }
+        bytes.extend_from_slice(&buffer[..len]);
+    }
+    let limited = bytes.len() as u64 > crate::TEXT_BYTES;
+    bytes.truncate(crate::TEXT_BYTES as usize);
+    Ok((bytes, limited))
+}
 
 pub(crate) fn readable(bytes: &[u8], limited: bool) -> Option<String> {
     let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
@@ -33,13 +49,14 @@ pub(crate) fn document(text: &str, extension: &str, limited: bool, cancelled: im
         "json" | "jsonc" => {
             // Parsing is bounded by TEXT_BYTES and serde's recursion limit. Source
             // remains exact; only a complete valid JSON gets a pretty presentation.
-            let formatted = if extension == "json" && !limited {
+            let formatted = if extension == "json" && !limited && text.len() <= markdown::MAX_RICH_SOURCE_BYTES {
                 serde_json::from_str::<serde_json::Value>(text).ok().and_then(|_| pretty_json(text))
             } else { None };
             markdown::code_document(text, formatted.as_deref().unwrap_or(text), "json", limited, cancelled).map(Some)
         }
         "csv" | "tsv" => {
             match separated(text, if extension == "tsv" { '\t' } else { ',' }, &cancelled)? {
+                Some((_, true)) => Ok(Some(markdown::source_document(text.into(), limited))),
                 Some((rows, truncated)) => {
                     let mut blocks = Vec::with_capacity(rows.len());
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1);
@@ -133,7 +150,7 @@ fn pretty_json(text: &str) -> Option<String> {
             }
             previous = Some(ch);
         }
-        if output.len() > markdown::MAX_SOURCE_BYTES { return None; }
+        if output.len() > markdown::MAX_RICH_SOURCE_BYTES { return None; }
     }
     Some(output)
 }

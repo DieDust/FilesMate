@@ -17,7 +17,11 @@ Run **Package Windows releases** with an existing release tag from the Actions t
 
 Installers can be fetched through a mirror after FilesMate verifies the installer size and SHA-256 from GitHub or the signed update record. To let a mirror provide the version check as well, publish `FilesMate-Update-x64.json` on the prerelease named `update-channel`, after attaching the versioned installer. The **Attach** job refreshes this record when the `FILESMATE_UPDATE_SIGNING_SEED` Actions secret contains the Base64-encoded Ed25519 seed matching the public key in `crates/desktop/src/updates/publisher-ed25519.pub`.
 
-The Windows release account can also sign locally with `python installer/build/Sign-Update.py sign <tag> <installer.exe> FilesMate-Update-x64.json --notes <release-notes.md>`. The local signing key uses Windows DPAPI in the release account. The public key is part of the application image. Keep the publisher key available for future releases.
+The Windows release account can also sign locally. The local signing key uses Windows DPAPI in the release account. The public key is part of the application image. Keep the publisher key available for future releases.
+
+```powershell
+cargo run --locked --manifest-path installer/tools/Cargo.toml -- sign-update <tag> <installer.exe> FilesMate-Update-x64.json --notes <release-notes.md>
+```
 
 To try the desktop build in a disposable profile, place a text file named `.filesmate-portable` containing `FilesMate portable v1` beside the executable. Launch from that writable folder. Settings and other profile files are written to the adjacent `FilesMateData` directory.
 
@@ -30,13 +34,20 @@ cargo build --locked --release --target x86_64-pc-windows-msvc -p fm-index --bin
 cargo build --locked --release --target x86_64-pc-windows-msvc -p fm-platform-windows --bin fm-shell-menu-host
 ```
 
-The NSIS script is under `installer/`. Its packaging script takes a staged application and a verified package manifest. Pass your own stage directory and an NSIS 3 compiler.
+The NSIS recipes are under `installer/`. The Rust release tool stages the application, exercises the desktop and portable profiles, and builds the Rust setup worker with the verified package manifest embedded. NSIS 3 provides the installer and uninstaller windows. The worker verifies ownership and applies the installation, update, rollback, and uninstall transactions. Setup and uninstall preserve the user's profile and files outside the verified ownership record.
 
 ```powershell
-python installer/build/Build-Nsis.py --package <staged-directory> --makensis <path-to-makensis.exe> --output <installer.exe>
+rustup target add i686-pc-windows-msvc
+cargo run --locked --manifest-path installer/tools/Cargo.toml -- release --source . --cargo-output <cargo-release-directory> --vc-runtime <vcruntime140.dll> --makensis <makensis.exe> --stage <new-stage-directory> --out <new-output-directory> --version <version> --update-channel
 ```
 
-The stage contains `application/` and `setup/PackageManifest.json`. Set `search_engine` to `filesmate-native-filename-v1` in the manifest. Run startup, live search and normal-exit checks with the staged desktop build and a disposable profile. Record that evidence, including `native_index_smoke_passed`, in `setup/HostReceipt.json`. The packaging script validates the manifest, payload and receipt before writing the installer. The distribution includes the native Media Foundation waveform and Office preview workers. A full build from source also requires the corresponding worker projects and build steps.
+For a local installer alone, pass `--installer-only` and omit `--update-channel`. For interactive smoke testing on a Windows desktop with CUA Driver running, pass `--cua-driver <cua-driver.exe>`. To package an existing verified stage, use the same tool's `nsis` command.
+
+```powershell
+cargo run --locked --manifest-path installer/tools/Cargo.toml -- nsis --package <staged-directory> --makensis <makensis.exe> --output <installer.exe>
+```
+
+The stage contains `application/` and `setup/PackageManifest.json`. Set `search_engine` to `filesmate-native-filename-v1` in the manifest. Run startup, live search and normal-exit checks with the staged desktop build and a disposable profile. Record that evidence, including `native_index_smoke_passed`, in `setup/HostReceipt.json`. The release tool validates the manifest, payload and receipt before writing the installer. The distribution includes the pinned Media Foundation waveform worker and the x64 and x86 Rust Office preview workers. [Runtime inputs](../installer/runtime/README.md)
 
 Include the project license and notice, the dependency license inventory, and the Unicode pinyin data notice in `application/licenses/`. Use the license accompanying the NSIS compiler in the installer distribution. Keep the PDFium notices alongside its runtime as described in [Third-party notices](../THIRD-PARTY-NOTICES.md).
 
@@ -46,6 +57,7 @@ For upgrade testing, use the preceding distributed installer to seed a disposabl
 
 ```powershell
 cargo test --locked -p fm-settings localization::
+cargo test --locked --manifest-path installer/setup/Cargo.toml
 cargo test --locked --release -p fm-index --features experimental-native-filename-index --lib native_filename_index::
 cargo test --locked --release -p filesmate-rust --features "native-search-default,experimental-compact-hot-display,c-folder-cover-v4" --test bookmark_mixed_order
 ```

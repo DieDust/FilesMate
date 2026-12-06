@@ -15,6 +15,42 @@ use windows::{
 
 const TRACK_VIEWPORT: usize = 0x464d4f56;
 
+pub(crate) fn preview_has_native_focus(owner: isize) -> bool {
+    let owner = HWND(owner as *mut _);
+    if owner.0.is_null() { return false; }
+    // The original-layout viewport is an owned popup with child windows from
+    // the provider. A click there can deactivate the GPUI window.
+    unsafe {
+        if in_window_family(owner, GetForegroundWindow()) {
+            return true;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let thread = GetWindowThreadProcessId(owner, None);
+        thread != 0 && GetGUIThreadInfo(thread, &mut info).is_ok()
+            && in_window_family(owner, info.hwndCapture)
+    }
+}
+
+fn in_window_family(owner: HWND, target: HWND) -> bool {
+    if target.0.is_null() { return false; }
+    unsafe {
+        if target == owner || IsChild(owner, target).as_bool() {
+            return true;
+        }
+        let mut window = GetAncestor(target, GA_ROOT);
+        for _ in 0..8 {
+            if window.0.is_null() { return false; }
+            if window == owner { return true; }
+            let Ok(parent) = GetWindow(window, GW_OWNER) else { return false; };
+            window = parent;
+        }
+    }
+    false
+}
+
 type Callback = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> LRESULT;
 
 #[link(name = "comctl32")]
@@ -84,6 +120,16 @@ impl Host {
     pub(super) fn hide(&self) {
         self.tracking.wanted.set(false);
         self.tracking.hide();
+    }
+
+    pub(super) fn return_activation(&self) {
+        // Replacing a focused provider tears down its HWND. Pass activation
+        // back to this same preview card before Windows selects another window.
+        if !self.tracking.owner_destroyed.get()
+            && in_window_family(self.tracking.window, unsafe { GetForegroundWindow() })
+        {
+            fm_platform_windows::quick_hotkey::activate_owned_window(self.owner.0 as isize);
+        }
     }
 }
 

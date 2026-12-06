@@ -106,7 +106,7 @@ fn process_entry() {
         if role!="unready"&&role!="forged"&&started.elapsed()>=Duration::from_millis(delay) {
             if let Some(request)=primary.take_request(){
                 assert!(!request.expired());
-                if let Some(path)=&request.open{fs::write(root.join(format!("{name}.target")),path.to_str().unwrap()).unwrap();}
+                if let Target::Path(path)=&request.target{fs::write(root.join(format!("{name}.target")),path.to_str().unwrap()).unwrap();}
                 if role=="hold-ack" {
                     assert!(held_request.is_none());held_request=Some(request);
                     fs::write(root.join(format!("{name}.received")),b"REQUEST_HELD").unwrap();
@@ -387,7 +387,7 @@ fn folder_default_request_reaches_existing_primary() {
 }
 #[test] fn folder_protocol_rejects_wrong_identity_length_and_virtual_paths(){
  let id=[9;32];let path=r"C:\owned samples\folder";let mut message=b"FM-OPN02".to_vec();message.extend_from_slice(&id);message.extend_from_slice(&(path.len() as u32).to_le_bytes());message.extend_from_slice(path.as_bytes());
- assert_eq!(decode_request(&message,&id),Some(Some(PathBuf::from(path))));assert_eq!(decode_request(&message,&[8;32]),None);
+ assert_eq!(decode_request(&message,&id),Some(Target::Path(PathBuf::from(path))));assert_eq!(decode_request(&message,&[8;32]),None);
  for n in 0..message.len(){assert_eq!(decode_request(&message[..n],&id),None);}
  let mut extra=message.clone();extra.push(0);assert_eq!(decode_request(&extra,&id),None);
  for text in ["relative",r"::{virtual}",r"C:\folder\..\other",r"\\.\PhysicalDrive0","C:\\bad\0name"]{assert!(validate_open(Path::new(text)).is_err());}

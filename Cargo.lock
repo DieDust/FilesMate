@@ -1458,6 +1458,7 @@ dependencies = [
  "fm-application",
  "fm-contracts",
  "fm-index",
+ "fm-office-preview",
  "fm-operations",
  "fm-platform-windows",
  "fm-preview",
@@ -1597,6 +1598,16 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fm-office-preview"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

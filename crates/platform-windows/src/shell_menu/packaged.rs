@@ -426,7 +426,7 @@ fn describe(
 #[derive(Default)]
 pub(super) struct Commands {
     links: BTreeMap<u32, Command>,
-    pub(super) submenus: BTreeSet<usize>,
+    pub(super) submenus: BTreeMap<usize, Option<GUID>>,
 }
 
 pub(super) struct Command {
@@ -483,7 +483,8 @@ impl Commands {
             }
             .is_ok()
             {
-                self.submenus.insert(submenu.0 as usize);
+                let canonical = entry.signature.canonical.or_else(|| (route.len() == 1).then_some(clsid));
+                self.submenus.insert(submenu.0 as usize, canonical);
                 for child in &entry.children {
                     self.insert(submenu, clsid, child, route, allocated);
                 }
@@ -497,16 +498,22 @@ impl Commands {
     pub(super) fn get(&self, id: u32) -> Option<&Command> {
         self.links.get(&id)
     }
+
+    pub(super) fn submenu_verb(&self, submenu: HMENU) -> Option<String> {
+        self.submenus.get(&(submenu.0 as usize)).copied().flatten().map(canonical_verb)
+    }
+}
+
+fn canonical_verb(id: GUID) -> String {
+    format!("packaged:{:032x}", id.to_u128())
 }
 
 impl Command {
-    pub(super) fn verb(&self) -> String {
-        let id = self
-            .route
-            .last()
+    pub(super) fn verb(&self) -> Option<String> {
+        self.route.last()
             .and_then(|step| step.canonical)
-            .unwrap_or(self.clsid);
-        format!("packaged:{:032x}", id.to_u128())
+            .or_else(|| (self.route.len() == 1).then_some(self.clsid))
+            .map(canonical_verb)
     }
 
     pub(super) fn invoke(&self, paths: &[PathBuf]) -> Result<(), String> {

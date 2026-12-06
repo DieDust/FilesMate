@@ -37,9 +37,9 @@ impl AlphabetDisplay {
 
     pub fn label(self) -> &'static str {
         crate::localization::tr(match self {
-            Self::Automatic => "自动隐藏",
+            Self::Automatic => "alphabet.display.hover",
             Self::Manual => "手动开启",
-            Self::Always => "始终显示",
+            Self::Always => "alphabet.display.expanded",
         })
     }
 }
@@ -97,7 +97,7 @@ pub struct ColumnWidth {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewPreferences {
-    /// Shared directory/search visibility; absent legacy values retain all entries.
+    /// Shared directory and search visibility. Hidden entries are opt-in.
     pub show_hidden: bool,
     pub mode: ViewMode,
     /// Actual return layout when the optional TypeCards presentation is turned off.
@@ -110,6 +110,7 @@ pub struct ViewPreferences {
     pub thumbnails: ThumbnailPreferences,
     /// Complete image or center crop for file-list large-icon thumbnails.
     pub thumbnail_fit: ThumbnailFit,
+    pub pdf_quality: fm_platform_windows::pdf_preview::Quality,
     pub list_zoom: u16,
     pub grouping: EntryGrouping,
     /// Tint alternating rows in the Details presentation.
@@ -125,7 +126,7 @@ pub struct ViewPreferences {
 impl Default for ViewPreferences {
     fn default() -> Self {
         Self {
-            show_hidden: true,
+            show_hidden: false,
             mode: ViewMode::Details,
             type_cards_return: None,
             default_recursive: false,
@@ -133,6 +134,7 @@ impl Default for ViewPreferences {
             icon_size: IconSize::Medium,
             thumbnails: ThumbnailPreferences::default(),
             thumbnail_fit: ThumbnailFit::default(),
+            pdf_quality: Default::default(),
             list_zoom: 100,
             grouping: EntryGrouping::FoldersFirst,
             alternating_rows: false,

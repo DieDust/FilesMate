@@ -406,7 +406,7 @@ impl CompressionView {
             .border_1()
             .border_color(rgb(theme.border))
             .bg(rgb(theme.panel))
-            .shadow_md()
+            .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
             .occlude()
             .on_mouse_down_out(cx.listener({
                 let bounds = bounds.clone();

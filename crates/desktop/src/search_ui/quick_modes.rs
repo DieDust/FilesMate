@@ -199,7 +199,8 @@ impl SearchPanel {
         let mut card=div().id("quick-content-mode-card").w(px(width)).p(px(4.)).flex().flex_col().gap(px(2.))
             .font(ui_style::font(&t)).text_size(px(t.details_font_size))
             .rounded(px(crate::ui_style::CornerRadii::new(&t).surface)).border_1().border_color(quick_hairline(&t))
-            .bg(ui_style::floating_material(&t)).shadow_md().occlude();
+            .bg(ui_style::floating_material(&t))
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover)).occlude();
         let row_height=mode_row_height(&t);
         for (index, (id,mode)) in SEARCH_MODES.into_iter().enumerate(){
             let button=self.focusable_mode_button(id,Some(mode_label(mode)),Some((ModeIcon::Content(mode),false)),mode==current,

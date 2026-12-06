@@ -44,7 +44,17 @@ mod tests {
     }
 }
 
-pub fn reason_key(reason: fm_application::context_menu::Disabled) -> &'static str {
+pub(super) fn shell_block_reason(history_unknown: bool, ids_exhausted: bool, busy: bool) -> Option<&'static str> {
+    if history_unknown {
+        Some("context.reason.blocked")
+    } else if ids_exhausted {
+        Some("context.reason.host_rejected")
+    } else {
+        busy.then_some("请等待当前文件操作结束")
+    }
+}
+
+pub(super) fn reason_key(reason: fm_application::context_menu::Disabled, shell_block: Option<&'static str>) -> &'static str {
     use fm_application::context_menu::{Disabled::*,Unavailable};
     match reason {
         SelectionPending=>"context.reason.pending",
@@ -55,7 +65,7 @@ pub fn reason_key(reason: fm_application::context_menu::Disabled) -> &'static st
         DirectoriesOnly=>"context.reason.folders",
         NoDestination=>"context.reason.destination",
         NoClipboard=>"context.reason.clipboard",
-        MutationBlocked=>"context.reason.blocked",
+        MutationBlocked=>shell_block.unwrap_or("context.reason.host_rejected"),
         ModuleNotConnected=>"context.reason.not_connected",
         NotImplemented=>"context.reason.not_implemented",
         StaleContext=>"context.reason.stale",
@@ -63,5 +73,21 @@ pub fn reason_key(reason: fm_application::context_menu::Disabled) -> &'static st
         ShellUnavailable(Unavailable::Busy|Unavailable::QueryRequired)=>"context.reason.windows_checking",
         ShellUnavailable(Unavailable::TimedOut)=>"context.reason.windows_timeout",
         ShellUnavailable(_)=>"context.reason.windows_unavailable",
+    }
+}
+
+#[cfg(test)]
+mod shell_block_tests {
+    use super::*;
+    use fm_application::context_menu::Disabled;
+
+    #[test]
+    fn only_unknown_history_reports_a_history_write_block() {
+        let busy = shell_block_reason(false, false, true);
+        assert_eq!(reason_key(Disabled::MutationBlocked, busy), "请等待当前文件操作结束");
+        let history = shell_block_reason(true, false, true);
+        assert_eq!(reason_key(Disabled::MutationBlocked, history), "context.reason.blocked");
+        assert_eq!(shell_block_reason(false, true, false), Some("context.reason.host_rejected"));
+        assert_eq!(shell_block_reason(false, false, false), None);
     }
 }

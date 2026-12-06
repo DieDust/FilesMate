@@ -1,6 +1,8 @@
 //! Read-only locations for Home and legacy settings migration. No directory creation.
 #[path = "home_capacity.rs"]
 pub mod capacity;
+#[path = "home_eject.rs"]
+pub mod eject;
 use std::path::{Path, PathBuf};
 use windows::Win32::{Storage::FileSystem::GetLogicalDrives, UI::Shell::FOLDERID_Desktop};
 
@@ -11,11 +13,14 @@ pub fn desktop_directory() -> Result<PathBuf, String> {
 
 /// A bounded drive-letter snapshot. Do not probe removable/network media during rendering.
 pub fn logical_drives() -> Result<Vec<PathBuf>, String> {
+    logical_drive_mask().map(roots_from_mask)
+}
+pub fn logical_drive_mask() -> Result<u32, String> {
     let mask = unsafe { GetLogicalDrives() };
     if mask == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    Ok(roots_from_mask(mask))
+    Ok(mask)
 }
 fn roots_from_mask(mask: u32) -> Vec<PathBuf> {
     (0..26)

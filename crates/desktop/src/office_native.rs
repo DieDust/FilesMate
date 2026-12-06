@@ -5,6 +5,7 @@ use gpui::{prelude::*,*};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},time::{Duration,Instant},path::{Path,PathBuf}};
 #[path="office_native_process.rs"] mod process;
 #[path="office_native_viewport.rs"] mod viewport;
+pub(crate) use viewport::preview_has_native_focus;
 use std::{cell::RefCell, rc::Rc};
 static ACTIVE:AtomicUsize=AtomicUsize::new(0);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -16,7 +17,17 @@ impl Shared {
  fn stop(&self){self.cancel.store(true,Ordering::Release);if let Some((hwnd,pid,parent))=*self.proxy.lock().unwrap(){process::hide_owned(hwnd,pid,parent);}}
 }
 pub(crate) struct NativeOffice{file:LocatedFile,version:(u64,u64),shared:Arc<Shared>,host:Rc<RefCell<Option<viewport::Host>>>,last:Status,last_presented:bool,task:Option<Task<()>>,suspended:bool,started:bool,waiting:Instant}
-pub(crate) fn eligible(path:&Path)->bool{path.extension().and_then(|x|x.to_str()).is_some_and(|x|matches!(x.to_ascii_lowercase().as_str(),"docx"|"xlsx"|"pptx"))}
+pub(crate) fn eligible(path: &Path) -> bool {
+    fm_office_preview::DocumentKind::from_path(path).is_some()
+}
+pub(crate) fn builtin_view(path: &Path) -> bool {
+    fm_office_preview::DocumentKind::from_path(path)
+        .is_some_and(fm_office_preview::DocumentKind::has_content_view)
+}
+pub(crate) fn prefers_builtin(path: &Path) -> bool {
+    fm_office_preview::DocumentKind::from_path(path)
+        .is_some_and(fm_office_preview::DocumentKind::prefers_content_view)
+}
 
 impl NativeOffice {
  pub(crate) fn attach<T:'static>(slot:&mut Option<Entity<Self>>,binding:Option<(&LocatedFile,(u64,u64))>,cx:&mut Context<T>){
@@ -26,8 +37,17 @@ impl NativeOffice {
   let Some((file,version))=binding else{return;};let file=file.clone();
   let view=cx.new(|cx|Self::new(file,version,cx));cx.observe(&view,|_,_,cx|cx.notify()).detach();*slot=Some(view);
  }
- pub(crate) fn clear(slot:&mut Option<Entity<Self>>,cx:&mut App){if let Some(view)=slot.take(){view.update(cx,|s,_|{s.shared.stop();let host=s.host.borrow_mut().take();drop(host);});}}
- pub(crate) fn suspend(view:&Entity<Self>,suspended:bool,cx:&mut App){view.update(cx,|s,cx|{if s.suspended!=suspended{s.suspended=suspended;if suspended{if let Some(host)=s.host.borrow().as_ref(){host.hide();}if let Some(ref mut v)=*s.shared.viewport.lock().unwrap(){v.visible=false;}if let Some((h,p,o))=*s.shared.proxy.lock().unwrap(){process::hide_owned(h,p,o);}}cx.notify();}});}
+ pub(crate) fn clear(slot:&mut Option<Entity<Self>>,cx:&mut App) {
+    if let Some(view) = slot.take() {
+        view.update(cx, |s, _| {
+            let host = s.host.borrow_mut().take();
+            if let Some(host) = &host { host.return_activation(); }
+            s.shared.stop();
+            drop(host);
+        });
+    }
+ }
+ pub(crate) fn suspend(view:&Entity<Self>,suspended:bool,cx:&mut App){view.update(cx,|s,cx|{if s.suspended!=suspended{s.suspended=suspended;if suspended{if let Some(host)=s.host.borrow().as_ref(){host.return_activation();host.hide();}if let Some(ref mut v)=*s.shared.viewport.lock().unwrap(){v.visible=false;}if let Some((h,p,o))=*s.shared.proxy.lock().unwrap(){process::hide_owned(h,p,o);}}cx.notify();}});}
  fn new(file:LocatedFile,version:(u64,u64),cx:&mut Context<Self>)->Self{
   let shared=Arc::new(Shared{viewport:Mutex::new(None),status:Mutex::new(Status::Waiting),cancel:AtomicBool::new(false),presented:AtomicBool::new(false),proxy:Mutex::new(None)});
   cx.on_release(|s,_|{s.shared.stop();s.task=None;}).detach();
@@ -92,10 +112,6 @@ impl NativeOffice {
  pub(crate) fn has_original(view: &Entity<Self>, cx: &App) -> bool {
     !matches!(view.read(cx).last, Status::Failed(_) | Status::Stopped)
  }
- pub(crate) fn waiting(view: &Entity<Self>, cx: &App) -> bool {
-    let office = view.read(cx);
-    !office.suspended && matches!(office.last, Status::Waiting | Status::Opening)
- }
  pub(crate) fn status_label(view: &Entity<Self>, cx: &App) -> Option<String> {
    use fm_settings::localization::{format, tr};
    let view = view.read(cx);
@@ -106,7 +122,8 @@ impl NativeOffice {
     Status::Waiting | Status::Opening => Some(tr("preview.office.loading").into()),
     Status::Ready(name) => Some(format("preview.office.original_status", &[("provider", (*name).to_owned())])),
     Status::RetryAfterWiden(_) => Some(tr("preview.office.read_only").into()),
-    Status::Failed(reason) if reason.contains("只读摘要") => Some(tr("preview.office.read_only").into()),
+    Status::Failed(reason) if reason.starts_with("未安装可用组件") => Some(tr("preview.office.no_provider").into()),
+    Status::Failed(reason) if reason.contains("只读摘要") => Some(tr("preview.office.render_failed").into()),
     Status::Failed(reason) => Some(reason.clone()),
     Status::Stopped => None,
    }
@@ -125,7 +142,10 @@ impl NativeOffice {
  pub(crate) fn floating_anchor(view: &Entity<Self>, cx: &App) -> Option<AnyElement> {
     let view = view.read(cx);
     if matches!(view.last, Status::Failed(_) | Status::Stopped) {
-        if let Some(host) = view.host.borrow().as_ref() { host.hide(); }
+        if let Some(host) = view.host.borrow().as_ref() {
+            host.return_activation();
+            host.hide();
+        }
         return None;
     }
     Some(viewport_anchor(view.shared.clone(), !view.suspended, Some(view.host.clone())).into_any_element())

@@ -1,14 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-#[cfg(all(test,windows,feature="lertaro-qa"))]
-mod telemetry_refresh_gpui_tests;
-#[cfg(all(windows,feature="lertaro-runtime"))] mod lertaro_startup;
-#[cfg(all(windows,feature="lertaro-runtime"))] mod search_process;
-#[cfg(all(windows,feature="lertaro-runtime"))] mod search_process_index;
+#[cfg(windows)]
+mod native_search_launch;
 #[cfg(all(windows, feature = "native-search-default"))]
 mod native_search_runtime;
-#[cfg(all(windows,feature="lertaro-runtime"))] mod lertaro_mode_flags;
-#[cfg(all(test,windows,feature="lertaro-qa"))]
-mod lertaro_searchpage_gpui_tests;
 mod conflict_card;
 mod conflict_text;
 use std::time::Instant;
@@ -306,6 +300,7 @@ impl OperationHub {
         if !report.changed.is_empty() {
             self.changed_paths = report.changed.iter().map(|f| f.path.clone()).collect();
             self.resync_required = report.items.iter().any(|r| matches!(r.state, ItemState::OutcomeUnknown(_)));
+            fm_application::reconcile_directory_file_report(&report, !history.outcome_unknown && !self.resync_required);
             self.revision += 1;
             self.completed_installs = if history.outcome_unknown { None } else {
                 directory_startup::InstalledRoots::from_report(&report).map(|roots| (self.revision, roots))
@@ -1358,6 +1353,7 @@ impl Browser {
         }).detach();
         cx.observe(&q, |_, _, cx| cx.notify()).detach();
         cx.observe(&p, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<app_lifecycle::DrivesChanged>(|s, cx| s.refresh_initialized_drives(cx)).detach();
         cx.observe(&operations, |s, hub, cx| {
             s.poll_operation_focus(cx);
             s.poll_folder_drop_selection(cx);
@@ -1457,8 +1453,7 @@ impl Browser {
         .detach();
         host_recycle_page::track_browser(cx);
         let mut initial_quick_folder=host_search::QuickFolderState::default();
-        initial_quick_folder.content.mode = host_search::preferred_quick_mode(
-            preferences.read(cx).prefs.search.global_mode, cx);
+        initial_quick_folder.content.mode = preferences.read(cx).prefs.search.global_mode;
         let seen_revision = operations.read(cx).revision;
         let mut s = Self {
             window_title: Default::default(),
@@ -3295,6 +3290,7 @@ impl Browser {
         #[cfg(feature="experimental-compact-index")]
         if compact_owner::is_present(cx) {
             let ticket=match &command {
+                DirectoryCommand::FileOperationChanged { .. } => return Err("File operation receipts belong to the local directory actor".into()),
                 DirectoryCommand::AlphabetJump{ticket,..}|DirectoryCommand::Diagnostics{ticket,..}|DirectoryCommand::Open{ticket,..}|DirectoryCommand::Rebind{ticket,..}
                 |DirectoryCommand::Compare{ticket,..}
                 |DirectoryCommand::Refresh{ticket,..}|DirectoryCommand::Options{ticket,..}|DirectoryCommand::ExpandObserved{ticket,..}
@@ -3444,6 +3440,7 @@ impl Browser {
             return;
         };
         let file = file.clone();
+        self.release_file_context_warmth();
         let preview_handle = *self.quick_preview.borrow();
         let return_focus = preview_return_focus(self.session_window, cx.entity().downgrade());
         if let Some(handle) = preview_handle {
@@ -3863,7 +3860,7 @@ impl Browser {
                         );
                         if geometry.max_scroll <= 0. { return; }
                         let top = geometry.thumb_top(-f32::from(paint_base.offset().y));
-                        let thumb_width=scrollbar::thumb_width(b.contains(&w.mouse_position()),dragging).min(f32::from(b.size.width));
+                        let thumb_width=scrollbar::animated_width("directory-rail-width",b,dragging,skin.animation_ms,skin.reduce_motion,w).min(f32::from(b.size.width));
                         let alpha=scrollbar::opacity("directory-rail-fade",b,f32::from(paint_base.offset().y),geometry.max_scroll,dragging,skin.reduce_motion,w,cx);
                         w.paint_quad(fill(b, scrollbar::ink(skin.raised,alpha)));
                         w.paint_quad(
@@ -4689,8 +4686,6 @@ impl Browser {
         }
         let at=fm_platform_windows::quick_hotkey::placement::Invocation::capture(self.native_handle);
         cx.defer(move |cx| {
-            #[cfg(all(windows, feature = "lertaro-runtime"))]
-            if search_process::request_launcher(cx) { return; }
             quick_hotkey::open_at(at, cx);
         });
     }
@@ -5443,7 +5438,8 @@ impl Render for Browser {
         let compact = !density.sidebar_labels();
         let sidebar_width = self.main_sidebar_width(viewport_width,density,cx);
         let content_sidebar = if workspace_host::panel_mode(self) { 0. } else { sidebar_width };
-        let content_width = (panel_width - content_sidebar - 12.
+        let alphabet_lane_width = self.alphabet_lane_width(cx);
+        let content_width = (panel_width - content_sidebar - 12. - alphabet_lane_width
             - if workspace_host::panel_mode(self) { 0. } else { workspace_host::inspector_footprint(self,w,cx) }
             - if page_search { t.gap * 3. } else { 0. }).max(96.);
         self.prepare_view_geometry(content_width, cx);
@@ -5785,6 +5781,7 @@ impl Render for Browser {
         if matches!(self.tags.mode, host_tags::Mode::Results(_)) {
             let filtered = self.render_tag_file_browser(tabs, density, viewport_width, content_width, sidebar_width, &frame, w, cx);
             return div().size_full().relative().child(filtered)
+                .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
         }
         if self.tabs[self.active].kind == TabKind::Home {
@@ -5793,6 +5790,7 @@ impl Render for Browser {
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
+                .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
@@ -5802,6 +5800,7 @@ impl Render for Browser {
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
+                .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
@@ -5836,7 +5835,7 @@ impl Render for Browser {
                 .on_action(cx.listener(|s,_:&NewSearch,w,cx|{s.focus_settings_search(w,cx)}))
                 .on_action(cx.listener(|s,_:&ReopenClosedTab,_,cx|s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s,_:&SleepTab,_,cx|s.sleep_active_tab(cx)))
-                .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
+                .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.dismiss_lock_owners(w,cx) && !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
                 .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if s.operation_decision_open(cx){return;}if s.font_picker_key(&e.keystroke.key,e.is_held,cx){cx.stop_propagation();return;}if matches!(e.keystroke.key.as_str(),"pagedown"|"pageup"){let (category,scroll)=s.settings_category_scroll(cx);let old=scroll.offset();let maximum=scroll.max_offset();let next=(old.y+px(if e.keystroke.key=="pagedown"{-200.}else{200.})).clamp(-maximum.height,px(0.));scroll.set_offset(point(old.x.clamp(-maximum.width,px(0.)),next));record(serde_json::json!({"event":"settings_scroll","category":category,"y":f32::from(scroll.offset().y)}));cx.notify();}}))
                 .capture_key_down(cx.listener(|s, e:&KeyDownEvent, _, cx| {
                     if s.operation_decision_open(cx) { return; }
@@ -5851,7 +5850,9 @@ impl Render for Browser {
                         cx.stop_propagation();
                     }
                 }))
-                .child(shell).child(feedback).children(font_popup).when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100)));
+                .child(shell).child(feedback).children(font_popup)
+                .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100)));
             let root = self.with_operation_decision(root, w, &frame, cx);
             let page = semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
                 "FilesMate", None, None, &frame).root(workspace_host::pane_native_bridge(self)).into_any_element();
@@ -5864,6 +5865,11 @@ impl Render for Browser {
             .map_or((content_width, f32::from(w.viewport_size().height) - 160.),
                 |b| (f32::from(b.size.width), f32::from(b.size.height)));
         let alphabet = self.render_alphabet_rail(rail_width, rail_height, &t, w, &frame, cx);
+        let (alphabet_lane, alphabet_overlay) = if alphabet_lane_width > 0. {
+            (alphabet, None)
+        } else {
+            (None, alphabet)
+        };
         let body_view = self.body_results(cx);
         let body_layout = body_view.as_ref().map(|v| {
             let state = v.read(cx);
@@ -5912,6 +5918,27 @@ impl Render for Browser {
         let drop_root_external = if page_search || !self.directory_projection_current() { None } else { self.tabs[self.active].root_file.clone() };
         let drop_root_internal = drop_root_external.clone();
         let drop_root_hint = drop_root_external.clone();
+        let table = div().flex().flex_col().flex_1().min_w_0().min_h_0()
+            .child(div().relative().flex().flex_1().min_w_0().min_h_0()
+                .child(div()
+                    .id("details-horizontal")
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .min_h_0()
+                    .overflow_x_scroll()
+                    // Vertical wheel events belong to the row list. GPUI's
+                    // default axis fallback otherwise also pans this table.
+                    .when(self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |mut d| {
+                        d.style().restrict_scroll_to_axis = Some(true);
+                        d
+                    })
+                    .track_scroll(&horizontal)
+                    .child(div().w(px(width)).min_w_full().flex_shrink_0().h_full()
+                        .flex().flex_col().child(header).child(list)))
+                .child(scrollbar)
+                .children(alphabet_overlay))
+            .child(self.render_horizontal_scrollbar(self.tabs[self.active].geometry, width, &frame, cx));
         let body = div()
             .flex()
             .flex_1()
@@ -5920,7 +5947,6 @@ impl Render for Browser {
             .child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -5929,37 +5955,8 @@ impl Render for Browser {
                     .when(self.is_primary && self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |d| {
                         views::presentation::details_surface(d, &t)
                     })
-                    .child(
-                        div().relative().flex().flex_1().min_w_0().min_h_0()
-                        .child(div()
-                            .id("details-horizontal")
-                            .min_w_0()
-                            .flex_1()
-                            .h_full()
-                            .min_h_0()
-                            .overflow_x_scroll()
-                            // Vertical wheel events belong to the row list. GPUI's
-                            // default axis fallback otherwise also pans this table.
-                            .when(self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |mut d| {
-                                d.style().restrict_scroll_to_axis = Some(true);
-                                d
-                            })
-                            .track_scroll(&horizontal)
-                            .child(
-                                div()
-                                    .w(px(width))
-                                    .min_w_full()
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .child(header)
-                                    .child(list),
-                            ))
-                        .child(scrollbar)
-                        .children(alphabet),
-                    )
-                    .child(self.render_horizontal_scrollbar(self.tabs[self.active].geometry, width, &frame, cx))
+                    .child(table)
+                    .children(alphabet_lane)
                     .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                         if !page_search && s.open_directory_background_shell(e.position,w,cx) {
                             cx.stop_propagation();
@@ -6758,6 +6755,12 @@ fn open_browser(
     directories: Option<DirectoryRuntime>,
     cx: &mut App,
 ) {
+    #[cfg(windows)]
+    let placement = (!search && position.is_none() &&
+        display.is_none_or(|id|cx.primary_display().is_some_and(|primary|primary.id()==id)))
+        .then(||settings::entity(cx).read(cx).prefs.extensions.get(fm_platform_windows::window_placement::KEY).cloned())
+        .flatten()
+        .and_then(|value|serde_json::from_value::<fm_platform_windows::window_placement::Saved>(value).ok());
     let search_height = search_ui::initial_quick_height(theme.read(cx));
     let width_limit = if search {
         let target = display.and_then(|id| cx.displays().into_iter().find(|d| d.id() == id))
@@ -6876,7 +6879,14 @@ fn open_browser(
                                 }
                             }
                             // Quick stays hidden until its captured invocation has positioned it.
-                            if !search { fm_platform_windows::show_without_activation(h.hwnd.get()); }
+                            if !search {
+                                #[cfg(windows)]
+                                let restored=placement.as_ref().is_some_and(|saved|
+                                    fm_platform_windows::window_placement::show(h.hwnd.get(),saved));
+                                #[cfg(not(windows))]
+                                let restored=false;
+                                if !restored {fm_platform_windows::show_without_activation(h.hwnd.get());}
+                            }
                         }
                     }
                     w.refresh();
@@ -6994,11 +7004,6 @@ fn main() {
         eprintln!("This build does not support private diagnostic arguments.");
         std::process::exit(2);
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Err(error) = lertaro_mode_flags::reject_unavailable(&args) {
-        let exe = std::env::current_exe().unwrap();
-        startup_error::exit("Lertaro mode unavailable", error, &exe);
-    }
     #[cfg(filesmate_private61)]
     if args.iter().skip(1).any(|arg| {
         let flag = arg.split('=').next().unwrap_or("");
@@ -7009,16 +7014,14 @@ fn main() {
         std::process::exit(2);
     }
     let exe = std::env::current_exe().unwrap();
-    #[cfg(all(windows, feature = "native-search-default"))]
-    if args.iter().skip(1).any(|argument| argument.split('=').next() == Some("--search-source-record")) {
-        startup_error::exit("FilesMate 文件名索引", "此版本使用内建索引，请在设置的磁盘索引页查看索引范围。", &exe);
-    }
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
-    let native_snapshot = match search_process::native_snapshot(&args) {
+    #[cfg(windows)]
+    let native_snapshot = match native_search_launch::read_snapshot(&args) {
         Ok(storage) => storage,
-        Err(error) => startup_error::exit("Rust 文件名索引", &error, &exe),
+        Err(error) => startup_error::exit("Rust 文件名索引", error, &exe),
     };
-    #[cfg(not(all(windows, feature = "lertaro-runtime")))]
+    #[cfg(all(windows, not(feature = "experimental-native-filename-index")))]
+    let _ = native_snapshot;
+    #[cfg(not(windows))]
     if args.iter().skip(1).any(|arg| arg.split('=').next() == Some("--native-search-snapshot")) {
         startup_error::exit("Rust 文件名索引", "This build does not include native filename search", &exe);
     }
@@ -7029,18 +7032,44 @@ fn main() {
     };
     // A malformed sample flag never becomes normal-user mode, even if value()
     // would have returned None. Binding precedes shared runtimes/profile startup.
-    let open_path=match value(&args,"--open") {
-        Some(path)=>match fm_platform_windows::system_integration::registered_open_literal(&args).map(Ok).unwrap_or_else(||
-            std::env::current_dir().map_err(|e|e.to_string()).and_then(|base|fm_application::input_path::expand(std::path::Path::new(&path),&base))){
-            Ok(path)=>Some(path),Err(error)=>startup_error::exit("打开路径",&error,&exe),
-        },None=>None,
+    use fm_platform_windows::system_integration::shell_locations;
+    let open_arg = value(&args, "--open");
+    let normal_read_scope = read_scope.volume_allowed();
+    let (open_path, open_this_pc) = match open_arg.as_deref() {
+        Some(path) => match shell_locations::input_name(path) {
+            Some(name) => {
+                if !normal_read_scope || compact_launch.is_some() {
+                    startup_error::exit("打开系统位置", "当前启动模式无法打开 Windows 系统位置。", &exe);
+                }
+                match shell_locations::resolve(name) {
+                    Ok(shell_locations::Target::Home) => (None, true),
+                    Ok(shell_locations::Target::Directory(directory)) => (Some(directory), false),
+                    Ok(shell_locations::Target::Explorer(location)) => {
+                        if let Err(error) = location.open() {
+                            startup_error::exit("打开系统位置", &error, &exe);
+                        }
+                        return;
+                    }
+                    Err(error) => startup_error::exit("打开系统位置", &error, &exe),
+                }
+            }
+            None => {
+                let result = fm_platform_windows::system_integration::registered_open_literal(&args)
+                    .map(Ok).unwrap_or_else(|| std::env::current_dir().map_err(|e| e.to_string())
+                        .and_then(|base| fm_application::input_path::expand(std::path::Path::new(path), &base)));
+                match result {
+                    Ok(path) => (Some(path), false),
+                    Err(error) => startup_error::exit("打开路径", &error, &exe),
+                }
+            }
+        },
+        None => (None, false),
     };
     if let Some(path)=&open_path {
         if let Err(error)=read_scope.authorize(path) {
             startup_error::exit("Private initial read",&error,&exe);
         }
     }
-    let normal_read_scope = read_scope.volume_allowed();
     if let Err(error)=fm_application::configure_index_read_scope(read_scope) {
         startup_error::exit("Private index read configuration",&error,&exe);
     }
@@ -7063,9 +7092,9 @@ fn main() {
         Ok(profile) => profile,
         Err(error) => startup_error::exit("配置路径", &error, &exe),
     };
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
     if let Some(storage) = &native_snapshot {
-        if !normal_read_scope || compact_launch.is_some() || !lertaro_startup::external_mode(&args)
+        if !normal_read_scope || compact_launch.is_some() || !native_search_launch::ordinary_index_allowed(&args)
             || profile.mode != fm_settings::profile_paths::Mode::Explicit
         {
             startup_error::exit("Rust 文件名索引", "Native search preview requires a separate --data-dir and ordinary read scope", &exe);
@@ -7079,18 +7108,6 @@ fn main() {
             startup_error::exit("Rust 文件名索引", "Preview profile must be outside the read-only snapshot directory", &exe);
         }
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let process_part = search_process::Part::from_args(&args, !cfg!(feature = "native-search-default")
-        && compact_launch.is_none() && normal_read_scope
-        && lertaro_startup::external_mode(&args) && !lertaro_startup::selected(&args));
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let launcher_process = process_part == search_process::Part::Launcher;
-    #[cfg(not(all(windows,feature="lertaro-runtime")))]
-    let launcher_process = false;
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let manager_process = process_part == search_process::Part::Manager;
-    #[cfg(not(all(windows,feature="lertaro-runtime")))]
-    let manager_process = false;
     let direct_legacy = value(&args, "--legacy-settings-dir").map(PathBuf::from);
     if let Err(error) = profile.admit_startup(direct_legacy.as_deref()) {
         startup_error::exit("配置检查", &error, &exe);
@@ -7103,25 +7120,25 @@ fn main() {
         Some(path)=>match fm_application::input_path::resolve_normalized(path){Ok(target)=>Some(target),Err(error)=>startup_error::exit("打开路径",&error,&exe)},
         None=>None,
     };
-    let instance = if launcher_process { None } else {
+    use fm_settings::single_instance::Target as LaunchTarget;
+    let launch_target = if open_this_pc {
+        LaunchTarget::ThisPc
+    } else {
+        open_path.map_or(LaunchTarget::Activate, LaunchTarget::Path)
+    };
+    let instance = {
         let coordination = if compact_launch.is_some() {
             fm_settings::single_instance::coordinate(&profile, false)
         } else {
-            fm_settings::single_instance::coordinate_open(&profile, open_path.as_deref())
+            fm_settings::single_instance::coordinate_target(&profile, &launch_target)
         };
         match coordination {
             Ok(fm_settings::single_instance::Launch::Activated) => return,
-            Ok(fm_settings::single_instance::Launch::Primary(primary)) => Some(std::sync::Arc::new(primary)),
+            Ok(fm_settings::single_instance::Launch::Primary(primary)) => std::sync::Arc::new(primary),
             Err(error) => startup_error::exit("FilesMate profile coordination", &error.to_string(), &exe),
         }
     };
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let role_listener = match search_process::bind(&profile, process_part) {
-        Ok(listener) => listener,
-        Err(error) if launcher_process && matches!(error.raw_os_error(), Some(5 | 231)) => return,
-        Err(error) => startup_error::exit("FilesMate role coordination", &error.to_string(), &exe),
-    };
-    if !launcher_process && let Err(error) = profile.bind_test_install_owner() {
+    if let Err(error) = profile.bind_test_install_owner() {
         startup_error::exit("测试配置归属", &error, &exe);
     }
     if let Err(error) = profile.admit_startup(direct_legacy.as_deref()) {
@@ -7131,7 +7148,7 @@ fn main() {
     let update_owner = updates::owner(&exe, &profile);
     diagnostics::set_profile(&data_dir);
     #[cfg(windows)]
-    if !launcher_process && normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
+    if normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
         && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
     {
         if let Err(error) = fm_platform_windows::system_integration::upgrade_default_folder_integration() {
@@ -7161,16 +7178,7 @@ fn main() {
             }
         }
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if !cfg!(feature = "native-search-default") {
-        if let Err(error)=lertaro_startup::validate_profile(&args,&profile){startup_error::exit("Lertaro source mode",&error,&exe);}
-    }
-    let (mut store, mut loaded) = if launcher_process {
-        match fm_settings::Store::read_snapshot(&profile.settings_directory) {
-            Ok(snapshot) => (None, fm_settings::Loaded { snapshot, notice: String::new(), writable: false }),
-            Err(error) => startup_error::exit("Launcher settings", &error, &exe),
-        }
-    } else {
+    let (mut store, mut loaded) =
         match fm_settings::Store::open_with_initial_preferences(profile.settings_directory.clone(), None, |prefs| {
             #[cfg(windows)]
             if normal_read_scope && compact_launch.is_none() && !cfg!(filesmate_private61)
@@ -7179,12 +7187,10 @@ fn main() {
                 navigation::seed_default_pins(prefs);
             }
         }) {
-            Ok((store, loaded)) => (Some(store), loaded),
+            Ok((store, loaded)) => (store, loaded),
             Err(error) => startup_error::exit("FilesMate settings", &error.to_string(), &exe),
-        }
-    };
+        };
     if loaded.writable && normal_read_scope && compact_launch.is_none()
-        && let Some(store) = store.as_mut()
         && loaded.snapshot.preferences.navigation.pins.iter().any(|pin| pin.default_folder.is_some())
         && let Some(revision) = loaded.snapshot.revision.checked_add(1)
     {
@@ -7195,7 +7201,7 @@ fn main() {
         }
     }
     if loaded.writable {diagnostics::schedule_cleanup(&loaded.snapshot.preferences);}
-    let first_use = store.as_ref().is_some_and(fm_settings::Store::fresh_initialization) && loaded.writable && open_path.is_none()
+    let first_use = store.fresh_initialization() && loaded.writable && launch_target == LaunchTarget::Activate
         && compact_launch.is_none() && normal_read_scope
         && !cfg!(filesmate_private61);
     #[cfg(feature="experimental-compact-index")]
@@ -7279,7 +7285,7 @@ fn main() {
     #[cfg(all(windows, feature = "native-search-default"))]
     let native_runtime = {
         let native_default = native_snapshot.is_none() && normal_read_scope
-            && compact_launch.is_none() && lertaro_startup::external_mode(&args);
+            && compact_launch.is_none() && native_search_launch::ordinary_index_allowed(&args);
         if native_default {
             native_search_runtime::enable();
         }
@@ -7295,30 +7301,23 @@ fn main() {
             None
         }
     };
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let mut lertaro_source = if cfg!(feature = "native-search-default") || manager_process || native_snapshot.is_some() {
-        if manager_process || native_snapshot.is_some() || normal_read_scope && lertaro_startup::external_mode(&args) {
-            lertaro_startup::set_borrowed_mode();
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    if let Some(storage) = &native_snapshot {
+        let started = Instant::now();
+        let quick_limit = search_ui::QUICK_FILE_LIMIT as u32 + 1;
+        if let Err(error) = fm_application::lertaro_query::configure_native_snapshot(storage, quick_limit) {
+            startup_error::exit("Rust 文件名索引", &error, &exe);
         }
-        #[cfg(feature = "experimental-native-filename-index")]
-        if let Some(storage) = &native_snapshot && !manager_process {
-            let started = Instant::now();
-            let quick_limit = search_ui::QUICK_FILE_LIMIT as u32 + 1;
-            if let Err(error) = fm_application::lertaro_query::configure_native_snapshot(storage, quick_limit) {
-                startup_error::exit("Rust 文件名索引", &error, &exe);
-            }
-            record(serde_json::json!({"event":"native_filename_snapshot_ready", "elapsed_ms":started.elapsed().as_millis()}));
-        }
-        None
+        record(serde_json::json!({"event":"native_filename_snapshot_ready", "elapsed_ms":started.elapsed().as_millis()}));
     }
-    else { match lertaro_startup::start(&args, &profile) { Ok(source) => source, Err(error) => startup_error::exit("Lertaro source unavailable", &error, &exe) } };
     #[cfg(feature="experimental-compact-index")]
     let product_index = if compact_product_startup::enabled(&args,compact_launch.is_some()) {
         match {
-            #[cfg(all(windows,feature="lertaro-runtime"))]
-            let external=lertaro_startup::external_mode(&args);
-            #[cfg(not(all(windows,feature="lertaro-runtime")))]
-            let external=false;
+            #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+            let external = (cfg!(feature = "native-search-default") || native_snapshot.is_some())
+                && native_search_launch::ordinary_index_allowed(&args);
+            #[cfg(not(all(windows, feature = "experimental-native-filename-index")))]
+            let external = false;
             if external{compact_product_startup::start_external()}else{compact_product_startup::start(&profile)}
         } {
             Ok(client)=>Some(client),
@@ -7332,29 +7331,15 @@ fn main() {
     };
     // Open the private catalog while the UI thread initializes the graphics
     // and text systems. The first window still requires a confirmed runtime.
-    let initial_directory_job = if launcher_process {
-        None
-    } else {
-        Some(std::thread::Builder::new().name("fm-initial-directory".into())
-            .spawn(DirectoryRuntime::new))
-    };
-    let activation = instance.clone();
+    let initial_directory_job = std::thread::Builder::new().name("fm-initial-directory".into())
+        .spawn(DirectoryRuntime::new);
+    let activation = Some(instance.clone());
     let settings_directory = profile.settings_directory.clone();
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    let role_exe = exe.clone();
     fm_application::view_thumbnails::persist_thumbnails(loaded.snapshot.preferences.view.thumbnails.persist);
     gpui::set_hardware_rendering_enabled(loaded.snapshot.preferences.runtime.hardware_rendering);
-    #[cfg(windows)]
-    let application = if launcher_process {
-        Application::with_deferred_graphics()
-    } else {
-        Application::new()
-    };
-    #[cfg(not(windows))]
-    let application = Application::new();
-    let application = application.with_assets(ui_icons::Assets);
-    let initial_directories = initial_directory_job.map(|job| {
-        let runtime = job.map_err(|error| error.to_string()).and_then(|thread| {
+    let application = Application::new().with_assets(ui_icons::Assets);
+    let initial_directories = {
+        let runtime = initial_directory_job.map_err(|error| error.to_string()).and_then(|thread| {
             thread.join().map_err(|_| "Directory initialization thread stopped".to_owned())?
         });
         runtime.unwrap_or_else(|error| startup_error::exit(
@@ -7362,7 +7347,7 @@ fn main() {
             &startup_error::directory_runtime_detail(&index_output, &error),
             &exe,
         ))
-    });
+    };
     application.run(move |cx| {
         preview_window::pdf_navigation::configure_positions(settings_directory.join("pdf-reading-positions.json"), loaded.writable, cx);
         if TRACE.get().is_some() {
@@ -7372,12 +7357,6 @@ fn main() {
         ui_icons::system::configure(loaded.snapshot.preferences.use_system_file_icons, cx);
         let theme = cx.new(|_| loaded.snapshot.preferences.theme(loaded.snapshot.revision));
         let browser_theme=theme.clone();
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        let restore_index = !cfg!(feature = "native-search-default")
-            && native_snapshot.is_none() && !manager_process && user_operations && !lertaro_startup::selected(&args)
-            && lertaro_startup::external_mode(&args);
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        let saved_index_intents = loaded.snapshot.preferences.search.live_resume_intents.clone();
         let launch=move |cx:&mut App|->Result<(),String>{
         let theme=browser_theme;
         let ops = cx.new(|cx| OperationHub::new(sample_roots, user_operations, cx));
@@ -7397,26 +7376,16 @@ fn main() {
         } else {
             primary
         };
-        workspace_policy::install_initial_launch(open_path.clone(), cx);
-        if !launcher_process { updates::install(update_owner, ops.clone(), cx); }
+        workspace_policy::install_initial_launch(launch_target, cx);
+        updates::install(update_owner, ops.clone(), cx);
         app_lifecycle::install(ops.clone(),activation,cx);
-        if !manager_process {
-            quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
-        }
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        if let Some(listener) = role_listener {
-            search_process::install(&profile, &profile_request, &args, role_exe, listener, cx)?;
-        }
-        if !launcher_process {
-            open_browser(path, root, target, theme, ops, false, position, display, initial_directories, cx);
-        }
+        quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
+        open_browser(path, root, target, theme, ops, false, position, display, Some(initial_directories), cx);
         if first_use {
             if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0) {
                 let _ = primary.update(cx, |host, _, cx| host.open_first_use_settings(cx));
             }
         }
-        #[cfg(all(windows,feature="lertaro-qa",feature="experimental-compact-test-hooks"))]
-        host_search::begin_scope21_qa(&args,close_ms,cx);
         #[cfg(feature="m14-replay")]
         m14_replay::start(cx);
         cx.on_window_closed(app_lifecycle::after_window_closed).detach();
@@ -7428,12 +7397,8 @@ fn main() {
             })
             .detach();
         }
-        if !launcher_process && cx.try_global::<PrimaryWindow>().is_none() {
+        if cx.try_global::<PrimaryWindow>().is_none() {
             return Err("initial Browser window was not created".into());
-        }
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        if restore_index {
-            lertaro_startup::queue_authorized_resume(search_process::restore_intents(saved_index_intents, cx));
         }
         // The normal GUI has a primary window. Boot COM on the background
         // executor without making initial drawing wait for STA initialization.
@@ -7449,20 +7414,17 @@ fn main() {
         #[cfg(feature="experimental-compact-index")]
         if let Some(prepared)=compact_prepared {
             if let Err(error)=compact_startup::set_exit_policy(cx,prepared.exit_timeout){startup_error::exit("Experimental exit policy",&error,&exe);}
-            match compact_owner::install_with_create_default(cx,store.expect("compact settings owner"),loaded,theme,Some(prepared.config),compact_launch.as_ref().is_some_and(|a|matches!(a.mode,compact_launch_args::Mode::Create))){
+            match compact_owner::install_with_create_default(cx,store,loaded,theme,Some(prepared.config),compact_launch.as_ref().is_some_and(|a|matches!(a.mode,compact_launch_args::Mode::Create))){
                 Ok(_)=>{if let Err(error)=compact_startup::start(cx,launch){startup_error::exit("Experimental startup window",&error,&exe);}},
                 Err(rejected)=>startup_error::exit("Experimental owner installation",&rejected.error,&exe),
             }
             return;
         }
-        let preferences = cx.new(|_| match store {
-            Some(store) => settings::State::new(store, loaded, theme.clone()),
-            None => settings::State::observe_snapshot(loaded.snapshot, &settings_directory, theme.clone()),
-        });
+        let preferences = cx.new(|_| settings::State::new(store, loaded, theme.clone()));
         cx.set_global(settings::Shared(preferences));
         #[cfg(all(windows, feature = "native-search-default"))]
         if normal_read_scope {
-            search_process::migrate_launcher_mode(&settings_directory, cx);
+            native_search_launch::migrate_launcher_mode(&settings_directory, cx);
         }
         if let Err(error)=launch(cx){eprintln!("initial Browser: {error}");cx.quit();}
     });
@@ -7478,72 +7440,27 @@ fn main() {
             record(serde_json::json!({"event":"product_index_shutdown_failed","error":error}));
         }
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Err(error)=lertaro_retired_preview::shutdown(std::time::Duration::from_secs(10)){eprintln!("Preview shutdown: {error}");}
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Err(error)=lertaro_live_setup::shutdown(std::time::Duration::from_secs(10)){eprintln!("Source preparation shutdown: {error}");}
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Err(error)=lertaro_live_ui::shutdown(std::time::Duration::from_secs(60)){
-        eprintln!("Live source shutdown: {error}");
-        diagnostics::append(diagnostics::Log::Index, &error);
-    }
     #[cfg(all(windows, feature = "native-search-default"))]
     if let Some(runtime) = native_runtime {
         runtime.shutdown();
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Some(source)=lertaro_source.as_mut(){if let Err(error)=source.shutdown(){eprintln!("Lertaro source shutdown: {error}");}}else if fm_application::lertaro_query::configured(){let _=fm_application::lertaro_query::shutdown_qa();}
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if let Err(error)=lertaro_startup::stop_handoff::shutdown(){eprintln!("Ordinary handoff close: {error}");}
+    #[cfg(all(windows, feature = "experimental-native-filename-index"))]
+    if fm_application::lertaro_query::configured() {
+        let _ = fm_application::lertaro_query::shutdown();
+    }
     lifecycle::stopped();
     drop(instance);
 }
-
-#[cfg(all(test,windows,feature="lertaro-qa"))] mod lertaro_snapshot_gpui_tests;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_cjk_gpui_tests;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_refresh_gpui_tests;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_source_record_gpui_tests;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_scope_gpui_tests;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_three_scope_gpui_tests;
-
-#[cfg(all(windows,feature="lertaro-runtime"))]
-mod lertaro_live_ui;
-
-#[cfg(all(windows,feature="lertaro-runtime"))]
-mod lertaro_live_driver;
-
-#[cfg(all(test, windows, feature = "lertaro-qa"))]
-mod lertaro_live_gpui_tests;
-
-#[cfg(all(test, windows, feature="lertaro-qa"))]
-mod lertaro_first_live_gpui_tests;
-
-#[cfg(all(windows,feature="lertaro-runtime"))]mod lertaro_live_setup;
-#[cfg(all(windows,feature="lertaro-runtime"))]mod lertaro_source_capture_client;
-#[cfg(all(windows,feature="lertaro-runtime"))]mod lertaro_retired_preview;
-#[cfg(all(windows,feature="lertaro-runtime"))]mod trusted_live_payload;
-
-#[cfg(all(windows,feature="lertaro-runtime"))]mod lertaro_approved_launcher;
 
 #[cfg(all(test,windows))]
 mod folder_size_normal_refresh_gpui_tests;
 #[cfg(test)]
 mod folder_size_sort_gpui_tests;
 
-#[cfg(all(test,windows,feature="lertaro-qa"))]
+#[cfg(all(test, windows, feature = "internal-diagnostics", feature = "experimental-compact-index"))]
 mod interaction_retention_gpui_tests;
 
-#[cfg(all(test,windows,feature="lertaro-qa"))]
+#[cfg(all(test, windows, feature = "internal-diagnostics", feature = "experimental-compact-index"))]
 mod reference_motion_gpui_tests;
 
 #[cfg(test)]

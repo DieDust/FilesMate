@@ -110,7 +110,7 @@ pub fn surface(
         .font(ui_style::font(t))
         .text_size(px(super::MenuRoles::LABEL))
         .text_color(rgb(t.text))
-        .shadow_md()
+        .shadow(ui_style::elevation::shadows(t, ui_style::elevation::Elevation::Popover))
 }
 
 pub fn divider(t: &ThemeSnapshot) -> Div {
@@ -140,30 +140,20 @@ pub fn choice(
     t: &ThemeSnapshot,
 ) -> Stateful<Div> {
     let m = super::metrics(t);
-    div()
+    use ui_style::button::{Face, Tone};
+    let face = Face::new(t, if selected { Tone::Selected } else { Tone::Quiet }, enabled);
+    let radius = ui_style::inset_radius(m.card_radius, 1. + super::metrics::popup_padding(t));
+    face.feedback(div()
         .id(id)
         .min_h(px(m.menu_height))
         .min_w_0()
         .px(px(m.gap))
-        .rounded(px(m.row_radius))
+        .rounded(px(radius))
         .flex()
         .items_center()
         .gap(px(m.gap))
-        .text_color(rgb(if enabled { t.text } else { t.muted }))
-        .when(selected, |d| {
-            d.bg(ui_style::role_surface(
-                t,
-                ui_style::SurfaceRole::FileSelected,
-            ))
-        })
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|d| {
-                d.bg(ui_style::role_surface(
-                    t,
-                    ui_style::SurfaceRole::ControlHover,
-                ))
-            })
-        })
+        .text_color(rgb(face.ink))
+        .when(selected, |d| d.bg(ui_style::surface(t, face.fill))))
 }
 
 pub fn sort(

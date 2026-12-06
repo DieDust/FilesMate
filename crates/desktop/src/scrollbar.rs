@@ -3,7 +3,7 @@
 pub(crate) mod visibility;
 #[path="scrollbar_fade.rs"]
 mod fade;
-pub(crate) use fade::{opacity, quiet_opacity, ink};
+pub(crate) use fade::{animated_width, opacity, quiet_opacity, ink};
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
     pub thumb: f32,

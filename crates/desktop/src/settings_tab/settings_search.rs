@@ -74,7 +74,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("搜索默认范围", "搜索 默认 范围 当前 子树 全局 search scope", Category::SearchIndex, SEARCH_SCOPE, None),
     ("正文命中行数", "正文 内容 索引 摘要 文本 snippets content body", Category::SearchIndex, BODY_SNIPPETS, Some(56871)),
     ("递归默认层数", "深度 层数 展开 recursive depth", Category::ViewPreview, RECURSIVE_DEPTH, Some(533)),
-    ("字母定位", "字母索引 字母表 拼音 首字母 关闭字母定位 alphabet letter index", Category::ViewPreview, ALPHABET, Some(717_119)),
+    ("字母定位", "A-Z 字母索引 字母表 拼音 首字母 悬停展开 始终展开 自动隐藏 關閉字母定位 懸停展開 一直展開 マウスを乗せて展開 常に展開 alphabet letter index expand on hover always expanded", Category::ViewPreview, ALPHABET, Some(717_119)),
     ("alphabet.hide_in_split", "字母定位 字母索引 字母表 分窗 分栏 alphabet split panes", Category::ViewPreview, super::view_page::ALPHABET_SPLIT, Some(717_124)),
     ("快速预览", "空格 space preview quicklook", Category::ViewPreview, "settings-quick-preview", Some(53989)),
     ("详情与搜索结果列", "列 详情 结果 位置 创建 扩展 属性 路径 columns", Category::ViewPreview, "settings-column-order", None),
@@ -92,6 +92,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     (crate::quick_hotkey::LAUNCHER_LABEL, "关闭启动器 禁用启动器 独立搜索 托盘 全局快捷键 Alt Space search launcher disable launch", Category::General, crate::quick_hotkey::LAUNCHER_SETTING, Some(crate::quick_hotkey::LAUNCHER_CONTROL)),
     ("窗口与标签页", "打开文件夹的位置 当前标签页 后台标签 新标签 新窗口 关闭标签页后 最近关闭记录 标签页长度 窗口 缩略 window open folder tab length recently closed", Category::General, "settings-window", None),
     ("托盘与后台", "托盘与后台 关闭窗口后继续后台运行 合成运行 合并运行 关闭到托盘 关闭时隐藏到托盘 关闭文件夹窗口后保留搜索启动器 保留搜索窗口 后台搜索 点击托盘图标时 恢复窗口 打开主程序 打开启动器 tray background close restore keep search available after closing the file manager open search launcher", Category::General, "settings-tray", Some(53405)),
+    ("显示托盘图标", "隐藏托盘图标 通知区域 系統匣 トレイアイコン 通知領域 hide tray icon notification area", Category::General, "settings-tray", Some(super::general::SHOW_TRAY_ICON_CONTROL)),
     ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
     ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU system start at sign-in explorer default file manager hardware rendering", Category::General, "settings-system-toggles", None),
     ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
@@ -348,7 +349,8 @@ impl Browser {
         let mut matches = div().id("settings-search-results").w(px(width)).min_w_0()
             .max_h(px(278.)).overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(2.)).p(px(panel_padding))
             .rounded(px(ui_style::CornerRadii::new(&theme).surface)).border_1().border_color(rgb(theme.border))
-            .bg(ui_style::floating_material(&theme)).shadow_md().occlude()
+            .bg(ui_style::floating_material(&theme))
+            .shadow(ui_style::elevation::shadows(&theme, ui_style::elevation::Elevation::Popover)).occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         if hits.is_empty() {
             matches = matches.child(div().px(px(8.)).py(px(6.)).text_size(px(layout.description)).text_color(rgb(theme.muted))

@@ -1,7 +1,6 @@
 //! Search host adapters use the existing actor capture and selection paths.
 use crate::*;
 #[path="quick_content.rs"] mod quick_content;
-pub(super) use quick_content::preferred_mode as preferred_quick_mode;
 use fm_settings::search_preferences::GlobalSearchMode as ContentMode;
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -98,15 +97,6 @@ impl QuickFolderState {
 }
 impl Browser {
     pub(super) fn clear_query_history(&mut self, cx: &mut Context<Self>) {
-        if let Some(task) = search_process::clear_query_history(cx) {
-            let panel = self.search_panel.clone();
-            cx.spawn(async move |_, cx| {
-                if let Err(error) = task.await {
-                    let _ = panel.update(cx, |panel, cx| panel.history_clear_failed(error, cx));
-                }
-            }).detach();
-            return;
-        }
         let result = self.preferences.update(cx, |state, cx| state.clear_query_history(cx));
         if let Err(error) = result {
             self.search_panel.update(cx, |panel, cx| panel.history_clear_failed(error, cx));
@@ -302,8 +292,7 @@ impl Browser {
     }
     pub(super) fn quick_show(&mut self, cx: &mut Context<Self>) {
         self.suspend_operation_details(cx);
-        self.quick_folder.content.mode = preferred_quick_mode(
-            self.preferences.read(cx).prefs.search.global_mode, cx);
+        self.quick_folder.content.mode = self.preferences.read(cx).prefs.search.global_mode;
         let needs_resume = self.quick_presentation.hidden();
         let interrupted_dismissal = self.quick_transition.take().is_some();
         self.quick_blur = None;
@@ -370,14 +359,6 @@ impl Browser {
         if !self.quick_presentation.interactive() || self.quick_folder.path_request.is_some() { return; }
         let token = next();
         self.quick_folder.path_request = Some(token);
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
-        if let Some(task) = crate::search_process::locate_file(file.clone(), cx) {
-            cx.spawn(async move |owner, cx| {
-                let result = task.await;
-                let _ = owner.update(cx, |s, cx| s.finish_quick_location(token, result, cx));
-            }).detach();
-            return;
-        }
         let target = cx.background_executor().spawn(async move { fm_application::input_path::resolve_reveal(&file) });
         cx.spawn(async move |owner, cx| {
             let result = target.await;
@@ -408,23 +389,6 @@ impl Browser {
             return false;
         };
         if self.quick_folder.path_request.is_some() {
-            return true;
-        }
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
-        if let Some(task) = crate::search_process::open_path(path.clone(), cx) {
-            let token = next();
-            self.quick_folder.path_request = Some(token);
-            cx.spawn(async move |window, cx| {
-                let result = task.await;
-                let _ = window.update(cx, |browser, cx| {
-                    if browser.quick_folder.path_request != Some(token) { return; }
-                    browser.quick_folder.cancel_path();
-                    match result {
-                        Ok(()) => browser.quick_dismiss(false, cx),
-                        Err(error) => browser.search_panel.update(cx, |panel, cx| panel.path_error(error, cx)),
-                    }
-                });
-            }).detach();
             return true;
         }
         let request = crate::next();
@@ -468,17 +432,6 @@ impl Browser {
     }
     pub(crate) fn quick_document_search_entry(&mut self, term:String, cx:&mut Context<Self>) {
         if self.search_panel.read(cx).composing(cx) || self.quick_folder.pending.is_some(){return;}
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        if let Some(task) = crate::search_process::document_search(self.quick_folder.active.as_ref().map(|scope| scope.directory.path.clone()), term.clone(), cx) {
-            cx.spawn(async move |owner, cx| {
-                let result = task.await;
-                let _ = owner.update(cx, |host, cx| match result {
-                    Ok(()) => host.quick_dismiss(false, cx),
-                    Err(error) => host.operation_error(error, cx),
-                });
-            }).detach();
-            return;
-        }
         if app_lifecycle::primary_window(cx).is_none(){self.operation_error("主窗口不可用".into(),cx);return;}
         let root=self.quick_folder.active.as_ref().map(|s|s.directory.path.clone());
         self.quick_dismiss(false,cx);
@@ -602,23 +555,6 @@ impl Browser {
                 .filter(|row| row.available).map(|row| row.entry.file.clone())
         });
         let directory = self.quick_folder.active.clone();
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
-        if let Some(task) = crate::search_process::open_results(&search, directory.clone(), cx) {
-            let token = next();
-            self.quick_folder.handoff = Some(token);
-            cx.spawn(async move |window, cx| {
-                let result = task.await;
-                let _ = window.update(cx, |browser, cx| {
-                    if browser.quick_folder.handoff != Some(token) { return; }
-                    browser.quick_folder.handoff = None;
-                    match result {
-                        Ok(()) => browser.quick_dismiss(false, cx),
-                        Err(error) => browser.search_panel.update(cx, |panel, cx| panel.path_error(error, cx)),
-                    }
-                });
-            }).detach();
-            return;
-        }
         let Some(primary) = app_lifecycle::primary_window(cx) else {
             self.search_panel.update(cx, |panel,cx| panel.path_error("主窗口暂不可用".into(),cx));
             return;
@@ -1056,8 +992,3 @@ mod quick_folder_scope_tests {
         assert!(!state.complete_pending(abandoned));
     }
 }
-
-#[cfg(all(windows,feature="lertaro-qa",feature="experimental-compact-test-hooks"))]
-#[path="qa_scope21_flow.rs"] mod qa_scope21_flow;
-#[cfg(all(windows,feature="lertaro-qa",feature="experimental-compact-test-hooks"))]
-pub(super) use qa_scope21_flow::begin as begin_scope21_qa;

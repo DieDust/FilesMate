@@ -58,7 +58,9 @@ impl Browser {
         let session = Some(self.tabs[self.active].session.id);
         let changed_tab = self.sidebar_state.rendered_session.replace(session) != session;
         let immediate = changed_tab || theme.reduce_motion || theme.animation_ms == 0 || workspace_host::sidebar_resizing(self);
-        let active=workspace_host::sidebar_motion(self).borrow_mut().advance(expanded,retracted,immediate,Instant::now());
+        let duration = if immediate { Duration::ZERO }
+            else { Duration::from_millis((u64::from(theme.animation_ms) + 40).clamp(100, 240)) };
+        let active=workspace_host::sidebar_motion(self).borrow_mut().advance(expanded,retracted,duration,Instant::now());
         if active {w.request_animation_frame();cx.notify();}
     }
     pub(crate) fn sidebar_drag_cancel(&mut self,cx:&mut Context<Self>)->bool {

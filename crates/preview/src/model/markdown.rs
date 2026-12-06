@@ -9,11 +9,11 @@ mod highlight;
 #[path = "markdown_tests.rs"]
 mod tests;
 
-pub const MAX_SOURCE_BYTES: usize = 65_536;
-pub const MAX_NODES: usize = 4096;
-pub const MAX_BLOCKS: usize = 1024;
-pub const MAX_LINES: usize = 4096;
-pub const MAX_MODEL_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_RICH_SOURCE_BYTES: usize = 512 * 1024;
+pub const MAX_NODES: usize = 16_384;
+pub const MAX_BLOCKS: usize = 2048;
+pub const MAX_MODEL_BYTES: usize = MAX_SOURCE_BYTES + 4 * 1024 * 1024;
 pub const MAX_DESTINATION_BYTES: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +72,8 @@ fn span_bytes(spans: &Vec<Span>) -> usize {
     }).sum::<usize>()
 }
 impl Document {
+    pub fn source_only(&self) -> bool { self.render_truncated && self.blocks.is_empty() }
+
     pub fn view(&self, state: &ViewState) -> View<'_> {
         match state.mode { Mode::Rendered => View::Rendered(&self.blocks), Mode::Source => View::Source(&self.source) }
     }
@@ -86,7 +88,9 @@ impl Document {
                 BlockKind::TableRow { cells, alignments, .. } => cells.capacity() * std::mem::size_of::<TableCell>()
                     + cells.iter().map(|cell| span_bytes(&cell.spans)).sum::<usize>()
                     + alignments.capacity() * std::mem::size_of::<TableAlignment>(),
-                BlockKind::Code { language, text, tokens } => language.len() + text.len() + tokens.capacity() * std::mem::size_of::<CodeToken>(),
+                BlockKind::Code { language, text, tokens } => language.len()
+                    + if Arc::ptr_eq(&self.source, text) { 0 } else { text.len() }
+                    + tokens.capacity() * std::mem::size_of::<CodeToken>(),
                 _ => 0,
             }
         }).sum::<usize>() + self.images.capacity() * std::mem::size_of::<ImageAsset>()
@@ -140,10 +144,29 @@ pub fn parse(text: &str, already_truncated: bool, cancelled: impl Fn() -> bool) 
     let mut end = text.len().min(MAX_SOURCE_BYTES);
     while !text.is_char_boundary(end) { end -= 1; }
     let source: Arc<str> = text[..end].into();
-    let mut document = parser::parse(source, already_truncated || end < text.len(), &cancelled)?;
+    let source_truncated = already_truncated || end < text.len();
+    // Huge or exceptionally dense documents use the virtualized reader. Keep
+    // their complete source within the read budget without building a huge view tree.
+    if source.len() > MAX_RICH_SOURCE_BYTES {
+        return Ok(source_document(source, source_truncated));
+    }
+    let mut document = parser::parse(source, source_truncated, &cancelled)?;
+    if document.render_truncated {
+        return Ok(source_document(document.source, source_truncated));
+    }
     highlight::apply(&mut document, &cancelled)?;
-    if document.retained_bytes() > MAX_MODEL_BYTES { return Err(io::Error::new(io::ErrorKind::OutOfMemory, "Markdown model budget exceeded")); }
+    if document.retained_bytes() > MAX_MODEL_BYTES { return Ok(source_document(document.source, source_truncated)); }
     Ok(document)
+}
+
+pub(crate) fn source_document(source: Arc<str>, source_truncated: bool) -> Document {
+    Document {
+        source,
+        blocks: Vec::new(),
+        images: Vec::new(),
+        source_truncated,
+        render_truncated: true,
+    }
 }
 
 /// A non-Markdown file reuses the inert code presenter, never the Markdown
@@ -152,10 +175,18 @@ pub fn code_document(source: &str, presentation: &str, language: &str, truncated
     if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
     let bounded = |text: &str| { let mut end = text.len().min(MAX_SOURCE_BYTES); while !text.is_char_boundary(end) { end -= 1; } end };
     let source_end = bounded(source); let presentation_end = bounded(presentation);
-    let mut document = Document { source: source[..source_end].into(), images: Vec::new(),
+    let source_text: Arc<str> = source[..source_end].into();
+    let presentation_text = if source == presentation {
+        source_text.clone()
+    } else {
+        presentation[..presentation_end].into()
+    };
+    let mut document = Document { source: source_text, images: Vec::new(),
         source_truncated: truncated || source_end < source.len(), render_truncated: presentation_end < presentation.len(),
         blocks: vec![Block { range: 0..source_end, kind: BlockKind::Code {
-            language: language.into(), text: presentation[..presentation_end].into(), tokens: Vec::new(),
+            language: language.into(),
+            text: presentation_text,
+            tokens: Vec::new(),
         }, spans: Vec::new(), quote_depth: 0, indent: 0, anchor: None }] };
     highlight::apply(&mut document, &cancelled)?;
     if document.retained_bytes() > MAX_MODEL_BYTES { return Err(io::ErrorKind::OutOfMemory.into()); }

@@ -28,7 +28,7 @@ impl Render for Preview {
             .h(px(crate::chrome_ui::metrics(&self.theme).control_height - 6.))
             .bg(ui_style::surface(&self.theme, self.theme.panel))
             .border_color(rgb(self.theme.border))
-            .shadow_md()
+            .shadow(ui_style::elevation::shadows(&self.theme, ui_style::elevation::Elevation::Floating))
     }
 }
 

@@ -52,6 +52,8 @@ pub(crate) fn toggle(s: &mut Browser, cx: &mut Context<Browser>) {
         s.selected_file.borrow_mut().inspector_images.clear(cx);
         for tab in &mut s.tabs { suspend(tab, cx); }
         crate::app_lifecycle::schedule_memory_release(cx);
+    } else {
+        s.release_file_context_warmth();
     }
     s.preview_sidebar = value.open;
     s.preview_resize = None;
@@ -208,14 +210,38 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
         || tab.panes.inspector_request.matches(&entry)
             && super::inspector_pdf::owner_matches(tab, &s.selected_file)
             && tab.panes.inspector_request.ticket().is_some_and(|ticket| tab.session.accepts(ticket));
-    let office_entry = (!entry.is_dir && crate::office_native::eligible(&entry.file.path)).then(|| entry.clone());
     if !current {
         media_controls::MediaView::attach(
             &mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
         super::inspector_pdf::request(s, entry, cx);
     }
-    crate::office_native::NativeOffice::attach(&mut s.tabs[s.active].inspector_pdf.office,
-        office_entry.as_ref().map(|entry| (&entry.file, (entry.size, entry.modified_ms))), cx);
+}
+
+fn current_document(s:&Browser)->Option<std::sync::Arc<fm_application::preview_model::markdown::Document>> {
+    let tab=&s.tabs[s.active];
+    if tab.preview_mode!=preview_window::PaneMode::Preview || !tab.inspector_pdf.admitted{return None;}
+    let selected=s.selected_file.borrow();
+    let selected=selected.current()?;
+    let (_,file)=tab.primary.as_ref()?;
+    if file.id.volume!=selected.selection.file.volume || file.id.object!=selected.selection.file.object
+        || file.path!=selected.selection.file.path{return None;}
+    match &selected.preview {
+        fm_application::preview_model::Field::Ready(fm_application::preview_model::Preview::Markdown(document))=>Some(document.clone()),
+        _=>None,
+    }
+}
+
+fn office_section(s:&mut Browser,session:u64,document:&std::sync::Weak<fm_application::preview_model::markdown::Document>,
+    command:u64,cx:&mut Context<Browser>){
+    if !show(s){return;}
+    let tab=&mut s.tabs[s.active];
+    if tab.session.id!=session || tab.preview_mode!=preview_window::PaneMode::Preview || !tab.inspector_pdf.admitted{return;}
+    let state=&mut tab.inspector_pdf;
+    if state.office_pages.belongs_to(document) &&
+        state.office.as_ref().is_none_or(|office|!crate::office_native::NativeOffice::showing(office,cx)) &&
+        state.office_navigation.act(command,&mut state.office_pages) {
+        cx.notify();
+    }
 }
 pub(crate) fn render(
     s: &mut Browser,
@@ -253,21 +279,50 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,frame,cx));
     let overlay = s.menu || s.view_menu.open || s.approved_chrome.has_popup() || s.file_context.menu.is_some()
         || s.naming.is_some() || s.batch_rename.is_some() || s.lock_owners.is_some() || s.tag_selection_visible();
-    let office_summary = s.tabs[s.active].inspector_pdf.office_summary;
-    let office = &s.tabs[s.active].inspector_pdf.office;
+    let full_document=current_document(s);
+    let office_entry=s.tabs[s.active].panes.inspector_entry.as_ref().filter(|entry|
+        !entry.is_dir && s.tabs[s.active].preview_mode==preview_window::PaneMode::Preview
+            && crate::office_native::eligible(&entry.file.path)
+            && s.tabs[s.active].primary.as_ref().is_some_and(|(_,file)|entry.file==*file)
+    ).cloned();
+    let state=&mut s.tabs[s.active].inspector_pdf;
+    let office_summary = state.office_summary.unwrap_or_else(|| office_entry.as_ref()
+        .is_some_and(|entry| crate::office_native::prefers_builtin(&entry.file.path)));
+    let native_requested=state.admitted && (!office_summary || (!state.loading && full_document.is_none()));
+    crate::office_native::NativeOffice::attach(&mut state.office,
+        office_entry.as_ref().filter(|_|native_requested).map(|entry|(&entry.file,(entry.size,entry.modified_ms))),cx);
+    state.office_pages.sync(office_entry.as_ref().map_or(std::path::Path::new(""),|entry|entry.file.path.as_path()),
+        full_document.as_ref());
+    let office = &state.office;
     if let Some(office) = office {
-        crate::office_native::NativeOffice::suspend(office, overlay || office_summary, cx);
+        crate::office_native::NativeOffice::suspend(office, overlay, cx);
     }
     let office_anchor = office.as_ref().and_then(|view| crate::office_native::NativeOffice::standalone_anchor(view, cx));
-    let office_notice = office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx));
+    let office_notice = office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx))
+        .or_else(||office_entry.as_ref().map(|_|fm_settings::localization::tr("preview.office.read_only").into()));
     let office_showing = office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::showing(view, cx));
-    let office_switch = office_anchor.as_ref().map(|_| s.view_available_control(54026,
+    let worksheet = (!office_showing).then(||state.office_pages.worksheet()).flatten();
+    let sheet_reading=worksheet.is_some();
+    state.worksheet.sync(worksheet);
+    let slide_document=(!office_showing).then(||state.office_pages.document().cloned()).flatten();
+    let slide_reading=slide_document.is_some();
+    let office_switch = office_entry.as_ref().filter(|entry| full_document.is_some()
+        && crate::office_native::builtin_view(&entry.file.path)).map(|_| s.view_available_control(54026,
         fm_settings::localization::tr(if office_summary { "preview.office.original_layout" } else { "preview.office.document_content" }),
-        true, |host, cx| {
+        true, move |host, cx| {
             let state = &mut host.tabs[host.active].inspector_pdf;
-            state.office_summary = !state.office_summary;
+            state.office_summary = Some(!office_summary);
             cx.notify();
         }, cx));
+    let office_focus=(slide_reading||sheet_reading).then(||{
+        s.tabs[s.active].inspector_pdf.office_navigation.focus.get_or_insert_with(||cx.focus_handle()).clone()
+    });
+    let office_body_width=(preview_width-2.*inset).max(0.);
+    let sheet_body=sheet_reading.then(||{
+        let office=&mut s.tabs[s.active].inspector_pdf;
+        let focus=office.worksheet_focus.get_or_insert_with(||cx.focus_handle()).clone();
+        office.worksheet.render(&t,office_body_width,focus)
+    });
     let folder_footer=super::inspector_folder::footer(s,frame,cx);
     let tab = &s.tabs[s.active];
     let archive_catalog=if tab.preview_mode==preview_window::PaneMode::Preview && tab.inspector_pdf.admitted {
@@ -339,15 +394,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let content_only = tab.primary.as_ref().is_some_and(|(_, file)| preview_window::is_epub(&file.path) || crate::office_native::eligible(&file.path));
     let document_mode = if content_only { fm_application::preview_model::markdown::Mode::Rendered } else { s.selected_file.borrow().document_mode() };
     let wrap=compact || settings(s).get().wrap;
-    let document = if !office_showing && preview_mode == preview_window::PaneMode::Preview && tab.inspector_pdf.admitted {
-        s.selected_file.borrow().current().and_then(|selected| {
-            let matches = tab.primary.as_ref().is_some_and(|(_, file)|
-                file.id.volume == selected.selection.file.volume && file.id.object == selected.selection.file.object
-                && file.path == selected.selection.file.path);
-            if !matches { return None; }
-            match &selected.preview { fm_application::preview_model::Field::Ready(fm_application::preview_model::Preview::Markdown(document)) => Some(document.clone()), _ => None }
-        })
-    } else { None };
+    let document=(!office_showing && !sheet_reading).then(||slide_document.or_else(||full_document.clone())).flatten();
     let markdown_images = {
         let mut selected = s.selected_file.borrow_mut();
         selected.markdown_navigation.sync(document.as_ref());
@@ -367,19 +414,22 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let binary_reading=binary_sample&&document_mode==fm_application::preview_model::markdown::Mode::Source;
     let binary_hex=if binary_reading{preview_window::binary_model::hex_text(document.as_deref()).map(str::to_owned)}else{None};
     let binary_status=fm_settings::localization::render(&preview_window::binary_model::sample_status(&tab.preview));
+    let source_fallback = document.as_ref().is_some_and(|document| document.source_only());
     let text_reading=preview_mode==preview_window::PaneMode::Preview && !preview_has_visual && !pdf_reading
         && (binary_reading || tab.primary.as_ref().is_some_and(|(_,f)|preview_window::text_reader::supported(&f.path)))
-        && (document.is_none()||is_code||document_mode==fm_application::preview_model::markdown::Mode::Source);
+        && (document.is_none()||is_code||source_fallback||document_mode==fm_application::preview_model::markdown::Mode::Source);
     let reader=s.selected_file.borrow().markdown_navigation.reader.clone();
     let reader_route_file=tab.primary.as_ref().map(|(_,f)|f.clone());
-    let markdown_reading = document.is_some() && !is_code && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
+    let markdown_reading = document.is_some() && !is_code && !source_fallback
+        && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
     let find_available = !compact && (text_reading || markdown_reading && !office_showing);
     let find_reader = if markdown_reading { s.selected_file.borrow().markdown_navigation.rendered_reader.clone() } else { reader.clone() };
     let reader_find = find_reader.clone();
     let reader_cancel = find_reader.clone();
     let reader_navigation = find_reader.clone();
 
-    let markdown_width = (preview_width - 2. * inset).max(0.);
+    let body_width=office_body_width;
+    let markdown_width=tab.inspector_pdf.office_navigation.body_width(body_width,slide_reading);
     let document_toolbar = preview_window::markdown_view::layout::toolbar(preview_window::text_reader::find_model::toolbar_budget(markdown_width,t.gap,false), preview_window::common_header::metrics(&t).mode_font, t.gap);
     let header_name = tab.primary.as_ref().map(|(_,file)|file.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .unwrap_or_else(||fm_settings::localization::tr("预览").to_owned());
@@ -388,6 +438,27 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let document_choices = crate::ui_style::ChoiceGroup::new(("inspector-document-mode", preview_session),
         Some(if document_mode==fm_application::preview_model::markdown::Mode::Rendered {54021} else {54022}), &t)
         .transparent_segments(preview_window::common_header::metrics(&t).mode_height*0.5);
+    let office_actions=(slide_reading||sheet_reading).then(||{
+        use preview_window::office_navigation as nav;
+        let document=std::sync::Arc::downgrade(full_document.as_ref().unwrap());
+        let owner=cx.weak_entity();
+        let mouse_doc=document.clone();
+        let invoke:nav::Select=Rc::new(move|command,_,cx|{
+            let _=owner.update(cx,|s,cx|office_section(s,preview_session,&mouse_doc,command,cx));
+        });
+        let route_doc=document.clone();
+        let route:nav::Route=Rc::new(move|command|{
+            let document=route_doc.clone();
+            semantic::Route::Button{key:"office-section", run:Rc::new(move|s,cx|office_section(s,preview_session,&document,command,cx))}
+        });
+        (invoke,route,document)
+    });
+    let office_bar=office_actions.as_ref().map(|(invoke,route,_)|{
+        let state=&s.tabs[s.active].inspector_pdf;
+        state.office_navigation.toolbar(&state.office_pages,slide_reading,&t,frame,invoke,route)
+    });
+    let office_key_focus=office_focus.clone();
+    let office_key_doc=office_actions.as_ref().map(|(_,_,doc)|doc.clone());
     let panel = inspector_panel(preview_width, &t)
                 .when(compact, |d| d.mr_0().mb_0().p(px(inset)).gap(px(t.gap * 0.6)))
                 // A real scoped action wins before Browser's global Ctrl+F.
@@ -413,6 +484,22 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                         preview_window::text_reader::find_ui::host_key(&reader_navigation, event, w, cx);
                     }
                 })
+                .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{
+                    use preview_window::office_navigation as nav;
+                    let Some(doc)=&office_key_doc else{return};
+                    let state=&s.tabs[s.active].inspector_pdf;
+                    let key=&e.keystroke;
+                    let command=if office_key_focus.as_ref().is_some_and(|focus|focus.is_focused(w)){
+                        nav::Navigation::key(key,&state.office_pages)
+                    }else if sheet_reading && state.worksheet_focus.as_ref().is_some_and(|f|f.is_focused(w))
+                        && key.modifiers.control && !key.modifiers.alt && !key.modifiers.shift {
+                        match key.key.as_str(){"pageup"=>Some(nav::PREVIOUS),"pagedown"=>Some(nav::NEXT),_=>None}
+                    }else{None};
+                    if let Some(command)=command{
+                        office_section(s,preview_session,doc,command,cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(div().id("inspector-filename-header").w_full().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
                     .border_b_1().border_color(preview_window::common_header::divider_color(&t))
                     .child(semantic::element(div().id("inspector-filename").flex_1().min_w_0().overflow_hidden()
@@ -473,9 +560,10 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                 ))
                 .children(pdf_controls)
                 .children(office_notice.map(|text| crate::office_native::notice(&t, text, office_switch.map(IntoElement::into_any_element))))
+                .children(office_bar)
                 .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col()
-                  .child(pdf_body.or(image_body).unwrap_or_else(||
-                    div()
+                  .child(pdf_body.or(image_body).unwrap_or_else(||{
+                    let body=div()
                         .id("preview-body-scroll")
                         .relative()
                         .flex_1()
@@ -483,8 +571,8 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                         .min_w_0()
                         .w_full()
                         .overflow_scroll()
-                        .when(markdown_reading||text_reading, |d| d.overflow_hidden())
-                        .when(!markdown_reading&&!text_reading, |d| d.track_scroll(&document_scroll))
+                        .when(markdown_reading||text_reading||sheet_reading, |d| d.overflow_hidden())
+                        .when(!markdown_reading&&!text_reading&&!sheet_reading, |d| d.track_scroll(&document_scroll))
                         .child(canvas(
                             move |b, w, cx| {
                                 let height = f32::from(b.size.height);
@@ -504,7 +592,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                 .flex_col()
                                 .w_full()
                                 .min_w_0()
-                                .when(markdown_reading||text_reading, |d| d.h_full().min_h_0())
+                                .when(markdown_reading||text_reading||sheet_reading, |d| d.h_full().min_h_0())
                                 .gap(px(t.gap))
                                 .when_some(media, |d, media| {
                                     d.child(media_controls::MediaView::element_in_viewport(
@@ -536,7 +624,8 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                                     54024,63,fm_platform_windows::accessibility::Role::Label,binary_status.clone(),None,None,&frame))
                                                 .child(semantic::element(preview_window::text_reader::render(preview_window::binary_model::display_hex(hex),&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63}),
                                                     134,63,fm_platform_windows::accessibility::Role::Label,hex.clone(),None,None,&frame))
-                                        } else if let Some(document) = &document { preview_window::markdown_view::render_with_options(document,document_mode,&t,&markdown_images,&s.selected_file.borrow().markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,63,preview_session,reader_route_file.as_ref().unwrap()) }
+                                        } else if let Some(body)=sheet_body {body}
+                                        else if let Some(document) = &document { preview_window::markdown_view::render_with_options(document,document_mode,&t,&markdown_images,&s.selected_file.borrow().markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,63,preview_session,reader_route_file.as_ref().unwrap()) }
                                         else if text_reading {
                                              let binding = preview_window::text_reader::Binding { session: preview_session,
                                                  file: reader_route_file.clone().unwrap(), frame: frame.clone(), parent: 63 };
@@ -556,8 +645,13 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                     None,
                                     &frame,
                                 ))),
-                        ).into_any_element()
-                  )).children(office_anchor))
+                        ).into_any_element();
+                    if let Some(((action,route,_),focus))=office_actions.as_ref().zip(office_focus) {
+                        let state=&s.tabs[s.active].inspector_pdf;
+                        state.office_navigation.with_body(&state.office_pages,body_width,slide_reading,
+                            body,&t,frame,action.clone(),route.clone(),focus)
+                    }else{body}
+                  })).children(office_anchor))
                 .when_some(folder_footer,|d,footer|d.child(footer))
                 .when_some(archive_status,|d,status|d.child(semantic::element(
                     preview_window::catalog_body::status_bar(&status,&t),54025,63,
@@ -596,6 +690,17 @@ fn with_width_divider(s: &Browser, w: &Window, frame: &semantic::Frame, theme: &
         .flex_shrink_0().cursor(CursorStyle::ResizeLeftRight)
         .track_focus(&focus)
         .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+            if e.click_count == 2 && !e.modifiers.modified() {
+                let state = settings(s);
+                let mut value = state.get();
+                value.width_ratio = None;
+                state.set(value);
+                s.preview_resize = None;
+                w.focus(&mouse_focus);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             s.preview_resize = Some(Resize {
                 origin: e.position.x,
                 displayed_width: preview_width,

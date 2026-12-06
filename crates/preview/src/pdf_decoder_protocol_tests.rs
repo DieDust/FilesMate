@@ -60,7 +60,7 @@ fn missing_non_finite_or_unreasonable_pdf_metadata_is_rejected() {
 #[test]
 fn png_dimensions_are_checked_even_when_pdf_json_claims_valid_geometry() {
     let request = request();
-    for (width, height) in [(2001, 1), (1415, 1415)] {
+    for (width, height) in [(2001, 1), (1733, 1733)] {
         let png = png(width, height); let h = header(&request, &png);
         assert!(decode_response(&packet(&h, &png), &request, true).is_err());
     }
@@ -82,7 +82,7 @@ fn non_pdf_images_keep_their_one_megabyte_limit_and_cannot_receive_pdf_metadata(
 
 #[test]
 fn pdf_mode_does_not_widen_limits_for_conflicting_or_invalid_requests() {
-    for edge in [0, 2001, u32::MAX] {
+    for edge in [0, fm_platform_windows::pdf_preview::MAX_EDGE + 1, u32::MAX] {
         let mut r = request(); r.pdf_edge = Some(edge); assert!(request_kind(&r).is_err());
     }
     for kind in 0..3 {
@@ -126,5 +126,10 @@ fn office_text_protocol_stays_separate_and_needs_no_pdf_geometry() {
     let mut h = header(&r, &[]); h.pages = 0; h.page_size = None; h.text = Some("bounded office content".into());
     let frame = decode_response(&packet(&h, &[]), &r, true).unwrap();
     assert_eq!(frame.text.as_deref(), Some("bounded office content")); assert!(frame.page_size.is_none());
+    let content_limit = crate::office::content::WIRE;
+    h.text = Some("x".repeat(content_limit));
+    assert_eq!(decode_response(&packet(&h, &[]), &r, true).unwrap().text.unwrap().len(), content_limit);
+    h.text = Some("x".repeat(content_limit + 1));
+    assert!(decode_response(&packet(&h, &[]), &r, true).is_err());
     h.text = None; assert!(decode_response(&packet(&h, &[]), &r, true).is_err());
 }

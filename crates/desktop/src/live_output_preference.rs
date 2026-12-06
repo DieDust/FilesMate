@@ -13,7 +13,6 @@ pub(crate) fn init(profile:&Path){STATE.get_or_init(||{
  Mutex::new(State{file,invalid:parsed.is_err(),choice:parsed.ok().flatten()})
  });}
 pub(crate) fn saved()->Option<PathBuf>{
-    if crate::search_process::manager() { return crate::search_process_index::observe(|view| view.output_parent.clone()); }
 STATE.get()?.lock().ok()?.choice.as_ref().map(|v|v.path.clone())}
 fn identity(path:&Path)->Result<(u64,u64),String>{if !local(path){return Err("请选择本地绝对目录".into())}let meta=std::fs::symlink_metadata(path).map_err(|_|"保存位置不存在或不可访问，请重新选择")?;if !meta.is_dir()||meta.file_attributes()&0x400!=0{return Err("保存位置不是普通本地目录，请重新选择".into())}
  let v=fm_platform_windows::locate(path).map_err(|_|"保存位置身份无法验证，请重新选择")?;Ok((v.id.volume,v.id.object))}

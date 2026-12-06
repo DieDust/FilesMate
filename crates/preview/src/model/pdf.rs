@@ -4,8 +4,7 @@
 
 pub const MIN_PERCENT: u16 = 25;
 pub const MAX_PERCENT: u16 = 400;
-pub const MAX_RENDER_EDGE: u32 = 2000;
-pub const MAX_RENDER_PIXELS: u64 = 2_000_000;
+pub use fm_platform_windows::pdf_preview::{MAX_EDGE as MAX_RENDER_EDGE, MAX_PIXELS as MAX_RENDER_PIXELS, Quality};
 const MAX_LAYOUT_DIP: f64 = 1_000_000.;
 const ZOOM_STEPS: &[u16] = &[25, 33, 50, 67, 75, 90, 100, 110, 125, 150, 175, 200, 250, 300, 350, 400];
 
@@ -64,10 +63,11 @@ pub struct RenderKey { pub revision: u64, pub page: u32, pub rotation: Rotation,
 pub struct State {
     page: u32, pages: u32, mode: Mode, rotation: Rotation, revision: u64,
     effective_percent: f32, planned_edge: Option<u32>,
+    quality: Quality,
 }
 impl Default for State {
     fn default() -> Self { Self { page: 0, pages: 0, mode: Mode::FitPage, rotation: Rotation::R0, revision: 1,
-        effective_percent: 100., planned_edge: None } }
+        effective_percent: 100., planned_edge: None, quality: Quality::Standard } }
 }
 impl State {
     pub fn page(&self) -> u32 { self.page }
@@ -79,6 +79,13 @@ impl State {
     pub fn can_prev(&self) -> bool { self.pages > 0 && self.page > 0 }
     pub fn can_next(&self) -> bool { self.pages > 0 && self.page < self.pages - 1 }
     pub fn effective_percent(&self) -> f32 { self.effective_percent }
+    pub fn quality(&self) -> Quality { self.quality }
+    pub fn set_quality(&mut self, quality: Quality) -> bool {
+        if self.quality == quality { return false; }
+        self.quality = quality;
+        self.changed();
+        true
+    }
     fn changed(&mut self) { self.revision = self.revision.wrapping_add(1).max(1); self.planned_edge = None; }
     /// Call for every new identity/version, even if it has the same path/page count.
     /// This invalidates geometry keys; the host separately cancels its old worker.
@@ -121,7 +128,7 @@ impl State {
     /// Recompute on resize/DPI changes. Call before zoom actions so stepping from
     /// FitPage/FitWidth starts at the actual displayed scale, not a hardcoded 100%.
     pub fn painting(&mut self, native_page: Size, viewport: Viewport) -> Option<Painting> {
-        let Some(painting) = Painting::new(native_page, viewport, self.mode, self.rotation) else {
+        let Some(painting) = Painting::with_quality(native_page, viewport, self.mode, self.rotation, self.quality) else {
             if self.planned_edge.is_some() { self.changed(); }
             return None;
         };
@@ -160,6 +167,10 @@ pub struct Painting {
 }
 impl Painting {
     pub fn new(native_page: Size, viewport: Viewport, mode: Mode, rotation: Rotation) -> Option<Self> {
+        Self::with_quality(native_page, viewport, mode, rotation, Quality::Standard)
+    }
+
+    pub(crate) fn with_quality(native_page: Size, viewport: Viewport, mode: Mode, rotation: Rotation, quality: Quality) -> Option<Self> {
         if !native_page.valid() || !viewport.valid() { return None; }
         let (width, height) = if rotation.swaps_axes() { (native_page.height, native_page.width) } else { (native_page.width, native_page.height) };
         let width = f64::from(width); let height = f64::from(height);
@@ -176,13 +187,14 @@ impl Painting {
         if !page_size.valid() || !effective_percent.is_finite() { return None; }
         // This is the only DIP -> physical conversion. Rotation changes aspect,
         // not the amount of detail needed along the longest page edge.
-        let desired = target_width.max(target_height) * f64::from(viewport.scale);
+        let (edge_limit, pixel_limit, detail) = quality.limits();
+        let desired = target_width.max(target_height) * f64::from(viewport.scale) * detail;
         let requested_edge = desired.ceil().clamp(1., f64::from(u32::MAX)) as u32;
-        let mut low = 1; let mut high = requested_edge.min(MAX_RENDER_EDGE);
+        let mut low = 1; let mut high = requested_edge.min(edge_limit);
         while low < high {
             let edge = low + (high - low + 1) / 2;
             let pixels = pixels_for_edge(width, height, edge);
-            if u64::from(pixels.width) * u64::from(pixels.height) <= MAX_RENDER_PIXELS { low = edge; } else { high = edge - 1; }
+            if u64::from(pixels.width) * u64::from(pixels.height) <= pixel_limit { low = edge; } else { high = edge - 1; }
         }
         let render_edge = low;
         let content_size = Size::new(page_size.width.max(viewport.width), page_size.height.max(viewport.height));
@@ -218,6 +230,25 @@ impl Painting {
         let anchor = previous.document_anchor(Point::new(previous.viewport.width * 0.5, previous.viewport.height * 0.5), previous_scroll);
         self.scroll_for_anchor(anchor, Point::new(self.viewport.width * 0.5, self.viewport.height * 0.5))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn high_quality_only_changes_the_raster() {
+    let mut state = State::default();
+    let page = Size::new(612., 792.);
+    let viewport = Viewport::new(1410., 1600., 1.5);
+    let standard = state.painting(page, viewport).unwrap();
+    let old_key = state.render_key(&standard);
+    assert!(state.set_quality(Quality::High));
+    let high = state.painting(page, viewport).unwrap();
+    assert_eq!(high.page_size, standard.page_size);
+    assert_eq!(high.effective_percent, standard.effective_percent);
+    assert!(high.render_edge > standard.render_edge);
+    assert!(u64::from(high.pixel_size.width) * u64::from(high.pixel_size.height) <= MAX_RENDER_PIXELS);
+    assert!(!state.accepts(&old_key));
+    state.reset();
+    assert_eq!(state.quality(), Quality::High);
 }
 
 fn pixels_for_edge(width: f64, height: f64, edge: u32) -> PixelSize {

@@ -24,7 +24,7 @@ fn excluded(path: &[String]) -> bool {
     let at = |index| path.get(index).map_or("", String::as_str);
     match (at(0), at(1)) {
         ("collection", _) | ("context_menu", "known_entries")
-        | ("extensions", "shell_menu_icons_v1")
+        | ("extensions", "shell_menu_icons_v1" | "main_window_placement_v1")
         | ("search", "live_resume_intents" | "history") => true,
         _ => false,
     }

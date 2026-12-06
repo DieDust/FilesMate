@@ -81,11 +81,6 @@ enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel { Offer, Receipt }
 
-#[cfg(all(windows, feature = "lertaro-runtime"))]
-pub(crate) fn receipt_open(cx: &App) -> bool {
-    cx.try_global::<State>().is_some_and(|state| state.panel == Some(Panel::Receipt))
-}
-
 struct State {
     owner: Option<Owner>,
     operations: Entity<OperationHub>,
@@ -215,8 +210,6 @@ fn input_idle() -> bool {
 fn installation_safe(cx: &mut App, mode: Mode, prefs: Policy) -> bool {
     if app_lifecycle::exiting() { return false; }
     if mode == Mode::Automatic && (automatic_paused(cx.global::<State>(), prefs) || !input_idle()) { return false; }
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
-    if crate::lertaro_live_setup::busy() { return false; }
     let hub = cx.global::<State>().operations.read(cx);
     if !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some()
         || hub.history_pending.is_some() { return false; }

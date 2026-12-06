@@ -103,6 +103,11 @@ impl FileFocus {
 }
 
 pub enum Command {
+    /// Completed file operations from this process, independent of native watches.
+    FileOperationChanged {
+        paths: Vec<PathBuf>,
+        rename: Option<(LocatedFile, LocatedFile)>,
+    },
     FolderSizeValidatePending { original:crate::folder_size::Binding,
         binding:crate::folder_size::Binding, request:u64, root:LocatedFile,target:LocatedFile,
         reply:SyncSender<std::result::Result<FolderSizePendingReceipt,String>> },
@@ -1054,6 +1059,64 @@ fn size_event_for(root:&std::path::Path,path:&std::path::Path)->bool {
         || root.strip_prefix(&path).is_some_and(|r|r.starts_with("005c"))
 }
 fn recursive_watch(p: &Panel) -> bool { p.watch_recursive || p.options.query_subtree || p.options.search.is_some() }
+
+fn reconcile_file_operation(
+    catalog: &mut Catalog,
+    panels: &mut HashMap<u64, Panel>,
+    paths: Vec<PathBuf>,
+    rename: Option<(LocatedFile, LocatedFile)>,
+) {
+    let renamed = rename
+        .and_then(|(source, destination)| catalog.apply_completed_rename(&source, &destination).ok())
+        .unwrap_or_default();
+    let paths: std::collections::HashSet<_> = paths.into_iter().collect();
+    let parents: std::collections::HashSet<_> = paths.iter().filter_map(|path| path.parent()).collect();
+    let affected: std::collections::HashSet<_> = paths.iter()
+        .flat_map(|path| {
+            // The operation often reports both the child and its target directory.
+            // A reported parent already covers membership without scanning its parent too.
+            if parents.contains(path.as_path()) {
+                catalog.directories_at(path)
+            } else {
+                catalog.affected(path)
+            }.unwrap_or_default()
+        })
+        .collect();
+    let clock = catalog.folder_size_clock();
+    for panel in panels.values_mut().filter(|panel| !panel.cancel.is_cancelled()) {
+        if paths.iter().any(|path| size_event_for(&panel.path, path)) {
+            clock.changed(panel.root.0);
+            panel.dirty = true;
+        }
+        let mut refresh = false;
+        for &directory in &affected {
+            if !catalog.contains(panel.root, directory).unwrap_or(false) {
+                continue;
+            }
+            if renamed.contains(&directory) {
+                panel.scan_epoch = panel.scan_epoch.wrapping_add(1);
+                panel.dirty = true;
+                panel.projection_dirty = true;
+                panel.preview_changed = true;
+                panel.publish_urgent = true;
+            } else if directory == panel.root || recursive_watch(panel) {
+                panel.reuse_expansion = false;
+                if matches!(catalog.state(directory), Ok(LoadState::Complete | LoadState::Empty)) {
+                    let _ = catalog.set_state(directory, LoadState::Unknown);
+                }
+                if catalog.expanded(panel.ticket.session, directory).unwrap_or(false)
+                    && catalog.db_enqueue_refresh(panel.ticket.session, directory).is_ok()
+                {
+                    refresh = true;
+                }
+            }
+        }
+        if refresh {
+            panel.running = true;
+            panel.dirty = true;
+        }
+    }
+}
 fn coverage_target_valid(c:&Catalog,p:&Panel)->bool{
     p.coverage.subtree_target().is_none_or(|(row,file)|c.entry(row).is_ok_and(|entry|entry.file==*file&&entry.is_dir&&!entry.is_link))
 }
@@ -2004,6 +2067,7 @@ fn run(
             };
             match event {
                 Ok(e) => {
+                    #[cfg(test)] if cache_change_tests::suppress(&e.paths) { continue; }
                     #[cfg(test)] cache_change_tests::observe(&e.paths);
                     if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("watch_event",std::path::Path::new(""),serde_json::json!({"kind":format!("{:?}",e.kind),"paths":e.paths}));}
                     // A native event may concern a descendant not materialized in the catalog.
@@ -2752,6 +2816,10 @@ fn handle_queued(
     reads: &mut Reads,
 ) {
     let QueuedCommand{command,mut completion}=queued;
+    if let Command::FileOperationChanged { paths, rename } = command {
+        reconcile_file_operation(c, panels, paths, rename);
+        return;
+    }
     if fm_contracts::pipeline_timing::enabled(){use fm_contracts::pipeline_timing::{mark,Phase,Key};match &command {
       Command::Open{ticket,..}=>mark(Phase::ActorOpen,Some(Key::new(*ticket,0)),0),
       Command::ExpandObserved{ticket,row,..}|Command::Expand{ticket,row,..}=>{let mut k=Key::new(*ticket,0);k.offset=row.0 as u64;mark(Phase::ActorExpand,Some(k),0)},

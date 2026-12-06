@@ -55,7 +55,7 @@ impl Browser {
         help: Option<&str>,
         enabled: bool,
         checked: Option<bool>,
-        body: Div,
+        body: Stateful<Div>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -67,7 +67,7 @@ impl Browser {
         });
         let click = run.clone();
         let key = run.clone();
-        let mut body = body.id(("lock-owner-control", id)).track_focus(&focus).tab_stop(enabled)
+        let mut body = body.track_focus(&focus).tab_stop(enabled)
             .when(enabled, |d| d.cursor_pointer()
                 .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
                     if !event.is_keyboard() {
@@ -117,7 +117,7 @@ impl Browser {
             .when(enabled, |d| d.hover(|d| d.bg(ui_style::command_hover_surface(t, false))))
             .child(ui_style::checkbox(checked, t))
             .when(show_label, |d| d.child(label.to_owned()));
-        self.lock_owner_control(id, id, label, Some(label), enabled, Some(checked), row, action, cx)
+        self.lock_owner_control(id, id, label, Some(label), enabled, Some(checked), row.id(("lock-owner-control", id)), action, cx)
     }
 
     fn lock_owner_button(
@@ -137,22 +137,22 @@ impl Browser {
         let height = control_height(t);
         let accent = enabled && matches!(tone, Tone::Primary | Tone::Danger);
         let outline = matches!(tone, Tone::Secondary);
-        let bg = if matches!(tone, Tone::Danger) { t.danger } else { t.accent };
-        let ink = if accent { t.on_accent } else if enabled { t.text } else { t.disabled };
-        let body = div().h(px(height)).flex_none().flex().items_center().justify_center().gap(px(6.))
+        use ui_style::button::{Face, Tone as FaceTone};
+        let face = Face::new(t, match tone {
+            Tone::Ghost => FaceTone::Quiet, Tone::Primary => FaceTone::Primary,
+            Tone::Secondary => FaceTone::Neutral, Tone::Danger => FaceTone::DangerSolid,
+        }, enabled);
+        let ink = face.ink;
+        let body = face.feedback(div().id(("lock-owner-control", id)).h(px(height)).flex_none().flex().items_center().justify_center().gap(px(6.))
             .rounded(px(ui_style::CornerRadii::new(t).control))
             .text_size(px(t.font_size)).text_color(rgb(ink))
             .when(icon_only, |d| d.w(px(height)))
             .when(!icon_only, |d| d.px(px(9.)))
             .when(outline, |d| d.border_1().border_color(rgb(t.border))
                 .bg(ui_style::surface(t, t.raised)))
-            .when(accent, |d| d.bg(ui_style::surface(t, bg)).font_weight(FontWeight::SEMIBOLD))
-            .when(enabled, |d| d.hover(|d| {
-                let fill = if accent { ui_style::control_state::selected_hover_rgb(ink, bg) } else { t.hover };
-                d.bg(ui_style::surface(t, fill))
-            }))
+            .when(accent, |d| d.bg(ui_style::surface(t, face.fill)).font_weight(FontWeight::SEMIBOLD))
             .when_some(icon, |d, glyph| d.child(ui_style::glyph(glyph, t.font_size, ink)))
-            .when(!icon_only, |d| d.child(div().whitespace_nowrap().child(label.to_owned())));
+            .when(!icon_only, |d| d.child(div().whitespace_nowrap().child(label.to_owned()))));
         self.lock_owner_control(id, runtime_id, label, help.or(icon_only.then_some(label)), enabled, None, body, action, cx)
     }
 
@@ -301,10 +301,11 @@ impl Browser {
             rows = rows.child(div().p(px(padding)).w_full().text_color(rgb(t.muted)).child(tr(key)));
         }
         let tree = div().relative().flex_1().min_h_0().w_full().child(rows)
-            .child(owner_scrollbar(&state, t.muted));
+            .child(owner_scrollbar(&state, &t));
         let mut panel = div().id("lock-owner-card").w(px(width)).h(px(height)).min_h_0().min_w_0().overflow_hidden()
             .p(px(padding)).rounded(px(radius.surface)).border_1().border_color(rgb(t.border))
-            .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating)).shadow_md()
+            .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
             .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
             .flex().flex_col().gap(px(gap))
             .child(title).when(show_pathbar, |d| d.child(pathbar))
@@ -394,7 +395,7 @@ impl Browser {
     }
 }
 
-fn owner_scrollbar(state: &State, ink: u32) -> impl IntoElement {
+fn owner_scrollbar(state: &State, theme: &ThemeSnapshot) -> impl IntoElement + use<> {
     let measure = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let measured = measure.clone();
     let paint_scroll = state.scroll.clone();
@@ -402,13 +403,15 @@ fn owner_scrollbar(state: &State, ink: u32) -> impl IntoElement {
     let wheel_scroll = state.scroll.clone();
     let paint_grab = state.scroll_grab.clone();
     let press_grab = state.scroll_grab.clone();
+    let (ink, animation_ms, reduce_motion) = (theme.muted, theme.animation_ms, theme.reduce_motion);
     div().id("lock-owner-scrollbar").absolute().right_0().top_0().bottom_0().w(px(9.)).occlude()
         .child(canvas(move |bounds, _, _| measured.set(bounds), move |bounds, _, window, _| {
             let height = f32::from(bounds.size.height);
             let total = height + f32::from(paint_scroll.max_offset().height);
             let geometry = scrollbar::Geometry::new(height, total);
             if geometry.max_scroll <= 0. { return; }
-            let width = scrollbar::thumb_width(bounds.contains(&window.mouse_position()), paint_grab.get().is_some());
+            let width = scrollbar::animated_width("lock-owner-rail-width", bounds, paint_grab.get().is_some(),
+                animation_ms, reduce_motion, window);
             let thumb = Bounds::new(
                 point(bounds.origin.x + px((9. - width) / 2.), bounds.top() + px(geometry.thumb_top(-f32::from(paint_scroll.offset().y)))),
                 size(px(width), px(geometry.thumb)),

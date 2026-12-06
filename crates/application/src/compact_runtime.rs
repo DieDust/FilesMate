@@ -440,7 +440,7 @@ impl Drop for Runtime{
 }
 fn command_ticket(c:&DirectoryCommand)->Option<Ticket>{
     match c{
-        DirectoryCommand::Close(_)=>None,
+        DirectoryCommand::Close(_)|DirectoryCommand::FileOperationChanged { .. }=>None,
         DirectoryCommand::FolderSizeValidatePending{binding,..}|DirectoryCommand::FolderSizeCandidates{binding,..}=>Some(binding.ticket),
         DirectoryCommand::FolderSizeOrder{publication,..}=>Some(publication.binding.ticket),
         DirectoryCommand::Open{ticket,..}|DirectoryCommand::Rebind{ticket,..}

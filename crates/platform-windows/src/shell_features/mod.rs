@@ -19,7 +19,7 @@ use windows::{
     core::GUID,
 };
 
-fn known_folder(id: &GUID) -> Result<PathBuf, String> {
+pub(crate) fn known_folder(id: &GUID) -> Result<PathBuf, String> {
     known_folder_with_flags(id, KNOWN_FOLDER_FLAG(0))
 }
 

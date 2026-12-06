@@ -1078,6 +1078,17 @@ impl Browser {
         if self.session_close_ready || self.session_close_failed {
             return true;
         }
+        #[cfg(windows)]
+        if self.is_primary && !self.session_close_hidden && self.session_closing.is_none()
+            && let Some(placement)=fm_platform_windows::window_placement::capture(self.native_handle)
+            && let Ok(value)=serde_json::to_value(placement) {
+            let key=fm_platform_windows::window_placement::KEY;
+            if self.preferences.read(cx).prefs.extensions.get(key)!=Some(&value) {
+                self.preferences.update(cx,|state,cx|state.change(|prefs|{
+                    prefs.extensions.insert(key.into(),value);
+                },cx));
+            }
+        }
         for i in 0..self.tabs.len() {self.prepare_navigation_only_close_at(i,cx);}
         self.persist_workspace(cx);
         if self.session_closing.is_none() {

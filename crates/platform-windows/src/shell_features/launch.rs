@@ -12,6 +12,19 @@ use std::{
 };
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_System, FOLDERID_Windows};
 
+pub(crate) fn open_registered_namespace(parsing_name: &str) -> Result<(), String> {
+    let explorer = known_folder(&FOLDERID_Windows)?.join("explorer.exe");
+    // The caller has checked the entire parsing name against a known Windows location.
+    Command::new(explorer)
+        .raw_arg(format!("/e,/root,{parsing_name}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Directly starts the Windows Explorer executable, regardless of the default manager.
 /// A successful CreateProcess is only a submission receipt, not proof of a visible window.
 pub fn execute_explorer(

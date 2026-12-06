@@ -14,11 +14,43 @@ const CAPSULE_WIDTH: f32 = 31.;
 const CAPSULE_HEIGHT: f32 = 74.;
 const TRACK_WIDTH: f32 = 42.;
 const TRACK_PADDING: f32 = 3.;
-const TRACK_MIN_ROW: f32 = 20.;
+const TRACK_BORDER: f32 = 1.;
+const TRACK_VERTICAL_GUTTER: f32 = 14.;
+const TRACK_MIN_ROW: f32 = 16.;
 const TRACK_MAX_ROW: f32 = 23.;
 const SCOPE_ROW: f32 = 29.;
 const SCOPE_HEIGHT: f32 = SCOPE_ROW * 2. + 14.;
 const LETTER_NODE: u64 = 7_101_111;
+
+#[derive(Clone, Copy)]
+struct RailColors {
+    surface: u32,
+    border: u32,
+    label: u32,
+    muted_label: u32,
+    hover: u32,
+    hover_label: u32,
+    selected: u32,
+    selected_label: u32,
+}
+
+impl RailColors {
+    fn new(theme: &ThemeSnapshot, surface: u32) -> Self {
+        use ui_style::color_math::{mix, readable};
+        let hover = mix(surface, theme.accent, 12, 100);
+        let selected = readable(theme.accent, surface, 3.0);
+        Self {
+            surface,
+            border: theme.border,
+            label: readable(theme.muted, surface, 4.5),
+            muted_label: readable(mix(surface, theme.muted, 70, 100), surface, 3.0),
+            hover,
+            hover_label: readable(theme.muted, hover, 4.5),
+            selected,
+            selected_label: readable(theme.on_accent, selected, 4.5),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Projection {
@@ -128,8 +160,26 @@ fn hit_group(y: Pixels, bounds: Bounds<Pixels>) -> Option<usize> {
     Some(((fraction * GROUPS as f32).floor() as usize).min(GROUPS - 1))
 }
 
-fn track_row(height: f32) -> f32 {
-    ((height - 28.) / GROUPS as f32).floor().clamp(TRACK_MIN_ROW, TRACK_MAX_ROW)
+struct TrackLayout {
+    row_height: f32,
+    scroll_height: f32,
+    height: f32,
+}
+
+fn track_layout(viewport_height: f32, has_status: bool) -> TrackLayout {
+    let frame = 2. * (TRACK_PADDING + TRACK_BORDER);
+    let content_height = viewport_height - TRACK_VERTICAL_GUTTER - frame;
+    let rows = GROUPS + usize::from(has_status);
+    let row_height = (content_height / rows as f32)
+        .floor().clamp(TRACK_MIN_ROW, TRACK_MAX_ROW);
+    let status_height = if has_status { row_height } else { 0. };
+    let letters_height = row_height * GROUPS as f32;
+    let scroll_height = letters_height.min((content_height - status_height).max(row_height));
+    TrackLayout {
+        row_height,
+        scroll_height,
+        height: scroll_height + status_height + frame,
+    }
 }
 
 fn scope_passage(pointer: Point<Pixels>, letter: Bounds<Pixels>, menu: Bounds<Pixels>) -> bool {
@@ -198,6 +248,16 @@ impl Browser {
             owner: scroll_drag::DirectoryOwner::capture(tab.session.id, view),
             revision: view.revision,
         })
+    }
+
+    pub(super) fn alphabet_lane_width(&self, cx: &App) -> f32 {
+        if self.preferences.read(cx).prefs.view.alphabet == AlphabetDisplay::Always
+            && self.alphabet_projection(cx).is_some()
+        {
+            TRACK_WIDTH
+        } else {
+            0.
+        }
     }
 
     pub(crate) fn alphabet_eligible(&self, cx: &App) -> bool {
@@ -477,6 +537,7 @@ impl Browser {
         if rail.mode.replace(mode) != mode { rail.close(); }
         rail.animate.set(!theme.reduce_motion && theme.animation_ms > 0);
         let pin = mode == AlphabetDisplay::Always;
+        let docked = pin && projection.is_some();
         let grid = rail.grid_open.get();
         let show_edge = pin || rail.edge_open.get();
         if projection.is_none() {
@@ -506,16 +567,19 @@ impl Browser {
         let key_focus = focus.clone();
         let keyboard = rail.clone();
         let floating = ui_style::ink(theme, ui_style::SurfaceRole::Floating);
-        let radius = ui_style::CornerRadii::new(theme);
-        let mut overlay = div().id("alphabet-overlay").absolute().top_0().bottom_0().right(px(EDGE))
-            .flex().flex_col().justify_center().items_end().track_focus(&focus)
+        let mut index = div().id("alphabet-index-host").flex().flex_col().justify_center()
+            .items_center().track_focus(&focus)
+            .when(docked, |d| d.w(px(TRACK_WIDTH)).h_full().flex_shrink_0()
+                .border_l_1().border_color(rgba((theme.border << 8) | 0x45))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
+            .when(!docked, |d| d.absolute().top_0().bottom_0().right(px(EDGE)))
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
                 if key_focus.is_focused(window) { host.key_alphabet(&keyboard, event, cx); }
             }));
 
         // Both floating menus are siblings in the window layer. The drawing
         // engine cannot enqueue another deferred surface while painting one.
-        if grid {
+        let grid_panel = grid.then(|| {
             let button = rail.toolbar_bounds.get();
             let window_size = window.viewport_size();
             let position = button.map_or_else(
@@ -526,11 +590,15 @@ impl Browser {
                     viewport_height, floating, theme, frame, cx),
                 None => self.render_alphabet_sort_hint(&rail, viewport_width, floating, theme, frame, cx),
             };
-            return Some(div().child(deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(Corner::TopRight)
-                .position(position).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(75))
-                .into_any_element());
-        } else if show_edge {
-            overlay = overlay.child(self.render_alphabet_track(projection?, rail.clone(), viewport_height, floating,
+            deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(Corner::TopRight)
+                .position(position).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(75).into_any_element()
+        });
+        if grid && !docked {
+            return grid_panel;
+        }
+        let colors = RailColors::new(theme, if docked { theme.panel } else { floating });
+        if show_edge {
+            index = index.child(self.render_alphabet_track(projection?, rail.clone(), viewport_height, docked, colors,
                 theme, focus, frame, cx));
         } else {
             let hover = rail.clone();
@@ -538,10 +606,10 @@ impl Browser {
             let key = rail.clone();
             let mouse_focus = focus.clone();
             let edge = div().id("alphabet-edge-trigger").w(px(CAPSULE_WIDTH)).h(px(CAPSULE_HEIGHT))
-                .flex_none().cursor_pointer().rounded_full().border_1().border_color(rgb(theme.border))
-                .bg(rgb(floating)).flex().flex_col().items_center().justify_center().gap(px(4.))
-                .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.accent))
-                .child("A").child(div().h(px(10.)).w(px(1.)).rounded_full().bg(rgb(theme.border))).child("Z")
+                .flex_none().cursor_pointer().rounded_full().border_1().border_color(rgb(colors.border))
+                .bg(rgb(colors.surface)).flex().flex_col().items_center().justify_center().gap(px(4.))
+                .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(colors.label))
+                .child("A").child(div().h(px(10.)).w(px(1.)).rounded_full().bg(rgb(colors.border))).child("Z")
                 .on_hover(cx.listener(move |host, over: &bool, _, cx| {
                     if *over && host.alphabet_eligible(cx) { hover.show_edge(); cx.notify(); }
                 }))
@@ -553,33 +621,34 @@ impl Browser {
                     cx.stop_propagation();
                     cx.notify();
                 }));
-            overlay = overlay.child(semantic::element(edge, LETTER_NODE - 1, 1,
+            index = index.child(semantic::element(edge, LETTER_NODE - 1, 1,
                 fm_platform_windows::accessibility::Role::Button, fm_settings::localization::tr("展开字母定位"),
                 Some(semantic::Route::Button {key: "alphabet-edge", run: Rc::new(move |host, cx| {
                     if host.alphabet_eligible(cx) { key.show_edge(); cx.notify(); }
                 })}), Some(focus), frame).expanded(false));
         }
-        let scope_options = projection.filter(|_| show_edge)
+        let scope_options = projection.filter(|_| show_edge && !grid)
             .and_then(|projection| self.alphabet_scope_options(projection, rail.clone(), theme, cx));
-        Some(overlay.children(scope_options).children(self.alphabet_feedback(&rail, theme)).into_any_element())
+        Some(index.children(scope_options).children(self.alphabet_feedback(&rail, theme, colors))
+            .children(grid_panel).into_any_element())
     }
 
-    fn alphabet_feedback(&self, rail: &Rail, theme: &ThemeSnapshot) -> Option<AnyElement> {
+    fn alphabet_feedback(&self, rail: &Rail, theme: &ThemeSnapshot, colors: RailColors) -> Option<AnyElement> {
         let (group, raw) = rail.gesture.get().filter(|gesture| gesture.moved)
             .and_then(|gesture| Some((gesture.target?, gesture.raw?)))
             .or_else(|| rail.flash.get().filter(|_| rail.hover_letter.get().is_none()).map(|(group, _)| (group, group)))?;
         let bounds = rail.track_bounds.get()?;
         let row_y = bounds.top() + bounds.size.height * ((raw as f32 + 0.5) / GROUPS as f32);
         let indicator = div().size(px(47.)).flex().items_center().justify_center().rounded(px(15.))
-            .shadow(vec![alphabet_shadow(theme)]).bg(rgb(theme.accent))
-            .text_color(rgb(theme.on_accent)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD)
+            .shadow(vec![alphabet_shadow(theme)]).bg(rgb(colors.selected))
+            .text_color(rgb(colors.selected_label)).text_size(px(24.)).font_weight(FontWeight::SEMIBOLD)
             .child(alphabet_jump::label(group as u8));
         Some(deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(Corner::TopRight)
             .position(point(bounds.left() - px(PANEL_GAP), row_y - px(23.)))
             .snap_to_window_with_margin(px(8.)).child(indicator)).with_priority(78).into_any_element())
     }
 
-    fn letter_button(&self, projection: Projection, rail: &Rc<Rail>, group: usize, track_row: Option<f32>,
+    fn letter_button(&self, projection: Projection, rail: &Rc<Rail>, group: usize, track_row: Option<(f32, RailColors)>,
         focus: Option<FocusHandle>, theme: &ThemeSnapshot, frame: &semantic::Frame,
         cx: &mut Context<Self>) -> AnyElement {
         use fm_settings::localization::tr;
@@ -595,18 +664,22 @@ impl Browser {
         let capture = measure.clone();
         let letter = alphabet_jump::label(group as u8);
         let scope = rail.landed.get().filter(|(key, _)| *key == group).map(|(_, scope)| scope);
+        let (label, muted_label, hover_bg, hover_label, selected_bg, selected_label) =
+            track_row.map_or((theme.text, theme.disabled, theme.selected, theme.text, theme.accent, theme.on_accent),
+                |(_, c)| (c.label, c.muted_label, c.hover, c.hover_label, c.selected, c.selected_label));
         let mut button = div().id(("alphabet-letter", group)).relative().flex_none()
-            .w(px(if track { TRACK_WIDTH - 10. } else { TILE })).h(px(track_row.unwrap_or(TILE)))
+            .w(px(if track { TRACK_WIDTH - 10. } else { TILE })).h(px(track_row.map_or(TILE, |(height, _)| height)))
             .flex().items_center().justify_center().rounded(px(8.))
             .text_size(px(13.)).font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if enabled { theme.text } else { theme.disabled }))
+            .text_color(rgb(if enabled { label } else { muted_label }))
             .when(!track && enabled, |d| d.bg(rgb(ui_style::blend(theme.accent, theme.raised, 0.06))))
-            .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(theme.selected))))
-            .when(selected, |d| d.bg(rgb(theme.accent)).text_color(rgb(theme.on_accent)))
+            .when(enabled, |d| d.cursor_pointer())
+            .when(enabled && !selected, |d| d.hover(move |d| d.bg(rgb(hover_bg)).text_color(rgb(hover_label))))
+            .when(selected, |d| d.bg(rgb(selected_bg)).text_color(rgb(selected_label)))
             .child(letter.clone())
             .when_some(scope, |d, scope| d.child(div().absolute().right(px(2.)).bottom(px(2.))
                 .child(ui_style::glyph(if scope == Scope::Folders { ui_catalog::Glyph::Folder } else { ui_catalog::Glyph::Document },
-                    9., if selected { theme.on_accent } else { theme.accent }))))
+                    9., if selected { selected_label } else { theme.accent }))))
             .child(canvas(move |bounds, _, _| capture.set(Some(bounds)), |_, _, _, _| {})
                 .absolute().inset_0().size_full())
             .when(track, |d| d.on_hover(cx.listener(move |_, over: &bool, window, cx| {
@@ -646,11 +719,12 @@ impl Browser {
             run: Rc::new(move |host, cx| host.activate_letter(projection, &accessible, group, true, cx)),
         });
         semantic::element(button, LETTER_NODE + group as u64, 1,
-            fm_platform_windows::accessibility::Role::Button, name, route, None, frame).disabled(!enabled).into_any_element()
+            fm_platform_windows::accessibility::Role::Button, name, route, None, frame)
+            .disabled(!enabled).selected(selected).into_any_element()
     }
 
     fn render_alphabet_track(&self, projection: Projection, rail: Rc<Rail>, height: f32,
-        floating: u32, theme: &ThemeSnapshot, focus: FocusHandle, frame: &semantic::Frame,
+        docked: bool, colors: RailColors, theme: &ThemeSnapshot, focus: FocusHandle, frame: &semantic::Frame,
         cx: &mut Context<Self>) -> AnyElement {
         let hover = rail.clone();
         let drag_host = cx.weak_entity();
@@ -692,21 +766,24 @@ impl Browser {
                 cx.stop_propagation();
             });
         }).absolute().inset_0().size_full();
-        let row_height = track_row(height);
+        let availability = rail.available.get();
+        let layout = track_layout(height, !matches!(availability, Availability::Ready(_)));
+        let row_height = layout.row_height;
         let letters = div().id("alphabet-track-content").relative().flex_none().flex().flex_col().items_center()
             .h(px(row_height * GROUPS as f32)).w_full()
-            .children((0..GROUPS).map(|group| self.letter_button(projection, &rail, group, Some(row_height), Some(focus.clone()), theme, frame, cx)))
+            .children((0..GROUPS).map(|group| self.letter_button(projection, &rail, group,
+                Some((row_height, colors)), Some(focus.clone()), theme, frame, cx)))
             .child(capture);
-        let availability = match rail.available.get() {
+        let status = match availability {
             Availability::Ready(_) => None,
             Availability::Loading => Some(div().flex().items_center().justify_center().h(px(row_height))
-                .text_color(rgb(theme.muted)).child("…").into_any_element()),
+                .text_color(rgb(colors.label)).child("…").into_any_element()),
             Availability::Retry => {
                 let retry = rail.clone();
                 let hint = theme.clone();
                 Some(div().id("alphabet-track-retry").h(px(row_height)).flex().items_center().justify_center()
-                    .cursor_pointer().rounded(px(7.)).hover(|d| d.bg(rgb(theme.hover)))
-                    .child(ui_style::glyph(ui_catalog::Glyph::Refresh, 13., theme.accent))
+                    .cursor_pointer().rounded(px(7.)).hover(move |d| d.bg(rgb(colors.hover)))
+                    .child(ui_style::glyph(ui_catalog::Glyph::Refresh, 13., colors.hover_label))
                     .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
                         text: fm_settings::localization::tr("重新读取字母索引").into(), theme: hint.clone(),
                     }).into())
@@ -717,15 +794,15 @@ impl Browser {
                     })).into_any_element())
             }
         };
-        let status_height = if availability.is_some() { row_height } else { 0. };
-        let scroll_height = (row_height * GROUPS as f32).min((height - 22. - status_height).max(row_height));
-        let track_height = scroll_height + status_height + 2. * (TRACK_PADDING + 1.);
+        let track_height = layout.height;
         let surface_radius = ui_style::CornerRadii::new(theme).surface;
         let scroll_hover = rail.clone();
-        let track = div().id("alphabet-track").relative().w(px(TRACK_WIDTH)).flex_none().occlude()
-            .flex().flex_col().justify_center().p(px(TRACK_PADDING)).rounded(px(surface_radius))
+        let track = div().id("alphabet-track").relative().flex_none().occlude()
+            .flex().flex_col().justify_center().p(px(TRACK_PADDING))
             .h(px(track_height)).min_h_0().overflow_hidden()
-            .border_1().border_color(rgb(theme.border)).bg(rgb(floating)).shadow(vec![alphabet_shadow(theme)])
+            .when(docked, |d| d.w_full())
+            .when(!docked, |d| d.w(px(TRACK_WIDTH)).rounded(px(surface_radius))
+                .border_1().border_color(rgb(colors.border)).bg(rgb(colors.surface)).shadow(vec![alphabet_shadow(theme)]))
             .on_hover(cx.listener(move |_, over: &bool, _, cx| {
                 if *over {
                     let fading = hover.fading.get();
@@ -740,10 +817,12 @@ impl Browser {
                 }
             }))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .children(availability.map(|status| div().flex_none().child(status)))
-            .child(div().id("alphabet-track-scroll").w_full().h(px(scroll_height)).flex_none()
+            .children(status.map(|status| div().flex_none().child(status)))
+            .child(div().id("alphabet-track-scroll").w_full().h(px(layout.scroll_height)).flex_none()
                 .overflow_y_scroll().track_scroll(&rail.scroll).child(letters));
-        if rail.fading.get() {
+        if docked {
+            track.into_any_element()
+        } else if rail.fading.get() {
             track.with_animation("alphabet-track-dismiss", Animation::new(Duration::from_millis(110)),
                 |d, value| d.opacity(1. - value)).into_any_element()
         } else if rail.animate.get() && rail.mode.get() == AlphabetDisplay::Automatic {
@@ -866,6 +945,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rail_colors_follow_the_list_surface_and_keep_letter_contrast() {
+        use fm_contracts::Skin;
+        use ui_style::color_math::contrast;
+        for skin in [Skin::Light, Skin::Dark, Skin::Forest] {
+            let mut theme = ThemeSnapshot::new(skin, 0);
+            for custom in [false, true] {
+                if custom {
+                    theme.panel = 0x79545c;
+                    theme.muted = theme.panel;
+                    theme.accent = theme.panel;
+                }
+                for surface in [theme.panel, ui_style::ink(&theme, ui_style::SurfaceRole::Floating)] {
+                    let colors = RailColors::new(&theme, surface);
+                    assert_eq!(colors.surface, surface);
+                    assert!(contrast(colors.label, colors.surface) >= 4.5);
+                    assert!(contrast(colors.muted_label, colors.surface) >= 3.0);
+                    assert!(contrast(colors.hover_label, colors.hover) >= 4.5);
+                    assert!(contrast(colors.selected, colors.surface) >= 3.0);
+                    assert!(contrast(colors.selected_label, colors.selected) >= 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scrubbing_skips_empty_sections_in_both_directions() {
         let mut positions = [None; GROUPS];
         positions[2] = Some(3);
@@ -884,8 +988,27 @@ mod tests {
         assert!(scope_passage(point(px(199.), px(224.)), letter, menu));
         assert!(scope_passage(point(px(165.), px(230.)), letter, menu));
         assert!(!scope_passage(point(px(195.), px(260.)), letter, menu));
-        assert_eq!(track_row(650.), 23.);
-        assert_eq!(track_row(540.), 20.);
+    }
+
+    #[test]
+    fn track_fits_all_sections_at_default_window_height() {
+        for has_status in [false, true] {
+            // The 700px window leaves about 472px inside the file list.
+            let layout = track_layout(472., has_status);
+            assert_eq!(layout.scroll_height, layout.row_height * GROUPS as f32);
+            assert!(layout.height <= 472. - TRACK_VERTICAL_GUTTER);
+        }
+        assert_eq!(track_layout(650., false).row_height, TRACK_MAX_ROW);
+    }
+
+    #[test]
+    fn very_short_views_scroll_without_squeezing_letters_further() {
+        for has_status in [false, true] {
+            let layout = track_layout(330., has_status);
+            assert_eq!(layout.row_height, TRACK_MIN_ROW);
+            assert!(layout.scroll_height < layout.row_height * GROUPS as f32);
+            assert!(layout.height <= 330. - TRACK_VERTICAL_GUTTER);
+        }
     }
 
     #[test]

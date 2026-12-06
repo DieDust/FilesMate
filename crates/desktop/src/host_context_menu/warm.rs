@@ -241,6 +241,17 @@ impl Drop for WarmMenu {
 }
 
 impl Browser {
+    pub(crate) fn release_file_context_warmth(&mut self) {
+        self.file_context_warm.clear();
+    }
+
+    fn reading_preview(&self) -> bool {
+        self.quick_preview.borrow().is_some()
+            || self.tabs.get(self.active).is_some_and(|tab|
+                tab.preview_mode == crate::preview_window::PaneMode::Preview
+                    && crate::workspace_host::inspector_visible(self))
+    }
+
     pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
         let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
         if view.selected == 0 {
@@ -260,6 +271,10 @@ impl Browser {
         cx: &Context<Self>,
     ) {
         if self.file_context_requested() {
+            return;
+        }
+        if self.reading_preview() {
+            self.release_file_context_warmth();
             return;
         }
         if self.preferences.read(cx).prefs.context_menu.windows_native_menu {
@@ -335,6 +350,10 @@ impl Browser {
 
     pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
         if self.file_context_warm.pending.is_none() && self.file_context_warm.retained.is_none() { return; }
+        if self.reading_preview() {
+            self.release_file_context_warmth();
+            return;
+        }
         let current = self.file_context_binding(cx);
         let hub = self.operations.read(cx);
         self.file_context_warm.poll(

@@ -12,6 +12,9 @@ LangString FM_ClosingFilesMate ${LANG_ENGLISH} "Waiting for FilesMate to close�
 LangString FM_Extracting ${LANG_ENGLISH} "Extracting setup files…"
 LangString FM_Installing ${LANG_ENGLISH} "Verifying and installing FilesMate…"
 LangString FM_Failed ${LANG_ENGLISH} "FilesMate Setup could not continue."
+!ifdef RUST_UNINSTALL_WORKER
+LangString FM_UninstallFailed ${LANG_ENGLISH} "FilesMate could not be uninstalled."
+!endif
 
 LangString FM_Caption ${LANG_SIMPCHINESE} "FilesMate 安装"
 LangString FM_Launch ${LANG_SIMPCHINESE} "启动 FilesMate"
@@ -27,6 +30,9 @@ LangString FM_ClosingFilesMate ${LANG_SIMPCHINESE} "正在等待 FilesMate 正�
 LangString FM_Extracting ${LANG_SIMPCHINESE} "正在解压安装文件…"
 LangString FM_Installing ${LANG_SIMPCHINESE} "正在校验并安装 FilesMate…"
 LangString FM_Failed ${LANG_SIMPCHINESE} "无法继续安装 FilesMate。"
+!ifdef RUST_UNINSTALL_WORKER
+LangString FM_UninstallFailed ${LANG_SIMPCHINESE} "无法卸载 FilesMate。"
+!endif
 
 LangString FM_Caption ${LANG_TRADCHINESE} "FilesMate 安裝"
 LangString FM_Launch ${LANG_TRADCHINESE} "啟動 FilesMate"
@@ -42,6 +48,9 @@ LangString FM_ClosingFilesMate ${LANG_TRADCHINESE} "正在等待 FilesMate 正�
 LangString FM_Extracting ${LANG_TRADCHINESE} "正在解壓縮安裝檔案…"
 LangString FM_Installing ${LANG_TRADCHINESE} "正在驗證並安裝 FilesMate…"
 LangString FM_Failed ${LANG_TRADCHINESE} "無法繼續安裝 FilesMate。"
+!ifdef RUST_UNINSTALL_WORKER
+LangString FM_UninstallFailed ${LANG_TRADCHINESE} "無法解除安裝 FilesMate。"
+!endif
 
 LangString FM_Caption ${LANG_JAPANESE} "FilesMate セットアップ"
 LangString FM_Launch ${LANG_JAPANESE} "FilesMate を起動"
@@ -57,3 +66,6 @@ LangString FM_ClosingFilesMate ${LANG_JAPANESE} "FilesMate の終了を待って
 LangString FM_Extracting ${LANG_JAPANESE} "セットアップ ファイルを展開しています…"
 LangString FM_Installing ${LANG_JAPANESE} "FilesMate を検証してインストールしています…"
 LangString FM_Failed ${LANG_JAPANESE} "FilesMate のセットアップを続行できませんでした。"
+!ifdef RUST_UNINSTALL_WORKER
+LangString FM_UninstallFailed ${LANG_JAPANESE} "FilesMate をアンインストールできませんでした。"
+!endif

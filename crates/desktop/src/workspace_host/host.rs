@@ -614,13 +614,13 @@ mod transfer_shell_tests {
 impl Host {
     pub(crate) fn accepts_external_directory(&self)->bool {!self.closing && !self.transfer_staged && !app_lifecycle::exiting()}
     /// IPC fallback is bound to this registered Host's explicit active top-level panel.
-    pub(crate) fn open_external_input_active(&mut self,target:fm_application::input_path::Target,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
+    pub(crate) fn open_external_target_active(&mut self,target:workspace_policy::ExternalTarget,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
         use fm_settings::single_instance::activation_reply::Reply;
         if !self.accepts_external_directory(){return Reply::WindowUnavailable;}
         let Some(panel)=self.topology.panel(self.topology.active) else{return Reply::WindowUnavailable;};
         let browser=panel.content.clone();
         if !super::transfer::locally_idle(browser.read(cx)) || !super::tab_panes::idle(browser.read(cx),cx){return Reply::TabActivation;}
-        browser.update(cx,|s,cx|s.open_external_input_target(target,cx))
+        browser.update(cx,|s,cx|s.open_external_target(target,cx))
     }
     pub(crate) fn open_external_directory_active(&mut self,file:LocatedFile,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
         use fm_settings::single_instance::activation_reply::Reply;

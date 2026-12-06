@@ -121,6 +121,7 @@ impl OperationHub {
         }
         if !batch.directories.is_empty() || batch.outcome_unknown {
             self.changed_paths=batch.directories;
+            fm_application::reconcile_directory_changes(self.changed_paths.clone(), None);
             self.resync_required=batch.outcome_unknown;
             self.revision=self.revision.wrapping_add(1);
             self.locations.push_back((self.revision,vec![]));

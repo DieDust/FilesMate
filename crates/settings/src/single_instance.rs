@@ -17,6 +17,8 @@ const INVALID: H = -1isize as H;
 const BUDGET: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(10);
 const MAGIC: &[u8; 8] = b"FM-ACT01";
+const OPEN_MAGIC: &[u8; 8] = b"FM-OPN02";
+const THIS_PC_MAGIC: &[u8; 8] = b"FM-HOM01";
 #[repr(C)]
 struct Attributes { length: u32, descriptor: H, inherit: i32 }
 #[link(name="kernel32")]
@@ -206,7 +208,13 @@ fn read(pipe: H, bytes: &mut [u8]) -> io::Result<Option<usize>> {
     Ok(Some(n as usize))
 }
 pub enum Launch { Primary(Primary), Activated }
-pub struct Activation { reply: mpsc::SyncSender<Reply>, deadline: Instant, pub open:Option<PathBuf> }
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Activate,
+    Path(PathBuf),
+    ThisPc,
+}
+pub struct Activation { reply: mpsc::SyncSender<Reply>, deadline: Instant, pub target: Target }
 impl Activation {
     pub fn expired(&self) -> bool {Instant::now()>=self.deadline}
     /// Confirm only after the UI accepted restoration of an owned live window.
@@ -224,16 +232,18 @@ impl Primary {
 impl Drop for Primary {
     fn drop(&mut self) {self.stop.store(true,Ordering::Release);if let Some(t)=self.thread.take(){let _=t.join();}}
 }
-/// Only a fixed activation request is supported. Explicit --open collisions fail
-/// visibly instead of silently losing a navigation request or bypassing capture.
+/// Reserve the profile, optionally allowing another instance to restore its window.
 pub fn coordinate(plan: &Plan, activation_only: bool) -> io::Result<Launch> {
-    coordinate_request(plan,activation_only,None)
+    coordinate_request(plan, activation_only, &Target::Activate)
 }
-/// Typed directory requests share the authenticated profile reservation. After a
-/// write is attempted, an uncertain ACK is never retried as a second navigation.
+/// Directory and This PC requests share the authenticated profile reservation.
+/// After a write is attempted, an uncertain ACK is never retried as a second navigation.
+pub fn coordinate_target(plan: &Plan, target: &Target) -> io::Result<Launch> {
+    if let Target::Path(path) = target { validate_open(path)?; }
+    coordinate_request(plan, true, target)
+}
 pub fn coordinate_open(plan:&Plan,open:Option<&Path>)->io::Result<Launch>{
-    if let Some(path)=open {validate_open(path)?;}
-    coordinate_request(plan,true,open)
+    coordinate_target(plan, &open.map_or(Target::Activate, |path| Target::Path(path.to_owned())))
 }
 fn validate_open(path:&Path)->io::Result<&str>{
     use std::path::{Component,Prefix};
@@ -245,7 +255,7 @@ fn validate_open(path:&Path)->io::Result<&str>{
     }){return Err(bad("Only an absolute physical directory path can be forwarded"));}
     Ok(text)
 }
-fn coordinate_request(plan:&Plan,activation_only:bool,open:Option<&Path>)->io::Result<Launch>{
+fn coordinate_request(plan:&Plan,activation_only:bool,target:&Target)->io::Result<Launch>{
     let peer=Peer::current()?;
     let identity=Identity::new(plan,&peer)?;
     let security=descriptor(&peer.sid)?;
@@ -263,7 +273,7 @@ fn coordinate_request(plan:&Plan,activation_only:bool,open:Option<&Path>)->io::R
         if let Some(name)=busy {
             drop(pipes); // Never hold one reservation while waiting for another.
             if !activation_only {return Err(bad("此配置已在运行；重复启动暂不转发 --open，请在现有窗口打开位置。"));}
-            if activate(name,&identity.digest,&peer,end,open)? {return Ok(Launch::Activated);}
+            if activate(name,&identity.digest,&peer,end,target)? {return Ok(Launch::Activated);}
         } else {
             let (send,receive)=mpsc::sync_channel(2);
             let stop=Arc::new(AtomicBool::new(false));
@@ -275,7 +285,7 @@ fn coordinate_request(plan:&Plan,activation_only:bool,open:Option<&Path>)->io::R
         thread::sleep(TICK);
     }
 }
-fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,open:Option<&Path>) -> io::Result<bool> {
+fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,target:&Target) -> io::Result<bool> {
     // IDENTIFICATION only: even a forged server cannot impersonate this client.
     let h=unsafe {CreateFileW(name.as_ptr(),0xc0000000,0,ptr::null_mut(),3,0x110000,ptr::null_mut())};
     if h==INVALID {
@@ -291,8 +301,19 @@ fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,open:Opt
     // A user-launched secondary can grant the authenticated primary foreground permission.
     // Foreground policy can still refuse; successful IPC is not proof of native focus.
     unsafe {AllowSetForegroundWindow(pid);}
-    let mut request=Vec::from(if open.is_some(){b"FM-OPN02".as_slice()}else{MAGIC.as_slice()});request.extend_from_slice(identity);
-    if let Some(path)=open{let text=validate_open(path)?;request.extend_from_slice(&(text.len() as u32).to_le_bytes());request.extend_from_slice(text.as_bytes());}
+    let magic = match target {
+        Target::Activate => MAGIC,
+        Target::Path(_) => OPEN_MAGIC,
+        Target::ThisPc => THIS_PC_MAGIC,
+    };
+    let mut request = Vec::from(magic.as_slice());
+    request.extend_from_slice(identity);
+    if let Target::Path(path) = target {
+        let text = validate_open(path)?;
+        request.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        request.extend_from_slice(text.as_bytes());
+    }
+    let activate_only = matches!(target, Target::Activate);
     #[cfg(test)]
     tests::client_gate("before-write");
     let sent=write(pipe.0,&request);
@@ -304,7 +325,7 @@ fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,open:Opt
     // ERROR_NO_DATA is terminal for WriteFile, but ReadFile uses it for NOWAIT.
     match sent {
         Ok(())=>{},
-        Err(e) if open.is_none()&&matches!(e.raw_os_error(),Some(109|232|233))=>return Ok(false),
+        Err(e) if activate_only&&matches!(e.raw_os_error(),Some(109|232|233))=>return Ok(false),
         Err(e)=>return Err(e),
     }
     #[cfg(test)]
@@ -320,7 +341,7 @@ fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,open:Opt
             Ok(None)=>{},
             // No positive ACK was read. Re-enter the same budgeted reservation
             // loop; a replacement owner must pass the complete peer check again.
-            Err(e) if open.is_none()&&matches!(e.raw_os_error(),Some(109|233))=>return Ok(false),
+            Err(e) if activate_only&&matches!(e.raw_os_error(),Some(109|233))=>return Ok(false),
             Err(e)=>return Err(e),
         }
         if Instant::now()>=end {return Err(bad("等待已有实例确认激活超时；未打开第二个配置写入者。"));}
@@ -329,12 +350,13 @@ fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,open:Opt
 }
 // Diagnose only after a recognized, structurally valid protocol envelope.
 // Successful requests retain the original identity and validate_open checks.
-fn classify_request(message:&[u8],identity:&[u8;32])->Result<Option<PathBuf>,Reply>{
+fn classify_request(message:&[u8],identity:&[u8;32])->Result<Target,Reply>{
  if message.len()<40{return Err(Reply::InvalidRequest);}
  let legacy=&message[..8]==MAGIC;
- let open=&message[..8]==b"FM-OPN02";
- if !legacy&&!open{return Err(Reply::InvalidRequest);}
- if legacy && message.len()!=40{return Err(Reply::InvalidRequest);}
+ let open=&message[..8]==OPEN_MAGIC;
+ let this_pc=&message[..8]==THIS_PC_MAGIC;
+ if !legacy&&!open&&!this_pc{return Err(Reply::InvalidRequest);}
+ if (legacy || this_pc) && message.len()!=40{return Err(Reply::InvalidRequest);}
  if open {
   if message.len()<44{return Err(Reply::InvalidRequest);}
   let n=u32::from_le_bytes(message[40..44].try_into().map_err(|_|Reply::InvalidRequest)?) as usize;
@@ -342,11 +364,13 @@ fn classify_request(message:&[u8],identity:&[u8;32])->Result<Option<PathBuf>,Rep
  }
  // Never inspect/decode a foreign profile's path. Authorization remains downstream.
  if message[8..40]!=*identity{return Err(Reply::ProfileMismatch);}
- if legacy{return Ok(None);}
+ if legacy{return Ok(Target::Activate);}
+ if this_pc{return Ok(Target::ThisPc);}
  let text=std::str::from_utf8(&message[44..]).map_err(|_|Reply::InvalidRequest)?;
- let path=PathBuf::from(text);validate_open(&path).map_err(|_|Reply::InvalidRequest)?;Ok(Some(path))
+ let path=PathBuf::from(text);validate_open(&path).map_err(|_|Reply::InvalidRequest)?;Ok(Target::Path(path))
 }
-fn decode_request(message:&[u8],identity:&[u8;32])->Option<Option<PathBuf>>{
+#[cfg(test)]
+fn decode_request(message:&[u8],identity:&[u8;32])->Option<Target>{
  classify_request(message,identity).ok()
 }
 struct Connection {deadline:Instant, reply:Option<mpsc::Receiver<Reply>>, sent:bool}
@@ -390,9 +414,9 @@ fn serve(pipes:Vec<Handle>, identity:[u8;32], peer:Peer, requests:mpsc::SyncSend
             } else {
                 let mut message=[0;16428];
                 match read(pipe.0,&mut message) {
-                    Ok(Some(n))=>match classify_request(&message[..n],&identity){Ok(open)=>{
+                    Ok(Some(n))=>match classify_request(&message[..n],&identity){Ok(target)=>{
                         let (tx,rx)=mpsc::sync_channel(1);
-                        if let Err(error)=requests.try_send(Activation{reply:tx,deadline:client.deadline,open}) {Some(match error {mpsc::TrySendError::Full(_)=>Reply::QueueFull,mpsc::TrySendError::Disconnected(_)=>Reply::UiDisconnected})}
+                        if let Err(error)=requests.try_send(Activation{reply:tx,deadline:client.deadline,target}) {Some(match error {mpsc::TrySendError::Full(_)=>Reply::QueueFull,mpsc::TrySendError::Disconnected(_)=>Reply::UiDisconnected})}
                         else {client.reply=Some(rx);None}
                     },Err(reason)=>Some(reason)},
                     Ok(None)=>None,
@@ -415,9 +439,9 @@ mod tests;
 
 #[cfg(test)] mod reply_branch_tests {
  use super::*;
- #[test] fn expired_success_cannot_be_accepted(){let(tx,rx)=mpsc::sync_channel(1);Activation{reply:tx,deadline:Instant::now()-Duration::from_secs(1),open:None}.complete_reason(Reply::Accepted);assert_eq!(rx.recv().unwrap(),Reply::Expired);}
- #[test] fn each_ui_refusal_is_preserved(){for code in 0..=14 {let value=Reply::decode(code);let(tx,rx)=mpsc::sync_channel(1);Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(30),open:None}.complete_reason(value);assert_eq!(rx.recv().unwrap(),value);}}
- #[test] fn foreign_profile_still_rejected(){let mut message=MAGIC.to_vec();message.extend_from_slice(&[7;32]);assert!(decode_request(&message,&[8;32]).is_none());assert!(matches!(decode_request(&message,&[7;32]),Some(None)));}
+ #[test] fn expired_success_cannot_be_accepted(){let(tx,rx)=mpsc::sync_channel(1);Activation{reply:tx,deadline:Instant::now()-Duration::from_secs(1),target:Target::Activate}.complete_reason(Reply::Accepted);assert_eq!(rx.recv().unwrap(),Reply::Expired);}
+ #[test] fn each_ui_refusal_is_preserved(){for code in 0..=14 {let value=Reply::decode(code);let(tx,rx)=mpsc::sync_channel(1);Activation{reply:tx,deadline:Instant::now()+Duration::from_secs(30),target:Target::Activate}.complete_reason(value);assert_eq!(rx.recv().unwrap(),value);}}
+ #[test] fn foreign_profile_still_rejected(){let mut message=MAGIC.to_vec();message.extend_from_slice(&[7;32]);assert!(decode_request(&message,&[8;32]).is_none());assert_eq!(decode_request(&message,&[7;32]),Some(Target::Activate));}
 }
 
 #[cfg(test)] mod request_reason_tests {
@@ -428,7 +452,17 @@ mod tests;
  #[test] fn short_headers_are_invalid(){let b=old(7);for n in 0..40{assert_eq!(classify_request(&b[..n],&[7;32]),Err(Reply::InvalidRequest));}let b=open(br"C:\fixture");for n in 40..44{assert_eq!(classify_request(&b[..n],&[7;32]),Err(Reply::InvalidRequest));}}
  #[test] fn valid_header_foreign_profile_is_refused(){assert_eq!(classify_request(&old(8),&[7;32]),Err(Reply::ProfileMismatch));let mut b=open(br"C:\fixture");b[8..40].fill(8);assert_eq!(classify_request(&b,&[7;32]),Err(Reply::ProfileMismatch));}
  #[test] fn malformed_lengths_and_paths_are_invalid(){let mut b=old(7);b.push(0);assert_eq!(classify_request(&b,&[7;32]),Err(Reply::InvalidRequest));let mut b=open(br"C:\fixture");b[40..44].copy_from_slice(&0u32.to_le_bytes());assert_eq!(classify_request(&b,&[7;32]),Err(Reply::InvalidRequest));for p in [b"relative".as_slice(),b"C:\\bad\0",b"",b"\xff"]{assert_eq!(classify_request(&open(p),&[7;32]),Err(Reply::InvalidRequest));}}
- #[test] fn valid_legacy_and_open_keep_acceptance(){assert_eq!(classify_request(&old(7),&[7;32]),Ok(None));let path=br"C:\fixture";assert_eq!(classify_request(&open(path),&[7;32]),Ok(Some(PathBuf::from(r"C:\fixture"))));}
+ #[test] fn valid_legacy_and_open_keep_acceptance(){assert_eq!(classify_request(&old(7),&[7;32]),Ok(Target::Activate));let path=br"C:\fixture";assert_eq!(classify_request(&open(path),&[7;32]),Ok(Target::Path(PathBuf::from(r"C:\fixture"))));}
+ #[test]
+ fn this_pc_has_a_fixed_payload_and_the_same_profile_binding() {
+     let mut message = THIS_PC_MAGIC.to_vec();
+     message.extend_from_slice(&[7; 32]);
+     assert_eq!(classify_request(&message, &[7; 32]), Ok(Target::ThisPc));
+     assert_eq!(classify_request(&message, &[8; 32]), Err(Reply::ProfileMismatch));
+     message.push(0);
+     assert_eq!(classify_request(&message, &[7; 32]), Err(Reply::InvalidRequest));
+     assert_eq!(classify_request(&open(b"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), &[7; 32]), Err(Reply::InvalidRequest));
+ }
 }
 
 #[cfg(test)]mod exited_peer_retry_tests{

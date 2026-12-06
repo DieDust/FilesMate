@@ -1,7 +1,34 @@
 //! Paint-only visibility: never changes hit regions, scroll handles or admission.
 use super::visibility::{self, Sample, Visibility};
 use gpui::*;
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+use crate::ui_style::motion::Spring;
+
+pub(crate) fn animated_width(key: impl Into<ElementId>, bounds: Bounds<Pixels>, dragging: bool,
+    motion_ms: u16, reduce_motion: bool, w: &mut Window) -> f32 {
+    let hovered = bounds.contains(&w.mouse_position());
+    let target = super::thumb_width(hovered, dragging);
+    let duration = if reduce_motion || motion_ms == 0 { Duration::ZERO }
+        else { Duration::from_millis(u64::from(motion_ms).clamp(80, 180)) };
+    let now = Instant::now();
+    if !duration.is_zero() {
+        let view = w.current_view();
+        w.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && hovered != bounds.contains(&event.position) { cx.notify(view); }
+        });
+        if dragging {
+            w.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture { cx.notify(view); }
+            });
+        }
+    }
+    w.with_global_id(key.into(), |id, w| w.with_element_state(id, |motion: Option<Spring>, w| {
+        let mut motion = motion.unwrap_or_else(|| Spring::new(target, now));
+        let frame = motion.retarget(target, duration, now);
+        if frame.active { w.request_animation_frame(); }
+        (frame.value.clamp(3., 8.), motion)
+    }))
+}
 
 #[derive(Default)]
 struct State {

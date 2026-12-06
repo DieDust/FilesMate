@@ -524,36 +524,26 @@ impl Browser {
         });
         let click = run.clone();
         let keyboard = run.clone();
-        let primary = enabled && matches!(style, ButtonStyle::Primary);
         let selected = matches!(style, ButtonStyle::Filter { selected: true, .. });
         let tab_stop = enabled && !matches!(style, ButtonStyle::Filter { tab_stop: false, .. });
         let check = if let ButtonStyle::Check(checked) = style { Some(checked) } else { None };
         let radius = ui_style::CornerRadii::new(theme).control;
-        let resting = if primary { theme.accent } else if selected { theme.selected } else { theme.raised };
-        let hover = if primary {
-            ui_style::control_state::selected_hover_rgb(theme.on_accent, theme.accent)
-        } else if selected {
-            ui_style::control_state::selected_hover_rgb(theme.text, theme.selected)
-        } else {
-            theme.hover
-        };
-        let ink = if primary { theme.on_accent } else if enabled { theme.text } else { theme.disabled };
         let prominent = matches!(style, ButtonStyle::Primary);
-        let body = div().id(("batch-control", id)).track_focus(&focus).tab_stop(tab_stop)
+        use ui_style::button::{Face, Tone};
+        let tone = if prominent { Tone::Primary } else if selected { Tone::Selected } else { Tone::Neutral };
+        let face = Face::new(theme, tone, enabled);
+        let body = face.feedback(div().id(("batch-control", id)).track_focus(&focus).tab_stop(tab_stop)
             .min_w_0().flex_none().flex().items_center().justify_center().gap(px(6.))
             .h(px(if prominent { ui_style::Metrics::new(theme).control_height.max(34.) }
                 else { (theme.details_font_size * 1.45 + 10.).max(27.) }))
             .px(px(if prominent { 16. } else { 7. }))
-            .rounded(px(radius)).bg(ui_style::surface(theme, resting)).text_color(rgb(ink))
+            .rounded(px(radius)).bg(ui_style::surface(theme, face.fill)).text_color(rgb(face.ink))
             .text_size(px(if prominent { theme.font_size } else { theme.details_font_size }))
             .when(prominent || selected, |button| button.font_weight(FontWeight::SEMIBOLD))
             .when_some(check, |button, checked| button.child(ui_style::checkbox(checked, theme)))
             .child(div().min_w_0().truncate().child(label.to_owned()))
-            .when(prominent, |button| button.child(div().flex_none().ml(px(3.)).text_size(px(theme.details_font_size))
-                .font_weight(FontWeight::NORMAL)
-                .child(APPLY_SHORTCUT)))
-            .when(enabled, |button| button.cursor_pointer()
-                .hover(|button| button.bg(ui_style::surface(theme, hover)))
+            .when(prominent, |button| button.child(ui_style::keycap::on_accent(APPLY_SHORTCUT, theme, &face).ml(px(3.)))))
+            .when(enabled, |button| button
                 .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| {
                     if !event.is_keyboard() {
                         window.focus(&mouse_focus);
@@ -580,7 +570,7 @@ impl Browser {
             .when_some(check, |button, checked| button.checked(checked))
             .disabled(!enabled)
             .description(prominent.then(|| APPLY_SHORTCUT.to_owned()))
-            .focus_on_accent(primary)
+            .focus_on_accent(prominent && enabled)
             .into_any_element()
     }
 }

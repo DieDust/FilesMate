@@ -209,7 +209,7 @@ impl Browser {
                                         .with_name_hit(name_hit.clone(), entry.name.len()).into_any_element(), &details))
                             } else if *column == fm_settings::Column::Type {
                                 views::presentation::table_parts::type_cell(cell, *width, &details).child(views::presentation::table_parts::type_badge(value,
-                                    &entry.name, entry.directory.unwrap_or(false), &t, &details))
+                                    &entry.name, entry.directory.unwrap_or(false), display_selected, 1., &t, &details))
                             } else {
                                 views::presentation::table_parts::metadata_cell(cell, *column, value, &t, &details)
                             }

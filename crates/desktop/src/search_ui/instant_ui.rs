@@ -71,7 +71,8 @@ impl SearchPanel {
         let panel=div().id("instant-filter-editor").w(px(width)).max_h(px(height))
             .p(px(crate::chrome_ui::popup_padding(&t))).rounded(px(ui_style::Metrics::new(&t).card_radius))
             .border_1().border_color(rgb(t.border)).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
-            .shadow_lg().text_size(px(t.details_font_size)).text_color(rgb(t.text)).occlude()
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover))
+            .text_size(px(t.details_font_size)).text_color(rgb(t.text)).occlude()
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_mouse_down(MouseButton::Right,|_,_,cx|cx.stop_propagation())
             .on_mouse_down_out(cx.listener(move|_,_,_,cx| {

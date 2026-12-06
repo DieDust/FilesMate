@@ -136,7 +136,11 @@ impl Browser {
         let mut menu=Menu::default();
         let title=fm_settings::localization::format("打开“{label}”", &[("label",label.to_owned())]);
         menu.add(56640,&title,Glyph::Open.into(),true,move|s,cx|run(s,cx));
-        menu.add(56641,"谁在占用",Glyph::Info.into(),true,move|s,cx|match &target{Ok(path)=>s.open_drive_lock_owners(path.clone(),cx),Err(e)=>s.operation_error(e.clone(),cx)});
+        menu.add(56641,fm_settings::localization::tr("谁在占用"),Glyph::Info.into(),true,move|s,cx|match &target{Ok(path)=>s.open_drive_lock_owners(path.clone(),cx),Err(e)=>s.operation_error(e.clone(),cx)});
+        if let Some(target) = self.drive_eject_target(&path) {
+            menu.add(56642, fm_settings::localization::tr("drive.eject"), Glyph::Up.into(), true,
+                move |s, cx| s.eject_drive(path.clone(), target.clone(), cx));
+        }
         menu.separator();
         menu.add(56604,fm_settings::localization::tr("侧栏与导航设置…"),Glyph::Settings.into(),true,|s,cx|s.open_settings_category(crate::settings_tab::category::Category::General.index(),cx));
         menu.open(self,anchor,w,cx);

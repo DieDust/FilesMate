@@ -24,19 +24,15 @@ struct Coordinator {
     last: Option<isize>,
     exit_started: Option<Instant>,
     observed: Option<(bool, u32, u32)>,
+    drives: Option<u32>,
+    next_drive_check: Instant,
     #[cfg(feature="experimental-compact-index")] compact_failure_reported:bool,
 }
 impl Global for Coordinator {}
+pub(crate) struct DrivesChanged;
+impl Global for DrivesChanged {}
 fn tray_text() -> tray::Text {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::launcher() {
-        return tray::Text {
-            tooltip: fm_settings::localization::tr("settings.search.launcher.tray"),
-            restore: fm_settings::localization::tr("恢复 FilesMate"),
-            search: fm_settings::localization::tr("全局搜索"),
-            exit: fm_settings::localization::tr("settings.search.launcher.exit"),
-        };
-    }
+
     tray::Text {
         tooltip: fm_settings::localization::tr("FilesMate · 恢复窗口或退出"),
         restore: fm_settings::localization::tr("恢复 FilesMate"),
@@ -44,23 +40,17 @@ fn tray_text() -> tray::Text {
         exit: fm_settings::localization::tr("退出 FilesMate"),
     }
 }
-#[cfg(all(windows,feature="lertaro-runtime"))]
-pub(super) fn has_shown_file_window(cx: &App) -> bool {
-    cx.try_global::<Coordinator>().is_some_and(|coordinator| {
-        !coordinator.windows.is_empty()
-    })
-}
 pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<fm_settings::single_instance::Primary>>, cx: &mut App) {
     // The coordinator can serve tray/hotkey/activation requests with no GPUI windows.
     cx.set_quit_on_last_window_closed(false);
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    LAUNCHER_ONLY.store(crate::search_process::launcher(), Ordering::Release);
-    let tray = match Tray::start_visible(tray_text(), tray_visible(cx)) {
+    let show_tray_icon = settings::entity(cx).read(cx).prefs.runtime.show_tray_icon;
+    let tray = match Tray::start_visible(tray_text(), show_tray_icon) {
         Ok(tray) => { let _ = NATIVE_STATUS.set(tray.status()); Some(tray) }
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
     cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(),
         registered_window: false, last: None, exit_started: None, observed: None, memory_release_at: None,
+        drives: None, next_drive_check: Instant::now(),
         #[cfg(feature="experimental-compact-index")] compact_failure_reported:false });
     cx.spawn(async move |cx| loop {
         Timer::after(Duration::from_millis(100)).await;
@@ -70,15 +60,14 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
 pub(super) fn native_snapshot() -> Option<tray::Snapshot> { NATIVE_STATUS.get().map(|s|s.snapshot()) }
 pub(super) fn exiting() -> bool { EXITING.load(Ordering::Acquire) }
 pub(super) fn launcher_only() -> bool { LAUNCHER_ONLY.load(Ordering::Acquire) }
-pub(super) fn ready(cx: &App) -> bool {
+pub(super) fn tray_ready(cx: &App) -> bool {
     !exiting() && cx.try_global::<Coordinator>().and_then(|c|c.tray.as_ref()).is_some_and(Tray::ready)
 }
-fn tray_visible(_cx: &App) -> bool {
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
-    if crate::search_process::launcher() {
-        return quick_hotkey::launcher_enabled(&settings::entity(_cx).read(_cx).prefs);
-    }
-    true
+pub(super) fn background_available(cx: &App) -> bool {
+    let show_tray_icon = settings::entity(cx).read(cx).prefs.runtime.show_tray_icon;
+    !exiting() && cx.try_global::<Coordinator>().is_some_and(|coordinator| {
+        launcher_close_policy::can_reopen(show_tray_icon, tray_ready(cx), coordinator.activation.is_some())
+    })
 }
 pub(super) fn register(window: AnyWindowHandle, hwnd: isize, cx: &mut App) {
     if hwnd==0 { return; }
@@ -96,6 +85,21 @@ fn cull(cx: &mut App) {
     if cx.try_global::<Coordinator>().is_some() { let c=cx.global_mut::<Coordinator>();
         c.windows.retain(|_,handle|live.contains(handle));
         if c.last.is_some_and(|hwnd|!c.windows.contains_key(&hwnd)) { c.last=c.windows.keys().next_back().copied(); }
+    }
+}
+
+fn poll_drives(cx: &mut App) {
+    let c = cx.global_mut::<Coordinator>();
+    if c.windows.is_empty() { return; }
+    let notified = c.tray.as_ref().is_some_and(Tray::take_drive_change);
+    let now = Instant::now();
+    if !notified && now < c.next_drive_check { return; }
+    // A cheap mount-list check also covers changes without a PnP broadcast.
+    c.next_drive_check = now + Duration::from_secs(1);
+    let Ok(mask) = fm_platform_windows::shell_commands::features::home::logical_drive_mask() else { return; };
+    let changed = c.drives.replace(mask).is_some_and(|previous| previous != mask);
+    if changed || notified {
+        cx.set_global(DrivesChanged);
     }
 }
 fn restore(cx: &mut App, all: bool) -> bool {
@@ -117,11 +121,9 @@ fn restore(cx: &mut App, all: bool) -> bool {
 }
 
 fn last_file_window_closed(cx: &App) -> LastWindowClosed {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::manager() { return LastWindowClosed::Exit; }
     launcher_close_policy::last_file_window_closed(
         settings::entity(cx).read(cx).prefs.keep_background_after_close(),
-        ready(cx),
+        background_available(cx),
     )
 }
 
@@ -146,8 +148,6 @@ pub(crate) fn primary_window(cx: &mut App) -> Option<WindowHandle<Browser>> {
 }
 
 pub(super) fn restore_or_reopen(cx: &mut App) -> bool {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::restore_manager(cx) { return true; }
     let restored = restore(cx, false)
         || (no_file_windows(cx) && primary_window(cx).is_some_and(|handle| restore_exact(handle.into(), cx)));
     if restored && let Some(handle) = cx.try_global::<IndependentSearchWindow>().map(|search| search.0) {
@@ -230,14 +230,13 @@ fn poll(cx: &mut App) {
     #[cfg(feature="experimental-compact-index")]
     poll_startup(cx);
     quick_hotkey::poll(cx);
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    crate::search_process::tick(cx);
     if cx.try_global::<Coordinator>().is_none() {return;}
     #[cfg(feature="experimental-compact-index")]
     if crate::compact_owner::is_present(cx)&&!crate::compact_owner::is_installed(cx){return;}
     // Leave requests pending during initial window construction. ACK only a UI
     // restoration of a registered live window, never an arbitrary external HWND.
     cull(cx);
+    if !exiting() { poll_drives(cx); }
     if no_file_windows(cx) && !exiting() {
         shared_preferences::entity(cx).update(cx, |state, cx| state.poll(cx));
     }
@@ -251,21 +250,31 @@ fn poll(cx: &mut App) {
             let Some(request)=activation.as_ref().and_then(|owner|owner.take_request()) else {break;};
             use fm_settings::single_instance::activation_reply::Reply;
             let result=if request.expired(){Reply::Expired}else if exiting(){Reply::Exiting}else{
-                let (received,target)=request.open.as_ref().map_or((Reply::Accepted,None),|path|open_folder(path,cx));
+                use fm_settings::single_instance::Target;
+                let (received, target) = match &request.target {
+                    Target::Activate => (Reply::Accepted, None),
+                    Target::Path(path) => open_folder(path, cx),
+                    Target::ThisPc => route_external_target(workspace_policy::ExternalTarget::ThisPc, cx),
+                };
                 if received!=Reply::Accepted {received}else if match target {Some(h)=>restore_exact(h,cx),None=>restore_or_reopen(cx)}{Reply::Accepted}else{Reply::WindowRestore}
             };
             request.complete_reason(result);
         }
     }
-    remember_live_indexes(cx);
-    let left_action = match settings::entity(cx).read(cx).prefs.tray_left_action() {
+    let preferences = &settings::entity(cx).read(cx).prefs;
+    let show_tray_icon = preferences.runtime.show_tray_icon;
+    let left_action = match preferences.tray_left_action() {
         TrayLeftAction::RestoreWindow => tray::LeftAction::RestoreWindow,
         TrayLeftAction::OpenLauncher => tray::LeftAction::OpenLauncher,
     };
-    let tray_visible = tray_visible(cx);
     let (restore_request,search_request,exit_request,available,changed)={
         let c=cx.global_mut::<Coordinator>();
-        let (show,search,exit)=c.tray.as_ref().map_or((false,false,false),|t|{t.set_visible(tray_visible);t.set_left_action(left_action);t.set_text(tray_text());t.take_requests()});
+        let (show,search,exit) = c.tray.as_ref().map_or((false,false,false), |tray| {
+            tray.set_left_action(left_action);
+            tray.set_text(tray_text());
+            tray.set_visible(show_tray_icon);
+            tray.take_requests()
+        });
         let snapshot=c.tray.as_ref().map(|t|t.status().snapshot());
         let next=snapshot.as_ref().map(|s|(s.ready,s.registrations,s.taskbar_created));
         let changed=c.observed!=next;c.observed=next;
@@ -274,7 +283,7 @@ fn poll(cx: &mut App) {
     if changed {
         record(serde_json::json!({"event":"tray_status","status":native_snapshot()}));
         // If Explorer/icon recovery fails, hidden windows regain an exit surface.
-        if tray_visible && !available && !exiting() && !exit_request {
+        if show_tray_icon && !available && !exiting() && !exit_request {
             if launcher_only() {
                 if !restore_or_reopen(cx) { request_exit(cx); }
             } else {
@@ -307,20 +316,10 @@ fn restore_exact(handle:AnyWindowHandle,cx:&mut App)->bool {
     if restored {cx.global_mut::<Coordinator>().last=Some(hwnd);}
     lifecycle::refresh_runtime();restored
 }
-#[cfg(all(windows, feature = "lertaro-runtime"))]
-pub(super) fn open_companion_path(path: &std::path::Path, cx: &mut App) -> bool {
-    use fm_settings::single_instance::activation_reply::Reply;
-    let (received, target) = open_folder(path, cx);
-    received == Reply::Accepted && match target {
-        Some(handle) => restore_exact(handle, cx),
-        None => restore_or_reopen(cx),
-    }
-}
-
 pub(super) fn open_captured_location(target: fm_application::input_path::Target, cx: &mut App) -> bool {
     use fm_settings::single_instance::activation_reply::Reply;
     if exiting() || cx.try_global::<Coordinator>().is_none() { return false; }
-    let (received, window) = open_folder_target(target, cx);
+    let (received, window) = route_external_target(workspace_policy::ExternalTarget::File(target), cx);
     received == Reply::Accepted && match window {
         Some(handle) => restore_exact(handle, cx),
         None => restore_or_reopen(cx),
@@ -332,21 +331,21 @@ fn open_folder(path:&std::path::Path,cx:&mut App)->(fm_settings::single_instance
     let file=match fm_application::input_path::resolve_normalized(path){Ok(file)=>file,Err(error)=>{
         record(serde_json::json!({"event":"folder_open_refused","error":error}));return (Reply::DirectoryRejected,None);
     }};
-    open_folder_target(file, cx)
+    route_external_target(workspace_policy::ExternalTarget::File(file), cx)
 }
 
-fn open_folder_target(file: fm_application::input_path::Target, cx: &mut App) -> (fm_settings::single_instance::activation_reply::Reply, Option<AnyWindowHandle>) {
+fn route_external_target(target: workspace_policy::ExternalTarget, cx: &mut App) -> (fm_settings::single_instance::activation_reply::Reply, Option<AnyWindowHandle>) {
     use fm_settings::single_instance::activation_reply::Reply;
     let live=cx.windows();
     let primary=cx.try_global::<PrimaryWindow>().map(|p|p.0).filter(|h|live.iter().any(|w|w.downcast::<Browser>()==Some(*h)));
     if activation_target::primary_preferred(primary.is_some()) {
         let primary=primary.unwrap();
         // A live original primary retains its prior routing and rejection semantics.
-        return (primary.update(cx,move|browser,_,cx|browser.open_external_input_target(file,cx)).unwrap_or(Reply::WindowUnavailable),None);
+        return (primary.update(cx,move|browser,_,cx|browser.open_external_target(target,cx)).unwrap_or(Reply::WindowUnavailable),None);
     }
     if no_file_windows(cx) {
         let Some(primary) = primary_window(cx) else { return (Reply::WindowUnavailable,None); };
-        let reply = primary.update(cx,move|browser,_,cx|browser.open_external_input_target(file,cx))
+        let reply = primary.update(cx,move|browser,_,cx|browser.open_external_target(target,cx))
             .unwrap_or(Reply::WindowUnavailable);
         return (reply,Some(primary.into()));
     }
@@ -355,9 +354,10 @@ fn open_folder_target(file: fm_application::input_path::Target, cx: &mut App) ->
     let hosts=registered.into_iter().filter(|h|live.contains(h)).filter_map(|h|h.downcast::<workspace_host::Host>()).collect::<Vec<_>>();
     let active=hosts.iter().map(|h|h.update(cx,|host,w,_|(host.accepts_external_directory(),w.is_window_active())).unwrap_or((false,false))).collect::<Vec<_>>();
     let Some(index)=activation_target::choose(&active) else {return (Reply::WindowUnavailable,None);};
-    let target=hosts[index];
-    let reply=target.update(cx,move|host,_,cx|host.open_external_input_active(file,cx)).unwrap_or(Reply::WindowUnavailable);
-    (reply,Some(target.into()))
+    let host = hosts[index];
+    let reply = host.update(cx, move |host, _, cx| host.open_external_target_active(target, cx))
+        .unwrap_or(Reply::WindowUnavailable);
+    (reply, Some(host.into()))
 }
 fn progress_exit(cx: &mut App) {
     #[cfg(feature="experimental-compact-index")]
@@ -381,7 +381,7 @@ fn progress_exit(cx: &mut App) {
                 }
             }
             restore(cx,true);
-            if no_file_windows(cx) && !ready(cx) { restore_or_reopen(cx); }
+            if no_file_windows(cx) && !tray_ready(cx) { restore_or_reopen(cx); }
             record(serde_json::json!({"event":"app_exit_wait_failed_visible","windows":cx.windows().len()}));
             return;
     }
@@ -448,24 +448,6 @@ fn progress_compact_exit(cx:&mut App){
  if !ready{return}
  match compact_owner::try_begin_shutdown(cx,deadline){Ok(true)=>record(serde_json::json!({"event":"compact_shutdown_accepted","success":false})),Ok(false)=>{},Err(_)=>report_compact_exit_failure(cx)}
 }
-fn remember_live_indexes(cx: &mut App) {
-    if crate::search_process::launcher() {
-        crate::search_process::remember_intents(cx);
-        return;
-    }
-    let established = crate::lertaro_live_ui::take_established_intents();
-    if established.is_empty() { return; }
-    settings::entity(cx).update(cx, |state, cx| {
-        let intents = &state.prefs.search.live_resume_intents;
-        if established.iter().any(|(letter, key)| !intents.contains(*letter, key)) {
-            state.change(|prefs| {
-                for (letter, key) in established {
-                    prefs.search.live_resume_intents.set(letter, &key, true);
-                }
-            }, cx);
-        }
-    });
-}
 fn finish(cx: &mut App) {
     #[cfg(feature="experimental-compact-index")]
     if crate::compact_owner::is_present(cx)&&!matches!(crate::compact_owner::exit_status(cx),Some(crate::compact_owner::ExitStatus::Drained)){return;}
@@ -478,12 +460,9 @@ fn finish(cx: &mut App) {
     #[cfg(not(feature="experimental-compact-index"))]
     let compact=false;
     if !compact {
-        remember_live_indexes(cx);
         settings::entity(cx).update(cx, |state, _| state.flush());
     }
     record(serde_json::json!({"event":"app_exit_native_cleanup","tray":native_snapshot()}));
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    crate::search_process::stop(cx);
     cx.quit();
 }
 pub(super) fn after_window_closed(cx: &mut App) {

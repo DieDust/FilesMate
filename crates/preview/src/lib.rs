@@ -57,7 +57,7 @@ pub fn is_media(path: &std::path::Path) -> bool {
 }
 use fm_contracts::*;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
-pub const TEXT_BYTES: u64 = 65536;
+pub const TEXT_BYTES: u64 = model::markdown::MAX_SOURCE_BYTES as u64;
 pub const IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const IMAGE_PIXELS: u64 = 8 * 1024 * 1024;
 pub const DISPLAY_EDGE: u32 = 500;
@@ -140,7 +140,8 @@ fn read_at_impl(
     file: &LocatedFile, cancel: &Cancel, page: u32, pdf: PdfOptions,
     observe: &mut impl FnMut(decoder::Metrics), in_decoder_worker: bool,
 ) -> io::Result<Payload> {
-    if !(1..=2000).contains(&pdf.edge) || ![0,90,180,270].contains(&pdf.rotation) {
+    fm_platform_windows::pdf_preview::validate_edge(pdf.edge)?;
+    if ![0,90,180,270].contains(&pdf.rotation) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid PDF rendering options"));
     }
     if cancel.is_cancelled() {
@@ -225,13 +226,9 @@ fn read_at_impl(
                 page: 0,
             });
         }
-        // Association/thumbnail lookup can activate an out-of-process Office
-        // server outside the decoder's ordinary-token Job. Until an isolated
-        // read-only handler is admitted, do not call Shell/WinRT for these files.
-        let text = UiText::format("{extension} · {bytes} 字节\n完整排版预览尚未安全启用。\n位置：{path}", &[
-            ("extension", extension.to_ascii_uppercase()), ("bytes", metadata.len().to_string()),
-            ("path", file.path.display().to_string()),
-        ]);
+        // Legacy Office receives original layout from the desktop's dedicated
+        // preview host. This decoder supplies the fallback while it loads.
+        let text = UiText::message("preview.office.open_for_full_document");
         return Ok(Payload { image_source: None,
             catalog: None,
             animation: None,
@@ -325,20 +322,12 @@ fn read_at_impl(
     if head[..length].starts_with(b"%PDF-") {
         drop(source);
         let frame = decoder::render_sized(file, page, pdf.edge, cancel, observe)?;
-        let dimensions =
-            image::ImageReader::with_format(Cursor::new(&frame.png), image::ImageFormat::Png)
-                .into_dimensions()
-                .map_err(io::Error::other)?;
-        if dimensions.0 > 2000 || dimensions.1 > 2000 || dimensions.0 == 0 || dimensions.1 == 0 || dimensions.0 as u64 * dimensions.1 as u64 > 2_000_000 {
-            return Err(io::Error::other(
-                "PDF native frame dimensions exceed 2000 pixel budget",
-            ));
-        }
+        fm_platform_windows::pdf_preview::validate_png(&frame.png, pdf.edge)?;
         let mut reader =
             image::ImageReader::with_format(Cursor::new(&frame.png), image::ImageFormat::Png);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(2000);
-        limits.max_image_height = Some(2000);
+        limits.max_image_width = Some(pdf.edge);
+        limits.max_image_height = Some(pdf.edge);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
         // The decoder enforces actual PNG pixels after WinRT's DIP-based render.
@@ -459,25 +448,18 @@ fn read_at_impl(
             pages: None, page: 0, pixels,
         });
     }
-    let mut bytes = Vec::new();
-    let mut source: Box<dyn Read> = if extension == "gz" {
-        Box::new(flate2::read::GzDecoder::new(BufReader::new(source)))
+    let (bytes, limited) = if extension == "gz" {
+        text_formats::read_source(flate2::read::GzDecoder::new(BufReader::new(&mut source)), cancel)?
     } else {
-        Box::new(BufReader::new(source))
+        text_formats::read_source(&mut source, cancel)?
     };
-    source.by_ref().take(TEXT_BYTES + 1).read_to_end(&mut bytes)?;
-    if cancel.is_cancelled() {
-        return Err(io::Error::other("preview cancelled"));
-    }
-    let limited = bytes.len() as u64 > TEXT_BYTES;
-    bytes.truncate(TEXT_BYTES as usize);
     let text = text_formats::readable(&bytes, limited).or_else(|| {
         matches!(extension.as_str(), "nfo" | "rtf")
             .then(|| encoding_rs::WINDOWS_1252.decode_without_bom_handling_and_without_replacement(&bytes))
             .flatten()
             .and_then(|text| text_formats::readable(text.as_bytes(), limited))
     });
-    let Some(text) = text else {
+    let Some(mut text) = text else {
         let summary = UiText::format("二进制文件 · {bytes} 字节\n仅显示前 {sample} 字节的十六进制；未解释或执行文件内容。", &[
             ("bytes", metadata.len().to_string()), ("sample", bytes.len().min(512).to_string()),
         ]);
@@ -489,11 +471,17 @@ fn read_at_impl(
             text: summary, pixels: None, pages: None, page: 0,
         });
     };
+    let mut end = text.len().min(TEXT_BYTES as usize);
+    while !text.is_char_boundary(end) { end -= 1; }
+    let limited = limited || end < text.len();
+    text.truncate(end);
     let document = if matches!(extension.as_str(), "md" | "markdown" | "mdown") {
         let mut document = model::markdown::parse(&text, limited, || cancel.is_cancelled())?;
         markdown_images::attach(&mut document, &file.path, cancel)?;
         Some(std::sync::Arc::new(document))
     } else { text_formats::document(&text, &extension, limited, || cancel.is_cancelled())?.map(std::sync::Arc::new) };
+    if cancel.is_cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+    fm_platform_windows::verify(file)?;
     Ok(Payload { image_source: None,
         catalog: None,
         animation: None,
@@ -559,7 +547,11 @@ mod tests {
         stop.cancel();
         assert!(read(&fm_platform_windows::locate(&photo).unwrap(), &stop).is_err());
         let huge = root.join("long.txt");
-        std::fs::write(&huge, vec![b'x'; 70000]).unwrap();
+        let long_text = format!("{}最后一行", "A text line.\r\n".repeat(5400));
+        std::fs::write(&huge, &long_text).unwrap();
+        let file = fm_platform_windows::locate(&huge).unwrap();
+        assert_eq!(read(&file, &Cancel::default()).unwrap().text, long_text.into());
+        std::fs::write(&huge, vec![b'x'; TEXT_BYTES as usize + 10]).unwrap();
         let limited = read(&fm_platform_windows::locate(&huge).unwrap(), &Cancel::default()).unwrap().text;
         assert_eq!(limited, UiText::from("x".repeat(TEXT_BYTES as usize)).append(UiText::message("preview.text_limit")));
         // A document whose content equals an application key is still verbatim.
@@ -579,9 +571,7 @@ mod tests {
             let mut decoder_called = false;
             let payload = read_at(&file, &Cancel::default(), 0, &mut |_| { decoder_called = true; }).unwrap();
             assert!(!decoder_called && payload.pixels.is_none() && payload.document.is_none());
-            assert_eq!(payload.text, UiText::format("{extension} · {bytes} 字节\n完整排版预览尚未安全启用。\n位置：{path}", &[
-                ("extension", extension.to_ascii_uppercase()), ("bytes", "4".into()), ("path", file.path.display().to_string()),
-            ]));
+            assert_eq!(payload.text, UiText::message("preview.office.open_for_full_document"));
         }
         let canonical = root.canonicalize().unwrap();
         assert!(canonical.starts_with(std::env::temp_dir().canonicalize().unwrap()));

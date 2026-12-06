@@ -19,9 +19,7 @@ serde.workspace = true
 sha2 = "=0.10.9"
 
 [features]
-lertaro-runtime = ["experimental-compact-index"]
-lertaro-qa = ["lertaro-runtime"]
-experimental-native-filename-index = ["lertaro-runtime", "fm-index/experimental-native-filename-index"]
+experimental-native-filename-index = ["experimental-compact-index", "fm-index/experimental-native-filename-index"]
 default = []
 experimental-compact-index = ["fm-index/experimental-compact-index", "fm-directory/experimental-compact-index"]
 experimental-compact-hot-display = ["experimental-compact-index", "fm-index/experimental-compact-hot-display"]

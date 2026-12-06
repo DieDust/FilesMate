@@ -94,11 +94,12 @@ impl Browser {
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let d = self.settings_design(cx);
+        let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Primary, enabled);
         self.settings_visual_action(id, label, Role::Button, SettingsActionState::Primary, enabled,
             div().min_w_0().max_w_full().min_h(px(d.control_height)).px(px(d.card_padding)).py(px(3.))
                 .flex().items_center().justify_center().rounded(px(crate::ui_style::CornerRadii::new(&t).control))
-                .bg(rgb(if enabled { t.accent } else { t.selected }))
-                .text_color(rgb(if enabled { t.on_accent } else { t.disabled }))
+                .bg(ui_style::surface(&t, face.fill))
+                .text_color(rgb(face.ink))
                 .text_size(px(d.field)).line_height(relative(1.3))
                 .font_weight(FontWeight::SEMIBOLD).child(label.to_owned()), action, cx)
     }
@@ -284,12 +285,3 @@ impl Browser {
     }
 }
 
-/// Move the accent away from the foreground so hover cannot reduce its contrast.
-pub(super) fn primary_hover(accent: u32, foreground: u32) -> u32 {
-    let brightness = |color: u32| 54 * ((color >> 16) & 255) + 183 * ((color >> 8) & 255) + 19 * (color & 255);
-    let target = if brightness(foreground) > brightness(accent) { 0 } else { 255 };
-    [0, 8, 16].into_iter().fold(0, |rgb, shift| {
-        let channel = (accent >> shift) & 255;
-        rgb | (((channel * 87 + target * 13 + 50) / 100) << shift)
-    })
-}

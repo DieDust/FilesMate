@@ -61,16 +61,15 @@ jobs:
           $sourceCommit = git -C release-source rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "commit=$sourceCommit" >> $env:GITHUB_OUTPUT
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
       - name: Set up the compiler and NSIS
         shell: pwsh
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install --disable-pip-version-check psutil==7.2.2
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath release-source/crates/office-preview-worker/Cargo.toml) {
+            rustup target add i686-pc-windows-msvc --toolchain $env:RUSTUP_TOOLCHAIN
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           choco install nsis --version=3.13 --yes --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile the tag for Windows x64
@@ -104,7 +103,7 @@ jobs:
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           $application = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
           $stage = Join-Path $env:RUNNER_TEMP 'filesmate-stage'
-          python packaging/installer/build/Build-Release.py --source release-source --cargo-output $application --vc-runtime $env:VC_RUNTIME --makensis $compiler --stage $stage --out installer-out --version $env:FILESMATE_RELEASE_VERSION --update-channel
+          cargo run --locked --manifest-path packaging/installer/tools/Cargo.toml -- release --source release-source --cargo-output $application --vc-runtime $env:VC_RUNTIME --makensis $compiler --stage $stage --out installer-out --version $env:FILESMATE_RELEASE_VERSION --update-channel
           exit $LASTEXITCODE
       - name: Install in the disposable runner and verify the installed payload
         shell: pwsh
@@ -165,9 +164,6 @@ jobs:
           gh release upload "$TAG" "FilesMate-Rust-Polish${polish}-Upgrade-x64.exe#Windows x64 Installer" \
             "FilesMate-Polish${polish}-Portable-x64.zip" SHA256SUMS.txt
           gh release edit "$TAG" --notes-file release-notes.md
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.13'
       - name: Refresh the signed mirror update record
         env:
           GH_TOKEN: ${{ github.token }}
@@ -180,7 +176,7 @@ jobs:
             echo "::warning::The official release is attached. Configure FILESMATE_UPDATE_SIGNING_SEED to publish the signed mirror record."
             exit 0
           fi
-          python -m pip install --disable-pip-version-check cryptography==47.0.0
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
           polish=${TAG##*.polish}
           update_record=FilesMate-Update-x64.json
           previous=()
@@ -191,7 +187,7 @@ jobs:
               previous=(--previous previous-update.json)
             fi
           fi
-          python installer/build/Sign-Update.py sign "$TAG" \
+          cargo +1.96.0 run --locked --manifest-path installer/tools/Cargo.toml -- sign-update "$TAG" \
             "installer-out/FilesMate-Rust-Polish${polish}-Upgrade-x64.exe" "$update_record" \
             --notes installer-out/release-notes.md "${previous[@]}"
           if [ ! -f "$update_record" ]; then

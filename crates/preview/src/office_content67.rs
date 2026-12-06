@@ -1,14 +1,16 @@
 //! Bounded content view built in the existing isolated Office decoder.
-use super::{Part, directory, invalid, raw_part, shared_strings, stopped, xml_part};
+use super::{Part, package_directory, invalid, raw_part, shared_strings, stopped, xml_part};
 use crate::model::markdown::{Block, BlockKind, Document, ImageAsset, InlineStyle, Span, SpanKind, TableCell, TableAlignment};
 use fm_contracts::Cancel;
 use roxmltree::{Document as Xml, Node};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{self,Cursor,Read,Seek},sync::Arc};
 
-const WIRE: usize = 60_000;
+pub(crate) const WIRE: usize = 118_000;
 const PICTURE_CHARS: usize = 26_000;
 const MAX_PAGES: usize = 40;
+const MAX_SLIDES: usize = 256;
+const MAX_ITEMS: usize = 1_400;
 const MAX_ROWS: usize = 500;
 const MAX_COLS: usize = 48;
 fn family(ext: &str) -> Option<&'static str> {
@@ -23,14 +25,14 @@ pub fn supported(ext: &str) -> bool { family(ext).is_some() }
 
 #[derive(Serialize,Deserialize)]
 enum Item {
-    Heading(u8,String), Worksheet(u32,String), Paragraph(String), Row(bool,Vec<String>), Picture(String,String), SharedPicture(String,usize),
+    Heading(u8,String), Worksheet(u32,String), Slide(usize, String), Paragraph(String), Row(bool,Vec<String>), Picture(String,String), SharedPicture(String,usize),
 }
 #[derive(Default,Serialize,Deserialize)]
 struct Content { items:Vec<Item>, limited:bool, #[serde(skip)] used:usize, #[serde(skip)] picture_chars:usize, #[serde(skip)] pending:Vec<(usize,String,String)> }
 impl Content {
     fn push(&mut self,item:Item) -> bool {
         let n=serde_json::to_vec(&item).map_or(WIRE,|b|b.len()+1);
-        if self.items.len()>=700 || self.used+n>WIRE-128 {self.limited=true;return false;}
+        if self.items.len()>=MAX_ITEMS || self.used+n>WIRE-128 {self.limited=true;return false;}
         self.used+=n;self.items.push(item);true
     }
 }
@@ -46,11 +48,11 @@ fn path_for(owner:&str,target:&str)->Option<String>{
     for c in target.trim_start_matches('/').split('/'){ match c{"."=>{}, ".."=>{out.pop()?;}, ""=>return None, s=>out.push(s)}}
     (!out.is_empty()).then(||out.join("/"))
 }
-struct Package<'a,R>{input:&'a mut R, parts:Vec<Part>, budget:usize, cancel:&'a Cancel}
+struct Package<'a,R>{input:&'a mut R, parts:BTreeMap<String,Part>, budget:usize, cancel:&'a Cancel}
 impl<R:Read+Seek> Package<'_,R>{
-    fn has(&self,name:&str)->bool{self.parts.iter().any(|p|p.name==name)}
+    fn has(&self,name:&str)->bool{self.parts.contains_key(name)}
     fn xml(&mut self,name:&str)->io::Result<String>{
-        let p=self.parts.iter().find(|p|p.name==name).ok_or_else(||invalid("Office content part is missing"))?;
+        let p=self.parts.get(name).ok_or_else(||invalid("Office content part is missing"))?;
         xml_part(self.input,p,&mut self.budget,self.cancel)
     }
     fn links(&mut self,owner:&str)->io::Result<BTreeMap<String,(String,String)>>{
@@ -70,7 +72,7 @@ impl<R:Read+Seek> Package<'_,R>{
         use image::codecs::jpeg::JpegEncoder;
         let format=match path.rsplit('.').next()?.to_ascii_lowercase().as_str(){"png"=>image::ImageFormat::Png,"jpg"|"jpeg"=>image::ImageFormat::Jpeg,_=>return None};
         if char_budget<800 {return None}
-        let p=self.parts.iter().find(|p|p.name==path)?;
+        let p=self.parts.get(path)?;
         if p.size>2_000_000{return None}
         let bytes=raw_part(self.input,p,&mut self.budget,self.cancel).ok()?;
         let (w,h)=image::ImageReader::with_format(Cursor::new(&bytes),format).into_dimensions().ok()?;
@@ -95,14 +97,35 @@ fn paragraph(n:Node<'_,'_>)->String{
         match tag(c){"t"=>s.push_str(c.text().unwrap_or_default()),"tab"=>s.push('\t'),"br"|"cr"=>s.push('\n'),_=>{}}
     }s
 }
-fn add_part<R:Read+Seek>(p:&mut Package<'_,R>,part:&str,docx:bool,picture_ceiling:usize,result:&mut Content)->io::Result<()>{
+fn add_part<R:Read+Seek>(p:&mut Package<'_,R>,part:&str,slide:Option<(usize,usize)>,result:&mut Content)->io::Result<()>{
     let raw=p.xml(part)?;let d=xml(&raw)?;let links=p.links(part)?;
+    let docx=slide.is_none();
+    if let Some((number,_))=slide {
+        let title=d.descendants().find(|n|tag(*n)=="sp" && n.descendants()
+            .any(|v|tag(v)=="ph" && matches!(attr(v,"type"),Some("title"|"ctrTitle"))))
+            .and_then(|shape|shape.descendants().find(|n|tag(*n)=="p"))
+            .map(paragraph).unwrap_or_default();
+        let title:String=title.trim().chars().take(80).collect();
+        if !result.push(Item::Slide(number,title)){return Ok(())}
+    }
+    let text_start=result.used;
     let mut img_count=0;
     for n in d.descendants().filter(|n|n.is_element()){
         stopped(p.cancel)?;
+        if slide.is_some_and(|(_,cap)|result.used-text_start>=cap){result.limited=true;break}
         if n.ancestors().any(|a|matches!(tag(a),"del"|"moveFrom"|"Fallback")){continue}
         if tag(n)=="p" {
-            let txt=paragraph(n);if txt.trim().is_empty(){continue}
+            let mut txt=paragraph(n);if txt.trim().is_empty(){continue}
+            if let Some((_,cap))=slide {
+                let remaining=cap.saturating_sub(result.used-text_start+28);
+                if txt.len()>remaining {
+                    let mut end=remaining;
+                    while !txt.is_char_boundary(end){end-=1;}
+                    txt.truncate(end);
+                    result.limited=true;
+                }
+                if txt.is_empty(){continue;}
+            }
             let style=n.children().find(|v|tag(*v)=="pPr").and_then(|v|v.children().find(|v|tag(*v)=="pStyle")).and_then(|v|attr(v,"val")).unwrap_or("");
             let heading=if docx&&style.eq_ignore_ascii_case("title"){Some(1)}else{style.to_ascii_lowercase().strip_prefix("heading").and_then(|v|v.parse::<u8>().ok()).filter(|n|(1..=6).contains(n))};
             let heading=heading.or_else(||(docx && result.items.is_empty() && n.descendants().any(|r|tag(r)=="sz" && attr(r,"val").and_then(|v|v.parse::<u16>().ok()).is_some_and(|sz|sz>=36))).then_some(1));
@@ -119,7 +142,7 @@ fn add_part<R:Read+Seek>(p:&mut Package<'_,R>,part:&str,docx:bool,picture_ceilin
                 img_count+=1;
                 continue;
             }
-            let remaining=picture_ceiling.saturating_sub(result.picture_chars);
+            let remaining=PICTURE_CHARS.saturating_sub(result.picture_chars);
             let img=if img_count<4 {p.picture(path,remaining)} else {None};
             img_count+=1;
             if let Some(img)=img {
@@ -161,11 +184,13 @@ fn sheet<R:Read+Seek>(p:&mut Package<'_,R>,path:&str,shared:&[String],out:&mut C
 }
 pub fn worker(input:&mut(impl Read+Seek),ext:&str,cancel:&Cancel)->io::Result<String>{
     let ext = family(ext).ok_or_else(|| invalid("Unknown Office content type"))?;
-    let parts=directory(input,cancel)?;let mut p=Package{input,parts,budget:super::XML_BYTES,cancel};
+    let parts=package_directory(input,u64::from(u32::MAX),cancel)?.into_iter()
+        .map(|part|(part.name.clone(),part)).collect();
+    let mut p=Package{input,parts,budget:super::XML_BYTES,cancel};
     let mut out=Content::default();let links=p.links("")?;
     let fallback=match ext{"docx"=>"word/document.xml","xlsx"=>"xl/workbook.xml","pptx"=>"ppt/presentation.xml",_=>return Err(invalid("Unknown Office content type"))};
     let primary=links.values().find(|(t,_)|t=="officeDocument").map_or(fallback,|(_,path)|path.as_str());
-    if ext=="docx"{add_part(&mut p,primary,true,PICTURE_CHARS,&mut out)?;}else{
+    if ext=="docx"{add_part(&mut p,primary,None,&mut out)?;}else{
         let raw=p.xml(primary)?;let doc=xml(&raw)?;let links=p.links(primary)?;
         let (idtag,kind)=if ext=="xlsx"{("sheet","worksheet")}else{("sldId","slide")};
         let strings=if let Some((_,path))=links.values().find(|(k,_)|k=="sharedStrings"){shared_strings(&p.xml(path)?,cancel)?}else{vec![]};
@@ -189,27 +214,32 @@ pub fn worker(input:&mut(impl Read+Seek),ext:&str,cancel:&Cancel)->io::Result<St
         } else {
             doc.descendants().filter(|n|tag(*n)==idtag)
                 .filter(|n|!matches!(attr(*n,"state"),Some("hidden"|"veryHidden")))
-                .take(MAX_PAGES+1).collect()
+                .take(MAX_SLIDES+1).collect()
         };
-        let page_count=ordered.len().min(MAX_PAGES);
+        let page_limit=if ext=="xlsx"{MAX_PAGES}else{MAX_SLIDES};
+        let page_count=ordered.len().min(page_limit);
+        let slide_text_share=(WIRE-PICTURE_CHARS-128)/page_count.max(1);
         let mut pages=0;for n in ordered {
-            if pages>=MAX_PAGES{out.limited=true;break}stopped(cancel)?;
+            if pages>=page_limit{out.limited=true;break}stopped(cancel)?;
             let id=n.attributes().find(|a|a.name()=="id"&&a.namespace().is_some_and(|ns|ns.ends_with("/relationships"))).map(|a|a.value()).ok_or_else(||invalid("Office section relationship missing"))?;
             let (t,path)=links.get(id).ok_or_else(||invalid("Office section missing"))?;if t!=kind{return Err(invalid("Unexpected Office section type"))}
             pages+=1;
-            let heading=if ext=="xlsx" {
+            if ext=="xlsx" {
                 let id=n.attribute("sheetId").and_then(|v|v.parse::<u32>().ok()).ok_or_else(||invalid("Invalid worksheet ID"))?;
                 let name=n.attribute("name").ok_or_else(||invalid("Missing worksheet name"))?;
-                Item::Worksheet(id,name.to_owned())
-            } else {Item::Heading(1,format!("幻灯片 {pages}"))};
-            if !out.push(heading){break}
-            if ext=="xlsx"{
+                if !out.push(Item::Worksheet(id,name.to_owned())){break}
                 sheet(&mut p,path,&strings,&mut out)?;
             } else {
-                let pages_remaining=page_count-pages+1;
-                let remaining=PICTURE_CHARS.saturating_sub(out.picture_chars);
-                let ceiling=out.picture_chars+remaining/pages_remaining;
-                add_part(&mut p,path,false,ceiling,&mut out)?;
+                // Reserve an order entry for every slide within the read budget.
+                // Detailed content has a per-slide share of the frame.
+                let cap=slide_text_share.saturating_sub(130).min(16_000);
+                let start=out.items.len();
+                match add_part(&mut p,path,Some((pages,cap)),&mut out) {
+                    Ok(())=>{},
+                    Err(error) if error.kind()==io::ErrorKind::Interrupted=>return Err(error),
+                    Err(_)=>{out.limited=true;},
+                }
+                if out.items.len()==start && !out.push(Item::Slide(pages,String::new())){break}
             }
         }
     }
@@ -260,7 +290,7 @@ fn image_asset(data:&str,range:std::ops::Range<usize>)->io::Result<ImageAsset>{
 pub fn document(wire:&str)->io::Result<Document>{
     if wire.len()>WIRE{return Err(invalid("Office preview exceeds wire budget"))}
     let mut view:Content=serde_json::from_str(wire).map_err(io::Error::other)?;
-    if view.items.len()>700{return Err(invalid("Too many Office content blocks"))}
+    if view.items.len()>MAX_ITEMS{return Err(invalid("Too many Office content blocks"))}
     if view.limited{view.items.push(Item::Paragraph("…".into()));}
     let mut source=String::new();let mut blocks=Vec::new();let mut images=vec![];let mut pictures:BTreeMap<usize,ImageAsset>=BTreeMap::new();
     for (i,item) in view.items.into_iter().enumerate(){
@@ -268,6 +298,7 @@ pub fn document(wire:&str)->io::Result<Document>{
         let kind=match item{
             Item::Heading(level,text)=>{spans.push(add_span(&mut source,text,SpanKind::Text));anchor=Some(format!("office-{i}"));BlockKind::Heading(level.clamp(1,6))}
             Item::Worksheet(id,text)=>{spans.push(add_span(&mut source,text,SpanKind::Text));anchor=Some(format!("worksheet-{id}"));BlockKind::Heading(1)}
+            Item::Slide(page,title)=>{spans.push(add_span(&mut source,title,SpanKind::Text));anchor=Some(format!("slide-{page}"));BlockKind::Heading(1)}
             Item::Paragraph(text)=>{spans.push(add_span(&mut source,text,SpanKind::Text));BlockKind::Paragraph}
             Item::Row(header,values)=>{
                 if values.len()>MAX_COLS+1{return Err(invalid("Office column limit"))}

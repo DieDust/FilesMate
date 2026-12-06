@@ -252,7 +252,8 @@ impl Browser {
                 }).into_any_element()
         }else{list.into_any_element()};
         let card=div().id("collection-panel").w(px(geometry.width)).max_h(px(geometry.max_height)).min_w_0().overflow_hidden().flex().flex_col()
-            .border_1().border_color(rgb(theme.border)).rounded(px(metrics.card_radius)).shadow_md().occlude()
+            .border_1().border_color(rgb(theme.border)).rounded(px(metrics.card_radius))
+            .shadow(ui_style::elevation::shadows(&theme, ui_style::elevation::Elevation::Floating)).occlude()
             .bg(ui_style::floating_material(&theme)).track_focus(&focus).key_context("Collection")
             .child(header).child(list).child(footer)
             .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|s.clear_collection_selection(cx)))

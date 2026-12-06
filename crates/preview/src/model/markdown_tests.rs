@@ -61,10 +61,25 @@ fn html_and_unsafe_references_remain_inert() {
 fn budgets_unicode_and_cancel_are_bounded() {
     assert_eq!(parse("", false, || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(parse("cancel", false, || true).unwrap_err().kind(), io::ErrorKind::Interrupted);
-    let text = "界".repeat(MAX_SOURCE_BYTES); let document = parse(&text, false, || false).unwrap();
+    let text = "界".repeat(MAX_SOURCE_BYTES / 3 + 1); let document = parse(&text, false, || false).unwrap();
     assert!(document.source_truncated); assert!(document.source.len() <= MAX_SOURCE_BYTES); assert!(document.retained_bytes() <= MAX_MODEL_BYTES);
-    let document = parse(&"- [x] item\n".repeat(9000), false, || false).unwrap();
-    assert!(document.render_truncated || document.source_truncated); assert!(document.blocks.len() <= MAX_BLOCKS);
+    let dense = format!("{}\n# Last section\n最后一行", "- [x] item\n".repeat(9000));
+    let document = parse(&dense, false, || false).unwrap();
+    assert!(document.render_truncated && !document.source_truncated);
+    assert!(document.blocks.is_empty());
+    assert_eq!(&*document.source, dense);
     let code = format!("```rust\n{}\n```", "x".repeat(9000)); let document = parse(&code, false, || false).unwrap();
     let BlockKind::Code { tokens, text, .. } = &document.blocks[0].kind else { panic!(); }; assert!(tokens.is_empty()); assert_eq!(text.trim_end().len(), 9000);
+}
+
+#[test]
+fn long_markdown_retains_headings_links_and_body_after_the_old_read_boundary() {
+    let paragraph = "这一段包含 **粗体**、`行内代码` 和英文文字。 ".repeat(4);
+    let source = format!("# Start\n\n[Jump to the end](#尾章)\n\n{}# 尾章\n\nExactly at EOF", format!("{paragraph}\n\n").repeat(440));
+    assert!(source.find("# 尾章").unwrap() > 65_536);
+    let document = read(&mut source.as_bytes(), || false).unwrap();
+    assert!(!document.source_truncated && !document.render_truncated);
+    assert_eq!(&*document.source, source);
+    let last_heading = document.anchor_index("#尾章").unwrap();
+    assert!(document.blocks[last_heading + 1].spans.iter().any(|span| span.text.as_ref() == "Exactly at EOF"));
 }

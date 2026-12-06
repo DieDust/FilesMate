@@ -2,18 +2,11 @@
 use super::*;
 
 pub(crate) fn binding_label(cx:&App)->String {
-    display_snapshot().map(|s|s.binding).unwrap_or_else(||crate::settings::entity(cx).read(cx).prefs.search.global_hotkey.clone())
-}
-fn display_snapshot() -> Option<Snapshot> {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::manager() {
-        return crate::search_process_index::observe(|view| view.hotkey.clone());
-    }
-    snapshot()
+    snapshot().map(|s|s.binding).unwrap_or_else(||crate::settings::entity(cx).read(cx).prefs.search.global_hotkey.clone())
 }
 fn native_status_text(cx:&App)->String {
     use fm_settings::localization::{format,tr};
-    match display_snapshot() {
+    match snapshot() {
         Some(s) if s.registered => format("settings.search.hotkey.registered",&[("binding",s.binding)]),
         Some(s) if s.error_code==Some(1409) => format("settings.search.hotkey.occupied",&[("binding",s.binding),("code","1409".into())]),
         Some(s) => format("settings.search.hotkey.failed",&[("binding",s.binding),("code",s.error_code.map_or_else(||"unknown".into(),|c|c.to_string()))]),
@@ -45,45 +38,6 @@ fn register(binding:fm_platform_windows::quick_hotkey::Binding)->Result<Hotkey,R
     Ok(replacement)
 }
 
-#[cfg(all(windows,feature="lertaro-runtime"))]
-pub(crate) fn stage_remote_binding(labels: Vec<String>, cx: &mut App) -> Result<String, String> {
-    let service = cx.try_global::<Service>().ok_or("Search launcher is unavailable")?;
-    if !service.enabled || service.pending.is_some() || service.staged.is_some() || labels.is_empty() || labels.len() > 4 {
-        return Err(fm_settings::localization::tr("settings.search.hotkey.busy").into());
-    }
-    let same = snapshot().filter(|status| status.registered).map(|status| status.binding);
-    for label in labels {
-        let binding = fm_settings::global_hotkey::parse(&label)?;
-        let value = binding.label();
-        if same.as_ref() == Some(&value) { return Ok(value); }
-        match register(binding) {
-            Ok(native) => {
-                cx.global_mut::<Service>().staged = Some(StagedBinding { native, value: value.clone(), deadline: Instant::now() + Duration::from_secs(8) });
-                return Ok(value);
-            }
-            Err(error) if error.occupied => continue,
-            Err(error) => return Err(error.message),
-        }
-    }
-    Err(fm_settings::localization::tr("settings.search.hotkey.alternative_unavailable").into())
-}
-
-#[cfg(all(windows,feature="lertaro-runtime"))]
-pub(super) fn poll_remote_binding(cx: &mut App) {
-    let preferences = crate::settings::entity(cx);
-    let current = &preferences.read(cx).prefs.search.global_hotkey;
-    let Some(stage) = cx.try_global::<Service>().and_then(|service| service.staged.as_ref()) else { return; };
-    let accepted = &stage.value == current;
-    if !accepted && Instant::now() < stage.deadline { return; }
-    let service = cx.global_mut::<Service>();
-    let Some(mut stage) = service.staged.take() else { return; };
-    if accepted {
-        if let Some(mut previous) = service.native.replace(stage.native) { previous.stop(); }
-        publish_native(service.native.as_ref());
-    } else {
-        stage.native.stop();
-    }
-}
 fn ready(cx:&App)->Result<(),String> {
     use fm_settings::localization::tr;
     if app_lifecycle::exiting() || cx.try_global::<Service>().is_none() {return Err(tr("settings.search.hotkey.service_unavailable").into());}
@@ -171,32 +125,9 @@ pub(super) fn poll_change(cx:&mut App) {
 }
 
 impl Browser {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    fn set_remote_hotkey(&mut self, labels: Vec<String>, cx: &mut Context<Self>) -> bool {
-        let Some(task) = crate::search_process::change_hotkey(labels, cx) else { return false; };
-        cx.spawn(async move |owner, cx| {
-            let result = task.await;
-            let _ = owner.update(cx, |host, cx| {
-                let result = result.and_then(|binding| {
-                    if host.preferences.read(cx).prefs.search.global_hotkey == binding { return Ok(()); }
-                    host.preferences.update(cx, |state, cx| state.queue_search_preferences(|prefs| {
-                        prefs.global_hotkey = binding;
-                        Ok(())
-                    }, cx))
-                });
-                if let Err(error) = result { host.operation_error(error, cx); }
-                else { host.sync_hotkey_setting(cx); }
-                host.accessibility_epoch += 1;
-                cx.notify();
-            });
-        }).detach();
-        true
-    }
     pub(crate) fn apply_global_hotkey(&mut self,cx:&mut Context<Self>) {
         if !enabled(&self.preferences.read(cx).prefs) || self.pref_hotkey.read(cx).buffer.marked.is_some() {return;}
         let value=self.pref_hotkey.read(cx).buffer.text.clone();
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        if self.set_remote_hotkey(vec![value.clone()], cx) { return; }
         let result=fm_settings::global_hotkey::parse(&value).and_then(|binding|change(binding,cx));
         if let Err(error)=result {
             if cx.try_global::<Service>().is_some() {cx.global_mut::<Service>().error=Some(error.clone());}
@@ -206,13 +137,6 @@ impl Browser {
         self.accessibility_epoch+=1;cx.notify();
     }
     fn use_alternative_hotkey(&mut self,cx:&mut Context<Self>) {
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        {
-            let current = binding_label(cx);
-            let choices = ["Ctrl+Alt+Shift+F10","Ctrl+Alt+Shift+F9","Ctrl+Alt+Shift+F8","Ctrl+Alt+Shift+F11"]
-                .into_iter().filter(|binding| *binding != current).map(str::to_owned).collect();
-            if self.set_remote_hotkey(choices, cx) { return; }
-        }
         if let Err(error)=change_alternative(cx) {
             if cx.try_global::<Service>().is_some() {cx.global_mut::<Service>().error=Some(error.clone());}
             record(serde_json::json!({"event":"quick_hotkey_change_rejected","requested":"available_alternative","error":error,"retained":snapshot()}));
@@ -241,11 +165,7 @@ impl Browser {
         input.update(cx,|input,_| {input.role=input::InputRole::SettingsOverviewControl;input.settings_overview_metrics=Some((d.field,d.control_height));});
         let field=semantic::element(input.clone(),53643,1,fm_platform_windows::accessibility::Role::TextInput,tr("settings.search.hotkey.label"),
             Some(semantic::Route::InputEntity(input.clone())),Some(input.read(cx).focus.clone()),frame).value(input.read(cx).buffer.text.clone());
-        let local = cx.try_global::<Service>().is_some_and(|s|s.pending.is_none());
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        let access = local || crate::search_process::manager();
-        #[cfg(not(all(windows,feature="lertaro-runtime")))]
-        let access = local;
+        let access = cx.try_global::<Service>().is_some_and(|s| s.pending.is_none());
         let launcher = launcher_enabled(&self.preferences.read(cx).prefs);
         let editable=access && launcher && self.preferences.read(cx).sidebar_writable();
         let is_enabled=enabled(&self.preferences.read(cx).prefs);

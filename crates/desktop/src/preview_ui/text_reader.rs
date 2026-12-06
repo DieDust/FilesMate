@@ -28,7 +28,6 @@ pub(crate) struct State {
     vertical:ScrollHandle,
     body_focus:Option<FocusHandle>,open_focus:Option<FocusHandle>,vertical_focus:Option<FocusHandle>,
     vertical_grab:Rc<Cell<Option<f32>>>,horizontal_grab:Rc<Cell<Option<f32>>>,
-    anchors:Vec<ScrollAnchor>,
     markdown239:Option<Rc<RefCell<markdown239_landmarks::Landmarks>>>,
     find:find_ui::Search,
     selection:Option<Selection>,dragging:bool,
@@ -36,18 +35,21 @@ pub(crate) struct State {
     size: f32,
     wrap: bool,
     width: f32,
-    lines: Vec<(String, usize)>,
+    lines: Vec<policy::Line>,
     line_widths:Vec<f32>,height_prefix:Vec<f32>,layout_width:f32,viewport_probe:Rc<Cell<f32>>,
 }
 impl Default for State {
-    fn default() -> Self { Self {scroll:Default::default(),generation:1,source:std::sync::Arc::from(""),document:1,active:false,binding:None,node_base:(1<<44)|(crate::next()<<5),vertical:Default::default(),body_focus:None,open_focus:None,vertical_focus:None,vertical_grab:Rc::new(Cell::new(None)),horizontal_grab:Rc::new(Cell::new(None)),anchors:Vec::new(),markdown239:None,find:Default::default(),selection:None,dragging:false,menu:None,size:0.,wrap:true,width:0.,lines:Vec::new(),line_widths:Vec::new(),height_prefix:vec![0.],layout_width:0.,viewport_probe:Rc::new(Cell::new(0.))} }
+    fn default() -> Self { Self {scroll:Default::default(),generation:1,source:std::sync::Arc::from(""),document:1,active:false,binding:None,node_base:(1<<44)|(crate::next()<<5),vertical:Default::default(),body_focus:None,open_focus:None,vertical_focus:None,vertical_grab:Rc::new(Cell::new(None)),horizontal_grab:Rc::new(Cell::new(None)),markdown239:None,find:Default::default(),selection:None,dragging:false,menu:None,size:0.,wrap:true,width:0.,lines:Vec::new(),line_widths:Vec::new(),height_prefix:vec![0.],layout_width:0.,viewport_probe:Rc::new(Cell::new(0.))} }
 }
 pub(crate) type Shared = Rc<RefCell<State>>;
 impl State {
     pub(crate) fn reset(&mut self) {
         self.markdown239=None;
         self.size=0.;self.generation=self.generation.wrapping_add(1);self.document=self.document.wrapping_add(1);self.deactivate();
-        self.scroll=ScrollHandle::new();self.vertical=ScrollHandle::new();self.anchors.clear();self.find=Default::default();self.selection=None;self.dragging=false;self.horizontal_grab.set(None);self.vertical_grab.set(None);self.height_prefix=vec![0.];self.layout_width=0.;
+        self.scroll=ScrollHandle::new();self.vertical=ScrollHandle::new();self.find=Default::default();self.selection=None;self.dragging=false;self.horizontal_grab.set(None);self.vertical_grab.set(None);self.height_prefix=vec![0.];self.layout_width=0.;
+        self.source = "".into();
+        self.lines = Vec::new();
+        self.line_widths = Vec::new();
     }
     pub(crate) fn stop_find(&mut self){self.find=Default::default();self.deactivate();}
     pub(super) fn deactivate(&mut self) {
@@ -69,7 +71,7 @@ impl State {
     pub(crate)fn markdown_heading239(&self,source:&str,preferred:Option<usize>)->Option<usize>{let m=self.markdown239.as_ref()?.borrow();if m.source()!=source{return None}m.resolve(-f32::from(self.vertical.offset().y),f32::from(self.vertical.max_offset().height),preferred)}
     pub(crate)fn scroll_to_byte239(&self,source:&str,byte:usize,w:&mut Window,cx:&mut App)->bool{
         if self.source.as_ref()!=source||byte>source.len()||!source.is_char_boundary(byte){return false;}
-        let Some(index)=self.lines.iter().rposition(|(_,start)|*start<=byte)else{return false};let target=self.height_prefix.get(index).copied().unwrap_or(0.);self.vertical.set_offset(point(px(0.),px(-target)));w.refresh();cx.refresh_windows();true
+        let Some(index)=self.lines.partition_point(|line| line.start() <= byte).checked_sub(1)else{return false};let target=self.height_prefix.get(index).copied().unwrap_or(0.);self.vertical.set_offset(point(px(0.),px(-target)));w.refresh();cx.refresh_windows();true
     }
     pub(crate) fn set_y(&self,value:f64)->bool{
         if !value.is_finite(){return false;}let max=f32::from(self.vertical.max_offset().height).max(0.);self.vertical.set_offset(point(px(0.),px(-(value as f32).clamp(0.,max))));true
@@ -82,17 +84,34 @@ impl State {
     fn bind(&mut self,binding:Binding){if self.binding.as_ref().is_some_and(|old|old.session!=binding.session||old.file!=binding.file){self.reset();}self.binding=Some(WeakBinding{session:binding.session,file:binding.file,frame:Rc::downgrade(&binding.frame),parent:binding.parent});}
     fn sync(&mut self,source:&str,size:f32,wrap:bool,viewport_width:f32,gap:f32,compact:bool,w:&mut Window) {
         let viewport_width=if viewport_width.is_finite(){viewport_width.max(1.)}else{1.};
-        if self.source.as_ref()==source&&self.size==size&&self.wrap==wrap&&(self.layout_width-viewport_width).abs()<1.{return;}
         let changed=self.source.as_ref()!=source;let size_changed=self.size!=size;let wrap_changed=self.wrap!=wrap;
+        if !changed && !size_changed && !wrap_changed && (self.layout_width-viewport_width).abs()<1. {return;}
         let handles_changed=changed||size_changed||wrap_changed;
         if handles_changed{self.generation=self.generation.wrapping_add(1);self.scroll=ScrollHandle::new();self.vertical=ScrollHandle::new();self.horizontal_grab.set(None);self.vertical_grab.set(None);}
         if changed {self.document=self.document.wrapping_add(1);self.find=Default::default();self.selection=None;self.dragging=false;self.menu=None;}
-        if changed||size_changed {self.lines=policy::lines(source);self.line_widths=self.lines.iter().map(|(line,_)|policy::estimated_width(line,size)).collect();self.source=std::sync::Arc::from(source);self.size=size;}
-        self.width=0.;if !wrap {for(text,_)in &self.lines{let run=TextRun{len:text.len(),font:gpui::font("Consolas"),color:rgb(0).into(),background_color:None,underline:None,strikethrough:None};let shaped=w.text_system().shape_line(text.clone().into(),px(size),&[run],None);self.width=self.width.max(f32::from(shaped.width));}}
+        if changed || self.lines.is_empty() {
+            self.lines = policy::lines(source);
+            self.source = std::sync::Arc::from(source);
+        }
+        if changed || size_changed {
+            self.line_widths = self.lines.iter().map(|line| policy::estimated_width(line.text(source), size)).collect();
+            self.size = size;
+        }
+        if !wrap && handles_changed {
+            self.width = if self.lines.len() > 2048 {
+                self.line_widths.iter().copied().fold(0.0, f32::max)
+            } else {
+                self.lines.iter().map(|line| {
+                    let text = line.text(source);
+                    let run = TextRun{len:text.len(),font:gpui::font("Consolas"),color:rgb(0).into(),background_color:None,underline:None,strikethrough:None};
+                    f32::from(w.text_system().shape_line(text.to_owned().into(), px(size), &[run], None).width)
+                }).fold(0.0, f32::max)
+            };
+        }
         let gutter=if compact {0.} else {(self.lines.len().to_string().len() as f32*size*0.65+gap).max(28.)};
         let wrap_width=(viewport_width-gutter-gap*if compact {1.2} else {4.}).max(1.);
         self.height_prefix=policy::line_height_prefix(&self.line_widths,wrap_width,size*1.6,wrap);
-        self.layout_width=viewport_width;if handles_changed{self.anchors=self.lines.iter().map(|_|ScrollAnchor::for_handle(self.vertical.clone())).collect();}self.wrap=wrap;
+        self.layout_width=viewport_width;self.wrap=wrap;
     }
 }
 pub(super) struct FindMatches {
@@ -140,7 +159,7 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     let measured239={let mut s=shared.borrow_mut();match targets{
         None=>{s.markdown239=None;None},Some(targets)=>{
             if !s.markdown239.as_ref().is_some_and(|m|m.borrow().matches(source,targets)){s.markdown239=Some(Rc::new(RefCell::new(markdown239_landmarks::Landmarks::new(s.source.clone(),targets))));}
-            let m=s.markdown239.as_ref().unwrap().clone();let starts=s.lines.iter().map(|(_,start)|*start).collect::<Vec<_>>();let frame=m.borrow_mut().begin(s.generation,&starts);Some((m,frame,s.vertical.clone()))
+            let m=s.markdown239.as_ref().unwrap().clone();let starts=s.lines.iter().map(|line|line.start()).collect::<Vec<_>>();let frame=m.borrow_mut().begin(s.generation,&starts);Some((m,frame,s.vertical.clone()))
         }
     }};
     find_ui::ensure(shared,theme,cx);
@@ -153,7 +172,7 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         .when(wrap,|d|d.w_full()).when(!wrap,|d|d.w(px(state.width+gutter+theme.gap*5.+2.)))
         .font(font.clone()).text_size(px(size)).line_height(px(size*1.6)).text_color(rgb(theme.text))
         .px(px(theme.gap*if compact {0.6} else {1.5})).py(px(theme.gap*if compact {0.45} else {1.}));
-    if let Some(byte)=state.find.jump.take(){if let Some(index)=state.lines.iter().rposition(|(_,start)|*start<=byte){let target=state.height_prefix.get(index).copied().unwrap_or(0.);state.vertical.set_offset(point(px(0.),px(-target)));}}
+    if let Some(byte)=state.find.jump.take(){if let Some(index)=state.lines.partition_point(|line|line.start()<=byte).checked_sub(1){let target=state.height_prefix.get(index).copied().unwrap_or(0.);state.vertical.set_offset(point(px(0.),px(-target)));}}
     let line_count=state.lines.len();
     let scroll_y=(-f32::from(state.vertical.offset().y)).max(0.);
     let viewport_height=f32::from(state.vertical.bounds().size.height);
@@ -163,7 +182,9 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
     let after=(total-state.height_prefix.get(visible.end).copied().unwrap_or(total)).max(0.);
     if before>0.{rows=rows.child(div().w_full().h(px(before)).flex_none());}
     for index in visible.clone() {
-        let (line,start)=&state.lines[index];
+        let row=state.lines[index];
+        let line=row.text(&state.source);
+        let start=&row.start();
         let line_end=start+line.len();
         let first_token=tokens.partition_point(|token|token.range.end<=*start);
         let last_token=tokens.partition_point(|token|token.range.start<line_end);
@@ -197,11 +218,11 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
         }).collect::<Vec<_>>();
         let text=line_content::styled_line(line,runs,rgb(text_color).into());let layout=text.layout().clone();
         let landmarks=measured239.as_ref().and_then(|(m,frame,scroll)|m.borrow().line(index).map(|blocks|(m.clone(),*frame,scroll.clone(),blocks.to_vec())));
-        let row_start=*start;let down_text=line.clone();let move_text=line.clone();let row_links=links.clone();let down_state=shared.clone();let move_state=shared.clone();let up_state=shared.clone();let out_state=shared.clone();
+        let row_start=*start;let down_text:std::sync::Arc<str>=line.into();let move_text=down_text.clone();let row_links=links.clone();let down_state=shared.clone();let move_state=shared.clone();let up_state=shared.clone();let out_state=shared.clone();
         let down_layout=layout.clone();let move_layout=layout;let down_focus=state.body_focus.as_ref().unwrap().clone();let row_height=(state.height_prefix[index+1]-state.height_prefix[index]).max(size*1.6);
         rows=rows.child(div().id(("text-reader-line",index)).relative()
             .when_some(landmarks,|row,(model,frame,scroll,blocks)|row.child(canvas(move|bounds,_,_|{let top=f32::from(bounds.top()-scroll.bounds().top()-scroll.offset().y);model.borrow_mut().record(frame,&blocks,top);},|_,_,_,_|{}).absolute().top_0().left_0().size_full()))
-            .anchor_scroll(state.anchors.get(index).cloned()).w_full().min_w_0().min_h(px(row_height)).flex().items_start().flex_shrink_0().gap(px(theme.gap))
+            .w_full().min_w_0().min_h(px(row_height)).flex().items_start().flex_shrink_0().gap(px(theme.gap))
             .when(!compact, |d| d.child(div().w(px(gutter)).flex_shrink_0().text_right()
                 .text_color(rgb(theme.muted)).child((index+1).to_string())))
             .child(div().flex_1().min_w_0().when(wrap,|d|d.whitespace_normal()).when(!wrap,|d|d.whitespace_nowrap()).cursor_text().track_focus(&down_focus)
@@ -279,7 +300,7 @@ pub(crate) fn rail(state:Shared,id:u64,route:crate::semantic::Route,focus:FocusH
             if (max-maximum).abs()>0.5 {let update=paint_notify.clone();cx.defer(move|cx|update(cx));}
             let width=f32::from(b.size.width);
             let geometry=crate::scrollbar::Geometry::new(width,width+max);let left=geometry.thumb_top(-f32::from(paint_handle.offset().x));
-            let height=crate::scrollbar::thumb_width(b.contains(&w.mouse_position()),paint_grab.get().is_some());
+            let height=crate::scrollbar::animated_width("text-horizontal-rail-width",b,paint_grab.get().is_some(),theme.animation_ms,theme.reduce_motion,w);
             let alpha=crate::scrollbar::opacity("reader-horizontal-fade",b,f32::from(paint_handle.offset().x),max,paint_grab.get().is_some(),theme.reduce_motion,w,cx);
             w.paint_quad(fill(b,crate::scrollbar::ink(theme.raised,alpha)));
             w.paint_quad(fill(Bounds::new(point(b.left()+px(left),b.top()+(b.size.height-px(height))/2.),size(px(geometry.thumb),px(height))),crate::scrollbar::ink(theme.muted,alpha)).corner_radii(px(height/2.)));

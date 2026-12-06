@@ -1,5 +1,6 @@
 //! Selection motion has no timer, input routing, or dependency on GPUI.
 use std::{collections::BTreeMap, time::{Duration, Instant}};
+use super::motion::Spring;
 
 pub type Rect = [f32; 4];
 pub fn segment_duration(animation_ms: u16, reduce_motion: bool) -> Duration {
@@ -12,18 +13,28 @@ pub struct Motion {
     layout: BTreeMap<u64, Rect>,
     transition: Option<Transition>,
 }
-struct Transition { from: Rect, to: Rect, start: Instant, duration: Duration }
+struct Transition { springs: [Spring; 4], from: Rect, to: Rect, start: Instant, duration: Duration }
 impl Transition {
-    fn sample(&self, now: Instant) -> (Rect, bool) {
+    fn new(from: Rect, speed: Rect, to: Rect, duration: Duration, start: Instant) -> Self {
+        let springs = std::array::from_fn(|i| {
+            let mut spring = Spring::new(from[i], start);
+            spring.restart(from[i], speed[i], to[i], duration, start);
+            spring
+        });
+        Self { springs, from, to, start, duration }
+    }
+
+    fn sample(&self, now: Instant) -> (Rect, Rect, bool) {
         let progress = if self.duration.is_zero() { 1. } else {
             (now.saturating_duration_since(self.start).as_secs_f32() / self.duration.as_secs_f32()).min(1.)
         };
-        let eased = 1. - (1. - progress).powi(3);
-        let mut rect = std::array::from_fn(|i| self.from[i] + (self.to[i] - self.from[i]) * eased);
+        let samples = self.springs.each_ref().map(|spring| spring.sample(now));
+        let mut rect = samples.map(|sample| sample.value);
+        let speed = samples.map(|sample| sample.speed);
         let horizontal = self.to[0] - self.from[0];
         if horizontal.abs() >= 8. && (self.to[1] - self.from[1]).abs() < 1. && progress < 1. {
             // Stretch the leading edge briefly while the trailing edge catches up.
-            let stretch = 4. * eased * (1. - eased) * (horizontal.abs() * 0.12).min(9.);
+            let stretch = 4. * progress * (1. - progress) * (horizontal.abs() * 0.12).min(9.);
             let stretch = if horizontal > 0. {
                 stretch.min((self.to[0] + self.to[2] - rect[0] - rect[2]).max(0.))
             } else {
@@ -32,28 +43,32 @@ impl Transition {
             if horizontal < 0. { rect[0] -= stretch; }
             rect[2] += stretch;
         }
-        (rect, progress < 1. && self.from != self.to)
+        (rect, speed, samples.iter().any(|sample| sample.active))
     }
 }
 impl Motion {
     pub fn update(&mut self, selected: Option<u64>, layout: &BTreeMap<u64, Rect>,
                   duration: Duration, now: Instant) -> Option<(Rect, bool)> {
         let target = selected.and_then(|key| layout.get(&key).copied());
-        let previous = self.transition.as_ref().map(|t| t.sample(now).0);
+        let previous = self.transition.as_ref().map(|t| t.sample(now));
         let changed_layout = self.layout != *layout;
         if let Some(to) = target {
             if changed_layout || duration.is_zero() || previous.is_none() || self.selected.is_none() {
-                self.transition = Some(Transition { from: to, to, start: now, duration: Duration::ZERO });
+                self.transition = Some(Transition::new(to, [0.; 4], to, Duration::ZERO, now));
             } else if selected != self.selected {
-                self.transition = Some(Transition { from: previous.unwrap(), to, start: now, duration });
+                let (from, speed, _) = previous.unwrap();
+                self.transition = Some(Transition::new(from, speed, to, duration, now));
             }
         } else {
             // A removed/virtualized item must not leave a background behind.
             self.transition = None;
         }
         self.selected = selected;
-        self.layout.clone_from(layout);
-        self.transition.as_ref().map(|t| t.sample(now))
+        if changed_layout { self.layout.clone_from(layout); }
+        self.transition.as_ref().map(|t| {
+            let (rect, _, moving) = t.sample(now);
+            (rect, moving)
+        })
     }
 }
 

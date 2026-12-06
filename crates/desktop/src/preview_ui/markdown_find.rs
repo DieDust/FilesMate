@@ -21,9 +21,7 @@ pub(super) fn embedded_image(document: &Document, span: &Span) -> Option<usize> 
 }
 
 pub(super) fn truncated_tail(document: &Document) -> Option<&str> {
-    if !document.render_truncated {
-        return None;
-    }
+    if !document.render_truncated || document.source_only() { return None; }
     let start = document.blocks.last().map_or(0, |block| block.range.end);
     document.text(start..document.source.len())
 }

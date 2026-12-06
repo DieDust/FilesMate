@@ -126,12 +126,7 @@ impl WorkspacePreferences {
     pub fn startup_plan(&self, navigation: &Navigation, explicit: Option<&Path>) -> StartupPlan {
         let restore = navigation.initialized && !navigation.tabs.is_empty();
         if let Some(path) = explicit {
-            let retain = match &self.startup {
-                Some(StartupTarget::Restore) => true,
-                None => navigation.restore,
-                _ => false,
-            };
-            if restore && retain {
+            if self.restores_for_explicit_target(navigation) {
                 return StartupPlan::RestoreDirectory(path.to_owned());
             }
             return StartupPlan::Directory(path.to_owned());
@@ -143,6 +138,20 @@ impl WorkspacePreferences {
             Some(StartupTarget::Restore) => StartupPlan::Home,
             None if navigation.restore && restore => StartupPlan::Restore,
             None => StartupPlan::LegacyDefault,
+        }
+    }
+    fn restores_for_explicit_target(&self, navigation: &Navigation) -> bool {
+        navigation.initialized && !navigation.tabs.is_empty() && match &self.startup {
+            Some(StartupTarget::Restore) => true,
+            None => navigation.restore,
+            _ => false,
+        }
+    }
+    pub fn this_pc_startup_plan(&self, navigation: &Navigation) -> StartupPlan {
+        if self.restores_for_explicit_target(navigation) {
+            StartupPlan::RestoreHome
+        } else {
+            StartupPlan::Home
         }
     }
     /// Ordinary first launches have no bundled sample folders. Keep explicit
@@ -232,6 +241,7 @@ fn validate_directory(path: &Path) -> Result<(), String> {
 pub enum StartupPlan {
     Home,
     Restore,
+    RestoreHome,
     RestoreDirectory(PathBuf),
     Directory(PathBuf),
     LegacyDefault,
@@ -241,6 +251,10 @@ pub trait StartupConsumer {
     type Error;
     fn home(&mut self) -> Result<(), Self::Error>;
     fn restore(&mut self) -> Result<(), Self::Error>;
+    fn restore_home(&mut self) -> Result<(), Self::Error> {
+        self.restore()?;
+        self.home()
+    }
     fn directory(&mut self, path: &Path) -> Result<(), Self::Error>;
     fn restore_directory(&mut self, path: &Path) -> Result<(), Self::Error> {
         self.restore()?;
@@ -253,6 +267,7 @@ impl StartupPlan {
         match self {
             Self::Home => host.home(),
             Self::Restore => host.restore(),
+            Self::RestoreHome => host.restore_home(),
             Self::RestoreDirectory(path) => host.restore_directory(path),
             Self::Directory(path) => host.directory(path),
             Self::LegacyDefault => host.legacy_default(),

@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 #[path = "copy_stage_tests.rs"]
@@ -12,11 +13,14 @@ const BUFFER_BYTES: usize = 128 * 1024;
 const MIN_PARALLEL_FILES: usize = 64;
 const MAX_WORKERS: usize = 4;
 const FILES_PER_WORKER: usize = 4;
+const PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 struct CopyProgress<'a> {
     operation: u64,
     total: u64,
     copied: u64,
+    published: Option<(u64, Instant)>,
     report: &'a mut dyn FnMut(OperationProgress),
 }
 
@@ -36,8 +40,46 @@ impl CopyProgress<'_> {
 
     fn advance(&mut self, bytes: u64) {
         self.copied += bytes;
-        self.checkpoint("copy");
+        let now = Instant::now();
+        if self.copied >= self.total || self.published.is_none_or(|(previous, at)| {
+            self.copied - previous >= PROGRESS_BYTES || now.duration_since(at) >= PROGRESS_INTERVAL
+        }) {
+            self.published = Some((self.copied, now));
+            self.checkpoint("copy");
+        }
     }
+}
+
+fn buffer_bytes(length: u64) -> usize {
+    if length <= 1024 * 1024 { BUFFER_BYTES }
+    else if length <= 32 * 1024 * 1024 { 1024 * 1024 }
+    else { 2 * 1024 * 1024 }
+}
+
+pub(super) fn publish_staged_copy(
+    stage: &Path,
+    destination: &Path,
+    cancel: &Cancel,
+    mut revalidate: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    check(cancel)?;
+    let mut result = platform::publish_no_replace(stage, destination);
+    // A watcher may briefly open the staging directory without sharing delete.
+    // Retry the same no-replace move after the caller verifies the proof again.
+    for delay_ms in [20, 40, 80, 160] {
+        if !matches!(&result, Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) {
+            break;
+        }
+        check(cancel)?;
+        thread::sleep(Duration::from_millis(delay_ms));
+        check(cancel)?;
+        result = revalidate().and_then(|()| {
+            check(cancel)?;
+            platform::publish_no_replace(stage, destination)
+        });
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +121,7 @@ impl Coordinator {
                 operation,
                 total,
                 copied: 0,
+                published: None,
                 report,
             };
             progress.checkpoint("copy-checkpoint");
@@ -89,7 +132,7 @@ impl Coordinator {
                 path: stage,
             };
             owned = Some(file.clone());
-            let mut buffer = vec![0; BUFFER_BYTES];
+            let mut buffer = vec![0; buffer_bytes(total)];
             let digest = copy_bytes(
                 &mut pinned.input,
                 &mut output,
@@ -186,6 +229,7 @@ impl Coordinator {
                 operation,
                 total,
                 copied: 0,
+                published: None,
                 report,
             };
             let copy = Stage {
@@ -300,6 +344,8 @@ impl Stage<'_> {
         for stamp in tree {
             progress.checkpoint("copy-checkpoint");
             check(self.cancel)?;
+            let needed = buffer_bytes(stamp.size);
+            if buffer.len() < needed { buffer.resize(needed, 0); }
             if stamp.directory {
                 self.directory(stamp, &mut buffer, owned, |bytes| progress.advance(bytes))?;
             } else {

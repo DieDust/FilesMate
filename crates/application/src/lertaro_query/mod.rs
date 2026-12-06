@@ -231,17 +231,6 @@ struct Client{allow_multiple:bool,native:bool,tx:SyncSender<Work>,sessions:Mutex
 static SOURCE_HEALTHY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn source_ready()->bool{SOURCE_HEALTHY.load(Ordering::Acquire)}
 static CLIENT:OnceLock<Client>=OnceLock::new();static REVISIONS:AtomicU64=AtomicU64::new(1);
-#[cfg(feature="lertaro-qa")]
-pub fn configure_qa(c:Config)->Result<(),String>{let suffix=c.endpoint.strip_prefix("FilesMate-Lertaro-QA-").ok_or("仅允许独立QA端点")?;if suffix.len()!=32||!suffix.bytes().all(|b|b.is_ascii_hexdigit())||c.server_pid==0{return Err("QA后台身份参数无效".into())}let base=PathBuf::from(r"C:\FilesMate-QA\development\Lertaro-upstream-feasibility");if !c.root.path.starts_with(&base)||fm_platform_windows::locate(&c.root.path).ok().as_ref()!=Some(&c.root)||!c.root.path.join("OWNED.json").is_file(){return Err("需要明确自有QA目录".into())}let scope=fm_index::read_scope::ReadScope::private(vec![c.root.path.clone()])?;configure_scoped(c,scope,None,false)}
-#[cfg(feature="lertaro-qa")]
-pub fn configure_snapshot_qa(c:Config,expected:LocatedFile)->Result<(),String>{
- let target=PathBuf::from(r"C:\FilesMate-QA\development\Lertaro-upstream-feasibility\native-readonly-qa\binding-428b4eb9-9ca3-45fb-b201-b82f6365b01f.json");
- let suffix=c.endpoint.strip_prefix("FilesMate-Lertaro-QA-").ok_or("QA endpoint required")?;
- if suffix.len()!=32||!suffix.bytes().all(|b|b.is_ascii_hexdigit())||c.server_pid==0||c.root.path!=PathBuf::from(r"C:\")||fm_platform_windows::locate(&c.root.path).ok().as_ref()!=Some(&c.root)||expected.path!=target||fm_platform_windows::locate(&target).ok().as_ref()!=Some(&expected){return Err("Snapshot QA source or exact owned identity mismatch".into())}
- let scope=fm_index::read_scope::ReadScope::private(vec![target.parent().unwrap().to_path_buf()])?;
- if scope.inspect(&target).map_err(|_|"Owned result metadata unavailable")?.file!=expected{return Err("Owned identity changed".into())}
- configure_scoped(c,scope,Some(expected),false)
-}
 /// Explicit application source binding. Caller owns/verified the companion lifetime.
 /// Does not register sources, scan, open legacy stores or elevate the main process.
 pub fn configure_explicit_source(c:Config,scope:fm_index::read_scope::ReadScope)->Result<(),String>{
@@ -262,8 +251,6 @@ pub fn configure_after_verified_stop_with_commit(c:Config,stopped:&LiveBinding,c
 }
 fn validate_static_root(c:&Config,scope:&fm_index::read_scope::ReadScope)->Result<(),String>{
  let suffix=c.endpoint.strip_prefix("FilesMate-Lertaro-");
- #[cfg(feature="lertaro-qa")]
- let suffix=c.endpoint.strip_prefix("FilesMate-Lertaro-QA-").or(suffix);
  let suffix=suffix.ok_or("Explicit source endpoint required")?;
  if suffix.len()!=32||!suffix.bytes().all(|b|b.is_ascii_hexdigit())||c.server_pid==0{return Err("Source endpoint identity invalid".into())}
  let entry=scope.inspect(&c.root.path).map_err(|_|"Source not visible to ordinary user")?;
@@ -347,7 +334,7 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
      SOURCE_HEALTHY.store(!native || !backend::serving_endpoints().is_empty(), Ordering::Release);
     Ok(())
 }
-pub fn shutdown_qa()->Result<(),String>{backend::shutdown();SOURCE_HEALTHY.store(false,Ordering::Release);if let Some(c)=CLIENT.get(){c.stop.cancel();let(tx,rx)=mpsc::sync_channel(1);c.tx.try_send(Work::Stop(tx)).map_err(|e|e.to_string())?;rx.recv_timeout(Duration::from_secs(10)).map_err(|e|e.to_string())?;}Ok(())}
+pub fn shutdown()->Result<(),String>{backend::shutdown();SOURCE_HEALTHY.store(false,Ordering::Release);if let Some(c)=CLIENT.get(){c.stop.cancel();let(tx,rx)=mpsc::sync_channel(1);c.tx.try_send(Work::Stop(tx)).map_err(|e|e.to_string())?;rx.recv_timeout(Duration::from_secs(10)).map_err(|e|e.to_string())?;}Ok(())}
 pub(super) fn capture_ancestor(
     ticket: Ticket, qg: u64, revision: u64, file: LocatedFile, levels_up: usize,
 ) -> Result<IndexDirectoryScope, String> {
@@ -897,6 +884,6 @@ fn batch_group(group:EntryGrouping,is_dir:bool)->u8{match group{EntryGrouping::M
  let(t1,g)=run(1,None);let item=g.cached_rows.iter().find(|(_,r)|r.entry.name=="scope needle parent.txt").unwrap().1.entry.file.clone();assert_eq!(g.cached_rows.len(),3);
  let selected=super::super::capture_index_parent_scope(t1,1,g.revision,&item).unwrap();assert_eq!(selected.directory.path,item.path.parent().unwrap());
  let(t2,v)=run(2,Some(selected));assert_eq!(v.cached_rows.len(),2);assert!(v.cached_rows.iter().all(|(_,r)|!r.entry.name.contains("sibling")));
- assert!(super::super::capture_index_parent_scope(t1,1,g.revision,&item).is_err());let(t3,new)=run(3,None);assert_eq!(new.cached_rows.len(),3);assert!(new.cached_rows.iter().any(|(_,r)|r.entry.file==item));assert!(super::super::capture_index_parent_scope(t2,2,v.revision,&item).is_err());assert!(super::super::capture_index_parent_scope(t3,3,new.revision,&item).is_ok());shutdown_qa().unwrap();
+ assert!(super::super::capture_index_parent_scope(t1,1,g.revision,&item).is_err());let(t3,new)=run(3,None);assert_eq!(new.cached_rows.len(),3);assert!(new.cached_rows.iter().any(|(_,r)|r.entry.file==item));assert!(super::super::capture_index_parent_scope(t2,2,v.revision,&item).is_err());assert!(super::super::capture_index_parent_scope(t3,3,new.revision,&item).is_ok());shutdown().unwrap();
  drop(h.stdin.take());assert!(h.wait().unwrap().success());}
 }

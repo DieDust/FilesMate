@@ -27,7 +27,8 @@ impl Rail {
         let paint_grab=self.grab.clone();
         let press_grab=self.grab.clone();
         let muted=theme.muted;
-        let motion=theme.reduce_motion;
+        let motion=theme.reduce_motion || theme.animation_ms == 0;
+        let animation_ms=theme.animation_ms;
         Some(div().id("quick-result-scrollbar").absolute().right_0().top_0().bottom_0()
             .w(px(12.)).occlude()
             .child(canvas(move|b,_,_|measured.set(b),move|bounds,_,w,cx|{
@@ -35,7 +36,7 @@ impl Rail {
                 let maximum=f32::from(paint_scroll.max_offset().height).max(0.);
                 let offset=f32::from(paint_scroll.offset().y);
                 let dragging=paint_grab.get().is_some();
-                let width=scrollbar::thumb_width(bounds.contains(&w.mouse_position()),dragging);
+                let width=scrollbar::animated_width("quick-rail-width",bounds,dragging,animation_ms,motion,w);
                 let alpha=scrollbar::opacity("quick-scrollbar-fade",bounds,offset,maximum,dragging,motion,w,cx);
                 let geometry=scrollbar::Geometry::new(height,height+maximum);
                 if maximum>0. {

@@ -240,6 +240,13 @@ impl Browser {
         self.refresh_lock_owners(cx);
     }
 
+    pub(crate) fn open_drive_lock_owners_with_note(&mut self, path: PathBuf, note: String, cx: &mut Context<Self>) {
+        self.open_drive_lock_owners(path, cx);
+        if let Some(state) = &mut self.lock_owners {
+            state.action_note = note;
+        }
+    }
+
     fn refresh_lock_owners(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.lock_owners.as_mut().filter(|state| !state.busy && !state.acting) else { return; };
         state.busy = true;

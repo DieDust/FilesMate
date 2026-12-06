@@ -67,6 +67,48 @@ const NATIVE_FALLBACK_FIRST: u64 = 7_980_000;
 pub(super) const PROJECTED_FIRST: u64 = 7_970_000;
 const PROJECTED_NODE_LIMIT: u64 = 4224;
 
+fn canonical_guid(verb: &str) -> Option<u128> {
+    let verb = verb.trim();
+    let raw = verb.strip_prefix("packaged:").unwrap_or(verb);
+    let raw = raw.strip_prefix('{').and_then(|part| part.strip_suffix('}')).unwrap_or(raw);
+    let dashed = raw.len() == 36;
+    if raw.len() != 32 && !dashed {
+        return None;
+    }
+    let mut value = 0u128;
+    for (index, byte) in raw.bytes().enumerate() {
+        if dashed && [8, 13, 18, 23].contains(&index) {
+            if byte != b'-' {
+                return None;
+            }
+        } else {
+            value = (value << 4) | u128::from((byte as char).to_digit(16)?);
+        }
+    }
+    (value != 0).then_some(value)
+}
+
+#[derive(Default)]
+struct CanonicalCommands(BTreeSet<(u128, bool, bool, String)>);
+
+impl CanonicalCommands {
+    fn include(&mut self, entry: &fm_platform_windows::shell_menu::Item) -> bool {
+        let invokable = if entry.submenu {
+            entry.enabled && !entry.owner_drawn
+        } else {
+            entry.projected_command_enabled()
+        };
+        if !invokable {
+            return true;
+        }
+        // Classic and packaged enumeration can report the same Explorer command.
+        // Retain the first live row and never infer identity from its caption.
+        entry.canonical_verb.as_deref().and_then(canonical_guid).is_none_or(|command| {
+            self.0.insert((command, entry.submenu, entry.checked, entry.label.replace('&', "")))
+        })
+    }
+}
+
 pub(super) fn native_node(id: u64) -> Option<u32> {
     id.checked_sub(PROJECTED_FIRST).filter(|&node| node < PROJECTED_NODE_LIMIT).map(|node| node as u32)
 }
@@ -97,11 +139,12 @@ pub(super) fn projected_rows<'a>(
     use crate::chrome_ui::model::Item;
     let mut rows = Vec::new();
     let mut needs_native_menu = false;
+    let mut commands = CanonicalCommands::default();
     for (id, entry) in entries {
         needs_native_menu |= entry.owner_drawn_needs_native_menu();
         if entry.separator {
             rows.push(Item::separator());
-        } else if entry.enabled && !entry.label.replace('&', "").trim().is_empty() {
+        } else if entry.enabled && !entry.label.replace('&', "").trim().is_empty() && commands.include(entry) {
             rows.push(projected_row(id, entry, available, branches, full_menu_actions));
         }
     }
@@ -114,6 +157,45 @@ pub(super) fn projected_rows<'a>(
         ).enabled(available));
     }
     rows
+}
+
+#[cfg(test)]
+mod canonical_command_tests {
+    use super::*;
+    use fm_platform_windows::shell_menu::Item;
+
+    fn command(id: u32, verb: Option<&str>) -> Item {
+        Item {
+            id, label: "Open with vendor".into(), enabled: true, checked: false,
+            separator: false, owner_drawn: false, owner_drawn_text: false,
+            canonical_verb: verb.map(str::to_owned), icon: None, submenu: false,
+        }
+    }
+
+    #[test]
+    fn classic_and_packaged_projections_keep_the_first_row_for_the_same_guid() {
+        let mut seen = CanonicalCommands::default();
+        let classic = command(3, Some("{1FA0E654-C9F2-4A1F-9800-B9A75D744B01}"));
+        let packaged = command(8, Some("packaged:1fa0e654c9f24a1f9800b9a75d744b01"));
+        assert!(seen.include(&classic));
+        assert!(!seen.include(&packaged));
+    }
+
+    #[test]
+    fn same_caption_keeps_different_or_undisclosed_commands() {
+        let mut seen = CanonicalCommands::default();
+        for (index, verb) in [
+            Some("{1FA0E654-C9F2-4A1F-9800-B9A75D744B01}"),
+            Some("packaged:b4e9a1201b3c4f62a8d07b3fa5a2c9e1"),
+            Some("edit"),
+            Some("edit"),
+            None,
+            None,
+        ].into_iter().enumerate() {
+            assert!(seen.include(&command(index as u32, verb)));
+        }
+        assert_eq!(canonical_guid("packaged:{aabbccdd--0033-4455-6677-8899aabbccdd}"), None);
+    }
 }
 
 /// IDs are helper-session projection identities, not allocated Shell command IDs.

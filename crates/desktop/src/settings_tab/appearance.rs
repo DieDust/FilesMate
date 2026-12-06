@@ -377,18 +377,19 @@ impl Browser {
             SettingsActionState::Checked(_) | SettingsActionState::Primary => "settings-control",
         };
         let primary = matches!(state, SettingsActionState::Primary);
-        let primary_hover = crate::settings_tab::components::primary_hover(t.accent, t.on_accent);
+        let tone = if primary { ui_style::button::Tone::Primary } else { ui_style::button::Tone::Quiet };
+        let face = ui_style::button::Face::new(&t, tone, enabled);
         let control = body
             .id(("settings-action", id))
             .track_focus(&focus)
             .tab_stop(enabled)
             .when(enabled && merged_focus && keyboard_focus, |d| {
-                d.focus(|style| style.border_2().border_color(rgb(t.focus)))
+                d.focus(|style| style.border_color(rgb(t.focus)))
             })
             .when(enabled, |d| d.cursor_pointer())
             // Choice-card colors and focus belong to the shared API.
             .when(enabled && !matches!(role, Role::RadioButton | Role::CheckBox), |d| {
-                d.hover(|s| s.bg(if primary { rgb(primary_hover).into() } else { ui_style::command_hover_surface(&t, false) }))
+                face.feedback(d)
             })
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                 // GPUI synthesizes keyboard clicks too; on_key_down is the sole keyboard path.
@@ -505,7 +506,7 @@ impl Browser {
     ) -> AnyElement {
         self.settings_visual_action(
             id, label, Role::CheckBox, SettingsActionState::Checked(checked), enabled,
-            self.settings_toggle_track(checked, enabled, cx), action, cx,
+            self.settings_toggle_track(id, checked, enabled, cx), action, cx,
         )
     }
 
@@ -520,22 +521,17 @@ impl Browser {
             .px(px(design.card_gap / 2.)).flex().items_center().gap(px(design.card_gap / 2.))
             .child(div().min_w_0().text_size(px(design.description))
                 .text_color(rgb(if enabled { theme.text } else { theme.disabled })).child(label.to_owned()))
-            .child(self.settings_toggle_track(checked, enabled, cx));
+            .child(self.settings_toggle_track(id, checked, enabled, cx));
         self.settings_visual_action(
             id, label, Role::CheckBox, SettingsActionState::Checked(checked), enabled, body, action, cx,
         )
     }
 
-    fn settings_toggle_track(&self, checked: bool, enabled: bool, cx: &App) -> Div {
+    fn settings_toggle_track(&self, id: u64, checked: bool, enabled: bool, cx: &App) -> Div {
         let theme = self.theme.read(cx);
         let design = self.settings_design(cx);
-        div().w(px(design.toggle_width)).h(px(design.toggle_height)).flex_none()
-            .rounded(px(design.toggle_height / 2.)).flex().items_center()
-            .when(checked, |d| d.justify_end()).px(px(3. * design.text_scale))
-            .border_1().border_color(rgb(if !enabled { theme.disabled } else if checked { theme.accent } else { theme.border }))
-            .bg(ui_style::surface(theme, if enabled && checked { theme.accent } else { theme.raised }))
-            .child(div().size(px(design.toggle_thumb)).rounded(px(design.toggle_thumb / 2.))
-                .bg(rgb(if !enabled { theme.disabled } else if checked { theme.panel } else { theme.muted })))
+        ui_style::toggle::track(id, checked, enabled,
+            [design.toggle_width, design.toggle_height, design.toggle_thumb, 1. + 3. * design.text_scale], theme)
     }
 
     pub(crate) fn settings_theme_tiles(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {

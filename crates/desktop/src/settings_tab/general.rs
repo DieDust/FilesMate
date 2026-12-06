@@ -3,6 +3,7 @@ mod controls;
 mod scene;
 mod runtime;
 pub(super) use runtime::{KEEP_BACKGROUND_HELP, KEEP_BACKGROUND_LABEL};
+pub(super) use runtime::SHOW_TRAY_ICON_CONTROL;
 mod home_components;
 pub(super) use controls::TabTitleLimit;
 use super::appearance::{SettingsActionState, SettingsUi};
@@ -134,9 +135,10 @@ impl Browser {
             .child(self.startup_row(pin_title, title_column, pin_controls, cx))
             .child(self.general_line(cx))
             .child(self.settings_search_reveal(LAUNCHER_SETTING, launcher, cx));
-        let (background,tray_action) = self.general_runtime_controls(inner,inner,page.clone(),window,cx);
+        let (background, tray_visibility, tray_action) = self.general_runtime_controls(inner,page.clone(),window,cx);
         let tray = div().w(px(inner)).min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
-            .child(background).child(self.general_line(cx)).child(tray_action);
+            .child(background).child(self.general_line(cx))
+            .child(tray_visibility).child(self.general_line(cx)).child(tray_action);
         let window_controls = self.general_navigation_rows(inner,page.clone(),cx)
             .w(px(inner)).min_w_0().flex_none();
         let notify_page = page.clone();

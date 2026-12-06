@@ -14,6 +14,7 @@ pub struct RuntimePreferences {
     pub background_after_close: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_background_after_close: Option<bool>,
+    pub show_tray_icon: bool,
     #[serde(deserialize_with = "read_tray_left_action")]
     pub tray_left_action: TrayLeftAction,
     pub hardware_rendering: bool,
@@ -37,6 +38,7 @@ impl Default for RuntimePreferences {
         Self {
             background_after_close: false,
             keep_background_after_close: None,
+            show_tray_icon: true,
             tray_left_action: TrayLeftAction::default(),
             hardware_rendering: true,
         }
@@ -77,6 +79,7 @@ mod tests {
         let old: crate::Preferences = serde_json::from_str("{}").unwrap();
         assert!(old.keep_background_after_close());
         assert!(old.runtime.hardware_rendering);
+        assert!(old.runtime.show_tray_icon);
         assert_eq!(old.runtime.tray_left_action, TrayLeftAction::RestoreWindow);
         assert!(serde_json::from_str::<RuntimePreferences>(r#"{"tray_left_action":"launch_external"}"#).is_err());
     }
@@ -85,6 +88,7 @@ mod tests {
         let mut preferences=crate::Preferences::default();
         preferences.runtime = RuntimePreferences {
             keep_background_after_close: Some(true),
+            show_tray_icon: false,
             tray_left_action: TrayLeftAction::OpenLauncher,
             hardware_rendering: false,
             ..RuntimePreferences::default()
@@ -92,6 +96,7 @@ mod tests {
         preferences.extensions.insert("future-feature".into(), serde_json::json!({"retained":true}));
         let restored:crate::Preferences=serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert_eq!(restored.runtime,preferences.runtime);
+        assert!(restored.keep_background_after_close());
         assert_eq!(restored.extensions,preferences.extensions);
         restored.validate().unwrap();
     }

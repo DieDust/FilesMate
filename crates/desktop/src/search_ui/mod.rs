@@ -3790,7 +3790,7 @@ impl SearchPanel {
         let badge_pad = 4.;
         let badge_width = (measure(kind, badge_size, w.text_style().font().weight) + 2. * badge_pad)
             .clamp(height, type_limit);
-        let (fill, ink) = ui_style::type_badge_palette(&t, filename, directory, true);
+        let (fill, ink) = ui_style::type_badge_palette(&t, filename, directory, selected);
         trailing = trailing.child(div().w(px(badge_width)).h(px(height)).px(px(badge_pad))
             .flex_none().flex().items_center().rounded_full().bg(ui_style::surface(&t, fill))
             .line_height(px(height)).text_color(rgb(ink))
@@ -4024,7 +4024,7 @@ impl SearchPanel {
             .bg(crate::ui_style::surface(&t, t.panel))
             .border_1()
             .border_color(rgb(t.border))
-            .shadow_lg()
+            .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover))
             .occlude()
             .flex()
             .flex_col()
@@ -4346,14 +4346,7 @@ fn quick_error_summary(error:&str)->String {
         .unwrap_or_else(||fm_settings::localization::validation_error(error))
 }
 
-// Local readability fallback; never mutates the user's palette.
-fn quick_mix(base:u32,tint:u32,tint_parts:u32,parts:u32)->u32 {
-    [0, 8, 16].into_iter().fold(0, |color, shift| {
-        let channel = |ink:u32| (ink >> shift) & 255;
-        color | (((channel(base) * (parts - tint_parts)
-            + channel(tint) * tint_parts + parts / 2) / parts) << shift)
-    })
-}
+use crate::ui_style::color_math::{contrast as quick_contrast, mix as quick_mix};
 fn quick_shell_fill(t: &ThemeSnapshot) -> Background {
     let top = quick_mix(t.canvas, t.raised, 4, 5);
     let top = if quick_contrast(t.text, top) >= 4.5 && quick_contrast(t.muted, top) >= 4.5 {
@@ -4479,10 +4472,7 @@ fn quick_return_mark(size: f32, ink: u32) -> impl IntoElement {
 }
 
 fn quick_keycap_shell(t: &ThemeSnapshot) -> Div {
-    div().flex_none().flex().items_center().justify_center()
-        .rounded(px(4.)).border_1().border_color(rgb(t.border))
-        .bg(rgb(quick_query_well(t))).text_color(rgb(quick_detail_ink(t, false)))
-        .font_weight(FontWeight::MEDIUM)
+    ui_style::keycap::shell(t, quick_query_well(t), quick_detail_ink(t, false), t.border)
 }
 
 fn quick_keycap(label: &'static str, t: &ThemeSnapshot) -> Div {
@@ -4501,14 +4491,6 @@ fn quick_detail_ink(t:&ThemeSnapshot,selected:bool)->u32 {
         if readable(tone) {return tone;}
     }
     t.text
-}
-fn quick_contrast(a:u32,b:u32)->f64 {
-    fn luminance(color:u32)->f64 {
-        let linear=|shift:u32| {let v=((color>>shift)&255u32) as f64/255.;
-            if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)}};
-        0.2126*linear(16)+0.7152*linear(8)+0.0722*linear(0)
-    }
-    let(a,b)=(luminance(a),luminance(b));(a.max(b)+0.05)/(a.min(b)+0.05)
 }
 #[cfg(test)]
 mod quick_detail_contrast_tests {

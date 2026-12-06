@@ -2835,6 +2835,7 @@ DirectoryCommand::FolderSizeCandidates {reply,..} => {
                             DirectoryCommand::Close(s) => *s,
                             DirectoryCommand::FolderSizeOrder {publication,..} => publication.binding.ticket.session,
 DirectoryCommand::FolderSizeValidatePending {binding,..} | DirectoryCommand::FolderSizeCandidates {binding,..} => binding.ticket.session,
+                            DirectoryCommand::FileOperationChanged { .. } => continue,
                             DirectoryCommand::Open { ticket, .. }
                             | DirectoryCommand::Rebind { ticket, .. }
                             | DirectoryCommand::Refresh { ticket, .. }

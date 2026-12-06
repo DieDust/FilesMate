@@ -217,7 +217,7 @@ fn regression(sort:SortKey,default_matches:bool){
  let si::Launch::Primary(primary)=si::coordinate_open(&installed,Some(&target)).unwrap()else{panic!("owned cold entry must become primary")};
  let secondary=pp::resolve(&exe,&request(pp::RequestedMode::Installed)).unwrap();secondary.admit_startup(None).unwrap();secondary.check_test_install_owner().unwrap();
  let expected=target.clone();let child=std::thread::spawn(move||matches!(si::coordinate_open(&secondary,Some(&expected)).unwrap(),si::Launch::Activated));
- let end=Instant::now()+Duration::from_secs(5);loop{assert!(Instant::now()<end,"owned activation receipt deadline");if let Some(r)=primary.take_request(){assert_eq!(r.open.as_ref(),Some(&target));r.complete(true);break;}std::thread::sleep(Duration::from_millis(5));}
+ let end=Instant::now()+Duration::from_secs(5);loop{assert!(Instant::now()<end,"owned activation receipt deadline");if let Some(r)=primary.take_request(){assert_eq!(r.target,si::Target::Path(target.clone()));r.complete(true);break;}std::thread::sleep(Duration::from_millis(5));}
  assert!(child.join().unwrap());drop(primary);
  assert_eq!(std::fs::read(installed.settings_directory.join("settings.json")).unwrap(),settings);assert_eq!(std::fs::read(legacy.join("appearance.json")).unwrap(),legacy_bytes);
  let normal=root.join("normal");std::fs::create_dir(&normal).unwrap();let refused=pp::resolve(&normal.join("app.exe"),&request(pp::RequestedMode::Installed)).unwrap();let error=refused.admit_startup(None).unwrap_err();assert!(error.starts_with("Legacy profile detected at "));assert!(!refused.data_directory.exists());

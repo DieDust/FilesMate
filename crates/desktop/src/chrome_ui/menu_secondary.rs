@@ -133,7 +133,7 @@ impl MenuView {
                         .is_some_and(|owner| self.secondary.contains_key(&owner))
             })
     }
-    pub(super) fn header_tool(&self, owner: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn header_tool(&self, owner: u64, show_tooltips: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let item = self.panel_tools.get(&owner)?;
         let id = item.id;
         let enabled = item.enabled;
@@ -159,6 +159,6 @@ impl MenuView {
             menu.activate_id(id, cx);
             cx.stop_propagation();
         }));
-        Some(self.decorate(control, item, cx))
+        Some(self.decorate(control, item, show_tooltips, cx))
     }
 }

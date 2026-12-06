@@ -702,9 +702,8 @@ impl Browser {
                             ).children(locator)
                     } else if column == fm_settings::Column::Type {
                         presentation::table_parts::type_cell(cell, width, &details).child(
-                            presentation::table_parts::type_badge(columns::type_badge(entry), &entry.name, entry.is_dir, &t, &details)
-                                .text_color(text_ink(ui_style::type_badge_palette(&t, &entry.name, entry.is_dir,
-                                    theme_override.is_none() && self.preferences.read(cx).explorer_list()).1))
+                            presentation::table_parts::type_badge(columns::type_badge(entry), &entry.name, entry.is_dir,
+                                row.selected, hidden.text_opacity * hidden_reveal_alpha, &t, &details)
                         )
                     } else if let Some(color) = tag_color {
                         cell.px(px(details.cell_padding)).flex().items_center().gap(px(5.))

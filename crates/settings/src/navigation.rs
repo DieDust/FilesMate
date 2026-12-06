@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 #[path = "pane_folder_tabs.rs"]
 mod pane_folder_tabs;
-pub use pane_folder_tabs::{PaneFolderPins, SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs, same_pane_folder};
+pub use pane_folder_tabs::{
+    PaneFolderPin, PaneFolderPins, SavedPaneFolderSlot, SavedPaneFolderTab, SavedPaneFolderTabs,
+    pane_tab_title, same_pane_folder,
+};
 
 pub const PIN_LIMIT: usize = 32;
 /// Legacy serialized schemas 1..=16 accepted at most eight logical tabs.

@@ -182,6 +182,31 @@ pub(crate) fn reading_modes(id: u64, mode: fm_application::preview_model::pdf_re
         .collect())
 }
 
+pub(crate) fn quality(cx: &gpui::App) -> fm_application::preview_model::pdf::Quality {
+    cx.try_global::<crate::shared_preferences::Shared>()
+        .map(|shared| shared.0.read(cx).prefs.view.pdf_quality)
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_quality(value: fm_application::preview_model::pdf::Quality, cx: &mut gpui::App) {
+    if let Some(settings) = cx.try_global::<crate::shared_preferences::Shared>().map(|state| state.0.clone()) {
+        settings.update(cx, |state, cx| {
+            state.change(|prefs| prefs.view.pdf_quality = value, cx);
+        });
+    }
+}
+
+pub(crate) fn quality_menu(id: u64, selected: fm_application::preview_model::pdf::Quality) -> Item {
+    use fm_application::preview_model::pdf::Quality;
+    let tr = fm_settings::localization::tr;
+    Item::submenu(id, tr("preview.pdf.quality"), Quality::ALL.into_iter()
+        .zip(["preview.pdf.quality_standard", "preview.pdf.quality_high"])
+        .enumerate()
+        .map(|(index, (value, key))| Item::command(id + 1 + index as u64, tr(key))
+            .selected(selected == value).radio(id))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

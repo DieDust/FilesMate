@@ -209,6 +209,59 @@ fn m3_conflicts_skip_keep_both_replace_and_guarded_undo() {
     );
 }
 #[test]
+fn copy_to_same_directory_creates_numbered_files_and_folders_with_guarded_undo() {
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    let original = parent.join("说明.txt");
+    fs::write(&original, b"file").unwrap();
+    fs::write(parent.join("说明 (1).txt"), b"existing").unwrap();
+    fs::create_dir_all(parent.join("资料.v1/nested")).unwrap();
+    fs::write(parent.join("资料.v1/nested/item.txt"), b"folder item").unwrap();
+    let original_id = platform::locate(&original).unwrap().id;
+
+    for (number, folder_suffix) in [(2, 1), (3, 2)] {
+        let request = f.request(FileCommand::Transfer(OperationKind::Copy),
+            &["src/说明.txt", "src/资料.v1"], &parent);
+        let report = f.coordinator.run(&request, &Cancel::default(), |_| {},
+            |_| panic!("copying the same object must not prompt for replacement"));
+        completed(&report);
+        let copy = parent.join(format!("说明 ({number}).txt"));
+        assert_eq!(fs::read(&copy).unwrap(), b"file");
+        assert_ne!(platform::locate(&copy).unwrap().id, original_id);
+        assert_eq!(fs::read(parent.join(format!("资料.v1 ({folder_suffix})/nested/item.txt"))).unwrap(),
+            b"folder item");
+        assert!(report.items.iter().all(|item| item.undoable && !item.source_removed));
+    }
+
+    completed(&f.undo());
+    assert!(!parent.join("说明 (3).txt").exists());
+    assert!(!parent.join("资料.v1 (2)").exists());
+    assert_eq!(fs::read(parent.join("说明 (1).txt")).unwrap(), b"existing");
+    assert_eq!(platform::locate(&original).unwrap().id, original_id);
+    assert_eq!(fs::read(parent.join("资料.v1/nested/item.txt")).unwrap(), b"folder item");
+}
+
+#[test]
+fn numbered_copy_retries_a_late_collision_without_replacing_the_other_file() {
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    fs::write(parent.join("archive.tar.gz"), b"source").unwrap();
+    let request = f.request(FileCommand::Transfer(OperationKind::Copy), &["src/archive.tar.gz"], &parent);
+    let report = f.coordinator.run(&request, &Cancel::default(), |event| {
+        if let Some(OperationProgressDetail::Destination { path }) = event.detail {
+            assert_eq!(path.file_name().unwrap(), "archive (1).tar.gz");
+            fs::write(path, b"new arrival").unwrap();
+        }
+    }, |_| panic!("a numbered sibling was expected"));
+    completed(&report);
+    assert_eq!(fs::read(parent.join("archive (1).tar.gz")).unwrap(), b"new arrival");
+    assert_eq!(fs::read(parent.join("archive (2).tar.gz")).unwrap(), b"source");
+    completed(&f.undo());
+    assert!(!parent.join("archive (2).tar.gz").exists());
+    assert_eq!(fs::read(parent.join("archive (1).tar.gz")).unwrap(), b"new arrival");
+}
+
+#[test]
 fn m3_cancellation_reports_completed_and_every_unattempted_source() {
     let mut f = Fixture::new();
     for name in ["a", "b", "c"] {

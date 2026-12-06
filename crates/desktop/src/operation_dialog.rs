@@ -252,13 +252,7 @@ impl Browser {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Tone {
-    Quiet,
-    Neutral,
-    Primary,
-    Danger,
-}
+pub(crate) use ui_style::button::Tone;
 
 pub(crate) fn button_face(
     id: impl Into<ElementId>,
@@ -267,23 +261,8 @@ pub(crate) fn button_face(
     enabled: bool,
     theme: &ThemeSnapshot,
 ) -> Stateful<Div> {
-    let (fill, ink, outline, hover) = match tone {
-        Tone::Quiet => (theme.panel, theme.text, theme.panel, theme.hover),
-        Tone::Neutral => (theme.panel, theme.text, theme.border, theme.hover),
-        Tone::Primary => (
-            theme.accent,
-            theme.on_accent,
-            theme.accent,
-            ui_style::blend(theme.text, theme.accent, 0.10),
-        ),
-        Tone::Danger => (
-            ui_style::blend(theme.danger, theme.panel, 0.09),
-            theme.danger,
-            ui_style::blend(theme.danger, theme.border, 0.45),
-            ui_style::blend(theme.danger, theme.panel, 0.17),
-        ),
-    };
-    div()
+    let face = ui_style::button::Face::new(theme, tone, enabled);
+    face.feedback(div()
         .id(id)
         .min_w(px(62.))
         .min_h(px(ui_style::Metrics::new(theme).control_height.max(32.)))
@@ -295,17 +274,13 @@ pub(crate) fn button_face(
         .py(px(3.))
         .rounded(px(ui_style::Metrics::new(theme).control_radius))
         .border_1()
-        .border_color(rgb(if enabled { outline } else { theme.border }))
-        .text_color(rgb(if enabled { ink } else { theme.muted }))
-        .bg(ui_style::surface(
-            theme,
-            if enabled { fill } else { theme.canvas },
-        ))
+        .border_color(rgb(face.border))
+        .text_color(rgb(face.ink))
+        .bg(ui_style::surface(theme, face.fill))
         .when(matches!(tone, Tone::Primary | Tone::Danger), |d| {
             d.font_weight(FontWeight::SEMIBOLD)
         })
-        .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(rgb(hover))))
-        .child(text)
+        .child(text))
 }
 
 pub(crate) fn button(
@@ -511,7 +486,7 @@ pub(crate) fn panel(
         .text_color(rgb(theme.text))
         .font(ui_style::font(theme))
         .text_size(px(theme.font_size))
-        .shadow_lg()
+        .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Modal))
         .occlude()
         .child(
             div()

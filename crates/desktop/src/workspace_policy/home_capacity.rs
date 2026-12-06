@@ -12,6 +12,7 @@ pub enum Reading {
 pub struct Drive {
     pub path: PathBuf,
     pub reading: Reading,
+    pub eject: Option<fm_platform_windows::shell_commands::features::home::eject::Target>,
 }
 #[derive(Default)]
 pub struct Snapshot {
@@ -21,11 +22,12 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn begin(&mut self, generation: u64, paths: Vec<PathBuf>) {
         self.generation = generation;
+        let previous = std::mem::take(&mut self.drives);
         self.drives = paths
             .into_iter()
-            .map(|path| Drive {
-                path,
-                reading: Reading::Pending,
+            .map(|path| {
+                previous.iter().find(|drive| drive.path == path && matches!(drive.reading, Reading::Ready(_))).cloned()
+                    .unwrap_or(Drive { path, reading: Reading::Pending, eject: None })
             })
             .collect();
     }

@@ -50,16 +50,17 @@ pub(crate) fn folder_badge_width(label: &str, details: &DetailsMetrics) -> f32 {
         details.badge_width.max((label.chars().count() as f32 * details.badge_font_size).ceil() + 6.)
     }
 }
-pub fn type_badge(label: String, name: &str, directory: bool, t: &ThemeSnapshot, details: &DetailsMetrics) -> Div {
+pub fn type_badge(label: String, name: &str, directory: bool, selected: bool, ink_opacity: f32,
+    t: &ThemeSnapshot, details: &DetailsMetrics) -> Div {
     let m = ui_style::Metrics::new(t);
-    let (background, foreground) = ui_style::type_badge_colors(t, name, directory);
+    let (background, foreground) = ui_style::type_badge_palette(t, name, directory, selected);
     // Leave room for full-width localized folder labels at the default column width.
     let padding = if directory && !label.is_ascii() { m.name_cell_padding.min(2.) } else { m.name_cell_padding };
     let width = if directory { folder_badge_width(&label, details) } else { details.badge_width };
     div().relative().w(px(width)).h(px(details.badge_height))
         .flex_shrink_0().min_w_0().max_w_full().overflow_hidden()
         .rounded(px(details.badge_radius(t)))
-        .text_color(rgb(foreground)).text_size(px(details.badge_font_size))
+        .text_color(Hsla::from(rgb(foreground)).opacity(ink_opacity)).text_size(px(details.badge_font_size))
         .bg(ui_style::surface(t, background)).flex().items_center().justify_center().text_center().truncate()
         // The label never contributes an intrinsic width to the card.
         // Keep padding inside the absolute text layer so a zero-width column

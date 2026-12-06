@@ -187,12 +187,12 @@ impl Reader {
     }
     pub fn layout(&mut self, state: &pdf::State, viewport: Viewport, scroll_y: f32) -> Option<Layout> {
         self.ensure(state, viewport, false)?;
-        self.window(self.geometry.as_ref()?, scroll_y, (self.mode == Mode::Overview).then_some(160))
+        self.window(self.geometry.as_ref()?, scroll_y, (self.mode == Mode::Overview).then_some(160), state.quality())
     }
     /// Same <=6-page window policy, separate geometry cache and <=500-pixel key.
     pub fn thumbnail_layout(&mut self, state: &pdf::State, viewport: Viewport, scroll_y: f32, edge: u32) -> Option<Layout> {
         if !(1..=500).contains(&edge) { return None; }
-        self.ensure(state, viewport, true)?; self.window(self.thumbnails.as_ref()?, scroll_y, Some(edge))
+        self.ensure(state, viewport, true)?; self.window(self.thumbnails.as_ref()?, scroll_y, Some(edge), pdf::Quality::Standard)
     }
     /// Explicit navigation reveals its thumbnail once, using the same logical
     /// FitWidth geometry as the rail. User scrolling is never overridden per frame.
@@ -202,7 +202,7 @@ impl Reader {
         let slot=geometry.slots.get(page as usize).filter(|slot|slot.page==page)?;
         Some(slot.top.clamp(0.,(geometry.height-f64::from(viewport.height)).max(0.)) as f32)
     }
-    fn window(&self, geometry: &Geometry, scroll_y: f32, thumbnail_edge: Option<u32>) -> Option<Layout> {
+    fn window(&self, geometry: &Geometry, scroll_y: f32, thumbnail_edge: Option<u32>, quality: pdf::Quality) -> Option<Layout> {
         let viewport = geometry.signature.viewport;
         let scroll = finite(scroll_y).clamp(0., (geometry.height - f64::from(viewport.height)).max(0.));
         let center = scroll + f64::from(viewport.height) * 0.5;
@@ -221,7 +221,9 @@ impl Reader {
         let mut pages = Vec::with_capacity(stop - start);
         for index in start..stop {
             let slot = geometry.slots[index];
-            let painting = Painting::new(self.page_size(slot.page)?, geometry.paper_viewport, geometry.signature.zoom, geometry.signature.rotation)?;
+            let detail = if index == focus && thumbnail_edge.is_none() { quality } else { pdf::Quality::Standard };
+            let painting = Painting::with_quality(self.page_size(slot.page)?, geometry.paper_viewport,
+                geometry.signature.zoom, geometry.signature.rotation, detail)?;
             let row_start = index / columns * columns;
             let row = &geometry.slots[row_start..(row_start + columns).min(geometry.slots.len())];
             let x = if geometry.signature.mode == Mode::Overview {

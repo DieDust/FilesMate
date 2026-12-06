@@ -220,7 +220,8 @@ fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, c
             let height = f32::from(bounds.size.height); let geometry = crate::scrollbar::Geometry::new(height, height + maximum);
             let top = geometry.thumb_top(-f32::from(paint_scroll.offset().y));
             if maximum > 0. {
-                let width = crate::scrollbar::thumb_width(bounds.contains(&window.mouse_position()), paint_grab.get().is_some());
+                let width = crate::scrollbar::animated_width("markdown-rail-width", bounds, paint_grab.get().is_some(),
+                    theme.animation_ms, theme.reduce_motion, window);
                 window.paint_quad(fill(Bounds::new(point(bounds.left() + (bounds.size.width - px(width)) / 2., bounds.top() + px(top)),
                     size(px(width), px(geometry.thumb))), rgb(theme.muted)).corner_radii(px(width / 2.)));
             }
@@ -269,7 +270,7 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
     } else {
         (div().bg(rgb(theme.panel)), body.bg(rgb(theme.panel)))
     };
-    let content = div().min_w_0().w_full().flex().justify_center()
+    let content = div().min_w_0().w_full().flex().flex_col().items_center()
         .when(framed, |d| d.p(px(body_style::inset(theme)))).child(body);
     let measured = controller.viewport_height.clone();
     workspace.relative().w_full().h_full().min_w_0().min_h_0().overflow_hidden().flex()

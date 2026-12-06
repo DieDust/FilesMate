@@ -153,6 +153,7 @@ impl MenuSelectionShape {
 #[derive(PartialEq, Eq)]
 struct PresentationStamp {
     context: MenuContext,
+    shell_block: Option<&'static str>,
     bridge: ShellBridge,
     preferences_revision: u64,
     recursive: Option<(RowId, bool)>,
@@ -1320,6 +1321,8 @@ impl Browser {
             current = shape.while_confirming(current);
         }
         let h = self.operations.read(cx);
+        let shell_block = h.shell_block_reason();
+        current.mutation_blocked = shell_block.is_some();
         let controller = &h.shell.controller;
         let native_matches = controller.binding() == self.file_context.binding && self.file_context_selection_matches(cx);
         let bridge = if native_matches { controller.capability() } else { ShellBridge::default() };
@@ -1350,6 +1353,7 @@ impl Browser {
             .then_some((compression_ready, self.file_context.compression_probe.is_some()));
         let mut stamp = PresentationStamp {
             context: current,
+            shell_block,
             bridge,
             preferences_revision: self.preferences.read(cx).revision,
             recursive,
@@ -1407,7 +1411,7 @@ impl Browser {
         let item=|row:&fm_application::context_menu::Row| {
             let index=MENU_COMMANDS.iter().position(|s|s.command==row.spec.command).unwrap();
             let host_enabled=self.chrome_action_enabled(row.spec.key,cx);
-            let mut reason=row.disabled.map(|why|fm_settings::localization::tr(policy::reason_key(why)).to_owned());
+            let mut reason=row.disabled.map(|why|fm_settings::localization::tr(policy::reason_key(why, shell_block)).to_owned());
             if selection_failed {
                 reason = Some(fm_settings::localization::tr("context.reason.unavailable").into());
             } else if reason.is_none() && !host_enabled {

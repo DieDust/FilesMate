@@ -4,15 +4,12 @@ use fm_platform_windows::quick_hotkey::{Hotkey,Snapshot,Status,placement::Invoca
 use std::sync::{Arc,Mutex,OnceLock};
 mod settings;
 pub(crate) use settings::{binding_label,status_text, prepare_history_binding, finish_history_binding};
-#[cfg(all(windows,feature="lertaro-runtime"))]
-pub(super) use settings::stage_remote_binding;
 static STATUS:OnceLock<Mutex<Option<Arc<Status>>>>=OnceLock::new();
 #[derive(Clone)]
 struct Launch {root:PathBuf,target:PathBuf,theme:Entity<ThemeSnapshot>,operations:Entity<OperationHub>,display:Option<DisplayId>}
 struct PendingChange {native:Hotkey,revision:u64,previous:String,value:String}
-struct StagedBinding { native: Hotkey, value: String, deadline: Instant }
 struct Origin {window:AnyWindowHandle,hwnd:isize,focus:Option<FocusHandle>}
-struct Service {enabled:bool,origin:Option<Origin>,pending:Option<PendingChange>,staged:Option<StagedBinding>,native:Option<Hotkey>,launch:Launch,folder_default:PathBuf,quick_draft:Option<fm_query::suggestions::SavedSearch>,observed:Option<Snapshot>,error:Option<String>,details:std::collections::BTreeMap<isize,std::rc::Weak<std::cell::Cell<bool>>>}
+struct Service {enabled:bool,origin:Option<Origin>,pending:Option<PendingChange>,native:Option<Hotkey>,launch:Launch,folder_default:PathBuf,quick_draft:Option<fm_query::suggestions::SavedSearch>,observed:Option<Snapshot>,error:Option<String>,details:std::collections::BTreeMap<isize,std::rc::Weak<std::cell::Cell<bool>>>}
 impl Global for Service {}
 const HOTKEY_ENABLED: &str = "quick_hotkey_enabled";
 pub(crate) const LAUNCHER_SETTING: &str = "settings-search-launcher-enabled";
@@ -53,12 +50,10 @@ pub(crate) fn install(root:PathBuf,target:PathBuf,folder_default:PathBuf,theme:E
     let enabled = enabled(preferences);
     let (native, error) = start_preferred(preferences);
     publish_native(native.as_ref());
-    cx.set_global(Service {enabled,origin:None,pending:None,staged:None,native,launch:Launch{root,target,theme,operations,display},folder_default,quick_draft:None,observed:None,error,details:Default::default()});
+    cx.set_global(Service {enabled,origin:None,pending:None,native,launch:Launch{root,target,theme,operations,display},folder_default,quick_draft:None,observed:None,error,details:Default::default()});
 }
 
 pub(super) fn open_file_manager(cx: &mut App) -> Option<WindowHandle<Browser>> {
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::launcher() { return None; }
     let service = cx.try_global::<Service>()?;
     let launch = service.launch.clone();
     let path = service.folder_default.clone();
@@ -69,7 +64,7 @@ pub(super) fn open_file_manager(cx: &mut App) -> Option<WindowHandle<Browser>> {
             return None;
         }
     };
-    workspace_policy::install_initial_launch(None, cx);
+    workspace_policy::install_initial_launch(fm_settings::single_instance::Target::Activate, cx);
     open_browser(path, launch.root, launch.target, launch.theme, launch.operations,
         false, None, launch.display, Some(directories), cx);
     cx.try_global::<PrimaryWindow>().map(|p| p.0)
@@ -141,11 +136,7 @@ impl Browser {
 
     pub(crate) fn toggle_global_hotkey(&self, cx: &mut Context<Self>) {
         if !launcher_enabled(&self.preferences.read(cx).prefs) { return; }
-        let local = cx.try_global::<Service>().is_some_and(|service| service.pending.is_none());
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        let editable = local || crate::search_process::manager();
-        #[cfg(not(all(windows,feature="lertaro-runtime")))]
-        let editable = local;
+        let editable = cx.try_global::<Service>().is_some_and(|service| service.pending.is_none());
         if !editable { return; }
         self.preferences.update(cx, |state, cx| {
             if state.sidebar_writable() {
@@ -164,7 +155,6 @@ pub(crate) fn poll(cx:&mut App){
   if cx.try_global::<Service>().is_some() {
    let service = cx.global_mut::<Service>();
    drop(service.pending.take());
-   drop(service.staged.take());
   }
   if let Some(handle) = cx.try_global::<IndependentSearchWindow>().map(|search| search.0) {
    let _ = handle.update(cx, |browser, _, cx| {
@@ -175,8 +165,6 @@ pub(crate) fn poll(cx:&mut App){
   }
  }
  settings::poll_change(cx);
- #[cfg(all(windows,feature="lertaro-runtime"))]
- if crate::search_process::launcher() { settings::poll_remote_binding(cx); }
  let changed_preference = refresh_enabled(cx);
  let Some(service)=cx.try_global::<Service>() else{return};
  let current=snapshot();let request=service.native.as_ref().and_then(Hotkey::take_invocation);let changed=changed_preference||service.observed!=current;
@@ -244,8 +232,6 @@ pub(crate) fn open(cx:&mut App){
         }
         return;
     }
-    #[cfg(all(windows,feature="lertaro-runtime"))]
-    if crate::search_process::request_launcher(cx) { return; }
     open_at(Invocation::capture(0),cx);
 }
 pub(crate) fn open_at(at:Invocation,cx:&mut App){

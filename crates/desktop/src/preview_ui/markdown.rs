@@ -322,23 +322,38 @@ pub(crate) fn render(document: &Document, mode: Mode, theme: &ThemeSnapshot, han
     render_with_options(document,mode,theme,handles,navigation,true,false,width,w,cx,frame,parent,session,file)
 }
 pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &ThemeSnapshot, handles: &[Arc<RenderImage>], navigation: &Navigation, wrap: bool, standalone: bool, width: f32, w: &mut Window, cx: &mut App, frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> Div {
-    let source_anchor=if !standalone{navigation.mode_anchor(document,mode,w,cx)}else{None};
-    navigation.outline.set_rendered(mode == Mode::Rendered && !standalone);
+    let source_fallback = document.source_only();
+    let source_limited = document.source_truncated && super::text_reader::supported(&file.path)
+        && !crate::office_native::eligible(&file.path);
+    let source_anchor=if !standalone && !source_fallback {navigation.mode_anchor(document,mode,w,cx)}else{None};
+    navigation.outline.set_rendered(mode == Mode::Rendered && !standalone && !source_fallback);
     let palette = colors::surface(theme, theme.panel); let theme = &palette;
-    if mode == Mode::Source || standalone {
+    if mode == Mode::Source || standalone || source_fallback {
         navigation.rendered_reader.borrow_mut().deactivate();
-        let (text,tokens)=if mode != Mode::Source {
+        let (text,tokens)=if mode != Mode::Source && !source_fallback {
             match document.blocks.as_slice() { [block]=>match &block.kind {BlockKind::Code{text,tokens,..}=>(text.as_ref(),tokens.as_slice()),_=>(document.source.as_ref(),&[][..])},_=>(document.source.as_ref(),&[][..]) }
         }else{(document.source.as_ref(),&[][..])};
         let binding=super::text_reader::Binding{session,file:file.clone(),frame:frame.clone(),parent};
-        if mode==Mode::Source&&!standalone{
+        let body = if mode == Mode::Source && !standalone && !source_fallback {
             let targets=document.blocks.iter().take(READING_LANDMARK_LIMIT)
                 .enumerate().map(|(i,b)|(i,b.range.start)).collect::<Vec<_>>();
             let body=super::text_reader::render_markdown239(text,tokens,theme,wrap,&navigation.reader,w,cx,binding,&targets);
             if let Some(byte)=source_anchor{navigation.reader.borrow().scroll_to_byte239(text,byte,w,cx);}
-            return body;
-        }
-        return super::text_reader::render(text,tokens,theme,wrap,&navigation.reader,w,cx,binding);
+            body
+        } else {
+            super::text_reader::render(text,tokens,theme,wrap,&navigation.reader,w,cx,binding)
+        };
+        let fallback = source_fallback && mode == Mode::Rendered;
+        if !fallback && !source_limited { return body; }
+        let message = fm_settings::localization::tr(if source_limited {
+            "preview.text_limit"
+        } else {
+            "preview.text_source_fallback"
+        }).trim();
+        return div().size_full().min_h_0().min_w_0().flex().flex_col()
+            .child(div().px(px(theme.gap)).py(px(theme.gap * 0.5)).flex_none()
+                .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(message))
+            .child(div().flex_1().min_h_0().min_w_0().child(body));
     }
     navigation.reader.borrow_mut().deactivate();
     navigation.rendered_block.set(None);
@@ -423,12 +438,26 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         let text = StyledText::new(tail.to_owned()).with_highlights(search.highlights(unit, theme));
         body = body.child(search.track(unit, text, None));
     }
+    if source_limited {
+        body = body.child(div().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("preview.text_limit").trim()));
+    }
     search.scroll_to_match(&navigation.rendered, w, cx);
     let decorate = native_decorator(frame,parent,session,file);
     let reader = navigation.rendered_reader.clone();
+    let scroll = navigation.rendered.clone();
     div().size_full().min_h_0().min_w_0()
         .child(div().id("markdown-rendered-find-body").size_full().track_focus(&focus)
-            .on_key_down(move |e, w, cx| { super::text_reader::find_ui::host_key(&reader, e, w, cx); })
+            .on_key_down(move |e, w, cx| {
+                super::text_reader::find_ui::host_key(&reader, e, w, cx);
+                if e.keystroke.modifiers.modified() { return; }
+                match e.keystroke.key.as_str() {
+                    "home" => scroll.set_offset(point(px(0.), px(0.))),
+                    "end" => scroll.scroll_to_bottom(),
+                    _ => return,
+                }
+                w.refresh();
+                cx.stop_propagation();
+            })
             .child(outline_ui::surface(body, &navigation.outline, &navigation.rendered, theme, width, cx, &decorate)))
 }
 

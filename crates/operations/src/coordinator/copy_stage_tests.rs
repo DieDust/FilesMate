@@ -27,6 +27,36 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn staged_folder_publication_recovers_after_a_delete_sharing_conflict() {
+    let fixture = Fixture::new();
+    let stage = fixture.0.join(".filesmate-stage-sharing");
+    let destination = fixture.0.join("Folder (2)");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("item.txt"), b"staged content").unwrap();
+    let staged = platform::locate(&stage).unwrap();
+    let mut lock = Some(
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // Share reads and writes, deny delete/rename.
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&stage)
+            .unwrap(),
+    );
+
+    publish_staged_copy(&stage, &destination, &Cancel::default(), || {
+        drop(lock.take().expect("sharing conflict retried"));
+        assert!(!destination.exists());
+        platform::verify(&staged)
+    })
+    .unwrap();
+
+    assert!(lock.is_none());
+    assert!(!stage.exists());
+    assert_eq!(platform::locate(&destination).unwrap().id, staged.id);
+    assert_eq!(fs::read(destination.join("item.txt")).unwrap(), b"staged content");
+}
+
+#[test]
 fn parallel_stage_waits_for_writers_at_a_checkpoint_and_preserves_streams() {
     let fixture = Fixture::new();
     let root = &fixture.0;
@@ -89,6 +119,7 @@ fn parallel_stage_waits_for_writers_at_a_checkpoint_and_preserves_streams() {
             operation: 1,
             total: tree_bytes(&entries),
             copied: 0,
+            published: None,
             report: &mut report,
         };
         stage

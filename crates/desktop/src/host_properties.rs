@@ -342,7 +342,8 @@ impl Browser{
   let name_theme=t.clone();
   let card=div().id("properties-card").w(px(width)).max_h(px(height)).min_h_0()
    .p(px(pad)).rounded(px(ui_style::Metrics::new(&t).card_radius)).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
-   .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text)).border_1().border_color(rgb(t.border)).shadow_md().flex().flex_col().gap(px(pad))
+   .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text)).border_1().border_color(rgb(t.border))
+   .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).flex().flex_col().gap(px(pad))
    .on_key_down(cx.listener(move|_,event:&KeyDownEvent,window,cx|{
     if event.keystroke.key=="tab"{
      let current=focus_ring.iter().position(|focus|focus.is_focused(window)).unwrap_or(0);

@@ -109,7 +109,7 @@ impl PreviewWindow {
     }
     pub(super) fn sheet_key(&mut self,k:&Keystroke,w:&mut Window,cx:&mut Context<Self>)->bool {
         if !self.workbook_ready() || self.office_find || self.office.as_ref().is_some_and(|view|
-            crate::office_native::NativeOffice::waiting(view, cx) || crate::office_native::NativeOffice::showing(view, cx)) {
+            crate::office_native::NativeOffice::showing(view, cx)) {
             return false;
         }
         let tabs=self.office_pages.sheets();

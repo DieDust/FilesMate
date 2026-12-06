@@ -2,10 +2,29 @@
 use std::io;
 
 pub const DEFAULT_EDGE: u32 = 500;
-pub const MAX_EDGE: u32 = 2000;
-pub const MAX_PIXELS: u64 = 2_000_000;
-pub const MAX_PNG_BYTES: usize = 8_090_000;
+pub const MAX_EDGE: u32 = 2800;
+pub const MAX_PIXELS: u64 = 3_000_000;
+pub const MAX_PNG_BYTES: usize = 12_100_000;
 pub const MAX_PAGE_DIP: f32 = 1_000_000.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    #[default]
+    Standard,
+    High,
+}
+
+impl Quality {
+    pub const ALL: [Self; 2] = [Self::Standard, Self::High];
+
+    pub fn limits(self) -> (u32, u64, f64) {
+        match self {
+            Self::Standard => (2000, 2_000_000, 1.0),
+            Self::High => (MAX_EDGE, MAX_PIXELS, 1.4),
+        }
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -124,23 +143,23 @@ mod tests {
             for edge in [1, 499, 500, 1000, 1600, 2000] {
                 let (w, h) = fit_page(width, height, edge).unwrap();
                 assert!(w > 0 && h > 0 && w <= edge && h <= edge);
-                assert!(u64::from(w) * u64::from(h) <= 2_000_000);
+                assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
                 assert!((f64::from(w) / f64::from(h) - f64::from(width) / f64::from(height)).abs()
                     <= f64::from(width) / f64::from(height) / f64::from(h) + 1.);
             }
         }
-        assert_eq!(fit_page(1000., 1000., 2000).unwrap(), (1414, 1414));
+        assert_eq!(fit_page(1000., 1000., MAX_EDGE).unwrap(), (1732, 1732));
     }
     #[test]
     fn invalid_request_and_non_finite_document_geometry_fail_before_rendering() {
-        for edge in [0, 2001, u32::MAX] { assert!(fit_page(595., 842., edge).is_err()); }
+        for edge in [0, MAX_EDGE + 1, u32::MAX] { assert!(fit_page(595., 842., edge).is_err()); }
         for (w, h) in [(0., 1.), (-1., 1.), (1., f32::NAN), (f32::INFINITY, 1.), (1., 1_000_001.)] {
             assert!(fit_page(w, h, 2000).is_err());
         }
     }
     #[test]
     fn a_small_edge_does_not_bypass_total_pixels_or_allow_zero_sized_rasters() {
-        for dimensions in [(0, 1), (1, 0), (2000, 1001), (2001, 1), (u32::MAX, u32::MAX)] {
+        for dimensions in [(0, 1), (1, 0), (2000, 1501), (2001, 1), (u32::MAX, u32::MAX)] {
             assert!(validate_raster(dimensions.0, dimensions.1, 2000).is_err());
         }
         assert!(validate_raster(2000, 1000, 2000).is_ok());

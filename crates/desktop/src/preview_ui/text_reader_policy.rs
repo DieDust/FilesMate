@@ -4,7 +4,7 @@
 pub(crate) fn is_standalone_code(path: &std::path::Path, single_code_block: bool) -> bool {
     let markdown = path.extension().and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md")
-            || extension.eq_ignore_ascii_case("markdown"));
+            || extension.eq_ignore_ascii_case("markdown") || extension.eq_ignore_ascii_case("mdown"));
     single_code_block && !markdown
 }
 
@@ -45,12 +45,37 @@ mod document_kind_tests {
     }
 }
 
-pub(crate) fn lines(source:&str)->Vec<(String,usize)> {
-    let mut rows=Vec::new();let mut start=0;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Line {
+    start: u32,
+    end: u32,
+}
+
+impl Line {
+    pub(crate) fn start(self) -> usize { self.start as usize }
+    pub(crate) fn text(self, source: &str) -> &str { &source[self.start()..self.end as usize] }
+}
+
+pub(crate) fn lines(source: &str) -> Vec<Line> {
+    // Keep individual GPUI text runs bounded even for minified, one-line files.
+    // Native selection and search still use the original UTF-8 byte positions.
+    const RUN_BYTES: usize = 8192;
+    let mut rows = Vec::new();
+    let mut offset = 0;
     for raw in source.split_inclusive('\n') {
-        rows.push((raw.trim_end_matches(['\r','\n']).to_owned(),start));start+=raw.len();
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let mut start = 0;
+        loop {
+            let mut end = (start + RUN_BYTES).min(trimmed.len());
+            while !trimmed.is_char_boundary(end) { end -= 1; }
+            rows.push(Line { start: (offset + start) as u32, end: (offset + end) as u32 });
+            if end == trimmed.len() { break; }
+            start = end;
+        }
+        offset += raw.len();
     }
-    if rows.is_empty(){rows.push((String::new(),0));}rows
+    if rows.is_empty() { rows.push(Line { start: 0, end: 0 }); }
+    rows
 }
 pub(crate) fn offset(value:f64,maximum:f32,wrap:bool)->Option<f32> {
     if wrap||!value.is_finite()||!maximum.is_finite(){return None;}
@@ -173,11 +198,20 @@ pub(crate) fn visible_rows(prefix:&[f32],offset:f32,viewport:f32,overscan:usize)
 }
 #[cfg(test)]mod tests {
  use super::*;
- #[test]fn utf8_offsets_are_bytes_not_characters(){assert_eq!(lines("\u{4e2d}\u{6587}\nEND"),vec![("\u{4e2d}\u{6587}".into(),0),("END".into(),7)]);}
- #[test]fn crlf_blank_and_last_line_stay_logical(){assert_eq!(lines("a\r\n\r\nb"),vec![("a".into(),0),("".into(),3),("b".into(),5)]);}
+ fn row_data(source: &str) -> Vec<(&str, usize)> {
+     lines(source).into_iter().map(|line| (line.text(source), line.start())).collect()
+ }
+ #[test]fn utf8_offsets_are_bytes_not_characters(){assert_eq!(row_data("\u{4e2d}\u{6587}\nEND"),vec![("\u{4e2d}\u{6587}",0),("END",7)]);}
+ #[test]fn crlf_blank_and_last_line_stay_logical(){assert_eq!(row_data("a\r\n\r\nb"),vec![("a",0),("",3),("b",5)]);}
  #[test]fn empty_and_terminated_sources_have_no_invented_extra_line(){assert_eq!(lines("").len(),1);assert_eq!(lines("a\n").len(),1);}
- #[test]fn all_bounded_lines_retained(){let s="x\n".repeat(32768);assert_eq!(lines(&s).len(),32768);assert_eq!(lines(&s).last().unwrap().1,65534);}
- #[test]fn long_cjk_line_is_not_truncated(){let s="\u{4e2d}".repeat(20000);assert_eq!(lines(&s)[0].0,s);}
+ #[test]fn all_bounded_lines_retained(){let s="x\n".repeat(32768);let lines=lines(&s);assert_eq!(lines.len(),32768);assert_eq!(lines.last().unwrap().start(),65534);}
+ #[test]fn long_cjk_line_is_not_truncated() {
+     let source = "甲😀乙".repeat(20_000);
+     let rows = lines(&source);
+     assert!(rows.len() > 1);
+     let reassembled: String = rows.into_iter().map(|line| line.text(&source)).collect();
+     assert_eq!(reassembled, source);
+ }
  #[test]fn wrapping_rejects_stale_horizontal_actions(){assert_eq!(offset(40.,200.,true),None);}
  #[test]fn nonfinite_input_is_rejected(){for x in [f64::NAN,f64::INFINITY,f64::NEG_INFINITY]{assert_eq!(offset(x,200.,false),None);}}
  #[test]fn real_maximum_clamps_both_ends(){assert_eq!(offset(-10.,200.,false),Some(-0.));assert_eq!(offset(300.,200.,false),Some(-200.));assert_eq!(offset(40.,200.,false),Some(-40.));}

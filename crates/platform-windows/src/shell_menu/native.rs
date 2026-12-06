@@ -335,7 +335,7 @@ impl NativeMenu {
         self.packaged = probe.populate(self.menu.0, &mut self.allocated);
         FORWARD.with(|slot| {
             if let Some(state) = &*slot.borrow() {
-                *state.static_submenus.borrow_mut() = std::mem::take(&mut self.packaged.submenus);
+                *state.static_submenus.borrow_mut() = self.packaged.submenus.keys().copied().collect();
             }
         });
     }
@@ -442,12 +442,15 @@ impl NativeMenu {
         }
         let mut items = Vec::new();
         for index in start as u32..(count as u32).min(128) {
-            let mut item = menu_item(self.menu.0, index)?.0;
-            // Query metadata only for allocated leaves, never dynamic submenu IDs.
-            if !item.separator && !item.submenu && item.id >= ID_FIRST
+            let (mut item, submenu) = menu_item(self.menu.0, index)?;
+            if item.submenu {
+                item.canonical_verb = self.packaged.submenu_verb(submenu);
+            }
+            // Skip submenu handles and other IDs outside the Shell command allocation.
+            if item.canonical_verb.is_none() && !item.separator && item.id >= ID_FIRST
                 && item.id - ID_FIRST < self.allocated {
                 if let Some(command) = self.packaged.get(item.id) {
-                    item.canonical_verb = Some(command.verb());
+                    item.canonical_verb = command.verb();
                 } else {
                     let mut verb = [0u16; 256];
                     if unsafe { self.context.GetCommandString((item.id - ID_FIRST) as usize,

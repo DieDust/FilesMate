@@ -76,6 +76,7 @@ pub struct Status {
     restore: AtomicBool,
     search: AtomicBool,
     exit: AtomicBool,
+    drive_change: AtomicBool,
     left_action: AtomicU8,
     text: Mutex<Text>,
 }
@@ -83,7 +84,7 @@ impl Status {
     fn new(text: Text, visible: bool) -> Self {
         Self { hwnd: 0.into(), ready: false.into(), icon_alive: false.into(), stopped: false.into(),
             registrations: 0.into(), unregisters: 0.into(), taskbar_created: 0.into(),
-            visible: visible.into(), error: Mutex::new(None), stop: false.into(), restore: false.into(), search: false.into(), exit: false.into(), left_action: 0.into(), text: Mutex::new(text) }
+            visible: visible.into(), error: Mutex::new(None), stop: false.into(), restore: false.into(), search: false.into(), exit: false.into(), drive_change: false.into(), left_action: 0.into(), text: Mutex::new(text) }
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot { owner_window: self.hwnd.load(Ordering::Acquire), icon_id: ICON_ID,
@@ -117,6 +118,7 @@ impl Tray {
         Ok(Self { status, thread: Some(thread) })
     }
     pub fn status(&self) -> Arc<Status> { self.status.clone() }
+    pub fn take_drive_change(&self) -> bool { self.status.drive_change.swap(false, Ordering::AcqRel) }
     pub fn ready(&self) -> bool { self.status.ready.load(Ordering::Acquire) }
     pub fn set_visible(&self, visible: bool) {
         if self.status.visible.swap(visible, Ordering::AcqRel) == visible { return; }
@@ -317,11 +319,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             return LRESULT(0);
         }
         match message {
+            WM_DEVICECHANGE if matches!(w.0, 0x0007 | 0x8000 | 0x8004) => {
+                // Device node changed, volume arrived, or removal completed.
+                native.status.drive_change.store(true, Ordering::Release);
+            }
             VISIBILITY_CHANGED => {
                 native.add();
                 return LRESULT(0);
             }
             CALLBACK_MESSAGE => {
+                if !native.added.get() || !native.status.visible.load(Ordering::Acquire) {
+                    return LRESULT(0);
+                }
                 let (id, event) = if native.version4.get() { (((l.0 as u32) >> 16) & 0xffff, l.0 as u32 & 0xffff) }
                     else { (w.0 as u32, l.0 as u32) };
                 if id != ICON_ID { return LRESULT(0); }
@@ -339,7 +348,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             WM_COMMAND => { native.command(w.0 & 0xffff); return LRESULT(0); }
             WM_TIMER if w.0 == RETRY_TIMER => {
                 if native.status.stop.load(Ordering::Acquire) { let _ = unsafe { DestroyWindow(hwnd) }; }
-                else if !native.status.ready.load(Ordering::Acquire) { native.add(); }
+                else if native.status.visible.load(Ordering::Acquire) != native.added.get() { native.add(); }
                 return LRESULT(0);
             }
             WM_CLOSE => { let _ = unsafe { EndMenu() }; let _ = unsafe { DestroyWindow(hwnd) }; return LRESULT(0); }

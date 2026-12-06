@@ -684,5 +684,5 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     publish_native_snapshots(&stores[1..], 2).unwrap();
     let remaining = view(&search(3, "native-match", "name", false));
     assert_eq!(remaining.cached_rows[0].1.entry.name, "native-match-medium.txt");
-    shutdown_qa().unwrap();
+    shutdown().unwrap();
 }

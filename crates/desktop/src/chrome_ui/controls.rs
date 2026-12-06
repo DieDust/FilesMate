@@ -366,11 +366,14 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
     let nav = matches!(&id, ElementId::Name(name) if matches!(name.as_ref(), "back" | "forward" | "up" | "refresh"));
     let icon_size = if nav {super::ChromeRoles::TOOLBAR_ICON - 2.} else {super::ChromeRoles::TOOLBAR_ICON};
     let emphasized=primary && (enabled || pending);
-    let ink=if emphasized {t.on_accent} else if !enabled {t.muted} else {t.text};
+    use ui_style::button::{Face, Tone};
+    let tone = if primary { Tone::Primary } else if selected { Tone::Selected } else { Tone::Quiet };
+    let face = Face::new(t, tone, enabled);
+    let ink = if emphasized && pending { ui_style::color_math::readable(t.on_accent, t.accent, 4.5) } else { face.ink };
     let hint = label.into();
     let theme = t.clone();
     let tooltip = hint.to_string();
-    div()
+    face.feedback(div()
         .id(id)
         .h(px(super::ChromeRoles::TOOLBAR_CONTROL))
         .min_w(px(super::action_min_width(t)))
@@ -385,19 +388,7 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
         .line_height(px(super::ChromeRoles::TOOLBAR_CONTROL))
         .text_color(rgb(ink))
         .when(emphasized, |d|d.bg(rgb(t.accent)))
-        .when(selected && !primary, |d| {
-            d.bg(ui_style::role_surface(
-                t,
-                ui_style::SurfaceRole::FileSelected,
-            ))
-        })
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|d| {
-                d.bg(if primary {rgb(t.accent).into()} else {ui_style::role_surface(
-                    t, if selected { ui_style::SurfaceRole::FileSelectedHover } else { ui_style::SurfaceRole::ControlHover },
-                )})
-            })
-        })
+        .when(selected && !primary, |d| d.bg(ui_style::surface(t, face.fill))))
         .children(icon.map(|icon| div().size(px(super::ChromeRoles::TOOLBAR_ICON_SLOT))
             .flex_none().flex().items_center().justify_center().child(icon.render(t, icon_size, ink))))
         .when(show_label, |d| d.child(hint))

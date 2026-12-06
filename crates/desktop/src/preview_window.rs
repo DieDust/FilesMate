@@ -1,7 +1,9 @@
 #[path = "preview_ui/office_pages67.rs"]
-mod office_pages67;
+pub(crate) mod office_pages67;
+#[path = "preview_ui/office_navigation.rs"]
+pub(crate) mod office_navigation;
 #[path = "preview_ui/worksheet.rs"]
-mod worksheet;
+pub(crate) mod worksheet;
 #[path = "preview_ui/pdf_wheel.rs"]
 mod zoom_wheel;
 #[path = "preview_ui/window_frame.rs"]
@@ -435,10 +437,12 @@ pub struct PreviewWindow {
     information_needs_fit: bool,
     media: Option<Entity<crate::media_controls::MediaView>>,
     office: Option<Entity<crate::office_native::NativeOffice>>,
-    office_content_view: bool,
+    office_content_view: Option<bool>,
+    inactive_check: Option<Task<()>>,
     office_find: bool,
     office_find_focus: bool,
     office_pages: office_pages67::Pages,
+    office_navigation: office_navigation::Navigation,
     worksheet: worksheet::Grid,
     worksheet_focus: FocusHandle,
     reader_zoom: u16,
@@ -631,6 +635,19 @@ impl PreviewWindow {
                 self.pdf_scroll.set_offset(point(px(-scroll.x), px(-scroll.y)));
             }
         }
+    }
+    fn sync_pdf_quality(&mut self, cx: &mut Context<Self>) {
+        if !self.pdf.set_quality(pdf_controls::quality(cx)) || self.pdf_page_size.is_none() {
+            return;
+        }
+        let base = self.pdf_base_bytes(&self.text, cx);
+        let pinned = self.pinned;
+        let retention = &mut self.retention;
+        self.pdf_reader.refresh_rasters(|bytes| retention.as_mut()
+            .is_some_and(|r| r.retain(pinned, base.saturating_add(bytes))), cx);
+        self.pdf_attempted = None;
+        self.update_pdf_geometry(false);
+        self.schedule_pdf_resolution(cx);
     }
     fn schedule_pdf_resolution(&mut self, cx: &mut Context<Self>) {
         if self.pdf_reader.reader.pages() > 0 { self.update_pdf_reader(cx); return; }
@@ -1031,11 +1048,13 @@ impl PreviewWindow {
             information_needs_fit: false,
             media: None,
             office: None,
-            office_content_view: false,
+            office_content_view: None,
+            inactive_check: None,
             reader_zoom: 100,
             office_find: false,
             office_find_focus: false,
             office_pages: Default::default(),
+            office_navigation: Default::default(),
             worksheet: Default::default(),
             worksheet_focus: cx.focus_handle(),
             window_frame: Default::default(),
@@ -1081,6 +1100,9 @@ impl PreviewWindow {
             budget_snapshot: (usize::MAX, usize::MAX),
         };
         s.retention = Some(native_retention(&s.retention_owner, s.session.id));
+        if let Some(preferences) = cx.try_global::<crate::shared_preferences::Shared>().map(|shared| shared.0.clone()) {
+            cx.observe(&preferences, |_, _, cx| cx.notify()).detach();
+        }
         s.retention_owner.borrow_mut().register_native_wake(s.session.id, s.events.wake_handle());
         if let Some((data, return_focus)) = following {
             s.bind_source(s.selection.clone(), data, return_focus, cx);
@@ -1367,6 +1389,9 @@ impl PreviewWindow {
                         } {self.image_actions.push(action);},
                         80..=86 => self.commands.push((node - 80) as u8 + 10),
                         OFFICE_VIEW => dirty |= self.switch_office_view(cx),
+                        office_navigation::BASE..=office_navigation::LAST
+                        | office_navigation::TOGGLE | office_navigation::PREVIOUS
+                        | office_navigation::NEXT => dirty |= self.office_section_command(node, cx),
                         READER_ZOOM_RESET => self.commands.push(30),
                         184 => self.commands.push(9),
                         _ => {}
@@ -1602,6 +1627,35 @@ impl PreviewWindow {
             });
         }));
     }
+    fn activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.inactive_check = None;
+            return;
+        }
+        if self.inactive_check.is_some() || self.pinned || self.follow_registration.is_none() {
+            return;
+        }
+        self.inactive_check = Some(cx.spawn_in(window, async move |owner, cx| {
+            loop {
+                Timer::after(Duration::from_millis(60)).await;
+                let waiting = cx.update(|window, cx| owner.update(cx, |s, cx| {
+                    if window.is_window_active() || s.pinned || s.follow_registration.is_none()
+                        || window.is_fullscreen() || s.pdf_fullscreen_transition.is_some()
+                        || crate::file_compression::dialog_active(window) {
+                        return false;
+                    }
+                    if crate::office_native::preview_has_native_focus(s.hwnd) {
+                        return true;
+                    }
+                    record(serde_json::json!({"event":"preview_inactive_dismissed","hwnd":s.hwnd}));
+                    s.close(window, cx);
+                    false
+                }).unwrap_or(false)).unwrap_or(false);
+                if !waiting { break; }
+            }
+        }));
+    }
+
     /// Only explicit dismissals restore the owning list; Drop never steals focus.
     pub fn set_return_focus(&mut self, callback: std::rc::Rc<dyn Fn(&mut App)>) {
         self.return_focus = Some(callback);
@@ -1788,7 +1842,8 @@ impl PreviewWindow {
         self.cancel_preview();
         if self.file != file {
             self.information_needs_fit = self.mode == PaneMode::Information;
-            self.office_content_view = false;
+            self.office_content_view = None;
+            self.office_navigation = Default::default();
             self.office_find = false;
             self.office_find_focus = false;
             crate::office_native::NativeOffice::clear(&mut self.office,cx);
@@ -2168,6 +2223,11 @@ impl PreviewWindow {
         if self.page_disabled_reason(command).is_some() {
             return;
         }
+        if matches!(command, 1 | 5..=8) && !w.is_window_active()
+            && self.office.is_some() && crate::office_native::preview_has_native_focus(self.hwnd)
+        {
+            fm_platform_windows::quick_hotkey::activate_owned_window(self.hwnd);
+        }
         match command {
             0 => self.pin(cx),
             1 => self.refresh(cx),
@@ -2226,6 +2286,7 @@ impl PreviewWindow {
         });
         model.items.extend([
             Item::separator(),
+            pdf_controls::quality_menu(320047, self.pdf.quality()),
             Item::command(320030,tr("preview.pdf.text.title")),
             Item::command(320031,tr("preview.pdf.outline.title")),
             Item::command(320032,tr("preview.pdf.search.placeholder")),
@@ -2256,6 +2317,8 @@ impl PreviewWindow {
                     Some(320031) => s.pdf_text_action(pdf_text_host::Action::ToggleOutline, cx),
                     Some(320032) => s.pdf_text_action(pdf_text_host::Action::ToggleSearch, cx),
                     Some(320033) => crate::file_compression::start(s.file.path.clone(),s.theme.clone(),w,cx),
+                    Some(320048) => pdf_controls::set_quality(pdf::Quality::Standard, cx),
+                    Some(320049) => pdf_controls::set_quality(pdf::Quality::High, cx),
                     Some(320019) => s.pdf_action(pdf::Action::ZoomOut, cx),
                     Some(320020) => s.pdf_action(pdf::Action::ZoomIn, cx),
                     Some(320021) => s.pdf_action(pdf::Action::FitPage, cx),
@@ -2465,15 +2528,19 @@ impl PreviewWindow {
         true
     }
 
+    fn shows_office_content(&self) -> bool {
+        self.office_content_view
+            .unwrap_or_else(|| crate::office_native::prefers_builtin(&self.file.path))
+    }
+
     fn switch_office_view(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.available || self.aggregate || self.mode != PaneMode::Preview
-            || !crate::office_native::eligible(&self.file.path)
+            || !crate::office_native::builtin_view(&self.file.path)
             || self.information.as_ref().is_none_or(|info| info.is_dir || info.size.is_none() || info.file != self.file)
-            || self.office.as_ref().is_some_and(|view| !crate::office_native::NativeOffice::has_original(view, cx))
         {
             return false;
         }
-        self.office_content_view = !self.office_content_view;
+        self.office_content_view = Some(!self.shows_office_content());
         self.office_find = false;
         self.office_find_focus = false;
         self.markdown_navigation.stop_find();
@@ -2481,8 +2548,21 @@ impl PreviewWindow {
         true
     }
 
+    fn office_section_command(&mut self, node:u64,cx:&mut Context<Self>)->bool {
+        if self.mode!=PaneMode::Preview || self.office_find || !self.available
+            || self.office_pages.document().is_none()
+            || self.office.as_ref().is_some_and(|office|crate::office_native::NativeOffice::showing(office,cx)) {
+            return false;
+        }
+        if self.office_navigation.act(node,&mut self.office_pages){
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn office_view_control(&self, theme: &ThemeSnapshot, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
-        let label = fm_settings::localization::tr(if self.office_content_view {
+        let label = fm_settings::localization::tr(if self.shows_office_content() {
             "preview.office.original_layout"
         } else {
             "preview.office.document_content"
@@ -2518,7 +2598,7 @@ impl PreviewWindow {
     fn office_text_searchable(&self, cx: &App) -> bool {
         self.mode == PaneMode::Preview && self.available && !self.aggregate && !self.loading
             && crate::office_native::eligible(&self.file.path)
-            && (self.office_content_view || self.office.as_ref()
+            && (self.shows_office_content() || self.office.as_ref()
                 .is_some_and(|view| !crate::office_native::NativeOffice::has_original(view, cx)))
             && matches!(&self.text, UiText::Verbatim(text) if !text.trim().is_empty())
     }
@@ -2797,37 +2877,35 @@ impl PreviewWindow {
 }
 impl Render for PreviewWindow {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pdf_quality(cx);
         let office_binding=if self.available&&!self.aggregate&&self.mode==PaneMode::Preview {
             self.information.as_ref().filter(|info|info.file==self.file&&!info.is_dir)
                 .and_then(|info|info.size.map(|bytes|(&info.file,(bytes,info.modified_ms))))
         } else {None};
-        if !self.office_content_view || self.office.is_some() {
-            crate::office_native::NativeOffice::attach(&mut self.office, office_binding, cx);
-        }
+        let native_requested = !self.shows_office_content() || (!self.loading && self.document.is_none());
+        crate::office_native::NativeOffice::attach(&mut self.office, office_binding.filter(|_|native_requested), cx);
         if let Some(office) = &self.office {
-            crate::office_native::NativeOffice::suspend(office, self.office_content_view || self.pdf_menu.is_some(), cx);
+            crate::office_native::NativeOffice::suspend(office, self.pdf_menu.is_some(), cx);
         }
         if self.office_find && !self.office_find_focus && !self.markdown_navigation.reader.borrow().find_is_open() {
             self.office_find = false;
         }
         let office_anchor=self.office.as_ref().and_then(|v|crate::office_native::NativeOffice::floating_anchor(v,cx));
-        let office_waiting = self.office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::waiting(view, cx))
-            || (self.loading && self.available && !self.aggregate && self.mode == PaneMode::Preview
-                && !self.office_content_view && self.information.is_none()
-                && crate::office_native::eligible(&self.file.path));
         let office_notice = self.office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx))
             .or_else(|| (office_binding.is_some() && crate::office_native::eligible(&self.file.path))
                 .then(|| fm_settings::localization::tr("preview.office.read_only").into()));
-        let office_switch_visible = office_binding.is_some() && crate::office_native::eligible(&self.file.path)
-            && self.office.as_ref().is_none_or(|view| crate::office_native::NativeOffice::has_original(view, cx));
+        let office_switch_visible = office_binding.is_some() && crate::office_native::builtin_view(&self.file.path)
+            && self.document.is_some();
         let office_showing = self.office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::showing(view, cx));
 
         self.pdf_input_editing = self.pdf_page_input.read(cx).focus.is_focused(w);
         self.office_pages.sync(&self.file.path, self.document.as_ref());
+        let slide_reading = !office_showing && !self.office_find && self.mode == PaneMode::Preview
+            && self.office_pages.document().is_some();
         let sheet = self.office_pages.worksheet();
-        let workbook_content = sheet.is_some() && self.workbook_ready() && !office_showing && !office_waiting && !self.office_find;
+        let workbook_content = sheet.is_some() && self.workbook_ready() && !office_showing && !self.office_find;
         self.worksheet.sync(sheet);
-        let shown_document = (!office_showing && !office_waiting && !self.office_find && !workbook_content)
+        let shown_document = (!office_showing && !self.office_find && !workbook_content)
             .then(|| self.office_pages.document().cloned()
             .or_else(|| self.document.clone())).flatten();
         let rendered_document = if self.mode == PaneMode::Preview && self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered {
@@ -3059,7 +3137,7 @@ impl Render for PreviewWindow {
         }
         if self.auto_size_pending&&!self.loading&&self.mode==PaneMode::Preview&&self.user_size_locked(){self.auto_size_pending=false;}
         if self.auto_size_pending && !self.loading && self.mode == PaneMode::Preview
-            && (self.office.is_some() || workbook_content || self.pdf_page_size.is_some() || self.image_animated
+            && (crate::office_native::eligible(&self.file.path) || workbook_content || self.pdf_page_size.is_some() || self.image_animated
                 || self.media.is_some() && !audio_only)
         {
             let view = w.viewport_size();
@@ -3119,7 +3197,7 @@ impl Render for PreviewWindow {
         }
         let padding = t.gap * 1.5;
         let has_visual = self.image.is_some() || self.media.is_some();
-        let body_text = if office_showing || office_waiting || workbook_content {
+        let body_text = if office_showing || workbook_content {
             String::new()
         } else if self.mode == PaneMode::Information && !self.aggregate {
             information_text(&self.file, self.information.as_ref())
@@ -3141,13 +3219,16 @@ impl Render for PreviewWindow {
         let unsupported=self.unsupported_document();
         let binary_reading=self.fallback_hex().is_some();
         let markdown_controls = self.mode == PaneMode::Preview && shown_document.is_some() && !is_code && !unsupported;
-        let markdown_reading = markdown_controls && self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered;
+        let source_fallback = shown_document.as_ref().is_some_and(|document| document.source_only());
+        let markdown_reading = markdown_controls && !source_fallback
+            && self.document_mode() == fm_application::preview_model::markdown::Mode::Rendered;
         let office_find = self.office_find && self.office_text_searchable(cx);
-        let text_reading = office_find || !office_showing && !office_waiting && !workbook_content
+        let text_reading = office_find || !office_showing && !workbook_content
             && self.mode==PaneMode::Preview && !self.loading && self.available && !self.aggregate
             && (!unsupported||binary_reading) && !self.failed_preview() && self.image.is_none() && self.media.is_none() && self.catalog.is_none()
-            && (binary_reading || text_reader::supported(&self.file.path) && (self.document.is_none() || is_code || self.document_mode()==fm_application::preview_model::markdown::Mode::Source));
-        let rendered_find = markdown_reading && !office_showing && !office_waiting && !crate::office_native::eligible(&self.file.path);
+            && (binary_reading || text_reader::supported(&self.file.path) && (self.document.is_none()
+                || is_code || source_fallback || self.document_mode()==fm_application::preview_model::markdown::Mode::Source));
+        let rendered_find = markdown_reading && !office_showing && !crate::office_native::eligible(&self.file.path);
         let reader_zoomable = text_reading || markdown_reading || workbook_content
             || self.mode == PaneMode::Preview && self.available && self.catalog.is_some();
         let mut reader_theme = t.clone();
@@ -3156,7 +3237,7 @@ impl Render for PreviewWindow {
         reader_theme.details_font_size *= reader_scale;
         let reader = if rendered_find { &self.markdown_navigation.rendered_reader } else { &self.markdown_navigation.reader };
         let width = f32::from(w.viewport_size().width);
-        let markdown_width = self.pdf_viewport.map_or(width, |v| v.width);
+        let markdown_width = self.office_navigation.body_width(self.pdf_viewport.map_or(width, |v| v.width),slide_reading);
         let preview_metrics = common_header::metrics(&t);
         let tr = fm_settings::localization::tr;
         let can_switch_format = markdown_controls && !is_epub(&self.file.path) && !crate::office_native::eligible(&self.file.path);
@@ -3272,14 +3353,20 @@ impl Render for PreviewWindow {
                 .when(reader.borrow().find_is_open(), |row| row.h_auto()
                     .min_h(px(common_header::metrics(&t).toolbar_height)).py(px(4.))));
         let preview_find_bar = office_find.then(|| text_reader::find_bar(reader, &t)).flatten();
-        let workbook_footer = (!office_showing && !office_waiting && !self.office_find).then(|| self.workbook_footer(&t, &frame, cx)).flatten();
-        let office_toolbar = self.office_pages.title().filter(|_| !office_showing && !office_waiting && !self.office_find && self.mode == PaneMode::Preview && workbook_footer.is_none()).map(|title| {
-            common_header::type_toolbar(&t,
-                Some(div().flex_1().min_w_0().truncate().child(title).into_any_element()),
-                Some(div().flex().items_center()
-                    .child(self.button(74, fm_settings::localization::tr("上一页"), 3, &frame, cx))
-                    .child(self.button(75, fm_settings::localization::tr("下一页"), 4, &frame, cx)).into_any_element()))
+        let workbook_footer = (!office_showing && !self.office_find).then(|| self.workbook_footer(&t, &frame, cx)).flatten();
+        let slide_actions = slide_reading.then(|| {
+            let owner=cx.weak_entity();
+            let document=std::sync::Arc::downgrade(self.document.as_ref().unwrap());
+            let action:office_navigation::Select=std::rc::Rc::new(move|node,_,cx|{
+                let _=owner.update(cx,|s,cx|{
+                    if s.office_pages.belongs_to(&document){s.office_section_command(node,cx);}
+                });
+            });
+            let route:office_navigation::Route=std::rc::Rc::new(|_|semantic::Route::Preview);
+            (action,route)
         });
+        let office_toolbar=slide_actions.as_ref().map(|(action,route)|
+            self.office_navigation.toolbar(&self.office_pages,true,&t,&frame,action,route));
         let mut page_toolbar = div()
             .flex()
             .items_center()
@@ -3378,7 +3465,7 @@ impl Render for PreviewWindow {
                     move |bounds, _, cx| {
                         let height = f32::from(bounds.size.height);
                         let width = f32::from(bounds.size.width);
-                        if office_showing || office_waiting || height <= 0. || width <= 0.
+                        if office_showing || height <= 0. || width <= 0.
                             || measured_viewport.is_some_and(|old| (old.height - height).abs() <= 0.5
                                 && (old.width - width).abs() <= 0.5 && (old.scale - measured_scale).abs() < 0.001)
                         {
@@ -3452,7 +3539,7 @@ impl Render for PreviewWindow {
                             None, None, &frame))
                     })
                     .when(
-                        !office_showing && !office_waiting && (self.mode == PaneMode::Information
+                        !office_showing && (self.mode == PaneMode::Information
                             || !image_metadata && self.media.is_none() && self.pdf_page_size.is_none()),
                         |d| {
                             d.child(semantic::element(
@@ -3481,7 +3568,13 @@ impl Render for PreviewWindow {
                                     self.fallback_body(&body_text,&t,&frame,w,cx)
                                 } else if self.mode == PaneMode::Preview && shown_document.is_some() && !self.office_find {
                                     { let mut body_theme = reader_theme.clone(); body_theme.panel = t.raised; body_theme.radius=common_header::metrics(&t).code_radius;
-                                        markdown_view::render_with_options(shown_document.as_ref().unwrap(), self.document_mode(), &body_theme, &markdown_images, &self.markdown_navigation,self.code_wrap,is_code,markdown_width,w,cx,&frame,73,self.session.id,&self.file) }
+                                        let body=markdown_view::render_with_options(shown_document.as_ref().unwrap(), self.document_mode(), &body_theme, &markdown_images, &self.markdown_navigation,self.code_wrap,is_code,markdown_width,w,cx,&frame,73,self.session.id,&self.file);
+                                        if let Some((action,route))=&slide_actions {
+                                            let focus=self.office_navigation.focus.get_or_insert_with(||cx.focus_handle()).clone();
+                                            div().size_full().min_h_0().min_w_0().child(self.office_navigation.with_body(
+                                                &self.office_pages,width,true,body.into_any_element(),&t,&frame,action.clone(),route.clone(),focus))
+                                        }else{body}
+                                    }
                                 } else if text_reading {
                                     text_reader::render(&body_text,&[],&reader_theme,self.code_wrap,&self.markdown_navigation.reader,w,cx,text_reader::Binding{session:self.session.id,file:self.file.clone(),frame:frame.clone(),parent:73})
                                 } else {
@@ -3503,7 +3596,7 @@ impl Render for PreviewWindow {
                         },
                     ),
             )
-            .when(!office_waiting && self.loading_hint && self.mode == PaneMode::Preview, |d| {
+            .when(!office_showing && self.loading_hint && self.mode == PaneMode::Preview, |d| {
                 d.child(semantic::element(
                     div()
                         .absolute()
@@ -3539,16 +3632,11 @@ impl Render for PreviewWindow {
                 text_reader::find_ui::native(&reader, text_reader::find_ui::Kind::Open, Action::Click, None, window, cx);
             });
         }
-        let content = if office_waiting {
-            div().flex_1().min_h_0().flex().items_center().justify_center().text_color(rgb(t.muted))
-                .when(self.office.is_none(), |body|
-                    body.child(fm_settings::localization::tr("preview.office.loading"))).into_any_element()
-        } else { content };
         let content = if let Some(anchor) = office_anchor {
             let viewport_inset = (crate::ui_style::CornerRadii::new(&t).surface * 0.3 + 2.).max(6.);
             div().flex().flex_col().flex_1().min_h_0().min_w_0().w_full()
                 // Keep the child inside the resize band and the preview outline.
-                .when(!self.office_content_view, |d| d.p(px(viewport_inset)))
+                .when(!self.shows_office_content(), |d| d.p(px(viewport_inset)))
                 .child(div().relative().flex().flex_col().flex_1().min_h_0().min_w_0()
                     .w_full().child(content).child(anchor)).into_any_element()
         } else { content };
@@ -3596,7 +3684,7 @@ impl Render for PreviewWindow {
                     id, 1, fm_platform_windows::accessibility::Role::Label, message, None, None, &frame))
             });
         let content = if !self.loading
-            && !office_waiting && !office_showing && !workbook_content
+            && !office_showing && !workbook_content
             && self.animate_next
             && self.media.is_none()
         {
@@ -3663,6 +3751,14 @@ impl Render for PreviewWindow {
                         return;
                     }
                     if s.sheet_key(&e.keystroke,w,cx) {cx.stop_propagation();return;}
+                    if slide_reading && (s.focus.is_focused(w)
+                        || s.office_navigation.focus.as_ref().is_some_and(|f|f.is_focused(w))
+                        || s.markdown_navigation.rendered_reader.borrow().body_is_focused(w))
+                        && let Some(node)=office_navigation::Navigation::key(&e.keystroke,&s.office_pages) {
+                        s.office_section_command(node,cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.office_text_searchable(cx) && !e.is_held && e.keystroke.key == "f"
                         && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                         && !e.keystroke.modifiers.alt {
@@ -3718,6 +3814,7 @@ impl Render for PreviewWindow {
                                 || s.button_focus.iter().chain(s.fallback_focus.iter()).any(|focus| focus.is_focused(w))
                                 || s.image_focus.iter().any(|focus| focus.is_focused(w))
                                 || s.office_view_focus.is_focused(w) || s.worksheet_focus.is_focused(w)
+                                || s.office_navigation.focus.as_ref().is_some_and(|f|f.is_focused(w))
                                 || s.workbook_tabs.focus.values().chain(s.workbook_tabs.arrows.values())
                                     .any(|focus| focus.is_focused(w))
                                 || s.database.as_ref().is_some_and(|db| db.focus.iter().any(|focus| focus.is_focused(w)))
@@ -3867,13 +3964,7 @@ pub fn open_on_display(
         .ok()?;
     result
         .update(cx, |s, w, cx| {
-            cx.observe_window_activation(w, |s, w, cx| {
-                if !w.is_window_active() && !s.pinned && s.follow_registration.is_some()
-                    && !w.is_fullscreen() && s.pdf_fullscreen_transition.is_none()
-                    && !crate::file_compression::dialog_active(w) {
-                    s.close(w, cx);
-                }
-            }).detach();
+            cx.observe_window_activation(w, PreviewWindow::activation_changed).detach();
             if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(w) {
                 if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                     s.hwnd = h.hwnd.get();

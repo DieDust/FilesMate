@@ -9,23 +9,49 @@ use std::collections::HashSet;
 /// Independent of the tabs and browsing history of any one window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PaneFolderPins([Vec<SavedRoot>; 4]);
+pub struct PaneFolderPins([Vec<PaneFolderPin>; 4]);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneFolderPin {
+    #[serde(flatten)]
+    pub directory: SavedRoot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+}
+
+const TITLE_LIMIT: usize = 96;
+
+pub fn pane_tab_title(value: &str) -> Result<Option<String>, String> {
+    let trimmed = value.trim();
+    if trimmed.chars().take(TITLE_LIMIT + 1).count() > TITLE_LIMIT || trimmed.chars().any(char::is_control) {
+        return Err(crate::localization::tr("workspace.pane_tab.invalid_title").into());
+    }
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn validate_title(value: Option<&str>) -> Result<(), String> {
+    if let Some(value) = value
+        && pane_tab_title(value)?.as_deref() != Some(value) {
+        return Err("Invalid saved folder tab title".into());
+    }
+    Ok(())
+}
 
 impl PaneFolderPins {
-    pub fn slot(&self, index: usize) -> &[SavedRoot] {
+    pub fn slot(&self, index: usize) -> &[PaneFolderPin] {
         self.0.get(index).map(Vec::as_slice).unwrap_or_default()
     }
 
     pub fn set(&mut self, index: usize, directory: SavedRoot, pinned: bool) -> Result<(), String> {
         let slot = self.0.get_mut(index).ok_or("Invalid pane folder pin slot")?;
-        let existing = slot.iter().position(|pin| same_pane_folder(pin, &directory));
+        let existing = slot.iter().position(|pin| same_pane_folder(&pin.directory, &directory));
         match (pinned, existing) {
             (true, None) if slot.len() == TAB_LIMIT => {
                 return Err(crate::localization::tr("workspace.pane_pins.full").into());
             }
             (true, None) => {
                 validate_pin(&directory)?;
-                slot.push(directory);
+                slot.push(PaneFolderPin { directory, custom_title: None });
             }
             (false, Some(index)) => {
                 slot.remove(index);
@@ -35,13 +61,22 @@ impl PaneFolderPins {
         Ok(())
     }
 
+    pub fn rename(&mut self, index: usize, directory: &SavedRoot, title: Option<String>) -> Result<(), String> {
+        validate_title(title.as_deref())?;
+        let target = self.0.get_mut(index).and_then(|slot|
+            slot.iter_mut().find(|pin| same_pane_folder(&pin.directory, directory)))
+            .ok_or("Saved pane folder pin is missing")?;
+        target.custom_title=title;
+        Ok(())
+    }
+
     /// Change the order of the pins visible in this pane, retaining other
     /// saved pins in their existing positions.
     pub fn reorder_visible(&mut self, index: usize, ordered: impl IntoIterator<Item = SavedRoot>) {
         let Some(pins) = self.0.get_mut(index) else { return; };
         let mut indices = Vec::new();
         for directory in ordered {
-            if let Some(at) = pins.iter().position(|pin| same_pane_folder(pin, &directory))
+            if let Some(at) = pins.iter().position(|pin| same_pane_folder(&pin.directory, &directory))
                 && !indices.contains(&at)
             {
                 indices.push(at);
@@ -60,8 +95,9 @@ impl PaneFolderPins {
                 return Err("Saved pane folder pins exceed the tab limit".into());
             }
             for (index, directory) in slot.iter().enumerate() {
-                validate_pin(directory)?;
-                if slot[..index].iter().any(|pin| same_pane_folder(pin, directory)) {
+                validate_pin(&directory.directory)?;
+                validate_title(directory.custom_title.as_deref())?;
+                if slot[..index].iter().any(|pin| same_pane_folder(&pin.directory, &directory.directory)) {
                     return Err("Duplicate pane folder pin".into());
                 }
             }
@@ -93,6 +129,9 @@ impl Navigation {
             for (index, slot) in tabs.slots.iter().enumerate() {
                 for tab in slot.tabs.iter().take_while(|tab| tab.pinned) {
                     let _ = pins.set(index, tab.point.directory.clone(), true);
+                    if tab.custom_title.is_some() {
+                        let _=pins.rename(index,&tab.point.directory,tab.custom_title.clone());
+                    }
                 }
             }
         }
@@ -114,6 +153,8 @@ pub struct SavedPaneFolderTab {
     pub id: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     pub point: NavigationPoint,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub back: Vec<NavigationPoint>,
@@ -176,6 +217,7 @@ impl SavedPaneFolderSlot {
         self.tabs.push(SavedPaneFolderTab {
             id,
             pinned: false,
+            custom_title: None,
             point,
             back: source.back.clone(),
             forward: source.forward.clone(),
@@ -190,6 +232,13 @@ impl SavedPaneFolderSlot {
             return false;
         }
         self.active = Some(id);
+        true
+    }
+
+    pub fn rename(&mut self, id: u64, title: Option<String>) -> bool {
+        if validate_title(title.as_deref()).is_err() {return false;}
+        let Some(tab)=self.tabs.iter_mut().find(|tab|tab.id==id && tab.custom_title!=title) else{return false;};
+        tab.custom_title=title;
         true
     }
 
@@ -275,6 +324,7 @@ impl SavedPaneFolderSlot {
             if tab.id == 0 || !ids.insert(tab.id) {
                 return Err("Saved pane folder tab identities must be unique and non-zero".into());
             }
+            validate_title(tab.custom_title.as_deref())?;
             validate_navigation(&tab.point, &tab.back, &tab.forward)?;
         }
         Ok(())
@@ -431,7 +481,8 @@ mod tests {
         }
         pins.reorder_visible(1, [b.clone(), b.clone(), a.clone()]);
         let restored: PaneFolderPins = serde_json::from_value(serde_json::to_value(pins).unwrap()).unwrap();
-        assert_eq!(restored.slot(1), [b, hidden, a]);
+        let paths: Vec<_> = restored.slot(1).iter().map(|pin| &pin.directory).collect();
+        assert_eq!(paths, [&b, &hidden, &a]);
         assert!(restored.slot(0).is_empty());
     }
 
@@ -527,7 +578,7 @@ mod tests {
         let bytes = serde_json::to_vec(&navigation).unwrap();
         let mut loaded: Navigation = serde_json::from_slice(&bytes).unwrap();
         loaded.validate().unwrap();
-        assert_eq!(loaded.pane_folder_pins().slot(3), &[root.directory.clone()]);
+        assert_eq!(loaded.pane_folder_pins().slot(3), &[PaneFolderPin { directory:root.directory.clone(), custom_title:None }]);
         assert!(loaded.pane_folder_pins().slot(1).is_empty());
         assert!(loaded.pane_folder_pins().slot(2).is_empty());
 
@@ -555,6 +606,48 @@ mod tests {
         let mut restored: SavedPaneFolderTabs = serde_json::from_slice(&stored).unwrap();
         assert!(restored.slots[0].was_initialized());
         assert!(restored.slots[0].append(&source).unwrap() > id);
+    }
+
+    #[test]
+    fn custom_title_survives_restore_and_close_discards_it() {
+        let source = folder("reading");
+        let mut slot = SavedPaneFolderSlot::default();
+        let first = slot.append(&source).unwrap();
+        let second = slot.append(&source).unwrap();
+        let title = pane_tab_title("  今年的阅读  ").unwrap();
+        assert!(slot.rename(first, title.clone()));
+        assert_eq!(slot.active, Some(second));
+        assert!(slot.tab(second).unwrap().custom_title.is_none());
+        let mut slot: SavedPaneFolderSlot = serde_json::from_value(
+            serde_json::to_value(slot).unwrap()
+        ).unwrap();
+        assert_eq!(slot.tab(first).unwrap().custom_title, title);
+        assert!(slot.select(first));
+        assert_eq!(slot.active_tab().unwrap().to_saved(), source);
+        assert!(slot.close(first));
+        let reopened = slot.append(&source).unwrap();
+        assert!(reopened > second);
+        assert!(slot.tab(reopened).unwrap().custom_title.is_none());
+    }
+
+    #[test]
+    fn legacy_pin_shape_reads_and_named_pins_round_trip() {
+        let directory = folder("pinned-reading").directory;
+        let legacy = serde_json::json!([[&directory], [], [], []]);
+        let mut pins: PaneFolderPins = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&pins).unwrap(), legacy);
+        assert!(pins.slot(0)[0].custom_title.is_none());
+        pins.rename(0, &directory, pane_tab_title("Reading").unwrap()).unwrap();
+        let json = serde_json::to_value(&pins).unwrap();
+        assert_eq!(json[0][0]["path"], legacy[0][0]["path"]);
+        let mut pins: PaneFolderPins = serde_json::from_value(json).unwrap();
+        assert_eq!(pins.slot(0)[0].custom_title.as_deref(), Some("Reading"));
+        pins.set(0, directory.clone(), false).unwrap();
+        pins.set(0, directory, true).unwrap();
+        assert!(pins.slot(0)[0].custom_title.is_none());
+        assert!(pane_tab_title("ab\ncd").is_err());
+        assert!(pane_tab_title(&"书".repeat(TITLE_LIMIT + 1)).is_err());
+        assert_eq!(pane_tab_title("  ").unwrap(), None);
     }
 
     #[test]

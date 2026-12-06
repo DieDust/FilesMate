@@ -130,7 +130,7 @@ impl Browser {
         let scroll_keys = scroll.clone();
         let options = div().id(("settings-picker-panel", id)).relative().w(px(width)).min_w_0().p(px(inset))
             .rounded(px(crate::ui_style::CornerRadii::new(&t).surface)).border_1().border_color(rgb(t.border))
-            .bg(rgb(t.panel)).shadow_md().occlude()
+            .bg(rgb(t.panel)).shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Popover)).occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(list.id(("settings-picker-options", generation)).max_h(px(height)).overflow_y_scroll().track_scroll(&scroll))
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {

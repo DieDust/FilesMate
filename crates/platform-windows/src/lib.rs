@@ -23,6 +23,8 @@ pub mod accessibility;
 #[cfg(windows)]
 pub mod window_observer;
 #[cfg(windows)]
+pub mod window_placement;
+#[cfg(windows)]
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::{
     fs::{File, OpenOptions},
@@ -325,7 +327,7 @@ pub fn staging(path: &Path) -> io::Result<File> {
 pub fn publish_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     let a: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let b: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe { MoveFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.map_err(io::Error::other)
+    unsafe { MoveFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.map_err(metadata_windows_error)
 }
 #[cfg(not(windows))]
 pub fn publish_no_replace(_: &Path, _: &Path) -> io::Result<()> {

@@ -47,19 +47,15 @@ impl Pending {
 }
 
 const DURATION:Duration=Duration::from_millis(160);
-pub(crate) struct Motion {value:f32,from:f32,target:f32,started:Option<Instant>}
+pub(crate) struct Motion(crate::ui_style::motion::Spring);
 impl Motion {
-    pub fn new(expanded:bool)->Self {let value=if expanded{1.}else{0.};Self{value,from:value,target:value,started:None}}
+    pub fn new(expanded:bool)->Self {
+        Self(crate::ui_style::motion::Spring::new(if expanded { 1. } else { 0. }, Instant::now()))
+    }
     pub fn sample(&mut self,expanded:bool,immediate:bool,now:Instant)->(f32,bool) {
-        if let Some(start)=self.started {
-            let p=(now.saturating_duration_since(start).as_secs_f32()/DURATION.as_secs_f32()).clamp(0.,1.);
-            self.value=self.from+(self.target-self.from)*(1.-(1.-p).powi(3));
-            if p>=1. {self.started=None;}
-        }
-        let target=if expanded{1.}else{0.};
-        if immediate {self.value=target;self.target=target;self.started=None;}
-        else if target!=self.target {self.from=self.value;self.target=target;self.started=Some(now);}
-        (self.value,self.started.is_some())
+        let sample = self.0.retarget(if expanded { 1. } else { 0. },
+            if immediate { Duration::ZERO } else { DURATION }, now);
+        (sample.value.clamp(0., 1.), sample.active)
     }
 }
 

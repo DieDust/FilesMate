@@ -213,6 +213,13 @@ impl Controller {
         self.surface.images.supersede(pending.model);
         self.attempted.remove(&pending.key);
     }
+
+    pub fn refresh_rasters(&mut self, retain: impl FnOnce(usize) -> bool, cx: &mut App) {
+        self.supersede_pending();
+        self.attempted.clear();
+        self.speculative_misses.clear();
+        self.surface.images.reset(retain, cx);
+    }
     /// Explicit foreground navigation/suspension. Cancels the old request while
     /// preserving cache/mode and permits its Cancelled key one later retry.
     pub fn cancel_pending(&mut self) -> Option<model::Key> {

@@ -531,6 +531,51 @@ impl Catalog {
         .map_err(err)?;
         tx.commit().map_err(err)
     }
+
+    pub(crate) fn apply_completed_rename(
+        &mut self,
+        source: &LocatedFile,
+        destination: &LocatedFile,
+    ) -> Result<Vec<RowId>> {
+        let Some((old_name, new_name)) = source.path.file_name().zip(destination.path.file_name()) else {
+            return Ok(Vec::new());
+        };
+        if source.id != destination.id || source.path.parent() != destination.path.parent()
+            || old_name == new_name
+        {
+            return Ok(Vec::new());
+        }
+        let old_path = raw(&source.path);
+        let new_path = raw(&destination.path);
+        let new_base = raw(Path::new(new_name));
+        let name = new_name.to_string_lossy();
+        let key = snapshot_stage_row::sort_key(&name);
+        let extension = destination.path.extension().unwrap_or_default().to_string_lossy();
+        let kind = snapshot_stage_row::sort_key(&extension);
+        let tx = self.db.transaction().map_err(err)?;
+        let rows = {
+            let mut lookup = tx.prepare(
+                "SELECT n.id,n.parent FROM node n
+                 WHERE n.volume=?1 AND n.object=?2 AND n.path=?3 AND n.available=1
+                 AND n.parent IS NOT NULL
+                 AND NOT EXISTS(SELECT 1 FROM node child WHERE child.parent=n.id)
+                 AND NOT EXISTS(SELECT 1 FROM node other WHERE other.parent=n.parent AND other.base=?4)"
+            ).map_err(err)?;
+            lookup.query_map(
+                params![source.id.volume as i64, source.id.object as i64, old_path, new_base],
+                |row| Ok((row.get::<_, i64>(0)?, RowId(row.get(1)?))),
+            ).map_err(err)?.collect::<std::result::Result<Vec<_>, _>>().map_err(err)?
+        };
+        for (row, _) in &rows {
+            tx.execute(
+                "UPDATE node SET path=?1,base=?2,name=?3,key=?4,
+                 kind=CASE WHEN dir=1 THEN '' ELSE ?5 END WHERE id=?6",
+                params![new_path, new_base, name, key, kind, row],
+            ).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(rows.into_iter().map(|(_, parent)| parent).collect())
+    }
     pub fn close_panel(&self, panel:u64)->Result<()> {
         let root=self.db.query_row("SELECT root FROM panel WHERE id=?",[panel as i64],|r|r.get::<_,i64>(0)).optional().map_err(err)?;
         // Close is committed independently of optional cache bookkeeping. Never
@@ -1652,6 +1697,11 @@ impl Catalog {
         .map_err(err)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)
+    }
+    pub(crate) fn directories_at(&self, path: &Path) -> Result<Vec<RowId>> {
+        let mut stmt = self.db.prepare("SELECT id FROM node WHERE dir=1 AND path=?").map_err(err)?;
+        stmt.query_map([raw(path)], |row| Ok(RowId(row.get(0)?))).map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>().map_err(err)
     }
     pub fn contains(&self, root: RowId, id: RowId) -> Result<bool> {
         // Completed recursive scans ask this for each affected panel. Walk the

@@ -3,7 +3,7 @@ use fm_contracts::LocatedFile;
 use std::io;
 #[path = "pdf_render_policy.rs"]
 mod policy;
-pub use policy::{DEFAULT_EDGE, MAX_EDGE, MAX_PIXELS, MAX_PNG_BYTES, MAX_PAGE_DIP,
+pub use policy::{DEFAULT_EDGE, MAX_EDGE, MAX_PIXELS, MAX_PNG_BYTES, MAX_PAGE_DIP, Quality,
     fit_page, png_dimensions, validate_edge, validate_page_size, validate_png, validate_raster};
 use windows::{
     Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions},

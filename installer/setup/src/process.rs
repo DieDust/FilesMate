@@ -1,0 +1,254 @@
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use windows::{
+    Win32::{
+        Foundation::{FILETIME, HANDLE, HWND, LPARAM, WPARAM},
+        Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+        System::Threading::{
+            GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{
+            EnumWindows, FindWindowW, GW_OWNER, GetWindow, GetWindowThreadProcessId,
+            IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_CLOSE,
+            WM_COMMAND,
+        },
+    },
+    core::{BOOL, PCWSTR, PWSTR, w},
+};
+
+use crate::{
+    file_lock::executable,
+    ownership::{LEGACY_MAIN, MAIN, relative_path, same_path, verify_file},
+    package::Previous,
+    platform::{matching_processes, require_stopped, wide},
+};
+
+pub(crate) struct Identity {
+    handle: OwnedHandle,
+    pub path: PathBuf,
+    pub started: u64,
+    pub pid: u32,
+}
+
+impl Identity {
+    pub(crate) fn get(pid: u32) -> Option<Self> {
+        unsafe {
+            let current = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let handle = OwnedHandle::from_raw_handle(current.0);
+            let mut buffer = vec![0u16; 32768];
+            let mut size = buffer.len() as u32;
+            QueryFullProcessImageNameW(
+                current,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            )
+            .ok()?;
+            let mut times = [FILETIME::default(); 4];
+            GetProcessTimes(
+                current,
+                &raw mut times[0],
+                &raw mut times[1],
+                &raw mut times[2],
+                &raw mut times[3],
+            )
+            .ok()?;
+            let start = times[0];
+            Some(Self {
+                handle,
+                path: OsString::from_wide(&buffer[..size as usize]).into(),
+                started: u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime),
+                pid,
+            })
+        }
+    }
+
+    pub(crate) fn same_user(&self) -> Result<bool> {
+        let current = token_user(unsafe { GetCurrentProcess() })?;
+        let other = token_user(HANDLE(self.handle.as_raw_handle()))?;
+        // Both SID pointers address their corresponding TokenUser buffers.
+        unsafe {
+            Ok(EqualSid(
+                current.as_ptr().cast::<TOKEN_USER>().read().User.Sid,
+                other.as_ptr().cast::<TOKEN_USER>().read().User.Sid,
+            )
+            .is_ok())
+        }
+    }
+}
+
+pub(crate) fn token_user(process: HANDLE) -> Result<Vec<usize>> {
+    unsafe {
+        let mut handle = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut handle)?;
+        let _owned = OwnedHandle::from_raw_handle(handle.0);
+        let mut size = 0;
+        let _ = GetTokenInformation(handle, TokenUser, None, 0, &mut size);
+        ensure!(
+            size as usize >= std::mem::size_of::<TOKEN_USER>(),
+            "Windows did not provide a process owner"
+        );
+        let mut buffer = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        GetTokenInformation(
+            handle,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            size,
+            &mut size,
+        )?;
+        Ok(buffer)
+    }
+}
+
+pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
+    let owned = previous
+        .owner
+        .files
+        .iter()
+        .filter(|entry| executable(Path::new(&entry.path)))
+        .map(|entry| Ok((target.join(relative_path(&entry.path)?), &entry.sha256)))
+        .collect::<Result<Vec<_>>>()?;
+    let paths = owned
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let until = Instant::now() + Duration::from_secs(120);
+    let mut requested = BTreeSet::new();
+    while Instant::now() < until {
+        let known = matching_processes(&paths)?
+            .into_iter()
+            .filter_map(Identity::get)
+            .filter(|entry| {
+                entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .any(|path| same_path(path, target))
+            })
+            .map(|entry| {
+                let (_, expected) = owned
+                    .iter()
+                    .find(|(file, _)| same_path(file, &entry.path))
+                    .context("A process in the installation is outside the verified file table")?;
+                Ok((entry, *expected))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if known.is_empty() {
+            return require_stopped(&paths);
+        }
+        for (entry, expected) in &known {
+            if requested.contains(&(entry.pid, entry.started))
+                || !is_main(&entry.path)
+                || !entry.same_user()?
+            {
+                continue;
+            }
+            verify_file(&entry.path, expected)?;
+            let Some(current) = Identity::get(entry.pid) else {
+                continue;
+            };
+            ensure!(
+                current.started == entry.started
+                    && same_path(&current.path, &entry.path)
+                    && current.same_user()?,
+                "The FilesMate process changed before setup could close it"
+            );
+            let tray = previous.tray_exit
+                || include_str!("known-tray-executables.txt")
+                    .lines()
+                    .any(|sha| sha.eq_ignore_ascii_case(expected));
+            let endpoint = if tray {
+                tray_window(entry.pid)
+            } else {
+                main_window(entry.pid)
+            };
+            if let Some(window) = endpoint {
+                ensure!(
+                    window_owner(window) == entry.pid,
+                    "The FilesMate window owner changed"
+                );
+                let result = unsafe {
+                    SendMessageTimeoutW(
+                        window,
+                        if tray { WM_COMMAND } else { WM_CLOSE },
+                        WPARAM(if tray { 2 } else { 0 }),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                        2000,
+                        None,
+                    )
+                };
+                if result.0 == 0 && window_owner(window) == entry.pid {
+                    anyhow::bail!(
+                        "FilesMate did not respond to the normal close request. Exit it and retry setup"
+                    );
+                }
+                requested.insert((entry.pid, entry.started));
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!(
+        "FilesMate or one of its background tasks is still running. Exit it and retry setup"
+    )
+}
+
+fn is_main(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case(MAIN) || name.eq_ignore_ascii_case(LEGACY_MAIN)
+    })
+}
+
+fn window_owner(window: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    pid
+}
+
+fn tray_window(pid: u32) -> Option<HWND> {
+    let class = wide(OsStr::new(&format!("FilesMate.Rust.Tray.{pid}")));
+    let hwnd = unsafe {
+        FindWindowW(
+            PCWSTR(class.as_ptr()),
+            w!("FilesMate owned notification icon"),
+        )
+    }
+    .ok()?;
+    (window_owner(hwnd) == pid).then_some(hwnd)
+}
+
+fn main_window(pid: u32) -> Option<HWND> {
+    unsafe extern "system" fn inspect(window: HWND, context: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(context.0 as *mut (u32, Option<HWND>)) };
+        if window_owner(window) == state.0
+            && unsafe { IsWindowVisible(window).as_bool() }
+            && !unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+        {
+            state.1 = Some(window);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut state = (pid, None);
+    let _ = unsafe {
+        EnumWindows(
+            Some(inspect),
+            LPARAM((&mut state as *mut (u32, Option<HWND>)) as isize),
+        )
+    };
+    state.1
+}

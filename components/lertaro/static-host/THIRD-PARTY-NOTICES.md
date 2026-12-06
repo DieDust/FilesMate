@@ -1,4 +1,0 @@
-# Distribution notices
-Lertaro Core and PluginSdk: MIT, pinned v5.13.1 / 54ff99cbe5605fec413883739fb91f2d67eb6dda. Full upstream LICENSE is alongside this file. FilesMate licensing is unchanged.
-This self-contained Windows x64 build includes Microsoft.NETCore.App and Microsoft.WindowsDesktop.App runtime components. Preserve actual resolved runtime pack LICENSE / THIRD-PARTY-NOTICES text from Microsoft official packages beside the published files before distribution. Do not substitute SDK notices for a runtime dependency inventory. p21 must record exact packages, versions, hashes and notice paths after restore. Source: official api.nuget.org/v3/index.json only; no commercial ZIP, service or installer.
-No final distribution has yet been approved by a successful notice completeness check.

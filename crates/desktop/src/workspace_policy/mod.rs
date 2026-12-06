@@ -43,10 +43,12 @@ impl State {
         self.inline_name_bounds.set(None);
     }
 }
-struct InitialLaunch(Option<Option<PathBuf>>);
+use fm_settings::single_instance::{Target as LaunchTarget, activation_reply::Reply};
+
+struct InitialLaunch(Option<LaunchTarget>);
 impl Global for InitialLaunch {}
 /// Install once immediately before main's first open_browser call; auxiliary windows cannot consume it.
-pub(crate) fn install_initial_launch(explicit: Option<PathBuf>, cx: &mut App) {
+pub(crate) fn install_initial_launch(explicit: LaunchTarget, cx: &mut App) {
     install_home_route(home::route, cx);
     cx.set_global(InitialLaunch(Some(explicit)));
 }
@@ -84,6 +86,13 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
         self.browser.initialize_navigation(true, self.cx);
         Ok(())
     }
+    fn restore_home(&mut self) -> Result<(), String> {
+        self.restore()?;
+        match self.browser.open_home_page_reason(self.cx) {
+            Reply::Accepted => Ok(()),
+            reply => Err(reply.message().into()),
+        }
+    }
     fn directory(&mut self, path: &std::path::Path) -> Result<(), String> {
         let target=fm_application::input_path::resolve_normalized(path)?;
         let index=self.browser.add_policy_directory(target.directory.clone(),self.cx)?;
@@ -109,7 +118,20 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
         Ok(())
     }
 }
+
+pub(crate) enum ExternalTarget {
+    File(fm_application::input_path::Target),
+    ThisPc,
+}
+
 impl Browser {
+    pub(crate) fn open_external_target(&mut self, target: ExternalTarget, cx: &mut Context<Self>) -> Reply {
+        match target {
+            ExternalTarget::File(file) => self.open_external_input_target(file, cx),
+            ExternalTarget::ThisPc if self.operations.read(cx).user_operations => self.open_home_page_reason(cx),
+            ExternalTarget::ThisPc => Reply::DirectoryRejected,
+        }
+    }
     /// Cold restoration and hot activation share identity reuse and the same bounded admission.
     pub(crate) fn open_external_input_target(&mut self,target:fm_application::input_path::Target,cx:&mut Context<Self>)->fm_settings::single_instance::activation_reply::Reply {
         let reply=self.open_external_directory_reason(target.directory.clone(),cx);
@@ -168,10 +190,16 @@ impl Browser {
         };
         let plan = if let Some(explicit) = initial {
             let p = &self.preferences.read(cx).prefs;
-            if self.operations.read(cx).user_operations {
-                p.workspace.ordinary_startup_plan(&p.navigation, explicit.as_deref())
+            let path = match &explicit {
+                LaunchTarget::Path(path) => Some(path.as_path()),
+                _ => None,
+            };
+            if explicit == LaunchTarget::ThisPc {
+                p.workspace.this_pc_startup_plan(&p.navigation)
+            } else if self.operations.read(cx).user_operations {
+                p.workspace.ordinary_startup_plan(&p.navigation, path)
             } else {
-                p.workspace.startup_plan(&p.navigation, explicit.as_deref())
+                p.workspace.startup_plan(&p.navigation, path)
             }
         } else if self.workspace.is_some() {
             StartupPlan::Directory(path.clone())

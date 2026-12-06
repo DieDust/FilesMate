@@ -44,9 +44,9 @@ impl Browser {
     pub(super) fn sync_search_ranking(&mut self, prefs: &fm_settings::search_preferences::SearchPreferences, primary_changed: bool, cx: &mut Context<Self>) {
         let mut errors = Vec::new();
         let mut reopen = Vec::new();
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
+        #[cfg(all(windows, feature = "experimental-native-filename-index"))]
         let external = fm_application::lertaro_query::configured();
-        #[cfg(not(all(windows, feature = "lertaro-runtime")))]
+        #[cfg(not(all(windows, feature = "experimental-native-filename-index")))]
         let external = false;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let query = query_from_options(&tab.options);

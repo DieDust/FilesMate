@@ -17,7 +17,7 @@ impl IndexRoute {
     pub fn is_product(&self)->bool {match self {Self::Legacy(_)=>false,#[cfg(all(windows,feature="experimental-compact-index"))] Self::Product(_)=>true}}
     pub fn is_external_only(&self)->bool{match self{Self::Legacy(_)=>false,#[cfg(all(windows,feature="experimental-compact-index"))] Self::Product(c)=>c.is_external_only()}}
     pub fn send(&self,command:fm_index::Command)->Result<(),String>{
-        #[cfg(all(windows,feature="lertaro-runtime"))]
+        #[cfg(all(windows,feature="experimental-native-filename-index"))]
         let command=match crate::lertaro_query::route(command)?{Some(command)=>command,None=>return Ok(())};
         match self {
         Self::Legacy(c)=>c.send(command),

@@ -325,10 +325,6 @@ impl Browser {
         if crate::native_search_runtime::enabled() {
             return self.render_native_index_locations(_width, _frame, _window, cx);
         }
-        #[cfg(all(windows,feature="lertaro-runtime"))]
-        if crate::lertaro_startup::enabled() {
-            return self.render_lertaro_source_settings(cx);
-        }
         self.settings_note(tr("此运行环境没有磁盘索引组件。"),cx).into_any_element()
     }
 }

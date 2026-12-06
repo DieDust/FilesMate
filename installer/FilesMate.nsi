@@ -26,6 +26,9 @@ Var DirectoryNote
 Var Upgrade
 
 !define MUI_ICON "${APP_ICON}"
+!ifdef RUST_UNINSTALL_WORKER
+!define MUI_UNICON "${APP_ICON}"
+!endif
 !define MUI_ABORTWARNING
 !define MUI_DIRECTORYPAGE_TEXT_TOP "$DirectoryNote"
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE InspectDirectory
@@ -37,6 +40,10 @@ Var Upgrade
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchInstalled
 !define MUI_FINISHPAGE_TEXT "$(FM_Finished)"
 !insertmacro MUI_PAGE_FINISH
+!ifdef RUST_UNINSTALL_WORKER
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!endif
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "TradChinese"
@@ -51,6 +58,15 @@ Function .onInit
   File /oname=FilesMate.Setup.Worker.exe "${WORKER}"
   StrCpy $Worker "$PLUGINSDIR\FilesMate.Setup.Worker.exe"
   StrCpy $Result "$PLUGINSDIR\status.ini"
+
+!ifdef RUST_UNINSTALL_WORKER
+  ClearErrors
+  WriteUninstaller "$PLUGINSDIR\FilesMate.Uninstall.exe"
+  IfErrors 0 +4
+  Call ReportFailure
+  SetErrorLevel 1
+  Abort
+!endif
 
   ${GetParameters} $0
   StrCpy $1 $0 18
@@ -172,3 +188,27 @@ Function ReportFailure
     IfSilent +2
     MessageBox MB_OK|MB_ICONSTOP "$0"
 FunctionEnd
+
+!ifdef RUST_UNINSTALL_WORKER
+Section "Uninstall"
+  SetShellVarContext current
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=FilesMate.Uninstall.Worker.exe "${RUST_UNINSTALL_WORKER}"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\FilesMate.Uninstall.Worker.exe" uninstall "$INSTDIR\." "${PRODUCT_ID}"' $ExitCode
+  IfErrors failed
+  StrCmp $ExitCode 0 done
+  failed:
+    ReadINIStr $0 "$PLUGINSDIR\status.ini" "result" "message"
+    StrCmp $0 "" 0 +2
+    StrCpy $0 "$(FM_UninstallFailed)"
+    DetailPrint "$0"
+    IfSilent +2
+    MessageBox MB_OK|MB_ICONSTOP "$0"
+    SetErrorLevel 1
+    Abort
+  done:
+    SetErrorLevel 0
+SectionEnd
+!endif

@@ -7,7 +7,11 @@ use preview_window::{pdf_navigation as reading, pdf_reader as reader_ui, pdf_rea
 
 pub(crate) struct State {
     pub(super) office:Option<Entity<crate::office_native::NativeOffice>>,
-    pub(super) office_summary: bool,
+    pub(super) office_summary: Option<bool>,
+    pub(super) office_pages: preview_window::office_pages67::Pages,
+    pub(super) office_navigation: preview_window::office_navigation::Navigation,
+    pub(super) worksheet: preview_window::worksheet::Grid,
+    pub(super) worksheet_focus: Option<FocusHandle>,
     pub(super) image: super::inspector_image::State,
     pub(super) animation:super::inspector_animation::State,
     pub(super) folder_size: crate::folder_size_preview::State,
@@ -45,7 +49,9 @@ impl Default for State {
         let mut pdf=pdf::State::default();pdf.apply(pdf::Action::FitWidth);
         let mut reader = reader_host::Controller::new(crate::next());
         reader.set_mode(reader::Mode::Continuous);
-        Self { office:None, office_summary:false, image: Default::default(),animation:Default::default(), folder_size: Default::default(), catalog: None, pdf, size: None, painting: None, viewport: None,
+        Self { office:None, office_summary:None, office_pages:Default::default(), office_navigation:Default::default(),
+            worksheet:Default::default(), worksheet_focus:None,
+            image: Default::default(),animation:Default::default(), folder_size: Default::default(), catalog: None, pdf, size: None, painting: None, viewport: None,
             scroll: ScrollHandle::new(), pending: None, decoded: None, attempted: None, request_edge: 1400, loading: false,
             admitted: false, input_error: None, read_error: None,
             retention: None, owner: None, resize_task: None, resize_key: None,
@@ -78,6 +84,10 @@ pub(crate) fn suspend(tab: &mut Tab, cx: &mut App) {
     if tab.panes.inspector_request.invalidate() { tab.session.cancel(Lane::Preview); }
     let state = &mut tab.inspector_pdf;
     crate::office_native::NativeOffice::clear(&mut state.office,cx);
+    state.office_pages = Default::default();
+    state.office_navigation = Default::default();
+    state.worksheet = Default::default();
+    state.worksheet_focus = None;
     state.image.clear(cx);
     state.animation.clear();
     state.catalog = None;
@@ -463,11 +473,18 @@ fn open_more(s:&mut Browser,w:&mut Window,cx:&mut Context<Browser>) {
         reading_mode:Some(preview_window::pdf_controls::reading_modes(54060,state.reader.mode())),
         thumbnails:Some(Item::command(54043,fm_settings::localization::tr("preview.pdf.thumbnails")).selected(state.reader.thumbnails_enabled())),jump:Some(Item::command(54033,fm_settings::localization::tr("preview.pdf.jump")))});
     menu.items.extend([Item::separator(),
+        preview_window::pdf_controls::quality_menu(54067, state.pdf.quality()),
         Item::command(54034,fm_settings::localization::tr("preview.pdf.zoom_out")).enabled(state.pdf.effective_percent()>f32::from(pdf::MIN_PERCENT)),
         Item::command(54035,fm_settings::localization::tr("preview.pdf.zoom_in")).enabled(state.pdf.effective_percent()<f32::from(pdf::MAX_PERCENT)),
         Item::command(54065,fm_settings::localization::tr("preview.pdf.fullscreen")),
         Item::command(54066,fm_settings::localization::tr("compression.command"))]);
     let mut commands:BTreeMap<u64,semantic::Command>=BTreeMap::new();
+    for (id, value) in [(54068, pdf::Quality::Standard), (54069, pdf::Quality::High)] {
+        let file = file.clone();
+        commands.insert(id, Rc::new(move |s, cx| {
+            if owner_live(s, session, &file) { preview_window::pdf_controls::set_quality(value, cx); }
+        }));
+    }
     for (id,command) in [(54033,None),(54034,Some(pdf::Action::ZoomOut)),(54035,Some(pdf::Action::ZoomIn)),(54036,Some(pdf::Action::FitPage)),(54037,Some(pdf::Action::FitWidth)),(54038,Some(pdf::Action::RotateClockwise)),(54043,None)] {
         let file=file.clone();commands.insert(id,Rc::new(move|s,cx|{if !owner_live(s,session,&file){return;}if let Some(a)=command{action(s,a,cx);}else if id==54033{submit(s,cx);}else{thumbnails(s,cx);}}));
     }
@@ -499,6 +516,16 @@ fn open_more(s:&mut Browser,w:&mut Window,cx:&mut Context<Browser>) {
 }
 pub(crate) fn controls(s:&mut Browser,w:&mut Window,frame:&semantic::Frame,cx:&mut Context<Browser>)->Option<AnyElement> {
     if !live(s)||s.tabs[s.active].inspector_pdf.size.is_none(){return None;}
+    let quality = s.preferences.read(cx).prefs.view.pdf_quality;
+    let state = &mut s.tabs[s.active].inspector_pdf;
+    let quality_changed = state.pdf.set_quality(quality);
+    if quality_changed {
+        let base = state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.text.retention_bytes());
+        let retention = &mut state.retention;
+        state.reader.refresh_rasters(|bytes| retention.as_mut()
+            .is_some_and(|r| r.retain(false, base.saturating_add(bytes))), cx);
+        state.attempted = None;
+    }
     if s.tabs[s.active].inspector_pdf.more_pending {s.tabs[s.active].inspector_pdf.more_pending=false;open_more(s,w,cx);}
     update_geometry(&mut s.tabs[s.active],true);
     let t=s.theme.read(cx).clone();let state=&s.tabs[s.active].inspector_pdf;

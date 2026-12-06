@@ -70,7 +70,29 @@ fn menu_icon(node: &Node, preferences: &fm_settings::Preferences, side: f32, ink
     ui_style::glyph(glyph(node), side, ink).into_any_element()
 }
 
-fn glyph(n:&Node)->Glyph{match &n.kind{Kind::Group(_)=>Glyph::Folder,Kind::Command(k)=>match k.as_str(){WINDOWS_EXTENSIONS=>Glyph::Folder,NATIVE_ESCAPE=>Glyph::Pin,"clipboard-cut"=>Glyph::Cut,"clipboard-copy"=>Glyph::Copy,"clipboard-paste"=>Glyph::Paste,"recycle"=>Glyph::Recycle,"rename"=>Glyph::Rename,"system-open"=>Glyph::Open,"system-copy-path"=>Glyph::Link,"system-properties"=>Glyph::Info,SEARCH_COMMANDS=>Glyph::Search,COMPRESS_COPY=>Glyph::Files,_=>Glyph::More},Kind::Separator=>Glyph::More}}
+fn glyph(node: &Node) -> Glyph {
+    match &node.kind {
+        Kind::Group(_) => Glyph::Folder,
+        Kind::Separator => Glyph::More,
+        Kind::Command(key) => match key.as_str() {
+            WINDOWS_EXTENSIONS => Glyph::Folder,
+            NATIVE_ESCAPE => Glyph::Pin,
+            SEARCH_COMMANDS => Glyph::Search,
+            COMPRESS_COPY | "compress-selection" => Glyph::Files,
+            "system-preview" => Glyph::Preview,
+            "manage-tags" => Glyph::Tag,
+            "bookmark-selection" => Glyph::Pin,
+            "collect-selection" => Glyph::Files,
+            "lock-owners" => Glyph::Unlock,
+            "select-same-type" => Glyph::Filter,
+            "invert-selection" => Glyph::Check,
+            "create-shortcut" => Glyph::Link,
+            "extract-selection" => Glyph::Folder,
+            _ => crate::ui_catalog::from_action_key(key).and_then(|command| command.spec().icon)
+                .unwrap_or(Glyph::More),
+        },
+    }
+}
 fn locked(n:&Node)->bool{matches!(&n.kind,Kind::Command(k)if k==NATIVE_ESCAPE)}
 fn menu_edit_error(error:Error)->&'static str{tr(match error{
  Error::InvalidTarget=>"请选择另一位置放下",

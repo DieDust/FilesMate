@@ -34,10 +34,15 @@ impl OperationHub {
     }
 
     pub(crate) fn shell_available(&self) -> bool {
-        !self.busy && self.system_pending==0 && !self.recycle.is_busy()
-            && !self.operation_ids_exhausted
-            && !self.history.as_ref().is_some_and(|h|h.outcome_unknown)
-            && !fm_platform_windows::native_drag::is_active()
+        self.shell_block_reason().is_none()
+    }
+    pub(super) fn shell_block_reason(&self) -> Option<&'static str> {
+        super::policy::shell_block_reason(
+            self.history.as_ref().is_some_and(|h| h.outcome_unknown),
+            self.operation_ids_exhausted,
+            self.busy || self.system_pending > 0 || self.recycle.is_busy()
+                || fm_platform_windows::native_drag::is_active(),
+        )
     }
     pub(crate) fn close_shell_owner(&mut self, owner:u64, cx:&mut Context<Self>) {
         if self.shell.controller.binding().is_some_and(|b|b.owner==owner)

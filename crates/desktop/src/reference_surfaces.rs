@@ -105,7 +105,7 @@ impl Browser {
             .when(lifted && horizontal, |row| row.opacity(0.))
             .child(item.unwrap_or_else(||div().into_any_element()));
         let content=div().relative().when(horizontal,|d|d.flex_none()).when(!horizontal,|d|d.w_full()).child(painted)
-            .when(!slot,move|d|d.child(canvas(move|bounds,_,_|{if let Some(id)=before{#[cfg(all(test,windows,feature="lertaro-qa"))] crate::reference_motion_gpui_tests::measure(code,id,bounds);measured.borrow_mut().measure_reference(code,id,f32::from(if horizontal{bounds.size.width}else{bounds.size.height}));}},|_,_,_,_|{}).absolute().top_0().left_0().size_full()));
+            .when(!slot,move|d|d.child(canvas(move|bounds,_,_|{if let Some(id)=before{#[cfg(all(test,windows,feature="internal-diagnostics",feature="experimental-compact-index"))] crate::reference_motion_gpui_tests::measure(code,id,bounds);measured.borrow_mut().measure_reference(code,id,f32::from(if horizontal{bounds.size.width}else{bounds.size.height}));}},|_,_,_,_|{}).absolute().top_0().left_0().size_full()));
         // GPUI drag_over is a PAINT refinement, not a layout pass. Paint a real
         // fixed insertion projection; do not pretend width/padding reflows rows.
         // An empty hover refinement gives this child its own Normal hitbox.

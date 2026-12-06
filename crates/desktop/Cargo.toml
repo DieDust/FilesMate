@@ -14,6 +14,7 @@ similar = { version = "=3.2.1", default-features = false, features = ["std"] }
 fm-recycle-bin.workspace = true
 fm-contracts.workspace = true
 fm-preview.workspace = true
+fm-office-preview = { path = "../office-preview-worker" }
 fm-query.workspace = true
 fm-application.workspace = true
 fm-index.workspace = true
@@ -36,9 +37,7 @@ windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Access
 
 [features]
 internal-diagnostics = ["fm-contracts/internal-diagnostics"]
-lertaro-runtime = ["fm-application/lertaro-runtime", "experimental-compact-index"]
-lertaro-qa = ["internal-diagnostics", "lertaro-runtime", "fm-application/lertaro-qa"]
-experimental-native-filename-index = ["lertaro-runtime", "fm-application/experimental-native-filename-index", "dep:miniz_oxide"]
+experimental-native-filename-index = ["experimental-compact-index", "fm-application/experimental-native-filename-index", "dep:miniz_oxide"]
 native-search-default = ["experimental-native-filename-index"]
 m14-replay = ["internal-diagnostics"]
 c-folder-cover-v4 = []

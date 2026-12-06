@@ -122,7 +122,7 @@ impl Coordinator {
                 return Err(e);
             }
         };
-        let Some(path) = path else {
+        let Some(copy_name::Destination { path, .. }) = path else {
             self.cleanup_template_stage(&staged)?;
             return Ok((None, false, ItemState::Skipped));
         };

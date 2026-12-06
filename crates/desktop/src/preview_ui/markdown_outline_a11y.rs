@@ -24,8 +24,8 @@ impl Ids {
     pub(crate) fn node(self, kind: Kind) -> Option<u64> {
         let slot = match kind {
             Kind::Directory => 0, Kind::Tree => 1, Kind::Scrollbar => 2,
-            Kind::Heading(block) if block < 1024 => 4 + block as u64 * 2,
-            Kind::Fold(block) if block < 1024 => 5 + block as u64 * 2,
+            Kind::Heading(block) if block < fm_application::preview_model::markdown::MAX_BLOCKS => 4 + block as u64 * 2,
+            Kind::Fold(block) if block < fm_application::preview_model::markdown::MAX_BLOCKS => 5 + block as u64 * 2,
             _ => return None,
         };
         Some(self.base + slot)
@@ -164,7 +164,10 @@ mod tests {
         let kinds = [Kind::Directory, Kind::Tree, Kind::Scrollbar, Kind::Heading(0), Kind::Fold(0), Kind::Heading(1023), Kind::Fold(1023)];
         let mut ids = std::collections::BTreeSet::new();
         for scope in [first,second] { for kind in kinds { let id = scope.node(kind).unwrap(); assert!(id>=BASE&&id<ROW_BASE); assert!(ids.insert(id)); } }
-        assert_eq!(first.node(Kind::Heading(1024)), None);
+        let limit = fm_application::preview_model::markdown::MAX_BLOCKS;
+        assert!(first.node(Kind::Heading(limit - 1)).is_some());
+        assert!(first.node(Kind::Fold(limit - 1)).unwrap() < first.base + STRIDE);
+        assert_eq!(first.node(Kind::Heading(limit)), None);
         assert_eq!(first.node(Kind::Fold(usize::MAX)), None);
     }
     #[test] fn logical_ids_survive_repaint_and_document_namespace_changes() {

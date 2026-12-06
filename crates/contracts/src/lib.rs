@@ -276,7 +276,7 @@ impl ThemeSnapshot {
             border,
             accent,
             selected,
-            disabled: if skin == Skin::Light { 0x9ba4b3 } else { muted },
+            disabled: if skin == Skin::Light { 0x9ba4b3 } else { skin::blend(muted, panel, 0.58) },
             hover: if skin == Skin::Light { 0xf0f5f3 } else { skin::blend(text, panel, 0.06) },
             focus: accent,
             search_hit: if skin == Skin::Light { 0xcdeedf } else { selected },

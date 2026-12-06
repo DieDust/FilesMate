@@ -3,12 +3,6 @@ use fm_settings::search_preferences::GlobalSearchMode as Mode;
 use crate::body_content::{Hit, Session as ContentSession, Update};
 use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
 
-pub(crate) fn preferred_mode(default: Mode, _cx: &App) -> Mode {
-    #[cfg(all(windows, feature = "lertaro-runtime"))]
-    if let Some(mode) = crate::search_process::launcher_mode(_cx) { return mode; }
-    default
-}
-
 #[derive(Default)]
 pub(crate) struct QuickContent {
     pub mode: Mode,
@@ -184,14 +178,8 @@ impl Browser {
     pub(crate) fn set_quick_content_mode(&mut self,mode:Mode,cx:&mut Context<Self>){
         if self.is_primary || !self.quick_presentation.interactive() || self.search_panel.read(cx).composing(cx){return;}
         if self.quick_folder.content.mode == mode { return; }
-        #[cfg(all(windows, feature = "lertaro-runtime"))]
-        let launcher_owned = crate::search_process::remember_launcher_mode(mode, cx);
-        #[cfg(not(all(windows, feature = "lertaro-runtime")))]
-        let launcher_owned = false;
-        if !launcher_owned {
-            self.preferences.update(cx,|prefs,cx|prefs.change(|p|p.search.global_mode=mode,cx));
-            if self.preferences.read(cx).prefs.search.global_mode!=mode {return;}
-        }
+        self.preferences.update(cx, |prefs, cx| prefs.change(|p| p.search.global_mode = mode, cx));
+        if self.preferences.read(cx).prefs.search.global_mode != mode { return; }
         let content = &mut self.quick_folder.content;
         content.mode = mode;
         if mode == Mode::Files {

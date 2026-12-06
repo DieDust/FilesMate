@@ -1,5 +1,8 @@
 //! Own the persistent filename index in the launcher process.
 use fm_application::lertaro_query;
+
+#[path = "live_output_preference.rs"]
+mod output_preference;
 use fm_index::native_filename_index::{LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -137,10 +140,6 @@ pub(super) fn unavailable(error: String) {
 }
 
 pub(super) fn status() -> View {
-    if crate::search_process::manager() {
-        return crate::search_process_index::observe(|view| view.native.clone())
-            .unwrap_or_default();
-    }
     VIEW.lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
@@ -193,7 +192,7 @@ pub(super) fn start(
     let thread = thread::Builder::new()
         .name("fm-native-index-coordinator".into())
         .spawn(move || {
-            crate::lertaro_live_ui::output_preference::init(&settings);
+            output_preference::init(&settings);
             run(preferences, &pending, &stopping, &settings, &data);
         })
         .map_err(|error| error.to_string())?;
@@ -248,7 +247,6 @@ fn run(
     settings: &Path,
     data: &Path,
 ) {
-    use crate::lertaro_live_ui::output_preference;
     let mut parent = output_preference::saved();
     let mut view = View::default();
     let mut live: Option<LiveIndex> = None;

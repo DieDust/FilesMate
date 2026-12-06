@@ -104,7 +104,7 @@ impl Geometry {
 }
 
 #[derive(Default)]
-pub(super) struct Grid {
+pub(crate) struct Grid {
     sheet: Option<Arc<Sheet>>,
     rows: UniformListScrollHandle,
     columns: ScrollHandle,
@@ -113,7 +113,7 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    pub(super) fn sync(&mut self, sheet: Option<(Arc<Document>, Range<usize>)>) {
+    pub(crate) fn sync(&mut self, sheet: Option<(Arc<Document>, Range<usize>)>) {
         match sheet {
             Some((document, section)) => {
                 if self.sheet.as_ref().is_some_and(|current|
@@ -127,7 +127,7 @@ impl Grid {
         }
     }
 
-    pub(super) fn render(&self, theme: &ThemeSnapshot, width: f32, focus: FocusHandle) -> Div {
+    pub(crate) fn render(&self, theme: &ThemeSnapshot, width: f32, focus: FocusHandle) -> Div {
         let Some(sheet) = &self.sheet else { return div() };
         let inset = body_style::inset(theme).min(10.);
         let viewport = (width - inset * 2. - RAIL - 2.).max(1.);
@@ -233,7 +233,7 @@ fn wheel(rows: ScrollHandle, columns: ScrollHandle) -> impl IntoElement {
     }).absolute().size_full()
 }
 
-fn rail(vertical: bool, scroll: ScrollHandle, grab: Rc<Cell<Option<f32>>>, theme: &ThemeSnapshot) -> Stateful<Div> {
+pub(super) fn rail(vertical: bool, scroll: ScrollHandle, grab: Rc<Cell<Option<f32>>>, theme: &ThemeSnapshot) -> Stateful<Div> {
     let measured = Rc::new(Cell::new(Bounds::<Pixels>::default()));
     let press_bounds = measured.clone();
     let paint_scroll = scroll.clone();

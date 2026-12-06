@@ -18,7 +18,7 @@ impl Mapping {
  /// when enqueue succeeds. No capture terminal credit is allocated for Details.
  pub(super) fn command(&mut self,c:&mut DirectoryCommand)->Result<(),MapError>{
   let t=match c {
-   DirectoryCommand::Open{..}|DirectoryCommand::Close(_)|DirectoryCommand::Rebind{..}
+   DirectoryCommand::Open{..}|DirectoryCommand::Close(_)|DirectoryCommand::Rebind{..}|DirectoryCommand::FileOperationChanged{..}
    |DirectoryCommand::FolderSizeOrder{..}|DirectoryCommand::FolderSizeCandidates{..}|DirectoryCommand::FolderSizeValidatePending{..}=>return Err(MapError::SeparateProtocol),
    DirectoryCommand::Details{ticket,preview,..}=>{
     if *ticket!=self.logical{return Err(MapError::ForeignTicket)}

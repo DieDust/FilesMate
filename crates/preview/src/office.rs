@@ -1,7 +1,7 @@
 //! Read-only, bounded OOXML/ODF text extraction. Never executes macros or external links.
 use flate2::{Crc, read::DeflateDecoder};
 use fm_contracts::Cancel;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{collections::HashSet, io::{self, Read, Seek, SeekFrom}};
 #[path = "office_content67.rs"]
 pub(crate) mod content;
 pub const PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -71,11 +71,14 @@ fn u32le(b: &[u8], n: usize) -> u32 {
     u32::from_le_bytes(b[n..n + 4].try_into().unwrap())
 }
 fn directory(input: &mut (impl Read + Seek), cancel: &Cancel) -> io::Result<Vec<Part>> {
+    package_directory(input, PACKAGE_BYTES, cancel)
+}
+fn package_directory(input: &mut (impl Read + Seek), limit: u64, cancel: &Cancel) -> io::Result<Vec<Part>> {
     stopped(cancel)?;
     let size = input.seek(SeekFrom::End(0))?;
-    if !(22..=PACKAGE_BYTES).contains(&size) {
+    if !(22..=limit).contains(&size) {
         return Err(invalid(
-            "Office package exceeds 32 MiB budget or is incomplete",
+            "Office package exceeds the supported ZIP size or is incomplete",
         ));
     }
     let len = size.min(65557) as usize;
@@ -106,7 +109,8 @@ fn directory(input: &mut (impl Read + Seek), cancel: &Cancel) -> io::Result<Vec<
     input.seek(SeekFrom::Start(offset))?;
     let mut data = vec![0; bytes as usize];
     input.read_exact(&mut data)?;
-    let mut parts: Vec<Part> = vec![];
+    let mut parts = Vec::with_capacity(count);
+    let mut names = HashSet::with_capacity(count);
     let mut pos = 0;
     for _ in 0..count {
         stopped(cancel)?;
@@ -124,7 +128,7 @@ fn directory(input: &mut (impl Read + Seek), cancel: &Cancel) -> io::Result<Vec<
         if name.starts_with('/')
             || name.contains('\\')
             || name.split('/').any(|s| s == "..")
-            || parts.iter().any(|p| p.name == name)
+            || !names.insert(name.clone())
         {
             return Err(invalid("Unsafe or duplicate part name"));
         }

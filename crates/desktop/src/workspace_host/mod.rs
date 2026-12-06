@@ -37,6 +37,7 @@ pub(crate)use inspector_folder::control as folder_size_control;
 pub(crate) use inspector_pdf::text_result as inspector_text_result;
 pub(crate) use inspector_pdf::{State as InspectorPdf, result as inspector_result, submit as submit_inspector_pdf};
 pub(crate) use shared_inspector::{sync as sync_inspector, toggle as toggle_inspector,
+    show as inspector_visible,
     mode as set_inspector_mode, resize as resize_inspector, accepts as accept_inspector,
     render as render_inspector, footprint as inspector_footprint,
     render_launcher as render_launcher_inspector, set_launcher_open as set_launcher_inspector,
