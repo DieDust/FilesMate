@@ -42,12 +42,11 @@ def window_owner(hwnd):
     return pid.value
 
 
-def roles(executable, data):
-    result = {}
+def active_processes(executable, data):
+    result = []
     for path in (data / "lifecycle").glob("process-*.json"):
         state = load(path)
-        role = state.get("role")
-        if role not in ("file_manager", "search_launcher") or state.get("phase") not in ("running", "background"):
+        if state.get("phase") not in ("running", "background", "exiting"):
             continue
         if (Path(state["executable"].removeprefix("\\\\?\\")) != executable
                 or Path(state["data_directory"].removeprefix("\\\\?\\")) != data):
@@ -55,7 +54,7 @@ def roles(executable, data):
         try:
             process = psutil.Process(state["pid"])
             if Path(process.exe()).resolve() == executable:
-                result[role] = (state, process, path)
+                result.append((state, process, path))
         except (OSError, psutil.Error):
             continue
     return result
@@ -98,8 +97,8 @@ def verify(executable, scratch, *, portable=False):
         settings.mkdir(parents=portable)
         (settings / "settings.json").write_text(json.dumps({"schema": 17, "revision": 1, "preferences": {
             "language": "en-US",
-            "runtime": {"background_after_close": True, "hardware_rendering": False},
-            "search": {"keep_launcher_after_close": True, "global_hotkey": HOTKEY},
+            "runtime": {"keep_background_after_close": True, "hardware_rendering": False},
+            "search": {"global_hotkey": HOTKEY},
             "navigation": {"initialized": True, "restore": False, "tabs": []},
             "filesmate_update_v1": {"auto_check": False},
             "native_filename_roots_v1": [str(root) for root in roots],
@@ -115,52 +114,63 @@ def verify(executable, scratch, *, portable=False):
             process = subprocess.Popen([executable, *profile_args, "--open", roots[0]],
                                        cwd=executable.parent, env=env, stdout=output, stderr=subprocess.STDOUT)
 
-        def ready():
+        def running():
             if process.poll() is not None:
                 raise RuntimeError(f"The staged desktop exited with {process.returncode}. See {log.name}.")
-            active = roles(executable, data)
-            if not {"file_manager", "search_launcher"} <= active.keys():
+            active = active_processes(executable, data)
+            if not active:
                 return None
-            manager, launcher = (active[k][0] for k in ("file_manager", "search_launcher"))
-            if (manager["pid"] == process.pid and manager["windows"] and manager["tray"]["ready"]
-                    and launcher["tray"]["ready"] and (launcher.get("quick_hotkey") or {}).get("registered")):
-                return active
-            return None
+            if len(active) != 1 or active[0][0]["role"] != "combined" or active[0][0]["pid"] != process.pid:
+                raise RuntimeError("The packaged file manager and launcher must share one process.")
+            return active[0]
+
+        def ready():
+            entry = running()
+            if (entry and any(window["visible"] for window in entry[0]["windows"])
+                    and (entry[0].get("tray") or {}).get("ready")
+                    and (entry[0].get("quick_hotkey") or {}).get("registered")):
+                return entry
 
         try:
-            active = wait_for(ready, "The desktop and launcher did not open")
-            launcher = active["search_launcher"][0]
-            hotkey = launcher["quick_hotkey"]
+            state, _, receipt = wait_for(ready, "The desktop, tray, and shortcut did not start")
+            manager = next(window["hwnd"] for window in state["windows"] if window["visible"])
+            assert window_owner(manager) == process.pid
+            assert USER32.PostMessageW(manager, 0x0010, 0, 0)  # WM_CLOSE
+
+            def resident():
+                entry = running()
+                return (entry and entry[0]["phase"] == "background" and not entry[0]["windows"]
+                        and window_owner(manager) == 0)
+
+            wait_for(resident, "The main window was not released while retaining background search")
+            hotkey = state["quick_hotkey"]
             assert hotkey["binding"] == HOTKEY
             assert USER32.PostThreadMessageW(hotkey["thread"], 0x0312, 0x4D46, (0x74 << 16) | 7)
 
             def popup():
-                live = roles(executable, data).get("search_launcher")
+                live = running()
                 if live:
                     return next((window["hwnd"] for window in live[0]["windows"]
-                                 if window["visible"] and window_owner(window["hwnd"]) == launcher["pid"]), None)
+                                 if window["visible"] and window_owner(window["hwnd"]) == process.pid), None)
                 return None
 
             window = wait_for(popup, "The launcher's hotkey did not open search")
             for char in "fm-packaging-":
                 assert USER32.PostMessageW(window, 0x0102, ord(char), 1)
             wait_for(lambda: samples <= result_names(window), "The filename search did not find both fixture roots", 75)
-            for state, child, receipt in active.values():
-                tray = state["tray"]["owner_window"]
-                assert window_owner(tray) == child.pid
-                assert USER32.PostMessageW(tray, 0x0111, 2, 0)
+            tray = state["tray"]["owner_window"]
+            assert window_owner(tray) == process.pid
+            assert USER32.PostMessageW(tray, 0x0111, 2, 0)
             assert process.wait(timeout=25) == 0
-            for _, child, receipt in active.values():
-                child.wait(timeout=25)
-                wait_for(lambda: load(receipt).get("phase") == "exited", "Missing normal shutdown receipt", 15)
+            wait_for(lambda: load(receipt).get("phase") == "exited", "Missing normal shutdown receipt", 15)
             if portable:
                 installed_profile = fixture / "local" / "FilesMate" / "profiles" / "native-default"
                 if installed_profile.exists():
                     raise RuntimeError("The portable package created an installed profile")
                 print("Verified portable profile alongside the extracted application", flush=True)
-            print("Verified desktop, launcher, two-root filename search, and normal exit", flush=True)
+            print("Verified single-process desktop and launcher, background filename search, and normal exit", flush=True)
         finally:
-            for _, child, _ in roles(executable, data).values():
+            for _, child, _ in active_processes(executable, data):
                 child.terminate()
                 child.wait(timeout=10)
             if process.poll() is None:
