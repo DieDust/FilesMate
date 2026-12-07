@@ -7379,6 +7379,7 @@ impl Render for Browser {
                         cx.stop_propagation();
                         return;
                     }
+                    if s.command_palette.open { return; }
                     // Capture observes commands even when a row stops Bubble.
                     // Modifier-only transitions may still choose OLE copy/move.
                     if !matches!(e.keystroke.key.as_str(), "control" | "shift" | "alt" | "cmd" | "super" | "meta") {
@@ -7398,6 +7399,7 @@ impl Render for Browser {
                 }))
                 .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                     if s.operation_decision_key(e,w,cx){return;}
+                    if s.command_palette.open { return; }
                     // Keep Tab traversal before the card's file-list isolation.
                     if chrome_ui::route_tab(e,w,cx) { return; }
                     // Card controls and Input have already handled their keys.

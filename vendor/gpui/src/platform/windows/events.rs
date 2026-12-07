@@ -116,6 +116,7 @@ impl WindowsWindowInner {
             WM_XBUTTONUP => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
             }
+            WM_APPCOMMAND => self.handle_browser_appcommand(handle, lparam),
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYDOWN => self.handle_syskeydown_msg(handle, wparam, lparam),
@@ -378,6 +379,18 @@ impl WindowsWindowInner {
         }
 
         Some(0)
+    }
+
+    fn handle_browser_appcommand(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let command = APPCOMMAND_ID(u32::from(lparam.hiword()) & !FAPPCOMMAND_MASK);
+        let key = match command {
+            APPCOMMAND_BROWSER_BACKWARD => VK_BROWSER_BACK,
+            APPCOMMAND_BROWSER_FORWARD => VK_BROWSER_FORWARD,
+            _ => return None,
+        };
+        // Navigation keys routed by a mouse or keyboard driver use the same path.
+        (self.handle_keydown_msg(handle, WPARAM(usize::from(key.0)), LPARAM(0)) == Some(0))
+            .then_some(1)
     }
 
     fn handle_syskeydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

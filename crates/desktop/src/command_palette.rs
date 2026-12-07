@@ -257,7 +257,6 @@ pub(crate) struct PaletteState {
     pub input: Entity<input::Input>,
     pub selected: usize,
     pub scroll: ScrollHandle,
-    pub pending_focus: bool,
     _sub: Subscription,
 }
 
@@ -282,7 +281,6 @@ impl PaletteState {
             input,
             selected: 0,
             scroll: ScrollHandle::new(),
-            pending_focus: false,
             _sub: sub,
         }
     }
@@ -327,10 +325,10 @@ impl Browser {
     pub(crate) fn open_command_palette_deferred(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
         ensure_loaded(cx);
         self.menu = false;
+        self.restore_list_focus = false;
         self.command_palette.open = true;
         self.command_palette.mode = mode;
         self.command_palette.selected = 0;
-        self.command_palette.pending_focus = true;
         let placeholder = match mode {
             PaletteMode::Commands => "输入关键词（如 终端、校验、解压、分栏、管理员）…",
             PaletteMode::FrecencyJump => "输入文件夹名或路径快速直达…",
@@ -347,7 +345,6 @@ impl Browser {
 
     pub(crate) fn open_command_palette(&mut self, mode: PaletteMode, w: &mut Window, cx: &mut Context<Self>) {
         self.open_command_palette_deferred(mode, cx);
-        self.command_palette.pending_focus = false;
         let focus = self.command_palette.input.read(cx).focus.clone();
         w.focus(&focus);
     }
@@ -355,7 +352,6 @@ impl Browser {
     pub(crate) fn close_command_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.command_palette.open {
             self.command_palette.open = false;
-            self.command_palette.pending_focus = false;
             w.focus(&self.focus);
             cx.notify();
         }
@@ -966,9 +962,8 @@ impl Browser {
         if !self.command_palette.open {
             return None;
         }
-        if self.command_palette.pending_focus {
-            self.command_palette.pending_focus = false;
-            let focus = self.command_palette.input.read(cx).focus.clone();
+        let focus = self.command_palette.input.read(cx).focus.clone();
+        if !focus.is_focused(window) {
             window.focus(&focus);
         }
         let t = self.theme.read(cx).clone();
@@ -1282,31 +1277,33 @@ impl Browser {
             }
         }
 
-        let seg_btn = |target: PaletteMode, label: &'static str| {
+        let commands = 1;
+        let folders = 2;
+        let modes = ui_style::ChoiceGroup::new(
+            "command-palette-mode",
+            Some(if mode == PaletteMode::Commands { commands } else { folders }),
+            &t,
+        ).segmented_track();
+        let seg_btn = |key, target: PaletteMode, label: &'static str| {
             let active = mode == target;
-            div()
-                .id(("palette-mode", usize::from(target == PaletteMode::FrecencyJump)))
+            let button = ui_style::choice_segment_item(&t, ui_style::ChoiceCardState {
+                selected: active, enabled: true,
+            })
+                .id(("palette-mode", key))
                 .h(px(24.))
+                .min_w(px(46.))
                 .px(px(10.))
-                .rounded(px(6.))
-                .cursor_pointer()
                 .flex()
                 .items_center()
+                .justify_center()
                 .text_size(px(12.))
-                .when(active, |d| {
-                    d.bg(rgb(t.panel))
-                        .text_color(rgb(t.text))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .shadow_sm()
-                })
-                .when(!active, |d| {
-                    d.text_color(rgb(t.muted))
-                        .hover(move |s| s.text_color(rgb(t.text)))
-                })
                 .on_click(cx.listener(move |host, _, window, cx| {
-                    host.open_command_palette(target, window, cx);
+                    if host.command_palette.mode != target {
+                        host.open_command_palette(target, window, cx);
+                    }
                 }))
-                .child(label)
+                .child(label);
+            modes.item(key, button)
         };
 
         let keycap = |k: &'static str| {
@@ -1321,11 +1318,12 @@ impl Browser {
                 .child(k)
         };
 
+        let card_radius = 14.;
         let card = div()
             .id("filesmate-command-palette-card")
             .w(px(600.))
             .max_w_full()
-            .rounded(px(14.))
+            .rounded(px(card_radius))
             .overflow_hidden()
             .border_1()
             .border_color(rgb(ui_style::blend(t.border, t.panel, 0.78)))
@@ -1364,7 +1362,7 @@ impl Browser {
                         }
                         cx.stop_propagation();
                     }
-                    "tab" => {
+                    "tab" if !event.is_held => {
                         let next = if mode == PaletteMode::Commands {
                             PaletteMode::FrecencyJump
                         } else {
@@ -1437,18 +1435,16 @@ impl Browser {
                                 .child(ui_style::glyph(Glyph::Close, 11., t.muted)),
                         )
                     })
-                    .child(
+                    .child(modes.finish(
                         div()
                             .flex_none()
                             .p(px(2.))
-                            .rounded(px(8.))
-                            .bg(rgb(seg_track))
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .child(seg_btn(PaletteMode::Commands, "命令"))
-                            .child(seg_btn(PaletteMode::FrecencyJump, "直达")),
-                    ),
+                            .child(seg_btn(commands, PaletteMode::Commands, "命令"))
+                            .child(seg_btn(folders, PaletteMode::FrecencyJump, "直达")),
+                    )),
             )
             .child(list)
             // Sleek footer bar matching Launcher design language
@@ -1459,6 +1455,8 @@ impl Browser {
                     .px(px(14.))
                     .border_t_1()
                     .border_color(rgb(divider))
+                    .rounded_bl(px(card_radius - 1.))
+                    .rounded_br(px(card_radius - 1.))
                     .bg(ui_style::surface(&t, t.raised))
                     .flex()
                     .items_center()
@@ -1503,6 +1501,10 @@ impl Browser {
         )
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "command_palette_focus_test.rs"]
+mod focus_test;
 
 #[cfg(test)]
 mod tests {

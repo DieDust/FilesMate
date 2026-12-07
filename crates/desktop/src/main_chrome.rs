@@ -22,19 +22,26 @@ struct PageSearchInput {
 pub(crate) fn with_mouse_history(mut surface: Div, cx: &mut Context<Browser>) -> Div {
     surface.interactivity().on_any_mouse_up(cx.listener(|host, event: &MouseUpEvent, _, cx| {
         let MouseButton::Navigate(direction) = event.button else { return };
-        if host.workspace_shortcuts_available(cx)
-            && host.tags.mode != host_tags::Mode::Selection
-            && !host.tags.inline_definition
-        {
-            host.history(direction == NavigationDirection::Forward, cx);
-        }
+        host.navigate_with_browser_button(direction == NavigationDirection::Forward, cx);
         cx.stop_propagation();
     }));
     surface
 }
 
 pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
-    with_mouse_history(root, cx).on_action(cx.listener(|host, _: &FocusViewSearch, window, cx| {
+    with_mouse_history(root, cx)
+    .capture_key_down(cx.listener(|host, event: &KeyDownEvent, _, cx| {
+        let forward = match event.keystroke.key.as_str() {
+            "back" => false,
+            "forward" => true,
+            _ => return,
+        };
+        if !event.is_held {
+            host.navigate_with_browser_button(forward, cx);
+        }
+        cx.stop_propagation();
+    }))
+    .on_action(cx.listener(|host, _: &FocusViewSearch, window, cx| {
         if host.workspace_shortcuts_available(cx) { host.focus_view_search(window, cx); }
         cx.stop_propagation();
     }))
@@ -76,6 +83,16 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
 }
 
 impl Browser {
+    fn navigate_with_browser_button(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.workspace_shortcuts_available(cx)
+            && !self.command_palette.open
+            && self.tags.mode != host_tags::Mode::Selection
+            && !self.tags.inline_definition
+        {
+            self.history(forward, cx);
+        }
+    }
+
     fn workspace_shortcuts_available(&self, cx: &App) -> bool {
         self.session_closing.is_none() && !self.operation_decision_open(cx) && !cx.has_active_drag()
             && self.properties.is_none() && self.naming.is_none() && self.batch_rename.is_none()
