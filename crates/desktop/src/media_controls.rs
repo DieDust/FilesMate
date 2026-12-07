@@ -17,6 +17,9 @@ pub(crate) use waveform::change_time as file_change_time;
 mod waveform_mf;
 #[path = "audio_preview_ui.rs"]
 mod audio_ui;
+#[cfg(test)]
+#[path = "media_preview_tests.rs"]
+mod media_preview_tests;
 pub(crate) use audio_ui::{audio_default_size, is_audio_file};
 pub fn waveform_worker() -> i32 { waveform::worker() }
 pub struct MediaView {
@@ -34,6 +37,9 @@ pub struct MediaView {
     image: Option<Arc<RenderImage>>,
     volume: f64,
     muted: bool,
+    pending_volume: Option<(f64, std::time::Instant)>,
+    volume_bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
+    dragging_volume: std::rc::Rc<std::cell::Cell<bool>>,
     message: String,
     frame: Option<semantic::Frame>,
     frames: u64,
@@ -42,6 +48,7 @@ pub struct MediaView {
     bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
     draft_seek: Option<u64>,
     pending_seek: Option<PendingSeek>,
+    viewport_width: Option<f32>,
     viewport_height: Option<f32>,
     transport_height: Option<f32>,
     compact_transport: bool,
@@ -112,14 +119,18 @@ impl MediaView {
             image: None,
             volume: 0.5,
             muted: false,
+            pending_volume: None,
+            volume_bounds: Default::default(),
+            dragging_volume: Default::default(),
             message: String::new(),
             frame: None,
             frames: 0,
-            focus: (0..9).map(|_| cx.focus_handle()).collect(),
+            focus: (0..10).map(|_| cx.focus_handle()).collect(),
             command_renderer: None,
             bounds: Default::default(),
             draft_seek: None,
             pending_seek: None,
+            viewport_width: None,
             viewport_height: None,
             transport_height: None,
             compact_transport: false,
@@ -187,8 +198,21 @@ impl MediaView {
                         serde_json::json!({"event":"media_status","ticket":ticket,"file":self.file,"status":status,"accepted_frames":self.frames}),
                     );
                 }
-                self.volume = status.volume;
-                self.muted = status.muted;
+                let volume_locked = self.dragging_volume.get()
+                    || self.pending_volume.is_some_and(|(target, deadline)| {
+                        (status.volume - target).abs() >= 0.015
+                            && std::time::Instant::now() < deadline
+                    });
+                if !volume_locked {
+                    self.pending_volume = None;
+                    self.volume = status.volume;
+                    self.muted = status.muted;
+                } else if self
+                    .pending_volume
+                    .is_some_and(|(target, _)| (status.volume - target).abs() < 0.015)
+                {
+                    self.pending_volume = None;
+                }
                 self.message = status.error.clone().unwrap_or_default();
                 if self.pending_seek.is_some_and(|seek| seek.acknowledged(&status)) {
                     self.pending_seek = None;
@@ -262,7 +286,7 @@ impl MediaView {
         let Some(version)=version else {return;};
         // An active audio card owns a controlled native stamp. Cached owner
         // information can remain old while pinned, and must not roll it back.
-        if self.audio_only() && self.compact_transport && self.waveform_started {
+        if self.audio_only() && self.waveform_started {
             self.source_version=Some(version);return;
         }
         if self.source_version.is_some_and(|old|old!=version) {
@@ -362,6 +386,14 @@ impl MediaView {
             }
             return;
         }
+        if which == 3 {
+            self.set_volume((self.volume - 0.1).max(0.0), cx);
+            return;
+        }
+        if which == 4 {
+            self.set_volume((self.volume + 0.1).min(1.0), cx);
+            return;
+        }
         let command = match which {
             0 => {
                 if self
@@ -374,9 +406,11 @@ impl MediaView {
                     MediaCommand::Play
                 }
             }
-            3 => MediaCommand::Volume((self.volume - 0.1).max(0.0)),
-            4 => MediaCommand::Volume((self.volume + 0.1).min(1.0)),
-            5 => MediaCommand::Mute(!self.muted),
+            5 => {
+                self.pending_volume = None;
+                self.muted = !self.muted;
+                MediaCommand::Mute(self.muted)
+            }
             _ => return,
         };
         if self
@@ -443,12 +477,355 @@ impl MediaView {
         None
     }
     pub fn focus_enabled(&self, index: usize) -> bool {
-        if self.compact_transport && self.audio_only() && matches!(index, 1..=4 | 6) { return false; }
-        if index == 8 { return self.compact_transport && self.audio_only(); }
+        if index == 9 {
+            return true;
+        }
+        if self.audio_only() && matches!(index, 1..=4 | 6) {
+            return false;
+        }
+        if index == 8 {
+            return self.audio_only();
+        }
+        if !self.audio_only() && matches!(index, 3 | 4) {
+            return false;
+        }
         !matches!(index, 1 | 2 | 7) || self.seek_disabled_reason().is_none()
     }
     pub fn focus(&self, index: usize) -> FocusHandle {
         self.focus[index].clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn volume(&self) -> f64 {
+        self.volume
+    }
+    #[cfg(test)]
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted
+    }
+    #[cfg(test)]
+    pub(crate) fn volume_bounds(&self) -> Option<Bounds<Pixels>> {
+        *self.volume_bounds.borrow()
+    }
+    pub fn set_volume(&mut self, value: f64, cx: &mut Context<Self>) {
+        if !value.is_finite() {
+            return;
+        }
+        let clamped = value.clamp(0.0, 1.0);
+        let unmute = clamped > 0.0 && self.muted;
+        if unmute {
+            self.muted = false;
+        }
+        self.volume = clamped;
+        self.pending_volume = Some((
+            clamped,
+            std::time::Instant::now() + std::time::Duration::from_millis(260),
+        ));
+        if let Some(handle) = &self.handle {
+            if unmute {
+                if let Err(error) = handle.command(MediaCommand::Mute(false)) {
+                    self.message = error;
+                }
+            }
+            if let Err(error) = handle.command(MediaCommand::Volume(clamped)) {
+                self.message = error;
+            }
+        }
+        self.events.notify();
+        record(serde_json::json!({
+            "event": "media_volume",
+            "file": self.file,
+            "volume": clamped,
+            "muted": self.muted
+        }));
+        cx.notify();
+    }
+    fn volume_from_bounds(bounds: Bounds<Pixels>, x: Pixels) -> Option<f64> {
+        let inset = 6.0_f32;
+        let usable = f32::from(bounds.size.width) - inset * 2.0;
+        if usable <= 1.0 {
+            let width = f32::from(bounds.size.width);
+            if width <= 0.0 {
+                return None;
+            }
+            return Some(f64::from(
+                ((f32::from(x) - f32::from(bounds.left())) / width).clamp(0.0, 1.0),
+            ));
+        }
+        Some(f64::from(
+            ((f32::from(x) - (f32::from(bounds.left()) + inset)) / usable).clamp(0.0, 1.0),
+        ))
+    }
+    fn volume_label(&self) -> String {
+        let percent = (self.volume * 100.0).round() as u32;
+        if self.muted {
+            format!(
+                "{} · {}",
+                fm_settings::localization::tr("preview.audio.muted"),
+                fm_settings::localization::format("音量 {}%", &[("0", percent.to_string())])
+            )
+        } else {
+            fm_settings::localization::format("音量 {}%", &[("0", percent.to_string())])
+        }
+    }
+    fn volume_slider(
+        &self,
+        fill_width: bool,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> semantic::Semantic {
+        let t = self.theme.read(cx).clone();
+        let effective_ratio = if self.muted {
+            0.0_f32
+        } else {
+            self.volume.clamp(0.0, 1.0) as f32
+        };
+        let label = self.volume_label();
+        let tooltip_media = cx.entity();
+        let tooltip_theme = t.clone();
+        let height = transport_button_edge(&t);
+        let bounds = self.volume_bounds.clone();
+        let dragging = self.dragging_volume.clone();
+        let paint_dragging = dragging.clone();
+        let paint_bounds = bounds.clone();
+        let owner = cx.entity().downgrade();
+        let focus = self.focus[9].clone();
+        let thumb_focus = focus.clone();
+        let focus_visibility = frame.borrow().focus_visibility.clone();
+        let muted = self.muted;
+        let is_dragging = self.dragging_volume.get();
+        semantic::element(
+            div()
+                .id("media-volume-slider")
+                .when(fill_width, |d| d.flex_1().min_w(px(56.)).max_w(px(180.)))
+                .when(!fill_width, |d| d.w(px(82.)).flex_none())
+                .h(px(height))
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .cursor_pointer()
+                .track_focus(&focus)
+                .tooltip(move |_, cx| {
+                    cx.new(|cx| VolumeHint {
+                        media: tooltip_media.clone(),
+                        theme: tooltip_theme.clone(),
+                        _sub: cx.observe(&tooltip_media, |_, _, cx| cx.notify()),
+                    })
+                    .into()
+                })
+                .child(
+                    canvas(
+                        move |b, _, _| *bounds.borrow_mut() = Some(b),
+                        move |b, _, w, _| {
+                            if paint_dragging.get() {
+                                let move_drag = paint_dragging.clone();
+                                let move_bounds = paint_bounds.clone();
+                                let move_owner = owner.clone();
+                                w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                                    if phase != DispatchPhase::Capture || !move_drag.get() {
+                                        return;
+                                    }
+                                    if e.pressed_button == Some(MouseButton::Left) {
+                                        if let Some(target) = (*move_bounds.borrow())
+                                            .and_then(|rect| Self::volume_from_bounds(rect, e.position.x))
+                                        {
+                                            let _ = move_owner
+                                                .update(cx, |s, cx| s.set_volume(target, cx));
+                                        }
+                                    } else {
+                                        move_drag.set(false);
+                                    }
+                                    cx.stop_propagation();
+                                });
+                                let up_drag = paint_dragging.clone();
+                                let up_bounds = paint_bounds.clone();
+                                let up_owner = owner.clone();
+                                w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                                    if phase != DispatchPhase::Capture
+                                        || e.button != MouseButton::Left
+                                        || !up_drag.replace(false)
+                                    {
+                                        return;
+                                    }
+                                    if let Some(target) = (*up_bounds.borrow())
+                                        .and_then(|rect| Self::volume_from_bounds(rect, e.position.x))
+                                    {
+                                        let _ =
+                                            up_owner.update(cx, |s, cx| s.set_volume(target, cx));
+                                    } else {
+                                        let _ = up_owner.update(cx, |_, cx| cx.notify());
+                                    }
+                                    cx.stop_propagation();
+                                });
+                            }
+                            let inset = px(6.);
+                            let track_w = (b.size.width - inset * 2.).max(px(1.));
+                            let rail_h = px(4.);
+                            let rail_y = b.top() + (b.size.height - rail_h) / 2.;
+                            let rail = Bounds::new(point(b.left() + inset, rail_y), size(track_w, rail_h));
+                            w.paint_quad(
+                                fill(rail, crate::ui_style::surface(&t, t.border))
+                                    .corner_radii(rail_h / 2.),
+                            );
+                            let fill_color = rgb(if muted { t.muted } else { t.accent });
+                            let filled_w = track_w * effective_ratio.clamp(0.0, 1.0);
+                            if filled_w > px(0.5) {
+                                w.paint_quad(
+                                    fill(Bounds::new(rail.origin, size(filled_w, rail_h)), fill_color)
+                                        .corner_radii(rail_h / 2.),
+                                );
+                            }
+                            let thumb_d = px(if is_dragging { 12. } else { 11. });
+                            let thumb_cx = b.left() + inset + track_w * effective_ratio.clamp(0.0, 1.0);
+                            let thumb_origin = point(
+                                thumb_cx - thumb_d / 2.,
+                                b.top() + (b.size.height - thumb_d) / 2.,
+                            );
+                            if thumb_focus.is_focused(w)
+                                && focus_visibility
+                                    .as_ref()
+                                    .is_none_or(|state| state.keyboard.get())
+                            {
+                                let ring = thumb_d + px(6.);
+                                w.paint_quad(
+                                    outline(
+                                        Bounds::new(
+                                            point(
+                                                thumb_cx - ring / 2.,
+                                                b.top() + (b.size.height - ring) / 2.,
+                                            ),
+                                            size(ring, ring),
+                                        ),
+                                        rgb(t.focus),
+                                        BorderStyle::default(),
+                                    )
+                                    .border_widths(px(1.25))
+                                    .corner_radii(ring / 2.),
+                                );
+                            }
+                            let halo_d = thumb_d + px(2.);
+                            w.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(
+                                            thumb_cx - halo_d / 2.,
+                                            b.top() + (b.size.height - halo_d) / 2.,
+                                        ),
+                                        size(halo_d, halo_d),
+                                    ),
+                                    rgb(t.raised),
+                                )
+                                .corner_radii(halo_d / 2.),
+                            );
+                            w.paint_quad(
+                                fill(Bounds::new(thumb_origin, size(thumb_d, thumb_d)), fill_color)
+                                    .corner_radii(thumb_d / 2.),
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                        s.dragging_volume.set(true);
+                        w.focus(&s.focus[9]);
+                        let target = (*s.volume_bounds.borrow())
+                            .and_then(|rect| Self::volume_from_bounds(rect, e.position.x));
+                        if let Some(target) = target {
+                            s.set_volume(target, cx);
+                        } else {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                    if s.dragging_volume.get() && e.pressed_button == Some(MouseButton::Left) {
+                        let target = (*s.volume_bounds.borrow())
+                            .and_then(|rect| Self::volume_from_bounds(rect, e.position.x));
+                        if let Some(target) = target {
+                            s.set_volume(target, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                        if s.dragging_volume.replace(false) {
+                            let target = (*s.volume_bounds.borrow())
+                                .and_then(|rect| Self::volume_from_bounds(rect, e.position.x));
+                            if let Some(target) = target {
+                                s.set_volume(target, cx);
+                            } else {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                    let delta_y = f32::from(e.delta.pixel_delta(px(40.)).y);
+                    if delta_y.abs() > 0.1 {
+                        let step = if delta_y > 0.0 { 0.05 } else { -0.05 };
+                        let base = if s.muted { 0.0 } else { s.volume };
+                        s.set_volume((base + step).clamp(0.0, 1.0), cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                    match e.keystroke.key.as_str() {
+                        "left" | "down" => s.set_volume((s.volume - 0.05).max(0.0), cx),
+                        "right" | "up" => s.set_volume((s.volume + 0.05).min(1.0), cx),
+                        "home" => s.set_volume(0.0, cx),
+                        "end" => s.set_volume(1.0, cx),
+                        "enter" | "space" => {
+                            if !e.is_held {
+                                s.command(5, cx);
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                })),
+            89,
+            1,
+            fm_platform_windows::accessibility::Role::Slider,
+            label,
+            Some(semantic::Route::MediaVolume),
+            Some(focus),
+            frame,
+        )
+        .focus_outline(false)
+        .numeric(if self.muted { 0.0 } else { self.volume }, 0.0, 1.0)
+    }
+    pub(super) fn volume_control(
+        &self,
+        fill_width: bool,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme.read(cx).clone();
+        div()
+            .flex()
+            .when(fill_width, |d| d.flex_1().min_w_0())
+            .when(!fill_width, |d| d.flex_none())
+            .items_center()
+            .gap(px(t.gap * 0.35))
+            .pl(px(2.))
+            .pr(px(6.))
+            .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+            .bg(crate::ui_style::surface(&t, t.canvas))
+            .child(self.button(
+                85,
+                if self.muted {
+                    fm_settings::localization::tr("取消静音")
+                } else {
+                    fm_settings::localization::tr("静音")
+                },
+                5,
+                frame,
+                cx,
+            ))
+            .child(self.volume_slider(fill_width, frame, cx))
     }
     pub fn seek_seconds(&mut self, seconds: f64, cx: &mut Context<Self>) {
         if self.seek_disabled_reason().is_some() {
@@ -526,12 +903,11 @@ impl MediaView {
         } else {
             0.0
         };
-        let compact=self.compact_transport;
-        let timeline_height = if compact { transport_button_edge(&t) } else { t.row_height };
+        let timeline_height = transport_button_edge(&t);
         let bounds = self.bounds.clone();
         let focus = self.focus[7].clone();
         let thumb_focus = focus.clone();
-        let audio_focus = compact && self.audio_only();
+        let audio_focus = self.audio_only();
         let focus_visibility = frame.borrow().focus_visibility.clone();
         let reason = self.seek_disabled_reason();
         let enabled = reason.is_none();
@@ -558,7 +934,7 @@ impl MediaView {
                         move |b, _, w, _| {
                             // Keep the full row as the hit target, but paint a transport
                             // rail rather than a progress-bar-sized filled rectangle.
-                            let rail_height = px(if compact { 5. } else { 4. });
+                            let rail_height = px(4.5);
                             let rail = Bounds::new(
                                 point(b.left(), b.top() + (b.size.height - rail_height) / 2.),
                                 size(b.size.width, rail_height),
@@ -665,30 +1041,43 @@ impl MediaView {
             Some(focus),
             frame,
         )
-        .segment_focus(compact && !self.audio_only())
+        .segment_focus(!self.audio_only())
         .focus_outline(!audio_focus)
         .numeric(position as f64 / 1000.0, 0.0, duration as f64 / 1000.0)
         .disabled(!enabled)
     }
+    #[allow(dead_code)]
     pub fn element(entity: &Entity<Self>, frame: &semantic::Frame, cx: &mut App) -> AnyElement {
         Self::element_in_viewport(entity, frame, None, cx)
     }
     /// Presentation only: the owner knows the space left after its own chrome.
+    #[allow(dead_code)]
     pub fn element_in_viewport(
         entity: &Entity<Self>,
         frame: &semantic::Frame,
         height: Option<f32>,
         cx: &mut App,
     ) -> AnyElement {
-        Self::element_with_presentation(entity,frame,height,false,cx)
+        Self::element_with_presentation(entity, frame, None, height, false, cx)
+    }
+    /// Right sidebar inspector supplies both logical width and height for responsive controls.
+    pub fn element_in_inspector(
+        entity: &Entity<Self>,
+        frame: &semantic::Frame,
+        width: f32,
+        height: f32,
+        cx: &mut App,
+    ) -> AnyElement {
+        Self::element_with_presentation(entity, frame, Some(width), Some(height), false, cx)
     }
     /// Independent preview cards use the same real controls in a compact layout.
     pub fn element_in_preview(entity:&Entity<Self>,frame:&semantic::Frame,height:Option<f32>,cx:&mut App)->AnyElement {
-        Self::element_with_presentation(entity,frame,height,true,cx)
+        Self::element_with_presentation(entity,frame,None,height,true,cx)
     }
-    fn element_with_presentation(entity:&Entity<Self>,frame:&semantic::Frame,height:Option<f32>,compact:bool,cx:&mut App)->AnyElement {
+    fn element_with_presentation(entity:&Entity<Self>,frame:&semantic::Frame,width:Option<f32>,height:Option<f32>,compact:bool,cx:&mut App)->AnyElement {
         entity.update(cx, |s, _| {
             s.frame = Some(frame.clone());
+            s.viewport_width = width;
             s.viewport_height = height;
             if s.compact_transport!=compact {s.transport_height=None;}
             s.compact_transport=compact;
@@ -698,7 +1087,7 @@ impl MediaView {
     fn button(
         &self,
         id: u64,
-        label: &str,
+        _label: &str,
         which: u8,
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
@@ -743,10 +1132,10 @@ impl MediaView {
         };
         let presentation =
             ui_catalog::resolve(identity, CommandState::enabled(enabled).checked(checked));
-        let primary = self.compact_transport && which == 0;
+        let primary = which == 0;
         let ink = if !enabled { t.muted } else if primary { t.on_accent } else { t.text };
         let icon_size = t.details_font_size.max(15.);
-        let body = if self.compact_transport {
+        let body = {
             let body = div().flex().items_center().justify_center().gap(px(t.gap * 0.4));
             match which {
                 0 => body.child(playback_icon(checked, ink)),
@@ -754,15 +1143,19 @@ impl MediaView {
                     .child(div().text_size(px(t.details_font_size)).child("5")),
                 3 => body.child(div().text_size(px(icon_size)).child("−")),
                 4 => body.child(crate::ui_style::glyph(Glyph::Add, icon_size, ink)),
+                5 => {
+                    let glyph = if self.muted || self.volume <= 0.001 {
+                        Glyph::Mute
+                    } else {
+                        Glyph::Volume
+                    };
+                    body.child(crate::ui_style::glyph(glyph, icon_size, ink))
+                }
                 _ => match presentation.spec.icon {
                     Some(icon) => body.child(crate::ui_style::glyph(icon, icon_size, ink)),
                     None => body.child(presentation.spec.label),
                 },
             }
-        } else if matches!(which, 1..=4) {
-            div().child(label.to_owned())
-        } else {
-            crate::ui_style::command_content(&presentation, false, &t)
         };
         let label = presentation.spec.label.to_owned();
         let semantic_label = reason
@@ -770,13 +1163,12 @@ impl MediaView {
             .unwrap_or_else(|| label.clone());
         let hint = semantic_label.clone();
         let hint_theme = t.clone();
-        let metrics = crate::ui_style::Metrics::new(&t);
-        let edge = if self.compact_transport { transport_button_edge(&t) } else { metrics.control_height };
+        let edge = transport_button_edge(&t);
         semantic::element(
             div()
                 .id(("media-button", id))
                 .font(crate::ui_style::font(&t))
-                .px(px(t.gap * 0.75))
+                .px(px(if matches!(which, 1 | 2) { t.gap * 0.65 } else { t.gap * 0.5 }))
                 .min_w(px(edge))
                 .min_h(px(edge))
                 .text_size(px(t.details_font_size))
@@ -846,6 +1238,35 @@ impl Drop for MediaView {
         self.handle = None;
     }
 }
+
+struct VolumeHint {
+    media: Entity<MediaView>,
+    theme: ThemeSnapshot,
+    _sub: Subscription,
+}
+
+impl Render for VolumeHint {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.media.read(cx).volume_label();
+        let t = &self.theme;
+        div()
+            .px(px((t.gap * 1.1).max(8.)))
+            .py(px((t.gap * 0.55).max(4.)))
+            .rounded(px(crate::ui_style::CornerRadii::new(t).control))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(crate::ui_style::role_surface(t, crate::ui_style::SurfaceRole::Floating))
+            .shadow(crate::ui_style::elevation::shadows(
+                t,
+                crate::ui_style::elevation::Elevation::Popover,
+            ))
+            .font(crate::ui_style::font(t))
+            .text_size(px(t.details_font_size))
+            .text_color(rgb(t.text))
+            .whitespace_nowrap()
+            .child(text)
+    }
+}
 pub(crate) fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, (ms / 1000) % 60)
 }
@@ -902,17 +1323,24 @@ impl Render for MediaView {
             }
         }
         let t = self.theme.read(cx).clone();
-        if self.compact_transport && self.audio_only() {
+        if self.audio_only() {
             self.active = true;
             self.ensure_waveform(cx);
             return self.render_audio(w, cx).into_any_element();
         }
         let frame = self.frame.clone().unwrap_or_else(|| semantic::frame(0, t.clone()));
+        let available_width = self
+            .viewport_width
+            .unwrap_or_else(|| f32::from(w.viewport_size().width));
         let playing = self
             .status
             .as_ref()
             .is_some_and(|s| s.phase == MediaPhase::Playing);
-        let timeline = self
+        let failed = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.phase == MediaPhase::Failed);
+        let timeline_summary = self
             .status
             .as_ref()
             .map(|s| {
@@ -929,40 +1357,20 @@ impl Render for MediaView {
                     }
                 )
             })
-            .unwrap_or_else(|| fm_settings::localization::tr("点击播放以加载媒体").into());
-        let volume_percent = (self.volume * 100.0).round() as u32;
-        let volume = fm_settings::localization::format("音量 {}%", &[("0", volume_percent.to_string())]);
-        let status_label = if self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.phase == MediaPhase::Failed)
+            .unwrap_or_default();
+        let notice = if failed {
+            Some(fm_settings::localization::format(
+                "{timeline} · 无法播放此文件，请确认文件可读取且格式受支持。",
+                &[("timeline", timeline_summary)],
+            ))
+        } else if !self.message.is_empty()
+            && !fm_settings::localization::is_text("媒体已停止", &self.message)
+            && !fm_settings::localization::is_text("播放已停止", &self.message)
         {
-            fm_settings::localization::format("{timeline} · 无法播放此文件，请确认文件可读取且格式受支持。", &[("timeline", format!("{}", timeline))])
-        } else if self.status.is_none() && fm_settings::localization::is_text("播放已停止", &self.message) {
-            self.message.clone()
+            Some(self.message.clone())
         } else {
-            format!("{timeline} {}", self.message)
+            None
         };
-        let failed = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.phase == MediaPhase::Failed);
-        let audio_only = self.audio_only();
-        let transport_inset = t.gap * 0.25;
-        let compact_notice = if failed { Some(status_label.clone()) }
-            else if !self.message.is_empty() && !fm_settings::localization::is_text("媒体已停止", &self.message) {
-                Some(self.message.clone())
-            } else { None };
-        let picture_height = if audio_only {88.} else { self
-            .viewport_height
-            .map(|height| {
-                let transport_height = self.transport_height.unwrap_or(
-                    crate::ui_style::Metrics::new(&t).control_height * 2.
-                        + t.row_height + t.details_font_size * 2. + t.gap * 2.);
-                presentation::picture_height(height, transport_height, t.gap)
-            })
-            // Reserve the same visual area before/after the first video frame.
-            .unwrap_or(if audio_only {88.} else {t.row_height * 6.}) };
         let name = self
             .file
             .path
@@ -970,187 +1378,216 @@ impl Render for MediaView {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let measure = cx.entity().downgrade();
-        let measured_transport = self.transport_height;
-        let transport = div()
-            .relative()
+        let (position, duration) =
+            presentation::clocks(self.status.as_ref(), self.seek_position_override());
+        let clock_label = |id, value: String| {
+            semantic::element(
+                div()
+                    .flex_shrink_0()
+                    .font(crate::ui_style::font(&t))
+                    .text_size(px(t.details_font_size))
+                    .text_color(rgb(t.muted))
+                    .child(value.clone()),
+                id,
+                1,
+                fm_platform_windows::accessibility::Role::Label,
+                value,
+                None,
+                None,
+                &frame,
+            )
+        };
+        let timeline_row = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(t.gap * 0.55))
+            .child(clock_label(180, position))
+            .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
+            .child(clock_label(181, duration));
+        let playback = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.gap * 0.25))
+            .child(self.button(
+                80,
+                if playing {
+                    fm_settings::localization::tr("暂停")
+                } else {
+                    fm_settings::localization::tr("播放")
+                },
+                0,
+                &frame,
+                cx,
+            ))
+            .child(self.button(81, fm_settings::localization::tr("−5 秒"), 1, &frame, cx))
+            .child(self.button(82, fm_settings::localization::tr("+5 秒"), 2, &frame, cx))
+            .child(self.button(86, fm_settings::localization::tr("停止"), 6, &frame, cx));
+        let wide_single_row = available_width >= 520.;
+        let stacked_narrow = available_width < 360.;
+        let transport_inner = div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(t.gap * 0.5))
-            .when(!self.compact_transport, |d| d.child(
-                canvas(
-                    move |bounds, _, cx| {
-                        let height = f32::from(bounds.size.height);
-                        if height <= 0.
-                            || measured_transport.is_some_and(|old| (old - height).abs() <= 0.5)
-                        {
-                            return;
-                        }
-                        let measure = measure.clone();
-                        cx.defer(move |cx| {
-                            let _ = measure.update(cx, |s, cx| {
-                                if height > 0.
-                                    && s.transport_height
-                                        .is_none_or(|old| (old - height).abs() > 0.5)
-                                {
-                                    s.transport_height = Some(height);
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            ));
-        let transport=if self.compact_transport {
-            let (position,duration)=presentation::clocks(self.status.as_ref(),self.seek_position_override());
-            let clock_label=|id,value:String|semantic::element(div().flex_shrink_0()
-                .font(crate::ui_style::font(&t)).text_size(px(t.details_font_size)).text_color(rgb(t.muted))
-                .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
-            let timeline = div().min_w_0().flex().items_center().gap(px(t.gap * 0.6))
-                .child(clock_label(180,position))
-                .child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
-                .child(clock_label(181,duration));
-            let playback = div().flex().flex_none().items_center().gap(px(t.gap * 0.25))
-                    .child(self.button(80,if playing {fm_settings::localization::tr("\u{6682}\u{505c}")}else{fm_settings::localization::tr("\u{64ad}\u{653e}")},0,&frame,cx))
-                    .child(self.button(81,fm_settings::localization::tr("\u{2212}5 \u{79d2}"),1,&frame,cx))
-                    .child(self.button(82,fm_settings::localization::tr("+5 \u{79d2}"),2,&frame,cx))
-                    .child(self.button(86,fm_settings::localization::tr("\u{505c}\u{6b62}"),6,&frame,cx));
-            let volume_controls = div().flex().flex_none().items_center().gap(px(t.gap*0.25)).px(px(t.gap*0.25))
-                    .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
-                    .bg(crate::ui_style::surface(&t, t.canvas))
-                    .child(self.button(85,if self.muted {fm_settings::localization::tr("\u{53d6}\u{6d88}\u{9759}\u{97f3}")}else{fm_settings::localization::tr("\u{9759}\u{97f3}")},5,&frame,cx))
-                    .child(self.button(83,"\u{2212}",3,&frame,cx))
-                    .child(semantic::element(div().min_w(px(34.)).text_center()
-                        .text_color(rgb(t.muted)).child(format!("{volume_percent}%")), 188, 1,
-                        fm_platform_windows::accessibility::Role::Label, volume.clone(), None, None, &frame))
-                    .child(self.button(84,"+",4,&frame,cx));
-            let minimum = (t.details_font_size * 10. + transport_button_edge(&t) * 7. + 108.).max(470.);
-            let commands = div().w_full().min_w_0().flex().items_center().justify_between().gap(px(t.gap));
-            let transport = if f32::from(w.viewport_size().width) >= minimum {
-                transport.child(commands.child(playback).child(timeline.flex_1()).child(volume_controls))
-            } else {
-                transport.child(timeline.w_full()).child(commands.child(playback).child(volume_controls))
-            };
-            transport.when_some(compact_notice, |d, notice| d.child(semantic::element(div().w_full().min_w_0()
-                .text_color(rgb(if failed {t.danger}else{t.muted})).child(notice.clone()),
-                87,1,fm_platform_windows::accessibility::Role::Label,notice,None,None,&frame)))
-        } else { transport
-            .child(self.timeline(&frame, cx))
-            .child(
+            .gap(px(t.gap * 0.45));
+        let transport_inner = if wide_single_row {
+            let volume_controls = self.volume_control(false, &frame, cx);
+            transport_inner.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(t.gap * 0.75))
+                    .child(playback)
+                    .child(timeline_row.flex_1())
+                    .child(volume_controls),
+            )
+        } else if !stacked_narrow {
+            let volume_controls = self.volume_control(false, &frame, cx);
+            transport_inner.child(timeline_row.w_full()).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(t.gap * 0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(t.gap * 0.5))
-                            .child(self.button(
-                                80,
-                                if playing { fm_settings::localization::tr("暂停") } else { fm_settings::localization::tr("播放") },
-                                0,
-                                &frame,
-                                cx,
-                            ))
-                            .child(self.button(81, fm_settings::localization::tr("−5 秒"), 1, &frame, cx))
-                            .child(self.button(82, fm_settings::localization::tr("+5 秒"), 2, &frame, cx))
-                            .child(self.button(86, fm_settings::localization::tr("停止"), 6, &frame, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(t.gap * 0.5))
-                            .items_center()
-                            .child(self.button(
-                                85,
-                                if self.muted { fm_settings::localization::tr("取消静音") } else { fm_settings::localization::tr("静音") },
-                                5,
-                                &frame,
-                                cx,
-                            ))
-                            .child(self.button(83, "−", 3, &frame, cx))
-                            .child(div().text_color(rgb(t.muted)).child(volume))
-                            .child(self.button(84, "+", 4, &frame, cx)),
-                    ),
+                    .child(playback)
+                    .child(volume_controls),
             )
-            .child(semantic::element(
+        } else {
+            let volume_controls = self.volume_control(true, &frame, cx);
+            transport_inner
+                .child(timeline_row.w_full())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(playback),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .child(volume_controls),
+                )
+        };
+        let transport_inner = transport_inner.when_some(notice, |d, notice| {
+            d.child(semantic::element(
                 div()
-                    .min_w_0()
                     .w_full()
+                    .min_w_0()
+                    .text_size(px((t.details_font_size - 0.5).max(11.5)))
                     .text_color(rgb(if failed { t.danger } else { t.muted }))
-                    .child(status_label.clone()),
+                    .child(notice.clone()),
                 87,
                 1,
                 fm_platform_windows::accessibility::Role::Label,
-                status_label.clone(),
+                notice,
                 None,
                 None,
                 &frame,
-            )) };
-        let transport = if self.compact_transport {
-            crate::preview_window::body_style::panel(div(), &t, t.raised)
-                .w_full().min_w_0().flex_shrink_0().px(px(t.gap * 0.5)).py(px(transport_inset))
-                .child(transport)
-        } else {
-            transport
-        };
-        (if self.compact_transport {
-            crate::preview_window::body_style::workspace(&t)
-        } else {
-            div()
-        })
+            ))
+        });
+        let transport = crate::preview_window::body_style::panel(div(), &t, t.raised)
             .w_full()
             .min_w_0()
-            .when(self.compact_transport, |d| d.flex_1().min_h_0())
-            .when(!self.compact_transport, |d| d.flex_shrink_0())
-            .px(px(t.gap))
-            .py(px(t.gap * 0.5))
+            .flex_shrink_0()
+            .px(px(if stacked_narrow { t.gap * 0.65 } else { t.gap * 0.75 }))
+            .py(px(if stacked_narrow { t.gap * 0.55 } else { t.gap * 0.4 }))
+            .child(transport_inner);
+        let stage_bg = if crate::ui_style::color_math::dark_surface(t.canvas) {
+            crate::ui_style::blend(0x090b0f, t.canvas, 0.55)
+        } else {
+            crate::ui_style::blend(t.text, t.canvas, 0.07)
+        };
+        let play_hint = fm_settings::localization::tr("播放");
+        let stage = crate::preview_window::body_style::panel(
+            div()
+                .w_full()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(if self.compact_transport { 140. } else { 150. })),
+            &t,
+            stage_bg,
+        )
+        .id("media-video-stage")
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+            if !e.is_keyboard() {
+                s.command(0, cx);
+            }
+            cx.stop_propagation();
+        }))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(t.gap * 0.8))
+        .when_some(self.image.clone(), |d, image| {
+            d.child(img(image).size_full().object_fit(ObjectFit::Contain))
+        })
+        .when(self.image.is_none(), |d| {
+            let icon_size = if stacked_narrow {
+                (t.gap * 5.5).clamp(38., 52.)
+            } else {
+                (t.gap * 7.).clamp(48., 64.)
+            };
+            d.px(px(t.gap))
+                .child(crate::ui_icons::file_icon(&name, false, icon_size))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .bg(crate::ui_style::surface(&t, t.accent))
+                        .text_color(rgb(t.on_accent))
+                        .text_size(px(t.details_font_size))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(playback_icon(false, t.on_accent))
+                        .child(play_hint),
+                )
+        });
+        let pad_x = if self.compact_transport {
+            t.gap
+        } else {
+            (t.gap * 0.9).max(8.)
+        };
+        let pad_y = if self.compact_transport {
+            t.gap * 0.65
+        } else {
+            (t.gap * 0.9).max(8.)
+        };
+        crate::preview_window::body_style::workspace(&t)
+            .w_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(pad_x))
+            .py(px(pad_y))
             .flex()
             .flex_col()
-            .gap(px(t.gap * 0.5))
+            .gap(px(t.gap * 0.75))
             .text_color(rgb(t.text))
             .font(crate::ui_style::font(&t))
             .text_size(px(t.details_font_size))
             .line_height(relative(1.35))
-            .child(
-                div()
-                    .w_full()
-                    .when(!self.compact_transport, |d| d.h(px(picture_height)).flex_shrink_0())
-                    .when(self.compact_transport, |d| {
-                        crate::preview_window::body_style::panel(d.flex_1().min_h_0(), &t,
-                            crate::ui_style::blend(t.canvas, t.text, 0.08))
-                    })
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(t.gap))
-                    .when(audio_only,|d|d.flex_row().justify_start().px(px(t.gap)))
-                    .when_some(self.image.clone(), |d, image| {
-                        d.child(img(image).size_full().object_fit(ObjectFit::Contain))
-                    })
-                    .when(self.image.is_none(), |d| {
-                        d.child(crate::ui_icons::file_icon(&name, false, t.gap * 7.))
-                            .when(!self.compact_transport, |d| d.child(
-                                div().flex_1().min_w_0().when(!audio_only, |d| d.w_full().text_center())
-                                    .text_color(rgb(t.muted)).child(crate::ui_elided_label::label(
-                                        name, t.details_font_size, crate::ui_elided_label::Elide::Middle,
-                                    )),
-                            ))
-                    }),
-            )
+            .child(stage)
             .child(transport)
             .into_any_element()
     }

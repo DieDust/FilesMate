@@ -378,7 +378,7 @@ impl Reader {
                 };
                 let content = div().min_w_0().flex_1().flex().items_center().gap(px(4.)).overflow_hidden()
                     .when(!node.label.is_empty(), |d| {
-                        d.child(div().flex_none().max_w(px(280.)).overflow_hidden().whitespace_nowrap()
+                        d.child(div().min_w_0().max_w(relative(0.55)).overflow_hidden().whitespace_nowrap()
                             .font_family("Consolas").font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(key_color))
                             .child(node.label.clone()))

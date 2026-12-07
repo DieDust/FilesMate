@@ -176,14 +176,14 @@ impl MediaView {
             }
         }));
     }
-    fn audio_loop_button(&self,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
+    fn audio_loop_button(&self,icon_only:bool,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
         let t=self.theme.read(cx).clone();let checked=self.looping;
         let edge=transport_button_edge(&t);
         let label = fm_settings::localization::tr("preview.animation.loop");
         let hint = t.clone();
         let ink = if checked { t.accent } else { t.muted };
-        semantic::element(div().id("audio-loop").flex_shrink_0().min_h(px(edge))
-            .px(px(t.gap*0.75)).gap(px(t.gap * 0.5)).flex().items_center().justify_center()
+        semantic::element(div().id("audio-loop").flex_shrink_0().min_w(px(edge)).min_h(px(edge))
+            .px(px(if icon_only { t.gap * 0.45 } else { t.gap * 0.75 })).gap(px(t.gap * 0.5)).flex().items_center().justify_center()
             .rounded(px(crate::ui_style::CornerRadii::new(&t).control)).text_color(rgb(ink))
             .bg(crate::ui_style::surface(&t,t.panel))
             .when(checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)))
@@ -191,16 +191,19 @@ impl MediaView {
             .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, checked)))
             .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint {text: label.to_owned(), theme: hint.clone()}).into())
             .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Refresh, t.details_font_size, ink))
-            .child(label)
+            .when(!icon_only, |d| d.child(label))
             .on_click(cx.listener(|view,e:&ClickEvent,w,cx| {if !e.is_keyboard(){w.focus(&view.focus[8]);view.command(8,cx);}cx.stop_propagation();}))
             .on_key_down(cx.listener(|view,e:&KeyDownEvent,_,cx| {if matches!(e.keystroke.key.as_str(),"enter"|"space") {if !e.is_held{view.command(8,cx);}cx.stop_propagation();}})),
             184,1,fm_platform_windows::accessibility::Role::Button,label,Some(semantic::Route::Media(8)),Some(self.focus[8].clone()),frame)
             .checked(checked)
     }
-    pub(super) fn render_audio(&mut self,_w:&mut Window,cx:&mut Context<Self>)->AnyElement {
+    pub(super) fn render_audio(&mut self,w:&mut Window,cx:&mut Context<Self>)->AnyElement {
         let t=self.theme.read(cx).clone();let common=crate::preview_window::common_header::metrics(&t);
         let frame=self.frame.clone().unwrap_or_else(||semantic::frame(0,t.clone()));
-        let inset = body_style::inset(&t);
+        let available_width = self.viewport_width.unwrap_or_else(|| f32::from(w.viewport_size().width));
+        let narrow = available_width < 480.;
+        let sidebar = !self.compact_transport;
+        let inset = if sidebar { (t.gap * 0.9).max(8.) } else { body_style::inset(&t) };
         let small_font=common.mode_font;
         let duration=self.status.as_ref().filter(|s|s.duration_ms>0).map(|s|s.duration_ms)
             .or_else(||self.waveform.as_ref().map(|wave|wave.display_duration_ms())).unwrap_or(0);
@@ -225,7 +228,7 @@ impl MediaView {
             format!("{extension} · {khz} kHz{depth} · {channels}")
         }).unwrap_or_else(||self.file.path.extension().unwrap_or_default().to_string_lossy().to_uppercase());
         let failed=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Failed);
-        let mut footer = metadata;
+        let mut footer = metadata.clone();
         if silent {
             footer.push_str(" · ");
             footer.push_str(tr("preview.audio.silent"));
@@ -240,12 +243,28 @@ impl MediaView {
         let clock=|id,value:String|semantic::element(div().flex_shrink_0().text_size(px(small_font)).text_color(rgb(t.muted))
             .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
         let playing=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Playing);
-        let transport=div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
-            .child(self.button(80,if playing {"暂停"}else{"播放"},0,&frame,cx))
-            .child(clock(180,elapsed)).child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
-            .child(clock(181,total))
-            .child(self.button(85,if self.muted{"取消静音"}else{"静音"},5,&frame,cx))
-            .child(self.audio_loop_button(&frame,cx));
+        let transport=if narrow {
+            let progress_row = div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0()
+                .flex().items_center().gap(px(t.gap * 0.5))
+                .child(clock(180, elapsed))
+                .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
+                .child(clock(181, total));
+            let controls_row = div().w_full().min_w_0().min_h(px(transport_button_edge(&t))).flex_shrink_0()
+                .flex().items_center().justify_between().gap(px(t.gap * 0.5))
+                .child(self.button(80, if playing { tr("暂停") } else { tr("播放") }, 0, &frame, cx))
+                .child(self.volume_control(true, &frame, cx))
+                .child(self.audio_loop_button(true, &frame, cx));
+            div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(px(t.gap * 0.5))
+                .child(progress_row)
+                .child(controls_row)
+        } else {
+            div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
+                .child(self.button(80,if playing {tr("暂停")}else{tr("播放")},0,&frame,cx))
+                .child(clock(180,elapsed)).child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
+                .child(clock(181,total))
+                .child(self.volume_control(false, &frame, cx))
+                .child(self.audio_loop_button(false,&frame,cx))
+        };
         let wave=self.waveform.clone();let color=t.accent;let unplayed=rgba((t.muted<<8)|0x55);
         let graph=if let Some(wave)=wave {
             let label=format!("真实 PCM16 波形 · {} 帧 · {} 声道 · {} bins",wave.metadata.frame_count,wave.metadata.channels,wave.bins.len());
@@ -269,11 +288,69 @@ impl MediaView {
                 .text_color(rgb(t.muted)).text_size(px(small_font)).child(self.waveform_message.clone()),185,1,
                 fm_platform_windows::accessibility::Role::Label,self.waveform_message.clone(),None,None,&frame).into_any_element()
         };
-        let player = body_style::paper(div(), &t, t.raised).w_full().flex_1().min_w_0().min_h_0()
-            .flex().flex_col().p(px(t.gap * 1.25)).gap(px(t.gap))
-            .child(div().w_full().flex_1().min_h_0().rounded(px(crate::ui_style::CornerRadii::new(&t).control))
-                .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55))).px(px(t.gap * 0.75)).py(px(t.gap * 0.5))
-                .flex().flex_col().child(graph))
+        let sidebar_header = sidebar.then(|| {
+            let name = self.file.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(t.gap * 0.9))
+                .child(crate::ui_icons::file_icon(&name, false, 36.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(crate::ui_elided_label::label(
+                                    name,
+                                    t.details_font_size,
+                                    crate::ui_elided_label::Elide::Middle,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px((small_font - 0.5).max(11.)))
+                                .text_color(rgb(t.muted))
+                                .child(crate::ui_elided_label::label(
+                                    metadata.clone(),
+                                    (small_font - 0.5).max(11.),
+                                    crate::ui_elided_label::Elide::Tail,
+                                )),
+                        ),
+                )
+        });
+        let wave_box = div()
+            .w_full()
+            .when(sidebar, |d| d.flex_1().min_h(px(64.)).max_h(px(196.)))
+            .when(!sidebar, |d| d.flex_1().min_h_0())
+            .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+            .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55)))
+            .px(px(t.gap * 0.75))
+            .py(px(t.gap * 0.5))
+            .flex()
+            .flex_col()
+            .child(graph);
+        let player = body_style::paper(div(), &t, t.raised)
+            .w_full()
+            .when(!sidebar, |d| d.flex_1().min_h_0())
+            .when(sidebar, |d| d.flex_1().min_h_0().max_h(px(360.)))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p(px(if narrow { t.gap } else { t.gap * 1.25 }))
+            .gap(px(if narrow { t.gap * 0.85 } else { t.gap }))
+            .children(sidebar_header)
+            .child(wave_box)
             .child(transport);
         body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
             .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
@@ -292,5 +369,5 @@ pub(crate) fn audio_default_size(theme: &ThemeSnapshot) -> Size<Pixels> {
     let waveform = (theme.details_font_size * 3.5).max(48.);
     let height = header.title_height + header.footer_height + transport_button_edge(theme) + waveform
         + body_style::inset(theme) * 2. + theme.gap * 2.75 + 4.;
-    size(px((header.title_height / 0.062).max(480.)), px(height.max(180.)))
+    size(px((header.title_height / 0.062).max(560.)), px(height.max(180.)))
 }

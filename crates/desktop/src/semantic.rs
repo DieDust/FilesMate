@@ -35,6 +35,7 @@ pub enum Route {
     Media(u8),
     WindowControl(WindowControlArea),
     MediaSeek,
+    MediaVolume,
     Markdown { session:u64, file:fm_contracts::LocatedFile, kind:crate::preview_window::markdown_view::outline_a11y::Kind, run:crate::preview_window::markdown_view::outline_a11y::Run },
     DiagnosticScroll{request:u64,owner:WeakEntity<crate::Browser>},
     HistoryScroll{generation:u64,panel:WeakEntity<crate::operation_history::HistoryPanel>},
@@ -138,7 +139,7 @@ pub fn element(
     if let Some(route) = &route {
         node.add_action(Action::Focus);
         match route {
-            Route::Input(_) | Route::InputEntity(_) | Route::MediaSeek | Route::InspectorWidth { .. } | Route::Scroll { .. } | Route::TextScroll { .. } | Route::HistoryScroll { .. } | Route::DiagnosticScroll { .. } | Route::CollectionScroll { .. } => {
+            Route::Input(_) | Route::InputEntity(_) | Route::MediaSeek | Route::MediaVolume | Route::InspectorWidth { .. } | Route::Scroll { .. } | Route::TextScroll { .. } | Route::HistoryScroll { .. } | Route::DiagnosticScroll { .. } | Route::CollectionScroll { .. } => {
                 node.add_action(Action::SetValue)
             }
             Route::TextReader{kind:crate::preview_window::text_reader::find_ui::Kind::Query|crate::preview_window::text_reader::find_ui::Kind::Vertical,..} => node.add_action(Action::SetValue),

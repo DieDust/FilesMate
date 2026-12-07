@@ -21,7 +21,7 @@ pub(super)fn footer(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browse
  let label=state.label();let accessible=state.accessible_label();let restart=!state.running;let cancelling=state.cancelling&&state.running;let t=s.theme.read(cx).clone();let focus=s.semantic_focus(360021,cx);let click_focus=focus.clone();let control_label=if restart{"重新统计"}else{"取消统计"};
  let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Quiet, !cancelling);
  let body=preview_window::common_header::footer_bar(&t)
-  .child(semantic::element(div().flex_1().min_w_0().child(label),360020,1,fm_platform_windows::accessibility::Role::Label,accessible,None,None,frame))
+  .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label),360020,1,fm_platform_windows::accessibility::Role::Label,accessible,None,None,frame))
   .child(semantic::element(face.feedback(div().id("inspector-folder-size-control").flex_none().px(px(8.)).py(px(2.)).rounded_full().text_color(rgb(if cancelling { t.disabled } else { t.accent })).child(control_label).track_focus(&focus))
    .on_click(cx.listener(move|s,_:&ClickEvent,w,cx|{click_focus.focus(w);control(s,session,id,restart,cx);cx.stop_propagation();}))
    .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{if matches!(e.keystroke.key.as_str(),"enter"|"space")&&!e.is_held{control(s,session,id,restart,cx);cx.stop_propagation();}})),360021,1,fm_platform_windows::accessibility::Role::Button,control_label,Some(semantic::Route::FolderSizeControl{session,id,restart}),Some(focus),frame).disabled(cancelling));

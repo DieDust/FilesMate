@@ -279,7 +279,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
         super::inspector_pdf::header_actions(s, w, frame, cx, !compact)
     } else { (None, None) };
     let pdf_body = super::inspector_pdf::body(s,(preview_width-2.*inset).max(0.),pdf_search,w,frame,cx);
-    let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,frame,cx));
+    let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,(preview_width-2.*inset).max(0.),frame,cx));
     let overlay = s.menu || s.view_menu.open || s.approved_chrome.has_popup() || s.file_context.menu.is_some()
         || s.naming.is_some() || s.batch_rename.is_some() || s.lock_owners.is_some() || s.tag_selection_visible();
     let full_document=current_document(s);
@@ -366,9 +366,9 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                     .filter(|media| !media.audio_only()).map(|media| media.video_information());
                 if compact {
                     preview_window::launcher_information_view(file, preview_information.as_ref(), &tab.preview, video, &t)
-                } else if preview_mode == preview_window::PaneMode::Information {
+                } else {
                     preview_window::information_card_view(file, preview_information.as_ref(), &tab.preview, video, &t)
-                } else { preview_window::information_view(file, preview_information.as_ref(), &t) }
+                }
             })
         } else {
             None
@@ -414,6 +414,9 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let json_tree = preview_mode == preview_window::PaneMode::Preview && json_available
         && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
     let archive_reading = archive_catalog.is_some();
+    let database_reading = preview_mode == preview_window::PaneMode::Preview
+        && tab.inspector_pdf.database.is_some();
+    let database_epoch = tab.inspector_pdf.catalog_revision();
     let document_scroll = if pdf_reading { tab.inspector_pdf.scroll.clone() }
         else { s.selected_file.borrow().markdown_navigation.scroll(document_mode).clone() };
     let show_preview_text = media.is_none() && preview_image.is_none() && !pdf_reading;
@@ -422,19 +425,32 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let is_code=!json && tab.primary.as_ref().is_some_and(|(_,file)|
         preview_window::text_reader::is_standalone_code(&file.path,single_code_block));
     let binary_sample=preview_window::binary_model::is_binary(document.as_deref(),&tab.preview);
-    let binary_reading=binary_sample&&document_mode==fm_application::preview_model::markdown::Mode::Source;
-    let binary_hex=if binary_reading{preview_window::binary_model::hex_text(document.as_deref()).map(str::to_owned)}else{None};
+    let binary_hex=if binary_sample && !database_reading {
+        preview_window::binary_model::hex_text(document.as_deref()).map(str::to_owned)
+    } else {
+        None
+    };
+    let binary_reading=binary_hex.is_some();
     let binary_status=fm_settings::localization::render(&preview_window::binary_model::sample_status(&tab.preview));
+    let failed_preview=preview_mode==preview_window::PaneMode::Preview && !folder && !database_reading
+        && !tab.inspector_pdf.loading
+        && (preview_window::fallback_body::is_error_text(&tab.preview)
+            || crate::directory_read_status::read_failure_text(&tab.preview));
+    let unsupported_card=preview_mode==preview_window::PaneMode::Preview && !folder && !database_reading
+        && !preview_has_visual && !pdf_reading && !archive_reading && !sheet_reading && !slide_reading
+        && !office_showing && !binary_reading && !tab.inspector_pdf.loading
+        && (failed_preview || binary_sample);
     let source_fallback = document.as_ref().is_some_and(|document| document.source_only());
     let text_reading=preview_mode==preview_window::PaneMode::Preview && !preview_has_visual && !pdf_reading
-        && !folder && !json_tree && archive_catalog.is_none()
+        && !folder && !json_tree && !database_reading && archive_catalog.is_none() && !unsupported_card
         && (binary_reading || tab.primary.as_ref().is_some_and(|(_,f)|preview_window::text_reader::supported(&f.path)))
-        && (document.is_none()||is_code||source_fallback||document_mode==fm_application::preview_model::markdown::Mode::Source);
+        && (document.is_none()||is_code||source_fallback||binary_reading||document_mode==fm_application::preview_model::markdown::Mode::Source);
     let reader=s.selected_file.borrow().markdown_navigation.reader.clone();
     let reader_route_file=tab.primary.as_ref().map(|(_,f)|f.clone());
-    let markdown_reading = document.is_some() && !json && !is_code && !source_fallback
+    let markdown_reading = document.is_some() && !json && !is_code && !source_fallback && !binary_sample && !database_reading
         && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
-    let find_available = !compact && !content_only && preview_mode == preview_window::PaneMode::Preview
+    let find_available = !compact && !content_only && !database_reading && !unsupported_card
+        && preview_mode == preview_window::PaneMode::Preview
         && (text_reading || markdown_reading && !office_showing);
     let find_reader = if markdown_reading { s.selected_file.borrow().markdown_navigation.rendered_reader.clone() } else { reader.clone() };
     let reader_find = find_reader.clone();
@@ -468,7 +484,8 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                 run: Rc::new(|host, cx| host.change_preview_mode(preview_window::PaneMode::Information, cx)) },
         ], s.preview_mode_focus.clone(), Browser::change_preview_mode, Some(&renderer), cx)
     });
-    let document_format_controls = !compact && !content_only && preview_mode == preview_window::PaneMode::Preview
+    let document_format_controls = !compact && !content_only && !database_reading && !binary_sample
+        && preview_mode == preview_window::PaneMode::Preview
         && document.is_some() && !is_code && !source_fallback && (!json || json_available);
     let rendered_label = fm_settings::localization::tr(if json { preview_window::json_reader::TREE_LABEL } else { "渲染" });
     let header_glyph = tab.primary.as_ref().map(|(_, file)| preview_window::common_header::file_glyph(&file.path, folder))
@@ -575,6 +592,59 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                 .children(office_bar)
                 .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col()
                   .child(pdf_body.or(image_body).unwrap_or_else(||{
+                    let fill_height = markdown_reading || text_reading || sheet_reading || json_tree
+                        || archive_reading || database_reading || media.is_some() || preview_image.is_some();
+                    let db_owner = cx.weak_entity();
+                    let media_source_version = preview_information
+                        .as_ref()
+                        .and_then(|info| info.size.map(|size| (size, info.modified_ms)));
+                    let copy_path_button = |id_suffix: usize, compact_btn: bool| -> Option<AnyElement> {
+                        let path = reader_route_file.as_ref()?.path.display().to_string();
+                        let tr = fm_settings::localization::tr;
+                        let label = tr("preview.unavailable.copy_path");
+                        let face = ui_style::button::Face::new(&t, ui_style::button::Tone::Neutral, true);
+                        let path_mouse = path.clone();
+                        let path_key = path;
+                        let btn = face
+                            .feedback(
+                                div()
+                                    .id(("inspector-copy-path", id_suffix))
+                                    .h(px(if compact_btn { 26. } else { 32. }))
+                                    .px(px(if compact_btn { 10. } else { (t.gap * 1.5).max(12.) }))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .font(ui_style::font(&t))
+                                    .rounded(px(ui_style::CornerRadii::new(&t).control))
+                                    .border_1()
+                                    .border_color(rgb(face.border))
+                                    .text_size(px(if compact_btn { (t.details_font_size - 0.5).max(11.5) } else { t.details_font_size }))
+                                    .text_color(rgb(face.ink))
+                                    .bg(rgb(face.fill)),
+                            )
+                            .child(ui_style::glyph(ui_catalog::Glyph::Copy, if compact_btn { 12. } else { 14. }, face.ink))
+                            .child(label)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |event: &ClickEvent, _, cx| {
+                                if !event.is_keyboard() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path_mouse.clone()));
+                                }
+                                cx.stop_propagation();
+                            })
+                            .on_key_down(move |e: &KeyDownEvent, _, cx| {
+                                if !e.is_held
+                                    && !e.keystroke.modifiers.modified()
+                                    && matches!(e.keystroke.key.as_str(), "enter" | "space")
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path_key.clone()));
+                                    cx.stop_propagation();
+                                }
+                            });
+                        Some(btn.into_any_element())
+                    };
                     let body=div()
                         .id("preview-body-scroll")
                         .relative()
@@ -583,8 +653,8 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                         .min_w_0()
                         .w_full()
                         .overflow_scroll()
-                        .when(markdown_reading||text_reading||sheet_reading||json_tree||archive_reading, |d| d.overflow_hidden())
-                        .when(!markdown_reading&&!text_reading&&!sheet_reading&&!json_tree&&!archive_reading, |d| d.track_scroll(&document_scroll))
+                        .when(fill_height, |d| d.overflow_hidden().flex().flex_col())
+                        .when(!fill_height, |d| d.track_scroll(&document_scroll))
                         .child(canvas(
                             move |b, w, cx| {
                                 let height = f32::from(b.size.height);
@@ -604,39 +674,122 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                 .flex_col()
                                 .w_full()
                                 .min_w_0()
-                                .when(markdown_reading||text_reading||sheet_reading||json_tree||archive_reading, |d| d.h_full().min_h_0())
-                                .gap(px(t.gap))
+                                .when(fill_height, |d| d.flex_1().h_full().min_h_0())
+                                .when(!fill_height, |d| d.gap(px(t.gap)))
                                 .when_some(media, |d, media| {
-                                    d.child(media_controls::MediaView::element_in_viewport(
-                                        &media, &frame, Some(preview_body_height), cx,
+                                    media.update(cx, |m, cx| m.observe_source_version(media_source_version, cx));
+                                    d.child(media_controls::MediaView::element_in_inspector(
+                                        &media, &frame, body_width, preview_body_height, cx,
                                     ))
                                 })
                                 .when_some(preview_image, |d, image| {
                                     d.child(
-                                        img(image)
+                                        div()
                                             .w_full()
-                                            .h(px(preview_body_height))
-                                            .flex_shrink_0()
-                                            .rounded(px(t.radius))
-                                            .object_fit(ObjectFit::Contain),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .p(px(t.gap))
+                                            .bg(rgb(t.canvas))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(image)
+                                                    .size_full()
+                                                    .rounded(px(t.radius))
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
                                     )
                                 })
                                 .when(!office_showing && show_preview_text, |d| d.child(semantic::element(
                                     preview_information_view.unwrap_or_else(|| {
-                                        if let Some(catalog)=archive_catalog {
+                                        if let Some(db) = tab.inspector_pdf.database.as_ref().filter(|_| database_reading) {
+                                            let select_owner = db_owner.clone();
+                                            let on_select: Rc<dyn Fn(usize, &mut App)> = Rc::new(move |i, cx| {
+                                                let _ = select_owner.update(cx, |s, cx| {
+                                                    super::inspector_pdf::read_database_table(s, preview_session, database_epoch, i, cx);
+                                                });
+                                            });
+                                            db.render_view(body_width, &t, frame, on_select, |i| {
+                                                semantic::Route::Button {
+                                                    key: "inspector-db-table",
+                                                    run: Rc::new(move |s, cx| {
+                                                        super::inspector_pdf::read_database_table(s, preview_session, database_epoch, i, cx);
+                                                    }),
+                                                }
+                                            })
+                                        } else if let Some(catalog)=archive_catalog {
                                             tab.inspector_pdf.archive_tree.render(
                                                 catalog, tab.inspector_pdf.catalog_revision(), body_width, &t, cx,
                                             )
                                         } else if let Some(hex)=&binary_hex {
-                                            div().size_full().min_h_0().min_w_0().flex().flex_col().gap(px(t.gap))
-                                                .child(semantic::element(div().w_full().min_w_0().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(binary_status.clone()),
-                                                    54024,63,fm_platform_windows::accessibility::Role::Label,binary_status.clone(),None,None,&frame))
+                                            let tr = fm_settings::localization::tr;
+                                            let banner = div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex_none()
+                                                .px(px((t.gap * 1.1).max(10.)))
+                                                .py(px(10.))
+                                                .border_b_1()
+                                                .border_color(preview_window::common_header::divider_color(&t))
+                                                .bg(ui_style::surface(&t, t.raised))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .whitespace_normal()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_size(px(t.details_font_size))
+                                                        .text_color(rgb(t.text))
+                                                        .child(tr("preview.unavailable.unsupported")),
+                                                )
+                                                .child(semantic::element(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .whitespace_normal()
+                                                        .text_size(px((t.details_font_size - 0.5).max(11.5)))
+                                                        .text_color(rgb(t.muted))
+                                                        .child(binary_status.clone()),
+                                                    54024,
+                                                    63,
+                                                    fm_platform_windows::accessibility::Role::Label,
+                                                    binary_status.clone(),
+                                                    None,
+                                                    None,
+                                                    &frame,
+                                                ))
+                                                .children(copy_path_button(1, true).map(|btn| {
+                                                    div().w_full().min_w_0().pt(px(2.)).flex().items_center().child(btn)
+                                                }));
+                                            div().size_full().min_h_0().min_w_0().flex().flex_col()
+                                                .child(banner)
                                                 .child(semantic::element(preview_window::text_reader::render(preview_window::binary_model::display_hex(hex),&[],&t,wrap,&reader,w,cx,preview_window::text_reader::Binding{session:preview_session,file:reader_route_file.clone().unwrap(),frame:frame.clone(),parent:63}),
                                                     134,63,fm_platform_windows::accessibility::Role::Label,hex.clone(),None,None,&frame))
                                         } else if let Some(body)=sheet_body {body}
                                         else if json_tree {
                                             s.selected_file.borrow().markdown_navigation.json.render(
                                                 &t, &frame, 63, preview_session, reader_route_file.as_ref().unwrap(), cx,
+                                            )
+                                        } else if unsupported_card {
+                                            let tr = fm_settings::localization::tr;
+                                            let title = tr(if crate::directory_read_status::read_failure_text(&tab.preview) {
+                                                "无法访问"
+                                            } else if binary_sample {
+                                                "preview.unavailable.unsupported"
+                                            } else {
+                                                "preview.unavailable.title"
+                                            });
+                                            let detail = (!failed_preview && !preview.is_empty()).then_some(preview.as_str());
+                                            preview_window::catalog_body::unavailable_body(
+                                                title,
+                                                detail,
+                                                copy_path_button(2, false).into_iter().collect(),
+                                                &t,
                                             )
                                         }
                                         else if let Some(document) = &document { preview_window::markdown_view::render_with_options(document,document_mode,&t,&markdown_images,&s.selected_file.borrow().markdown_navigation,wrap,is_code,markdown_width,w,cx,&frame,63,preview_session,reader_route_file.as_ref().unwrap()) }

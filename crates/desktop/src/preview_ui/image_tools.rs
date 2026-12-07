@@ -390,6 +390,7 @@ pub(crate) fn animation_transport(
     state: AnimationState,
     labels: AnimationLabels,
     gesture: &TimelineGesture,
+    narrow: bool,
     on_action: OnAction,
     decorate: &mut impl FnMut(Stateful<Div>, ControlState) -> AnyElement,
 ) -> Div {
@@ -410,14 +411,28 @@ pub(crate) fn animation_transport(
         let next = button(theme, ControlState { kind: Kind::NextFrame, action: Some(Action::StepFrame(true)),
             label: tr("preview.animation.next_frame").into(), enabled: state.enabled && state.frame + 1 < state.frames,
             selected: false, value: None }, Some(Glyph::NextFile), None, false, &on_action, decorate);
-        div().flex_none().flex().items_center().border_l_1().pl(px(theme.gap * 0.5))
-            .border_color(super::common_header::divider_color(theme)).child(previous)
+        div().flex_none().flex().items_center().gap(px(2.))
+            .when(!narrow, |d| d.border_l_1().pl(px(theme.gap * 0.5))
+                .border_color(super::common_header::divider_color(theme)))
+            .child(previous)
             .child(div().flex_none().text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
                 .child(format!("{} / {}", state.frame + 1, state.frames)))
             .child(next)
     });
-    super::body_style::paper(div(), theme, theme.raised)
-        .w_full().min_w_0().flex_none().flex().items_center()
-        .gap(px(theme.gap * 0.5)).px(px(theme.gap * 0.75)).py(px(4.))
-        .children([play, elapsed, track, duration, loop_control]).children(frames)
+    if narrow {
+        super::body_style::paper(div(), theme, theme.raised)
+            .w_full().min_w_0().flex_none().flex().flex_col()
+            .gap(px(theme.gap * 0.35)).px(px(theme.gap * 0.65)).py(px(6.))
+            .child(div().w_full().min_w_0().flex().items_center().gap(px(theme.gap * 0.45))
+                .children([elapsed, track, duration]))
+            .child(div().w_full().min_w_0().flex().items_center().justify_between().gap(px(theme.gap * 0.4))
+                .child(div().flex_none().flex().items_center().gap(px(theme.gap * 0.35))
+                    .children([play, loop_control]))
+                .children(frames))
+    } else {
+        super::body_style::paper(div(), theme, theme.raised)
+            .w_full().min_w_0().flex_none().flex().items_center()
+            .gap(px(theme.gap * 0.5)).px(px(theme.gap * 0.75)).py(px(4.))
+            .children([play, elapsed, track, duration, loop_control]).children(frames)
+    }
 }

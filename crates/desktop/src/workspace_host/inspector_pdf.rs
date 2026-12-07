@@ -14,6 +14,7 @@ pub(crate) struct State {
     pub(super) worksheet_focus: Option<FocusHandle>,
     pub(super) image: super::inspector_image::State,
     pub(super) animation:super::inspector_animation::State,
+    pub(super) database: Option<preview_window::database::Database>,
     pub(super) folder_size: crate::folder_size_preview::State,
     pub catalog: Option<fm_application::PreviewCatalog>,
     pub(super) archive_tree: preview_window::catalog_body::ArchiveTree,
@@ -52,7 +53,7 @@ impl Default for State {
         reader.set_mode(reader::Mode::Continuous);
         Self { office:None, office_summary:None, office_pages:Default::default(), office_navigation:Default::default(),
             worksheet:Default::default(), worksheet_focus:None,
-            image: Default::default(),animation:Default::default(), folder_size: Default::default(), catalog: None, archive_tree: Default::default(), pdf, size: None, painting: None, viewport: None,
+            image: Default::default(),animation:Default::default(), database: None, folder_size: Default::default(), catalog: None, archive_tree: Default::default(), pdf, size: None, painting: None, viewport: None,
             scroll: ScrollHandle::new(), pending: None, decoded: None, attempted: None, request_edge: 1400, loading: false,
             admitted: false, input_error: None, read_error: None,
             retention: None, owner: None, resize_task: None, resize_key: None,
@@ -91,6 +92,9 @@ pub(crate) fn suspend(tab: &mut Tab, cx: &mut App) {
     state.worksheet_focus = None;
     state.image.clear(cx);
     state.animation.clear();
+    if let Some(database) = state.database.take() {
+        database.cancel.cancel();
+    }
     state.catalog = None;
     state.archive_tree.clear();
     state.folder_size.clear();
@@ -172,6 +176,65 @@ pub(crate) fn request(s: &mut Browser, entry: Entry, cx: &mut Context<Browser>) 
     let reading_mode = state.reader.mode();
     if state.reader.bind(&entry.file,1,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx) {
         state.reader.set_mode(reading_mode);
+    }
+    if !entry.is_dir && !entry.is_link && preview_window::database::supports(&entry.file.path) {
+        let (ticket, _session_cancel) = tab.session.begin(Lane::Preview);
+        tab.panes.inspector_request.begin(entry.clone(), ticket);
+        let db_cancel = Cancel::default();
+        let state = &mut tab.inspector_pdf;
+        state.loading = false;
+        state.admitted = true;
+        state.database = Some(preview_window::database::Database::new(
+            entry.file.clone(),
+            db_cancel.clone(),
+        ));
+        let session = tab.session.id;
+        let epoch = state.epoch;
+        let file = entry.file.clone();
+        let read_cancel = db_cancel.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { preview_window::database::Database::load_tables(&file, &read_cancel) });
+        cx.spawn(async move |owner, cx| {
+            let result = task.await;
+            if db_cancel.is_cancelled() {
+                return;
+            }
+            let _ = owner.update(cx, |s, cx| {
+                if !live(s) || s.tabs[s.active].session.id != session {
+                    return;
+                }
+                let tab = &mut s.tabs[s.active];
+                let _ = tab.panes.inspector_request.complete(
+                    ticket,
+                    tab.primary.as_ref().map(|(_, f)| f),
+                    true,
+                );
+                let state = &mut tab.inspector_pdf;
+                if state.epoch != epoch {
+                    return;
+                }
+                let Some(database) = &mut state.database else {
+                    return;
+                };
+                match result {
+                    Ok(tables) => {
+                        database.focus = tables.names.iter().map(|_| cx.focus_handle()).collect();
+                        database.tables = tables;
+                        database.status = "preview.db.empty";
+                        if !database.tables.names.is_empty() {
+                            read_database_table(s, session, epoch, 0, cx);
+                            return;
+                        }
+                    }
+                    Err(_) => database.status = "preview.db.unavailable",
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        return;
     }
     let (ticket, cancel) = tab.session.begin(Lane::Preview);
     tab.panes.inspector_request.begin(entry.clone(), ticket);
@@ -978,6 +1041,63 @@ mod resolution_tests {
     }
 }
 
+pub(super) fn read_database_table(
+    s: &mut Browser,
+    session: u64,
+    epoch: u64,
+    index: usize,
+    cx: &mut Context<Browser>,
+) {
+    if !live(s) || s.tabs[s.active].session.id != session {
+        return;
+    }
+    let state = &mut s.tabs[s.active].inspector_pdf;
+    if state.epoch != epoch {
+        return;
+    }
+    let Some(database) = &mut state.database else {
+        return;
+    };
+    let Some(table) = database.tables.names.get(index).cloned() else {
+        return;
+    };
+    database.cancel.cancel();
+    let cancel = Cancel::default();
+    database.cancel = cancel.clone();
+    database.active = Some(index);
+    database.sample = None;
+    database.status = "preview.db.loading";
+    database.scroll.set_offset(point(px(0.), px(0.)));
+    let file = database.file.clone();
+    let read_cancel = cancel.clone();
+    let task = cx.background_executor().spawn(async move {
+        preview_window::database::Database::load_sample(&file, &table, &read_cancel)
+    });
+    cx.spawn(async move |owner, cx| {
+        let result = task.await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = owner.update(cx, |s, cx| {
+            if !live(s) || s.tabs[s.active].session.id != session {
+                return;
+            }
+            let state = &mut s.tabs[s.active].inspector_pdf;
+            if state.epoch != epoch {
+                return;
+            }
+            if let Some(database) = &mut state.database {
+                match result {
+                    Ok(data) => database.sample = Some(data),
+                    Err(_) => database.status = "preview.db.unavailable",
+                }
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+    cx.notify();
+}
 pub(super)fn retain_image_region(tab:&mut Tab,bytes:usize)->bool{
  let state=&mut tab.inspector_pdf;let total=state.base_bytes.saturating_add(state.image.base_bytes).saturating_add(bytes).saturating_add(state.text.retention_bytes());state.retention.as_mut().is_some_and(|r|r.retain(false,total))
 }

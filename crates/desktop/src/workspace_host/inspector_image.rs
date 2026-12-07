@@ -125,7 +125,7 @@ pub(super)fn body(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>
  }).size_full());
  let muted = preview_window::markdown_view::colors::readable(t.muted, t.raised, 4.5);
  let pill = preview_window::floating_capsule::horizontal_shell(&t)
-  .h(px(32.)).rounded(px(16.)).px(px(12.)).max_w(px(280.))
+  .h(px(32.)).rounded(px(16.)).px(px(12.)).max_w_full()
   .font_family("Consolas").text_size(px((t.details_font_size - 0.5).max(11.5))).text_color(rgb(muted))
   .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(metadata));
  let body = div().relative().w_full().flex_1().min_w_0().min_h_0().flex().flex_col()

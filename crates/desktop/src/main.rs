@@ -5820,6 +5820,17 @@ impl Browser {
                         }
                     }
                 }
+                semantic::Route::MediaVolume => {
+                    if let Some(media) = &self.tabs[self.active].media {
+                        if action == Action::Focus {
+                            w.focus(&media.read(cx).focus(9));
+                        } else if action == Action::SetValue {
+                            if let Some(ActionData::NumericValue(value)) = item.request.data {
+                                media.update(cx, |m, cx| m.set_volume(value, cx));
+                            }
+                        }
+                    }
+                }
                 semantic::Route::Scroll { session, handle } => {
                     if self.tabs[self.active].session.id == session {
                         if action == Action::Focus {
