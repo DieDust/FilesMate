@@ -362,12 +362,23 @@ impl Browser {
         let target = cx.background_executor().spawn(async move { fm_application::input_path::resolve_reveal(&file) });
         cx.spawn(async move |owner, cx| {
             let result = target.await;
+            let still_current = owner
+                .update(cx, |s, _| s.quick_folder.path_request == Some(token))
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            // Release the Quick Launcher entity lease BEFORE calling open_captured_location,
+            // because restore_or_reopen may dismiss IndependentSearchWindow (re-entering `owner`).
+            let result = result.and_then(|target| {
+                let opened = cx
+                    .update(|cx| app_lifecycle::open_captured_location(target, cx))
+                    .unwrap_or(false);
+                opened
+                    .then_some(())
+                    .ok_or_else(|| fm_settings::localization::tr("主窗口暂时不能打开路径").into())
+            });
             let _ = owner.update(cx, |s, cx| {
-                if s.quick_folder.path_request != Some(token) { return; }
-                let result = result.and_then(|target| {
-                    app_lifecycle::open_captured_location(target, cx).then_some(())
-                        .ok_or_else(|| fm_settings::localization::tr("主窗口暂时不能打开路径").into())
-                });
                 s.finish_quick_location(token, result, cx);
             });
         }).detach();

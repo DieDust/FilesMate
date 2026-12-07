@@ -473,10 +473,10 @@ impl Browser {
     fn choose_native_index_folder(&mut self, choice: FolderChoice, cx: &mut Context<Self>) {
         if self.index_management.picker.is_some() || self.session_closing.is_some() { return; }
         let session = self.tabs[self.active].session.id;
-        let response = cx.prompt_for_paths(PathPromptOptions {
+        let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
             prompt: Some(tr(match choice { FolderChoice::Storage => "选择保存索引的文件夹", FolderChoice::Scope => "选择搜索文件夹" }).into()),
-        });
+        }, cx);
         self.index_management.picker = Some(cx.spawn(async move |host, cx| {
             let selected = match response.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => paths.into_iter().next(),

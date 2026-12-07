@@ -551,6 +551,7 @@ pub struct InputElement(Entity<Input>);
 pub struct PaintState {
     line: ShapedLine,
     scroll: Pixels,
+    text_y_offset: Pixels,
     selection: Option<PaintQuad>,
     cursor: PaintQuad,
 }
@@ -701,32 +702,43 @@ impl Element for InputElement {
             px(input_edit::caret_scroll(f32::from(i.scroll), f32::from(x),
                 f32::from(bounds.size.width), f32::from(line.width)))
         };
+        let quick = i.role == InputRole::QuickQuery;
+        let sel_inset = if quick { px(2.) } else { px(0.) };
         let s = &i.buffer.selection;
         let selection = (!s.is_empty()).then(|| {
-            fill(
+            let mut q = fill(
                 Bounds::from_corners(
                     point(
                         bounds.left() + line.x_for_index(s.start) - scroll,
-                        bounds.top(),
+                        bounds.top() + sel_inset,
                     ),
                     point(
                         bounds.left() + line.x_for_index(s.end) - scroll,
-                        bounds.bottom(),
+                        bounds.bottom() - sel_inset,
                     ),
                 ),
                 rgb(t.selected),
-            )
+            );
+            if quick {
+                q.corner_radii = Corners::all(px(4.));
+            }
+            q
         });
-        let cursor = fill(
+        let caret_inset = if quick { px(3.) } else { px(0.) };
+        let mut cursor = fill(
             Bounds::new(
-                point(bounds.left() + x - scroll, bounds.top()),
-                size(px(1.), bounds.size.height),
+                point(bounds.left() + x - scroll, bounds.top() + caret_inset),
+                size(px(if quick { 1.5 } else { 1. }), (bounds.size.height - caret_inset * 2.).max(px(1.))),
             ),
             rgb(t.accent),
         );
+        if quick {
+            cursor.corner_radii = Corners::all(px(0.75));
+        }
         PaintState {
             line,
             scroll,
+            text_y_offset: if quick { px(1.) } else { px(0.) },
             selection,
             cursor,
         }
@@ -780,7 +792,7 @@ impl Element for InputElement {
                 w.paint_quad(s);
             }
             state.line.paint(
-                point(bounds.left() - state.scroll, bounds.top()),
+                point(bounds.left() - state.scroll, bounds.top() + state.text_y_offset),
                 bounds.size.height, w, cx,
             ).ok();
             if w.is_window_active() && focus.is_focused(w) && self.0.read(cx).caret.visible && self.0.read(cx).buffer.selection.is_empty() {

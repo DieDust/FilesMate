@@ -13,13 +13,20 @@ use fm_contracts::*;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    os::windows::ffi::OsStrExt,
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileAttributesW, GetFileInformationByHandle,
+            GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, VOLUME_NAME_DOS,
+        },
         System::Com::{
             COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
             IBindCtx,
@@ -28,6 +35,70 @@ use windows::{
     },
     core::PCWSTR,
 };
+
+fn handle_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    Ok(info)
+}
+
+fn info_file_id(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
+    FileId {
+        volume: info.dwVolumeSerialNumber as u64,
+        object: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    }
+}
+
+fn path_attributes_fast(path: &Path) -> std::io::Result<u32> {
+    let mut stack = [0u16; 512];
+    let mut heap = Vec::new();
+    let ptr = {
+        let mut len = 0usize;
+        let mut overflow = false;
+        for unit in path.as_os_str().encode_wide() {
+            if len + 1 < stack.len() {
+                stack[len] = unit;
+                len += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            stack[len] = 0;
+            stack.as_ptr()
+        } else {
+            heap.extend(path.as_os_str().encode_wide());
+            heap.push(0);
+            heap.as_ptr()
+        }
+    };
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(ptr)) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(attrs)
+    }
+}
+
+fn final_path_fast(file: &File) -> std::io::Result<PathBuf> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut stack = [0u16; 512];
+    let n = unsafe { GetFinalPathNameByHandleW(handle, &mut stack, VOLUME_NAME_DOS) } as usize;
+    if n == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n < stack.len() {
+        return Ok(PathBuf::from(std::ffi::OsString::from_wide(&stack[..n])));
+    }
+    let mut heap = vec![0u16; n + 1];
+    let n2 = unsafe { GetFinalPathNameByHandleW(handle, &mut heap, VOLUME_NAME_DOS) } as usize;
+    if n2 == 0 || n2 >= heap.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&heap[..n2])))
+}
 struct Apartment;
 impl Apartment {
     fn new() -> windows::core::Result<Self> {
@@ -101,12 +172,41 @@ fn prepare_scoped(
             return Err("系统目标必须是捕获的绝对路径".into());
         }
         if source.path.ancestors().count()>64 {return Err("系统目标祖先超过64层预算".into());}
-        // Check the original spelling too: canonicalization alone hides junctions.
-        if matches!(scope,ExecutionScope::UserCaptured) {
+        if matches!(scope, ExecutionScope::UserCaptured) {
+            // Fast single-pass verification for user-captured targets:
+            // 1) Check every ancestor via lightweight GetFileAttributesW (rejects junctions/symlinks without opening handles).
+            // 2) Open one no-follow metadata handle on the target and fetch FileId, attributes, is_dir, and canonical path from it.
             for part in source.path.ancestors() {
-                let meta=std::fs::symlink_metadata(part).map_err(|e|format!("系统目标已失效或无法访问：{e}"))?;
-                if meta.file_attributes() & 0x400 != 0 {return Err("系统命令拒绝链接或重解析目标".into());}
+                let attrs = path_attributes_fast(part)
+                    .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
+                if attrs & 0x400 != 0 {
+                    return Err("系统命令拒绝链接或重解析目标".into());
+                }
             }
+            let lease = open_policy::metadata_handle(&source.path)
+                .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
+            let info = handle_info(&lease)
+                .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
+            if info.dwFileAttributes & 0x400 != 0 {
+                return Err("系统命令拒绝链接或重解析目标".into());
+            }
+            if info_file_id(&info) != source.id {
+                return Err("系统目标身份已变化，请重新选择".into());
+            }
+            let path = final_path_fast(&lease)
+                .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
+            if path.ancestors().count() > 64 {
+                return Err("系统目标祖先超过64层预算".into());
+            }
+            out.directories.push(info.dwFileAttributes & 0x10 != 0);
+            let units = shell_path(&path)?;
+            out.canonical_paths.push(PathBuf::from(
+                std::ffi::OsString::from_wide(&units[..units.len() - 1]),
+            ));
+            out.paths.push(units);
+            // Drop lease immediately so Windows can edit or rename the file or any ancestor.
+            drop(lease);
+            continue;
         }
         let path = std::fs::canonicalize(&source.path).map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
         let root = match scope {
@@ -132,13 +232,7 @@ fn prepare_scoped(
             // sufficiently to freeze rename. A real read access plus share RW
             // keeps external readers/writers possible, and denies source/ancestor delete.
             let mut options=OpenOptions::new();
-            if matches!(scope,ExecutionScope::Isolated(_)) {
-                options.read(true).share_mode(3);
-            } else {
-                // Metadata-only validation must not impose file-read ACLs or keep
-                // user files/ancestors locked against Properties edits/rename.
-                options.access_mode(0).share_mode(7);
-            }
+            options.read(true).share_mode(3);
             let lease = options.custom_flags(0x02000000 | 0x00200000)
                 .open(&part)
                 .map_err(|e| e.to_string())?;
@@ -154,22 +248,16 @@ fn prepare_scoped(
             out._leases.insert(part, lease);
         }
         let lease = out._leases.get(&path).ok_or("系统目标未锁定")?;
-        if super::identity(lease).map_err(|e| e.to_string())? != source.id {
+        let info = handle_info(lease).map_err(|e| e.to_string())?;
+        if info_file_id(&info) != source.id {
             return Err("系统目标身份已变化，请重新选择".into());
         }
-        out.directories
-            .push(lease.metadata().map_err(|e| e.to_string())?.is_dir());
+        out.directories.push(info.dwFileAttributes & 0x10 != 0);
         let units = shell_path(&path)?;
         out.canonical_paths.push(PathBuf::from(
-            <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
-                &units[..units.len() - 1],
-            ),
+            std::ffi::OsString::from_wide(&units[..units.len() - 1]),
         ));
         out.paths.push(units);
-        // User mode validates metadata/identity without retaining handles that
-        // can prevent Windows from editing or renaming an ancestor directory.
-        // The exact helper repeats validation immediately before Shell handoff.
-        if matches!(scope,ExecutionScope::UserCaptured) {out._leases.clear();}
     }
     Ok(out)
 }
@@ -234,20 +322,22 @@ pub fn execute_scoped(
         }
         let source = &request.files[0];
         let directory = (|| -> Result<bool, String> {
-            // Classifying a target must not require content-read permission or
-            // deny sharing before Windows gets a chance to open its association.
-            // Full captured identity/scope checks still run in prepare_scoped.
+            // Single handle + single GetFileInformationByHandle classifies directory/reparse/identity.
             let lease = open_policy::metadata_handle(&source.path)
                 .map_err(|e| e.to_string())?;
-            let meta = lease.metadata().map_err(|e| e.to_string())?;
-            if !meta.is_dir() {
+            let info = handle_info(&lease).map_err(|e| e.to_string())?;
+            if info_file_id(&info) != source.id {
+                return Err(if info.dwFileAttributes & 0x10 != 0 {
+                    "目录身份已变化，请重新选择".into()
+                } else {
+                    "系统目标身份已变化，请重新选择".into()
+                });
+            }
+            if info.dwFileAttributes & 0x10 == 0 {
                 return Ok(false);
             }
-            if meta.file_attributes() & 0x400 != 0 {
+            if info.dwFileAttributes & 0x400 != 0 {
                 return Err("目录链接目标须单独核验，当前不自动跟随".into());
-            }
-            if super::identity(&lease).map_err(|e| e.to_string())? != source.id {
-                return Err("目录身份已变化，请重新选择".into());
             }
             Ok(true)
         })();

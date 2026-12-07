@@ -345,8 +345,9 @@ impl Browser{
   let name_theme=t.clone();
   let divider=ui_style::blend(t.border,t.panel,0.56);
   let footer_bg=ui_style::blend(t.sidebar,t.panel,0.42);
+  let card_r=ui_style::Metrics::new(&t).card_radius.max(10.);
   let card=div().id("properties-card").w(px(width)).max_h(px(height)).min_h_0().overflow_hidden()
-   .rounded(px(ui_style::Metrics::new(&t).card_radius.max(10.))).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
+   .rounded(px(card_r)).bg(ui_style::role_surface(&t,ui_style::SurfaceRole::Floating))
    .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text)).border_1().border_color(rgb(ui_style::blend(t.border,t.panel,0.72)))
    .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).flex().flex_col()
    .on_key_down(cx.listener(move|_,event:&KeyDownEvent,window,cx|{
@@ -367,9 +368,15 @@ impl Browser{
       .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:full_name.clone(),theme:name_theme.clone()}).into())))
     .child(self.properties_action(71800,"关闭",true,move|s,cx|{if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.close_properties(cx);}},cx)))
    .child(div().w_full().min_w_0().min_h_0().flex_1().px(px(pad)).py(px(8.)).child(body))
-   .child(div().flex_shrink_0().w_full().flex().flex_wrap().items_center().justify_end().gap(px(8.)).px(px(pad)).py(px(10.)).bg(ui_style::surface(&t,footer_bg)).border_t_1().border_color(rgb(divider))
+   .child(div().flex_shrink_0().w_full().flex().flex_wrap().items_center().justify_end().gap(px(8.)).px(px(pad)).py(px(10.)).rounded_b(px((card_r-1.).max(0.))).bg(ui_style::surface(&t,footer_bg)).border_t_1().border_color(rgb(divider))
     .when(size_busy,|d|d.child(self.properties_action(71801,"取消大小统计",true,move|s,cx|{
      if let Some(state)=s.properties.as_mut().filter(|v|v.generation==generation){state.size=None;state.shared=None;state.size_label="已停止本次属性统计，大小未知".into();cx.notify();}
+    },cx)))
+    .when(single && !is_folder,|d|d.child(self.properties_action(71804,"计算校验值",ready,move|s,cx|{
+     if let Some(path)=s.properties.as_ref().filter(|v|v.generation==generation).and_then(|v|v.files.first()).map(|f|f.path.clone()) {
+      let theme=s.theme.clone();
+      cx.defer(move|cx|crate::file_hash::open_dialog(path,theme,cx));
+     }
     },cx)))
     .child(self.properties_action(71802,"复制路径",ready,move|s,cx|{
      if s.properties.as_ref().is_some_and(|v|v.generation==generation){s.properties_system_action(SystemCommand::CopyPath,cx);}

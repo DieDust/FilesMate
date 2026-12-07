@@ -366,9 +366,9 @@ impl Browser {
         if !self.preferences.read(cx).sidebar_writable() || page.read(cx).bookmark_picker { return; }
         page.update(cx, |state, _| state.bookmark_picker = true);
         let owner = self.tabs[self.active].session.id;
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
+        let prompt = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false, prompt: Some(tr("选择书签文件夹").into()),
-        });
+        }, cx);
         let worker = cx.background_executor().clone();
         cx.spawn(async move |host, cx| {
             let selection = match prompt.await {

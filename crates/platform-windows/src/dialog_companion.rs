@@ -1,0 +1,881 @@
+//! Safe, zero-DLL-injection Windows Common File Dialog companion helper.
+//! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) to detect external Open/Save/Folder dialogs
+//! and standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
+use std::{
+    ffi::c_void,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use windows::core::BOOL;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    UI::WindowsAndMessaging::{
+        DispatchMessageW, EnumChildWindows, GWL_EXSTYLE, GetClassNameW, GetDlgItem,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow,
+        IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_COMMAND, WM_GETTEXT,
+        WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SMTO_ABORTIFHUNG,
+    },
+};
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const OBJID_WINDOW: i32 = 0;
+const IDOK: i32 = 1;
+const IDC_COMBO_FILENAME: i32 = 1148;
+const IDC_EDIT_FILENAME: i32 = 1152;
+const BN_CLICKED: u32 = 0;
+
+type WinEventProc = unsafe extern "system" fn(
+    hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    event_thread: u32,
+    event_time: u32,
+);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod: *mut c_void,
+        proc: WinEventProc,
+        pid: u32,
+        tid: u32,
+        flags: u32,
+    ) -> *mut c_void;
+    fn UnhookWinEvent(hook: *mut c_void) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        vol_name: *mut u16,
+        vol_name_size: u32,
+        serial: *mut u32,
+        max_comp: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_name_size: u32,
+    ) -> i32;
+    fn GetDiskFreeSpaceExW(
+        dir: *const u16,
+        free_avail: *mut u64,
+        total_bytes: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDialogKind {
+    Open,
+    Save,
+    SelectFolder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub dpi: u32,
+}
+
+impl DialogRect {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+    pub fn scale(self) -> f32 {
+        (self.dpi.max(96) as f32) / 96.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDialog {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub kind: ExternalDialogKind,
+    pub rect: DialogRect,
+    pub current_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompanionEvent {
+    Attached(ExternalDialog),
+    Updated(ExternalDialog),
+    Detached(isize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub root: PathBuf,
+    pub letter: char,
+    pub label: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub removable: bool,
+}
+
+/// Enumerate ready local/removable Windows drives with volume label and free space.
+pub fn list_drives() -> Vec<DriveInfo> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root_str = format!("{letter}:\\");
+        let wide: Vec<u16> = root_str.encode_utf16().chain(Some(0)).collect();
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        // 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED, 4 = DRIVE_REMOTE
+        if !matches!(kind, 2 | 3 | 4) {
+            continue;
+        }
+        let mut free_avail = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_free = 0u64;
+        let has_space = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        } != 0;
+        if !has_space && kind == 2 {
+            // Skip empty removable card readers with no media inserted.
+            continue;
+        }
+        let mut vol_buf = [0u16; 128];
+        let mut label = String::new();
+        if unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+            label = String::from_utf16_lossy(&vol_buf[..end]).trim().to_owned();
+        }
+        if label.is_empty() {
+            label = match kind {
+                2 => format!("可移动磁盘 ({letter}:)"),
+                4 => format!("网络驱动器 ({letter}:)"),
+                _ => format!("本地磁盘 ({letter}:)"),
+            };
+        } else {
+            label = format!("{label} ({letter}:)");
+        }
+        drives.push(DriveInfo {
+            root: PathBuf::from(root_str),
+            letter,
+            label,
+            total_bytes,
+            free_bytes: free_avail,
+            removable: kind == 2,
+        });
+    }
+    drives
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    if n == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n.min(buf.len())])
+    }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    if n == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n.min(buf.len())])
+    }
+}
+
+fn control_text_timeout(hwnd: HWND) -> Option<String> {
+    let mut len: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut len),
+        )
+    };
+    if ok.0 == 0 || len > 4096 {
+        return None;
+    }
+    if len == 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u16; len + 1];
+    let mut copied: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut copied),
+        )
+    };
+    if ok.0 == 0 {
+        return None;
+    }
+    let end = copied.min(buf.len());
+    let nul = buf[..end].iter().position(|&c| c == 0).unwrap_or(end);
+    Some(String::from_utf16_lossy(&buf[..nul]))
+}
+
+pub fn parse_address_bar_path(text: &str) -> Option<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("地址:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("地址：") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("Address:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("位址:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("アドレス:") {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    if candidate.len() >= 3 {
+        let bytes = candidate.as_bytes();
+        if (bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+            || candidate.starts_with("\\\\")
+        {
+            let p = PathBuf::from(candidate);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn infer_dialog_kind(title: &str, has_browse_tree: bool) -> ExternalDialogKind {
+    if has_browse_tree {
+        return ExternalDialogKind::SelectFolder;
+    }
+    let lower = title.to_ascii_lowercase();
+    if title.contains("保存")
+        || title.contains("另存")
+        || title.contains("导出")
+        || title.contains("儲存")
+        || lower.contains("save")
+        || lower.contains("export")
+    {
+        ExternalDialogKind::Save
+    } else if title.contains("选择文件夹")
+        || title.contains("选择目录")
+        || title.contains("浏览文件夹")
+        || title.contains("選擇資料夾")
+        || lower.contains("select folder")
+        || lower.contains("choose folder")
+        || lower.contains("browse for folder")
+    {
+        ExternalDialogKind::SelectFolder
+    } else {
+        ExternalDialogKind::Open
+    }
+}
+
+#[derive(Default)]
+struct ChildProbe {
+    has_dui: bool,
+    has_shell_view: bool,
+    has_browse_tree: bool,
+    has_filename_input: bool,
+    has_ok_button: bool,
+    address_path: Option<PathBuf>,
+}
+
+unsafe extern "system" fn probe_children(child: HWND, lparam: LPARAM) -> BOOL {
+    let probe = unsafe { &mut *(lparam.0 as *mut ChildProbe) };
+    let class = window_class(child);
+    match class.as_str() {
+        "DUIViewWndClassName" | "DirectUIHWND" => probe.has_dui = true,
+        "SHELLDLL_DefView" => probe.has_shell_view = true,
+        "SHBrowseForFolder ShellNameSpace Control" => probe.has_browse_tree = true,
+        "ComboBoxEx32" | "Edit" => {
+            if unsafe { IsWindowVisible(child) }.as_bool() {
+                probe.has_filename_input = true;
+            }
+        }
+        "ToolbarWindow32" => {
+            if probe.address_path.is_none() {
+                let text = window_text(child);
+                if let Some(path) = parse_address_bar_path(&text) {
+                    probe.address_path = Some(path);
+                }
+            }
+        }
+        _ => {}
+    }
+    BOOL(1)
+}
+
+/// Inspect a top-level HWND and return ExternalDialog info if it is a third-party Windows file/folder dialog.
+pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
+    if raw_hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+    {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    if window_class(hwnd) != "#32770" {
+        return None;
+    }
+    let mut probe = ChildProbe::default();
+    if let Ok(ok_btn) = unsafe { GetDlgItem(Some(hwnd), IDOK) } {
+        if !ok_btn.0.is_null() {
+            probe.has_ok_button = true;
+        }
+    }
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(hwnd),
+            Some(probe_children),
+            LPARAM((&mut probe as *mut ChildProbe) as isize),
+        )
+    };
+    let is_file_dialog = (probe.has_dui || probe.has_shell_view)
+        && probe.has_filename_input
+        && probe.has_ok_button;
+    let is_browse_dialog = probe.has_browse_tree && probe.has_ok_button;
+    if !is_file_dialog && !is_browse_dialog {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    if rect.right - rect.left < 240 || rect.bottom - rect.top < 160 {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let title = window_text(hwnd);
+    let kind = infer_dialog_kind(&title, probe.has_browse_tree);
+    Some(ExternalDialog {
+        hwnd: raw_hwnd,
+        pid,
+        title,
+        kind,
+        rect: DialogRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            dpi,
+        },
+        current_dir: probe.address_path,
+    })
+}
+
+struct EditFinder {
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_edit_child(child: HWND, lparam: LPARAM) -> BOOL {
+    let finder = unsafe { &mut *(lparam.0 as *mut EditFinder) };
+    if window_class(child) == "Edit" && unsafe { IsWindowVisible(child) }.as_bool() {
+        finder.found = Some(child);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn find_filename_edit(dialog: HWND) -> Option<HWND> {
+    if let Ok(combo) = unsafe { GetDlgItem(Some(dialog), IDC_COMBO_FILENAME) } {
+        if !combo.0.is_null() {
+            let mut finder = EditFinder { found: None };
+            let _ = unsafe {
+                EnumChildWindows(
+                    Some(combo),
+                    Some(find_edit_child),
+                    LPARAM((&mut finder as *mut EditFinder) as isize),
+                )
+            };
+            if let Some(edit) = finder.found {
+                return Some(edit);
+            }
+        }
+    }
+    if let Ok(edit) = unsafe { GetDlgItem(Some(dialog), IDC_EDIT_FILENAME) } {
+        if !edit.0.is_null() && window_class(edit) == "Edit" {
+            return Some(edit);
+        }
+    }
+    let mut finder = EditFinder { found: None };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(dialog),
+            Some(find_edit_child),
+            LPARAM((&mut finder as *mut EditFinder) as isize),
+        )
+    };
+    finder.found
+}
+
+fn send_text_to_edit(edit: HWND, text: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = text.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            edit,
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        Err("目标对话框未响应路径写入".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn send_str_to_edit(edit: HWND, text: &str) -> Result<(), String> {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            edit,
+            WM_SETTEXT,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        Err("目标对话框未响应文本写入".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn trigger_dialog_ok(dialog: HWND) -> Result<(), String> {
+    let ok_btn = unsafe { GetDlgItem(Some(dialog), IDOK) }.ok();
+    let wparam = WPARAM(((BN_CLICKED << 16) | (IDOK as u32)) as usize);
+    let lparam = LPARAM(ok_btn.map_or(0, |h| h.0 as isize));
+    unsafe { PostMessageW(Some(dialog), WM_COMMAND, wparam, lparam) }
+        .map_err(|e| format!("无法提交对话框操作：{e}"))
+}
+
+/// Navigate an open third-party Windows Common File Dialog to `folder` without closing it.
+/// In Save dialogs, preserves the user's current filename text after jumping folders.
+pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) -> Result<(), String> {
+    if raw_hwnd == 0 {
+        return Err("无效的目标对话框".into());
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return Err("目标系统对话框已关闭".into());
+    }
+    let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
+    let previous = if preserve_filename {
+        control_text_timeout(edit).filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    send_text_to_edit(edit, folder)?;
+    trigger_dialog_ok(dialog)?;
+    if let Some(saved_name) = previous {
+        let dialog_raw = raw_hwnd;
+        let _ = thread::Builder::new().name("fm-dialog-restore-name".into()).spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let dlg = HWND(dialog_raw as *mut _);
+            if unsafe { IsWindow(Some(dlg)) }.as_bool() {
+                if let Some(edit) = find_filename_edit(dlg) {
+                    let _ = send_str_to_edit(edit, &saved_name);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Hand off a file or folder path picked in FilesMate directly into the third-party dialog and commit it.
+pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String> {
+    if raw_hwnd == 0 {
+        return Err("无效的目标对话框".into());
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return Err("目标系统对话框已关闭".into());
+    }
+    let _ = unsafe { SetForegroundWindow(dialog) };
+    let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
+    send_text_to_edit(edit, path)?;
+    trigger_dialog_ok(dialog)?;
+    Ok(())
+}
+
+/// Compute screen dock geometry (physical px) for a companion bar attached to a dialog rect.
+pub fn compute_dock_rect(dialog: DialogRect, bar_height_logical: f32, screen_bottom: i32, screen_left: i32, screen_right: i32) -> (i32, i32, i32, i32) {
+    let scale = dialog.scale();
+    let bar_h = (bar_height_logical * scale).round() as i32;
+    let gap = (6.0 * scale).round() as i32;
+    let min_w = (460.0 * scale).round() as i32;
+    let max_w = (880.0 * scale).round() as i32;
+    let width = dialog.width().clamp(min_w, max_w).min((screen_right - screen_left).max(min_w));
+    let left = (dialog.left + (dialog.width() - width) / 2)
+        .clamp(screen_left, (screen_right - width).max(screen_left));
+    let below_top = dialog.bottom + gap;
+    let top = if below_top + bar_h <= screen_bottom {
+        below_top
+    } else {
+        (dialog.top - bar_h - gap).max(0)
+    };
+    (left, top, width, bar_h)
+}
+
+/// Apply WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST and position the companion bar without stealing focus.
+pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_height_logical: f32) {
+    if companion_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(companion_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let v_right = v_left + unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1280);
+    let v_bottom = v_top + unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(720);
+    let (left, top, width, height) = compute_dock_rect(target, bar_height_logical, v_bottom, v_left, v_right);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = ex
+            | (WS_EX_NOACTIVATE.0 as isize)
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_TOPMOST.0 as isize);
+        if desired != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            left,
+            top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+pub fn make_no_activate_topmost(companion_hwnd: isize) {
+    if companion_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(companion_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = ex
+            | (WS_EX_NOACTIVATE.0 as isize)
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_TOPMOST.0 as isize);
+        if desired != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+struct HookState {
+    tx: SyncSender<CompanionEvent>,
+    tracked_hwnd: AtomicIsize,
+    own_companion_hwnd: AtomicIsize,
+}
+
+static HOOK_STATE: OnceLock<Mutex<Option<HookState>>> = OnceLock::new();
+static WATCHER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn hook_state_slot() -> &'static Mutex<Option<HookState>> {
+    HOOK_STATE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_own_companion_hwnd(hwnd: isize) {
+    if let Ok(guard) = hook_state_slot().lock() {
+        if let Some(state) = guard.as_ref() {
+            state.own_companion_hwnd.store(hwnd, Ordering::Release);
+        }
+    }
+}
+
+fn handle_win_event(event: u32, hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let Ok(guard) = hook_state_slot().lock() else { return };
+    let Some(state) = guard.as_ref() else { return };
+    let tracked = state.tracked_hwnd.load(Ordering::Acquire);
+    let companion = state.own_companion_hwnd.load(Ordering::Acquire);
+    match event {
+        EVENT_SYSTEM_FOREGROUND => {
+            if raw == companion && companion != 0 {
+                return;
+            }
+            if let Some(dialog) = classify_dialog(raw) {
+                state.tracked_hwnd.store(dialog.hwnd, Ordering::Release);
+                let _ = state.tx.try_send(CompanionEvent::Attached(dialog));
+            } else if tracked != 0 {
+                // Keep attached only if our own FilesMate picker wasn't opened, or detach cleanly.
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                if pid != std::process::id() {
+                    state.tracked_hwnd.store(0, Ordering::Release);
+                    let _ = state.tx.try_send(CompanionEvent::Detached(tracked));
+                }
+            }
+        }
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if raw != 0 && raw == tracked {
+                if let Some(dialog) = classify_dialog(raw) {
+                    let _ = state.tx.try_send(CompanionEvent::Updated(dialog));
+                }
+            }
+        }
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
+            if raw != 0 && raw == tracked {
+                state.tracked_hwnd.store(0, Ordering::Release);
+                let _ = state.tx.try_send(CompanionEvent::Detached(tracked));
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn win_event_callback(
+    _hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if id_object != OBJID_WINDOW && event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    handle_win_event(event, hwnd);
+}
+
+pub struct Watcher {
+    thread_id: u32,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    pub fn start() -> Result<(Self, Receiver<CompanionEvent>), String> {
+        if WATCHER_RUNNING.swap(true, Ordering::AcqRel) {
+            return Err("dialog companion watcher already running".into());
+        }
+        let (tx, rx) = mpsc::sync_channel(32);
+        {
+            let mut slot = hook_state_slot().lock().map_err(|e| e.to_string())?;
+            *slot = Some(HookState {
+                tx,
+                tracked_hwnd: AtomicIsize::new(0),
+                own_companion_hwnd: AtomicIsize::new(0),
+            });
+        }
+        let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
+        let handle = thread::Builder::new()
+            .name("fm-dialog-companion".into())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                WATCHER_THREAD_ID.store(tid, Ordering::Release);
+                let _ = tid_tx.send(tid);
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                let hook_fg = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        std::ptr::null_mut(),
+                        win_event_callback,
+                        0,
+                        0,
+                        flags,
+                    )
+                };
+                let hook_obj = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_DESTROY,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        std::ptr::null_mut(),
+                        win_event_callback,
+                        0,
+                        0,
+                        flags,
+                    )
+                };
+                // Check current foreground window once on startup.
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.0.is_null() {
+                    handle_win_event(EVENT_SYSTEM_FOREGROUND, fg);
+                }
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                if !hook_fg.is_null() {
+                    unsafe { let _ = UnhookWinEvent(hook_fg); }
+                }
+                if !hook_obj.is_null() {
+                    unsafe { let _ = UnhookWinEvent(hook_obj); }
+                }
+                WATCHER_THREAD_ID.store(0, Ordering::Release);
+                if let Ok(mut slot) = hook_state_slot().lock() {
+                    *slot = None;
+                }
+                WATCHER_RUNNING.store(false, Ordering::Release);
+            })
+            .map_err(|e| {
+                WATCHER_RUNNING.store(false, Ordering::Release);
+                e.to_string()
+            })?;
+        let thread_id = tid_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
+        Ok((Self { thread_id, handle: Some(handle) }, rx))
+    }
+
+    pub fn stop(&mut self) {
+        if self.thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            self.thread_id = 0;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_open_save_and_folder_dialog_kinds_accurately() {
+        assert_eq!(infer_dialog_kind("打开", false), ExternalDialogKind::Open);
+        assert_eq!(infer_dialog_kind("Open File", false), ExternalDialogKind::Open);
+        assert_eq!(infer_dialog_kind("另存为", false), ExternalDialogKind::Save);
+        assert_eq!(infer_dialog_kind("Save As", false), ExternalDialogKind::Save);
+        assert_eq!(infer_dialog_kind("导出文件", false), ExternalDialogKind::Save);
+        assert_eq!(infer_dialog_kind("选择文件夹", false), ExternalDialogKind::SelectFolder);
+        assert_eq!(infer_dialog_kind("Select Folder", false), ExternalDialogKind::SelectFolder);
+        assert_eq!(infer_dialog_kind("任何标题", true), ExternalDialogKind::SelectFolder);
+    }
+
+    #[test]
+    fn parses_address_bar_paths_in_chinese_and_english() {
+        let sys = std::env::temp_dir();
+        let zh = format!("地址: {}", sys.display());
+        let en = format!("Address: {}", sys.display());
+        assert_eq!(parse_address_bar_path(&zh), Some(sys.clone()));
+        assert_eq!(parse_address_bar_path(&en), Some(sys));
+        assert_eq!(parse_address_bar_path("地址: 此电脑"), None);
+        assert_eq!(parse_address_bar_path(""), None);
+    }
+
+    #[test]
+    fn dock_rect_places_below_and_flips_above_near_screen_bottom() {
+        let mid = DialogRect { left: 200, top: 200, right: 900, bottom: 700, dpi: 96 };
+        let (l, t, w, h) = compute_dock_rect(mid, 44.0, 1080, 0, 1920);
+        assert_eq!((l, t, w, h), (200, 706, 700, 44));
+
+        let bottom = DialogRect { left: 200, top: 580, right: 900, bottom: 1050, dpi: 96 };
+        let (_l, t2, _w, h2) = compute_dock_rect(bottom, 44.0, 1080, 0, 1920);
+        assert_eq!((t2, h2), (530, 44));
+    }
+
+    #[test]
+    fn enumerates_at_least_one_ready_drive() {
+        let drives = list_drives();
+        assert!(!drives.is_empty(), "expected at least one local Windows drive");
+    }
+}

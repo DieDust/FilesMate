@@ -2832,13 +2832,15 @@ impl SearchPanel {
         } else {
             input.into_any_element()
         };
+        let quick_field = key == "field-query" && self.surface == Surface::Quick;
         let mut field = div()
             .w_full()
             .min_w_0()
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(t.gap / 2.));
+            .when(quick_field, |d| d.justify_center())
+            .when(!quick_field, |d| d.gap(px(t.gap / 2.)));
         let date_endpoint = match key {
             "field-date-start" => Some(0),
             "field-date-end" => Some(1),
@@ -2932,7 +2934,7 @@ impl SearchPanel {
             let idle = input.buffer.text.trim().is_empty() && self.popup.is_none();
             let well_radius = ui_style::inset_radius(outer_r, style.inset()).max(8.);
             let well_border = if query_focused {
-                rgba((t.accent << 8) | if idle { 0x35 } else { 0x5c }).into()
+                rgba((t.accent << 8) | if idle { 0x42 } else { 0x6a }).into()
             } else {
                 quick_hairline(&t)
             };
@@ -3960,10 +3962,10 @@ impl SearchPanel {
             .flex()
             .flex_col()
             .px(px(style.row_padding()))
-            .rounded(px(roles.row_radius.max(8.)))
+            .rounded(px(roles.row_radius.max(9.)))
             .border_1()
             .border_color(if primary_visual {
-                rgba((t.accent << 8) | 0x3a).into()
+                rgba((t.accent << 8) | 0x44).into()
             } else {
                 transparent_black()
             })
@@ -4477,11 +4479,11 @@ fn quick_section(
         FilesAndFolders => "文件与文件夹",
         Contents => "正文匹配",
     });
-    let heading = div().flex_none().h(px(quick_section_height(style))).px(px(style.row_padding()))
+    let heading = div().flex_none().h(px(quick_section_height(style))).px(px(style.row_padding())).pt(px(2.))
         .flex().items_center().gap(px(style.gap))
-        .text_size(px(style.details)).text_color(rgb(quick_detail_ink(theme, false)))
+        .text_size(px((style.details - 0.5).max(11.5))).text_color(rgb(quick_detail_ink(theme, false)))
         .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(label))
-        .child(div().flex_1().h(px(1.)).bg(quick_hairline(theme)));
+        .child(div().flex_1().h(px(1.)).bg(rgba((theme.border << 8) | 0x55)));
     crate::semantic::element(heading, 54760 + slot as u64, 54100,
         fm_platform_windows::accessibility::Role::Label, label, None, None, frame).into_any_element()
 }

@@ -47,8 +47,8 @@ impl Browser {
             self.cloud_location_error(fm_settings::localization::tr("当前配置为只读，未添加目录").into(),cx);return;
         }
         let session=self.tabs[self.active].session.id;let owner=self.native_handle;
-        let response=cx.prompt_for_paths(PathPromptOptions {files:false,directories:true,multiple:false,
-            prompt:Some(fm_settings::localization::tr("选择本地同步目录").into())});
+        let response=crate::file_dialog::prompt_for_paths(PathPromptOptions {files:false,directories:true,multiple:false,
+            prompt:Some(fm_settings::localization::tr("选择本地同步目录").into())}, cx);
         self.workspace_policy.cloud.picker=Some(cx.spawn(async move |host,cx| {
             let response=response.await;
             let _=host.update(cx,|host,cx| {

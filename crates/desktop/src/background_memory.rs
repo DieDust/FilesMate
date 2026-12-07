@@ -5,21 +5,17 @@ use std::time::{Duration, Instant};
 
 pub(super) const GRACE: Duration = Duration::from_secs(12);
 
-pub(super) fn poll(cx: &mut App) {
-    if exiting() || cx.global::<Coordinator>().memory_release_at.is_none_or(|at| Instant::now() < at) {
-        return;
-    }
-    cx.global_mut::<Coordinator>().memory_release_at = None;
-
-    let windows = cx.windows();
-    #[cfg(windows)]
-    let no_windows = windows.is_empty();
+fn any_actively_shown(cx: &mut App) -> (bool, bool) {
     let mut any_visible = false;
     let mut recent_input = false;
-    for handle in windows {
+    for handle in cx.windows() {
         let (visible, active) = handle.update(cx, |_, window, _| {
             let hwnd = host_search::native_window_handle(window);
-            if hwnd == 0 || fm_platform_windows::tray::visible_owned_window(hwnd) {
+            #[cfg(windows)]
+            let shown = hwnd == 0 || fm_platform_windows::tray::actively_shown_owned_window(hwnd);
+            #[cfg(not(windows))]
+            let shown = true;
+            if shown {
                 return (true, window.time_since_last_input() < GRACE);
             }
             (false, false)
@@ -27,13 +23,27 @@ pub(super) fn poll(cx: &mut App) {
         any_visible |= visible;
         recent_input |= active;
     }
+    (any_visible, recent_input)
+}
+
+pub(super) fn poll(cx: &mut App) {
+    if exiting() || cx.global::<Coordinator>().memory_release_at.is_none_or(|at| Instant::now() < at) {
+        return;
+    }
+    cx.global_mut::<Coordinator>().memory_release_at = None;
+
+    let (any_visible, recent_input) = any_actively_shown(cx);
 
     if !any_visible {
         ui_icons::system::release_idle_cache(cx);
+        crate::views::thumbnails::flush_idle_caches(true, cx);
     }
     if recent_input {
         super::schedule_memory_release(cx);
         return;
+    }
+    if any_visible {
+        crate::views::thumbnails::flush_idle_caches(false, cx);
     }
     #[cfg(windows)]
     cx.trim_graphics_memory();
@@ -44,13 +54,13 @@ pub(super) fn poll(cx: &mut App) {
     });
 
     #[cfg(windows)]
-    if no_windows {
+    if !any_visible {
         cx.spawn(async move |cx| {
             release.await;
             let _ = cx.update(|cx| {
                 if !exiting()
                     && cx.global::<Coordinator>().memory_release_at.is_none()
-                    && cx.windows().is_empty()
+                    && !any_actively_shown(cx).0
                 {
                     release_idle_working_set();
                 }

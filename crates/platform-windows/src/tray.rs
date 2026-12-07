@@ -385,3 +385,10 @@ pub fn restore_owned_window(hwnd: isize) -> bool {
 pub fn visible_owned_window(hwnd: isize) -> bool {
     owned(hwnd) && unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
 }
+pub fn actively_shown_owned_window(hwnd: isize) -> bool {
+    if !owned(hwnd) {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}

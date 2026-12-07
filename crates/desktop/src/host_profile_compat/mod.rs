@@ -74,7 +74,7 @@ impl Browser {
         if self.profile_compat.busy||self.profile_compat.picker.is_some(){return;}
         self.compat_cancel_review(cx);let epoch=self.profile_compat.epoch;
         let directory=match &subject {compat::Subject::Bookmark(id)=>self.profile_compat.state.as_ref().and_then(|s|s.bookmarks.iter().find(|b|b.legacy_id==*id)).map(|b|b.is_directory),_=>Some(folder)};
-        let response=cx.prompt_for_paths(PathPromptOptions{files:directory!=Some(true),directories:directory!=Some(false),multiple:false,prompt:Some("明确选择旧记录要关联的当前文件或文件夹".into())});
+        let response=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:directory!=Some(true),directories:directory!=Some(false),multiple:false,prompt:Some("明确选择旧记录要关联的当前文件或文件夹".into())}, cx);
         self.profile_compat.picker=Some(cx.spawn(async move|host,cx| {
             let response=response.await;
             let _=host.update(cx,|host,cx| {

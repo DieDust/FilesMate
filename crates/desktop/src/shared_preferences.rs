@@ -59,6 +59,9 @@ pub struct State {
 }
 impl State {
     pub(crate) fn explorer_list(&self) -> bool { self.explorer_list.get() }
+    pub(crate) fn theme(&self) -> Entity<ThemeSnapshot> {
+        self.theme.clone()
+    }
     pub(crate) fn uses_explorer_light_colors(&self, theme: &ThemeSnapshot) -> bool {
         self.explorer_list() && theme.skin == fm_contracts::Skin::Light
     }

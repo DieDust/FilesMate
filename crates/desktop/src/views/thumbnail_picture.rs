@@ -118,4 +118,11 @@ impl Picture {
             let _ = window.drop_image(image);
         }
     }
+
+    pub fn retire_globally(self, cx: &mut gpui::App) {
+        cx.drop_image(self.raw, None);
+        if let Some((_, image)) = self.crop.borrow_mut().take() {
+            cx.drop_image(image, None);
+        }
+    }
 }

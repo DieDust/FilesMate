@@ -316,6 +316,7 @@ impl Browser {
         .detach();
         host_recycle_page::track_browser(cx);
         let seen_revision = operations.read(cx).revision;
+        let command_palette = command_palette::PaletteState::new(theme.clone(), cx);
         let mut s = Self {
             window_title: Default::default(),
             workspace,
@@ -371,6 +372,7 @@ impl Browser {
             properties: None,
             properties_focus_return: false,
             properties_requests: Default::default(),
+            command_palette,
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),

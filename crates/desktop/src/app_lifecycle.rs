@@ -151,8 +151,10 @@ pub(super) fn restore_or_reopen(cx: &mut App) -> bool {
     let restored = restore(cx, false)
         || (no_file_windows(cx) && primary_window(cx).is_some_and(|handle| restore_exact(handle.into(), cx)));
     if restored && let Some(handle) = cx.try_global::<IndependentSearchWindow>().map(|search| search.0) {
-        let _ = handle.update(cx, |browser, _, cx| {
-            browser.quick_dismiss_with_duration(false, Duration::ZERO, cx);
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |browser, _, cx| {
+                browser.quick_dismiss_with_duration(false, Duration::ZERO, cx);
+            });
         });
     }
     restored
@@ -452,6 +454,8 @@ fn finish(cx: &mut App) {
     #[cfg(feature="experimental-compact-index")]
     if crate::compact_owner::is_present(cx)&&!matches!(crate::compact_owner::exit_status(cx),Some(crate::compact_owner::ExitStatus::Drained)){return;}
     quick_hotkey::stop(cx);
+    crate::dialog_companion::shutdown(cx);
+    crate::command_palette::flush_frecency(cx);
     LAUNCHER_ONLY.store(false, Ordering::Release);
     ui_icons::system::stop();
     if cx.try_global::<Coordinator>().is_some() { let c=cx.global_mut::<Coordinator>();if let Some(tray)=&mut c.tray {tray.stop();}}

@@ -844,9 +844,9 @@ impl Browser {
         if self.functionality.pin_picker || !self.preferences.read(cx).sidebar_writable() { return; }
         self.functionality.pin_picker = true;
         cx.notify();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
+        let picker = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false, prompt: Some("选择要固定的文件夹".into()),
-        });
+        }, cx);
         let worker = cx.background_executor().clone();
         cx.spawn(async move |host, cx| {
             let picked = match picker.await {

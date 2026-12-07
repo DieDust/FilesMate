@@ -219,7 +219,9 @@ impl Browser {
                 p.runtime = Default::default();
                 p.runtime.keep_background_after_close = Some(true);
                 p.extensions.remove(fm_settings::runtime_preferences::SEARCH_LAUNCHER_ENABLED);
+                p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_ENABLED);
             }, cx));
+            crate::dialog_companion::configure(true, cx);
         }, cx);
         use fm_settings::localization::tr;
         let gpu = window.graphics_rendering_status();
@@ -237,8 +239,39 @@ impl Browser {
                 host.preferences.update(cx,|state,cx|
                     state.change(|p|p.runtime.hardware_rendering=!p.runtime.hardware_rendering,cx));
             },cx);
+        let companion_enabled = prefs.dialog_companion_enabled();
+        let dialog_companion = self.settings_toggle_available(
+            crate::dialog_companion::SETTING_CONTROL,
+            tr(crate::dialog_companion::SETTING_LABEL),
+            companion_enabled,
+            self.preferences.read(cx).sidebar_writable(),
+            |host, cx| {
+                let next = !host.preferences.read(cx).prefs.dialog_companion_enabled();
+                host.preferences.update(cx, |state, cx| {
+                    state.change(|p| {
+                        p.extensions.insert(
+                            fm_settings::runtime_preferences::DIALOG_COMPANION_ENABLED.into(),
+                            serde_json::Value::Bool(next),
+                        );
+                    }, cx);
+                });
+                crate::dialog_companion::configure(next, cx);
+            },
+            cx,
+        );
+        let dialog_companion_row = self.settings_content_row(
+            tr(crate::dialog_companion::SETTING_LABEL),
+            tr(crate::dialog_companion::SETTING_DETAIL),
+            inner,
+            d.toggle_width,
+            dialog_companion,
+            cx,
+        ).id(crate::dialog_companion::SETTING_ID);
         let system = div().w_full().min_w_0().flex().flex_col()
             .child(self.render_system_toggles(inner,cx))
+            .child(self.general_line(cx))
+            .child(self.settings_search_reveal(crate::dialog_companion::SETTING_ID, dialog_companion_row, cx))
+            .child(self.general_line(cx))
             .child(self.settings_content_row(tr("硬件渲染"),&rendering,inner,d.toggle_width,hardware,cx));
         let dismiss_page = page.clone();
         self.settings_sections(cx).when(crate::TRACE.get().is_some(), |body| body.on_children_prepainted(

@@ -15,10 +15,10 @@ impl Browser {
         if page.read(cx).startup_picker.is_some() { return; }
         let session = self.tabs[self.active].session.id;
         let before = self.preferences.read(cx).prefs.workspace.startup.clone();
-        let response = cx.prompt_for_paths(PathPromptOptions {
+        let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
             prompt: Some(fm_settings::localization::tr("选择启动文件夹").into()),
-        });
+        }, cx);
         let weak_page = page.downgrade();
         let task = cx.spawn(async move |host, cx| {
             let response = response.await;

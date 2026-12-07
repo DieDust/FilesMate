@@ -486,12 +486,12 @@ impl CompressionView {
         self.choosing_directory = true;
         self.mode_open = false;
         cx.notify();
-        let response = cx.prompt_for_paths(PathPromptOptions {
+        let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some(tr("compression.destination_folder").into()),
-        });
+        }, cx);
         cx.spawn(async move |view, cx| {
             let response = response.await;
             let _ = view.update(cx, |view, cx| {

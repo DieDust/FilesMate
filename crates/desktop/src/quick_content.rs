@@ -194,8 +194,8 @@ impl Browser {
             || self.quick_folder.content.pending_picker || self.search_panel.read(cx).composing(cx){return;}
         let c=&mut self.quick_folder.content;
         c.pending_picker=true;let generation=c.generation;
-        let pick=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,
-            prompt:Some("选择正文检索目录（仅本层）".into())});
+        let pick=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,
+            prompt:Some("选择正文检索目录（仅本层）".into())}, cx);
         cx.spawn(async move|host,cx|{
             let selected=pick.await;
             let _=host.update(cx,|host,cx|{

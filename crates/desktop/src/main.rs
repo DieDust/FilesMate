@@ -27,6 +27,11 @@ mod directory_focus;
 mod tab_admission;
 mod columns;
 mod file_compression;
+mod file_dialog;
+mod dialog_companion;
+mod file_hash;
+mod archive_extract;
+mod command_palette;
 mod directory_read_status;
 mod directory_scan_progress;
 mod external_drag;
@@ -971,6 +976,7 @@ struct Browser {
     properties: Option<host_properties::State>,
     properties_focus_return: bool,
     properties_requests: host_properties::RequestGate,
+    command_palette: command_palette::PaletteState,
     pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, FileId)>,
     preferences: Entity<settings::State>,
     font_picker: font_picker::FontPickerState,
@@ -1455,6 +1461,7 @@ impl Browser {
         let mut initial_quick_folder=host_search::QuickFolderState::default();
         initial_quick_folder.content.mode = preferences.read(cx).prefs.search.global_mode;
         let seen_revision = operations.read(cx).revision;
+        let command_palette = command_palette::PaletteState::new(theme.clone(), cx);
         let mut s = Self {
             window_title: Default::default(),
             workspace,
@@ -1510,6 +1517,7 @@ impl Browser {
             properties: None,
             properties_focus_return: false,
             properties_requests: Default::default(),
+            command_palette,
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),
@@ -2250,6 +2258,9 @@ impl Browser {
         remember:bool,expected:Option<FileId>,child:Option<LocatedFile>,cx:&mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         let experimental_adopting=self.experimental_adopting(index);
+        if self.is_primary && path.is_dir() {
+            command_palette::record_directory_visit(&path, cx);
+        }
         let _timing=fm_contracts::directory_timing::Span::new("ui_navigation_prepare",&path);
         self.operations.update(cx, |h, _| h.navigation_intents.navigated(self.tabs[index].session.id));
         if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_navigation_event",&path,serde_json::json!({"session":self.tabs[index].session.id}));}
@@ -4005,6 +4016,12 @@ impl Browser {
             cx.notify();
         });
     }
+    fn operation_notice(&self, message: String, cx: &mut Context<Self>) {
+        self.operations.update(cx, |h, cx| {
+            h.message = message;
+            cx.notify();
+        });
+    }
     fn capture_action(&mut self, action: CapturedAction, cx: &mut Context<Self>) {
         let recycle_id = match &action { CapturedAction::Execute(r) if matches!(r.command, FileCommand::Recycle) => Some(r.captured.id), _ => None };
         if let Some(id)=recycle_id {
@@ -4424,10 +4441,10 @@ impl Browser {
         if drag.count == 0 { return; }
         let session = self.tabs[self.active].session.id;
         let owner = self.native_handle;
-        let response = cx.prompt_for_paths(PathPromptOptions {
+        let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
             prompt: Some(fm_settings::localization::tr("选择操作目标文件夹").into()),
-        });
+        }, cx);
         self.operation_target_picker = Some(cx.spawn(async move |host, cx| {
             let response = response.await;
             let _ = host.update(cx, |host, cx| {
@@ -5391,7 +5408,17 @@ impl Render for Browser {
         self.accessibility_frame = Some(frame.clone());
         let lock_owners_popup = self.render_lock_owners(w,cx);
         let properties_popup = self.render_properties(w,cx);
+        let command_palette_popup = self.render_command_palette(w, cx);
         let directory_feedback_popup = self.render_directory_feedback(w, cx);
+        if self.is_primary {
+            let dirs: Vec<PathBuf> = self
+                .tabs
+                .iter()
+                .filter(|t| t.kind == TabKind::Directory && !t.session.directory.as_os_str().is_empty())
+                .map(|t| t.session.directory.clone())
+                .collect();
+            file_dialog::sync_open_tab_directories(dirs, cx);
+        }
         if self.last_scale != Some(w.scale_factor()) {
             self.last_scale = Some(w.scale_factor());
             if fm_contracts::directory_timing::enabled() {
@@ -6577,6 +6604,11 @@ impl Render for Browser {
                         cx.stop_propagation();
                         return;
                     }
+                    if s.command_palette.open {
+                        s.close_command_palette(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.properties.is_some() || s.properties_requests.pending() {s.close_properties(cx);s.properties_focus_return=false;window.focus(&s.focus);cx.notify();cx.stop_propagation();return;}
                     if s.dismiss_lock_owners(window, cx) {cx.stop_propagation();return;}
                     if s.cancel_collection_drop(cx) {cx.stop_propagation();return;}
@@ -6639,6 +6671,27 @@ impl Render for Browser {
                         if !e.is_held {
                             s.close_file_context(cx);
                             s.queue_main_menu("command-palette", cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if matches!(e.keystroke.key.as_str(), "k" | "j")
+                        && mods.control && !mods.shift && !mods.alt && !mods.platform
+                        && s.operations.read(cx).conflict.is_none()
+                        && s.properties.is_none() && s.naming.is_none() && s.batch_rename.is_none()
+                    {
+                        if !e.is_held {
+                            s.close_file_context(cx);
+                            let mode = if e.keystroke.key == "j" {
+                                command_palette::PaletteMode::FrecencyJump
+                            } else {
+                                command_palette::PaletteMode::Commands
+                            };
+                            if s.command_palette.open && s.command_palette.mode == mode {
+                                s.close_command_palette(w, cx);
+                            } else {
+                                s.open_command_palette(mode, w, cx);
+                            }
                         }
                         cx.stop_propagation();
                         return;
@@ -6744,6 +6797,7 @@ impl Render for Browser {
                 .when_some(self.render_tag_selection_card(&frame,w,cx), |root, card| root.child(deferred(card).with_priority(125)))
                 .when_some(lock_owners_popup, |root, panel| root.child(deferred(panel).with_priority(110)))
                 .when_some(properties_popup, |root, panel| root.child(deferred(panel).with_priority(111)))
+                .when_some(command_palette_popup, |root, panel| root.child(deferred(panel).with_priority(126)))
                 .when_some(directory_feedback_popup, |root, panel| root.child(deferred(panel).with_priority(115)))
                 .when_some(chrome_popup, |root, menu| root.child(deferred(menu).with_priority(100)))
                 .children(operation_overlay),
@@ -7396,6 +7450,7 @@ fn main() {
         updates::install(update_owner, ops.clone(), cx);
         app_lifecycle::install(ops.clone(),activation,cx);
         quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
+        dialog_companion::configure(shared_preferences::entity(cx).read(cx).prefs.dialog_companion_enabled(), cx);
         open_browser(path, root, target, theme, ops, false, position, display, Some(initial_directories), cx);
         if first_use {
             if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0) {

@@ -427,12 +427,12 @@ impl SkinEditor {
         }
         self.io_busy = true;
         cx.notify();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
+        let picker = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(fm_settings::localization::tr("导入完整皮肤 JSON").into()),
-        });
+        }, cx);
         cx.spawn(async move |editor, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) => match paths.first() {
@@ -481,7 +481,7 @@ impl SkinEditor {
         };
         self.io_busy = true;
         cx.notify();
-        let picker = cx.prompt_for_new_path(&self.directory, Some("FilesMate.skin.json"));
+        let picker = crate::file_dialog::prompt_for_new_path(&self.directory, Some("FilesMate.skin.json"), cx);
         cx.spawn(async move |editor, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(path))) => {

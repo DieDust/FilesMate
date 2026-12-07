@@ -95,6 +95,46 @@ impl Browser {
                 }
             }
         }
+        let selected_file = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.view.as_ref())
+            .and_then(|v| v.primary.as_ref())
+            .map(|(_, e)| e.file.path.clone());
+        if let Some(path) = selected_file.clone().filter(|p| crate::archive_extract::is_zip(p)) {
+            let zip_sub = path.clone();
+            rows.push(builder.item(7_160_110, tr("解压 ZIP 到同名文件夹"), Glyph::Folder.into(), true, None, move |s, cx| {
+                s.run_zip_extract(zip_sub.clone(), crate::archive_extract::ExtractMode::IntoSubfolder, cx);
+            }));
+        }
+        if let Some(path) = selected_file.filter(|p| p.is_file()) {
+            rows.push(builder.item(7_160_111, tr("计算文件校验值 (MD5 / SHA-256)"), Glyph::Check.into(), true, None, move |s, cx| {
+                let theme = s.theme.clone();
+                let target = path.clone();
+                cx.defer(move |cx| crate::file_hash::open_dialog(target, theme, cx));
+            }));
+        }
+        rows.push(builder.item(7_160_112, tr("快捷命令与高频目录跳转"), Glyph::Search.into(), true, None, |s, cx| {
+            let tab_dir = s.tabs.get(s.active).map(|t| t.session.directory.clone());
+            let reply = crate::file_dialog::prompt_for_paths_with_dir(
+                PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("选择要跳转的文件夹".into()),
+                },
+                tab_dir,
+                cx,
+            );
+            cx.spawn(async move |host, cx| {
+                if let Ok(Ok(Some(paths))) = reply.await {
+                    if let Some(dir) = paths.into_iter().next() {
+                        let _ = host.update(cx, |host, cx| host.navigate(dir, cx));
+                    }
+                }
+            })
+            .detach();
+        }));
         rows.push(builder.item(7_160_103, tr("设置"), Glyph::Settings.into(), true, None, Self::open_settings));
         rows.push(builder.item(7_160_104, tr("新建标签页"), Glyph::Add.into(), true, None, Self::new_navigation_tab));
         rows

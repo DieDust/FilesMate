@@ -136,7 +136,7 @@ impl SearchPage {
         // Keep the active scope and draft usable if the chooser is cancelled.
         self.picker_generation=self.picker_generation.wrapping_add(1);
         let ticket=self.picker_generation;
-        let pick=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some("只搜所选文件夹本层：TXT、MD、DOCX、XLSX、PPTX、短文本型 PDF".into())});
+        let pick=crate::file_dialog::prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some("只搜所选文件夹本层：TXT、MD、DOCX、XLSX、PPTX、短文本型 PDF".into())}, cx);
         cx.spawn(async move|page,cx|{if let Ok(Ok(Some(paths)))=pick.await{if paths.len()==1{let root=paths[0].clone();let _=page.update(cx,|p,cx|{if p.picker_generation==ticket{p.revoke_body(cx);p.activate_body_seed(root,term,mode,cx);}});}}}).detach();
     }
     pub(crate) fn activate_body(&mut self,root:std::path::PathBuf,cx:&mut Context<Self>){

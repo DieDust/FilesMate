@@ -25,6 +25,8 @@ pub mod window_observer;
 #[cfg(windows)]
 pub mod window_placement;
 #[cfg(windows)]
+pub mod dialog_companion;
+#[cfg(windows)]
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::{
     fs::{File, OpenOptions},

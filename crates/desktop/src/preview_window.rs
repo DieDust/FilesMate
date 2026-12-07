@@ -434,6 +434,7 @@ pub struct PreviewWindow {
     fallback_focus: [FocusHandle;2],
     fallback_actions: Vec<u8>,
     default_open_error: Option<String>,
+    archive_extract_note: Option<String>,
     image_actions: Vec<image_tools::Action>,
     image_gesture: image_tools::TimelineGesture,
     animation_playback: animation_playback::Playback,
@@ -1112,6 +1113,7 @@ impl PreviewWindow {
             fallback_focus: std::array::from_fn(|_|cx.focus_handle()),
             fallback_actions: Vec::new(),
             default_open_error: None,
+            archive_extract_note: None,
             image_actions: Vec::new(),
             image_gesture: Default::default(),
             animation_playback: Default::default(),
@@ -1633,6 +1635,7 @@ impl PreviewWindow {
                     }
                     self.displayed = Some((self.file.clone(), page));
                     self.archive_tree.clear();
+        self.archive_extract_note = None;
                     self.catalog = catalog;
                     self.begin_folder_size(ticket,cx);
                     self.document = document;
@@ -1701,6 +1704,7 @@ impl PreviewWindow {
         self.document = None;
         self.catalog = None;
         self.archive_tree.clear();
+        self.archive_extract_note = None;
         self.tree_search_open = false;
         self.zoom_pill.reset();
         self.scrubber.reset();
@@ -1783,6 +1787,7 @@ impl PreviewWindow {
         self.image_pan.borrow_mut().cancel_drag();
         self.cancel_preview();
         self.stop_loading();
+        self.clear_preview_payload(cx);
         self.gallery = None;
         self.clear_image_detail(cx);
         self.reset_pdf(cx);
@@ -1790,6 +1795,7 @@ impl PreviewWindow {
         self.clear_media(cx);
         self.retention = None;
         self.release_following();
+        crate::app_lifecycle::schedule_memory_release(cx);
         w.remove_window();
         if restore_focus {
             if let Some(callback) = self.return_focus.clone() {
@@ -1845,6 +1851,7 @@ impl PreviewWindow {
         self.document = None;
         self.catalog = None;
         self.archive_tree.clear();
+        self.archive_extract_note = None;
         self.tree_search_open = false;
         self.zoom_pill.reset();
         self.scrubber.reset();
@@ -4086,6 +4093,63 @@ impl Render for PreviewWindow {
         let zoom = self.header_zoom_pill(&t, w, &frame, pdf_ready, image_metadata, reader_zoomable, width, cx);
         let mut actions = Vec::new();
         actions.extend(self.gallery_return_button(&t, cx));
+        if self.mode == PaneMode::Preview
+            && self.catalog.is_some()
+            && crate::archive_extract::is_zip(&self.file.path)
+        {
+            let zip_path = self.file.path.clone();
+            let btn_hover = crate::ui_style::blend(t.accent, t.panel, 0.14);
+            let btn_border = crate::ui_style::blend(t.accent, t.border, 0.45);
+            let btn_label = self
+                .archive_extract_note
+                .clone()
+                .unwrap_or_else(|| "解压到同名文件夹".to_owned());
+            actions.push(
+                div()
+                    .id("preview-archive-extract-zip")
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(rgb(btn_border))
+                    .bg(rgba((t.accent << 8) | 0x18))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px((t.font_size - 1.5).max(11.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(t.accent))
+                    .hover(move |s| s.bg(rgb(btn_hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target = zip_path.clone();
+                        this.archive_extract_note = Some("正在解压…".to_owned());
+                        cx.notify();
+                        let task = cx.background_executor().spawn(async move {
+                            crate::archive_extract::extract_zip(
+                                &target,
+                                crate::archive_extract::ExtractMode::IntoSubfolder,
+                                &Cancel::default(),
+                            )
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let res = task.await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.archive_extract_note = Some(match res {
+                                    Ok(sum) => format!("已解压 {} 个文件 ✓", sum.files_extracted),
+                                    Err(err) => format!("解压失败：{err}"),
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }))
+                    .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Folder, 12., t.accent))
+                    .child(btn_label)
+                    .into_any_element(),
+            );
+        }
         actions.extend(pdf_toggle);
         actions.extend(zoom);
         if !actions.is_empty() {

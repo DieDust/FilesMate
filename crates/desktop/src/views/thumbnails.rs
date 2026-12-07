@@ -69,6 +69,38 @@ pub fn disconnect(owner: u64, cx: &mut App) {
         cx.notify(entity);
     }
 }
+/// Flush retired thumbnail atlas entries across all panes; when `suspend_all` is true
+/// (all windows minimized or hidden to tray), also suspend resident thumbnail models so
+/// GPU textures and decoded pixel buffers can be reclaimed until a window is shown again.
+pub(crate) fn flush_idle_caches(suspend_all: bool, cx: &mut App) {
+    if !cx.has_global::<Registry>() {
+        return;
+    }
+    let mut images = Vec::new();
+    let mut demands = Vec::new();
+    {
+        let registry = cx.global_mut::<Registry>();
+        for retired in registry.retired.values_mut() {
+            images.append(retired);
+        }
+        registry.retired.clear();
+        for (&owner_id, owner) in registry.owners.iter_mut() {
+            if suspend_all {
+                let demand = owner.model.suspend();
+                if !demand.is_empty() {
+                    demands.push((owner_id, demand));
+                }
+            }
+            images.extend(owner.model.take_retired());
+        }
+    }
+    for (owner_id, demand) in demands {
+        dispatch(owner_id, demand, cx);
+    }
+    for image in images {
+        image.retire_globally(cx);
+    }
+}
 fn close(owner: u64, window: Option<AnyWindowHandle>, cx: &mut App) {
     detach(owner, cx);
     let retired = cx.try_global::<Registry>().map(|_| ())

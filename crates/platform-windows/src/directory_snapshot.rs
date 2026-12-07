@@ -6,13 +6,13 @@ use std::{
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
 };
 
-const BYTES: usize = 65536;
+const BYTES: usize = 262_144;
 const HEADER: usize = 104;
 // Win32 accepts both separators in ordinary DOS paths. Normalize only the
 // drive probe, not the caller's path or identity. UNC/device/relative paths
@@ -119,7 +119,7 @@ pub struct Stats {
 pub struct Reader {
     file: File,
     root: Entry,
-    buffer: Box<[u64; BYTES / 8]>,
+    buffer: Box<[u64]>,
     name_buffer: Vec<u16>,
     offset: Option<usize>,
     done: bool,
@@ -151,27 +151,62 @@ impl Reader {
             .share_mode(3)
             .custom_flags(0x02200000)
             .open(&root.file.path)?;
-        if file.metadata()?.file_attributes() & 0x400 != 0 {
+        let mut handle_info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+                windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+                &mut handle_info,
+            )
+        }
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))?;
+        if handle_info.dwFileAttributes & 0x400 != 0 {
             return Err(invalid("reparse root must not be followed"));
         }
-        if crate::identity(&file)? != root.file.id {
+        let handle_id = FileId {
+            volume: handle_info.dwVolumeSerialNumber as u64,
+            object: ((handle_info.nFileIndexHigh as u64) << 32) | handle_info.nFileIndexLow as u64,
+        };
+        if handle_id != root.file.id {
             return Err(invalid("directory identity changed before enumeration"));
         }
         // The resolved handle path, not only the input drive letter, must be local.
-        let mut resolved = vec![0u16; 32768];
+        // Use a stack fast path for typical paths to avoid a 64 KiB heap alloc per folder open.
+        let mut stack_resolved = [0u16; 512];
+        let mut heap_resolved = Vec::new();
         let n = unsafe {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle(),
-                resolved.as_mut_ptr(),
-                resolved.len() as u32,
+                stack_resolved.as_mut_ptr(),
+                stack_resolved.len() as u32,
                 0,
             )
         } as usize;
         if n == 0 {
             return Err(io::Error::last_os_error());
         }
-        if n >= resolved.len()
-            || n < 7
+        let resolved: &[u16] = if n < stack_resolved.len() {
+            &stack_resolved[..n]
+        } else if n < 32768 {
+            heap_resolved.resize(n + 1, 0);
+            let n2 = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    heap_resolved.as_mut_ptr(),
+                    heap_resolved.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n2 == 0 || n2 >= heap_resolved.len() {
+                return Err(io::Error::last_os_error());
+            }
+            &heap_resolved[..n2]
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "resolved root is not a local DOS drive path",
+            ));
+        };
+        if resolved.len() < 7
             || resolved[..4] != [92, 92, 63, 92]
             || resolved[5] != 58
             || resolved[6] != 92
@@ -216,8 +251,8 @@ impl Reader {
         Ok(Self {
             file,
             root: root.clone(),
-            buffer: Box::new([0; BYTES / 8]),
-            name_buffer: Vec::new(),
+            buffer: vec![0u64; BYTES / 8].into_boxed_slice(),
+            name_buffer: Vec::with_capacity(128),
             offset: None,
             done: false,
             cancel: cancel.clone(),

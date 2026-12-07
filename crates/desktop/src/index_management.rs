@@ -368,10 +368,10 @@ UiText::message("索引管理超时，操作结果尚未确认；读取状态核
         let Ok(picker_token)=self.index_management.flow.begin_picker()else{return;};
         let session = self.tabs[self.active].session.id;
         let executor = cx.background_executor().clone();
-        let response = cx.prompt_for_paths(PathPromptOptions {
+        let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
             prompt: Some(fm_settings::localization::tr("选择要加入搜索索引的文件夹").into()),
-        });
+        }, cx);
         self.index_management.picker = Some(cx.spawn(async move |host, cx| {
             let result: Result<Option<LocatedFile>, String> = match response.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
