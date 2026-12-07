@@ -421,7 +421,10 @@ pub(crate) fn action_face(id: impl Into<ElementId>, label: impl Into<SharedStrin
     let emphasized=primary && (enabled || pending);
     use ui_style::button::{Face, Tone};
     let tone = if primary { Tone::Primary } else if selected { Tone::Selected } else { Tone::Quiet };
-    let face = Face::new(t, tone, enabled);
+    let mut face = Face::new(t, tone, enabled);
+    if matches!(&id, ElementId::Name(name) if name.as_ref() == "new-tab") {
+        face.hover = ui_style::blend(t.accent, t.canvas, 0.16);
+    }
     let ink = if emphasized && pending { ui_style::color_math::readable(t.on_accent, t.accent, 4.5) } else { face.ink };
     let hint = label.into();
     let theme = t.clone();

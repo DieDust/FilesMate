@@ -5465,15 +5465,18 @@ impl Browser {
                     t.canvas
                 }))
                 .when(enabled, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(ui_style::command_hover_surface(&t, active)))
+                    let hover = if id == "new-tab" {
+                        rgb(ui_style::blend(t.accent, t.canvas, 0.16)).into()
+                    } else {
+                        ui_style::command_hover_surface(&t, active)
+                    };
+                    d.cursor_pointer().hover(|s| s.bg(hover))
                 })
                 .when(sidebar, |d| ui_style::sidebar_row(d, &t).justify_start()
                     .bg(ui_style::surface(&t, t.canvas))).child(content)
         };
         semantic::element(
-            visual.when(id == "new-tab" && enabled, |control| control.cursor_pointer()
-                .hover(|control| control.bg(rgb(ui_style::blend(t.accent, t.canvas, 0.16)))))
-                .track_focus(&focus)
+            visual.track_focus(&focus)
                 .when(!component_tooltip || matches!(id,"new-file-window"|"split-workspace"|"folder-size-menu"), |d| d.tooltip(move |_, cx| {
                     if id=="folder-size-menu" {return folder_size_hint::build(tooltip_owner.clone(),cx);}
                     cx.new(|_| ui_style::Hint {

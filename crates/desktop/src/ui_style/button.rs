@@ -10,7 +10,7 @@ pub(crate) struct Face {
     pub(crate) ink: u32,
     pub(crate) border: u32,
     enabled: bool,
-    hover: u32,
+    pub(crate) hover: u32,
     pressed: u32,
 }
 
