@@ -20,7 +20,7 @@ fn real_path(path: &Path) -> io::Result<()> {
     }
     // A no-follow final handle alone does not protect against ancestor junctions.
     for ancestor in path.ancestors() {
-        if reparse(&fs::symlink_metadata(ancestor)?) {
+        if is_surrogate_reparse(ancestor, &fs::symlink_metadata(ancestor)?) {
             return Err(error("Reparse paths and ancestors require a separate transfer policy"));
         }
     }
@@ -51,7 +51,7 @@ impl Capture {
                 // handles alone cannot freeze rename. Deny DELETE on the full chain.
                 let lease = fs::OpenOptions::new().read(true).share_mode(3)
                     .custom_flags(0x02000000 | 0x00200000).open(path)?;
-                if reparse(&lease.metadata()?) { return Err(error("Captured ancestor became a reparse point")); }
+                if is_surrogate_reparse(path, &lease.metadata()?) { return Err(error("Captured ancestor became a reparse point")); }
                 if path == parent.path.as_path() && platform::identity(&lease)? != parent.id {
                     return Err(error("Captured parent identity changed; no operation authorized"));
                 }
@@ -81,9 +81,16 @@ impl Capture {
         Self::lease(tx.authority.clone(), files, None)
     }
     pub fn external(files: &[LocatedFile]) -> io::Result<Self> {
-        let parents = files.iter().map(|f| {
-            platform::locate(f.path.parent().ok_or_else(|| error("Cannot authorize a volume root"))?)
-        }).collect::<io::Result<Vec<_>>>()?;
+        let parents = files
+            .iter()
+            .map(|f| match f.path.parent() {
+                Some(parent) => platform::locate(parent),
+                // Allow DirectoryBackground native Shell menus (such as "New -> Folder")
+                // directly on a volume root like C:\ or D:\ by leasing the root itself.
+                None if fs::symlink_metadata(&f.path)?.is_dir() => Ok(f.clone()),
+                None => Err(error("Cannot authorize a volume root")),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         Self::lease(parents, files.to_vec(), None)
     }
     pub fn file(&self, file: &LocatedFile) -> bool {
@@ -147,5 +154,36 @@ impl Coordinator {
             return Err(error(format!("Insufficient destination space: need {required} bytes, caller has {available}; no source removal")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod external_capture_tests {
+    use super::*;
+
+    #[test]
+    fn external_capture_admits_volume_root_and_normal_directory() {
+        let root = platform::locate(Path::new(r"C:\")).expect("locate C:\\");
+        let capture = Capture::external(&[root.clone()]).expect("volume root external capture");
+        assert!(capture.file(&root));
+        assert!(capture.parent(&root));
+
+        let temp = std::env::temp_dir();
+        let temp_loc = platform::locate(&temp).expect("locate temp dir");
+        let temp_cap = Capture::external(&[temp_loc.clone()]).expect("temp dir external capture");
+        assert!(temp_cap.file(&temp_loc));
+
+        // If Windows Cloud Files (OneDrive) exists on this host, verify non-surrogate
+        // reparse directories are also admitted for native Shell context menus.
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let onedrive = PathBuf::from(profile).join("OneDrive");
+            if onedrive.is_dir() {
+                if let Ok(od_loc) = platform::locate(&onedrive) {
+                    let od_cap = Capture::external(&[od_loc.clone()])
+                        .expect("OneDrive non-surrogate reparse external capture");
+                    assert!(od_cap.file(&od_loc));
+                }
+            }
+        }
     }
 }

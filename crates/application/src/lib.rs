@@ -1025,6 +1025,7 @@ pub struct Runtime {
     external_read_pause: Option<PauseGuard>,
     shutting_down: bool,
     workers: Arc<AtomicUsize>,
+    rebind_workers: Arc<AtomicUsize>,
     coordinator: Option<Arc<std::sync::Mutex<fm_operations::coordinator::Coordinator>>>,
     operation_scope: Option<fm_operations::coordinator::ExecutionScope>,
     conflict_reply: Option<SyncSender<ConflictChoice>>,
@@ -1084,6 +1085,10 @@ impl Runtime {
                 static SHARED: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
                 SHARED.get_or_init(|| Arc::new(AtomicUsize::new(0))).clone()
             },
+            rebind_workers: {
+                static SHARED_REBIND: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+                SHARED_REBIND.get_or_init(|| Arc::new(AtomicUsize::new(0))).clone()
+            },
             coordinator: None,
             operation_scope: None,
             conflict_reply: None,
@@ -1098,6 +1103,25 @@ impl Runtime {
             })
             .ok()
             .map(|_| Permit(self.workers.clone()))
+    }
+    /// Dedicated bounded permit pool for root identity rebinds so previews,
+    /// properties, or system open workers can never starve split-pane directory
+    /// rebinds into transient failure.
+    fn rebind_permit(&self) -> Option<Permit> {
+        if self.shutting_down { return None; }
+        for attempt in 0..16 {
+            if let Ok(_) = self.rebind_workers.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |n| (n < 8).then_some(n + 1),
+            ) {
+                return Some(Permit(self.rebind_workers.clone()));
+            }
+            if attempt + 1 < 16 {
+                thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        None
     }
     /// Captured read-only system commands share the application hub; query has no execution dependency.
     pub fn system(
@@ -1174,7 +1198,7 @@ impl Runtime {
         requests: Vec<(Ticket, LocatedFile)>,
         changes: Vec<LocationChange>,
     ) -> Result<(), String> {
-        let permit = self.permit().ok_or("目录身份验证后台暂忙")?;
+        let permit = self.rebind_permit().ok_or("目录身份验证后台暂忙")?;
         let tx = self.tx.clone();
         thread::Builder::new()
             .name("fm-root-bindings".into())
@@ -1471,6 +1495,16 @@ mod tests {
         );
         drop(permits);
         assert!(r.permit().is_some());
+    }
+    #[test]
+    fn rebind_budget_is_not_starved_by_general_workers() {
+        let r = Runtime::new();
+        let general: Vec<_> = (0..4).map(|_| r.permit().unwrap()).collect();
+        assert!(r.permit().is_none());
+        let rebind_guard = r.rebind_permit();
+        assert!(rebind_guard.is_some(), "rebind must never be starved by saturated preview/system workers");
+        drop(rebind_guard);
+        drop(general);
     }
     #[test]
     fn generations_are_independent_and_sessions_isolated() {

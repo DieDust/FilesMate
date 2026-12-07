@@ -227,6 +227,43 @@ impl SavedPaneFolderSlot {
         Some(id)
     }
 
+    /// Insert a new unpinned folder tab before `before` (clamped after pinned tabs),
+    /// preserving an optional custom title, and activate it.
+    pub fn insert_before(
+        &mut self,
+        source: &SavedTab,
+        before: Option<u64>,
+        custom_title: Option<String>,
+    ) -> Option<u64> {
+        if self.tabs.len() >= TAB_LIMIT || source.page_kind != SavedPageKind::Directory {
+            return None;
+        }
+        let point = source.point();
+        validate_navigation(&point, &source.back, &source.forward).ok()?;
+        let title = custom_title.filter(|t| validate_title(Some(t.as_str())).is_ok());
+        let latest = self.tabs.iter().map(|tab| tab.id).max().unwrap_or_default();
+        let id = self.last_id.max(latest).checked_add(1)?;
+        let pinned_count = self.tabs.iter().take_while(|tab| tab.pinned).count();
+        let insert_at = before
+            .and_then(|target_id| self.tabs.iter().position(|tab| tab.id == target_id))
+            .map(|idx| idx.max(pinned_count))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(
+            insert_at,
+            SavedPaneFolderTab {
+                id,
+                pinned: false,
+                custom_title: title,
+                point,
+                back: source.back.clone(),
+                forward: source.forward.clone(),
+            },
+        );
+        self.last_id = id;
+        self.active = Some(id);
+        Some(id)
+    }
+
     pub fn select(&mut self, id: u64) -> bool {
         if self.active == Some(id) || self.tab(id).is_none() {
             return false;
@@ -667,5 +704,31 @@ mod tests {
         model.validate().unwrap();
         model.slots[0].tabs[1].id = model.slots[0].tabs[0].id;
         assert!(model.validate().is_err());
+    }
+
+    #[test]
+    fn insert_before_respects_pinned_boundary_and_preserves_custom_title() {
+        let mut slot = SavedPaneFolderSlot::default();
+        let p1 = slot.append(&folder("pinned-a")).unwrap();
+        assert!(slot.set_pinned(p1, true));
+        let u1 = slot.append(&folder("ordinary-a")).unwrap();
+        let u2 = slot.append(&folder("ordinary-b")).unwrap();
+
+        // Inserting before a pinned tab clamps after the pinned section.
+        let inserted = slot
+            .insert_before(&folder("moved-in"), Some(p1), Some("自定义名".into()))
+            .unwrap();
+        let order: Vec<u64> = slot.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![p1, inserted, u1, u2]);
+        assert_eq!(slot.active, Some(inserted));
+        assert_eq!(slot.tab(inserted).unwrap().custom_title.as_deref(), Some("自定义名"));
+        assert!(!slot.tab(inserted).unwrap().pinned);
+        slot.validate().unwrap();
+
+        // Inserting before an ordinary tab places it right before that tab.
+        let before_u2 = slot.insert_before(&folder("before-b"), Some(u2), None).unwrap();
+        let order2: Vec<u64> = slot.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order2, vec![p1, inserted, u1, before_u2, u2]);
+        slot.validate().unwrap();
     }
 }

@@ -1,4 +1,4 @@
-use super::{embedded, move_layout_to_page, owner_session, set_active};
+use super::{close_pane, embedded, layout as pane_layout, move_layout_to_page, owner_session, set_active};
 use crate::{
     Browser, TabKind, chrome_context::Menu, chrome_ui, input, semantic, ui_catalog::Glyph, ui_style,
 };
@@ -14,6 +14,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[path = "folder_tab_drag.rs"]
 mod drag;
+pub(crate) use drag::FolderTabDrag;
 
 pub(super) type Shared = Rc<RefCell<SavedPaneFolderTabs>>;
 const STRIP_FOCUS: u64 = 64854;
@@ -29,6 +30,8 @@ pub(super) struct Strip {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     motion: crate::insertion_motion::Motion,
     rename: Rc<RefCell<Option<Rename>>>,
+    drop_hover: Rc<Cell<Option<Option<u64>>>>,
+    native_hover: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +142,96 @@ pub(super) fn at_position(browser: &Browser, position: Point<Pixels>, cx: &App) 
     };
     covered(browser).or_else(|| browser.tabs[browser.active].panes.model.visible()
         .find_map(|peer| covered(peer.read(cx))))
+}
+
+/// Resolve the specific folder-tab ID (`before: Option<u64>`) under `position` in `target`'s strip.
+pub(super) fn tab_at_position(
+    owner: &Browser,
+    target: Target,
+    position: Point<Pixels>,
+    cx: &App,
+) -> Option<u64> {
+    let (tab_index, physical) = physical_for_target(owner, target)?;
+    let strip = if physical == 0 {
+        owner.tabs[tab_index].panes.folder_strip.clone()
+    } else {
+        let peer = owner.tabs[tab_index].panes.model.peers.get(physical - 1)?;
+        strip(peer.read(cx))
+    };
+    let x = f32::from(position.x);
+    let motion = strip.motion.borrow();
+    let tabs = owner.tabs[tab_index].panes.folder_tabs.borrow();
+    let slot = &tabs.slots[target.slot];
+    for (idx, tab) in slot.tabs.iter().enumerate() {
+        if let Some((left, width)) = motion.tab_bounds(tab.id)
+            && x >= left
+            && x < left + width
+        {
+            return if x >= left + width / 2. {
+                slot.tabs.get(idx + 1).map(|next| next.id)
+            } else {
+                Some(tab.id)
+            };
+        }
+    }
+    None
+}
+
+/// Perform same-pane folder-tab reorder when `pane_drop`'s overlay catches the drop in split view.
+pub(super) fn reorder_from_overlay(
+    owner: &mut Browser,
+    target: Target,
+    drag: &FolderTabDrag,
+    destination: Option<u64>,
+    window: &Window,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let Some((tab_index, physical)) = physical_for_target(owner, target) else {
+        return false;
+    };
+    if tab_index != owner.active {
+        return false;
+    }
+    let valid = owner.tabs[tab_index]
+        .panes
+        .folder_tabs
+        .borrow()
+        .slots[target.slot]
+        .reorder_indices(drag.tab, destination)
+        .is_some();
+    if !valid {
+        return false;
+    }
+    let target_strip = if physical == 0 {
+        owner.tabs[tab_index].panes.folder_strip.clone()
+    } else if let Some(peer) = owner.tabs[tab_index].panes.model.peers.get(physical - 1) {
+        strip(peer.read(cx))
+    } else {
+        return false;
+    };
+    let left = f32::from(window.mouse_position().x - drag.pick_x.get());
+    target_strip.motion.borrow_mut().prepare_tab_drop(drag.tab, left);
+    run_owner(owner, target, Action::Reorder(drag.tab, destination), cx);
+    true
+}
+
+pub(super) fn can_reorder_same_pane(
+    owner: &Browser,
+    target: Target,
+    drag: &FolderTabDrag,
+    destination: Option<u64>,
+) -> bool {
+    let Some((tab_index, _)) = physical_for_target(owner, target) else {
+        return false;
+    };
+    tab_index == owner.active
+        && owner.tabs[tab_index]
+            .panes
+            .folder_tabs
+            .borrow()
+            .slots[target.slot]
+            .reorder_indices(drag.tab, destination)
+            .is_some()
 }
 
 pub(super) fn accept_reference(
@@ -976,6 +1069,8 @@ fn tab_face(theme: &fm_contracts::ThemeSnapshot, pinned: bool, selected: bool, t
 
 fn row_tab(
     browser: &Browser,
+    outer_owner: WeakEntity<Browser>,
+    group: u64,
     target: Target,
     tab: &SavedPaneFolderTab,
     selected: bool,
@@ -1021,7 +1116,9 @@ fn row_tab(
         .tab_stop(true)
         .when(strip_selected, |d| d.border_color(rgb(theme.focus)))
         .focus(|d| d.border_color(rgb(theme.focus)))
-        .when(draggable, |face| drag::source(face, cx.entity_id(), target, id, preview))
+        .when(draggable, |face| {
+            drag::source(face, outer_owner, group, cx.entity_id(), target, id, tab.pinned, preview)
+        })
         .tooltip(move |_, cx| {
             cx.new(|_| ui_style::Hint {
                 text: hint.clone(),
@@ -1244,16 +1341,21 @@ pub(super) fn controls(
     let titles: Vec<_> = slot.tabs.iter().map(|tab| tab_title(tab, maximum_width, title_limit, &theme, w)).collect();
     let pitches: Vec<_> = slot.tabs.iter().zip(&titles).map(|(tab, title)| (tab.id, title.width + TAB_GAP))
         .chain([(0, 0.)]).collect();
+    let (outer_owner, group) = outer_owner_and_group(browser, cx);
+    let is_split = pane_layout(browser, cx) != super::Layout::Single;
     {
         let mut motion = strip.motion.borrow_mut();
         let now = std::time::Instant::now();
         if !cx.has_active_drag() || !w.is_window_active() {
             motion.cancel(now);
+            strip.drop_hover.set(None);
+            strip.native_hover.set(false);
         }
         motion.begin_tabs_with_widths(&pitches, now);
     }
+    let drop_highlighted =
+        cx.has_active_drag() && (strip.drop_hover.get().is_some() || strip.native_hover.get());
     let pinned = slot.tabs.iter().take_while(|tab| tab.pinned).count();
-    let ordinary = slot.tabs.len() - pinned;
     let viewport_scroll = strip.scroll.clone();
     let measured = strip.width.clone();
     let revealed = strip.revealed.clone();
@@ -1297,19 +1399,36 @@ pub(super) fn controls(
         );
     }
     for (tab, title) in slot.tabs.iter().zip(titles) {
+        let can_drag = if tab.pinned {
+            pinned > 1
+        } else {
+            slot.tabs.len() > 1 || is_split
+        };
         let item = row_tab(
             browser,
+            outer_owner.clone(),
+            group,
             target,
             tab,
             current_folder && slot.active == Some(tab.id),
             title,
             &strip,
-            if tab.pinned { pinned > 1 } else { ordinary > 1 },
+            can_drag,
             &strip_focus,
             w,
             cx,
         );
-        tabs = tabs.child(drag::destination(item, Some(tab.id), target, &sharing, &strip, &theme, w, cx));
+        tabs = tabs.child(drag::destination(
+            item,
+            Some(tab.id),
+            target,
+            outer_owner.clone(),
+            &sharing,
+            &strip,
+            &theme,
+            w,
+            cx,
+        ));
     }
     drop(record);
     let blank = browser.tab_folder_drop_target(div().id(("pane-folder-blank", target.slot)).w_full().h_full()
@@ -1319,7 +1438,21 @@ pub(super) fn controls(
                 cx.stop_propagation();
             }
         })), Some(target), cx).into_any_element();
-    tabs = tabs.child(drag::destination(blank, None, target, &sharing, &strip, &theme, w, cx).min_w(px(8.)));
+    tabs = tabs.child(
+        drag::destination(
+            blank,
+            None,
+            target,
+            outer_owner.clone(),
+            &sharing,
+            &strip,
+            &theme,
+            w,
+            cx,
+        )
+        .flex_1()
+        .min_w(px(12.)),
+    );
     tabs = tabs.child(
         canvas(
             move |bounds, _, cx| {
@@ -1339,18 +1472,39 @@ pub(super) fn controls(
         .size_full(),
     );
     let drop_bounds = strip.bounds.clone();
-    let title = div()
-        .relative()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .gap(px(2.))
-        .items_center()
-        .child(tabs)
-        .child(duplicate_tab_button(browser, target, can_duplicate, cx))
-        .child(canvas(move |bounds, _, _| drop_bounds.set(bounds),
-            |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+    let title = drag::strip_container(
+        div()
+            .id(("pane-folder-strip-drop", target.slot))
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(2.))
+            .items_center()
+            .rounded(px(ui_style::CornerRadii::new(&theme).control.max(5.)))
+            .border_1()
+            .border_color(if drop_highlighted {
+                rgb(theme.accent).into()
+            } else {
+                transparent_black()
+            })
+            .when(drop_highlighted, |d| d.bg(rgba((theme.accent << 8) | 0x22)))
+            .child(tabs)
+            .child(duplicate_tab_button(browser, target, can_duplicate, cx))
+            .child(
+                canvas(move |bounds, _, _| drop_bounds.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            ),
+        target,
+        outer_owner,
+        &sharing,
+        &strip,
+        cx,
+    );
     if let Some(frame) = &browser.accessibility_frame {
         Some(
             semantic::element(
@@ -1367,5 +1521,757 @@ pub(super) fn controls(
         )
     } else {
         Some(title.into_any_element())
+    }
+}
+
+fn outer_owner_and_group(browser: &Browser, cx: &Context<Browser>) -> (WeakEntity<Browser>, u64) {
+    if let Some(pane) = embedded(browser) {
+        if let Some((owner, group)) = pane.owner.borrow().clone() {
+            return (owner, group);
+        }
+    }
+    (cx.weak_entity(), browser.tabs[browser.active].session.id)
+}
+
+fn physical_for_target(owner: &Browser, target: Target) -> Option<(usize, usize)> {
+    let tab_index = owner.tabs.iter().position(|tab| tab.session.id == target.session)?;
+    let tab = &owner.tabs[tab_index];
+    let physical = tab
+        .panes
+        .folder_tabs
+        .borrow()
+        .physical_slots
+        .iter()
+        .position(|&slot| slot == target.slot)?;
+    (physical < tab.panes.model.geometry.layout.count()).then_some((tab_index, physical))
+}
+
+pub(super) fn source_physical_slot(
+    owner: &Browser,
+    owner_id: EntityId,
+    drag: &FolderTabDrag,
+) -> Option<usize> {
+    if drag.owner.entity_id() != owner_id {
+        return None;
+    }
+    let (tab_index, physical) = physical_for_target(owner, drag.pane)?;
+    (tab_index == owner.active && owner.tabs[tab_index].session.id == drag.group).then_some(physical)
+}
+
+pub(super) fn extract_folder_tab_snapshot(
+    owner: &Browser,
+    drag: &FolderTabDrag,
+) -> Option<(SavedTab, Option<String>, usize)> {
+    let tab_index = owner.tabs.iter().position(|tab| tab.session.id == drag.group)?;
+    let sharing = owner.tabs[tab_index].panes.folder_tabs.borrow();
+    let slot = &sharing.slots[drag.pane.slot];
+    let item = slot.tab(drag.tab)?;
+    if item.pinned {
+        return None;
+    }
+    Some((item.to_saved(), item.custom_title.clone(), slot.tabs.len()))
+}
+
+pub(super) fn can_accept_top_tab(
+    owner: &Browser,
+    drag: &crate::navigation::TabDrag,
+    target: Target,
+) -> bool {
+    if drag.handled.get()
+        || drag.session == target.session
+        || owner.session_closing.is_some()
+        || owner.approved_chrome.batch_closing_tabs
+    {
+        return false;
+    }
+    let Some((target_idx, _)) = physical_for_target(owner, target) else {
+        return false;
+    };
+    if target_idx != owner.active {
+        return false;
+    }
+    let Some(src_tab) = owner.tabs.iter().find(|tab| {
+        tab.session.id == drag.session
+            && tab.kind == TabKind::Directory
+            && tab.pending_tab_admission.is_none()
+            && tab.panes.model.peers.is_empty()
+            && drag.bound.is_some()
+            && tab.root_file == drag.bound
+            && !tab.unavailable
+    }) else {
+        return false;
+    };
+    let _ = src_tab;
+    owner.tabs[target_idx].panes.folder_tabs.borrow().slots[target.slot].tabs.len()
+        < fm_settings::TAB_LIMIT
+}
+
+fn insert_saved_into_pane(
+    owner: &mut Browser,
+    target: Target,
+    before: Option<u64>,
+    saved: SavedTab,
+    custom_title: Option<String>,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let Some((tab_index, physical)) = physical_for_target(owner, target) else {
+        return false;
+    };
+    if tab_index != owner.active
+        || owner.session_closing.is_some()
+        || owner.approved_chrome.batch_closing_tabs
+        || !available(owner, tab_index, cx)
+    {
+        return false;
+    }
+    let sharing = owner.tabs[tab_index].panes.folder_tabs.clone();
+    let peer = physical
+        .checked_sub(1)
+        .and_then(|i| owner.tabs[tab_index].panes.model.peers.get(i).cloned());
+    let apply_insert = |pane: &mut Browser, cx: &mut Context<Browser>| -> bool {
+        let current = pane.saved_folder_tab(pane.active);
+        let mut tabs = sharing.borrow_mut();
+        let slot = &mut tabs.slots[target.slot];
+        refresh(slot, current);
+        let previous = slot.clone();
+        if slot.insert_before(&saved, before, custom_title.clone()).is_none() {
+            return false;
+        }
+        drop(tabs);
+        if !super::super::transfer::locally_ready_to_close(pane)
+            || !switch_folder(pane, saved.clone(), cx)
+        {
+            sharing.borrow_mut().slots[target.slot] = previous;
+            return false;
+        }
+        pane.accessibility_epoch += 1;
+        cx.notify();
+        true
+    };
+    let inserted = if let Some(peer) = peer {
+        peer.update(cx, apply_insert)
+    } else {
+        apply_insert(owner, cx)
+    };
+    if inserted {
+        set_active(owner, physical, cx);
+        owner.persist_workspace(cx);
+        owner.accessibility_epoch += 1;
+        cx.notify();
+    }
+    inserted
+}
+
+/// Remove a moved folder-tab from its source pane slot.
+/// Returns `true` if removing it triggered an asynchronous primary-pane close (`slot == 0`),
+/// so callers switching the outer active tab can defer activation by one tick.
+pub(super) fn finish_remove_source_folder_tab(
+    owner: &mut Browser,
+    group: u64,
+    source: Target,
+    tab_id: u64,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let Some((tab_index, physical)) = physical_for_target(owner, source) else {
+        return false;
+    };
+    if owner.tabs[tab_index].session.id != group {
+        return false;
+    }
+    let sharing = owner.tabs[tab_index].panes.folder_tabs.clone();
+    let (was_active, next_saved, became_empty) = {
+        let mut tabs = sharing.borrow_mut();
+        let slot = &mut tabs.slots[source.slot];
+        let was_active = slot.active == Some(tab_id);
+        if !slot.close(tab_id) {
+            return false;
+        }
+        let next_saved = if was_active {
+            slot.active_tab().map(SavedPaneFolderTab::to_saved)
+        } else {
+            None
+        };
+        (was_active, next_saved, slot.tabs.is_empty())
+    };
+    let peer = physical
+        .checked_sub(1)
+        .and_then(|i| owner.tabs[tab_index].panes.model.peers.get(i).cloned());
+    if let Some(saved) = next_saved {
+        let nav = |pane: &mut Browser, cx: &mut Context<Browser>| {
+            if super::super::transfer::locally_ready_to_close(pane) {
+                let _ = switch_folder(pane, saved.clone(), cx);
+            }
+            pane.accessibility_epoch += 1;
+            cx.notify();
+        };
+        if let Some(peer_entity) = &peer {
+            peer_entity.update(cx, nav);
+        } else {
+            nav(owner, cx);
+        }
+    } else if was_active {
+        if let Some(peer_entity) = &peer {
+            peer_entity.update(cx, |_, cx| cx.notify());
+        }
+    }
+    let is_split = owner.tabs[tab_index].panes.model.geometry.layout != super::Layout::Single;
+    let can_close_emptied =
+        became_empty && is_split && (physical > 0 || !owner.top_tab_is_pinned(group, cx));
+    if can_close_emptied && tab_index == owner.active {
+        let peer_target = peer.as_ref().map(|p| {
+            let p_read = p.read(cx);
+            (p.entity_id(), p_read.tabs[p_read.active].session.id)
+        });
+        close_pane(owner, group, peer_target, false, cx);
+        return physical == 0;
+    }
+    owner.accessibility_epoch += 1;
+    owner.persist_workspace(cx);
+    cx.notify();
+    false
+}
+
+fn accept_top_tab_on_owner(
+    owner: &mut Browser,
+    target: Target,
+    before: Option<u64>,
+    source_session: u64,
+    bound: Option<LocatedFile>,
+    cx: &mut Context<Browser>,
+) -> bool {
+    if source_session == target.session {
+        return false;
+    }
+    let Some(src_index) = owner.tabs.iter().position(|tab| {
+        tab.session.id == source_session
+            && tab.kind == TabKind::Directory
+            && tab.pending_tab_admission.is_none()
+            && tab.panes.model.peers.is_empty()
+            && bound.is_some()
+            && tab.root_file == bound
+            && !tab.unavailable
+    }) else {
+        return false;
+    };
+    let Some(saved) = owner
+        .saved_tab(src_index)
+        .or_else(|| bound.as_ref().map(|file| new_folder_tab(owner, file, cx)))
+    else {
+        return false;
+    };
+    if !insert_saved_into_pane(owner, target, before, saved, None, cx) {
+        return false;
+    }
+    if !owner.top_tab_is_pinned(source_session, cx) {
+        owner.remove_moved_tab(source_session, cx);
+    }
+    crate::record(serde_json::json!({
+        "event": "top_tab_moved_into_pane_folder_tabs",
+        "source_session": source_session,
+        "target_session": target.session,
+        "target_slot": target.slot,
+    }));
+    true
+}
+
+pub(super) fn accept_top_tab_drop(
+    host: &mut Browser,
+    target: Target,
+    before: Option<u64>,
+    drag: &crate::navigation::TabDrag,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let source_session = drag.session;
+    let bound = drag.bound.clone();
+    if let Some(pane) = embedded(host) {
+        let Some((owner, _)) = pane.owner.borrow().clone() else {
+            return false;
+        };
+        if drag.source.entity_id() != owner.entity_id() {
+            return false;
+        }
+        let valid = owner
+            .upgrade()
+            .is_some_and(|o| can_accept_top_tab(o.read(cx), drag, target));
+        if !valid {
+            return false;
+        }
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |s, cx| {
+                accept_top_tab_on_owner(s, target, before, source_session, bound, cx);
+            });
+        });
+        return true;
+    }
+    if drag.source.entity_id() != cx.entity_id() || !can_accept_top_tab(host, drag, target) {
+        return false;
+    }
+    accept_top_tab_on_owner(host, target, before, source_session, bound, cx)
+}
+
+fn move_folder_tab_within_owner(
+    owner: &mut Browser,
+    source: Target,
+    tab_id: u64,
+    target: Target,
+    before: Option<u64>,
+    cx: &mut Context<Browser>,
+) -> bool {
+    if source == target || source.session != target.session {
+        return false;
+    }
+    let Some((tab_index, _)) = physical_for_target(owner, source) else {
+        return false;
+    };
+    if tab_index != owner.active {
+        return false;
+    }
+    let (saved, custom_title) = {
+        let tabs = owner.tabs[tab_index].panes.folder_tabs.borrow();
+        let Some(item) = tabs.slots[source.slot].tab(tab_id) else {
+            return false;
+        };
+        if item.pinned {
+            return false;
+        }
+        (item.to_saved(), item.custom_title.clone())
+    };
+    if !insert_saved_into_pane(owner, target, before, saved, custom_title, cx) {
+        return false;
+    }
+    finish_remove_source_folder_tab(owner, target.session, source, tab_id, cx);
+    // Re-focus the destination pane in case closing the emptied source pane shifted slots.
+    if let Some((idx, new_physical)) = physical_for_target(owner, target)
+        && idx == owner.active
+    {
+        set_active(owner, new_physical, cx);
+    }
+    crate::record(serde_json::json!({
+        "event": "pane_folder_tab_moved_across_panes",
+        "session": target.session,
+        "from_slot": source.slot,
+        "to_slot": target.slot,
+        "tab": tab_id,
+    }));
+    true
+}
+
+pub(super) fn accept_moved_folder_tab(
+    host: &mut Browser,
+    target: Target,
+    before: Option<u64>,
+    drag: &FolderTabDrag,
+    cx: &mut Context<Browser>,
+) -> bool {
+    if drag.pinned || drag.pane == target {
+        return false;
+    }
+    let (dest_owner, dest_group) = outer_owner_and_group(host, cx);
+    if target.session != dest_group {
+        return false;
+    }
+    let same_window = drag.owner.entity_id() == dest_owner.entity_id();
+    if same_window && drag.group == dest_group {
+        let source = drag.pane;
+        let tab_id = drag.tab;
+        if embedded(host).is_some() {
+            cx.defer(move |cx| {
+                let _ = dest_owner.update(cx, |owner, cx| {
+                    move_folder_tab_within_owner(owner, source, tab_id, target, before, cx);
+                });
+            });
+            return true;
+        }
+        return move_folder_tab_within_owner(host, source, tab_id, target, before, cx);
+    }
+    // Cross-window or cross-group move.
+    let src_owner = drag.owner.clone();
+    let Some(src_entity) = src_owner.upgrade() else {
+        return false;
+    };
+    let Some((saved, custom_title, _)) = extract_folder_tab_snapshot(src_entity.read(cx), drag) else {
+        return false;
+    };
+    let src_group = drag.group;
+    let src_pane = drag.pane;
+    let src_tab = drag.tab;
+    cx.defer(move |cx| {
+        let inserted = dest_owner
+            .update(cx, |owner, cx| {
+                insert_saved_into_pane(owner, target, before, saved, custom_title, cx)
+            })
+            .unwrap_or(false);
+        if inserted {
+            let _ = src_owner.update(cx, |owner, cx| {
+                finish_remove_source_folder_tab(owner, src_group, src_pane, src_tab, cx);
+            });
+        }
+    });
+    true
+}
+
+fn open_saved_as_top_tab(
+    dest: &mut Browser,
+    mut saved: SavedTab,
+    before: Option<u64>,
+    arrival_x: Option<f32>,
+    activate: bool,
+    cx: &mut Context<Browser>,
+) -> Result<u64, String> {
+    if !dest.is_primary
+        || dest.session_closing.is_some()
+        || dest.approved_chrome.batch_closing_tabs
+        || dest.tabs.len() >= fm_settings::TAB_LIMIT
+        || dest
+            .workspace
+            .as_ref()
+            .is_some_and(|b| b.embedded.is_some() || !b.ordinary_chrome)
+    {
+        return Err("Destination window cannot accept another tab".into());
+    }
+    saved.pinned = false;
+    let inserted = dest.add_tab_saved_expected(
+        saved.directory.path.clone(),
+        TabKind::Directory,
+        Some(&saved),
+        saved.directory.id,
+        cx,
+    )?;
+    let new_session = dest.tabs[inserted].session.id;
+    if let Some(before_id) = before
+        && let Some(pos) = dest.tabs.iter().position(|t| t.session.id == before_id)
+        && pos < inserted
+    {
+        let moved = dest.tabs.remove(inserted);
+        dest.tabs.insert(pos, moved);
+    }
+    if let Some(left) = arrival_x {
+        dest.functionality
+            .insertion
+            .borrow_mut()
+            .prepare_tab_drop(new_session, left);
+    }
+    if activate {
+        dest.activate_page_host(new_session, cx);
+    }
+    dest.persist_workspace(cx);
+    dest.accessibility_epoch += 1;
+    cx.notify();
+    Ok(new_session)
+}
+
+pub(crate) fn drop_folder_tab_onto_tabs(
+    s: &mut Browser,
+    drag: &FolderTabDrag,
+    before: Option<u64>,
+    cx: &mut Context<Browser>,
+) {
+    if !drag.can_leave_pane() {
+        return;
+    }
+    if drag.owner.entity_id() == cx.entity_id() {
+        drag.handled.set(true);
+        cx.stop_propagation();
+        let drag = drag.clone();
+        cx.defer(move |cx| {
+            drop_folder_tab_in_native_target(&drag, super::PaneDrop::Local(before), cx);
+        });
+        return;
+    }
+    if !s.is_primary
+        || s.session_closing.is_some()
+        || s.approved_chrome.batch_closing_tabs
+        || s.tabs.len() >= fm_settings::TAB_LIMIT
+        || s.workspace
+            .as_ref()
+            .is_some_and(|b| b.embedded.is_some() || !b.ordinary_chrome)
+    {
+        return;
+    }
+    drag.handled.set(true);
+    let drag = drag.clone();
+    let destination = cx.weak_entity();
+    cx.stop_propagation();
+    cx.defer(move |cx| {
+        drop_folder_tab_in_native_target(
+            &drag,
+            super::PaneDrop::OtherWindow(destination, before, None),
+            cx,
+        );
+    });
+}
+
+pub(crate) fn drop_folder_tab_in_native_target(
+    drag: &FolderTabDrag,
+    destination: super::PaneDrop,
+    cx: &mut App,
+) {
+    if drag.pinned {
+        return;
+    }
+    let Some(src_entity) = drag.owner.upgrade() else {
+        return;
+    };
+    let Some((saved, _title, _count)) = extract_folder_tab_snapshot(src_entity.read(cx), drag) else {
+        return;
+    };
+    let src_owner = drag.owner.clone();
+    let src_group = drag.group;
+    let src_pane = drag.pane;
+    let src_tab = drag.tab;
+    match destination {
+        super::PaneDrop::Local(before) => {
+            let _ = src_owner.update(cx, |s, cx| {
+                // Insert new top tab without switching active yet so primary-pane close sees the group active.
+                let new_session = match open_saved_as_top_tab(s, saved, before, None, false, cx) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        s.operation_error(error, cx);
+                        return;
+                    }
+                };
+                let deferred_primary_close =
+                    finish_remove_source_folder_tab(s, src_group, src_pane, src_tab, cx);
+                if deferred_primary_close {
+                    let owner = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            s.activate_page_host(new_session, cx);
+                        });
+                    });
+                } else {
+                    s.activate_page_host(new_session, cx);
+                }
+                crate::record(serde_json::json!({
+                    "event": "pane_folder_tab_extracted_to_top",
+                    "group": src_group,
+                    "slot": src_pane.slot,
+                    "new_session": new_session,
+                }));
+            });
+        }
+        super::PaneDrop::OtherWindow(dest_weak, before, arrival_x) => {
+            let created = dest_weak
+                .update(cx, |dest, cx| {
+                    open_saved_as_top_tab(dest, saved, before, arrival_x, true, cx)
+                })
+                .ok()
+                .and_then(Result::ok);
+            if created.is_some() {
+                let _ = src_owner.update(cx, |s, cx| {
+                    finish_remove_source_folder_tab(s, src_group, src_pane, src_tab, cx);
+                });
+            }
+        }
+        super::PaneDrop::Desktop(point) => {
+            let (root, target_path, theme, operations, display) = {
+                let s = src_entity.read(cx);
+                (
+                    s.root.clone(),
+                    s.target.clone(),
+                    s.theme.clone(),
+                    s.operations.clone(),
+                    s.display,
+                )
+            };
+            let shell = match super::super::host::open_transfer(
+                root,
+                target_path,
+                theme,
+                operations,
+                display,
+                point,
+                cx,
+            ) {
+                Ok(shell) => shell,
+                Err(error) => {
+                    let _ = src_owner.update(cx, |s, cx| s.operation_error(error, cx));
+                    return;
+                }
+            };
+            let home_seed = shell.home;
+            let loaded = shell
+                .panel
+                .update(cx, |dest, cx| {
+                    let new_session = open_saved_as_top_tab(dest, saved, None, None, true, cx)?;
+                    if let Some(home_idx) = dest.tabs.iter().position(|t| t.session.id == home_seed) {
+                        dest.close_tab_at(home_idx, cx);
+                    }
+                    dest.activate_page_host(new_session, cx);
+                    Ok::<_, String>(new_session)
+                })
+                .ok()
+                .and_then(Result::ok);
+            if loaded.is_some() {
+                shell.begin_handoff();
+                shell.commit(cx);
+                let _ = src_owner.update(cx, |s, cx| {
+                    finish_remove_source_folder_tab(s, src_group, src_pane, src_tab, cx);
+                });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn native_folder_strip(
+    owner: &Browser,
+    point: Point<Pixels>,
+    cx: &App,
+) -> Option<Target> {
+    if !owner.is_primary || embedded(owner).is_some() {
+        return None;
+    }
+    at_position(owner, point, cx)
+}
+
+#[cfg(windows)]
+pub(crate) fn native_folder_hover(
+    owner: &Browser,
+    target: Option<Target>,
+    cx: &mut Context<Browser>,
+) {
+    let tab = &owner.tabs[owner.active];
+    let primary_target = capture(owner, cx).map(|(t, _)| t);
+    let primary_hit = target.is_some() && target == primary_target;
+    let mut changed = tab.panes.folder_strip.native_hover.replace(primary_hit) != primary_hit;
+    for peer in tab.panes.model.visible() {
+        let peer_target = capture(peer.read(cx), cx).map(|(t, _)| t);
+        let hit = target.is_some() && target == peer_target;
+        let peer_strip = strip(peer.read(cx));
+        if peer_strip.native_hover.replace(hit) != hit {
+            changed = true;
+            peer.update(cx, |_, cx| cx.notify());
+        }
+    }
+    if changed {
+        cx.notify();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn drop_folder_tab_to_native_folder_strip(
+    drag: &FolderTabDrag,
+    dest_owner: &WeakEntity<Browser>,
+    target: Target,
+    cx: &mut App,
+) {
+    if drag.pinned {
+        return;
+    }
+    let Some(src_entity) = drag.owner.upgrade() else {
+        return;
+    };
+    let Some((saved, custom_title, _)) = extract_folder_tab_snapshot(src_entity.read(cx), drag) else {
+        return;
+    };
+    let inserted = dest_owner
+        .update(cx, |dest, cx| {
+            native_folder_hover(dest, None, cx);
+            insert_saved_into_pane(dest, target, None, saved, custom_title, cx)
+        })
+        .unwrap_or(false);
+    if inserted {
+        let src_group = drag.group;
+        let src_pane = drag.pane;
+        let src_tab = drag.tab;
+        let _ = drag.owner.update(cx, |s, cx| {
+            finish_remove_source_folder_tab(s, src_group, src_pane, src_tab, cx);
+        });
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn drop_folder_tab_to_native_split(
+    drag: &FolderTabDrag,
+    dest_owner: &WeakEntity<Browser>,
+    split: super::SplitDestination,
+    cx: &mut App,
+) {
+    if drag.pinned {
+        return;
+    }
+    let Some(src_entity) = drag.owner.upgrade() else {
+        return;
+    };
+    let Some((saved, _title, _)) = extract_folder_tab_snapshot(src_entity.read(cx), drag) else {
+        return;
+    };
+    let Some(file) = saved.directory.located() else {
+        return;
+    };
+    let src_owner = drag.owner.clone();
+    let src_group = drag.group;
+    let src_pane = drag.pane;
+    let src_tab = drag.tab;
+    let _ = dest_owner.update(cx, |dest, cx| {
+        if let Some(plan) = split.validate(dest) {
+            super::drop_zone::submit_external_folder_split(
+                dest,
+                split.session,
+                plan,
+                file,
+                (src_owner, src_group, src_pane, src_tab),
+                cx,
+            );
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn native_drop_top_tab(
+    drag: &crate::navigation::TabDrag,
+    dest_owner: &WeakEntity<Browser>,
+    target: Target,
+    cx: &mut App,
+) {
+    let Some(src_entity) = drag.source.upgrade() else {
+        return;
+    };
+    let (saved, pinned_source, was_only_tab) = {
+        let src = src_entity.read(cx);
+        let Some(src_idx) = src.tabs.iter().position(|t| {
+            t.session.id == drag.session
+                && t.kind == TabKind::Directory
+                && t.panes.model.peers.is_empty()
+                && drag.bound.is_some()
+                && t.root_file == drag.bound
+                && !t.unavailable
+        }) else {
+            return;
+        };
+        let Some(saved) = src.saved_tab(src_idx) else {
+            return;
+        };
+        (saved, src.top_tab_is_pinned(drag.session, cx), src.tabs.len() == 1)
+    };
+    let inserted = dest_owner
+        .update(cx, |dest, cx| {
+            native_folder_hover(dest, None, cx);
+            insert_saved_into_pane(dest, target, None, saved, None, cx)
+        })
+        .unwrap_or(false);
+    if inserted && !pinned_source {
+        let session = drag.session;
+        let _ = drag.source.update(cx, |src, cx| {
+            if was_only_tab && src.tabs.len() == 1 {
+                if src.ensure_recovery_home(cx).is_ok() {
+                    let home_id = src.tabs.last().map(|t| t.session.id);
+                    if let Some(home_id) = home_id {
+                        src.activate_page_host(home_id, cx);
+                        if src.remove_moved_tab(session, cx) {
+                            super::super::host::close_merged_window(src, home_id, cx);
+                        }
+                    }
+                }
+            } else {
+                if src.tabs[src.active].session.id == session
+                    && let Some(other) = src.tabs.iter().find(|t| t.session.id != session).map(|t| t.session.id)
+                {
+                    src.activate_page_host(other, cx);
+                }
+                src.remove_moved_tab(session, cx);
+            }
+        });
     }
 }

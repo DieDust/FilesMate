@@ -16,7 +16,16 @@ mod tab_panes;
 pub(crate) use tab_panes::diagnostic_source_visible;
 pub(crate) use tab_panes::folder_strip_has_focus;
 pub(crate) use tab_panes::shift_focused_folder_tab;
-pub(crate) use tab_panes::{FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_dropped_folder_tabs, open_verified_folder_tab};
+pub(crate) use tab_panes::{
+    FolderTabDrag, FolderTabTarget, clicked_folder_tab_target, drop_folder_tab_in_native_target,
+    drop_folder_tab_onto_tabs, folder_tab_navigation_pin, open_dropped_folder_tabs,
+    open_verified_folder_tab,
+};
+#[cfg(windows)]
+pub(crate) use tab_panes::{
+    drop_folder_tab_to_native_folder_strip, drop_folder_tab_to_native_split, native_drop_top_tab,
+    native_folder_hover, native_folder_strip,
+};
 pub(crate) use tab_panes::{SidebarDestination, SidebarDrag};
 #[cfg(windows)]
 pub(crate) use tab_panes::{NativeSplit, can_split_drag, drop_native_tab, native_preview, native_split};

@@ -1,0 +1,1797 @@
+//! Always-on lightweight Diagnostic Flight Recorder & Interactive Debug Console.
+//!
+//! Architecture inspired by VS Code Developer Logs / JetBrains Diagnostic Bundles:
+//! - Always-on bounded in-memory ring buffer (1,500 structured events, ~300 KiB RAM,
+//!   zero disk I/O when Detailed Debug Mode is off) so non-reproducible bugs can STILL
+//!   be captured immediately after they happen.
+//! - Toggleable "详细调试模式 (持久化落盘)" that streams every event as rolling JSONL
+//!   under `%LOCALAPPDATA%\FilesMate\diagnostics\` (max 5 files x 4 MiB, auto-pruned).
+//! - Live state snapshot collector across all open FilesMate windows/panes/tabs
+//!   (directory path, rows, cache_len, pending_pages, relocating, ticket, revision, state).
+//! - One-click export of a self-contained report folder (`SUMMARY.md` + `events.jsonl`
+//!   + `live-state.json`) with optional deterministic privacy path masking (ideal when
+//!   sharing logs involving confidential drawings or work folders).
+
+use crate::{Browser, input, ui_catalog::Glyph, ui_style};
+use fm_contracts::ThemeSnapshot;
+use gpui::{prelude::*, *};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_MEMORY_EVENTS: usize = 1_500;
+const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LOG_FILES: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Category {
+    Action,
+    Directory,
+    Shell,
+    Window,
+    Anomaly,
+}
+
+impl Category {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Action => "用户操作",
+            Self::Directory => "目录状态",
+            Self::Shell => "系统/右键",
+            Self::Window => "窗口/焦点",
+            Self::Anomaly => "异常告警",
+        }
+    }
+
+    fn badge_colors(self, dark: bool) -> (u32, u32) {
+        match (self, dark) {
+            (Self::Anomaly, false) => (0xfee2e2, 0xb91c1c),
+            (Self::Anomaly, true) => (0x451a1a, 0xfca5a5),
+            (Self::Action, false) => (0xdcfce7, 0x15803d),
+            (Self::Action, true) => (0x143322, 0x86efac),
+            (Self::Directory, false) => (0xdbeafe, 0x1d4ed8),
+            (Self::Directory, true) => (0x172554, 0x93c5fd),
+            (Self::Shell, false) => (0xfef3c7, 0xb45309),
+            (Self::Shell, true) => (0x451a03, 0xfcd34d),
+            (Self::Window, false) => (0xf3e8ff, 0x7e22ce),
+            (Self::Window, true) => (0x3b0764, 0xd8b4fe),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct DiagEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub uptime_ms: u64,
+    pub time_label: String,
+    pub category: Category,
+    pub event: String,
+    pub summary: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct TabSnapshot {
+    pub index: usize,
+    pub active: bool,
+    pub session_id: u64,
+    pub kind: String,
+    pub directory: String,
+    pub load_state: String,
+    pub relocating: bool,
+    pub unavailable: bool,
+    pub sleeping: bool,
+    pub projection_current: bool,
+    pub directory_ticket: Option<String>,
+    pub query_generation: u64,
+    pub view_ticket: Option<String>,
+    pub view_revision: Option<u64>,
+    pub view_rows: usize,
+    pub view_total: usize,
+    pub view_selected: usize,
+    pub view_state: Option<String>,
+    pub cache_len: usize,
+    pub pending_pages: Vec<usize>,
+    pub pending_pages_age_ms: Option<u64>,
+    pub filter: String,
+    pub query: Option<String>,
+    pub sort: String,
+    pub blank_cache_anomaly: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct WindowSnapshot {
+    pub hwnd: isize,
+    pub role: String,
+    pub active_tab: usize,
+    pub tabs: Vec<TabSnapshot>,
+}
+
+struct Recorder {
+    started: Instant,
+    next_seq: u64,
+    events: VecDeque<DiagEvent>,
+    snapshots: BTreeMap<u64, WindowSnapshot>,
+    log_path: Option<PathBuf>,
+    log_bytes: u64,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            next_seq: 1,
+            events: VecDeque::with_capacity(512),
+            snapshots: BTreeMap::new(),
+            log_path: None,
+            log_bytes: 0,
+        }
+    }
+}
+
+static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
+static DEBUG_MODE: AtomicBool = AtomicBool::new(false);
+static DEBUG_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static REVISION: AtomicU64 = AtomicU64::new(1);
+static ANOMALY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct BrowserRegistry {
+    console: Option<WindowHandle<DiagnosticsView>>,
+}
+
+impl Global for BrowserRegistry {}
+
+fn recorder() -> &'static Mutex<Recorder> {
+    RECORDER.get_or_init(|| Mutex::new(Recorder::new()))
+}
+
+pub(crate) fn diagnostics_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("FilesMate").join("diagnostics")
+}
+
+fn flag_path() -> PathBuf {
+    diagnostics_dir().join("debug-mode.flag")
+}
+
+/// Initialize persisted debug-mode preference once at startup.
+pub(crate) fn init() {
+    if DEBUG_INITIALIZED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let enabled = flag_path().is_file();
+    DEBUG_MODE.store(enabled, Ordering::Release);
+    if enabled {
+        let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+        open_fresh_log_locked(&mut rec);
+    }
+    emit(
+        Category::Window,
+        "app.startup",
+        format!(
+            "FilesMate 启动完成（版本 {}，详细调试{}）",
+            crate::diagnostics::VERSION,
+            if enabled { "已开启" } else { "关闭" }
+        ),
+        format!(
+            "pid={} debug_mode={} elevated={}",
+            std::process::id(),
+            enabled,
+            is_elevated_safe()
+        ),
+        None,
+    );
+}
+
+fn is_elevated_safe() -> bool {
+    #[cfg(windows)]
+    {
+        fm_platform_windows::elevation::is_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn is_debug_mode() -> bool {
+    DEBUG_MODE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn anomaly_count() -> u64 {
+    ANOMALY_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_debug_mode(enabled: bool) {
+    DEBUG_INITIALIZED.store(true, Ordering::Release);
+    let prev = DEBUG_MODE.swap(enabled, Ordering::AcqRel);
+    let dir = diagnostics_dir();
+    let _ = fs::create_dir_all(&dir);
+    let flag = flag_path();
+    if enabled {
+        let _ = fs::write(&flag, b"enabled\n");
+        let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+        if rec.log_path.is_none() {
+            open_fresh_log_locked(&mut rec);
+        }
+        drop(rec);
+        if !prev {
+            emit(
+                Category::Action,
+                "diagnostics.debug_mode",
+                "已开启详细调试模式（实时落盘 JSONL 日志）",
+                format!("dir={}", dir.display()),
+                None,
+            );
+        }
+    } else {
+        let _ = fs::remove_file(&flag);
+        {
+            let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+            rec.log_path = None;
+            rec.log_bytes = 0;
+        }
+        if prev {
+            emit(
+                Category::Action,
+                "diagnostics.debug_mode",
+                "已关闭详细调试模式（仅保留内存黑匣子记录）",
+                String::new(),
+                None,
+            );
+        }
+    }
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn toggle_debug_mode() -> bool {
+    let next = !is_debug_mode();
+    set_debug_mode(next);
+    next
+}
+
+pub(crate) fn register_browser(_browser: WeakEntity<Browser>, cx: &mut App) {
+    if !cx.has_global::<BrowserRegistry>() {
+        cx.set_global(BrowserRegistry::default());
+    }
+}
+
+pub(crate) fn publish_window_snapshot(entity_id: u64, snapshot: WindowSnapshot) {
+    let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    rec.snapshots.insert(entity_id, snapshot);
+}
+
+pub(crate) fn unregister_window_snapshot(entity_id: u64) {
+    let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    rec.snapshots.remove(&entity_id);
+}
+
+pub(crate) fn collect_workspace_snapshot(_cx: &App) -> Vec<WindowSnapshot> {
+    let rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    rec.snapshots.values().cloned().collect()
+}
+
+fn format_local_hms_ms() -> (u64, String) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        let label = format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            st.hour, st.minute, st.second, st.milliseconds
+        );
+        return (ts_ms, label);
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = (ts_ms / 1000) % 86400;
+        let ms = ts_ms % 1000;
+        (
+            ts_ms,
+            format!(
+                "{:02}:{:02}:{:02}.{:03}",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60,
+                ms
+            ),
+        )
+    }
+}
+
+fn format_local_filename_stamp() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        return format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            st.year, st.month, st.day, st.hour, st.minute, st.second
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{s}")
+    }
+}
+
+fn prune_old_session_logs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with("session-") && name.ends_with(".jsonl") {
+                let mtime = e.metadata().ok()?.modified().ok().unwrap_or(UNIX_EPOCH);
+                Some((p, mtime))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= MAX_LOG_FILES {
+        return;
+    }
+    files.sort_by_key(|(_, t)| *t);
+    let drop_count = files.len().saturating_sub(MAX_LOG_FILES);
+    for (p, _) in files.into_iter().take(drop_count) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn open_fresh_log_locked(rec: &mut Recorder) {
+    let dir = diagnostics_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    prune_old_session_logs(&dir);
+    let stamp = format_local_filename_stamp();
+    let path = dir.join(format!("session-{stamp}-pid{}.jsonl", std::process::id()));
+    rec.log_path = Some(path);
+    rec.log_bytes = 0;
+}
+
+/// Record a structured diagnostic event into the always-on ring buffer
+/// (and immediately persist to rolling JSONL if Detailed Debug Mode is ON).
+pub(crate) fn emit(
+    category: Category,
+    event: impl Into<String>,
+    summary: impl Into<String>,
+    detail: impl Into<String>,
+    path: Option<String>,
+) {
+    let (ts_ms, time_label) = format_local_hms_ms();
+    let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    let seq = rec.next_seq;
+    rec.next_seq = rec.next_seq.wrapping_add(1);
+    let uptime_ms = rec.started.elapsed().as_millis() as u64;
+    let entry = DiagEvent {
+        seq,
+        ts_ms,
+        uptime_ms,
+        time_label,
+        category,
+        event: event.into(),
+        summary: summary.into(),
+        detail: detail.into(),
+        path,
+    };
+    if category == Category::Anomaly {
+        ANOMALY_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_debug_mode() {
+        if rec.log_path.is_none() || rec.log_bytes >= MAX_LOG_FILE_BYTES {
+            open_fresh_log_locked(&mut rec);
+        }
+        if let Some(log_path) = rec.log_path.clone() {
+            if let Ok(mut bytes) = serde_json::to_vec(&entry) {
+                bytes.push(b'\n');
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    if f.write_all(&bytes).is_ok() {
+                        rec.log_bytes = rec.log_bytes.saturating_add(bytes.len() as u64);
+                    }
+                }
+            }
+        }
+    }
+    if rec.events.len() >= MAX_MEMORY_EVENTS {
+        rec.events.pop_front();
+    }
+    rec.events.push_back(entry);
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Bridge low-level JSON trace payloads into the flight recorder when Detailed Debug Mode is ON.
+pub(crate) fn ingest_verbose_json(value: &serde_json::Value) {
+    if !is_debug_mode() {
+        return;
+    }
+    let event_name = value
+        .get("event")
+        .and_then(|v| v.as_str())
+        .unwrap_or("trace");
+    // Skip high-frequency paint/input hover noise to keep logs crisp and readable.
+    if matches!(
+        event_name,
+        "window_theme" | "input_drag_start" | "sort_viewport_frame"
+    ) {
+        return;
+    }
+    let category = if event_name.contains("error")
+        || event_name.contains("failed")
+        || event_name.contains("unavailable")
+        || event_name.contains("rejected")
+        || event_name.contains("discarded")
+    {
+        Category::Anomaly
+    } else if event_name.contains("shell") || event_name.contains("context") || event_name.contains("system_") {
+        Category::Shell
+    } else if event_name.contains("directory")
+        || event_name.contains("root_")
+        || event_name.contains("hidden_")
+        || event_name.contains("tab_")
+        || event_name.contains("index_")
+    {
+        Category::Directory
+    } else {
+        Category::Window
+    };
+    let mut detail = serde_json::to_string(value).unwrap_or_default();
+    if detail.len() > 360 {
+        detail = format!("{}…", detail.chars().take(360).collect::<String>());
+    }
+    emit(category, event_name, format!("[trace] {event_name}"), detail, None);
+}
+
+pub(crate) fn snapshot_events() -> Vec<DiagEvent> {
+    let rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    rec.events.iter().cloned().collect()
+}
+
+pub(crate) fn clear_events() {
+    let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    rec.events.clear();
+    ANOMALY_COUNT.store(0, Ordering::Relaxed);
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Deterministic privacy masking for paths when sharing diagnostic reports:
+/// preserves drive letters and file extensions while replacing folder/file names
+/// with stable short hashes (e.g. `D:\[dir#a1b2]\[file#c3d4].dwg`).
+pub(crate) fn mask_path_string(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let sep = if raw.contains('\\') { '\\' } else { '/' };
+    let mut parts = Vec::new();
+    let segments: Vec<&str> = raw.split(['\\', '/']).collect();
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            parts.push(String::new());
+            continue;
+        }
+        // Preserve Windows drive prefix (e.g. `C:`) and UNC/verbatim marker (`?`)
+        if idx == 0 && seg.len() == 2 && seg.as_bytes()[1] == b':' {
+            parts.push((*seg).to_owned());
+            continue;
+        }
+        if *seg == "?" || *seg == "." || *seg == ".." {
+            parts.push((*seg).to_owned());
+            continue;
+        }
+        let lower = seg.to_lowercase();
+        let digest = Sha256::digest(lower.as_bytes());
+        let tag = format!("{:02x}{:02x}", digest[0], digest[1]);
+        if idx == last_idx {
+            if let Some((_, ext)) = seg.rsplit_once('.') {
+                if !ext.is_empty() && ext.len() <= 12 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    parts.push(format!("[item#{tag}].{ext}"));
+                    continue;
+                }
+            }
+            parts.push(format!("[item#{tag}]"));
+        } else {
+            parts.push(format!("[dir#{tag}]"));
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+fn sanitize_event(ev: &DiagEvent, mask: bool) -> DiagEvent {
+    if !mask {
+        return ev.clone();
+    }
+    let mut out = ev.clone();
+    if let Some(p) = out.path.as_ref() {
+        let masked = mask_path_string(p);
+        out.summary = out.summary.replace(p, &masked);
+        out.detail = out.detail.replace(p, &masked);
+        out.path = Some(masked);
+    }
+    out
+}
+
+fn sanitize_windows(windows: &[WindowSnapshot], mask: bool) -> Vec<WindowSnapshot> {
+    if !mask {
+        return windows.to_vec();
+    }
+    windows
+        .iter()
+        .map(|w| WindowSnapshot {
+            hwnd: w.hwnd,
+            role: w.role.clone(),
+            active_tab: w.active_tab,
+            tabs: w
+                .tabs
+                .iter()
+                .map(|t| {
+                    let mut c = t.clone();
+                    c.directory = mask_path_string(&c.directory);
+                    if !c.filter.is_empty() {
+                        c.filter = "[masked]".into();
+                    }
+                    if c.query.is_some() {
+                        c.query = Some("[masked]".into());
+                    }
+                    c
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Export a self-contained diagnostic bundle (`SUMMARY.md`, `events.jsonl`, `live-state.json`).
+pub(crate) fn export_report(
+    mask_paths: bool,
+    live_windows: &[WindowSnapshot],
+) -> Result<PathBuf, String> {
+    export_report_to(&diagnostics_dir(), mask_paths, live_windows)
+}
+
+pub(crate) fn export_report_to(
+    base_dir: &Path,
+    mask_paths: bool,
+    live_windows: &[WindowSnapshot],
+) -> Result<PathBuf, String> {
+    let stamp = format_local_filename_stamp();
+    let dir = base_dir.join(format!("report-{stamp}-pid{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建诊断报告目录：{e}"))?;
+
+    let raw_events = snapshot_events();
+    let events: Vec<DiagEvent> = raw_events
+        .iter()
+        .map(|e| sanitize_event(e, mask_paths))
+        .collect();
+    let windows = sanitize_windows(live_windows, mask_paths);
+    let anomalies: Vec<&DiagEvent> = events
+        .iter()
+        .filter(|e| e.category == Category::Anomaly)
+        .collect();
+
+    // 1. events.jsonl
+    let events_path = dir.join("events.jsonl");
+    let mut ef = File::create(&events_path).map_err(|e| format!("写入 events.jsonl 失败：{e}"))?;
+    for ev in &events {
+        if let Ok(mut line) = serde_json::to_vec(ev) {
+            line.push(b'\n');
+            ef.write_all(&line)
+                .map_err(|e| format!("写入事件行失败：{e}"))?;
+        }
+    }
+
+    // 2. live-state.json
+    let state_payload = serde_json::json!({
+        "version": crate::diagnostics::VERSION,
+        "pid": std::process::id(),
+        "elevated": is_elevated_safe(),
+        "debug_mode": is_debug_mode(),
+        "masked_paths": mask_paths,
+        "event_count": events.len(),
+        "anomaly_count": anomalies.len(),
+        "windows": windows,
+    });
+    let state_path = dir.join("live-state.json");
+    let state_bytes = serde_json::to_vec_pretty(&state_payload)
+        .map_err(|e| format!("序列化实时状态失败：{e}"))?;
+    fs::write(&state_path, state_bytes).map_err(|e| format!("写入 live-state.json 失败：{e}"))?;
+
+    // 3. SUMMARY.md (human-readable Chinese diagnostic digest)
+    let mut md = String::new();
+    md.push_str("# FilesMate 诊断报告\n\n");
+    md.push_str(&format!("- **版本**：`{}`\n", crate::diagnostics::VERSION));
+    md.push_str(&format!("- **进程 PID**：`{}`\n", std::process::id()));
+    md.push_str(&format!(
+        "- **运行权限**：{}\n",
+        if is_elevated_safe() { "管理员" } else { "标准用户" }
+    ));
+    md.push_str(&format!(
+        "- **详细调试落盘**：{}\n",
+        if is_debug_mode() { "已开启" } else { "未开启（内存黑匣子）" }
+    ));
+    md.push_str(&format!(
+        "- **路径隐私脱敏**：{}\n",
+        if mask_paths { "已脱敏" } else { "保留原始路径" }
+    ));
+    md.push_str(&format!(
+        "- **已记录事件**：{} 条（异常告警 **{}** 条）\n\n",
+        events.len(),
+        anomalies.len()
+    ));
+
+    md.push_str("## 1. 异常告警汇总\n\n");
+    if anomalies.is_empty() {
+        md.push_str("（本轮未检测到异常告警）\n\n");
+    } else {
+        for a in anomalies.iter().rev().take(30) {
+            md.push_str(&format!(
+                "- `{}` **{}** — {} (`{}`)\n",
+                a.time_label, a.event, a.summary, a.detail
+            ));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## 2. 窗口与标签页实时快照\n\n");
+    if windows.is_empty() {
+        md.push_str("（无活动窗口快照）\n\n");
+    } else {
+        for (wi, w) in windows.iter().enumerate() {
+            md.push_str(&format!(
+                "### 窗口 #{}（{}，HWND={}，当前标签={}）\n\n",
+                wi + 1,
+                w.role,
+                w.hwnd,
+                w.active_tab
+            ));
+            md.push_str("| 标签 | 类型 | 目录 | 状态 | 视图行数 | 缓存行数 | 待加载页 | 重定位 | 投影一致 | 异常 |\n");
+            md.push_str("|---|---|---|---|---:|---:|---|---|---|---|\n");
+            for t in &w.tabs {
+                let mark = if t.active { "★" } else { "" };
+                let anomaly_flag = if t.blank_cache_anomaly { "⚠ 空白缓存" } else { "正常" };
+                md.push_str(&format!(
+                    "| {}{} | {} | `{}` | {} | {} | {} | {:?} | {} | {} | {} |\n",
+                    mark,
+                    t.index,
+                    t.kind,
+                    t.directory.replace('|', "/"),
+                    t.load_state.replace('|', "/"),
+                    t.view_rows,
+                    t.cache_len,
+                    t.pending_pages,
+                    t.relocating,
+                    t.projection_current,
+                    anomaly_flag
+                ));
+            }
+            md.push('\n');
+        }
+    }
+
+    md.push_str("## 3. 最近 80 条关键时间线\n\n");
+    md.push_str("| 时间 | 类别 | 事件 | 摘要 | 详情 |\n");
+    md.push_str("|---|---|---|---|---|\n");
+    for ev in events.iter().rev().take(80) {
+        let det = ev.detail.replace('|', "/").replace('\n', " ");
+        let sum = ev.summary.replace('|', "/").replace('\n', " ");
+        md.push_str(&format!(
+            "| `{}` | {} | `{}` | {} | `{}` |\n",
+            ev.time_label,
+            ev.category.label(),
+            ev.event,
+            sum,
+            det
+        ));
+    }
+    fs::write(dir.join("SUMMARY.md"), md).map_err(|e| format!("写入 SUMMARY.md 失败：{e}"))?;
+
+    emit(
+        Category::Action,
+        "diagnostics.export",
+        format!("已导出诊断报告（{} 条事件，{} 条异常）", events.len(), anomalies.len()),
+        format!("path={} masked={mask_paths}", dir.display()),
+        Some(dir.display().to_string()),
+    );
+    Ok(dir)
+}
+
+/// Open (or focus existing) Live Diagnostic & Debug Console window.
+pub(crate) fn open_console(theme: Entity<ThemeSnapshot>, cx: &mut App) {
+    if !cx.has_global::<BrowserRegistry>() {
+        cx.set_global(BrowserRegistry::default());
+    }
+    if let Some(existing) = cx.global::<BrowserRegistry>().console {
+        let revived = existing
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                cx.notify();
+            })
+            .is_ok();
+        if revived {
+            return;
+        }
+        cx.global_mut::<BrowserRegistry>().console = None;
+    }
+
+    let handle = cx.open_window(
+        WindowOptions {
+            #[cfg(windows)]
+            clip_composition_corners: true,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(960.), px(640.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("FilesMate · 诊断与调试台".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            show: true,
+            focus: true,
+            is_resizable: true,
+            is_minimizable: true,
+            window_min_size: Some(size(px(720.), px(480.))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            crate::ui_scale::observe(window, cx);
+            cx.new(|cx| DiagnosticsView::new(theme, window, cx))
+        },
+    );
+    if let Ok(win) = handle {
+        cx.global_mut::<BrowserRegistry>().console = Some(win);
+    }
+}
+
+fn reveal_folder_in_explorer(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+}
+
+struct DiagnosticsView {
+    theme: Entity<ThemeSnapshot>,
+    filter_input: Entity<input::Input>,
+    category_filter: Option<Category>,
+    newest_first: bool,
+    mask_paths: bool,
+    last_revision: u64,
+    last_export: Option<Result<PathBuf, String>>,
+    copied_seq: Option<u64>,
+    copied_export: bool,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    _sub: Subscription,
+}
+
+impl DiagnosticsView {
+    fn new(
+        theme: Entity<ThemeSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input = cx.new(|cx| {
+            let mut i = input::Input::new("筛选关键词（如 异常、右键、rebind、cache、.dwg）…", theme.clone(), cx);
+            i.chrome = false;
+            i.role = input::InputRole::ChromeField;
+            i
+        });
+        let sub = cx.observe(&filter_input, |_, _, cx| cx.notify());
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+
+        // Refresh live timeline smoothly every 400ms while this console window is open.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let rev = revision();
+            let alive = this.update(cx, |view, cx| {
+                if view.last_revision != rev {
+                    view.last_revision = rev;
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            theme,
+            filter_input,
+            category_filter: None,
+            newest_first: true,
+            mask_paths: false,
+            last_revision: revision(),
+            last_export: None,
+            copied_seq: None,
+            copied_export: false,
+            scroll: ScrollHandle::new(),
+            focus,
+            _sub: sub,
+        }
+    }
+
+    fn trigger_mark_issue(&mut self, cx: &mut Context<Self>) {
+        let snap = collect_workspace_snapshot(cx);
+        let tab_count: usize = snap.iter().map(|w| w.tabs.len()).sum();
+        let blank_tabs: usize = snap
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter(|t| t.blank_cache_anomaly)
+            .count();
+        let summary_bits: Vec<String> = snap
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter(|t| t.active)
+            .map(|t| {
+                format!(
+                    "[{}] rows={} cache={} pending={:?} reloc={} cur={} state={}",
+                    Path::new(&t.directory)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| t.directory.clone()),
+                    t.view_rows,
+                    t.cache_len,
+                    t.pending_pages,
+                    t.relocating,
+                    t.projection_current,
+                    t.load_state
+                )
+            })
+            .collect();
+        emit(
+            if blank_tabs > 0 {
+                Category::Anomaly
+            } else {
+                Category::Action
+            },
+            "user.mark_issue",
+            format!(
+                "★ 用户标记问题时刻（{} 个窗口 / {} 个标签，异常空白标签 {}）",
+                snap.len(),
+                tab_count,
+                blank_tabs
+            ),
+            summary_bits.join(" | "),
+            None,
+        );
+        self.last_revision = revision();
+        cx.notify();
+    }
+
+    fn trigger_export(&mut self, cx: &mut Context<Self>) {
+        let snap = collect_workspace_snapshot(cx);
+        self.last_export = Some(export_report(self.mask_paths, &snap));
+        self.copied_export = false;
+        self.last_revision = revision();
+        cx.notify();
+    }
+}
+
+impl Render for DiagnosticsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme.read(cx).clone();
+        let dark = t.skin == fm_contracts::Skin::Dark;
+        let border = rgb(ui_style::blend(t.border, t.panel, 0.72));
+        let hover_bg = ui_style::blend(t.raised, t.text, if dark { 0.1 } else { 0.05 });
+        let chip_bg = ui_style::blend(t.raised, t.panel, 0.5);
+        let debug_on = is_debug_mode();
+        let maximized = window.is_maximized();
+
+        let all_events = snapshot_events();
+        let total_events = all_events.len();
+        let total_anomalies = all_events
+            .iter()
+            .filter(|e| e.category == Category::Anomaly)
+            .count();
+
+        let query = self.filter_input.read(cx).buffer.text.trim().to_lowercase();
+        let mut filtered: Vec<DiagEvent> = all_events
+            .into_iter()
+            .filter(|e| self.category_filter.is_none_or(|c| e.category == c))
+            .filter(|e| {
+                if query.is_empty() {
+                    return true;
+                }
+                e.summary.to_lowercase().contains(&query)
+                    || e.detail.to_lowercase().contains(&query)
+                    || e.event.to_lowercase().contains(&query)
+                    || e.path
+                        .as_ref()
+                        .is_some_and(|p| p.to_lowercase().contains(&query))
+            })
+            .collect();
+        if self.newest_first {
+            filtered.reverse();
+        }
+        let filtered_count = filtered.len();
+        // Bound painted rows in DOM for silky-smooth rendering even at 1,500 events.
+        let display_rows: Vec<DiagEvent> = filtered.into_iter().take(250).collect();
+
+        let live_windows = collect_workspace_snapshot(cx);
+        let live_tab_count: usize = live_windows.iter().map(|w| w.tabs.len()).sum();
+        let live_blank_count: usize = live_windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .filter(|tab| tab.blank_cache_anomaly)
+            .count();
+
+        let make_filter_pill = |id: &'static str, label: String, target: Option<Category>| {
+            let active = self.category_filter == target;
+            div()
+                .id(id)
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .when(active, |d| {
+                    d.bg(rgb(t.accent))
+                        .text_color(rgb(0xffffff))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.bg(rgb(chip_bg))
+                        .text_color(rgb(t.text))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.category_filter = target;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        div()
+            .id("filesmate-diagnostics-console")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(rgb(t.panel))
+            .text_color(rgb(t.text))
+            .font(ui_style::font(&t))
+            .text_size(px(12.5))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|view, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape"
+                    && view.filter_input.read(cx).buffer.text.trim().is_empty()
+                {
+                    window.remove_window();
+                    cx.stop_propagation();
+                }
+            }))
+            // Native-style draggable window titlebar with Minimize / Maximize / Close
+            .child(
+                div()
+                    .w_full()
+                    .h(px(34.))
+                    .flex_none()
+                    .pl(px(14.))
+                    .pr(px(4.))
+                    .bg(ui_style::surface(&t, t.sidebar))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(ui_style::glyph(Glyph::Info, 13., t.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
+                                    .child("FilesMate · 诊断与调试台"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("diag-win-min")
+                                    .w(px(34.))
+                                    .h(px(26.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child(ui_style::glyph(Glyph::Minimize, 11., t.muted)),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-win-max")
+                                    .w(px(34.))
+                                    .h(px(26.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(|_, window, _| window.zoom_window())
+                                    .child(ui_style::glyph(
+                                        if maximized {
+                                            Glyph::RestoreWindow
+                                        } else {
+                                            Glyph::Maximize
+                                        },
+                                        11.,
+                                        t.muted,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-win-close")
+                                    .w(px(34.))
+                                    .h(px(26.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(rgba(0xe8112328)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(|_, window, _| window.remove_window())
+                                    .child(ui_style::glyph(Glyph::Close, 11., t.muted)),
+                            ),
+                    ),
+            )
+            // Primary diagnostic header & quick controls
+            .child(
+                div()
+                    .w_full()
+                    .py(px(12.))
+                    .px(px(16.))
+                    .bg(ui_style::surface(&t, t.raised))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded(px(8.))
+                                    .bg(rgba((t.accent << 8) | 0x22))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui_style::glyph(Glyph::Info, 15., t.accent)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("诊断与调试台"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(1.5))
+                                                    .rounded(px(99.))
+                                                    .bg(if debug_on {
+                                                        rgba((0x10b981 << 8) | 0x24)
+                                                    } else {
+                                                        rgba((t.muted << 8) | 0x1e)
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(if debug_on {
+                                                        if dark { 0x6ee7b7 } else { 0x047857 }
+                                                    } else {
+                                                        t.muted
+                                                    }))
+                                                    .child(if debug_on {
+                                                        "详细落盘记录中"
+                                                    } else {
+                                                        "黑匣子常驻（内存）"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.muted))
+                                            .child(format!(
+                                                "版本 {} · 窗口 {} · 标签 {} · 事件 {total_events} · 异常 {total_anomalies}",
+                                                crate::diagnostics::VERSION,
+                                                live_windows.len(),
+                                                live_tab_count
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("diag-toggle-debug")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if debug_on {
+                                        rgb(0x10b981)
+                                    } else {
+                                        border
+                                    })
+                                    .bg(if debug_on {
+                                        rgba((0x10b981 << 8) | 0x1c)
+                                    } else {
+                                        rgb(t.panel).into()
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if debug_on {
+                                        if dark { 0x6ee7b7 } else { 0x047857 }
+                                    } else {
+                                        t.text
+                                    }))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        toggle_debug_mode();
+                                        view.last_revision = revision();
+                                        cx.notify();
+                                    }))
+                                    .child(if debug_on {
+                                        "关闭详细调试"
+                                    } else {
+                                        "开启详细调试"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-toggle-mask")
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(if self.mask_paths {
+                                        rgb(t.accent)
+                                    } else {
+                                        border
+                                    })
+                                    .bg(rgb(t.panel))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if self.mask_paths { t.accent } else { t.muted }))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.mask_paths = !view.mask_paths;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.mask_paths {
+                                        "路径脱敏：开"
+                                    } else {
+                                        "路径脱敏：关"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-export-btn")
+                                    .h(px(30.))
+                                    .px(px(14.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(t.accent))
+                                    .text_color(rgb(0xffffff))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .child("一键导出诊断报告")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.trigger_export(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Export result banner (if exported)
+            .when_some(self.last_export.clone(), |d, res| {
+                d.child(match res {
+                    Ok(path) => {
+                        let open_path = path.clone();
+                        let copy_path = path.display().to_string();
+                        let copied = self.copied_export;
+                        div()
+                            .w_full()
+                            .px(px(16.))
+                            .py(px(8.))
+                            .bg(rgba((0x10b981 << 8) | 0x18))
+                            .border_b_1()
+                            .border_color(rgba((0x10b981 << 8) | 0x55))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if dark { 0x6ee7b7 } else { 0x065f46 }))
+                                    .child(format!(
+                                        "诊断报告已生成（含 SUMMARY.md + events.jsonl + live-state.json）：{}",
+                                        path.display()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("diag-open-report")
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(0x10b981))
+                                            .text_color(rgb(0xffffff))
+                                            .text_size(px(11.5))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, _| {
+                                                reveal_folder_in_explorer(&open_path);
+                                            })
+                                            .child("打开报告目录"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("diag-copy-report")
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(rgb(t.panel))
+                                            .text_size(px(11.5))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_path.clone(),
+                                                ));
+                                                view.copied_export = true;
+                                                cx.notify();
+                                            }))
+                                            .child(if copied { "已复制路径" } else { "复制路径" }),
+                                    ),
+                            )
+                    }
+                    Err(err) => div()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(rgba((0xef4444 << 8) | 0x18))
+                        .border_b_1()
+                        .border_color(rgba((0xef4444 << 8) | 0x55))
+                        .text_size(px(12.))
+                        .text_color(rgb(if dark { 0xfca5a5 } else { 0xb91c1c }))
+                        .child(format!("导出失败：{err}")),
+                })
+            })
+            // Live active-tab health bar + quick actions
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(rgb(t.panel))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(make_filter_pill(
+                                "diag-cat-all",
+                                format!("全部 ({total_events})"),
+                                None,
+                            ))
+                            .child(make_filter_pill(
+                                "diag-cat-anom",
+                                format!("异常 ({total_anomalies})"),
+                                Some(Category::Anomaly),
+                            ))
+                            .child(make_filter_pill(
+                                "diag-cat-act",
+                                "用户操作".into(),
+                                Some(Category::Action),
+                            ))
+                            .child(make_filter_pill(
+                                "diag-cat-dir",
+                                "目录状态".into(),
+                                Some(Category::Directory),
+                            ))
+                            .child(make_filter_pill(
+                                "diag-cat-shell",
+                                "系统/右键".into(),
+                                Some(Category::Shell),
+                            ))
+                            .child(make_filter_pill(
+                                "diag-cat-win",
+                                "窗口".into(),
+                                Some(Category::Window),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(live_blank_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(6.))
+                                        .bg(rgba((0xef4444 << 8) | 0x20))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(0xdc2626))
+                                        .child(format!("检测到 {live_blank_count} 个空白缓存标签")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("diag-mark-issue")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(0xd97706))
+                                    .bg(rgba((0xd97706 << 8) | 0x16))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if dark { 0xfcd34d } else { 0xb45309 }))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.trigger_mark_issue(cx);
+                                    }))
+                                    .child("★ 标记问题时刻"),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-open-log-dir")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(rgb(t.panel))
+                                    .text_size(px(11.5))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .flex()
+                                    .items_center()
+                                    .on_click(|_, _, _| {
+                                        reveal_folder_in_explorer(&diagnostics_dir());
+                                    })
+                                    .child("日志目录"),
+                            )
+                            .child(
+                                div()
+                                    .id("diag-clear-events")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(rgb(t.panel))
+                                    .text_size(px(11.5))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        clear_events();
+                                        view.last_revision = revision();
+                                        cx.notify();
+                                    }))
+                                    .child("清空"),
+                            ),
+                    ),
+            )
+            // Search filter row
+            .child(
+                div()
+                    .w_full()
+                    .h(px(38.))
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui_style::glyph(Glyph::Search, 14., t.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .child(self.filter_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("diag-sort-order")
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(rgb(chip_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.newest_first = !view.newest_first;
+                                cx.notify();
+                            }))
+                            .child(if self.newest_first {
+                                "排序：最新在前"
+                            } else {
+                                "排序：时间正序"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .child(format!("匹配 {filtered_count} 条")),
+                    ),
+            )
+            // Scrollable timeline
+            .child(
+                div()
+                    .id("diag-timeline-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .when(display_rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py(px(40.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(t.muted))
+                                .child("暂无匹配的诊断事件"),
+                        )
+                    })
+                    .children(display_rows.into_iter().map(|ev| {
+                        let (bg_hex, fg_hex) = ev.category.badge_colors(dark);
+                        let is_anomaly = ev.category == Category::Anomaly;
+                        let copied_this = self.copied_seq == Some(ev.seq);
+                        let json_copy = serde_json::to_string_pretty(&ev).unwrap_or_default();
+                        let seq = ev.seq;
+                        div()
+                            .id(("diag-row", ev.seq))
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(if is_anomaly {
+                                rgba((0xef4444 << 8) | 0x55)
+                            } else {
+                                rgba((t.border << 8) | 0x44)
+                            })
+                            .bg(if is_anomaly {
+                                Hsla::from(rgba((0xef4444 << 8) | if dark { 0x18 } else { 0x0c }))
+                            } else {
+                                ui_style::surface(&t, t.raised)
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(json_copy.clone()));
+                                view.copied_seq = Some(seq);
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family("Consolas")
+                                            .text_size(px(11.))
+                                            .text_color(rgb(t.muted))
+                                            .child(ev.time_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(bg_hex))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(fg_hex))
+                                            .child(ev.category.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(ev.summary),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(if copied_this { t.accent } else { t.muted }))
+                                            .child(if copied_this {
+                                                "已复制 JSON".to_owned()
+                                            } else {
+                                                ev.event
+                                            }),
+                                    ),
+                            )
+                            .when(!ev.detail.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .pl(px(82.))
+                                        .font_family("Consolas")
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.muted))
+                                        .truncate()
+                                        .child(ev.detail),
+                                )
+                            })
+                    })),
+            )
+            // Bottom helper tip
+            .child(
+                div()
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(16.))
+                    .border_t_1()
+                    .border_color(border)
+                    .bg(ui_style::surface(&t, t.raised))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child("提示：遇到偶发问题可直接点击「★ 标记问题时刻」并「一键导出诊断报告」发给开发者；点击任意日志行可复制完整 JSON。"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(340.))
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(format!("日志路径：{}", diagnostics_dir().display())),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn privacy_mask_preserves_drive_and_extension_deterministically() {
+        let a = mask_path_string(r"D:\机密项目\2025.12.27 叶片\250919-063386_叶片及进口罩.dwg");
+        let b = mask_path_string(r"D:\机密项目\2025.12.27 叶片\250919-063386_叶片及进口罩.dwg");
+        assert_eq!(a, b);
+        assert!(a.starts_with(r"D:\[dir#"));
+        assert!(a.ends_with(".dwg"));
+        assert!(!a.contains("叶片"));
+        assert!(!a.contains("机密"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn export_report_writes_summary_events_and_live_state_with_masking() {
+        let tmp = std::env::temp_dir().join(format!("fm-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        emit(
+            Category::Anomaly,
+            "test.blank_cache",
+            "测试空白缓存告警",
+            "rows=4 cache=0 path=D:\\Secret\\drawing.dwg",
+            Some(r"D:\Secret\drawing.dwg".into()),
+        );
+        let snap = vec![WindowSnapshot {
+            hwnd: 12345,
+            role: "主窗口".into(),
+            active_tab: 0,
+            tabs: vec![TabSnapshot {
+                index: 0,
+                active: true,
+                session_id: 99,
+                kind: "Directory".into(),
+                directory: r"D:\Secret\CAD".into(),
+                load_state: "Complete".into(),
+                relocating: false,
+                unavailable: false,
+                sleeping: false,
+                projection_current: true,
+                directory_ticket: Some("99:2".into()),
+                query_generation: 0,
+                view_ticket: Some("99:2".into()),
+                view_revision: Some(5),
+                view_rows: 4,
+                view_total: 4,
+                view_selected: 1,
+                view_state: Some("Complete".into()),
+                cache_len: 0,
+                pending_pages: vec![0],
+                pending_pages_age_ms: Some(2100),
+                filter: String::new(),
+                query: None,
+                sort: "Name".into(),
+                blank_cache_anomaly: true,
+            }],
+        }];
+        let out = export_report_to(&tmp, true, &snap).expect("export should succeed");
+        let summary = fs::read_to_string(out.join("SUMMARY.md")).expect("SUMMARY.md");
+        let events = fs::read_to_string(out.join("events.jsonl")).expect("events.jsonl");
+        let state = fs::read_to_string(out.join("live-state.json")).expect("live-state.json");
+        assert!(summary.contains("空白缓存"));
+        assert!(!summary.contains("Secret"));
+        assert!(!state.contains("Secret"));
+        assert!(events.contains("test.blank_cache"));
+        assert!(!events.contains("Secret"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

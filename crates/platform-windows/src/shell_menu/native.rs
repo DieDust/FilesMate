@@ -34,6 +34,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
+    fn GetUserDefaultUILanguage() -> u16;
 }
 pub(super) struct Apartment {
     previous_dpi: isize,
@@ -228,6 +229,13 @@ pub(super) fn validate_owner(request: &Request) -> Result<(), String> {
     }
     Ok(())
 }
+#[derive(Clone, Debug)]
+struct SelectedCommandHint {
+    id: u32,
+    verb: Option<String>,
+    is_new_folder: bool,
+}
+
 pub(super) struct NativeMenu {
     pub request: Request,
     menu: Menu,
@@ -242,6 +250,7 @@ pub(super) struct NativeMenu {
     window: Window,
     projection: RefCell<Option<super::projection::Projection>>,
     selected_receipt: std::cell::Cell<ProjectedSelectionState>,
+    selected_hint: RefCell<Option<SelectedCommandHint>>,
 }
 impl Drop for NativeMenu {
     fn drop(&mut self) {
@@ -305,6 +314,7 @@ impl NativeMenu {
             packaged: packaged::Commands::default(),
             projection: RefCell::new(None),
             selected_receipt: std::cell::Cell::new(ProjectedSelectionState::Legacy),
+            selected_hint: RefCell::new(None),
             closed: closed.clone(),
             _pidls: pidls,
             _folder: folder,
@@ -594,6 +604,20 @@ impl NativeMenu {
         let Some(selected) = selected? else {
             return Ok(None);
         };
+        if selected >= ID_FIRST && selected < ID_FIRST + self.allocated {
+            let offset = selected - ID_FIRST;
+            let verb = query_command_verb(&self.context, offset);
+            let label_info = find_menu_leaf_info(self.menu.0, selected);
+            let is_new_folder = is_new_folder_command(
+                verb.as_deref(),
+                label_info.as_ref().map(|(l, n)| (l.as_str(), *n)),
+            );
+            *self.selected_hint.borrow_mut() = Some(SelectedCommandHint {
+                id: selected,
+                verb,
+                is_new_folder,
+            });
+        }
         self.validate_id(selected)?;
         Ok(Some(selected - ID_FIRST))
     }
@@ -601,7 +625,19 @@ impl NativeMenu {
         if id < ID_FIRST || id >= ID_FIRST + self.allocated {
             return Err("Selected command is outside this menu instance".into());
         }
-        validate_leaf(self.menu.0, id)
+        if let Err(err) = validate_leaf(self.menu.0, id) {
+            // Dynamic Shell submenus (such as Windows "New -> Folder") may purge
+            // their submenu entries on WM_UNINITMENUPOPUP right after TrackPopupMenuEx
+            // returns the selected ID. Admit if the exact captured popup selection
+            // carries a verified Shell verb or New Folder leaf hint.
+            let admitted = self.selected_hint.borrow().as_ref().is_some_and(|hint| {
+                hint.id == id && (hint.verb.is_some() || hint.is_new_folder)
+            });
+            if !admitted {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
     /// Only the helper's second-phase authorization path calls this. Never tested
     /// against real verbs. Third-party changes are external, not coordinator receipts.
@@ -610,8 +646,14 @@ impl NativeMenu {
             return Err("Menu invocation is not admitted".into());
         }
         validate_owner(&self.request)?;
-        let live_node = admit_projected_selection(&self.selected_receipt,self.request.token,self.allocated,offset,
-            ||self.validate_id(offset.checked_add(ID_FIRST).ok_or("Command overflow")?))?;
+        let command_id = offset.checked_add(ID_FIRST).ok_or("Command overflow")?;
+        let live_node = admit_projected_selection(
+            &self.selected_receipt,
+            self.request.token,
+            self.allocated,
+            offset,
+            || self.validate_id(command_id),
+        )?;
         let checked = prepare(&self.request)?;
         if self
             .prepared
@@ -629,28 +671,288 @@ impl NativeMenu {
                 return Err("The selected native menu closed before invocation".into());
             }
         }
+        let target_dir = if self.request.target == Target::DirectoryBackground {
+            checked.paths.first().cloned()
+        } else {
+            checked.paths.first().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        };
+        let is_new_folder = self.request.target == Target::DirectoryBackground && {
+            let hinted = self
+                .selected_hint
+                .borrow()
+                .as_ref()
+                .filter(|h| h.id == command_id)
+                .map(|h| h.is_new_folder);
+            hinted.unwrap_or_else(|| {
+                let verb = query_command_verb(&self.context, offset);
+                let label_info = find_menu_leaf_info(self.menu.0, command_id);
+                is_new_folder_command(
+                    verb.as_deref(),
+                    label_info.as_ref().map(|(l, n)| (l.as_str(), *n)),
+                )
+            })
+        };
+        let before_entries = if is_new_folder {
+            target_dir.as_deref().and_then(snapshot_directory_entries)
+        } else {
+            None
+        };
         // Delete/rename verbs require releasing deny-delete leases. Shell is an
         // external API: it cannot provide our transactional identity/undo guarantee.
         self.prepared.take();
         drop(checked.leases);
-        if let Some(command) = self.packaged.get(offset + ID_FIRST) {
+        if let Some(command) = self.packaged.get(command_id) {
             return command.invoke(&checked.paths);
         }
+        let dir_wide = target_dir.as_deref().and_then(|dir| wide_path(dir).ok());
+        let dir_ansi = target_dir.as_deref().and_then(|dir| {
+            let text = strip_verbatim_prefix(dir);
+            if text.is_ascii() && !text.as_bytes().contains(&0) {
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                Some(bytes)
+            } else {
+                None
+            }
+        });
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
             fMask: 0x00004000 | 0x00000100, // UNICODE | NOASYNC; no ASYNCOK and no command string.
             hwnd: self.window.0,
             lpVerb: PCSTR(offset as usize as *const u8),
             lpVerbW: PCWSTR(offset as usize as *const u16),
+            lpDirectory: dir_ansi
+                .as_ref()
+                .map_or(PCSTR::null(), |b| PCSTR(b.as_ptr())),
+            lpDirectoryW: dir_wide
+                .as_ref()
+                .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        unsafe {
+        let invoke_result = unsafe {
             self.context
                 .InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast())
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+        if self.request.target == Target::DirectoryBackground {
+            // Give COM/Shell handlers a brief STA pump before the isolated helper exits.
+            pump_sta_briefly(Duration::from_millis(120));
+        }
+        if is_new_folder
+            && let Some(dir) = target_dir.as_deref()
+        {
+            let created_on_disk = before_entries
+                .as_ref()
+                .and_then(|before| {
+                    snapshot_directory_entries(dir)
+                        .map(|after| after.iter().any(|name| !before.contains(name)))
+                })
+                .unwrap_or(false);
+            if invoke_result.is_err() || !created_on_disk {
+                // Some Windows builds/configurations require an Explorer IFolderView site
+                // for CNewMenu::NewFolder. Guarantee creation directly and notify Shell.
+                create_fallback_new_folder(dir)?;
+                return Ok(());
+            }
+        }
+        invoke_result
     }
+}
+
+fn strip_verbatim_prefix(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn query_command_verb(context: &IContextMenu, offset: u32) -> Option<String> {
+    let mut verb = [0u16; 256];
+    unsafe {
+        context.GetCommandString(
+            offset as usize,
+            GCS_VERBW,
+            None,
+            windows::core::PSTR(verb.as_mut_ptr().cast()),
+            verb.len() as u32,
+        )
+    }
+    .ok()?;
+    let end = verb.iter().position(|&c| c == 0)?;
+    let text = String::from_utf16(&verb[..end]).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn strip_accelerator(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if let Some(&next) = chars.peek() {
+                out.push(next);
+                chars.next();
+            }
+            continue;
+        }
+        if ch == '(' || ch == '（' {
+            // Strip CJK accelerator suffixes like "(&W)" or "(&F)".
+            let rest: String = chars.clone().collect();
+            if rest.starts_with('&') && rest.contains(')') {
+                while let Some(c) = chars.next() {
+                    if c == ')' {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+fn is_new_submenu_label(label: &str) -> bool {
+    let clean = strip_accelerator(label);
+    let lower = clean.to_ascii_lowercase();
+    clean == "新建" || clean == "新增" || clean == "新規作成" || lower == "new"
+}
+
+fn is_new_folder_command(verb: Option<&str>, label_info: Option<(&str, bool)>) -> bool {
+    if verb.is_some_and(|v| v.eq_ignore_ascii_case("NewFolder")) {
+        return true;
+    }
+    let Some((raw_label, in_new_submenu)) = label_info else {
+        return false;
+    };
+    let clean = strip_accelerator(raw_label);
+    let lower = clean.to_ascii_lowercase();
+    if clean.contains("新建文件夹")
+        || clean.contains("新增資料夾")
+        || lower.contains("new folder")
+    {
+        return true;
+    }
+    in_new_submenu
+        && (clean == "文件夹"
+            || clean == "資料夾"
+            || clean == "フォルダー"
+            || lower == "folder")
+}
+
+fn find_menu_leaf_info(root: HMENU, target_id: u32) -> Option<(String, bool)> {
+    let mut stack = vec![(root, 0usize, false)];
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    while let Some((menu, depth, in_new)) = stack.pop() {
+        if depth > 16 || !seen.insert(menu.0 as usize) {
+            continue;
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        if count <= 0 {
+            continue;
+        }
+        for index in 0..count as u32 {
+            total += 1;
+            if total > 4096 {
+                return None;
+            }
+            let Ok((item, submenu)) = menu_item(menu, index) else {
+                continue;
+            };
+            if item.separator {
+                continue;
+            }
+            if item.submenu {
+                let child_in_new = in_new || is_new_submenu_label(&item.label);
+                stack.push((submenu, depth + 1, child_in_new));
+            } else if item.id == target_id {
+                return Some((item.label, in_new));
+            }
+        }
+    }
+    None
+}
+
+fn snapshot_directory_entries(dir: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+    let mut set = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        if let Ok(entry) = entry {
+            set.insert(entry.file_name().to_string_lossy().to_ascii_lowercase());
+        }
+    }
+    Some(set)
+}
+
+fn pump_sta_briefly(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    let mut msg = MSG::default();
+    while Instant::now() < deadline {
+        let mut drained = false;
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            drained = true;
+            if msg.message == WM_QUIT {
+                return;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !drained {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn create_fallback_new_folder(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let lang = unsafe { GetUserDefaultUILanguage() };
+    let base = match lang & 0x03ff {
+        0x04 => {
+            // Primary language Chinese: distinguish Simplified (0x0804/0x1004) vs Traditional.
+            if matches!(lang, 0x0404 | 0x0c04 | 0x1404) {
+                "新增資料夾"
+            } else {
+                "新建文件夹"
+            }
+        }
+        0x11 => "新しいフォルダー",
+        _ => "New folder",
+    };
+    for idx in 1..=1000u32 {
+        let name = if idx == 1 {
+            base.to_owned()
+        } else {
+            format!("{base} ({idx})")
+        };
+        let candidate = dir.join(&name);
+        if candidate.exists() {
+            continue;
+        }
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                if let Ok(wide) = wide_path(&candidate) {
+                    unsafe {
+                        SHChangeNotify(
+                            SHCNE_MKDIR,
+                            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                            Some(wide.as_ptr().cast()),
+                            None,
+                        );
+                    }
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Failed to create new folder: {err}")),
+        }
+    }
+    Err("Could not allocate a unique name for the new folder".into())
 }
 fn track_popup_command(menu: HMENU, owner: HWND, x: i32, y: i32) -> Result<Option<u32>, String> {
     POPUP_LOOP_ENTERED.with(|entered| {
@@ -1086,4 +1388,118 @@ mod p97_lazy_com_tests{
   assert!(admit_projected_selection(&receipt,1,10,6,||panic!("dynamic menu already removed")).is_ok());
   assert_eq!(receipt.get(),ProjectedSelectionState::Consumed);
  }
+}
+
+#[cfg(test)]
+mod directory_background_new_folder_tests {
+    use super::*;
+    use crate::locate;
+    use std::path::PathBuf;
+
+    #[test]
+    fn new_folder_command_detection_matches_native_and_localized_entries() {
+        assert!(is_new_folder_command(Some("NewFolder"), None));
+        assert!(is_new_folder_command(Some("newfolder"), None));
+        assert!(is_new_folder_command(None, Some(("新建文件夹(&N)", false))));
+        assert!(is_new_folder_command(None, Some(("New Folder", false))));
+        assert!(is_new_folder_command(None, Some(("文件夹(&F)", true))));
+        assert!(is_new_folder_command(None, Some(("Folder", true))));
+        assert!(!is_new_folder_command(None, Some(("文本文档", true))));
+        assert!(!is_new_folder_command(Some(".txt"), Some(("文本文档", true))));
+        assert!(!is_new_folder_command(Some("properties"), Some(("属性(&R)", false))));
+        assert!(!is_new_folder_command(None, Some(("文件夹(&F)", false))));
+    }
+
+    #[test]
+    fn fallback_new_folder_creates_unique_directories_sequentially() {
+        let dir = std::env::temp_dir().join(format!("fm-fallback-newfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = create_fallback_new_folder(&dir).unwrap();
+        let second = create_fallback_new_folder(&dir).unwrap();
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_background_menu_builds_on_volume_root_and_normal_directory() {
+        let _apartment = Apartment::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fm-bg-menu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let located = locate(&dir).unwrap();
+        let req = Request {
+            version: crate::shell_menu::VERSION,
+            token: 77,
+            parent_pid: std::process::id(),
+            owner: 0,
+            mode: Mode::Audit,
+            target: Target::DirectoryBackground,
+            files: vec![located.clone()],
+            roots: vec![located],
+            extended: false,
+        };
+        let closed = Arc::new(AtomicBool::new(false));
+        let (native, _) = NativeMenu::build_classic(req, closed).unwrap();
+        let count = unsafe { GetMenuItemCount(Some(native.menu.0)) };
+        assert!(count > 0, "DirectoryBackground menu must contain entries");
+        // Find the "New" submenu and verify it exposes a NewFolder entry after WM_INITMENUPOPUP.
+        let mut found_new_folder = false;
+        for i in 0..count as u32 {
+            let (item, sub) = menu_item(native.menu.0, i).unwrap();
+            if item.submenu && is_new_submenu_label(&item.label) {
+                unsafe {
+                    SendMessageW(
+                        native.window.0,
+                        WM_INITMENUPOPUP,
+                        Some(WPARAM(sub.0 as usize)),
+                        Some(LPARAM(i as isize)),
+                    );
+                }
+                let sc = unsafe { GetMenuItemCount(Some(sub)) };
+                for j in 0..sc as u32 {
+                    let (sub_item, _) = menu_item(sub, j).unwrap();
+                    let verb = (sub_item.id >= ID_FIRST && sub_item.id - ID_FIRST < native.allocated)
+                        .then(|| query_command_verb(&native.context, sub_item.id - ID_FIRST))
+                        .flatten();
+                    if is_new_folder_command(verb.as_deref(), Some((&sub_item.label, true))) {
+                        found_new_folder = true;
+                        break;
+                    }
+                }
+                unsafe {
+                    SendMessageW(
+                        native.window.0,
+                        WM_UNINITMENUPOPUP,
+                        Some(WPARAM(sub.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+        }
+        assert!(found_new_folder, "Windows background menu should expose New -> Folder");
+        drop(native);
+
+        // Also verify building a DirectoryBackground menu on volume root C:\ succeeds.
+        let root_path = PathBuf::from(r"C:\");
+        if let Ok(root_located) = locate(&root_path) {
+            let root_req = Request {
+                version: crate::shell_menu::VERSION,
+                token: 78,
+                parent_pid: std::process::id(),
+                owner: 0,
+                mode: Mode::Audit,
+                target: Target::DirectoryBackground,
+                files: vec![root_located.clone()],
+                roots: vec![root_located],
+                extended: false,
+            };
+            let closed_root = Arc::new(AtomicBool::new(false));
+            let (root_native, _) = NativeMenu::build_classic(root_req, closed_root).unwrap();
+            assert!(unsafe { GetMenuItemCount(Some(root_native.menu.0)) } > 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

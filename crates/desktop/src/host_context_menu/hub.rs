@@ -27,6 +27,12 @@ impl Hub {
 // Called only after the Runtime has dropped its read-pause guard. Effects describe
 // filesystem mutation, not whether a cancelled read query needs to be resumed.
 fn mark_shell_read_resume(resync:&mut bool,revision:&mut u64){*resync=true;*revision=revision.wrapping_add(1);}
+/// Defer the hub-wide resync/rebind storm while a shell reservation still holds
+/// its read-pause guard: `shell_finished` calls `finish_shell_read_pause()` once
+/// the guard is dropped, avoiding a premature double-rebind storm across split panes.
+fn should_notify_shell_change_immediately(reservation: Option<Reservation>) -> bool {
+    reservation.is_none()
+}
 impl OperationHub {
     fn finish_shell_read_pause(&mut self){
         self.runtime.operation_finished();
@@ -101,6 +107,20 @@ impl OperationHub {
             }
         }
         record(serde_json::json!({"event":"shell_external_terminal","id":id,"message":self.message}));
+        crate::debug_console::emit(
+            if self.message.contains("不明") || self.message.contains("失败") {
+                crate::debug_console::Category::Anomaly
+            } else {
+                crate::debug_console::Category::Shell
+            },
+            "shell.menu.finished",
+            format!("Windows 完整右键菜单完成：{}", self.message),
+            format!(
+                "id={id} files_may_have_changed={}",
+                self.shell.controller.effects().files_may_have_changed
+            ),
+            self.shell.files.first().map(|f| f.path.display().to_string()),
+        );
         self.history_ui_revision=self.history_ui_revision.wrapping_add(1);cx.notify();
     }
     pub(crate) fn poll_shell(&mut self,cx:&mut Context<Self>) {
@@ -128,15 +148,24 @@ impl OperationHub {
                     // Request was consumed above; a later Closed cannot erase this failure.
                     self.message=fm_settings::localization::format("系统菜单不可用：{message}", &[("message", format!("{}", message))]);
                 }
+                crate::debug_console::emit(
+                    crate::debug_console::Category::Anomaly,
+                    "shell.menu.failed",
+                    format!("Windows 完整右键菜单失败：{message}"),
+                    format!("global_notice={global_notice} reserved={}", self.shell.reservation.is_some()),
+                    self.shell.files.first().map(|f| f.path.display().to_string()),
+                );
             }
         }
         let effects=self.shell.controller.effects();
         if effects.files_may_have_changed && !self.shell.changed_notified {
             self.shell.changed_notified=true;
             self.changed_paths=self.shell.files.iter().flat_map(|f|std::iter::once(f.path.clone()).chain(f.path.parent().map(|p|p.to_path_buf()))).collect();
-            self.resync_required=true;self.revision=self.revision.wrapping_add(1);
             self.clipboard=None;
-            cx.notify();
+            if should_notify_shell_change_immediately(self.shell.reservation) {
+                self.resync_required=true;self.revision=self.revision.wrapping_add(1);
+                cx.notify();
+            }
         }
         if self.shell.controller.is_stopped() {
             if let Some(Reservation::Ready(id)|Reservation::Invoking(id))=self.shell.reservation {
@@ -171,4 +200,10 @@ impl OperationHub {
   for _outcome in ["prepare_denied","prepare_failed","cancelled","finish_failed","submitted"]{let mut resync=false;let mut revision=7;mark_shell_read_resume(&mut resync,&mut revision);assert!(resync);assert_eq!(revision,8);}
  }
  #[test]fn terminal_resume_revision_retains_wrapping_semantics(){let mut resync=false;let mut revision=u64::MAX;mark_shell_read_resume(&mut resync,&mut revision);assert!(resync);assert_eq!(revision,0);}
+ #[test]fn reserved_shell_defers_resync_until_read_pause_releases(){
+  assert!(should_notify_shell_change_immediately(None));
+  assert!(!should_notify_shell_change_immediately(Some(Reservation::Ready(1))));
+  assert!(!should_notify_shell_change_immediately(Some(Reservation::Invoking(1))));
+  assert!(!should_notify_shell_change_immediately(Some(Reservation::Finishing(1))));
+ }
 }

@@ -355,6 +355,76 @@ impl Browser {
         crate::app_lifecycle::schedule_memory_release(cx);
         cx.notify();
     }
+    /// Remove a single-pane unpinned tab whose content has already been moved into a split pane
+    /// or pane folder-tab strip. Unlike closing a tab, moving does not record it in recently closed tabs.
+    pub(crate) fn remove_moved_tab(&mut self, session: u64, cx: &mut Context<Self>) -> bool {
+        if self.session_closing.is_some() || self.approved_chrome.batch_closing_tabs {
+            return false;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
+            return false;
+        };
+        if index == self.active
+            || self.tabs.len() <= 1
+            || self.top_tab_is_pinned(session, cx)
+            || !self.tabs[index].panes.model.peers.is_empty()
+            || !crate::workspace_host::can_close_panes(self, index, cx)
+        {
+            return false;
+        }
+        let active = self.tabs[self.active].session.id;
+        let mut tab = self.tabs.remove(index);
+        crate::workspace_host::release_inspector(&mut tab, cx);
+        if let Some(mut old) = tab.search_page.take() {
+            old.editor.update(cx, |page, cx| page.set_active(false, cx));
+            old.detach_owner();
+        }
+        if tab.kind == TabKind::Recycle {
+            self.operations.update(cx, |hub, cx| {
+                hub.recycle.close(session);
+                hub.runtime.wake_handle().notify();
+                cx.notify();
+            });
+        }
+        if let Some(media) = tab.media.take() {
+            media.update(cx, |media, cx| media.deactivate(cx));
+        }
+        tab.task.cancel();
+        if matches!(tab.kind, TabKind::Directory | TabKind::Search) {
+            let _ = self
+                .directories
+                .client
+                .send(fm_application::DirectoryCommand::Close(session));
+        }
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| tab.session.id == active)
+            .unwrap_or(0);
+        if self.pending_tab_close.is_some_and(|(id, _)| id == session) {
+            self.pending_tab_close = None;
+        }
+        if self.failed_tab_close == Some(session) {
+            self.failed_tab_close = None;
+        }
+        if self.settings_return_session == Some(session) {
+            self.settings_return_session = self
+                .tabs
+                .iter()
+                .find(|t| t.kind == TabKind::Directory)
+                .map(|t| t.session.id);
+        }
+        self.accessibility_epoch += 1;
+        self.persist_workspace(cx);
+        crate::record(serde_json::json!({
+            "event": "session_tab_moved_to_pane",
+            "session": session,
+            "active_session": active
+        }));
+        crate::app_lifecycle::schedule_memory_release(cx);
+        cx.notify();
+        true
+    }
     pub(crate) fn close_tab_scope(
         &mut self,
         anchor: Option<u64>,

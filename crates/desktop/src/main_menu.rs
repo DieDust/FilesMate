@@ -788,6 +788,18 @@ impl Browser {
                 ));
             }
         }
+        rows.push(b.item(
+            68671,
+            if crate::debug_console::is_debug_mode() {
+                "诊断与调试台（记录中）"
+            } else {
+                "诊断与调试台"
+            },
+            Glyph::History.into(),
+            true,
+            None,
+            |s, cx| s.open_diagnostics_console(cx),
+        ));
         let plan=self.functionality.toolbar.borrow().clone();
         let keys=&plan.overflow;
         let has_toolbar_command=|key:&str|plan.primary.iter().chain(&plan.overflow).any(|item|item==key);

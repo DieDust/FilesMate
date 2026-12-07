@@ -191,6 +191,11 @@ fn reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x400 != 0
 }
+/// Only reject path-redirecting reparse points (symlinks/junctions), allowing
+/// transparent filesystem filter reparse points such as Cloud Files (OneDrive/WPS) and WOF.
+fn is_surrogate_reparse(path: &Path, meta: &fs::Metadata) -> bool {
+    reparse(meta) && fm_platform_windows::shell_commands::is_name_surrogate_reparse_point(path)
+}
 pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "."
@@ -390,7 +395,7 @@ impl Coordinator {
                 "mutation is restricted to descendants of explicit isolated sample roots",
             ));
         }
-        if reparse(&fs::symlink_metadata(&file.path)?) {
+        if is_surrogate_reparse(&file.path, &fs::symlink_metadata(&file.path)?) {
             return Err(error("reparse source/target rejected"));
         }
         Ok(())
@@ -406,7 +411,7 @@ impl Coordinator {
         } else { self.roots.iter().any(|r| path.starts_with(r)) };
         if !allowed { return Err(error("target is outside the current captured authorization")); }
         if !fs::symlink_metadata(&target.path)?.is_dir()
-            || reparse(&fs::symlink_metadata(&target.path)?)
+            || is_surrogate_reparse(&target.path, &fs::symlink_metadata(&target.path)?)
         {
             return Err(error("target must be a real directory"));
         }

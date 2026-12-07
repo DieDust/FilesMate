@@ -58,7 +58,7 @@ pub(crate) fn is_reparse_tag_name_surrogate(tag: u32) -> bool {
 /// Distinguish actual path-redirecting reparse points (symlinks / directory junctions,
 /// which carry `IsReparseTagNameSurrogate`) from transparent filesystem filter tags
 /// such as Windows Cloud Files (OneDrive / iCloud / Dropbox) and WOF compression.
-pub(crate) fn is_name_surrogate_reparse_point(path: &Path) -> bool {
+pub fn is_name_surrogate_reparse_point(path: &Path) -> bool {
     if path.parent().is_none() {
         return false;
     }

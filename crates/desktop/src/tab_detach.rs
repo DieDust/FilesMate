@@ -29,6 +29,8 @@ enum DropTarget {
     Local,
     Join(Join),
     #[cfg(windows)]
+    FolderStrip(WeakEntity<Browser>, workspace_host::FolderTabTarget),
+    #[cfg(windows)]
     Split(WeakEntity<Browser>, workspace_host::NativeSplit),
     Outside(Option<ScreenPoint>),
     Unavailable,
@@ -36,6 +38,14 @@ enum DropTarget {
 #[cfg(windows)]
 struct ArmedPane {
     drag: workspace_host::PaneTitleDrag,
+    native: isize,
+    native_input: bool,
+    preview: navigation::TabDragPreview,
+    overlay: std::rc::Weak<std::cell::RefCell<crate::tab_drag_overlay::Overlay>>,
+}
+#[cfg(windows)]
+struct ArmedFolderTab {
+    drag: workspace_host::FolderTabDrag,
     native: isize,
     native_input: bool,
     preview: navigation::TabDragPreview,
@@ -52,7 +62,11 @@ struct Registry {
     #[cfg(windows)]
     pane: Option<ArmedPane>,
     #[cfg(windows)]
+    folder_tab: Option<ArmedFolderTab>,
+    #[cfg(windows)]
     split_preview: Option<(WeakEntity<Browser>, u64)>,
+    #[cfg(windows)]
+    folder_hover: Option<WeakEntity<Browser>>,
 }
 impl Global for Registry {}
 
@@ -157,8 +171,11 @@ pub(crate) fn arm(drag:&navigation::TabDrag,w:&Window,cx:&mut App) {
     ensure_registry(cx);
     #[cfg(windows)]
     {
-        cx.global_mut::<Registry>().pane = None;
+        let registry = cx.global_mut::<Registry>();
+        registry.pane = None;
+        registry.folder_tab = None;
         update_split_preview(None, cx);
+        update_folder_hover(None, cx);
     }
     let strip=cx.global::<Registry>().strips.get(&drag.source.entity_id()).map(|s|(s.bounds,s.native));
     if let Some((strip,native))=strip {
@@ -296,12 +313,26 @@ pub(crate) fn cancel(owner:EntityId,cx:&mut App)->bool {
         && pane.overlay.strong_count() != 0)
     {
         cx.global_mut::<Registry>().pane = None;
+        update_split_preview(None, cx);
+        update_folder_hover(None, cx);
+        return true;
+    }
+    #[cfg(windows)]
+    if registry.folder_tab.as_ref().is_some_and(|ft| ft.drag.owner().entity_id() == owner
+        && ft.overlay.strong_count() != 0)
+    {
+        cx.global_mut::<Registry>().folder_tab = None;
+        update_split_preview(None, cx);
+        update_folder_hover(None, cx);
         return true;
     }
     if !registry.armed.as_ref().is_some_and(|a|a.drag.source.entity_id()==owner){return false;}
     if let Some(armed)=cx.global_mut::<Registry>().armed.take(){armed.canceled.set(true);}
     #[cfg(windows)]
-    update_split_preview(None, cx);
+    {
+        update_split_preview(None, cx);
+        update_folder_hover(None, cx);
+    }
     true
 }
 
@@ -315,6 +346,7 @@ pub(crate) fn arm_pane(drag: workspace_host::PaneTitleDrag, label: String, kind:
     let weak_overlay = Rc::downgrade(overlay);
     let registry = cx.global_mut::<Registry>();
     registry.armed = None;
+    registry.folder_tab = None;
     let native_input = native_mouse_down();
     let native = host_search::native_window_handle(w);
     let preview = navigation::TabDragPreview {
@@ -322,6 +354,50 @@ pub(crate) fn arm_pane(drag: workspace_host::PaneTitleDrag, label: String, kind:
         pick_x: f32::from(pick.x).clamp(12., 124.), pick_y: f32::from(pick.y), overlay: None,
     };
     registry.pane = Some(ArmedPane { drag, native, native_input, preview, overlay: weak_overlay.clone() });
+    follow_native_cursor(owner, weak_overlay, w, cx);
+}
+
+#[cfg(windows)]
+pub(crate) fn arm_folder_tab(
+    drag: workspace_host::FolderTabDrag,
+    label: String,
+    theme: ThemeSnapshot,
+    pick: Point<Pixels>,
+    overlay: &Rc<std::cell::RefCell<crate::tab_drag_overlay::Overlay>>,
+    w: &Window,
+    cx: &mut App,
+) {
+    ensure_registry(cx);
+    let owner = drag.owner().entity_id();
+    let weak_overlay = Rc::downgrade(overlay);
+    {
+        let registry = cx.global_mut::<Registry>();
+        registry.armed = None;
+        registry.pane = None;
+    }
+    update_split_preview(None, cx);
+    update_folder_hover(None, cx);
+    let native_input = native_mouse_down();
+    let native = host_search::native_window_handle(w);
+    let preview = navigation::TabDragPreview {
+        label,
+        kind: TabKind::Directory,
+        drive_letter: None,
+        active: true,
+        width: 192.,
+        show_separator: false,
+        theme,
+        pick_x: f32::from(pick.x).clamp(12., 124.),
+        pick_y: f32::from(pick.y),
+        overlay: None,
+    };
+    cx.global_mut::<Registry>().folder_tab = Some(ArmedFolderTab {
+        drag,
+        native,
+        native_input,
+        preview,
+        overlay: weak_overlay.clone(),
+    });
     follow_native_cursor(owner, weak_overlay, w, cx);
 }
 
@@ -355,11 +431,20 @@ fn follow_native_cursor(owner: EntityId,
                     // Native mouse-up normally wins. Capture can also end
                     // without a move or up event reaching the origin.
                     let target = pointer_target(native, screen, cx);
-                    if matches!(target, DropTarget::Join(_) | DropTarget::Split(..) | DropTarget::Outside(_))
-                        && (finish_pane(owner, position, w, cx) || finish_tab(owner, position, w, cx)) {
+                    if matches!(
+                        target,
+                        DropTarget::Join(_)
+                            | DropTarget::FolderStrip(..)
+                            | DropTarget::Split(..)
+                            | DropTarget::Outside(_)
+                    ) && (finish_folder_tab(owner, position, w, cx)
+                        || finish_pane(owner, position, w, cx)
+                        || finish_tab(owner, position, w, cx))
+                    {
                         cx.stop_active_drag(w);
                     }
                     update_split_preview(None, cx);
+                    update_folder_hover(None, cx);
                     return false;
                 }
                 track_pointer(owner, position, w, cx);
@@ -395,6 +480,37 @@ fn track_pointer(owner: EntityId, position: Point<Pixels>, w: &Window, cx: &mut 
         mark_target(&mut overlay, target, registry);
         return;
     }
+    if let Some(ft) = registry.folder_tab.as_ref().filter(|ft| ft.drag.owner().entity_id() == owner && !ft.drag.handled.get())
+        && let Some(overlay) = ft.overlay.upgrade()
+        && let Some(cursor) = screen_position(ft.native, position, scale)
+    {
+        let target = pointer_target(ft.native, cursor, cx);
+        let split = match &target {
+            DropTarget::Split(dest, split) => Some((dest.clone(), split.clone())),
+            _ => None,
+        };
+        let folder_hover = match &target {
+            DropTarget::FolderStrip(dest, folder_target) => Some((dest.clone(), *folder_target)),
+            _ => None,
+        };
+        {
+            let mut overlay = overlay.borrow_mut();
+            if matches!(target, DropTarget::Local) {
+                overlay.hide_tab();
+            } else {
+                overlay.show_tab(ft.native, cursor, scale, &ft.preview, None, cx);
+            }
+            let join_target = match target {
+                DropTarget::Join(join) => Some(join),
+                DropTarget::Local if strip.bounds.contains(&position) => join_at(strip, position, cx),
+                _ => None,
+            };
+            mark_target(&mut overlay, join_target, registry);
+        }
+        update_split_preview(split, cx);
+        update_folder_hover(folder_hover, cx);
+        return;
+    }
     let Some(armed) = registry.armed.as_ref().filter(|armed| armed.drag.source.entity_id() == owner
         && !armed.drag.handled.get() && !armed.canceled.get()) else { return; };
     let Some(preview) = registry.preview.as_ref().filter(|preview| Rc::ptr_eq(&preview.handled, &armed.drag.handled))
@@ -403,9 +519,15 @@ fn track_pointer(owner: EntityId, position: Point<Pixels>, w: &Window, cx: &mut 
     let Some(overlay) = &preview.overlay else { return; };
     let Some(cursor) = screen_position(armed.native, position, scale) else { return; };
     let target = pointer_target(armed.native, cursor, cx);
+    let can_move_single = workspace_host::can_split_drag(&armed.drag, cx);
     let split = match &target {
-        DropTarget::Split(owner, split) if workspace_host::can_split_drag(&armed.drag, cx) =>
+        DropTarget::Split(owner, split) if can_move_single =>
             Some((owner.clone(), split.clone())),
+        _ => None,
+    };
+    let folder_hover = match &target {
+        DropTarget::FolderStrip(dest, folder_target) if can_move_single =>
+            Some((dest.clone(), *folder_target)),
         _ => None,
     };
     {
@@ -414,6 +536,24 @@ fn track_pointer(owner: EntityId, position: Point<Pixels>, w: &Window, cx: &mut 
         mark_target(&mut overlay, if let DropTarget::Join(join) = target { Some(join) } else { None }, registry);
     }
     update_split_preview(split, cx);
+    update_folder_hover(folder_hover, cx);
+}
+
+#[cfg(windows)]
+fn update_folder_hover(
+    target: Option<(WeakEntity<Browser>, workspace_host::FolderTabTarget)>,
+    cx: &mut App,
+) {
+    let next = target.as_ref().map(|(owner, _)| owner.clone());
+    let old = std::mem::replace(&mut cx.global_mut::<Registry>().folder_hover, next);
+    if let Some(old_owner) = old
+        && !target.as_ref().is_some_and(|(next, _)| next.entity_id() == old_owner.entity_id())
+    {
+        let _ = old_owner.update(cx, |s, cx| workspace_host::native_folder_hover(s, None, cx));
+    }
+    if let Some((owner, folder_target)) = target {
+        let _ = owner.update(cx, |s, cx| workspace_host::native_folder_hover(s, Some(folder_target), cx));
+    }
 }
 
 #[cfg(windows)]
@@ -476,6 +616,8 @@ pub(crate) fn surface(owner:WeakEntity<Browser>, accent: u32)->AnyElement {
         w.on_mouse_event(move|e:&MouseUpEvent,phase,w,cx| {
             if phase!=DispatchPhase::Capture||e.button!=MouseButton::Left{return;}
             #[cfg(windows)]
+            if finish_folder_tab(owner.entity_id(), e.position, w, cx) { return; }
+            #[cfg(windows)]
             if finish_pane(owner.entity_id(), e.position, w, cx) { return; }
             finish_tab(owner.entity_id(), e.position, w, cx);
         });
@@ -511,19 +653,28 @@ fn finish_tab(owner: EntityId, position: Point<Pixels>, w: &mut Window, cx: &mut
     let dx = f32::from((armed.strip.left() - position.x).max(px(0.)).max(position.x - armed.strip.right()));
     let dy = f32::from((armed.strip.top() - position.y).max(px(0.)).max(position.y - armed.strip.bottom()));
     #[cfg(windows)]
-    let split = matches!(target, DropTarget::Split(..)) && workspace_host::can_split_drag(&armed.drag, cx);
+    let split = matches!(target, DropTarget::Split(..) | DropTarget::FolderStrip(..))
+        && workspace_host::can_split_drag(&armed.drag, cx);
     #[cfg(not(windows))]
     let split = false;
     let accepted = split || matches!(target, DropTarget::Join(_)) || matches!(target, DropTarget::Outside(_))
         && crate::interaction_policy::detach_release(false, false, dx.hypot(dy), false);
     #[cfg(windows)]
-    update_split_preview(None, cx);
+    {
+        update_split_preview(None, cx);
+        update_folder_hover(None, cx);
+    }
     if !accepted { return false; }
     let armed = cx.global_mut::<Registry>().armed.take().unwrap();
     armed.drag.handled.set(true);
     cx.stop_propagation();
     w.defer(cx, move |w, cx| {
         observe_lifecycle("left_release", "release_defer", armed.drag.source.entity_id(), Some(probe_gesture(&armed.drag)), w, cx);
+        #[cfg(windows)]
+        if let DropTarget::FolderStrip(dest, folder_target) = target {
+            workspace_host::native_drop_top_tab(&armed.drag, &dest, folder_target, cx);
+            return;
+        }
         #[cfg(windows)]
         if let DropTarget::Split(owner, split) = target {
             workspace_host::drop_native_tab(&armed.drag, &owner, split, cx);
@@ -578,12 +729,95 @@ fn finish_pane(owner: EntityId, position: Point<Pixels>, w: &Window, cx: &mut Ap
         DropTarget::Local => cx.global::<Registry>().strips.get(&owner)
             .filter(|strip| strip.bounds.contains(&position))
             .and_then(|strip| join_at(strip, position, cx)).map(|join| PaneDrop::Local(join.before)),
-        DropTarget::Split(..) | DropTarget::Unavailable => None,
+        DropTarget::FolderStrip(..) | DropTarget::Split(..) | DropTarget::Unavailable => None,
     };
     let Some(destination) = destination else { return false; };
     cx.stop_propagation();
     cx.defer(move |cx| workspace_host::drop_in_native_target(&pane.drag, destination, cx));
     true
+}
+
+#[cfg(windows)]
+fn finish_folder_tab(owner: EntityId, position: Point<Pixels>, w: &Window, cx: &mut App) -> bool {
+    let Some(registry) = cx.try_global::<Registry>() else { return false; };
+    let Some(ft) = registry.folder_tab.as_ref() else { return false; };
+    if !cx.has_active_drag() || ft.drag.handled.get() {
+        return false;
+    }
+    let same_owner = ft.drag.owner().entity_id() == owner;
+    let target = if same_owner && w.is_window_active() {
+        if ft.native_input && let Some(screen) = cursor_position() {
+            pointer_target(ft.native, screen, cx)
+        } else {
+            drop_target(ft.native, position, screen_scale(w), cx)
+        }
+    } else if same_owner {
+        DropTarget::Unavailable
+    } else {
+        let Some(strip) = registry.strips.get(&owner)
+            .filter(|strip| strip.window == w.window_handle().window_id() && strip.native != ft.native)
+        else { return false; };
+        receiver_target(strip, position, cx)
+    };
+    let ft = cx.global_mut::<Registry>().folder_tab.take().unwrap();
+    if let Some(overlay) = ft.overlay.upgrade() {
+        let mut overlay = overlay.borrow_mut();
+        overlay.hide_tab();
+        overlay.clear_mark();
+    }
+    update_split_preview(None, cx);
+    update_folder_hover(None, cx);
+    use workspace_host::PaneDrop;
+    match target {
+        DropTarget::Join(join) => {
+            ft.drag.handled.set(true);
+            cx.stop_propagation();
+            let dest = PaneDrop::OtherWindow(join.owner, join.before, Some(f32::from(join.x)));
+            cx.defer(move |cx| workspace_host::drop_folder_tab_in_native_target(&ft.drag, dest, cx));
+            true
+        }
+        DropTarget::FolderStrip(dest, folder_target) => {
+            ft.drag.handled.set(true);
+            cx.stop_propagation();
+            cx.defer(move |cx| {
+                workspace_host::drop_folder_tab_to_native_folder_strip(&ft.drag, &dest, folder_target, cx);
+            });
+            true
+        }
+        DropTarget::Split(dest, split) => {
+            ft.drag.handled.set(true);
+            cx.stop_propagation();
+            cx.defer(move |cx| {
+                workspace_host::drop_folder_tab_to_native_split(&ft.drag, &dest, split, cx);
+            });
+            true
+        }
+        DropTarget::Outside(point) => {
+            ft.drag.handled.set(true);
+            cx.stop_propagation();
+            cx.defer(move |cx| {
+                workspace_host::drop_folder_tab_in_native_target(&ft.drag, PaneDrop::Desktop(point), cx);
+            });
+            true
+        }
+        DropTarget::Local => {
+            let local_join = cx.global::<Registry>().strips.get(&owner)
+                .filter(|strip| strip.bounds.contains(&position))
+                .and_then(|strip| join_at(strip, position, cx));
+            if let Some(join) = local_join {
+                ft.drag.handled.set(true);
+                cx.stop_propagation();
+                cx.defer(move |cx| {
+                    workspace_host::drop_folder_tab_in_native_target(&ft.drag, PaneDrop::Local(join.before), cx);
+                });
+                true
+            } else {
+                // Let GPUI dispatch the local drop to folder-tab strips or split drop zones!
+                false
+            }
+        }
+        DropTarget::Unavailable => false,
+    }
 }
 
 #[cfg(target_os="windows")]
@@ -675,6 +909,9 @@ fn pointer_target(native: isize, mut point: ScreenPoint, cx: &App) -> DropTarget
 fn receiver_target(strip: &Strip, point: Point<Pixels>, cx: &App) -> DropTarget {
     if let Some(join) = join_at(strip, point, cx) { return DropTarget::Join(join); }
     let Some(owner) = strip.owner.upgrade() else { return DropTarget::Unavailable };
+    if let Some(target) = workspace_host::native_folder_strip(owner.read(cx), point, cx) {
+        return DropTarget::FolderStrip(strip.owner.clone(), target);
+    }
     workspace_host::native_split(owner.read(cx), point)
         .map_or(DropTarget::Unavailable, |target| DropTarget::Split(strip.owner.clone(), target))
 }

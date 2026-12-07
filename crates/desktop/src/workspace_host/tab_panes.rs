@@ -16,7 +16,16 @@ pub(crate) use drop_zone::{NativeSplit, can_split_drag, drop_native_tab, native_
 mod title;
 #[path = "folder_tabs.rs"]
 mod folder_tabs;
-pub(crate) use folder_tabs::{Target as FolderTabTarget, clicked_folder_tab_target, folder_tab_navigation_pin, open_dropped_folder_tabs, open_verified_folder_tab};
+pub(crate) use folder_tabs::{
+    FolderTabDrag, Target as FolderTabTarget, clicked_folder_tab_target,
+    drop_folder_tab_in_native_target, drop_folder_tab_onto_tabs, folder_tab_navigation_pin,
+    open_dropped_folder_tabs, open_verified_folder_tab,
+};
+#[cfg(windows)]
+pub(crate) use folder_tabs::{
+    drop_folder_tab_to_native_folder_strip, drop_folder_tab_to_native_split, native_drop_top_tab,
+    native_folder_hover, native_folder_strip,
+};
 pub(crate) use folder_tabs::shift_focused as shift_focused_folder_tab;
 
 pub(crate) fn folder_strip_has_focus(s: &Browser, w: &Window, cx: &App) -> bool {
@@ -346,6 +355,34 @@ fn set_active(s: &mut Browser, index: usize, cx: &mut Context<Browser>) {
             peer.tabs[peer.active].session.directory.clone() };
     record(serde_json::json!({"event":"tab_pane_active","active":index,"path":path}));
     cx.notify();
+}
+pub(super) fn swap_pane_slots(
+    s: &mut Browser,
+    session: u64,
+    from: usize,
+    to: usize,
+    cx: &mut Context<Browser>,
+) -> bool {
+    let tab = &mut s.tabs[s.active];
+    if tab.session.id != session {
+        return false;
+    }
+    let mut geometry = tab.panes.committed_geometry();
+    if !geometry.swap_slots(from, to) {
+        return false;
+    }
+    tab.panes.model.geometry = geometry;
+    tab.panes.resize_grab.set(None);
+    tab.panes.resize_start = None;
+    close_pane_transients(s, cx);
+    super::pane_controls::cancel_resize(s, cx);
+    prepare(s, cx);
+    s.restore_list_focus = true;
+    s.persist_workspace(cx);
+    s.accessibility_epoch += 1;
+    record(serde_json::json!({"event":"tab_pane_reordered","session":session,"from":from,"to":to}));
+    cx.notify();
+    true
 }
 fn request_pane_close(s: &mut Browser, pane_session: u64, keyboard: bool, cx: &mut Context<Browser>) {
     if s.tabs[s.active].session.id != pane_session {

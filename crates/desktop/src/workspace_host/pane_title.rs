@@ -201,7 +201,7 @@ pub(crate) fn group_labels(tab: &Tab, cx: &App) -> Vec<(String, bool)> {
 }
 
 pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment: Stateful<Div>,
-    theme: ThemeSnapshot, frame: &semantic::Frame, cx: &Context<Browser>) -> Stateful<Div>
+    pinned: bool, theme: ThemeSnapshot, frame: &semantic::Frame, cx: &Context<Browser>) -> Stateful<Div>
 {
     let model = &tab.panes.model;
     let slot = model.geometry.order[position];
@@ -214,10 +214,28 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
         let active = &peer.tabs[peer.active];
         (Pane { actor: entity.entity_id(), session: active.session.id }, active.kind)
     };
-    let drag = PaneTitleDrag { owner: cx.weak_entity(), group, pane, handled: Rc::new(Cell::new(false)) };
     // Click selects the pane on release. Activating it on press would rebuild the drag handle.
     let hint = label.clone();
     let hint_theme = theme.clone();
+    let base = segment
+        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+            text: hint.clone(), theme: hint_theme.clone(),
+        }).into())
+        .on_click(cx.listener(move |browser, event: &ClickEvent, _, cx| {
+            if event.standard_click() && browser.activate_page_host(group, cx) {
+                if let Some((_, slot)) = self::slot(browser, group, pane, cx) {
+                    set_active(browser, slot, cx);
+                }
+            }
+            cx.stop_propagation();
+        }));
+    // When the split-pane top tab is pinned, lock all sub-pane segments into a single unit:
+    // keep clicking to switch sub-pane, omit per-segment close and per-segment drag so dragging
+    // anywhere on the pinned split tab bubbles to the outer TabDrag and moves the whole tab.
+    if pinned {
+        return base;
+    }
+    let drag = PaneTitleDrag { owner: cx.weak_entity(), group, pane, handled: Rc::new(Cell::new(false)) };
     let tooltip = fm_settings::localization::format("关闭分栏 {name}", &[("name", label.clone())]);
     let close_action: semantic::Command = Rc::new(move |s, cx| close_segment(s, group, pane, cx));
     let click = close_action.clone();
@@ -238,21 +256,12 @@ pub(crate) fn segment_handle(tab: &Tab, position: usize, label: String, segment:
         (1u64 << 58) | pane.session, 1, fm_platform_windows::accessibility::Role::Button, tooltip,
         Some(semantic::Route::Button { key: "close-pane-segment", run: close_action }), None, frame,
     );
-    let segment = segment.relative().group("pane-segment")
+    let segment = base.relative().group("pane-segment")
         .child(div().absolute().right(px(3.)).top(px(3.5)).size(px(16.)).child(close))
         .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, _, cx| {
             close_segment(s, group, pane, cx);
             cx.stop_propagation();
-        })).tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-        text: hint.clone(), theme: hint_theme.clone(),
-    }).into()).on_click(cx.listener(move |browser, event: &ClickEvent, _, cx| {
-        if event.standard_click() && browser.activate_page_host(group, cx) {
-            if let Some((_, slot)) = self::slot(browser, group, pane, cx) {
-                set_active(browser, slot, cx);
-            }
-        }
-        cx.stop_propagation();
-    }));
+        }));
     drag_handle(segment, drag, label, kind, theme)
 }
 

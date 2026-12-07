@@ -225,6 +225,9 @@ enum CommandId {
     OpenQuickSearch,
     OpenSettings,
     RelaunchAsAdmin,
+    OpenDiagnosticsConsole,
+    ToggleDebugMode,
+    ExportDiagnosticsReport,
 }
 
 struct PaletteCommand {
@@ -634,6 +637,46 @@ impl Browser {
                 glyph: Glyph::Info,
                 search_only: false,
             },
+            PaletteCommand {
+                id: CommandId::OpenDiagnosticsConsole,
+                group: "导航与工具",
+                title: "打开诊断与调试台",
+                subtitle: "实时查看操作轨迹、目录缓存变化与异常告警".into(),
+                keywords: "debug diagnostics log console 诊断 调试 日志 报错 反馈 排查",
+                shortcut: "",
+                state_pill: crate::debug_console::is_debug_mode().then_some(("记录中", true)),
+                glyph: Glyph::History,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::ToggleDebugMode,
+                group: "导航与工具",
+                title: "详细调试落盘模式",
+                subtitle: "开启后实时持久化操作与目录变化日志，便于排查偶发问题".into(),
+                keywords: "debug mode log trace 详细 调试 模式 落盘 日志",
+                shortcut: "",
+                state_pill: Some((
+                    if crate::debug_console::is_debug_mode() {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    crate::debug_console::is_debug_mode(),
+                )),
+                glyph: Glyph::Info,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::ExportDiagnosticsReport,
+                group: "导航与工具",
+                title: "一键导出诊断报告",
+                subtitle: "导出当前窗口快照与近期时间线报告（SUMMARY.md + JSONL）".into(),
+                keywords: "export diagnostics report log debug 导出 诊断 调试 报告 日志 反馈",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Copy,
+                search_only: true,
+            },
         ]);
         cmds
     }
@@ -839,6 +882,23 @@ impl Browser {
             }
             CommandId::RelaunchAsAdmin => {
                 self.relaunch_as_administrator(cx);
+            }
+            CommandId::OpenDiagnosticsConsole => {
+                self.open_diagnostics_console(cx);
+            }
+            CommandId::ToggleDebugMode => {
+                let on = crate::debug_console::toggle_debug_mode();
+                self.operation_notice(
+                    if on {
+                        "已开启详细调试模式（日志实时落盘，可在「诊断与调试台」一键导出）".into()
+                    } else {
+                        "已关闭详细调试落盘模式".into()
+                    },
+                    cx,
+                );
+            }
+            CommandId::ExportDiagnosticsReport => {
+                self.export_diagnostics_report(cx);
             }
             CommandId::SwitchToFrecencyJump => {}
         }

@@ -51,6 +51,7 @@ mod drag_visuals;
 mod drag_destination;
 mod folder_drop_selection;
 mod diagnostic_trace;
+mod debug_console;
 mod diagnostics;
 mod interaction_timing;
 mod timer_wake_probe;
@@ -190,7 +191,11 @@ pub(crate) fn record(mut value: serde_json::Value) {
 }
 #[cfg(not(any(test, feature = "internal-diagnostics")))]
 #[inline]
-pub(crate) fn record(_: serde_json::Value) {}
+pub(crate) fn record(value: serde_json::Value) {
+    if debug_console::is_debug_mode() {
+        debug_console::ingest_verbose_json(&value);
+    }
+}
 
 fn next() -> u64 {
     IDS.fetch_add(1, Ordering::Relaxed)
@@ -564,6 +569,30 @@ impl OperationHub {
                             s.system_pending=s.system_pending.saturating_sub(1);
                             s.system_cancellations.remove(&report.request.id);
                             let label=fm_settings::localization::tr(report.request.command.label());
+                            let first_path = report.request.files.first().map(|f| f.path.display().to_string());
+                            match &report.outcome {
+                                SystemOutcome::Submitted => {
+                                    if matches!(report.request.command, SystemCommand::Open | SystemCommand::OpenWith) {
+                                        debug_console::emit(
+                                            debug_console::Category::Shell,
+                                            "shell.system.open",
+                                            format!("已通过系统执行「{label}」（{} 项）", report.request.files.len()),
+                                            format!("req={} session={}", report.request.id, report.request.session),
+                                            first_path,
+                                        );
+                                    }
+                                }
+                                SystemOutcome::Failed(err) => {
+                                    debug_console::emit(
+                                        debug_console::Category::Anomaly,
+                                        "anomaly.system_failed",
+                                        format!("系统命令「{label}」失败：{err}"),
+                                        format!("req={} session={}", report.request.id, report.request.session),
+                                        first_path,
+                                    );
+                                }
+                                _ => {}
+                            }
                             s.message=match report.outcome {
                                 SystemOutcome::Submitted=>if open { fm_settings::localization::tr("已提交打开请求，请查看关联应用").into() } else {String::new()},
                                 SystemOutcome::ClipboardWritten{..}=>{s.clipboard=None;String::new()},
@@ -873,6 +902,7 @@ struct Tab {
     view: Option<ViewSummary>,
     cache: std::collections::BTreeMap<usize, DirectoryRow>,
     pending_pages: std::collections::HashSet<usize>,
+    pending_pages_since: Option<Instant>,
     selection_fresh: std::collections::HashSet<usize>,
     directory_ticket: Option<Ticket>,
     scan_progress:directory_scan_progress::State,
@@ -1162,6 +1192,7 @@ struct Browser {
     properties_requests: host_properties::RequestGate,
     command_palette: command_palette::PaletteState,
     picker_session: Option<file_dialog::PickerSession>,
+    pending_rebind_retry: Option<(Instant, u8)>,
     pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, FileId)>,
     preferences: Entity<settings::State>,
     font_picker: font_picker::FontPickerState,
@@ -1289,6 +1320,7 @@ impl Browser {
         let preferences = settings::entity(cx);
         let history_owner = cx.entity_id().as_u64();
         cx.on_release(move |s, cx| {
+            debug_console::unregister_window_snapshot(history_owner);
             for tab in &mut s.tabs { workspace_host::release_inspector(tab,cx); }
             s.cancel_settings_delete(cx);
             s.operations.update(cx, |hub, _| hub.runtime.set_history_checks_visible(history_owner, false));
@@ -1735,6 +1767,7 @@ impl Browser {
             properties_requests: Default::default(),
             command_palette,
             picker_session: picker_init.map(|init| file_dialog::PickerSession::new(init, theme.clone(), cx)),
+            pending_rebind_retry: None,
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),
@@ -1828,6 +1861,7 @@ impl Browser {
             s.submit_structured_search(saved, cx);
         }
         s.refresh_cloud_locations(cx);
+        debug_console::register_browser(cx.weak_entity(), cx);
         s
     }
     fn add_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<usize,String> {
@@ -1936,6 +1970,7 @@ impl Browser {
             view: None,
             cache: Default::default(),
             pending_pages: Default::default(),
+            pending_pages_since: None,
             selection_fresh: Default::default(),
             directory_ticket: None,
             scan_progress:Default::default(),
@@ -2176,6 +2211,14 @@ impl Browser {
             self.recycle_command(self.tabs[self.active].session.id,false,cx);return;
         }
         if self.tabs[self.active].root_file.is_some() {
+            let dir = self.tabs[self.active].session.directory.display().to_string();
+            debug_console::emit(
+                debug_console::Category::Action,
+                "user.refresh",
+                format!("手动刷新当前目录：{dir}"),
+                format!("rows={} cache={}", self.count(), self.tabs[self.active].cache.len()),
+                Some(dir),
+            );
             let _ = self.directories.client.invalidate();
             self.rebind_roots(Vec::new(), cx);
         } else {
@@ -2433,15 +2476,42 @@ impl Browser {
             }
         }
         let requested=requests.iter().map(|(ticket,_)|ticket.session).collect::<std::collections::HashSet<_>>();
+        if !requests.is_empty() {
+            debug_console::emit(
+                debug_console::Category::Directory,
+                "dir.rebind.start",
+                format!("开始目录身份复核（{} 项，保留旧行={}）", requests.len(), preserve_refresh_rows),
+                format!("changes={} active_cache={}", changes.len(), self.tabs.get(self.active).map_or(0, |t| t.cache.len())),
+                self.tabs.get(self.active).map(|t| t.session.directory.display().to_string()),
+            );
+        }
         if let Err(e) = self.runtime.rebind(requests, changes) {
+            debug_console::emit(
+                debug_console::Category::Anomaly,
+                "anomaly.rebind_dispatch_failed",
+                format!("目录身份复核派发暂忙，已保留当前列表并安排自动重试：{e}"),
+                format!("preserve_refresh_rows={preserve_refresh_rows} tabs={}", requested.len()),
+                self.tabs.get(self.active).map(|t| t.session.directory.display().to_string()),
+            );
             for t in &mut self.tabs {
                 if t.relocating && requested.contains(&t.session.id) {
                     t.relocating = false;
-                    t.cache.clear();
-                    t.session.state = LoadState::Failed(e.clone());
+                    // Never clear cached rows into an orphaned blank-stripes zombie state
+                    // when preserving refresh rows; keep visible rows and auto-retry!
+                    if !preserve_refresh_rows {
+                        t.cache.clear();
+                        t.view = None;
+                        t.session.state = LoadState::Failed(e.clone());
+                    }
                     t.preview = e.clone().into();
                 }
             }
+            let next_attempt = self.pending_rebind_retry.map_or(1, |(_, n)| n.saturating_add(1));
+            if next_attempt <= 4 {
+                self.pending_rebind_retry = Some((Instant::now() + Duration::from_millis(250), next_attempt));
+            }
+        } else {
+            self.pending_rebind_retry = None;
         }
         cx.notify();
     }
@@ -2483,6 +2553,13 @@ impl Browser {
         if self.is_primary && path.is_dir() {
             command_palette::record_directory_visit(&path, cx);
         }
+        debug_console::emit(
+            debug_console::Category::Directory,
+            "dir.navigate",
+            format!("切换到目录：{}", path.display()),
+            format!("tab={index} session={} remember={remember}", self.tabs[index].session.id),
+            Some(path.display().to_string()),
+        );
         let _timing=fm_contracts::directory_timing::Span::new("ui_navigation_prepare",&path);
         self.operations.update(cx, |h, _| h.navigation_intents.navigated(self.tabs[index].session.id));
         if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_navigation_event",&path,serde_json::json!({"session":self.tabs[index].session.id}));}
@@ -2690,10 +2767,210 @@ impl Browser {
         }
     }
 
+    pub(crate) fn open_diagnostics_console(&mut self, cx: &mut Context<Self>) {
+        debug_console::publish_window_snapshot(
+            cx.entity_id().as_u64(),
+            self.diagnostic_window_snapshot(),
+        );
+        let theme = self.theme.clone();
+        cx.defer(move |cx| debug_console::open_console(theme, cx));
+    }
+
+    pub(crate) fn export_diagnostics_report(&mut self, cx: &mut Context<Self>) {
+        debug_console::publish_window_snapshot(
+            cx.entity_id().as_u64(),
+            self.diagnostic_window_snapshot(),
+        );
+        let windows = debug_console::collect_workspace_snapshot(cx);
+        match debug_console::export_report(false, &windows) {
+            Ok(dir) => {
+                self.operation_notice(format!("诊断报告已导出至 {}", dir.display()), cx);
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                }
+            }
+            Err(err) => {
+                self.operation_error(format!("导出诊断报告失败：{err}"), cx);
+            }
+        }
+    }
+
+    pub(crate) fn diagnostic_window_snapshot(&self) -> debug_console::WindowSnapshot {
+        let role = if self.picker_session.is_some() {
+            "系统文件框".to_owned()
+        } else if !self.is_primary {
+            "独立搜索框".to_owned()
+        } else if let Some(binding) = &self.workspace {
+            format!("分栏窗格({:?})", binding.panel)
+        } else {
+            "主窗口".to_owned()
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, t)| {
+                let kind = match t.kind {
+                    TabKind::Home => "Home",
+                    TabKind::Directory => "Directory",
+                    TabKind::Search => "Search",
+                    TabKind::Settings => "Settings",
+                    TabKind::Recycle => "Recycle",
+                }
+                .to_owned();
+                let projection_current = t.directory_projection_current();
+                let view_rows = t.view.as_ref().map_or(0, |v| v.rows);
+                let cache_len = t.cache.len();
+                let blank_cache_anomaly = t.kind == TabKind::Directory
+                    && view_rows > 0
+                    && cache_len == 0
+                    && !t.relocating
+                    && !t.unavailable
+                    && !t.sleeping
+                    && t.navigation_frame.is_none();
+                let mut pending_pages: Vec<usize> = t.pending_pages.iter().copied().collect();
+                pending_pages.sort_unstable();
+                debug_console::TabSnapshot {
+                    index,
+                    active: index == self.active,
+                    session_id: t.session.id,
+                    kind,
+                    directory: t.session.directory.display().to_string(),
+                    load_state: format!("{:?}", t.session.state),
+                    relocating: t.relocating,
+                    unavailable: t.unavailable,
+                    sleeping: t.sleeping,
+                    projection_current,
+                    directory_ticket: t
+                        .directory_ticket
+                        .map(|tk| format!("{}:{}", tk.session, tk.generation)),
+                    query_generation: t.query_generation,
+                    view_ticket: t
+                        .view
+                        .as_ref()
+                        .map(|v| format!("{}:{}", v.ticket.session, v.ticket.generation)),
+                    view_revision: t.view.as_ref().map(|v| v.revision),
+                    view_rows,
+                    view_total: t.view.as_ref().map_or(0, |v| v.total),
+                    view_selected: t.view.as_ref().map_or(0, |v| v.selected),
+                    view_state: t.view.as_ref().map(|v| format!("{:?}", v.state)),
+                    cache_len,
+                    pending_pages,
+                    pending_pages_age_ms: t
+                        .pending_pages_since
+                        .map(|since| since.elapsed().as_millis() as u64),
+                    filter: t.options.filter.clone(),
+                    query: t.options.query.clone(),
+                    sort: format!("{:?}", t.options.sort),
+                    blank_cache_anomaly,
+                }
+            })
+            .collect();
+        debug_console::WindowSnapshot {
+            hwnd: self.native_handle,
+            role,
+            active_tab: self.active,
+            tabs,
+        }
+    }
+
+    fn poll_rebind_retry_and_cache_health(&mut self, cx: &mut Context<Self>) {
+        debug_console::publish_window_snapshot(
+            cx.entity_id().as_u64(),
+            self.diagnostic_window_snapshot(),
+        );
+        // 1. Bounded automatic retry if a previous rebind burst returned transient busy.
+        if let Some((due, attempt)) = self.pending_rebind_retry {
+            if Instant::now() >= due {
+                self.pending_rebind_retry = None;
+                debug_console::emit(
+                    debug_console::Category::Directory,
+                    "dir.rebind.auto_retry",
+                    format!("自动重试目录身份复核（第 {attempt} 次）"),
+                    String::new(),
+                    self.tabs
+                        .get(self.active)
+                        .map(|t| t.session.directory.display().to_string()),
+                );
+                self.rebind_roots(Vec::new(), cx);
+                if self.pending_rebind_retry.is_some() {
+                    let next = attempt.saturating_add(1);
+                    self.pending_rebind_retry = (next <= 4).then_some((
+                        Instant::now() + Duration::from_millis(250 * u64::from(next)),
+                        next,
+                    ));
+                }
+            }
+        }
+
+        // 2. Self-healing watchdog for the active directory tab:
+        //    if rows > 0 while cache is completely empty and no relocation/navigation
+        //    transition is active, either re-fetch the visible page or trigger a clean rebind.
+        let active = self.active;
+        let Some(t) = self.tabs.get_mut(active) else {
+            return;
+        };
+        if t.kind != TabKind::Directory
+            || t.relocating
+            || t.unavailable
+            || t.sleeping
+            || t.navigation_frame.is_some()
+            || t.pending_directory_startup.is_some()
+        {
+            return;
+        }
+        let Some(v) = t.view.as_ref() else {
+            return;
+        };
+        if v.rows == 0 || !t.cache.is_empty() {
+            return;
+        }
+        let dir_path = t.session.directory.display().to_string();
+        let rows = v.rows;
+        let top = t.top.min(rows.saturating_sub(1));
+        if t.directory_projection_current() {
+            let timed_out = t
+                .pending_pages_since
+                .is_some_and(|since| since.elapsed() >= Duration::from_millis(1500));
+            if t.pending_pages.is_empty() || timed_out {
+                let was_pending = !t.pending_pages.is_empty();
+                t.pending_pages.clear();
+                t.pending_pages_since = Some(Instant::now());
+                let base = (top / DIRECTORY_PAGE) * DIRECTORY_PAGE;
+                let end = (base + DIRECTORY_PAGE).min(rows);
+                debug_console::emit(
+                    debug_console::Category::Anomaly,
+                    if was_pending {
+                        "anomaly.page_timeout_self_heal"
+                    } else {
+                        "anomaly.empty_cache_self_heal"
+                    },
+                    format!("检测到可见列表缓存为空（{rows} 项），已自动补拉首屏数据"),
+                    format!("top={top} range={base}..{end} was_pending={was_pending}"),
+                    Some(dir_path),
+                );
+                self.request_range(base..end, cx);
+            }
+        } else if self.pending_rebind_retry.is_none() {
+            // Projection desynchronized with non-empty rows and empty cache (the classic
+            // blank-stripes zombie condition). Schedule an immediate bounded recovery rebind.
+            debug_console::emit(
+                debug_console::Category::Anomaly,
+                "anomaly.desync_blank_self_heal",
+                format!("检测到目录投影与行缓存失步（{rows} 项为空白行），自动触发恢复同步"),
+                format!("top={top} dir_ticket={:?} view_ticket={:?}", t.directory_ticket, v.ticket),
+                Some(dir_path),
+            );
+            self.pending_rebind_retry = Some((Instant::now(), 1));
+        }
+    }
+
     fn drain(&mut self, cx: &mut Context<Self>) {
         let opening_directory = self.tabs.get(self.active)
             .is_some_and(|tab| tab.navigation_frame.is_some());
         self.poll_directory_startup(cx);
+        self.poll_rebind_retry_and_cache_health(cx);
         self.poll_folder_size_invalidation(cx);
         self.refresh_visible_recycle(cx);
         let _ui_drain = self.tabs.get(self.active).map(|t|diagnostic_trace::SlowUiSpan::new("ui_slow_drain",&t.session.directory));
@@ -2792,6 +3069,13 @@ impl Browser {
                                 record(
                                     serde_json::json!({"event":"root_followed","ticket":ticket,"file":file}),
                                 );
+                                debug_console::emit(
+                                    debug_console::Category::Directory,
+                                    "dir.rebind.ok",
+                                    format!("目录身份复核成功：{}", file.path.display()),
+                                    format!("ticket={}:{} cache={}", ticket.session, ticket.generation, t.cache.len()),
+                                    Some(file.path.display().to_string()),
+                                );
                                 t.unavailable = false;
                                 let previous = t.root_file.clone();
                                 let previous_location = t.session.directory.display().to_string();
@@ -2853,6 +3137,13 @@ impl Browser {
                                         "directory_ticket":t.directory_ticket,"query_generation":t.query_generation,
                                         "view_revision":t.view.as_ref().map(|view|view.revision),
                                         "source":"Binding result"}),
+                                );
+                                debug_console::emit(
+                                    debug_console::Category::Anomaly,
+                                    "anomaly.root_unavailable",
+                                    format!("目录身份复核失败（已降级不可用）：{e}"),
+                                    format!("ticket={}:{} prev_cache={}", ticket.session, ticket.generation, t.cache.len()),
+                                    Some(t.session.directory.display().to_string()),
                                 );
                                 if t.options.query.is_some() && t.search_scope == SearchScope::Global {
                                     // An unavailable navigation context must not block Global.
@@ -3237,15 +3528,19 @@ impl Browser {
                         continue;
                     }
                     if v.state == LoadState::Loading && v.cached_rows.is_empty()
-                        && t.provisional_epoch.is_some()
                         && t.view.as_ref().is_some_and(|shown| {
-                            shown.ticket == v.ticket && shown.query_generation == v.query_generation
-                                && shown.revision == v.revision && shown.root_file == v.root_file
+                            shown.root_file == v.root_file
+                                && shown.query_generation == v.query_generation
                                 && shown.rows > 0
+                                && !t.cache.is_empty()
+                                && (t.provisional_epoch.is_some()
+                                    || (shown.ticket.session == v.ticket.session
+                                        && shown.ticket.lane == v.ticket.lane
+                                        && v.ticket.generation >= shown.ticket.generation))
                         })
                     {
-                        // A watcher status update can precede the committed rows.
-                        // Keep the already displayed native first page in place.
+                        // Never blank already-painted rows on an empty intermediate
+                        // Loading summary for the exact same directory root.
                         continue;
                     }
                     ui_perf.apply();
@@ -3306,9 +3601,47 @@ impl Browser {
                     t.session.state = v.state.clone();
                     t.total = v.total;
                     t.offset = t.options.query_offset;
-                    if t.cache.values().any(|row|row.id.0<0){t.cache.clear();t.pending_pages.clear();}
+                    let prev_rows = t.view.as_ref().map_or(0, |old| old.rows);
+                    let prev_cache = t.cache.len();
+                    let prev_state_str = t.view.as_ref().map(|old| format!("{:?}", old.state));
+                    let next_rows = v.rows;
+                    let next_incoming_cached = v.cached_rows.len();
+                    let next_revision = v.revision;
+                    let next_state_str = format!("{:?}", v.state);
+                    let dir_display = t.session.directory.display().to_string();
+                    if t.cache.values().any(|row|row.id.0<0){t.cache.clear();t.pending_pages.clear();t.pending_pages_since=None;}
                     if v.update_cached_rows(t.view.as_ref(), &mut t.cache) {
                         t.pending_pages.clear();
+                        t.pending_pages_since = None;
+                    }
+                    let after_cache = t.cache.len();
+                    if next_rows > 0 && after_cache == 0 {
+                        debug_console::emit(
+                            debug_console::Category::Anomaly,
+                            "anomaly.view_empty_cache",
+                            format!("目录视图已更新但行缓存为空（{next_rows} 项），将自动补拉首屏"),
+                            format!(
+                                "rev={next_revision} state={next_state_str} prev_rows={prev_rows} prev_cache={prev_cache} incoming_cached={next_incoming_cached}"
+                            ),
+                            Some(dir_display),
+                        );
+                    } else if prev_rows != next_rows
+                        || prev_state_str.as_deref() != Some(next_state_str.as_str())
+                        || (prev_cache > 0 && after_cache == 0)
+                    {
+                        debug_console::emit(
+                            debug_console::Category::Directory,
+                            "dir.view",
+                            format!(
+                                "目录视图更新：{} 项（缓存 {prev_cache}→{after_cache}，{next_state_str}）",
+                                next_rows
+                            ),
+                            format!(
+                                "rev={next_revision} ticket={}:{} qgen={} incoming={next_incoming_cached}",
+                                v.ticket.session, v.ticket.generation, v.query_generation
+                            ),
+                            Some(dir_display),
+                        );
                     }
                     if !self.is_primary {
                         self.quick_folder.content.names_applied(v.query_generation, v.cached_rows.len());
@@ -3434,6 +3767,7 @@ impl Browser {
                     if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_page_received",&t.session.directory,serde_json::json!({"ticket":ticket,"start":start,"count":rows.len()}));}
                     ui_perf.apply();
                     t.pending_pages.remove(&start);
+                    if t.pending_pages.is_empty() { t.pending_pages_since = None; }
                     let selection_page_end=start.saturating_add(rows.len());
                     for (offset, row) in rows.into_iter().enumerate() {
                         if t.primary.as_ref().is_some_and(|(id,file)|*id==row.id && *file==row.entry.file) {
@@ -3512,8 +3846,16 @@ impl Browser {
                     t.view = None;
                     t.cache.clear();
                     t.primary = None;
-                    t.preview = message.into();
+                    t.preview = message.clone().into();
+                    debug_console::emit(
+                        debug_console::Category::Anomaly,
+                        "dir.error",
+                        format!("目录读取出错：{message}"),
+                        format!("ticket={}:{} dir={}", ticket.session, ticket.generation, t.session.directory.display()),
+                        Some(t.session.directory.display().to_string()),
+                    );
                     t.pending_pages.clear();
+                    t.pending_pages_since = None;
                     dirty = true;
                 }
                 _ => {}
@@ -3982,6 +4324,9 @@ impl Browser {
                     start,
                 }, cx) {
                     Ok(()) => {
+                        if t.pending_pages.is_empty() {
+                            t.pending_pages_since = Some(Instant::now());
+                        }
                         t.pending_pages.insert(start);
                     }
                     Err(e) => {
@@ -5877,7 +6222,7 @@ impl Render for Browser {
                             label.clone()
                         };
                         let decorate = |index, segment| {
-                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, t.clone(), &frame, cx)
+                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
                         let title_hint = label.clone();
                         let hint_theme = t.clone();
@@ -5925,6 +6270,9 @@ impl Render for Browser {
                                 }))
                                 .on_drop(cx.listener(move |s, d: &workspace_host::PaneTitleDrag, _, cx| {
                                     workspace_host::drop_onto_tabs(s, d, Some(tab_session), cx)
+                                }))
+                                .on_drop(cx.listener(move |s, d: &workspace_host::FolderTabDrag, _, cx| {
+                                    workspace_host::drop_folder_tab_onto_tabs(s, d, Some(tab_session), cx)
                                 }))
                                 .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
                                     if event.standard_click() { s.activate_top_tab_from_strip(tab_session, window, cx); }
@@ -5994,6 +6342,9 @@ impl Render for Browser {
                 .on_drop(cx.listener(|s, d: &workspace_host::PaneTitleDrag, _, cx| {
                     workspace_host::drop_onto_tabs(s, d, None, cx)
                 }))
+                .on_drop(cx.listener(|s, d: &workspace_host::FolderTabDrag, _, cx| {
+                    workspace_host::drop_folder_tab_onto_tabs(s, d, None, cx)
+                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
                     s.tab_context(None, event.position, window, cx); cx.stop_propagation();
                 }))
@@ -6004,6 +6355,9 @@ impl Render for Browser {
             .h(px(tab_metrics.tab_height)).flex().items_center()
             .on_drop(cx.listener(|s, d: &workspace_host::PaneTitleDrag, _, cx| {
                 workspace_host::drop_onto_tabs(s, d, None, cx)
+            }))
+            .on_drop(cx.listener(|s, d: &workspace_host::FolderTabDrag, _, cx| {
+                workspace_host::drop_folder_tab_onto_tabs(s, d, None, cx)
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
                 s.tab_context(None, event.position, window, cx); cx.stop_propagation();
@@ -7467,6 +7821,7 @@ fn main() {
         std::process::exit(fm_application::preview_worker());
     }
     // Share exact legacy Shell decoding with integration status; retain all admission below.
+    debug_console::init();
     let args = fm_platform_windows::system_integration::registered_launch_args();
     #[cfg(windows)]
     if args.len() == 2 && args[1] == "--restore-default-folders" {
