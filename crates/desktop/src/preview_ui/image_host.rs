@@ -115,7 +115,7 @@ impl PreviewWindow {
                 playing:self.animation_playback.playing,elapsed_ms:self.animation_playback.position_ms,
                 duration_ms:Some(self.animation_playback.duration_ms),looping:self.animation_playback.looping,enabled:self.available,
             },image_tools::AnimationLabels{play:tr("播放").into(),pause:tr("暂停").into(),timeline:tr("preview.animation.timeline").into(),loop_playback:tr("preview.animation.loop").into()},
-                &self.image_gesture,run.clone(),&mut decorate)
+                &self.image_gesture,self.pdf_viewport.is_some_and(|v|v.width < 430.),run.clone(),&mut decorate)
         });
         let native_pixels = self.image_pixel_dimensions().is_some();
         let zoom = if self.image_animated { self.image_zoom } else { self.image_actual_zoom() };

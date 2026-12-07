@@ -52,7 +52,7 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/archive_status.rs"] mod archive_status;
 #[path = "preview_ui/folder_size_host.rs"] mod folder_size_host;
 #[path = "preview_ui/gallery.rs"] mod gallery;
-#[path = "preview_ui/database.rs"] mod database;
+#[path = "preview_ui/database.rs"] pub(crate) mod database;
 #[path = "preview_ui/image_tools.rs"] pub(crate) mod image_tools;
 #[path = "preview_ui/animation_playback.rs"] pub(crate) mod animation_playback;
 #[path="preview_ui/animation_visible.rs"]pub(crate)mod animation_visible;
@@ -63,7 +63,7 @@ pub(crate) mod markdown_view;
 #[path = "preview_ui/information_card.rs"] mod information_card;
 pub(crate) use information_card::{launcher as launcher_information_view, render as information_card_view};
 #[path = "preview_ui/audio_source_binding.rs"] mod audio_source_binding;
-#[path = "preview_ui/fallback_body.rs"] mod fallback_body;
+#[path = "preview_ui/fallback_body.rs"] pub(crate) mod fallback_body;
 #[path = "preview_ui/fallback_model.rs"] pub(crate) mod binary_model;
 use fm_application::preview_model::pdf;
 /// Thin presentation callback supplied by the central command/icon catalog.
@@ -523,6 +523,7 @@ pub struct PreviewWindow {
     hwnd: isize,
     commands: Vec<u8>,
     seeks: Vec<f64>,
+    volumes: Vec<f64>,
     focus_request: Option<u64>,
     markdown_frame: Option<semantic::Frame>,
     markdown_actions: Vec<(markdown_view::outline_a11y::Run, fm_platform_windows::accessibility::Action, Option<fm_platform_windows::accessibility::ActionData>)>,
@@ -1171,6 +1172,7 @@ impl PreviewWindow {
             hwnd: 0,
             commands: vec![],
             seeks: vec![],
+            volumes: vec![],
             focus_request: None,
             markdown_frame: None, markdown_actions: Vec::new(),
             epoch: 1,
@@ -1526,6 +1528,10 @@ impl PreviewWindow {
                     if let Some(ActionData::NumericValue(value)) = request.request.data {
                         self.seeks.push(value);
                     }
+                } else if node == 89 && request.request.action == Action::SetValue {
+                    if let Some(ActionData::NumericValue(value)) = request.request.data {
+                        self.volumes.push(value);
+                    }
                 }
             }
         }
@@ -1685,6 +1691,7 @@ impl PreviewWindow {
         if dirty
             || !self.commands.is_empty()
             || !self.seeks.is_empty()
+            || !self.volumes.is_empty()
             || self.focus_request.is_some()
             || !self.markdown_actions.is_empty()
             || !self.pdf_menu_requests.is_empty()
@@ -1867,6 +1874,7 @@ impl PreviewWindow {
         if let Some(retention) = &mut self.retention { retention.clear(); }
         self.commands.clear();
         self.seeks.clear();
+        self.volumes.clear();
         self.focus_request = None;
         self.epoch += 1;
     }
@@ -1974,6 +1982,7 @@ impl PreviewWindow {
         self.available = true;
         self.commands.clear();
         self.seeks.clear();
+        self.volumes.clear();
         self.focus_request = None;
         self.file = file.clone();
         self.information = self
@@ -2335,6 +2344,7 @@ impl PreviewWindow {
         self.animate_next = true; self.content_revision = self.content_revision.wrapping_add(1);
         self.commands.clear();
         self.seeks.clear();
+        self.volumes.clear();
         self.focus_request = None;
         self.epoch += 1;
         cx.notify();
@@ -3797,6 +3807,10 @@ impl Render for PreviewWindow {
                     let media = m.read(cx);
                     media.focus_enabled(7).then(|| media.focus(7))
                 }),
+                89 if self.mode == PaneMode::Preview => self.media.as_ref().and_then(|m| {
+                    let media = m.read(cx);
+                    media.focus_enabled(9).then(|| media.focus(9))
+                }),
                 184 if self.mode == PaneMode::Preview => self.media.as_ref().map(|m| m.read(cx).focus(8)),
                 _ => None,
             };
@@ -3807,6 +3821,11 @@ impl Render for PreviewWindow {
         for seconds in std::mem::take(&mut self.seeks) {
             if let Some(media) = &self.media {
                 media.update(cx, |m, cx| m.seek_seconds(seconds, cx));
+            }
+        }
+        for volume in std::mem::take(&mut self.volumes) {
+            if let Some(media) = &self.media {
+                media.update(cx, |m, cx| m.set_volume(volume, cx));
             }
         }
         for id in std::mem::take(&mut self.pdf_menu_requests) {
@@ -4332,7 +4351,7 @@ impl Render for PreviewWindow {
                         |d| {
                             d.child(semantic::element(
                                 if self.mode == PaneMode::Preview && self.database.is_some() {
-                                    self.database_body(&t, &frame, cx)
+                                    self.database_body(width, &t, &frame, cx)
                                 } else if workbook_content {
                                     self.worksheet.render(&reader_theme, width, self.worksheet_focus.clone())
                                 } else if self.aggregate && self.gallery.is_some() {
@@ -5005,7 +5024,7 @@ impl Render for PreviewWindow {
                                 || s.workbook_tabs.focus.values().chain(s.workbook_tabs.arrows.values())
                                     .any(|focus| focus.is_focused(w))
                                 || s.database.as_ref().is_some_and(|db| db.focus.iter().any(|focus| focus.is_focused(w)))
-                                || s.media.as_ref().is_some_and(|media| (0..9).any(|index| media.read(cx).focus(index).is_focused(w)));
+                                || s.media.as_ref().is_some_and(|media| (0..10).any(|index| media.read(cx).focus(index).is_focused(w)));
                             if controls_focused && !e.is_held && !e.keystroke.modifiers.modified() {
                                 s.close(w, cx);
                             }

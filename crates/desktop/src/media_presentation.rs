@@ -19,6 +19,7 @@ pub(super) fn clocks(status: Option<&MediaStatus>, draft_seek: Option<u64>) -> (
     (elapsed, total)
 }
 
+#[allow(dead_code)]
 pub(super) fn picture_height(viewport: f32, transport: f32, gap: f32) -> f32 {
     (viewport - transport - gap * 1.5).max(0.)
 }

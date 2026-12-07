@@ -5,13 +5,17 @@ use crate::semantic;
 use fm_contracts::*;
 use gpui::{prelude::*,*};
 use super::binary_model as model;
+pub(crate) fn is_error_text(text: &UiText) -> bool {
+    match text {
+        UiText::Message { key, .. } => *key == "\u{9884}\u{89c8}\u{4e0d}\u{53ef}\u{7528}\u{ff1a}{e}",
+        UiText::Sequence(values) => values.iter().any(is_error_text),
+        _ => false,
+    }
+}
+
 impl PreviewWindow {
     pub(super) fn failed_preview(&self)->bool {
-        fn is_error(text:&UiText)->bool {match text {
-            UiText::Message{key,..}=>*key=="\u{9884}\u{89c8}\u{4e0d}\u{53ef}\u{7528}\u{ff1a}{e}",
-            UiText::Sequence(values)=>values.iter().any(is_error),_=>false,
-        }}
-        !self.available||is_error(&self.text)
+        !self.available||is_error_text(&self.text)
     }
     pub(super) fn unsupported_document(&self)->bool {
         model::is_binary(self.document.as_deref(),&self.text)

@@ -77,7 +77,7 @@ pub(crate) fn corner_footer(content: AnyElement, theme: &ThemeSnapshot) -> Div {
 /// Bottom-center floating HUD wrapper (pointer events pass through margins outside the pill).
 pub(crate) fn bottom_center_hud(content: AnyElement, theme: &ThemeSnapshot) -> Div {
     div().absolute().left_0().right_0().bottom(px(theme.gap.max(10.)))
-        .flex().justify_center()
+        .px(px(8.)).flex().justify_center()
         .child(content)
 }
 
