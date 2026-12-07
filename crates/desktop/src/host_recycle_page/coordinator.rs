@@ -1,7 +1,9 @@
 //! OperationHub-owned pages and receipts. No window, theme or parallel navigation registry.
+use super::empty_motion::{EmptyFeedback, TickResult};
 use fm_contracts::{Cancel, OperationProgress};
 use fm_recycle_bin::*;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 pub const MAX_PAGES: usize = 16;
 pub const PUMP_BUDGET: usize = 8;
@@ -14,6 +16,10 @@ struct Page {
     listing: bool,
     list_cancel_requested: bool,
     pub refresh_required: bool,
+    empty_initial_items: u64,
+    empty_initial_bytes: u64,
+    empty_partial: bool,
+    empty_feedback: Option<EmptyFeedback>,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -52,14 +58,77 @@ impl Coordinator {
         self.pages.get(&session).filter(|p| p.attached).map(|p| p.host.page())
     }
     pub fn invalidate(&mut self) {
-        let mut changed=false;
-        for page in self.pages.values_mut().filter(|page|page.attached) {
+        self.invalidate_except(None);
+    }
+    fn invalidate_except(&mut self, skip_session: Option<u64>) {
+        let mut changed = false;
+        for (&id, page) in self
+            .pages
+            .iter_mut()
+            .filter(|(id, page)| page.attached && Some(**id) != skip_session)
+        {
             changed |= !page.refresh_required;
-            page.refresh_required=true;
+            page.refresh_required = true;
+            if page
+                .empty_feedback
+                .as_ref()
+                .is_some_and(EmptyFeedback::is_completed)
+            {
+                page.empty_feedback = None;
+                changed = true;
+            }
         }
-        if changed {self.changed();}
+        if changed {
+            self.changed();
+        }
     }
     pub fn emptying(&self,session:u64)->bool{self.pages.get(&session).is_some_and(|p|p.emptying)}
+    pub fn empty_feedback(&self, session: u64) -> Option<&EmptyFeedback> {
+        self.pages
+            .get(&session)
+            .filter(|p| p.attached)
+            .and_then(|p| p.empty_feedback.as_ref())
+    }
+    pub fn record_empty_cancel_confirmation(&mut self, session: u64) {
+        if let Some(page) = self.pages.get_mut(&session).filter(|p| p.attached) {
+            page.empty_feedback = Some(EmptyFeedback::ConfirmationCancelled {
+                at: Instant::now(),
+            });
+            self.changed();
+        }
+    }
+    pub fn dismiss_empty_feedback(&mut self, session: u64) {
+        if let Some(page) = self.pages.get_mut(&session).filter(|p| p.attached) {
+            if page.empty_feedback.as_ref().is_some_and(|f| !f.is_emptying()) {
+                page.empty_feedback = None;
+                self.changed();
+            }
+        }
+    }
+    pub fn clear_empty_feedback_on_manual_refresh(&mut self, session: u64) {
+        self.dismiss_empty_feedback(session);
+    }
+    pub fn tick_empty_feedback(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for page in self.pages.values_mut().filter(|p| p.attached) {
+            if let Some(feedback) = &mut page.empty_feedback {
+                match feedback.tick(now) {
+                    TickResult::Unchanged => {}
+                    TickResult::Updated => {
+                        changed = true;
+                    }
+                    TickResult::Expired => {
+                        page.empty_feedback = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.changed();
+        }
+        changed
+    }
     pub fn refresh_required(&self, session: u64) -> bool {
         self.pages.get(&session).is_some_and(|p| p.refresh_required)
     }
@@ -71,7 +140,8 @@ impl Coordinator {
         if self.pages.len() >= MAX_PAGES { return Err(Failure::new(ErrorKind::Limit, "Recycle page capacity reached")); }
         let parent = Cancel::default();
         self.pages.insert(session, Page { host: RecycleBinHost::new(self.service.clone(),session,&parent),
-            parent, attached: true, selection: vec![], emptying: false, listing: false, list_cancel_requested: false, refresh_required: false });
+            parent, attached: true, selection: vec![], emptying: false, listing: false, list_cancel_requested: false, refresh_required: false,
+            empty_initial_items: 0, empty_initial_bytes: 0, empty_partial: false, empty_feedback: None });
         self.changed();
         Ok(())
     }
@@ -95,7 +165,12 @@ impl Coordinator {
         self.available(hub_busy,session)?;
         let page=self.pages.get_mut(&session).unwrap();
         let result=page.host.start_list(false,operation,MAX_ENTRIES);
-        if result.is_ok() { page.refresh_required=false; page.listing=true; page.list_cancel_requested=false; }
+        if result.is_ok() {
+            page.refresh_required=false; page.listing=true; page.list_cancel_requested=false;
+            if page.empty_feedback.as_ref().is_some_and(|f| f.is_completed() || f.is_confirmation_cancelled()) {
+                page.empty_feedback = None;
+            }
+        }
         self.changed();
         result
     }
@@ -108,6 +183,7 @@ impl Coordinator {
         if result.is_ok() {
             page.listing=false;page.list_cancel_requested=false;
             page.selection=selection;
+            page.empty_feedback = None;
             self.completion=Completion::default();
         }
         self.changed();
@@ -121,9 +197,31 @@ impl Coordinator {
             || (page.host.page().entries.is_empty()&&!matches!(page.host.page().load,fm_contracts::LoadState::Partial(_))) {
             return Err(Failure::new(ErrorKind::StaleIdentity,"Refresh the recycle page before emptying"));
         }
+        let initial_items = page.host.page().entries.len() as u64;
+        let initial_bytes: u64 = page
+            .host
+            .page()
+            .entries
+            .iter()
+            .filter_map(|entry| entry.size)
+            .fold(0u64, u64::saturating_add);
+        let partial = matches!(page.host.page().load, fm_contracts::LoadState::Partial(_));
         let ticket=page.host.start_empty(false,operation,confirmation)?;
         page.listing=false;page.list_cancel_requested=false;
-        page.emptying=true;page.selection.clear();self.completion=Completion::default();self.changed();Ok(ticket)
+        page.emptying=true;page.selection.clear();
+        page.empty_initial_items = initial_items;
+        page.empty_initial_bytes = initial_bytes;
+        page.empty_partial = partial;
+        page.empty_feedback = Some(EmptyFeedback::Emptying {
+            operation: ticket.operation,
+            started_at: Instant::now(),
+            initial_items,
+            initial_bytes,
+            partial,
+            progress: None,
+            last_elapsed_sec: 0,
+        });
+        self.completion=Completion::default();self.changed();Ok(ticket)
     }
     pub fn cancellable_list(&self, session:u64)->bool {
         self.pages.get(&session).is_some_and(|page|page.attached && page.listing && !page.list_cancel_requested)
@@ -160,21 +258,55 @@ impl Coordinator {
     pub fn pump(&mut self) -> Pump {
         let mut output=Pump::default();
         let mut budget=PUMP_BUDGET;
-        let mut namespace_changed=false;
-        for page in self.pages.values_mut() {
+        let mut invalidate_all=false;
+        let mut settled_empty: Option<u64> = None;
+        for (&session, page) in self.pages.iter_mut() {
             if budget==0 { output.budget_exhausted=true; break; }
             let batch=page.host.pump(budget);
             budget=budget.saturating_sub(batch.applied);
             output.changed |= batch.applied>0;
             output.budget_exhausted |= batch.budget_exhausted;
-            if let Some(progress)=batch.progress { output.progress=Some(progress); }
+            if let Some(progress)=batch.progress {
+                if page.emptying {
+                    if let Some(parsed) = EmptyProgress::from_operation_progress(&progress) {
+                        if let Some(EmptyFeedback::Emptying { progress: slot, .. }) = &mut page.empty_feedback {
+                            *slot = Some(parsed);
+                        }
+                    }
+                }
+                output.progress=Some(progress);
+            }
+            let mut settled_this_empty = false;
             if let Some(ticket)=batch.terminal {
                 page.listing=false;page.list_cancel_requested=false;
                 output.terminal=true;
                 if page.emptying {
+                    let failure = batch.errors.first().cloned();
                     output.empty_terminal = true;
-                    output.empty_receipt = Some((ticket.operation, batch.errors.first().cloned()));
+                    output.empty_receipt = Some((ticket.operation, failure.clone()));
                     page.emptying = false;
+                    if let Some(err) = failure {
+                        page.empty_feedback = Some(EmptyFeedback::Failed {
+                            operation: ticket.operation,
+                            failure: err,
+                        });
+                    } else if page.attached
+                        && matches!(page.host.page().load, fm_contracts::LoadState::Empty)
+                        && page.host.page().entries.is_empty()
+                        && page.host.page().error.is_none()
+                    {
+                        settled_this_empty = true;
+                        settled_empty = Some(session);
+                        page.empty_feedback = Some(EmptyFeedback::Completed {
+                            operation: ticket.operation,
+                            finished_at: Instant::now(),
+                            removed_items: page.empty_initial_items,
+                            removed_bytes: page.empty_initial_bytes,
+                            partial: page.empty_partial,
+                        });
+                    } else {
+                        page.empty_feedback = None;
+                    }
                 }
                 if !page.selection.is_empty() {
                     output.restore_terminal=true;
@@ -195,13 +327,19 @@ impl Coordinator {
                 }
             }
             output.errors.extend(batch.errors);
-            namespace_changed |= batch.refresh.recycle_bin;
+            if batch.refresh.recycle_bin && !settled_this_empty {
+                invalidate_all = true;
+            }
             output.outcome_unknown |= batch.refresh.outcome_unknown;
             for directory in batch.refresh.directories {
                 if !output.directories.contains(&directory) {output.directories.push(directory);}
             }
         }
-        if namespace_changed { self.invalidate(); }
+        if invalidate_all {
+            self.invalidate();
+        } else if let Some(session) = settled_empty {
+            self.invalidate_except(Some(session));
+        }
         self.pages.retain(|_,p|p.attached || p.host.is_busy());
         if output.changed { self.changed(); }
         output

@@ -3079,5 +3079,17 @@
   "launcher.copy_name": "Copy file name",
   "launcher.search_parent": "Search containing folder",
   "launcher.opening_app": "Opening…",
-  "preview.reader.reset_zoom": "Reset reading zoom (Ctrl+0)"
+  "preview.reader.reset_zoom": "Reset reading zoom (Ctrl+0)",
+  "回收站已清空": "Recycle Bin emptied",
+  "清空回收站失败": "Failed to empty Recycle Bin",
+  "已取消清空回收站": "Emptying Recycle Bin cancelled",
+  "正在永久删除 {count} 个项目…": "Permanently deleting {count} items…",
+  "正在永久清空所有驱动器的回收站…": "Permanently emptying the Recycle Bin on all drives…",
+  "已清理 {done} / {total} 项": "{done} / {total} items cleared",
+  "已清理 {done} / {total} 项 · {done_size} / {total_size}": "{done} / {total} items cleared · {done_size} / {total_size}",
+  "已永久清理 {count} 个项目": "Permanently cleared {count} items",
+  "已永久清理 {count} 个项目 · {size}": "Permanently cleared {count} items · {size}",
+  "已用时 {seconds} 秒": "{seconds}s elapsed",
+  "回收站当前为空": "Recycle Bin is empty",
+  "删除可能已部分生效，列表已同步或可手动刷新核对。": "Some items may have been removed. Refresh to verify the remaining items."
 }

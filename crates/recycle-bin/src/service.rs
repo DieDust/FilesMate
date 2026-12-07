@@ -37,6 +37,17 @@ pub trait Provider {
     ) -> RestoreItemReport;
     /// Production intentionally returns Unsupported in this delivery.
     fn empty_confirmed(&mut self, scope: EmptyScope, cancel: &Cancel) -> Result<(), Failure>;
+    /// Optional progress-reporting empty path. Providers that cannot observe
+    /// incremental deletion keep the default delegation to `empty_confirmed`.
+    fn empty_confirmed_with_progress(
+        &mut self,
+        scope: EmptyScope,
+        cancel: &Cancel,
+        progress: &(dyn Fn(EmptyProgress) + Send + Sync),
+    ) -> Result<(), Failure> {
+        let _ = progress;
+        self.empty_confirmed(scope, cancel)
+    }
 }
 type Factory = dyn Fn() -> Result<Box<dyn Provider>, Failure> + Send + Sync;
 type Wake = dyn Fn() + Send + Sync;
@@ -74,6 +85,16 @@ impl Mailbox {
         true
     }
     fn progress(&self, ticket: RecycleTicket, phase: String) {
+        self.progress_with_metrics(ticket, phase, None, 0, 0);
+    }
+    fn progress_with_metrics(
+        &self,
+        ticket: RecycleTicket,
+        phase: String,
+        detail: Option<fm_contracts::OperationProgressDetail>,
+        completed_bytes: u64,
+        total_bytes: u64,
+    ) {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -81,9 +102,9 @@ impl Mailbox {
             ticket,
             progress: OperationProgress {
                 operation: ticket.operation,
-                detail: None,
-                completed_bytes: 0,
-                total_bytes: 0,
+                detail,
+                completed_bytes,
+                total_bytes,
                 phase,
             },
         });
@@ -449,9 +470,20 @@ fn execute(
         }
         Command::Empty(confirmation) => {
             mailbox.progress(ticket, "Emptying Recycle Bin permanently".into());
+            let emit_progress = |step: EmptyProgress| {
+                mailbox.progress_with_metrics(
+                    ticket,
+                    "Emptying Recycle Bin permanently".into(),
+                    step.to_detail(),
+                    step.completed_bytes,
+                    step.total_bytes,
+                );
+            };
             RecycleEvent::EmptyFinished {
                 ticket,
-                error: provider.empty_confirmed(confirmation.scope, cancel).err(),
+                error: provider
+                    .empty_confirmed_with_progress(confirmation.scope, cancel, &emit_progress)
+                    .err(),
             }
         }
     }

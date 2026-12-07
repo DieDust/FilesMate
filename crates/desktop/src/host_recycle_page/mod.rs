@@ -3,9 +3,12 @@ pub mod coordinator;
 mod render;
 pub(crate) mod empty_entry;
 pub(crate) mod empty_executor;
+pub(crate) mod empty_motion;
 pub(crate) mod interaction;
 mod selection;
 mod projection;
+#[cfg(test)]
+mod empty_gpui_tests;
 use crate::*;
 use fm_recycle_bin::{Failure, RecycleIdentity};
 use selection::Intent;
@@ -100,8 +103,9 @@ impl OperationHub {
 
     pub(super) fn pump_recycle(&mut self, cx: &mut Context<Self>) {
         let batch=self.recycle.pump();
+        let feedback_ticked = self.recycle.tick_empty_feedback(std::time::Instant::now());
         if let Some(mut progress)=batch.progress {
-            progress.phase = progress_text(&progress.phase);
+            progress.phase = progress_label(&progress);
             self.message = progress.phase.clone();
             self.progress = Some(progress);
         }
@@ -128,7 +132,7 @@ impl OperationHub {
             while self.locations.len()>8 {self.locations.pop_front();}
         }
         if batch.budget_exhausted {self.runtime.wake_handle().notify();}
-        if batch.changed {
+        if batch.changed || feedback_ticked {
             self.history_ui_revision=self.history_ui_revision.wrapping_add(1);
             cx.notify();
         }
@@ -199,6 +203,23 @@ fn restore_receipts(items: &[fm_recycle_bin::RestoreItemReport]) -> Vec<ItemRece
             undoable: false,
         }
     }).collect()
+}
+
+fn progress_label(progress: &fm_contracts::OperationProgress) -> String {
+    if progress.phase == "Emptying Recycle Bin permanently" {
+        if let Some(step) = fm_recycle_bin::EmptyProgress::from_operation_progress(progress) {
+            if step.total_items > 0 && step.completed_items > 0 {
+                return fm_settings::localization::format(
+                    "已清理 {done} / {total} 项",
+                    &[
+                        ("done", step.completed_items.min(step.total_items).to_string()),
+                        ("total", step.total_items.to_string()),
+                    ],
+                );
+            }
+        }
+    }
+    progress_text(&progress.phase)
 }
 
 fn progress_text(phase: &str) -> String {
@@ -430,7 +451,10 @@ impl Browser {
     pub(super) fn recycle_command(&mut self,session:u64,restore:bool,cx:&mut Context<Self>) {
         if self.tabs[self.active].session.id!=session || self.tabs[self.active].kind!=TabKind::Recycle {return;}
         if !restore {self.tabs[self.active].recycle_cursor=None;self.tabs[self.active].recycle_anchor=None;}
-        self.operations.update(cx,|hub,cx|hub.begin_recycle(session,restore,cx));
+        self.operations.update(cx,|hub,cx| {
+            if !restore { hub.recycle.clear_empty_feedback_on_manual_refresh(session); }
+            hub.begin_recycle(session,restore,cx);
+        });
     }
     pub(super) fn cancel_recycle(&mut self,cx:&mut Context<Self>) {
         if self.recycle_marquee_cancel(cx) { return; }

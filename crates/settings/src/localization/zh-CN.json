@@ -3079,5 +3079,17 @@
   "launcher.copy_name": "复制文件名",
   "launcher.search_parent": "在所在文件夹中搜索",
   "launcher.opening_app": "正在打开…",
-  "preview.reader.reset_zoom": "重置阅读缩放（Ctrl+0）"
+  "preview.reader.reset_zoom": "重置阅读缩放（Ctrl+0）",
+  "回收站已清空": "回收站已清空",
+  "清空回收站失败": "清空回收站失败",
+  "已取消清空回收站": "已取消清空回收站",
+  "正在永久删除 {count} 个项目…": "正在永久删除 {count} 个项目…",
+  "正在永久清空所有驱动器的回收站…": "正在永久清空所有驱动器的回收站…",
+  "已清理 {done} / {total} 项": "已清理 {done} / {total} 项",
+  "已清理 {done} / {total} 项 · {done_size} / {total_size}": "已清理 {done} / {total} 项 · {done_size} / {total_size}",
+  "已永久清理 {count} 个项目": "已永久清理 {count} 个项目",
+  "已永久清理 {count} 个项目 · {size}": "已永久清理 {count} 个项目 · {size}",
+  "已用时 {seconds} 秒": "已用时 {seconds} 秒",
+  "回收站当前为空": "回收站当前为空",
+  "删除可能已部分生效，列表已同步或可手动刷新核对。": "删除可能已部分生效，列表已同步或可手动刷新核对。"
 }

@@ -100,6 +100,10 @@ pub(crate) fn decide(host: &mut Browser, expected: Pending, confirm: bool, cx: &
         }
     } else {
         host.operation_error(tr("已取消清空回收站，未执行删除。").into(), cx);
+        host.operations.update(cx, |hub, cx| {
+            hub.recycle.record_empty_cancel_confirmation(expected.session);
+            cx.notify();
+        });
     }
     host.restore_list_focus = true;
     cx.notify();
