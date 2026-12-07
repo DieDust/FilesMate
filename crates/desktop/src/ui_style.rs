@@ -68,6 +68,61 @@ pub(crate) fn sync_window_material(w: &mut Window, cx: &mut App, material: Windo
     }
 }
 
+/// Synchronize rounded DirectComposition corner clipping & DWM frame preference on popup/tool windows
+/// so rounded cards never show square OS corners underneath.
+pub(crate) fn sync_popup_corners(window: &mut Window, cx: &mut App, radius: f32) -> f32 {
+    let radius = if window.is_maximized() || window.is_fullscreen() {
+        0.
+    } else if radius.is_finite() {
+        radius.max(0.)
+    } else {
+        0.
+    };
+    let tenths = (radius * 10.).round() as i32;
+    let state = window.use_keyed_state("filesmate-popup-corners", cx, |_, _| {
+        std::cell::Cell::new(None::<(i32, bool)>)
+    });
+    if let Some((prev_tenths, prev_comp)) = state.read(cx).get()
+        && prev_tenths == tenths
+    {
+        return if prev_comp { radius } else if radius > 0. { radius.min(8.) } else { 0. };
+    }
+    let composited = window.set_composition_corner_radius(px(radius));
+    #[cfg(windows)]
+    {
+        use std::mem::size_of_val;
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DWMWCP_ROUND, DwmSetWindowAttribute,
+            },
+        };
+        let hwnd = crate::host_search::native_window_handle(window);
+        if hwnd != 0 {
+            let win_hwnd = HWND(hwnd as *mut _);
+            let corners = if composited { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+            let border_none: u32 = 0xffff_fffe;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    win_hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    std::ptr::from_ref(&corners).cast(),
+                    size_of_val(&corners) as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    win_hwnd,
+                    DWMWA_BORDER_COLOR,
+                    std::ptr::from_ref(&border_none).cast(),
+                    size_of_val(&border_none) as u32,
+                );
+            }
+        }
+    }
+    state.read(cx).set(Some((tenths, composited)));
+    if composited { radius } else if radius > 0. { radius.min(8.) } else { 0. }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
     pub control_height: f32,
@@ -314,11 +369,29 @@ pub fn surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
     color
 }
 
+pub fn card_surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
+    let mut color: Hsla = rgb(ink).into();
+    let a = t.background_alpha.clamp(0., 1.);
+    color.a = if a < 0.99 { (a + 0.14).clamp(0.32, 0.94) } else { a };
+    color
+}
+
+pub fn layered_canvas(t: &ThemeSnapshot, ink: u32, wallpaper_active: bool) -> Hsla {
+    let mut color: Hsla = rgb(ink).into();
+    let a = t.background_alpha.clamp(0., 1.);
+    color.a = if wallpaper_active { (a * 0.42).clamp(0.06, 0.72) } else { a };
+    color
+}
+
 pub(crate) fn floating_material(t: &ThemeSnapshot) -> Background {
     let top = blend(t.sidebar, t.raised, 0.16);
     let bottom = blend(t.panel, t.raised, 0.46);
-    linear_gradient(160., linear_color_stop(surface(t, top), 0.),
-        linear_color_stop(surface(t, bottom), 1.))
+    let mut top_c: Hsla = rgb(top).into();
+    let mut bot_c: Hsla = rgb(bottom).into();
+    let floor = t.background_alpha.clamp(0., 1.).max(0.90);
+    top_c.a = floor;
+    bot_c.a = floor;
+    linear_gradient(160., linear_color_stop(top_c, 0.), linear_color_stop(bot_c, 1.))
 }
 /// Direction-aware menu paint only; the owner keeps its opening ID across native
 /// publications. Reduced motion skips both translation and opacity completely.

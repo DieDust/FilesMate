@@ -572,21 +572,86 @@ impl Render for Host {
             }));
         let publish_frame=frame.clone();
         let host=cx.weak_entity();
+        let (material, window_opacity, hardware_rendering) = cx
+            .try_global::<crate::shared_preferences::Shared>()
+            .map(|shared| {
+                let p = &shared.0.read(cx).prefs;
+                (p.window_material(), p.background_opacity, p.runtime.hardware_rendering)
+            })
+            .unwrap_or_else(|| (Default::default(), 100, true));
+        let dark_surface = !ui_style::color_math::light_surface(theme.panel);
+        crate::window_material::sync_window_backdrop(
+            w,
+            cx,
+            &material,
+            window_opacity,
+            dark_surface,
+            hardware_rendering,
+            true,
+        );
+        let backdrop_layers =
+            crate::window_material::render_backdrop_layers(&material, window_opacity, &theme, cx);
+        let host_bg: Hsla = if backdrop_layers.is_some()
+            || window_opacity < 100
+            || material.style != fm_settings::runtime_preferences::WindowMaterialStyle::Solid
+        {
+            gpui::transparent_black()
+        } else {
+            ui_style::surface(&theme, theme.canvas)
+        };
         let root=div().relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(ui_style::surface(&theme, theme.canvas))
+            .bg(host_bg)
             .text_color(rgb(theme.text))
             .font_family(theme.font.clone())
             .text_size(px(theme.font_size))
+            .children(backdrop_layers)
             .when(!self.ordinary_chrome, |d| d.child(title))
             .child(panels)
             .when(!self.notice.is_empty(), |d| {
                 d.child(div().px_2().child(self.notice.clone()))
             })
             .on_key_down(cx.listener(|s,e,w,cx| {if s.accessibility_focus.values().any(|h|h.is_focused(w)){chrome_ui::route_tab(e,w,cx);}}))
-            .child(canvas(|_,_,_|{},move|_,_,w,cx|{let host=host.clone();let frame=publish_frame.clone();w.defer(cx,move|_,cx|{let events=host.update(cx,|host,cx|host.publish_accessibility(&frame,cx)).ok().flatten();if let Some(raise)=events{raise();}});}).absolute().size_full());
+            .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                let forward = match e.keystroke.key.as_str() {
+                    "back" => false,
+                    "forward" => true,
+                    _ => return,
+                };
+                if !e.is_held
+                    && let Some(panel) = s.topology.panel(s.topology.active)
+                {
+                    let browser = panel.content.clone();
+                    browser.update(cx, |host, cx| host.navigate_with_browser_button(forward, cx));
+                }
+                cx.stop_propagation();
+            }))
+            .child(canvas(|_,_,_|{},move|_,_,w,cx|{
+                let nav_host = host.clone();
+                w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let MouseButton::Navigate(direction) = event.button else {
+                        return;
+                    };
+                    let _ = nav_host.update(cx, |s, cx| {
+                        if let Some(panel) = s.topology.panel(s.topology.active) {
+                            let browser = panel.content.clone();
+                            browser.update(cx, |host, cx| {
+                                host.navigate_with_browser_button(
+                                    direction == NavigationDirection::Forward,
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                    cx.stop_propagation();
+                });
+                let host=host.clone();let frame=publish_frame.clone();w.defer(cx,move|_,cx|{let events=host.update(cx,|host,cx|host.publish_accessibility(&frame,cx)).ok().flatten();if let Some(raise)=events{raise();}});
+            }).absolute().size_full());
         semantic::element(root,1,1,fm_platform_windows::accessibility::Role::Window,fm_settings::localization::tr("FilesMate 工作区"),None,None,&frame).root(None)
     }
 }

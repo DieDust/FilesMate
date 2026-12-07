@@ -176,32 +176,13 @@ impl MediaView {
             }
         }));
     }
-    fn audio_loop_button(&self,icon_only:bool,frame:&semantic::Frame,cx:&mut Context<Self>)->semantic::Semantic {
-        let t=self.theme.read(cx).clone();let checked=self.looping;
-        let edge=transport_button_edge(&t);
-        let label = fm_settings::localization::tr("preview.animation.loop");
-        let hint = t.clone();
-        let ink = if checked { t.accent } else { t.muted };
-        semantic::element(div().id("audio-loop").flex_shrink_0().min_w(px(edge)).min_h(px(edge))
-            .px(px(if icon_only { t.gap * 0.45 } else { t.gap * 0.75 })).gap(px(t.gap * 0.5)).flex().items_center().justify_center()
-            .rounded(px(crate::ui_style::CornerRadii::new(&t).control)).text_color(rgb(ink))
-            .bg(crate::ui_style::surface(&t,t.panel))
-            .when(checked,|d|d.bg(crate::ui_style::surface(&t,t.selected)))
-            .track_focus(&self.focus[8]).cursor_pointer()
-            .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, checked)))
-            .tooltip(move |_, cx| cx.new(|_| crate::ui_style::Hint {text: label.to_owned(), theme: hint.clone()}).into())
-            .child(crate::ui_style::glyph(crate::ui_catalog::Glyph::Refresh, t.details_font_size, ink))
-            .when(!icon_only, |d| d.child(label))
-            .on_click(cx.listener(|view,e:&ClickEvent,w,cx| {if !e.is_keyboard(){w.focus(&view.focus[8]);view.command(8,cx);}cx.stop_propagation();}))
-            .on_key_down(cx.listener(|view,e:&KeyDownEvent,_,cx| {if matches!(e.keystroke.key.as_str(),"enter"|"space") {if !e.is_held{view.command(8,cx);}cx.stop_propagation();}})),
-            184,1,fm_platform_windows::accessibility::Role::Button,label,Some(semantic::Route::Media(8)),Some(self.focus[8].clone()),frame)
-            .checked(checked)
-    }
     pub(super) fn render_audio(&mut self,w:&mut Window,cx:&mut Context<Self>)->AnyElement {
         let t=self.theme.read(cx).clone();let common=crate::preview_window::common_header::metrics(&t);
         let frame=self.frame.clone().unwrap_or_else(||semantic::frame(0,t.clone()));
         let available_width = self.viewport_width.unwrap_or_else(|| f32::from(w.viewport_size().width));
-        let narrow = available_width < 480.;
+        let has_queue = self.playlist.len() > 1;
+        let ultra_narrow = available_width < 360.;
+        let narrow = available_width < if has_queue { 580. } else { 520. };
         let sidebar = !self.compact_transport;
         let inset = if sidebar { (t.gap * 0.9).max(8.) } else { body_style::inset(&t) };
         let small_font=common.mode_font;
@@ -243,27 +224,69 @@ impl MediaView {
         let clock=|id,value:String|semantic::element(div().flex_shrink_0().text_size(px(small_font)).text_color(rgb(t.muted))
             .child(value.clone()),id,1,fm_platform_windows::accessibility::Role::Label,value,None,None,&frame);
         let playing=self.status.as_ref().is_some_and(|s|s.phase==MediaPhase::Playing);
-        let transport=if narrow {
+        let transport_buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.gap * 0.25))
+            .when(has_queue, |d| d.child(self.track_step_button(false, &frame, cx)))
+            .child(self.button(80, if playing { tr("暂停") } else { tr("播放") }, 0, &frame, cx))
+            .when(has_queue, |d| d.child(self.track_step_button(true, &frame, cx)));
+        let transport = if ultra_narrow {
+            let progress_row = div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0()
+                .flex().items_center().gap(px(t.gap * 0.45))
+                .child(clock(180, elapsed))
+                .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
+                .child(clock(181, total));
+            let controls_row = div().w_full().min_w_0().min_h(px(transport_button_edge(&t))).flex_shrink_0()
+                .flex().items_center().justify_between().gap(px(t.gap * 0.35))
+                .child(transport_buttons)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(t.gap * 0.25))
+                        .child(self.play_mode_button(false, &frame, cx))
+                        .child(self.playlist_toggle_button(available_width >= 275., &frame, cx)),
+                );
+            let volume_row = div().w_full().min_w_0().flex_shrink_0().flex().items_center()
+                .child(self.volume_control(true, &frame, cx));
+            div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(px(t.gap * 0.45))
+                .child(progress_row)
+                .child(controls_row)
+                .child(volume_row)
+        } else if narrow {
             let progress_row = div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0()
                 .flex().items_center().gap(px(t.gap * 0.5))
                 .child(clock(180, elapsed))
                 .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
                 .child(clock(181, total));
             let controls_row = div().w_full().min_w_0().min_h(px(transport_button_edge(&t))).flex_shrink_0()
-                .flex().items_center().justify_between().gap(px(t.gap * 0.5))
-                .child(self.button(80, if playing { tr("暂停") } else { tr("播放") }, 0, &frame, cx))
+                .flex().items_center().justify_between().gap(px(t.gap * 0.45))
+                .child(transport_buttons)
                 .child(self.volume_control(true, &frame, cx))
-                .child(self.audio_loop_button(true, &frame, cx));
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(t.gap * 0.3))
+                        .child(self.play_mode_button(false, &frame, cx))
+                        .child(self.playlist_toggle_button(true, &frame, cx)),
+                );
             div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(px(t.gap * 0.5))
                 .child(progress_row)
                 .child(controls_row)
         } else {
-            div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0().flex().items_center().gap(px(t.gap*0.5))
-                .child(self.button(80,if playing {tr("暂停")}else{tr("播放")},0,&frame,cx))
-                .child(clock(180,elapsed)).child(div().flex_1().min_w_0().child(self.timeline(&frame,cx)))
-                .child(clock(181,total))
+            div().w_full().min_w_0().h(px(transport_button_edge(&t))).flex_shrink_0().flex().items_center().gap(px(t.gap * 0.45))
+                .child(transport_buttons)
+                .child(clock(180, elapsed))
+                .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
+                .child(clock(181, total))
                 .child(self.volume_control(false, &frame, cx))
-                .child(self.audio_loop_button(false,&frame,cx))
+                .child(self.play_mode_button(available_width >= 660., &frame, cx))
+                .child(self.playlist_toggle_button(true, &frame, cx))
         };
         let wave=self.waveform.clone();let color=t.accent;let unplayed=rgba((t.muted<<8)|0x55);
         let graph=if let Some(wave)=wave {
@@ -329,10 +352,13 @@ impl MediaView {
                         ),
                 )
         });
+        let playlist_drawer = self.render_playlist_panel(sidebar, cx);
+        let playlist_open = playlist_drawer.is_some();
         let wave_box = div()
             .w_full()
-            .when(sidebar, |d| d.flex_1().min_h(px(64.)).max_h(px(196.)))
-            .when(!sidebar, |d| d.flex_1().min_h_0())
+            .when(sidebar && playlist_open, |d| d.h(px(76.)).flex_none())
+            .when(sidebar && !playlist_open, |d| d.flex_1().min_h(px(64.)).max_h(px(196.)))
+            .when(!sidebar, |d| d.flex_1().min_h(px(44.)))
             .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
             .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55)))
             .px(px(t.gap * 0.75))
@@ -342,8 +368,9 @@ impl MediaView {
             .child(graph);
         let player = body_style::paper(div(), &t, t.raised)
             .w_full()
-            .when(!sidebar, |d| d.flex_1().min_h_0())
-            .when(sidebar, |d| d.flex_1().min_h_0().max_h(px(360.)))
+            .when(!sidebar, |d| d.flex_1().min_h(px(116.)))
+            .when(sidebar && playlist_open, |d| d.flex_none())
+            .when(sidebar && !playlist_open, |d| d.flex_1().min_h_0().max_h(px(360.)))
             .min_w_0()
             .flex()
             .flex_col()
@@ -354,7 +381,19 @@ impl MediaView {
             .child(transport);
         body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
             .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
-            .child(div().w_full().min_w_0().min_h_0().flex_1().flex().flex_col().p(px(inset)).child(player))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.gap * 0.75))
+                    .p(px(inset))
+                    .child(player)
+                    .children(playlist_drawer),
+            )
             .child(crate::preview_window::common_header::footer_bar(&t)
                 .child(semantic::element(div().flex_1().min_w_0().overflow_hidden().text_color(rgb(if failed{t.danger}else{t.muted}))
                     .child(crate::ui_elided_label::label(footer.clone(),small_font,crate::ui_elided_label::Elide::Middle)),183,1,
@@ -368,6 +407,6 @@ pub(crate) fn audio_default_size(theme: &ThemeSnapshot) -> Size<Pixels> {
     let header = crate::preview_window::common_header::metrics(theme);
     let waveform = (theme.details_font_size * 3.5).max(48.);
     let height = header.title_height + header.footer_height + transport_button_edge(theme) + waveform
-        + body_style::inset(theme) * 2. + theme.gap * 2.75 + 4.;
-    size(px((header.title_height / 0.062).max(560.)), px(height.max(180.)))
+        + body_style::inset(theme) * 2. + theme.gap * 3.5 + 14.;
+    size(px((header.title_height / 0.062).max(580.)), px(height.max(202.)))
 }

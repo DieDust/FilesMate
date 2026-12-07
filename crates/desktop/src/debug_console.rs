@@ -966,6 +966,11 @@ impl Render for DiagnosticsView {
         let chip_bg = ui_style::blend(t.raised, t.panel, 0.5);
         let debug_on = is_debug_mode();
         let maximized = window.is_maximized();
+        let frame_radius = ui_style::sync_popup_corners(
+            window,
+            cx,
+            if maximized { 0. } else { ui_style::CornerRadii::new(&t).surface },
+        );
 
         let all_events = snapshot_events();
         let total_events = all_events.len();
@@ -1035,8 +1040,11 @@ impl Render for DiagnosticsView {
 
         div()
             .id("filesmate-diagnostics-console")
+            .relative()
             .track_focus(&self.focus)
             .size_full()
+            .rounded(px(frame_radius))
+            .overflow_hidden()
             .bg(rgb(t.panel))
             .text_color(rgb(t.text))
             .font(ui_style::font(&t))
@@ -1722,6 +1730,16 @@ impl Render for DiagnosticsView {
                             .child(format!("日志路径：{}", diagnostics_dir().display())),
                     ),
             )
+            .when(frame_radius > 0., |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(frame_radius))
+                        .border_1()
+                        .border_color(border),
+                )
+            })
     }
 }
 

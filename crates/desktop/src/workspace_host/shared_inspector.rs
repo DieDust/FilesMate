@@ -460,9 +460,16 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let body_width=office_body_width;
     let markdown_width=tab.inspector_pdf.office_navigation.body_width(body_width,slide_reading);
     let document_toolbar = preview_window::markdown_view::layout::toolbar(preview_window::text_reader::find_model::toolbar_budget(markdown_width,t.gap,false), preview_window::common_header::metrics(&t).mode_font, t.gap);
-    let header_name = tab.primary.as_ref().map(|(_,file)|file.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
-        .unwrap_or_else(||fm_settings::localization::tr("预览").to_owned());
-    let header_hint = tab.primary.as_ref().map(|(_,file)|file.path.display().to_string()).unwrap_or_default();
+    let active_media_file = media.as_ref().map(|m| m.read(cx).current_file().clone());
+    let header_file = active_media_file
+        .as_ref()
+        .or_else(|| tab.primary.as_ref().map(|(_, file)| file));
+    let header_name = header_file
+        .map(|file| file.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .unwrap_or_else(|| fm_settings::localization::tr("预览").to_owned());
+    let header_hint = header_file
+        .map(|file| file.path.display().to_string())
+        .unwrap_or_default();
     let header_theme=t.clone();
     let search_button = find_available.then(|| preview_window::text_reader::open_button(
         find_reader.clone(), preview_window::text_reader::Binding {
@@ -590,7 +597,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                 .children(find_bar)
                 .children(office_notice.map(|text| crate::office_native::notice(&t, text, office_switch.map(IntoElement::into_any_element))))
                 .children(office_bar)
-                .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col()
+                .child(div().relative().w_full().min_h_0().min_w_0().flex_1().flex().flex_col().overflow_hidden()
                   .child(pdf_body.or(image_body).unwrap_or_else(||{
                     let fill_height = markdown_reading || text_reading || sheet_reading || json_tree
                         || archive_reading || database_reading || media.is_some() || preview_image.is_some();

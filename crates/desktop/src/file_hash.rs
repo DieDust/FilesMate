@@ -374,9 +374,10 @@ impl Drop for HashVerifierView {
 }
 
 impl Render for HashVerifierView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
+        let frame_radius = ui_style::sync_popup_corners(window, cx, radii.surface);
         let divider = ui_style::blend(t.border, t.panel, 0.56);
         let header_bg = ui_style::blend(t.sidebar, t.panel, 0.45);
         let footer_bg = ui_style::blend(t.sidebar, t.panel, 0.38);
@@ -579,13 +580,14 @@ impl Render for HashVerifierView {
 
         div()
             .id("filesmate-hash-verifier-root")
+            .relative()
             .size_full()
+            .rounded(px(frame_radius))
+            .overflow_hidden()
             .bg(rgb(t.canvas))
             .text_color(rgb(t.text))
             .font(ui_style::font(&t))
             .text_size(px(t.font_size))
-            .border_1()
-            .border_color(rgb(divider))
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -688,6 +690,14 @@ impl Render for HashVerifierView {
                             .on_click(|_, window, _| window.remove_window())
                             .child("关闭"),
                     ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(frame_radius))
+                    .border_1()
+                    .border_color(rgb(divider)),
             )
     }
 }

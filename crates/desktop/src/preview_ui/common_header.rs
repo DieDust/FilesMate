@@ -85,9 +85,11 @@ pub(crate) fn bottom_center_hud(content: AnyElement, theme: &ThemeSnapshot) -> D
 pub(crate) fn footer_bar(theme: &ThemeSnapshot) -> Div {
     let surface = chrome_color(theme);
     let ink = super::markdown_view::colors::readable(theme.muted, surface, 4.5);
+    let bottom_radius = ui_style::inset_radius(ui_style::CornerRadii::new(theme).surface, 1.);
     div().w_full().min_w_0().min_h(px(28.)).flex_shrink_0()
         .flex().items_center().justify_between().gap(px(theme.gap))
         .px(px((theme.gap * 1.25).max(10.))).py(px(3.))
+        .rounded_b(px(bottom_radius))
         .border_t_1().border_color(divider_color(theme))
         .bg(ui_style::surface(theme, surface))
         .font(ui_style::font(theme))

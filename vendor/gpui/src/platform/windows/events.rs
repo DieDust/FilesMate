@@ -104,6 +104,12 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
+            WM_NCXBUTTONDOWN => {
+                self.handle_nc_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
+            }
+            WM_NCXBUTTONUP => {
+                self.handle_nc_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
+            }
             WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
             WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
             WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
@@ -383,13 +389,22 @@ impl WindowsWindowInner {
 
     fn handle_browser_appcommand(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let command = APPCOMMAND_ID(u32::from(lparam.hiword()) & !FAPPCOMMAND_MASK);
-        let key = match command {
-            APPCOMMAND_BROWSER_BACKWARD => VK_BROWSER_BACK,
-            APPCOMMAND_BROWSER_FORWARD => VK_BROWSER_FORWARD,
+        let (key, direction) = match command {
+            APPCOMMAND_BROWSER_BACKWARD => (VK_BROWSER_BACK, NavigationDirection::Back),
+            APPCOMMAND_BROWSER_FORWARD => (VK_BROWSER_FORWARD, NavigationDirection::Forward),
             _ => return None,
         };
-        // Navigation keys routed by a mouse or keyboard driver use the same path.
-        (self.handle_keydown_msg(handle, WPARAM(usize::from(key.0)), LPARAM(0)) == Some(0))
+        // Navigation keys routed by a mouse or keyboard driver first try focused key dispatch.
+        if self.handle_keydown_msg(handle, WPARAM(usize::from(key.0)), LPARAM(0)) == Some(0) {
+            return Some(1);
+        }
+        // If no element currently owns keyboard focus (or focus is outside the active pane),
+        // also route through the window mouse-navigation pipeline at the current pointer location.
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let _ = unsafe { ScreenToClient(handle, &mut cursor) };
+        let client_lparam = LPARAM(((cursor.y as u16 as usize) << 16 | (cursor.x as u16 as usize)) as isize);
+        (self.handle_mouse_up_msg(handle, MouseButton::Navigate(direction), client_lparam) == Some(0))
             .then_some(1)
     }
 
@@ -586,9 +601,34 @@ impl WindowsWindowInner {
         let nav_dir = match wparam.hiword() {
             XBUTTON1 => NavigationDirection::Back,
             XBUTTON2 => NavigationDirection::Forward,
-            _ => return Some(1),
+            _ => return None,
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        // Win32 WM_XBUTTONDOWN / WM_XBUTTONUP contract: return TRUE (1) when handled so
+        // DefWindowProcW does not also synthesize a duplicate WM_APPCOMMAND.
+        let _ = handler(self, handle, MouseButton::Navigate(nav_dir), lparam);
+        Some(1)
+    }
+
+    fn handle_nc_xbutton_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        handler: impl Fn(&Self, HWND, MouseButton, LPARAM) -> Option<isize>,
+    ) -> Option<isize> {
+        let nav_dir = match wparam.hiword() {
+            XBUTTON1 => NavigationDirection::Back,
+            XBUTTON2 => NavigationDirection::Forward,
+            _ => return None,
+        };
+        let mut point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        let _ = unsafe { ScreenToClient(handle, &mut point) };
+        let client_lparam = LPARAM(((point.y as u16 as usize) << 16 | (point.x as u16 as usize)) as isize);
+        let _ = handler(self, handle, MouseButton::Navigate(nav_dir), client_lparam);
+        Some(1)
     }
 
     fn handle_mouse_wheel_msg(

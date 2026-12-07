@@ -46,8 +46,12 @@ impl Frame {
     pub(super) fn sync(&mut self, window: &Window, hwnd: isize, radius: f32, pinned: bool) -> f32 {
         if hwnd == 0 { return 0.; }
         let radius = if unsafe { IsZoomed(hwnd) } != 0 { 0. } else { radius };
-        let composited = window.set_composition_corner_radius(px(radius));
         let shadow = pinned && radius > 0. && !window.is_fullscreen();
+        // On Windows 11, DWMWCP_ROUND always uses an 8 logical-pixel corner radius.
+        // Aligning DirectComposition mask & GPUI border radius to <= 8px when DWM
+        // shadow is active eliminates the square/mismatched corner peeking behind.
+        let effective_radius = if shadow { radius.min(8.) } else { radius };
+        let composited = window.set_composition_corner_radius(px(effective_radius));
         let handle = HWND(hwnd as *mut _);
         if self.shadow != Some(shadow) || self.composition != Some(composited) {
             let rendering = if shadow || !composited { DWMNCRP_ENABLED } else { DWMNCRP_DISABLED };
@@ -80,7 +84,7 @@ impl Frame {
             self.composition = Some(composited);
             self.shadow = Some(shadow);
         }
-        if composited { radius } else { 0. }
+        if composited { effective_radius } else if radius > 0. { radius.min(8.) } else { 0. }
     }
 }
 unsafe extern "system" fn frame_hit_test(hwnd: isize, message: u32, wparam: usize, lparam: isize,

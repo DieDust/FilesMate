@@ -34,7 +34,7 @@ impl Global for DrivesChanged {}
 fn tray_text() -> tray::Text {
 
     tray::Text {
-        tooltip: fm_settings::localization::tr("FilesMate · 恢复窗口或退出"),
+        tooltip: "FilesMate",
         restore: fm_settings::localization::tr("恢复 FilesMate"),
         search: fm_settings::localization::tr("全局搜索"),
         exit: fm_settings::localization::tr("退出 FilesMate"),

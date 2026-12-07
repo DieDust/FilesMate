@@ -57,6 +57,7 @@ mod interaction_timing;
 mod timer_wake_probe;
 mod view_trace;
 mod tab_detach;
+mod window_material;
 #[cfg(windows)]
 mod tab_drag_overlay;
 #[cfg(all(test, windows))]
@@ -6032,11 +6033,39 @@ impl Render for Browser {
         }
         let t = self.theme.read(cx).clone();
         let metrics = ui_style::Metrics::new(&t);
-        if t.background_alpha < 1. && self.preferences.read(cx).prefs.runtime.hardware_rendering {
-            crate::ui_style::sync_window_material(w, cx, WindowBackgroundAppearance::Blurred);
+        let (window_material, window_opacity, hardware_rendering) = {
+            let prefs = &self.preferences.read(cx).prefs;
+            (prefs.window_material(), prefs.background_opacity, prefs.runtime.hardware_rendering)
+        };
+        let wallpaper_active = self.is_primary
+            && window_material.has_background_image()
+            && window_material.image_opacity > 0;
+        let dark_surface = !ui_style::color_math::light_surface(t.panel);
+        crate::window_material::sync_window_backdrop(
+            w,
+            cx,
+            &window_material,
+            window_opacity,
+            dark_surface,
+            hardware_rendering,
+            self.is_primary,
+        );
+        let directory_backdrop = if self.is_primary
+            && self.workspace.is_none()
+            && !matches!(
+                self.tabs[self.active].kind,
+                TabKind::Home | TabKind::Recycle | TabKind::Settings
+            )
+        {
+            crate::window_material::render_backdrop_layers(&window_material, window_opacity, &t, cx)
         } else {
-            crate::ui_style::sync_window_composition(w, cx, !self.is_primary || t.background_alpha < 1.);
-        }
+            None
+        };
+        let root_canvas_bg: Hsla = if directory_backdrop.is_some() {
+            gpui::transparent_black()
+        } else {
+            crate::ui_style::layered_canvas(&t, t.canvas, wallpaper_active)
+        };
         let page_search = self.tabs[self.active].kind == TabKind::Search;
         // The disclosure owns editor visibility; accepted queries and drafts survive folding it.
         let local_search = self.tabs[self.active].kind == TabKind::Directory && self.advanced_search;
@@ -6490,7 +6519,7 @@ impl Render for Browser {
         if self.tabs[self.active].kind == TabKind::Home {
             let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
             let page=div().size_full().flex().flex_col()
-                .bg(ui_style::surface(&t, t.canvas))
+                .bg(ui_style::layered_canvas(&t, t.canvas, wallpaper_active))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .children(picker_footer)
@@ -6501,7 +6530,7 @@ impl Render for Browser {
         }
         if self.tabs[self.active].kind == TabKind::Recycle {
             let page=div().size_full().flex().flex_col()
-                .bg(ui_style::surface(&t, t.canvas))
+                .bg(ui_style::layered_canvas(&t, t.canvas, wallpaper_active))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
@@ -6525,7 +6554,7 @@ impl Render for Browser {
             }, &t, w, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
-            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().bg(crate::ui_style::surface(&t, t.canvas)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
+            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().bg(crate::ui_style::layered_canvas(&t, t.canvas, wallpaper_active)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
                 .on_action(cx.listener(|s,_:&NewTab,_,cx|s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s,_:&NewFileWindow,_,cx|workspace_host::open_from_browser(s,false,cx)))
                 .on_action(cx.listener(|s,_:&SplitWorkspace,_,cx|workspace_host::request_split(s,cx)))
@@ -7221,7 +7250,7 @@ impl Render for Browser {
                 .relative()
                 .flex()
                 .flex_col()
-                .bg(crate::ui_style::surface(&t, t.canvas))
+                .bg(root_canvas_bg)
                 .text_color(rgb(t.text))
                 .font(ui_style::font(&t))
                 .text_size(px(t.font_size))
@@ -7485,6 +7514,7 @@ impl Render for Browser {
                         cx.stop_propagation();
                     }
                 }))
+                .children(directory_backdrop)
                 .child(shell)
                 .children(self.render_listing_filter(&frame,cx))
                 .when_some(self.render_name_validation_hint(w,&frame,cx),|root,hint|root.child(deferred(hint).with_priority(120)))
@@ -8284,12 +8314,38 @@ fn main() {
         app_lifecycle::install(ops.clone(),activation,cx);
         quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
         {
-            let prefs = &shared_preferences::entity(cx).read(cx).prefs;
-            dialog_companion::configure(
-                prefs.dialog_companion_enabled(),
-                prefs.dialog_companion_auto_handoff(),
-                cx,
-            );
+            let (explicit, auto) = {
+                let prefs = &shared_preferences::entity(cx).read(cx).prefs;
+                (prefs.dialog_companion_explicit(), prefs.dialog_companion_auto_handoff())
+            };
+            if let Some(enabled) = explicit {
+                dialog_companion::configure(enabled, auto, cx);
+            } else {
+                // Default follows whether "默认资源管理器" (DefaultFolders) is enabled;
+                // query off the UI thread so fresh installs never hijack dialogs prematurely.
+                dialog_companion::configure(false, auto, cx);
+                let task = cx.background_executor().spawn(async move {
+                    let snap = fm_platform_windows::system_integration::toggle_snapshot();
+                    matches!(
+                        snap.folder,
+                        Ok(fm_platform_windows::system_integration::toggle_policy::State::On
+                            | fm_platform_windows::system_integration::toggle_policy::State::MovedPortable)
+                    )
+                });
+                cx.spawn(async move |cx| {
+                    let folders_on = task.await;
+                    let _ = cx.update(|cx| {
+                        let (enabled, auto) = {
+                            let prefs = &shared_preferences::entity(cx).read(cx).prefs;
+                            (
+                                prefs.dialog_companion_enabled_with_default(folders_on),
+                                prefs.dialog_companion_auto_handoff(),
+                            )
+                        };
+                        dialog_companion::configure(enabled, auto, cx);
+                    });
+                }).detach();
+            }
         }
         cx.set_global(PickerAppServices {
             root: root.clone(),

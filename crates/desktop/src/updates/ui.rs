@@ -68,12 +68,26 @@ pub(crate) fn structured_notes_view(notes: &str, theme: &fm_contracts::ThemeSnap
                         .border_color(summary_border)
                         .bg(summary_bg)
                         .flex()
-                        .child(div().w(px(3.5)).flex_none().bg(rgb(theme.accent)))
+                        .child(
+                            div()
+                                .py(px(8.))
+                                .pl(px(8.))
+                                .flex_none()
+                                .flex()
+                                .child(
+                                    div()
+                                        .w(px(3.5))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(theme.accent)),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .px(px(11.))
+                                .pl(px(9.))
+                                .pr(px(11.))
                                 .py(px(9.))
                                 .flex()
                                 .flex_col()

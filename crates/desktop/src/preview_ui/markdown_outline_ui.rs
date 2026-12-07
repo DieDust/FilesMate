@@ -240,7 +240,7 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
             .flex().items_center().px(px(4.)).overflow_hidden()
             .text_color(rgb(if active { active_ink } else { inactive_ink }))
             .when(entry.depth == 0 && !active, |style| style.font_weight(FontWeight::MEDIUM))
-            .when(active, |style| style.font_weight(FontWeight::SEMIBOLD).hover(|d| d.bg(rgb(selected))))
+            .when(active, |style| style.font_weight(FontWeight::SEMIBOLD))
             // This shared label shapes against the final bounded row width,
             // preserving the complete model/native title while painting a tail ellipsis.
             .child(crate::ui_elided_label::label(title.clone(), row_font, crate::ui_elided_label::Elide::Tail).with_inherited_line_height())
@@ -319,10 +319,19 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
     let plan = super::layout::navigation(width, theme.details_font_size, theme.gap, state.directory_open(), entries);
     drop(state);
     let framed = width - plan.reserve > theme.details_font_size * 42.;
-    let (workspace, body) = if framed {
-        (body_style::workspace(theme), body_style::paper(body, theme, theme.panel))
+    let reading_width = (theme.details_font_size * 54.).clamp(600., 820.);
+    let scroll_viewport_w = (width - plan.reserve - 12.).max(120.);
+    let card_width = if framed {
+        (scroll_viewport_w - body_style::inset(theme) * 2.)
+            .max(120.)
+            .min(reading_width)
     } else {
-        (div().bg(rgb(theme.panel)), body.bg(rgb(theme.panel)))
+        scroll_viewport_w
+    };
+    let (workspace, body) = if framed {
+        (body_style::workspace(theme), body_style::paper(body.w(px(card_width)), theme, theme.panel).overflow_hidden())
+    } else {
+        (div().bg(rgb(theme.panel)), body.w(px(card_width)).bg(rgb(theme.panel)).overflow_hidden())
     };
     let content = div().min_w_0().w_full().flex().flex_col().items_center()
         .when(framed, |d| d.p(px(body_style::inset(theme)))).child(body);
@@ -335,7 +344,7 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
         }, |_, changed, window, _| { if changed { window.request_animation_frame(); } }).absolute().top_0().left_0().size_full())
         .children(if plan.overlay { None } else { directory(controller, scroll, theme, plan, preference_path, cx, decorate) })
         .when(plan.overlay, |d| d.child(div().w(px(plan.reserve)).h_full().flex_shrink_0()))
-        .child(div().w_full().min_w_0().flex_1().min_h_0().flex()
+        .child(div().w_full().min_w_0().flex_1().min_h_0().overflow_hidden().flex()
             .child(div().id("markdown-rendered-body-scroll").flex_1().min_w_0().h_full().min_h_0().overflow_y_scroll().track_scroll(scroll)
                 .child(content))
             .child(rail(controller, scroll, theme, cx, decorate)))

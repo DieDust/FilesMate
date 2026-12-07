@@ -9,7 +9,7 @@ pub(crate) fn surface(theme: &ThemeSnapshot) -> Div {
         .rounded(px(ui_style::CornerRadii::new(theme).surface))
         .border_1()
         .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
-        .bg(ui_style::surface(theme, theme.panel))
+        .bg(ui_style::card_surface(theme, theme.panel))
         .shadow(vec![ui_style::elevation::control(theme)])
 }
 

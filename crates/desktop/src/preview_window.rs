@@ -1494,6 +1494,9 @@ impl PreviewWindow {
                         | office_navigation::NEXT => dirty |= self.office_section_command(node, cx),
                         READER_ZOOM_RESET => self.commands.push(30),
                         184 => self.commands.push(9),
+                        191 => self.commands.push(33),
+                        192 => self.commands.push(34),
+                        193 => self.commands.push(35),
                         _ => {}
                     }
                 } else if matches!(request.request.action,Action::Expand|Action::Collapse) {
@@ -2013,6 +2016,54 @@ impl PreviewWindow {
         }
         if render_content && self.pdf_page_size.is_some() { self.loading_hint = true; }
         let new_media = crate::media_controls::MediaView::attach(&mut self.media, Some(&file), &self.theme, cx);
+        if new_media
+            && let Some(media) = &self.media
+        {
+            let owner_track = cx.weak_entity();
+            let owner_resize = cx.weak_entity();
+            media.update(cx, |media, _cx| {
+                media.set_on_track_changed(move |next_file, cx| {
+                    let next_file = next_file.clone();
+                    let _ = owner_track.update(cx, |preview, cx| {
+                        if preview.file != next_file {
+                            preview.file = next_file;
+                            preview.information = None;
+                            cx.notify();
+                        }
+                    });
+                });
+                media.set_on_playlist_toggled(move |expanded, w, cx| {
+                    let _ = owner_resize.update(cx, |preview, cx| {
+                        if w.is_maximized() || w.is_fullscreen() {
+                            return;
+                        }
+                        let current = w.viewport_size();
+                        let delta = 204.0_f32;
+                        let max_h = w
+                            .display(cx)
+                            .map(|d| (f32::from(d.bounds().size.height) - 96.0).max(360.0))
+                            .unwrap_or(760.0);
+                        let min_h = if preview
+                            .media
+                            .as_ref()
+                            .is_some_and(|m| m.read(cx).audio_only())
+                        {
+                            f32::from(crate::media_controls::audio_default_size(&preview.theme.read(cx)).height)
+                        } else {
+                            360.0
+                        };
+                        let next_h = if expanded {
+                            (f32::from(current.height) + delta).min(max_h)
+                        } else {
+                            (f32::from(current.height) - delta).max(min_h)
+                        };
+                        if (next_h - f32::from(current.height)).abs() > 2.0 {
+                            preview.resize_programmatic(w, size(current.width, px(next_h)));
+                        }
+                    });
+                });
+            });
+        }
         if let (Some(renderer), Some(media)) = (&self.command_renderer, &self.media) {
             media.update(cx, |media, cx| {
                 media.set_command_renderer(renderer.clone(), cx)
@@ -3841,6 +3892,15 @@ impl Render for PreviewWindow {
                 9 if self.mode == PaneMode::Preview => {
                     if let Some(media) = &self.media { media.update(cx, |m, cx| m.command(8, cx)); }
                 }
+                33 if self.mode == PaneMode::Preview => {
+                    if let Some(media) = &self.media { media.update(cx, |m, cx| m.command(9, cx)); }
+                }
+                34 if self.mode == PaneMode::Preview => {
+                    if let Some(media) = &self.media { media.update(cx, |m, cx| m.command(10, cx)); }
+                }
+                35 if self.mode == PaneMode::Preview => {
+                    if let Some(media) = &self.media { media.update(cx, |m, cx| m.command(11, cx)); }
+                }
                 0 => self.pin(cx),
                 1 => self.refresh(cx),
                 3 => self.turn_page(false, cx),
@@ -4839,7 +4899,7 @@ impl Render for PreviewWindow {
                 capsule_wheel,
             )
         });
-        let mut content = div().relative().flex_1().min_w_0().min_h_0().w_full().flex().flex_col()
+        let content = div().relative().flex_1().min_w_0().min_h_0().w_full().flex().flex_col()
             .children(office_notice.map(|text| crate::office_native::notice(&t, text, office_switch)))
             .child(content).children(reader_rail).children(zoom_wheel)
             .when_some(notice, |d, (id, message, error)| {
@@ -4865,12 +4925,13 @@ impl Render for PreviewWindow {
         } else {
             content.into_any_element()
         };
-        let content = div().relative().flex().flex_col().flex_1().min_h_0().min_w_0()
+        let content = div().relative().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
             .child(content)
             .when_some(vertical_overlay, |d, overlay| {
                 d.child(overlay.observer).child(overlay.capsule).children(overlay.flyout)
             });
         let frame_radius = self.window_frame.sync(w, self.hwnd, crate::ui_style::CornerRadii::new(&t).surface, self.pinned);
+        let frame_border = rgb(t.border);
         semantic::element(
             div()
                 .relative()
@@ -4878,7 +4939,7 @@ impl Render for PreviewWindow {
                 .min_w_0()
                 .min_h_0()
 
-                .rounded(px(frame_radius)).border_1().border_color(rgb(t.border))
+                .rounded(px(frame_radius))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -5062,7 +5123,17 @@ impl Render for PreviewWindow {
                         .tooltip(move|_,cx|cx.new(|_|crate::ui_style::Hint{text:hint.clone(),theme:theme.clone()}).into()),
                         134, 1, fm_platform_windows::accessibility::Role::Label, accessible, None, None, &frame))
                 })
-                .when_some(self.pdf_menu.clone(), |d, menu| d.child(menu)),
+                .when_some(self.pdf_menu.clone(), |d, menu| d.child(menu))
+                .when(!w.is_fullscreen(), |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(frame_radius))
+                            .border_1()
+                            .border_color(frame_border),
+                    )
+                }),
             1,
             0,
             fm_platform_windows::accessibility::Role::Window,

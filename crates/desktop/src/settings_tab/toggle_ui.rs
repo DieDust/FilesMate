@@ -2,6 +2,12 @@
 use crate::*;
 use fm_platform_windows::system_integration::{self as integration,toggle_policy::Toggle};
 impl Browser {
+ pub(crate) fn default_folders_active(&self) -> bool {
+  matches!(
+   self.functionality.system_toggles.state(Toggle::DefaultFolders),
+   Some(Ok(integration::toggle_policy::State::On | integration::toggle_policy::State::MovedPortable))
+  )
+ }
  pub(crate) fn refresh_system_toggles(&mut self,cx:&mut Context<Self>){
   if self.functionality.integration_busy||!self.functionality.system_toggles.refresh(){return;}
   self.system_toggle_task(None,cx);
@@ -20,6 +26,12 @@ impl Browser {
    let (snapshot,error)=task.await;
    let _=owner.update(cx,|host,cx|{
     host.functionality.system_toggles.finish(snapshot.startup,snapshot.folder,error);
+    let folders_on = host.default_folders_active();
+    let (enabled, auto) = {
+     let p = &host.preferences.read(cx).prefs;
+     (p.dialog_companion_enabled_with_default(folders_on), p.dialog_companion_auto_handoff())
+    };
+    crate::dialog_companion::configure(enabled, auto, cx);
     host.accessibility_epoch+=1;cx.notify();
    });
   }).detach();cx.notify();

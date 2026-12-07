@@ -222,7 +222,8 @@ impl Browser {
                 p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_ENABLED);
                 p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_AUTO_HANDOFF);
             }, cx));
-            crate::dialog_companion::configure(true, true, cx);
+            let folders_on = host.default_folders_active();
+            crate::dialog_companion::configure(folders_on, true, cx);
         }, cx);
         use fm_settings::localization::tr;
         let gpu = window.graphics_rendering_status();
@@ -240,7 +241,8 @@ impl Browser {
                 host.preferences.update(cx,|state,cx|
                     state.change(|p|p.runtime.hardware_rendering=!p.runtime.hardware_rendering,cx));
             },cx);
-        let companion_enabled = prefs.dialog_companion_enabled();
+        let folders_on = self.default_folders_active();
+        let companion_enabled = prefs.dialog_companion_enabled_with_default(folders_on);
         let companion_auto = prefs.dialog_companion_auto_handoff();
         let dialog_companion = self.settings_toggle_available(
             crate::dialog_companion::SETTING_CONTROL,
@@ -248,9 +250,10 @@ impl Browser {
             companion_enabled,
             self.preferences.read(cx).sidebar_writable(),
             |host, cx| {
+                let folders_on = host.default_folders_active();
                 let (next, auto) = {
                     let p = &host.preferences.read(cx).prefs;
-                    (!p.dialog_companion_enabled(), p.dialog_companion_auto_handoff())
+                    (!p.dialog_companion_enabled_with_default(folders_on), p.dialog_companion_auto_handoff())
                 };
                 host.preferences.update(cx, |state, cx| {
                     state.change(|p| {
@@ -278,9 +281,10 @@ impl Browser {
             companion_enabled && companion_auto,
             companion_enabled && self.preferences.read(cx).sidebar_writable(),
             |host, cx| {
+                let folders_on = host.default_folders_active();
                 let (enabled, next_auto) = {
                     let p = &host.preferences.read(cx).prefs;
-                    (p.dialog_companion_enabled(), !p.dialog_companion_auto_handoff())
+                    (p.dialog_companion_enabled_with_default(folders_on), !p.dialog_companion_auto_handoff())
                 };
                 host.preferences.update(cx, |state, cx| {
                     state.change(|p| {

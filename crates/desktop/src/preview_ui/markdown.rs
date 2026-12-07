@@ -407,9 +407,9 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
     );
     let mut search = find::Paint { projection, matches, jump: None };
     let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
-    let reading_width = (theme.details_font_size * 54.).clamp(600., 820.);
     let page_inset = (width * 0.036).clamp(theme.gap * 1.6, theme.gap * 3.25);
-    let mut body = div().relative().flex_shrink_0().min_w_0().w_full().max_w(px(reading_width)).flex().flex_col().gap(px(theme.gap * 1.35))
+    let mut body = div().relative().flex_shrink_0().min_w_0().flex().flex_col().gap(px(theme.gap * 1.35))
+        .whitespace_normal()
         .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
         .font_weight(FontWeight(theme.font_weight as f32))
         .line_height(px((theme.details_font_size * 1.68).max(20.)))
@@ -427,7 +427,7 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
             body = body.child(table); index = end; continue;
         }
         let unit = find::Unit::Block(index);
-        let mut row = div().min_w_0().w_full().flex_shrink_0();
+        let mut row = div().min_w_0().w_full().flex_shrink_0().whitespace_normal();
         row = match &block.kind {
             BlockKind::Heading(level) => {
                 let scale = [1.9, 1.48, 1.25, 1.1, 1.04, 1.0][level.saturating_sub(1).min(5) as usize];
@@ -470,10 +470,12 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         if block.quote_depth > 0 {
             let quote_wash = crate::ui_style::blend(theme.accent, theme.panel, if colors::dark_surface(theme.panel) { 0.09 } else { 0.05 });
             let r = crate::ui_style::CornerRadii::new(theme).row;
-            row = div().min_w_0().w_full().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
-                .border_l(px(3.)).border_color(rgb(theme.accent))
-                .bg(rgb(quote_wash)).rounded_r(px(r))
-                .pl(px(theme.gap * 1.5)).pr(px(theme.gap * 1.25)).py(px(theme.gap * 0.65)).child(row);
+            row = div().min_w_0().w_full().flex_shrink_0().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
+                .bg(rgb(quote_wash)).rounded(px(r)).overflow_hidden()
+                .flex()
+                .child(div().py(px(6.)).pl(px(6.)).flex_none().flex()
+                    .child(div().w(px(3.)).h_full().rounded_full().bg(rgb(theme.accent))))
+                .child(div().flex_1().min_w_0().pl(px(theme.gap * 1.2)).pr(px(theme.gap * 1.25)).py(px(theme.gap * 0.65)).child(row));
         }
         if matches!(block.kind, BlockKind::Heading(_)) { row = row.relative().child(measurement.heading(index)); }
         body = body.child(navigation.reading_landmark(row, index).id(("markdown-block", index))
@@ -483,10 +485,10 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
     if let Some(tail) = find::truncated_tail(document) {
         let unit = find::Unit::Tail;
         let text = StyledText::new(tail.to_owned()).with_highlights(search.highlights(unit, theme));
-        body = body.child(search.track(unit, text, None));
+        body = body.child(div().min_w_0().w_full().flex_shrink_0().whitespace_normal().child(search.track(unit, text, None)));
     }
     if source_limited {
-        body = body.child(div().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("preview.text_limit").trim()));
+        body = body.child(div().min_w_0().w_full().flex_shrink_0().whitespace_normal().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("preview.text_limit").trim()));
     }
     search.scroll_to_match(&navigation.rendered, w, cx);
     let decorate = native_decorator(frame,parent,session,file);

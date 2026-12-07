@@ -620,6 +620,300 @@ fn verify_unified_volume_bar_and_sidebar_preview_adaptations() {
                 }
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 logs.push("SQLITE_RESPONSIVE PASS | narrow_280=top_strip wide_640=left_sidebar".into());
+
+                // =============================================================
+                // 5. Persistent media volume, mute & play mode across instances + Playlist queue layout
+                // =============================================================
+                let media_a = cx.new(|cx| MediaView::new(synthetic_file("01_alpha.flac"), light.clone(), cx));
+                media_a.update(cx, |m, cx| {
+                    m.set_volume(0.73, cx);
+                    m.command(5, cx); // mute = true
+                    m.command(8, cx); // ListLoop -> SingleLoop
+                    m.command(8, cx); // SingleLoop -> Shuffle
+                });
+                let media_b = cx.new(|cx| MediaView::new(synthetic_file("02_beta.mp4"), dark.clone(), cx));
+                let (b_vol, b_muted, b_mode) = {
+                    let r = media_b.read(cx);
+                    (r.volume(), r.is_muted(), r.play_mode())
+                };
+                if (b_vol - 0.73).abs() > 0.01 || !b_muted || b_mode != playlist::PlayMode::Shuffle {
+                    return Err(format!(
+                        "media prefs failed to persist across MediaView instances: vol={b_vol:.2} muted={b_muted} mode={b_mode:?}"
+                    ));
+                }
+                // Reset back cleanly to unmuted 0.60 ListLoop and verify sync
+                media_b.update(cx, |m, cx| {
+                    m.set_volume(0.60, cx); // auto-unmutes
+                    m.command(8, cx); // Shuffle -> ListLoop
+                });
+                media_a.update(cx, |m, _| m.sync_shared_prefs());
+                if (media_a.read(cx).volume() - 0.60).abs() > 0.01 || media_a.read(cx).is_muted() {
+                    return Err("media_a failed to sync shared prefs from media_b".into());
+                }
+
+                // Natural ordering & playlist stepping logic
+                assert_eq!(
+                    playlist::natural_cmp("2_song.flac", "10_song.flac"),
+                    std::cmp::Ordering::Less
+                );
+                let queue_audio = vec![
+                    synthetic_file("01_track.flac"),
+                    synthetic_file("02_track.flac"),
+                    synthetic_file("03_track.flac"),
+                ];
+                let queue_video = vec![
+                    synthetic_file("01_clip.mp4"),
+                    synthetic_file("02_clip.mp4"),
+                    synthetic_file("03_clip.mp4"),
+                ];
+                for (case_name, files, compact, width, height) in [
+                    ("audio-playlist-sidebar-240", queue_audio.clone(), false, 240.0_f32, 560.0_f32),
+                    ("audio-playlist-sidebar-280", queue_audio.clone(), false, 280.0, 560.0),
+                    ("audio-playlist-space-620", queue_audio.clone(), true, 620.0, 440.0),
+                    ("video-playlist-sidebar-240", queue_video.clone(), false, 240.0, 620.0),
+                    ("video-playlist-sidebar-280", queue_video.clone(), false, 280.0, 620.0),
+                    ("video-playlist-space-680", queue_video.clone(), true, 680.0, 640.0),
+                ] {
+                    let media = cx.new(|cx| {
+                        let mut m = MediaView::new(files[0].clone(), dark.clone(), cx);
+                        m.set_playlist_entries_for_test(files.clone(), 0);
+                        m.set_playlist_expanded_for_test(true);
+                        m
+                    });
+                    if media.read(cx).playlist_len() != 3 {
+                        return Err(format!("{case_name}: expected 3 playlist items"));
+                    }
+                    let win = cx
+                        .open_window(
+                            WindowOptions {
+                                focus: false,
+                                show: false,
+                                kind: WindowKind::Normal,
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    point(px(20.), px(20.)),
+                                    size(px(width), px(height)),
+                                ))),
+                                ..Default::default()
+                            },
+                            {
+                                let media = media.clone();
+                                let dark = dark.clone();
+                                move |_, cx| {
+                                    let frame = semantic::frame(1, dark.read(cx).clone());
+                                    cx.new(|_| MediaHarness {
+                                        media,
+                                        theme: dark,
+                                        frame: RefCell::new(frame),
+                                        compact,
+                                        width,
+                                        height,
+                                    })
+                                }
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let scale = draw_window(win, cx)?;
+                    let frame = win
+                        .update(cx, |v, _, _| v.frame.borrow().clone())
+                        .map_err(|e| e.to_string())?;
+                    check_controls_within_bounds(&frame, width, scale, case_name)?;
+                    {
+                        let data = frame.borrow();
+                        for required in [80_u64, 85, 88, 89, 184, 191, 192, 193] {
+                            if !data.nodes.contains_key(&NodeId(required)) {
+                                return Err(format!("{case_name}: missing playlist/media node {required}"));
+                            }
+                        }
+                    }
+                    let _ = win.update(cx, |_, w, _| w.remove_window());
+                }
+                logs.push("MEDIA_PLAYLIST_AND_MEMORY PASS | prefs persisted+synced, 6 playlist widths zero overflow".into());
+
+                // =============================================================
+                // 6. Long CJK DOCX/EPUB/Markdown document bottom overflow check
+                // =============================================================
+                let mut long_md = String::from("# 世界史古印度古埃及测试文档\n\n");
+                for i in 1..=36 {
+                    long_md.push_str(&format!(
+                        "{i}. 阿育王铭文中使用的婆罗谜文 (Brāhmī) 和佉卢文 (Kharoṣṭhī) 虽然都用于记录古印度语言，但它们的起源和书写方向却不同。佉卢文的特点是什么？\n\n\
+                         A. 源于阿拉美字母，从右向左书写，流行于印度西北部地区。\n\n\
+                         B. 源于腓尼基字母，从左向右书写。\n\n"
+                    ));
+                }
+                let doc = fm_application::preview_model::markdown::parse(&long_md, false, || false)
+                    .map_err(|e| e.to_string())?;
+                let doc_arc = Arc::new(doc);
+                struct DocHarness {
+                    doc: Arc<fm_application::preview_model::markdown::Document>,
+                    nav: crate::preview_window::markdown_view::Navigation,
+                    theme: Entity<ThemeSnapshot>,
+                    width: f32,
+                    height: f32,
+                }
+                impl Render for DocHarness {
+                    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                        let t = self.theme.read(cx).clone();
+                        let frame = semantic::frame(1, t.clone());
+                        let file = synthetic_file("world_history.docx");
+                        self.nav.sync(Some(&self.doc));
+                        div()
+                            .w(px(self.width))
+                            .h(px(self.height))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(crate::preview_window::markdown_view::render_with_options(
+                                &self.doc,
+                                fm_application::preview_model::markdown::Mode::Rendered,
+                                &t,
+                                &[],
+                                &self.nav,
+                                true,
+                                false,
+                                self.width,
+                                w,
+                                cx,
+                                &frame,
+                                1,
+                                1,
+                                &file,
+                            ))
+                    }
+                }
+                for (doc_label, width, height) in [
+                    ("doc-framed-1000", 1000.0_f32, 680.0_f32),
+                    ("doc-sidebar-280", 280.0_f32, 560.0_f32),
+                ] {
+                    let doc_clone = doc_arc.clone();
+                    let light_clone = light.clone();
+                    let doc_win = cx
+                        .open_window(
+                            WindowOptions {
+                                focus: false,
+                                show: false,
+                                kind: WindowKind::Normal,
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    point(px(20.), px(20.)),
+                                    size(px(width), px(height)),
+                                ))),
+                                ..Default::default()
+                            },
+                            move |_, cx| {
+                                cx.new(|_| DocHarness {
+                                    doc: doc_clone,
+                                    nav: Default::default(),
+                                    theme: light_clone,
+                                    width,
+                                    height,
+                                })
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let _ = draw_window(doc_win, cx)?;
+                    // Scroll to bottom and verify max_offset > 0 & layout stays bounded
+                    let (max_scroll, viewport_h) = doc_win
+                        .update(cx, |v, _, _| {
+                            let scroll = v.nav.scroll(fm_application::preview_model::markdown::Mode::Rendered);
+                            scroll.scroll_to_bottom();
+                            (
+                                f32::from(scroll.max_offset().height),
+                                f32::from(scroll.bounds().size.height),
+                            )
+                        })
+                        .map_err(|e| e.to_string())?;
+                    let _ = draw_window(doc_win, cx)?;
+                    if max_scroll <= 100.0 || viewport_h <= 0.0 {
+                        return Err(format!(
+                            "{doc_label}: expected scrollable long document, got max_scroll={max_scroll:.1} viewport_h={viewport_h:.1}"
+                        ));
+                    }
+                    let _ = doc_win.update(cx, |_, w, _| w.remove_window());
+                }
+                logs.push("CJK_LONG_DOC_LAYOUT PASS | framed_1000 + sidebar_280 scrollable & clipped".into());
+
+                // =============================================================
+                // 7. Mouse side-button navigation over occluded child widgets
+                // =============================================================
+                struct NavHarness {
+                    events: Rc<RefCell<Vec<bool>>>,
+                }
+                impl Render for NavHarness {
+                    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                        let bounds = Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+                        let paint_bounds = bounds.clone();
+                        let log = self.events.clone();
+                        div()
+                            .relative()
+                            .size(px(300.))
+                            .child(
+                                canvas(
+                                    move |b, _, _| bounds.set(b),
+                                    move |_, _, w, _| {
+                                        let log = log.clone();
+                                        let b = paint_bounds.clone();
+                                        w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                                            if phase != DispatchPhase::Bubble {
+                                                return;
+                                            }
+                                            if let MouseButton::Navigate(dir) = e.button
+                                                && b.get().contains(&e.position)
+                                            {
+                                                log.borrow_mut().push(dir == NavigationDirection::Forward);
+                                                cx.stop_propagation();
+                                            }
+                                        });
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            // Child with .occlude() (like buttons/tabs/scrollbars/preview pane)
+                            .child(div().size(px(300.)).occlude())
+                    }
+                }
+                let nav_events: Rc<RefCell<Vec<bool>>> = Default::default();
+                let nav_win = cx
+                    .open_window(
+                        WindowOptions {
+                            focus: false,
+                            show: false,
+                            kind: WindowKind::Normal,
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(20.), px(20.)),
+                                size(px(300.), px(300.)),
+                            ))),
+                            ..Default::default()
+                        },
+                        {
+                            let nav_events = nav_events.clone();
+                            move |_, cx| cx.new(|_| NavHarness { events: nav_events })
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                let _ = draw_window(nav_win, cx)?;
+                AnyWindowHandle::from(nav_win)
+                    .update(cx, |_, w, cx| {
+                        for dir in [NavigationDirection::Back, NavigationDirection::Forward] {
+                            w.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Navigate(dir),
+                                    position: point(px(150.), px(150.)),
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                let _ = nav_win.update(cx, |_, w, _| w.remove_window());
+                if *nav_events.borrow() != vec![false, true] {
+                    return Err(format!(
+                        "mouse side buttons over occluded child failed: got {:?}",
+                        *nav_events.borrow()
+                    ));
+                }
+                logs.push("MOUSE_SIDE_BUTTON_OCCLUDE PASS | Back+Forward received through occluded child".into());
                 Ok(logs)
             })();
             *done.borrow_mut() = Some(result);

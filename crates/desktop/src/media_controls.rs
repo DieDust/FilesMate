@@ -17,6 +17,8 @@ pub(crate) use waveform::change_time as file_change_time;
 mod waveform_mf;
 #[path = "audio_preview_ui.rs"]
 mod audio_ui;
+#[path = "media_playlist.rs"]
+mod playlist;
 #[cfg(test)]
 #[path = "media_preview_tests.rs"]
 mod media_preview_tests;
@@ -37,6 +39,8 @@ pub struct MediaView {
     image: Option<Arc<RenderImage>>,
     volume: f64,
     muted: bool,
+    play_mode: playlist::PlayMode,
+    prefs_revision: u64,
     pending_volume: Option<(f64, std::time::Instant)>,
     volume_bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
     dragging_volume: std::rc::Rc<std::cell::Cell<bool>>,
@@ -66,6 +70,12 @@ pub struct MediaView {
     source_poll_cancel: Cancel,
     source_poll_generation: u64,
     source_poll_needs_reload: bool,
+    playlist: playlist::PlaylistState,
+    playlist_task: Option<Task<()>>,
+    playlist_generation: u64,
+    playlist_resize_pending: bool,
+    on_track_changed: Option<std::rc::Rc<dyn Fn(&LocatedFile, &mut App)>>,
+    on_playlist_toggled: Option<std::rc::Rc<dyn Fn(bool, &mut Window, &mut App)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +114,10 @@ impl MediaView {
                 }
             }
         });
+        let (initial_volume, initial_muted, initial_mode, initial_rev) =
+            playlist::load_media_prefs(cx);
+        let mut initial_playlist = playlist::PlaylistState::default();
+        initial_playlist.seed_with(&file, is_audio_file(&file.path));
         Self {
             session: Session::new(next(), file.path.clone()),
             file,
@@ -117,8 +131,10 @@ impl MediaView {
             probing: false,
             probe_attempted: false,
             image: None,
-            volume: 0.5,
-            muted: false,
+            volume: initial_volume,
+            muted: initial_muted,
+            play_mode: initial_mode,
+            prefs_revision: initial_rev,
             pending_volume: None,
             volume_bounds: Default::default(),
             dragging_volume: Default::default(),
@@ -140,7 +156,7 @@ impl MediaView {
             waveform_generation: 0,
             waveform_started: false,
             waveform_message: String::new(),
-            looping: false,
+            looping: initial_mode == playlist::PlayMode::SingleLoop,
             active: true,
             source_version: None,
             source_native_version: None,
@@ -148,6 +164,12 @@ impl MediaView {
             source_poll_cancel: Cancel::default(),
             source_poll_generation: 0,
             source_poll_needs_reload: false,
+            playlist: initial_playlist,
+            playlist_task: None,
+            playlist_generation: 0,
+            playlist_resize_pending: false,
+            on_track_changed: None,
+            on_playlist_toggled: None,
         }
     }
     fn drain_events(&mut self, cx: &mut Context<Self>) {
@@ -217,14 +239,31 @@ impl MediaView {
                 if self.pending_seek.is_some_and(|seek| seek.acknowledged(&status)) {
                     self.pending_seek = None;
                 }
-                let restart = self.active && self.looping && status.phase == MediaPhase::Ended
-                    && self.status.as_ref().is_none_or(|old| old.phase != MediaPhase::Ended);
+                let ended_now = self.active
+                    && status.phase == MediaPhase::Ended
+                    && self
+                        .status
+                        .as_ref()
+                        .is_none_or(|old| old.phase != MediaPhase::Ended);
                 self.status = Some(status);
-                if restart {
-                    if let Some(handle) = &self.handle {
-                        if let Err(error) = handle.command(MediaCommand::Play) { self.message = error; }
+                if ended_now {
+                    match self.play_mode {
+                        playlist::PlayMode::SingleLoop => {
+                            if let Some(handle) = &self.handle {
+                                if let Err(error) = handle.command(MediaCommand::Play) {
+                                    self.message = error;
+                                }
+                            }
+                            record(serde_json::json!({"event":"audio_loop_restart","file":self.file,"seamless":false}));
+                        }
+                        playlist::PlayMode::ListLoop | playlist::PlayMode::Shuffle => {
+                            if let Some(next_idx) = self.playlist.next_auto(self.play_mode) {
+                                if self.playlist.current != Some(next_idx) {
+                                    self.switch_track(next_idx, true, cx);
+                                }
+                            }
+                        }
                     }
-                    record(serde_json::json!({"event":"audio_loop_restart","file":self.file,"seamless":false}));
                 }
                 dirty = true;
             }
@@ -279,6 +318,388 @@ impl MediaView {
     ) {
         self.command_renderer = Some(renderer);
         cx.notify();
+    }
+    pub fn set_on_track_changed(
+        &mut self,
+        callback: impl Fn(&LocatedFile, &mut App) + 'static,
+    ) {
+        self.on_track_changed = Some(std::rc::Rc::new(callback));
+    }
+    pub fn set_on_playlist_toggled(
+        &mut self,
+        callback: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_playlist_toggled = Some(std::rc::Rc::new(callback));
+    }
+    pub fn current_file(&self) -> &LocatedFile {
+        &self.file
+    }
+    pub(super) fn sync_shared_prefs(&mut self) {
+        if self.dragging_volume.get() || self.pending_volume.is_some() {
+            return;
+        }
+        let (vol, muted, mode, rev) = playlist::live_media_prefs();
+        if rev != self.prefs_revision {
+            self.prefs_revision = rev;
+            let vol_changed = (self.volume - vol).abs() > 0.001;
+            let mute_changed = self.muted != muted;
+            self.volume = vol;
+            self.muted = muted;
+            self.play_mode = mode;
+            self.looping = mode == playlist::PlayMode::SingleLoop;
+            if let Some(handle) = &self.handle {
+                if mute_changed {
+                    let _ = handle.command(MediaCommand::Mute(muted));
+                }
+                if vol_changed {
+                    let _ = handle.command(MediaCommand::Volume(vol));
+                }
+            }
+        }
+    }
+    pub(super) fn ensure_playlist(&mut self, cx: &mut Context<Self>) {
+        let audio_only = self.audio_only();
+        let parent = self.file.path.parent().map(std::path::Path::to_path_buf);
+        if self.playlist.loading
+            || (self.playlist.scanned_dir == parent && self.playlist.audio_only == audio_only)
+        {
+            return;
+        }
+        let Some(dir) = parent else {
+            return;
+        };
+        if !dir.exists() {
+            self.playlist.scanned_dir = Some(dir);
+            return;
+        }
+        self.playlist.loading = true;
+        self.playlist_generation = self.playlist_generation.wrapping_add(1);
+        let generation = self.playlist_generation;
+        let current = self.file.clone();
+        let bg = cx.background_executor().spawn(async move {
+            playlist::scan_sibling_media(&current, audio_only)
+        });
+        self.playlist_task = Some(cx.spawn(async move |entity, cx| {
+            let (scanned_dir, items) = bg.await;
+            let _ = entity.update(cx, |view, cx| {
+                if view.playlist_generation != generation {
+                    return;
+                }
+                let current = view.file.clone();
+                view.playlist.apply_scan(scanned_dir, audio_only, &current, items);
+                view.playlist_task = None;
+                cx.notify();
+            });
+        }));
+    }
+    pub(crate) fn switch_track(&mut self, index: usize, autoplay: bool, cx: &mut Context<Self>) {
+        let Some(next_file) = self.playlist.entries.get(index).map(|item| item.file.clone()) else {
+            return;
+        };
+        if self.playlist.current == Some(index) && self.file.path == next_file.path {
+            if autoplay {
+                self.command(0, cx);
+            }
+            return;
+        }
+        self.cancel_source_poll();
+        self.cancel_waveform();
+        self.session.cancel(Lane::Preview);
+        self.handle = None;
+        self.status = None;
+        self.video_details = None;
+        self.probing = false;
+        self.probe_attempted = false;
+        self.draft_seek = None;
+        self.pending_seek = None;
+        self.waveform = None;
+        self.waveform_started = false;
+        self.waveform_message.clear();
+        self.source_version = None;
+        self.source_native_version = None;
+        self.source_poll_needs_reload = false;
+        if let Some(old) = self.image.take() {
+            cx.drop_image(old, None);
+        }
+        self.frames = 0;
+        self.message.clear();
+        self.file = next_file.clone();
+        self.session = Session::new(next(), next_file.path.clone());
+        self.playlist.current = Some(index);
+        self.playlist.scroll.scroll_to_item(index);
+        if self.audio_only() {
+            self.active = true;
+            self.ensure_waveform(cx);
+        }
+        if autoplay {
+            self.active = true;
+            self.message = fm_settings::localization::tr("正在打开媒体…").into();
+            if let Err(err) = self.start_media(true) {
+                self.message = err;
+            }
+            self.events.notify();
+        }
+        if let Some(cb) = self.on_track_changed.clone() {
+            cx.defer(move |cx| cb(&next_file, cx));
+        }
+        cx.notify();
+    }
+    pub(crate) fn step_track(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(next_idx) = self.playlist.next_manual(forward, self.play_mode) else {
+            return;
+        };
+        let was_playing = self
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.phase, MediaPhase::Playing | MediaPhase::Opening))
+            || self.handle.is_some();
+        self.switch_track(next_idx, was_playing || self.audio_only(), cx);
+    }
+    pub(super) fn toggle_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playlist.expanded = !self.playlist.expanded;
+        if self.playlist.expanded {
+            if let Some(idx) = self.playlist.current {
+                self.playlist.scroll.scroll_to_item(idx);
+            }
+        }
+        if let Some(cb) = self.on_playlist_toggled.clone() {
+            let expanded = self.playlist.expanded;
+            window.defer(cx, move |w, cx| cb(expanded, w, cx));
+        }
+        cx.notify();
+    }
+    pub(super) fn track_step_button(
+        &self,
+        next: bool,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> semantic::Semantic {
+        let t = self.theme.read(cx).clone();
+        let enabled = self.playlist.len() > 1;
+        let edge = transport_button_edge(&t);
+        let ink = if enabled { t.text } else { t.muted };
+        let base_label = if next {
+            playlist::l10n("下一首", "下一首", "Next", "次へ")
+        } else {
+            playlist::l10n("上一首", "上一首", "Previous", "前へ")
+        };
+        let hint = if enabled {
+            let len = self.playlist.len();
+            let cur = self.playlist.current.unwrap_or(0).min(len - 1);
+            let target = if next { (cur + 1) % len } else { (cur + len - 1) % len };
+            format!("{base_label} · {}", self.playlist.entries[target].title)
+        } else {
+            base_label.to_owned()
+        };
+        let hint_theme = t.clone();
+        let node_id = if next { 192 } else { 191 };
+        let el_id = if next { "media-track-next" } else { "media-track-prev" };
+        let route = Some(semantic::Route::Media(if next { 10 } else { 9 }));
+        semantic::element(
+            div()
+                .id(el_id)
+                .flex_shrink_0()
+                .size(px(edge))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .text_color(rgb(ink))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui_style::Hint {
+                        text: hint.clone(),
+                        theme: hint_theme.clone(),
+                    })
+                    .into()
+                })
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(crate::ui_style::command_hover_surface(&t, false)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.step_track(next, cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(playlist::track_step_icon(next, ink)),
+            node_id,
+            1,
+            fm_platform_windows::accessibility::Role::Button,
+            base_label.to_owned(),
+            route,
+            None,
+            frame,
+        )
+        .disabled(!enabled)
+    }
+    pub(super) fn play_mode_button(
+        &self,
+        show_label: bool,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> semantic::Semantic {
+        let t = self.theme.read(cx).clone();
+        let mode = self.play_mode;
+        let active = mode != playlist::PlayMode::ListLoop;
+        let edge = transport_button_edge(&t);
+        let label = mode.label();
+        let hint = t.clone();
+        let ink = if active { t.accent } else { t.text };
+        semantic::element(
+            div()
+                .id("audio-loop")
+                .flex_shrink_0()
+                .min_w(px(edge))
+                .min_h(px(edge))
+                .px(px(if show_label { t.gap * 0.75 } else { t.gap * 0.4 }))
+                .gap(px(t.gap * 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .text_color(rgb(ink))
+                .bg(crate::ui_style::surface(&t, t.panel))
+                .when(active, |d| d.bg(crate::ui_style::surface(&t, t.selected)))
+                .track_focus(&self.focus[8])
+                .cursor_pointer()
+                .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, active)))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui_style::Hint {
+                        text: label.to_owned(),
+                        theme: hint.clone(),
+                    })
+                    .into()
+                })
+                .child(playlist::play_mode_icon(mode, ink))
+                .when(show_label, |d| {
+                    d.text_size(px((t.details_font_size - 0.5).max(11.5)))
+                        .whitespace_nowrap()
+                        .child(label)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, e: &ClickEvent, w, cx| {
+                    if !e.is_keyboard() {
+                        w.focus(&view.focus[8]);
+                        view.command(8, cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(|view, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        if !e.is_held {
+                            view.command(8, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                })),
+            184,
+            1,
+            fm_platform_windows::accessibility::Role::Button,
+            label,
+            Some(semantic::Route::Media(8)),
+            Some(self.focus[8].clone()),
+            frame,
+        )
+        .checked(active)
+    }
+    pub(super) fn playlist_toggle_button(
+        &self,
+        show_badge: bool,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> semantic::Semantic {
+        let t = self.theme.read(cx).clone();
+        let open = self.playlist.expanded;
+        let edge = transport_button_edge(&t);
+        let total = self.playlist.len();
+        let cur = self.playlist.current.map_or(1, |i| i + 1);
+        let title = playlist::l10n("播放列表", "播放清單", "Playlist", "プレイリスト");
+        let badge = if show_badge && total > 1 {
+            Some(format!("{cur}/{total}"))
+        } else {
+            None
+        };
+        let hint_text = if total > 1 {
+            format!("{title} ({cur}/{total})")
+        } else {
+            title.to_owned()
+        };
+        let hint_theme = t.clone();
+        let ink = if open { t.accent } else { t.text };
+        semantic::element(
+            div()
+                .id("media-playlist-toggle")
+                .flex_shrink_0()
+                .min_w(px(edge))
+                .min_h(px(edge))
+                .px(px(if badge.is_some() { t.gap * 0.6 } else { t.gap * 0.4 }))
+                .gap(px(t.gap * 0.4))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .text_color(rgb(ink))
+                .bg(crate::ui_style::surface(&t, t.panel))
+                .when(open, |d| d.bg(crate::ui_style::surface(&t, t.selected)))
+                .cursor_pointer()
+                .hover(|d| d.bg(crate::ui_style::command_hover_surface(&t, open)))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui_style::Hint {
+                        text: hint_text.clone(),
+                        theme: hint_theme.clone(),
+                    })
+                    .into()
+                })
+                .child(playlist::playlist_icon(ink))
+                .when_some(badge, |d, text| {
+                    d.font_family("Consolas")
+                        .text_size(px((t.details_font_size - 1.2).max(10.5)))
+                        .whitespace_nowrap()
+                        .child(text)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, w, cx| {
+                    view.toggle_playlist(w, cx);
+                    cx.stop_propagation();
+                })),
+            193,
+            1,
+            fm_platform_windows::accessibility::Role::Button,
+            title.to_owned(),
+            Some(semantic::Route::Media(11)),
+            None,
+            frame,
+        )
+        .checked(open)
+    }
+    pub(super) fn render_playlist_panel(
+        &self,
+        sidebar: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.playlist.expanded {
+            return None;
+        }
+        let t = self.theme.read(cx).clone();
+        let playing = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.phase == MediaPhase::Playing);
+        let owner_select = cx.entity().downgrade();
+        let owner_close = cx.entity().downgrade();
+        Some(playlist::render_playlist_drawer(
+            &self.playlist,
+            self.play_mode,
+            playing,
+            sidebar,
+            &t,
+            std::rc::Rc::new(move |idx, cx| {
+                let _ = owner_select.update(cx, |view, cx| view.switch_track(idx, true, cx));
+            }),
+            std::rc::Rc::new(move |w, cx| {
+                let _ = owner_close.update(cx, |view, cx| view.toggle_playlist(w, cx));
+            }),
+        ))
     }
     /// Withdraw a completed signal as soon as the owner observes a newer source.
     /// No filesystem operation runs on the UI thread and no old completion can win.
@@ -360,9 +781,36 @@ impl MediaView {
         cx.notify();
     }
     pub fn command(&mut self, which: u8, cx: &mut Context<Self>) {
+        if which == 9 {
+            self.step_track(false, cx);
+            return;
+        }
+        if which == 10 {
+            self.step_track(true, cx);
+            return;
+        }
+        if which == 11 {
+            self.playlist.expanded = !self.playlist.expanded;
+            if self.playlist.expanded
+                && let Some(idx) = self.playlist.current
+            {
+                self.playlist.scroll.scroll_to_item(idx);
+            }
+            self.playlist_resize_pending = true;
+            cx.notify();
+            return;
+        }
         if which == 8 {
-            self.looping = !self.looping;
-            record(serde_json::json!({"event":"audio_loop_mode","file":self.file,"enabled":self.looping,"seamless":false}));
+            self.play_mode = self.play_mode.cycle();
+            self.looping = self.play_mode == playlist::PlayMode::SingleLoop;
+            self.prefs_revision = playlist::store_media_prefs(
+                self.volume,
+                self.muted,
+                self.play_mode,
+                true,
+                cx,
+            );
+            record(serde_json::json!({"event":"audio_loop_mode","file":self.file,"mode":self.play_mode.as_str(),"enabled":self.looping,"seamless":false}));
             cx.notify();
             return;
         }
@@ -409,6 +857,13 @@ impl MediaView {
             5 => {
                 self.pending_volume = None;
                 self.muted = !self.muted;
+                self.prefs_revision = playlist::store_media_prefs(
+                    self.volume,
+                    self.muted,
+                    self.play_mode,
+                    true,
+                    cx,
+                );
                 MediaCommand::Mute(self.muted)
             }
             _ => return,
@@ -484,7 +939,7 @@ impl MediaView {
             return false;
         }
         if index == 8 {
-            return self.audio_only();
+            return true;
         }
         if !self.audio_only() && matches!(index, 3 | 4) {
             return false;
@@ -506,7 +961,31 @@ impl MediaView {
     pub(crate) fn volume_bounds(&self) -> Option<Bounds<Pixels>> {
         *self.volume_bounds.borrow()
     }
+    #[cfg(test)]
+    pub(crate) fn play_mode(&self) -> playlist::PlayMode {
+        self.play_mode
+    }
+    #[cfg(test)]
+    pub(crate) fn playlist_len(&self) -> usize {
+        self.playlist.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_playlist_entries_for_test(&mut self, files: Vec<LocatedFile>, current: usize) {
+        let audio_only = self.audio_only();
+        let items = files.into_iter().map(playlist::PlaylistItem::from_file).collect();
+        self.playlist.entries = items;
+        self.playlist.current = Some(current.min(self.playlist.entries.len().saturating_sub(1)));
+        self.playlist.audio_only = audio_only;
+        self.playlist.scanned_dir = self.file.path.parent().map(std::path::Path::to_path_buf);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_playlist_expanded_for_test(&mut self, expanded: bool) {
+        self.playlist.expanded = expanded;
+    }
     pub fn set_volume(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.apply_volume(value, true, cx);
+    }
+    fn apply_volume(&mut self, value: f64, persist: bool, cx: &mut Context<Self>) {
         if !value.is_finite() {
             return;
         }
@@ -516,6 +995,13 @@ impl MediaView {
             self.muted = false;
         }
         self.volume = clamped;
+        self.prefs_revision = playlist::store_media_prefs(
+            clamped,
+            self.muted,
+            self.play_mode,
+            persist,
+            cx,
+        );
         self.pending_volume = Some((
             clamped,
             std::time::Instant::now() + std::time::Duration::from_millis(260),
@@ -627,7 +1113,7 @@ impl MediaView {
                                             .and_then(|rect| Self::volume_from_bounds(rect, e.position.x))
                                         {
                                             let _ = move_owner
-                                                .update(cx, |s, cx| s.set_volume(target, cx));
+                                                .update(cx, |s, cx| s.apply_volume(target, false, cx));
                                         }
                                     } else {
                                         move_drag.set(false);
@@ -742,7 +1228,7 @@ impl MediaView {
                         let target = (*s.volume_bounds.borrow())
                             .and_then(|rect| Self::volume_from_bounds(rect, e.position.x));
                         if let Some(target) = target {
-                            s.set_volume(target, cx);
+                            s.apply_volume(target, false, cx);
                         }
                         cx.stop_propagation();
                     }
@@ -1313,6 +1799,15 @@ pub(crate) fn playback_icon(playing: bool, ink: u32) -> impl IntoElement {
 
 impl Render for MediaView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_shared_prefs();
+        self.ensure_playlist(cx);
+        if self.playlist_resize_pending {
+            self.playlist_resize_pending = false;
+            if let Some(cb) = self.on_playlist_toggled.clone() {
+                let expanded = self.playlist.expanded;
+                w.defer(cx, move |w, cx| cb(expanded, w, cx));
+            }
+        }
         if self.seek_disabled_reason().is_some() {
             self.draft_seek = None;
             if [1, 2, 7]
@@ -1405,11 +1900,15 @@ impl Render for MediaView {
             .child(clock_label(180, position))
             .child(div().flex_1().min_w_0().child(self.timeline(&frame, cx)))
             .child(clock_label(181, duration));
+        let has_queue = self.playlist.len() > 1;
         let playback = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(t.gap * 0.25))
+            .when(has_queue && available_width >= 360., |d| {
+                d.child(self.track_step_button(false, &frame, cx))
+            })
             .child(self.button(
                 80,
                 if playing {
@@ -1421,11 +1920,14 @@ impl Render for MediaView {
                 &frame,
                 cx,
             ))
+            .when(has_queue && available_width >= 360., |d| {
+                d.child(self.track_step_button(true, &frame, cx))
+            })
             .child(self.button(81, fm_settings::localization::tr("−5 秒"), 1, &frame, cx))
             .child(self.button(82, fm_settings::localization::tr("+5 秒"), 2, &frame, cx))
             .child(self.button(86, fm_settings::localization::tr("停止"), 6, &frame, cx));
-        let wide_single_row = available_width >= 520.;
-        let stacked_narrow = available_width < 360.;
+        let wide_single_row = available_width >= if has_queue { 680. } else { 610. };
+        let stacked_narrow = available_width < if has_queue { 470. } else { 410. };
         let transport_inner = div()
             .w_full()
             .min_w_0()
@@ -1442,10 +1944,12 @@ impl Render for MediaView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(t.gap * 0.75))
+                    .gap(px(t.gap * 0.6))
                     .child(playback)
                     .child(timeline_row.flex_1())
-                    .child(volume_controls),
+                    .child(volume_controls)
+                    .child(self.play_mode_button(false, &frame, cx))
+                    .child(self.playlist_toggle_button(true, &frame, cx)),
             )
         } else if !stacked_narrow {
             let volume_controls = self.volume_control(false, &frame, cx);
@@ -1456,12 +1960,50 @@ impl Render for MediaView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(t.gap * 0.5))
+                    .gap(px(t.gap * 0.45))
                     .child(playback)
-                    .child(volume_controls),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.gap * 0.35))
+                            .child(volume_controls)
+                            .child(self.play_mode_button(false, &frame, cx))
+                            .child(self.playlist_toggle_button(available_width >= 480., &frame, cx)),
+                    ),
             )
         } else {
             let volume_controls = self.volume_control(true, &frame, cx);
+            let queue_row = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(t.gap * 0.4))
+                .when(has_queue, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.gap * 0.25))
+                            .child(self.track_step_button(false, &frame, cx))
+                            .child(self.track_step_button(true, &frame, cx)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(t.gap * 0.35))
+                        .child(self.play_mode_button(!has_queue && available_width >= 260., &frame, cx))
+                        .child(self.playlist_toggle_button(true, &frame, cx)),
+                );
             transport_inner
                 .child(timeline_row.w_full())
                 .child(
@@ -1481,6 +2023,7 @@ impl Render for MediaView {
                         .items_center()
                         .child(volume_controls),
                 )
+                .child(queue_row)
         };
         let transport_inner = transport_inner.when_some(notice, |d, notice| {
             d.child(semantic::element(
@@ -1573,6 +2116,7 @@ impl Render for MediaView {
         } else {
             (t.gap * 0.9).max(8.)
         };
+        let playlist_drawer = self.render_playlist_panel(!self.compact_transport, cx);
         crate::preview_window::body_style::workspace(&t)
             .w_full()
             .flex_1()
@@ -1589,6 +2133,7 @@ impl Render for MediaView {
             .line_height(relative(1.35))
             .child(stage)
             .child(transport)
+            .children(playlist_drawer)
             .into_any_element()
     }
 }

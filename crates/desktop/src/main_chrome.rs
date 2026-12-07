@@ -19,13 +19,45 @@ struct PageSearchInput {
     _subscriptions: [Subscription; 2],
 }
 
-pub(crate) fn with_mouse_history(mut surface: Div, cx: &mut Context<Browser>) -> Div {
-    surface.interactivity().on_any_mouse_up(cx.listener(|host, event: &MouseUpEvent, _, cx| {
-        let MouseButton::Navigate(direction) = event.button else { return };
-        host.navigate_with_browser_button(direction == NavigationDirection::Forward, cx);
-        cx.stop_propagation();
-    }));
+pub(crate) fn with_mouse_history(surface: Div, cx: &mut Context<Browser>) -> Div {
+    let owner = cx.weak_entity();
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+    let paint_bounds = bounds.clone();
     surface
+        .relative()
+        .child(
+            canvas(
+                move |measured, _, _| bounds.set(measured),
+                move |_, _, window, _| {
+                    let owner = owner.clone();
+                    let bounds = paint_bounds.clone();
+                    // Bubble phase runs inner pane -> outer Browser -> Host. Using geometry
+                    // containment instead of `hitbox.is_hovered` ensures child `.occlude()`
+                    // widgets (buttons, scrollbars, tabs, preview panels) never swallow
+                    // mouse back/forward side buttons.
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let MouseButton::Navigate(direction) = event.button else {
+                            return;
+                        };
+                        if !bounds.get().contains(&event.position) {
+                            return;
+                        }
+                        let _ = owner.update(cx, |host, cx| {
+                            host.navigate_with_browser_button(
+                                direction == NavigationDirection::Forward,
+                                cx,
+                            );
+                        });
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
 }
 
 pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
@@ -83,7 +115,24 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
 }
 
 impl Browser {
-    fn navigate_with_browser_button(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(crate) fn navigate_with_browser_button(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.is_primary {
+            let active_pane = self.tabs.get(self.active)
+                .map(|tab| tab.panes.model.active_index())
+                .unwrap_or(0);
+            if active_pane > 0
+                && let Some(peer) = self.tabs.get(self.active)
+                    .and_then(|tab| tab.panes.model.peers.get(active_pane - 1))
+                    .cloned()
+            {
+                peer.update(cx, |pane, cx| pane.navigate_with_browser_button_local(forward, cx));
+                return;
+            }
+        }
+        self.navigate_with_browser_button_local(forward, cx);
+    }
+
+    fn navigate_with_browser_button_local(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.workspace_shortcuts_available(cx)
             && !self.command_palette.open
             && self.tags.mode != host_tags::Mode::Selection

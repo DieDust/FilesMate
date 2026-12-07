@@ -24,6 +24,7 @@ mod fonts;
 mod files;
 mod skins_entry;
 mod appearance_page;
+mod material_studio;
 mod file_pages;
 mod search_page;
 pub(crate) mod settings_search;

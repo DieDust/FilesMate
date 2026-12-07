@@ -613,9 +613,10 @@ impl CompanionBarView {
 }
 
 impl Render for CompanionBarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
+        let frame_radius = ui_style::sync_popup_corners(window, cx, radii.control.max(10.));
         let border = ui_style::blend(t.accent, t.border, 0.36);
         let hover_bg = ui_style::blend(t.accent, t.panel, 0.14);
         let badge_bg = ui_style::blend(t.border, t.panel, 0.28);
@@ -769,7 +770,8 @@ impl Render for CompanionBarView {
             .id("filesmate-dialog-companion-bar")
             .size_full()
             .px(px(10.))
-            .rounded(px(10.))
+            .rounded(px(frame_radius))
+            .overflow_hidden()
             .border_1()
             .border_color(rgb(border))
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))

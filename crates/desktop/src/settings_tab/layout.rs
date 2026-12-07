@@ -157,13 +157,15 @@ pub fn opacity_value(text: &str) -> Option<u8> {
     text.trim()
         .parse::<u8>()
         .ok()
-        .filter(|value| (50..=100).contains(value))
+        .filter(|value| (fm_settings::runtime_preferences::MIN_BACKGROUND_OPACITY..=fm_settings::runtime_preferences::MAX_BACKGROUND_OPACITY).contains(value))
 }
 pub fn opacity_at(x: f32, width: f32) -> Option<u8> {
     if !x.is_finite() || !width.is_finite() || width <= 0. {
         return None;
     }
-    Some((50. + (x / width).clamp(0., 1.) * 50.).round() as u8)
+    let min = fm_settings::runtime_preferences::MIN_BACKGROUND_OPACITY as f32;
+    let span = (fm_settings::runtime_preferences::MAX_BACKGROUND_OPACITY - fm_settings::runtime_preferences::MIN_BACKGROUND_OPACITY) as f32;
+    Some((min + (x / width).clamp(0., 1.) * span).round() as u8)
 }
 #[cfg(test)]
 mod tests {
@@ -224,12 +226,13 @@ mod tests {
     }
     #[test]
     fn opacity_edits_respect_the_existing_preference_range() {
-        for invalid in ["", "5", "49", "101", "80.5", "NaN", "-1", "80%"] {
+        for invalid in ["", "5", "14", "101", "80.5", "NaN", "-1", "80%"] {
             assert_eq!(opacity_value(invalid), None);
         }
+        assert_eq!(opacity_value(" 15 "), Some(15));
         assert_eq!(opacity_value(" 73 "), Some(73));
-        assert_eq!(opacity_at(-20., 200.), Some(50));
-        assert_eq!(opacity_at(100., 200.), Some(75));
+        assert_eq!(opacity_at(-20., 200.), Some(15));
+        assert_eq!(opacity_at(100., 200.), Some(58));
         assert_eq!(opacity_at(250., 200.), Some(100));
         assert_eq!(opacity_at(10., 0.), None);
         assert_eq!(opacity_at(f32::NAN, 200.), None);

@@ -157,9 +157,7 @@ impl Browser {
                 .when(!color_layout.inline, |body| body.flex_col())
                 .child(palette)
                 .child(scene::style_sample(&t, color_layout.preview, color_layout.inline, d)));
-        let opacity_width = li.min(520.);
-        let opacity = div().w(px(opacity_width)).max_w_full().min_w_0()
-            .child(self.settings_opacity(state.clone(), frame, opacity_width, window, cx));
+        let material_studio = self.render_window_material_studio(li, state.clone(), frame, window, cx);
         let motion = self.settings_toggle(52363, fm_settings::localization::tr("减少动态效果"), p.reduce_motion,
             |s, cx| { s.preferences.update(cx, |state, cx| state.change(|p| p.reduce_motion = !p.reduce_motion, cx)); }, cx);
         let animations = self.settings_inline_row_sized(fm_settings::localization::tr("减少动态效果"), "", li, d.toggle_width, motion, cx);
@@ -181,6 +179,7 @@ impl Browser {
                 p.reduce_motion = defaults.reduce_motion;
                 p.folder_transition_animation = defaults.folder_transition_animation;
                 p.background_opacity = defaults.background_opacity;
+                p.extensions.remove(fm_settings::runtime_preferences::WINDOW_MATERIAL);
                 p.use_system_file_icons = defaults.use_system_file_icons;
             }, cx));
             s.sync_font_settings(cx);
@@ -198,7 +197,7 @@ impl Browser {
             .child(self.settings_card_with_icon("settings-appearance", tr("主题"), Some(crate::ui_catalog::Glyph::Theme), width, settings, cx))
             .child(self.settings_card_with_icon("settings-interface", tr("界面"), Some(crate::ui_catalog::Glyph::View), width, interface, cx))
             .child(self.settings_card("settings-font", tr("字体与字号"), width, font_fields, cx))
-            .child(self.settings_card_with_icon("settings-material", tr("窗口材质"), Some(crate::ui_catalog::Glyph::Settings), width, opacity, cx))
+            .child(self.settings_card_with_icon("settings-material", tr("窗口材质"), Some(crate::ui_catalog::Glyph::Settings), width, material_studio, cx))
             .child(div().w_full().min_w_0().flex().justify_end().child(reset))
             .on_click(cx.listener(move |_, _, _, cx| dismiss.update(cx, |ui, cx| { ui.dismiss_picker(false); cx.notify(); })))
             .into_any_element()

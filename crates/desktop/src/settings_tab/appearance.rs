@@ -111,6 +111,13 @@ pub(crate) struct SettingsUi {
     opacity_bounds: Option<Bounds<Pixels>>,
     opacity_drag: Option<u8>,
     applied_opacity: u8,
+    pub(super) material_sliders: std::collections::BTreeMap<
+        &'static str,
+        (
+            std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
+            std::rc::Rc<std::cell::Cell<bool>>,
+        ),
+    >,
     _input_subscription: Subscription,
     _preference_subscription: Subscription,
 }
@@ -146,7 +153,7 @@ impl SettingsUi {
         }).detach();
         let applied_opacity = preferences.read(cx).prefs.background_opacity;
         let opacity_input = cx.new(|cx| {
-            let mut input = input::Input::new("50–100", theme.clone(), cx);
+            let mut input = input::Input::new("15–100", theme.clone(), cx);
             input.buffer.text = applied_opacity.to_string();
             input.role = input::InputRole::SettingsOverviewControl;
             input
@@ -299,6 +306,7 @@ impl SettingsUi {
             opacity_bounds: None,
             opacity_drag: None,
             applied_opacity,
+            material_sliders: Default::default(),
             _input_subscription: input_subscription,
             _preference_subscription: preference_subscription,
         }
@@ -774,7 +782,9 @@ impl Browser {
                         let t = &track_theme;
                         let thumb = px(m.gap * 2.);
                         let width = (bounds.size.width - thumb).max(px(0.));
-                        let ratio = (value.saturating_sub(50)) as f32 / 50.;
+                        let min_o = fm_settings::runtime_preferences::MIN_BACKGROUND_OPACITY;
+                        let span_o = (fm_settings::runtime_preferences::MAX_BACKGROUND_OPACITY - min_o) as f32;
+                        let ratio = (value.saturating_sub(min_o)) as f32 / span_o;
                         let origin = point(
                             bounds.left() + thumb / 2.,
                             bounds.top() + bounds.size.height / 2. - px(2.),
@@ -885,7 +895,7 @@ impl Browser {
                                 52368,
                                 1,
                                 fm_platform_windows::accessibility::Role::TextInput,
-                                fm_settings::localization::tr("背景不透明度（50–100%）"),
+                                format!("{} (15–100%)", fm_settings::localization::tr("不透明度")),
                                 Some(semantic::Route::InputEntity(input.clone())),
                                 Some(input.read(cx).focus.clone()),
                                 frame,
@@ -900,7 +910,12 @@ impl Browser {
                     div()
                         .text_size(px(d.description))
                         .text_color(rgb(t.danger))
-                        .child(fm_settings::localization::tr("请输入 50–100 之间的整数")),
+                        .child(match fm_settings::localization::current() {
+                            fm_settings::localization::Language::ZhCn => "请输入 15–100 之间的整数",
+                            fm_settings::localization::Language::ZhTw => "請輸入 15–100 之間的整數",
+                            fm_settings::localization::Language::En => "Enter an integer between 15 and 100",
+                            fm_settings::localization::Language::Ja => "15〜100 の整数を入力してください",
+                        }),
                 )
             })
             .into_any_element()

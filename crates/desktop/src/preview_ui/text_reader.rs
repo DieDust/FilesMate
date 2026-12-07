@@ -359,8 +359,8 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
                 cx.stop_propagation();
             }
         })
-        .child(div().flex().w_full().flex_1().min_w_0().min_h_0()
-            .child(div().id("text-reader-vertical").flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll().track_scroll(&vertical)
+        .child(div().flex().w_full().flex_1().min_w_0().min_h_0().overflow_hidden()
+            .child(div().id("text-reader-vertical").flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll().overflow_x_hidden().track_scroll(&vertical)
                 .on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer))
                 .child(div().id("source-reader-horizontal").min_w_0().w_full().overflow_x_scroll().track_scroll(&horizontal)
                     .on_scroll_wheel(move|event,_,cx|{

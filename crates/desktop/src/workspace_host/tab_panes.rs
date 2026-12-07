@@ -1408,19 +1408,32 @@ pub(crate) fn mount(
         // directory shell, this wrapper has no painted parent. Back only its
         // caption slot with the same theme canvas (including user opacity).
         // Do not layer a second canvas behind the entire tool page.
-        let theme = s.theme.read(cx);
-        // Directory chrome currently paints the same canvas on its root and
-        // shell. Compose those alphas once so changing tabs preserves the
-        // caption material at every user opacity without adding another layer.
-        let mut canvas = ui_style::surface(theme, theme.canvas);
-        canvas.a = canvas.a + (1. - canvas.a) * canvas.a;
+        let theme = s.theme.read(cx).clone();
+        let (window_material, window_opacity) = {
+            let prefs = &s.preferences.read(cx).prefs;
+            (prefs.window_material(), prefs.background_opacity)
+        };
+        let wallpaper_active = s.is_primary
+            && window_material.has_background_image()
+            && window_material.image_opacity > 0;
+        let backdrop = if s.is_primary && s.workspace.is_none() {
+            crate::window_material::render_backdrop_layers(&window_material, window_opacity, &theme, cx)
+        } else {
+            None
+        };
+        let mut canvas = ui_style::layered_canvas(&theme, theme.canvas, wallpaper_active);
+        if !wallpaper_active {
+            canvas.a = canvas.a + (1. - canvas.a) * canvas.a;
+        }
         let caption = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().bg(canvas).child(tabs);
         return div()
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
+            .children(backdrop)
             .child(caption)
             .child(div().flex_1().min_h_0().min_w_0().child(primary))
             .into_any_element();

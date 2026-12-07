@@ -295,8 +295,8 @@ impl Preferences {
         {
             return Err(crate::localization::tr("名称字号 10–24，详情字号 10–20").into());
         }
-        if !(50..=100).contains(&self.background_opacity) {
-            return Err(crate::localization::tr("背景不透明度为 50–100%").into());
+        if !(runtime_preferences::MIN_BACKGROUND_OPACITY..=runtime_preferences::MAX_BACKGROUND_OPACITY).contains(&self.background_opacity) {
+            return Err(format!("{} ({}–{}%)", crate::localization::tr("不透明度"), runtime_preferences::MIN_BACKGROUND_OPACITY, runtime_preferences::MAX_BACKGROUND_OPACITY));
         }
         if self.recursive_depth == 0 {
             return Err(crate::localization::tr("递归层数为 1–65535").into());
@@ -323,7 +323,14 @@ impl Preferences {
             .ceil()
             .max(22.)
             + 6.;
-        t.background_alpha = self.background_opacity as f32 / 100.;
+        let base_alpha = (self.background_opacity as f32 / 100.).clamp(0.15, 1.0);
+        let material = self.window_material();
+        t.background_alpha = if material.has_background_image() && material.image_opacity > 0 {
+            let img_strength = material.image_opacity as f32 / 100.0;
+            (base_alpha * (1.0 - img_strength * 0.72)).clamp(0.14, 0.96)
+        } else {
+            base_alpha
+        };
         t.reduce_motion = self.reduce_motion;
         if t.reduce_motion {
             t.animation_ms = 0;
@@ -993,7 +1000,9 @@ mod tests {
         assert_eq!(loaded.background_opacity, 80);
         assert_eq!(loaded.theme(5).background_alpha, 0.8);
         assert!(loaded.validate().is_ok());
-        prefs.background_opacity = 49;
+        prefs.background_opacity = 25;
+        assert!(prefs.validate().is_ok());
+        prefs.background_opacity = 14;
         assert!(prefs.validate().is_err());
     }
     fn fixture(n: &str) -> PathBuf {
