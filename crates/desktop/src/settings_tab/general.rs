@@ -220,8 +220,9 @@ impl Browser {
                 p.runtime.keep_background_after_close = Some(true);
                 p.extensions.remove(fm_settings::runtime_preferences::SEARCH_LAUNCHER_ENABLED);
                 p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_ENABLED);
+                p.extensions.remove(fm_settings::runtime_preferences::DIALOG_COMPANION_AUTO_HANDOFF);
             }, cx));
-            crate::dialog_companion::configure(true, cx);
+            crate::dialog_companion::configure(true, true, cx);
         }, cx);
         use fm_settings::localization::tr;
         let gpu = window.graphics_rendering_status();
@@ -240,13 +241,17 @@ impl Browser {
                     state.change(|p|p.runtime.hardware_rendering=!p.runtime.hardware_rendering,cx));
             },cx);
         let companion_enabled = prefs.dialog_companion_enabled();
+        let companion_auto = prefs.dialog_companion_auto_handoff();
         let dialog_companion = self.settings_toggle_available(
             crate::dialog_companion::SETTING_CONTROL,
             tr(crate::dialog_companion::SETTING_LABEL),
             companion_enabled,
             self.preferences.read(cx).sidebar_writable(),
             |host, cx| {
-                let next = !host.preferences.read(cx).prefs.dialog_companion_enabled();
+                let (next, auto) = {
+                    let p = &host.preferences.read(cx).prefs;
+                    (!p.dialog_companion_enabled(), p.dialog_companion_auto_handoff())
+                };
                 host.preferences.update(cx, |state, cx| {
                     state.change(|p| {
                         p.extensions.insert(
@@ -255,7 +260,7 @@ impl Browser {
                         );
                     }, cx);
                 });
-                crate::dialog_companion::configure(next, cx);
+                crate::dialog_companion::configure(next, auto, cx);
             },
             cx,
         );
@@ -267,10 +272,42 @@ impl Browser {
             dialog_companion,
             cx,
         ).id(crate::dialog_companion::SETTING_ID);
+        let dialog_companion_auto = self.settings_toggle_available(
+            crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL,
+            tr(crate::dialog_companion::AUTO_HANDOFF_LABEL),
+            companion_enabled && companion_auto,
+            companion_enabled && self.preferences.read(cx).sidebar_writable(),
+            |host, cx| {
+                let (enabled, next_auto) = {
+                    let p = &host.preferences.read(cx).prefs;
+                    (p.dialog_companion_enabled(), !p.dialog_companion_auto_handoff())
+                };
+                host.preferences.update(cx, |state, cx| {
+                    state.change(|p| {
+                        p.extensions.insert(
+                            fm_settings::runtime_preferences::DIALOG_COMPANION_AUTO_HANDOFF.into(),
+                            serde_json::Value::Bool(next_auto),
+                        );
+                    }, cx);
+                });
+                crate::dialog_companion::configure(enabled, next_auto, cx);
+            },
+            cx,
+        );
+        let dialog_companion_auto_row = self.settings_content_row(
+            tr(crate::dialog_companion::AUTO_HANDOFF_LABEL),
+            tr(crate::dialog_companion::AUTO_HANDOFF_DETAIL),
+            inner,
+            d.toggle_width,
+            dialog_companion_auto,
+            cx,
+        ).id(crate::dialog_companion::AUTO_HANDOFF_SETTING_ID);
         let system = div().w_full().min_w_0().flex().flex_col()
             .child(self.render_system_toggles(inner,cx))
             .child(self.general_line(cx))
             .child(self.settings_search_reveal(crate::dialog_companion::SETTING_ID, dialog_companion_row, cx))
+            .child(self.general_line(cx))
+            .child(self.settings_search_reveal(crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, dialog_companion_auto_row, cx))
             .child(self.general_line(cx))
             .child(self.settings_content_row(tr("硬件渲染"),&rendering,inner,d.toggle_width,hardware,cx));
         let dismiss_page = page.clone();

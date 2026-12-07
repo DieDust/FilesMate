@@ -98,6 +98,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("侧栏固定文件夹", "桌面 下载 文档 图片 音乐 视频 侧栏 已固定 sidebar pinned folders desktop downloads documents", Category::General, "settings-startup", None),
     ("系统", "开机启动 随系统启动 登录时启动 默认文件管理器 接管资源管理器 硬件渲染 GPU 系统文件对话框助手 system start at sign-in explorer default file manager hardware rendering dialog companion", Category::General, "settings-system-toggles", None),
     (crate::dialog_companion::SETTING_LABEL, "对话框 助手 接管 打开 保存 另存为 选择文件夹 文件选择器 dialog companion open save file picker", Category::General, crate::dialog_companion::SETTING_ID, Some(crate::dialog_companion::SETTING_CONTROL)),
+    (crate::dialog_companion::AUTO_HANDOFF_LABEL, "自动 切换 接管 浏览器 替换 文件对话框 停靠栏 auto handoff replace dialog", Category::General, crate::dialog_companion::AUTO_HANDOFF_SETTING_ID, Some(crate::dialog_companion::AUTO_HANDOFF_SETTING_CONTROL)),
     ("提醒与语言", "界面语言 简体中文 繁体中文 日语 英语 任务完成提醒 操作完成提示 快速设置 新版功能介绍 language notifications task completed", Category::General, "settings-language", None),
     ("快速设置", "开始设置 首次设置 首次启动 第一次使用 新手引导 quick setup getting started onboarding welcome", Category::General, "settings-language", Some(53514)),
     ("界面", "文件图标 系统图标 统一图标 布局 密度 去除动画 行高 导航 sidebar interface file icons density", Category::Appearance, "settings-interface", None),

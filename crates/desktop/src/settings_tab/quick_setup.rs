@@ -89,7 +89,7 @@ impl Browser {
         let d = self.settings_design(cx);
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
-        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 392. * d.text_scale);
+        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 468. * d.text_scale);
         let close = self.settings_visual_action(CONTROL + 24, tr("关闭新版介绍"),
             fm_platform_windows::accessibility::Role::Button,
             super::appearance::SettingsActionState::Checked(false), true,
@@ -124,18 +124,18 @@ impl Browser {
                         ),
                 ))
             .child(close);
-        let max_body = (f32::from(window.viewport_size().height) * 0.44).max(d.control_height);
+        let max_body = (f32::from(window.viewport_size().height) * 0.54).max(d.control_height);
         let notes = if notes.is_empty() { tr("暂无此版本的更新说明。").to_owned() } else { notes };
         let notes = div().id((id, 1_u64)).w_full().min_w_0().max_h(px(max_body))
             .overflow_y_scroll()
-            .p(px(8.))
+            .p(px(10.))
             .rounded(px(radii.control))
             .border_1()
             .border_color(rgba((t.border << 8) | 0x58))
             .bg(ui_style::surface(&t, t.canvas))
             .child(crate::updates::structured_notes_view(&notes, &t));
         let card = crate::notification_card::surface(&t, id, width)
-            .p(px(12.)).gap(px(9.))
+            .p(px(14.)).gap(px(10.))
             .child(heading).child(notes);
         crate::notification_card::place(window, crate::notification_card::Position::ReleaseNotes,
             ui_style::appear_menu((id, 2_u64), card, &t, true), 92)

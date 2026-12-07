@@ -7,45 +7,137 @@ fn text(zh: &'static str, tw: &'static str, en: &'static str, ja: &'static str) 
     match current() { Language::ZhCn => zh, Language::ZhTw => tw, Language::En => en, Language::Ja => ja }
 }
 
-/// Renders update / release notes as structured visual sections & subtle item cards
-/// instead of a raw wall of plain lines.
+/// Split an item line like `统一文件对话框：详细说明...` into `(highlight_title, detail)` when concise.
+fn split_item_lead(text: &str) -> Option<(&str, &str)> {
+    let sep_pos = text.find('：').map(|i| (i, '：'.len_utf8()))
+        .or_else(|| text.find(": ").map(|i| (i, 2)));
+    let (idx, sep_len) = sep_pos?;
+    let head = text[..idx].trim();
+    let tail = text[idx + sep_len..].trim();
+    let head_chars = head.chars().count();
+    if (2..=24).contains(&head_chars) && !tail.is_empty() {
+        Some((head, tail))
+    } else {
+        None
+    }
+}
+
+/// Renders update / release notes as a colored Hero Summary Callout + structured visual sections
+/// & highlighted key-point cards instead of a flat wall of plain lines.
 pub(crate) fn structured_notes_view(notes: &str, theme: &fm_contracts::ThemeSnapshot) -> Div {
     let radii = ui_style::CornerRadii::new(theme);
+    let dark = theme.canvas < 0x808080;
     let item_bg = ui_style::surface(theme, theme.panel);
-    let item_border = rgb(ui_style::blend(theme.border, theme.panel, 0.42));
-    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
+    let item_border = rgb(ui_style::blend(theme.border, theme.panel, 0.44));
+    let summary_bg = rgba((theme.accent << 8) | if dark { 0x24 } else { 0x16 });
+    let summary_border = rgba((theme.accent << 8) | if dark { 0x52 } else { 0x42 });
+    let summary_badge_bg = rgba((theme.accent << 8) | if dark { 0x38 } else { 0x24 });
+    let body_ink = rgb(ui_style::blend(theme.text, theme.muted, 0.72));
+    let summary_badge_label = text("版本概览", "版本概覽", "Overview", "概要");
+
+    let mut container = div().w_full().min_w_0().flex().flex_col().gap(px(7.));
+    let mut rendered_any = false;
+    let mut has_heading = false;
+
     for raw in notes.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let is_quote_summary = trimmed.starts_with('>');
         let is_md_heading = trimmed.starts_with('#');
-        let is_colon_heading = !trimmed.starts_with('-')
-            && !trimmed.starts_with('*')
-            && !trimmed.starts_with('•')
+        let is_bullet = trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ");
+        let is_colon_heading = !is_quote_summary
+            && !is_bullet
             && (trimmed.ends_with(':') || trimmed.ends_with('：'))
             && trimmed.chars().count() <= 28;
+
+        // First standalone summary line (either `> ...` quote or a lead paragraph before any section)
+        // gets a distinct accent-tinted Hero Summary Callout banner.
+        if is_quote_summary || (!rendered_any && !has_heading && !is_md_heading && !is_colon_heading && !is_bullet && split_item_lead(trimmed).is_none()) {
+            let summary_text = trimmed.trim_start_matches('>').trim();
+            if !summary_text.is_empty() {
+                rendered_any = true;
+                container = container.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(radii.control))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(summary_border)
+                        .bg(summary_bg)
+                        .flex()
+                        .child(div().w(px(3.5)).flex_none().bg(rgb(theme.accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(11.))
+                                .py(px(9.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(summary_badge_bg)
+                                                .text_size(px((theme.details_font_size - 1.0).max(10.5)))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.accent))
+                                                .child(summary_badge_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_size(px(theme.details_font_size))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .line_height(relative(1.5))
+                                        .text_color(rgb(theme.text))
+                                        .child(summary_text.to_owned()),
+                                ),
+                        ),
+                );
+            }
+            continue;
+        }
+
         if is_md_heading || is_colon_heading {
             let heading = trimmed
                 .trim_start_matches('#')
                 .trim()
                 .trim_end_matches([':', '：']);
             if !heading.is_empty() {
+                has_heading = true;
+                let top_pad = if rendered_any { 7. } else { 2. };
+                rendered_any = true;
                 container = container.child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .pt(px(4.))
+                        .pt(px(top_pad))
                         .pb(px(1.))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .child(
                             div()
-                                .px(px(8.))
-                                .py(px(2.))
+                                .px(px(9.))
+                                .py(px(2.5))
                                 .rounded_full()
-                                .bg(rgba((theme.accent << 8) | 0x18))
+                                .bg(rgba((theme.accent << 8) | if dark { 0x26 } else { 0x18 }))
+                                .border_1()
+                                .border_color(rgba((theme.accent << 8) | 0x36))
                                 .text_size(px((theme.details_font_size - 0.5).max(11.)))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme.accent))
@@ -55,48 +147,83 @@ pub(crate) fn structured_notes_view(notes: &str, theme: &fm_contracts::ThemeSnap
                             div()
                                 .flex_1()
                                 .h(px(1.))
-                                .bg(rgba((theme.border << 8) | 0x4a)),
+                                .bg(rgba((theme.border << 8) | 0x52)),
                         ),
                 );
             }
             continue;
         }
+
+        rendered_any = true;
         let cleaned = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("• "))
             .unwrap_or(trimmed);
+
+        let content_el: AnyElement = if let Some((lead, detail)) = split_item_lead(cleaned) {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(theme.details_font_size))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.35))
+                        .text_color(rgb(theme.text))
+                        .child(lead.to_owned()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px((theme.details_font_size - 0.5).max(11.5)))
+                        .line_height(relative(1.48))
+                        .text_color(body_ink)
+                        .child(detail.to_owned()),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(theme.details_font_size))
+                .line_height(relative(1.48))
+                .text_color(rgb(theme.text))
+                .child(cleaned.to_owned())
+                .into_any_element()
+        };
+
         container = container.child(
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(10.))
-                .py(px(7.))
+                .px(px(11.))
+                .py(px(8.5))
                 .rounded(px(radii.row))
                 .border_1()
                 .border_color(item_border)
                 .bg(item_bg)
                 .flex()
                 .items_start()
-                .gap(px(8.))
+                .gap(px(9.))
                 .child(
                     div()
-                        .mt(px(6.5))
-                        .size(px(5.))
+                        .mt(px(6.))
+                        .size(px(5.5))
                         .flex_none()
                         .rounded_full()
                         .bg(rgb(theme.accent)),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(px(theme.details_font_size))
-                        .line_height(relative(1.45))
-                        .text_color(rgb(theme.text))
-                        .child(cleaned.to_owned()),
-                ),
+                .child(content_el),
         );
     }
     container

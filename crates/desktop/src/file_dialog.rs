@@ -128,9 +128,23 @@ enum DialogMode {
     SaveFile { suggested_name: String },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum HandoffOutcome {
+    Selected(Vec<PathBuf>),
+    SwitchToSystem,
+    Canceled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExternalHandoff {
+    pub target_hwnd: isize,
+    pub target_rect: fm_platform_windows::dialog_companion::DialogRect,
+}
+
 enum ReplySlot {
     Paths(Option<DialogSender<Vec<PathBuf>>>),
     SinglePath(Option<DialogSender<PathBuf>>),
+    Handoff(Option<DialogSender<HandoffOutcome>>),
 }
 
 impl ReplySlot {
@@ -146,6 +160,23 @@ impl ReplySlot {
                     let single = paths.and_then(|mut v| v.drain(..).next());
                     tx.send(Ok(single));
                 }
+            }
+            Self::Handoff(slot) => {
+                if let Some(tx) = slot.take() {
+                    let outcome = match paths {
+                        Some(v) if !v.is_empty() => HandoffOutcome::Selected(v),
+                        _ => HandoffOutcome::Canceled,
+                    };
+                    tx.send(Ok(Some(outcome)));
+                }
+            }
+        }
+    }
+
+    fn switch_to_system(&mut self) {
+        if let Self::Handoff(slot) = self {
+            if let Some(tx) = slot.take() {
+                tx.send(Ok(Some(HandoffOutcome::SwitchToSystem)));
             }
         }
     }
@@ -334,7 +365,7 @@ pub(crate) fn prompt_for_paths_with_dir(
             DialogMode::OpenFiles { .. } => "打开文件".to_owned(),
             DialogMode::SaveFile { .. } => "保存文件".to_owned(),
         });
-    open_dialog_window(title, mode, initial_dir, ReplySlot::Paths(Some(tx)), cx);
+    open_dialog_window(title, mode, initial_dir, ReplySlot::Paths(Some(tx)), None, cx);
     rx
 }
 
@@ -357,6 +388,59 @@ pub(crate) fn prompt_for_new_path(
         },
         initial,
         ReplySlot::SinglePath(Some(tx)),
+        None,
+        cx,
+    );
+    rx
+}
+
+pub(crate) fn prompt_handoff_paths(
+    title: String,
+    pick_folder: bool,
+    multiple: bool,
+    initial_dir: Option<PathBuf>,
+    handoff: ExternalHandoff,
+    cx: &mut App,
+) -> DialogReply<HandoffOutcome> {
+    let (tx, rx) = reply_pair::<HandoffOutcome>();
+    let mode = if pick_folder {
+        DialogMode::PickFolder
+    } else {
+        DialogMode::OpenFiles {
+            multiple,
+            allow_directories: false,
+        }
+    };
+    open_dialog_window(
+        title,
+        mode,
+        initial_dir,
+        ReplySlot::Handoff(Some(tx)),
+        Some(handoff),
+        cx,
+    );
+    rx
+}
+
+pub(crate) fn prompt_handoff_save(
+    title: String,
+    initial_dir: Option<PathBuf>,
+    suggested_name: Option<String>,
+    handoff: ExternalHandoff,
+    cx: &mut App,
+) -> DialogReply<HandoffOutcome> {
+    let (tx, rx) = reply_pair::<HandoffOutcome>();
+    let suggested = suggested_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "未命名文件".to_owned());
+    open_dialog_window(
+        title,
+        DialogMode::SaveFile {
+            suggested_name: suggested,
+        },
+        initial_dir,
+        ReplySlot::Handoff(Some(tx)),
+        Some(handoff),
         cx,
     );
     rx
@@ -367,6 +451,7 @@ fn open_dialog_window(
     mode: DialogMode,
     initial_dir: Option<PathBuf>,
     reply: ReplySlot,
+    handoff: Option<ExternalHandoff>,
     cx: &mut App,
 ) {
     let theme = if cx.has_global::<crate::shared_preferences::Shared>() {
@@ -404,6 +489,24 @@ fn open_dialog_window(
         },
         move |window, cx| {
             let reply = reply_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(h) = handoff {
+                let hwnd = crate::host_search::native_window_handle(window);
+                fm_platform_windows::dialog_companion::center_topmost_over(
+                    hwnd,
+                    h.target_rect,
+                    840.0,
+                    560.0,
+                );
+                let rect = h.target_rect;
+                cx.defer(move |_| {
+                    fm_platform_windows::dialog_companion::center_topmost_over(
+                        hwnd,
+                        rect,
+                        840.0,
+                        560.0,
+                    );
+                });
+            }
             cx.new(|cx| {
                 FileDialogView::new(
                     title,
@@ -415,6 +518,7 @@ fn open_dialog_window(
                     drives,
                     theme,
                     reply,
+                    handoff,
                     window,
                     cx,
                 )
@@ -457,6 +561,7 @@ struct FileDialogView {
     new_folder_input: Entity<input::Input>,
     scroll_handle: ScrollHandle,
     reply: Option<ReplySlot>,
+    handoff: Option<ExternalHandoff>,
     _subs: Vec<Subscription>,
 }
 
@@ -472,6 +577,7 @@ impl FileDialogView {
         drives: Vec<DriveInfo>,
         theme: Entity<ThemeSnapshot>,
         reply: Option<ReplySlot>,
+        handoff: Option<ExternalHandoff>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -575,8 +681,31 @@ impl FileDialogView {
             new_folder_input,
             scroll_handle: ScrollHandle::new(),
             reply,
+            handoff,
             _subs: subs,
         };
+        if let Some(h) = handoff {
+            let target_hwnd = h.target_hwnd;
+            let win_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    Timer::after(std::time::Duration::from_millis(250)).await;
+                    if !fm_platform_windows::dialog_companion::is_dialog_alive(target_hwnd) {
+                        let _ = this.update(cx, |this, _| {
+                            // External dialog closed on its own; drop reply without re-cancelling it.
+                            let _ = this.reply.take();
+                        });
+                        let _ = win_handle.update(cx, |_, window, _| window.remove_window());
+                        break;
+                    }
+                    let alive = this.upgrade().is_some();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         view.load_current_dir(cx);
         view
     }
@@ -843,6 +972,13 @@ impl FileDialogView {
         window.remove_window();
     }
 
+    fn switch_to_system_dialog(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if let Some(mut slot) = self.reply.take() {
+            slot.switch_to_system();
+        }
+        window.remove_window();
+    }
+
     fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
         let visible = self.visible_rows(cx);
         if visible.is_empty() {
@@ -980,6 +1116,30 @@ impl Render for FileDialogView {
                     .child(mode_badge),
             )
             .child(div().flex_1())
+            .when(self.handoff.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("file-dialog-switch-system")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgb(divider))
+                        .bg(rgb(t.panel))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px((t.font_size - 1.5).max(11.5)))
+                        .text_color(rgb(t.muted))
+                        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(t.text)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_to_system_dialog(window, cx);
+                        }))
+                        .child("切回系统框"),
+                )
+            })
             .child(
                 div()
                     .id("file-dialog-close")

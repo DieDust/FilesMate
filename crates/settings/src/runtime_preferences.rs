@@ -47,6 +47,7 @@ impl Default for RuntimePreferences {
 
 pub const SEARCH_LAUNCHER_ENABLED: &str = "search_launcher_enabled";
 pub const DIALOG_COMPANION_ENABLED: &str = "dialog_companion_enabled";
+pub const DIALOG_COMPANION_AUTO_HANDOFF: &str = "dialog_companion_auto_handoff";
 
 impl crate::Preferences {
     pub fn search_launcher_enabled(&self) -> bool {
@@ -57,6 +58,12 @@ impl crate::Preferences {
 
     pub fn dialog_companion_enabled(&self) -> bool {
         self.extensions.get(DIALOG_COMPANION_ENABLED)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn dialog_companion_auto_handoff(&self) -> bool {
+        self.extensions.get(DIALOG_COMPANION_AUTO_HANDOFF)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true)
     }

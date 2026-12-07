@@ -1,6 +1,7 @@
-//! Safe, zero-DLL-injection Windows Common File Dialog companion helper.
-//! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) to detect external Open/Save/Folder dialogs
-//! and standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
+//! Safe, zero-DLL-injection Windows Common File Dialog companion & handoff helper.
+//! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) + lightweight 140ms top-level `#32770` fallback scan
+//! so modern Windows 11 asynchronous COM dialogs (Chrome, Edge, Office, Notepad, WinForms, Electron)
+//! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
 use std::{
     ffi::c_void,
     os::windows::ffi::OsStrExt,
@@ -16,27 +17,32 @@ use std::{
 use windows::core::BOOL;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumChildWindows, GWL_EXSTYLE, GetClassNameW, GetDlgItem,
-        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow,
-        IsWindowVisible, MSG, PostMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_COMMAND, WM_GETTEXT,
-        WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        SMTO_ABORTIFHUNG,
+        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
+        GetClassNameW, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+        IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, PostMessageW, PostThreadMessageW,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        TranslateMessage, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT,
+        WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_DIALOGSTART: u32 = 0x0010;
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
 const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const OBJID_WINDOW: i32 = 0;
 const IDOK: i32 = 1;
+const IDCANCEL: i32 = 2;
 const IDC_COMBO_FILENAME: i32 = 1148;
 const IDC_EDIT_FILENAME: i32 = 1152;
 const BN_CLICKED: u32 = 0;
@@ -64,6 +70,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn UnhookWinEvent(hook: *mut c_void) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn BringWindowToTop(hwnd: HWND) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -125,6 +132,7 @@ pub struct ExternalDialog {
     pub kind: ExternalDialogKind,
     pub rect: DialogRect,
     pub current_dir: Option<PathBuf>,
+    pub initial_filename: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +164,6 @@ pub fn list_drives() -> Vec<DriveInfo> {
         let root_str = format!("{letter}:\\");
         let wide: Vec<u16> = root_str.encode_utf16().chain(Some(0)).collect();
         let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
-        // 2 = DRIVE_REMOVABLE, 3 = DRIVE_FIXED, 4 = DRIVE_REMOTE
         if !matches!(kind, 2 | 3 | 4) {
             continue;
         }
@@ -172,7 +179,6 @@ pub fn list_drives() -> Vec<DriveInfo> {
             )
         } != 0;
         if !has_space && kind == 2 {
-            // Skip empty removable card readers with no media inserted.
             continue;
         }
         let mut vol_buf = [0u16; 128];
@@ -294,7 +300,9 @@ pub fn parse_address_bar_path(text: &str) -> Option<PathBuf> {
     };
     if candidate.len() >= 3 {
         let bytes = candidate.as_bytes();
-        if (bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        if (bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
             || candidate.starts_with("\\\\")
         {
             let p = PathBuf::from(candidate);
@@ -307,8 +315,34 @@ pub fn parse_address_bar_path(text: &str) -> Option<PathBuf> {
 }
 
 pub fn infer_dialog_kind(title: &str, has_browse_tree: bool) -> ExternalDialogKind {
+    infer_dialog_kind_with_button(title, "", has_browse_tree)
+}
+
+pub fn infer_dialog_kind_with_button(
+    title: &str,
+    ok_button_text: &str,
+    has_browse_tree: bool,
+) -> ExternalDialogKind {
     if has_browse_tree {
         return ExternalDialogKind::SelectFolder;
+    }
+    let btn_clean = ok_button_text.replace('&', "");
+    let btn_lower = btn_clean.to_ascii_lowercase();
+    if btn_clean.contains("选择文件夹")
+        || btn_clean.contains("選擇資料夾")
+        || btn_clean.contains("选择目录")
+        || btn_lower.contains("select folder")
+        || btn_lower.contains("choose folder")
+    {
+        return ExternalDialogKind::SelectFolder;
+    }
+    if btn_clean.contains("保存")
+        || btn_clean.contains("儲存")
+        || btn_lower == "save"
+        || btn_lower.contains("save ")
+        || btn_lower.contains("export")
+    {
+        return ExternalDialogKind::Save;
     }
     let lower = title.to_ascii_lowercase();
     if title.contains("保存")
@@ -323,6 +357,7 @@ pub fn infer_dialog_kind(title: &str, has_browse_tree: bool) -> ExternalDialogKi
         || title.contains("选择目录")
         || title.contains("浏览文件夹")
         || title.contains("選擇資料夾")
+        || title.contains("上传文件夹")
         || lower.contains("select folder")
         || lower.contains("choose folder")
         || lower.contains("browse for folder")
@@ -340,6 +375,7 @@ struct ChildProbe {
     has_browse_tree: bool,
     has_filename_input: bool,
     has_ok_button: bool,
+    ok_button_text: String,
     address_path: Option<PathBuf>,
 }
 
@@ -368,6 +404,14 @@ unsafe extern "system" fn probe_children(child: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+pub fn is_dialog_alive(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
 /// Inspect a top-level HWND and return ExternalDialog info if it is a third-party Windows file/folder dialog.
 pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     if raw_hwnd == 0 {
@@ -392,6 +436,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     if let Ok(ok_btn) = unsafe { GetDlgItem(Some(hwnd), IDOK) } {
         if !ok_btn.0.is_null() {
             probe.has_ok_button = true;
+            probe.ok_button_text = window_text(ok_btn);
         }
     }
     let _ = unsafe {
@@ -417,7 +462,11 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let title = window_text(hwnd);
-    let kind = infer_dialog_kind(&title, probe.has_browse_tree);
+    let kind = infer_dialog_kind_with_button(&title, &probe.ok_button_text, probe.has_browse_tree);
+    let initial_filename = find_filename_edit(hwnd)
+        .and_then(control_text_timeout)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     Some(ExternalDialog {
         hwnd: raw_hwnd,
         pid,
@@ -431,6 +480,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
             dpi,
         },
         current_dir: probe.address_path,
+        initial_filename,
     })
 }
 
@@ -468,6 +518,7 @@ fn find_filename_edit(dialog: HWND) -> Option<HWND> {
             return Some(edit);
         }
     }
+    // Windows 11 IFileSaveDialog hosts the filename Edit (id=1001) inside FloatNotifySink -> ComboBox -> Edit.
     let mut finder = EditFinder { found: None };
     let _ = unsafe {
         EnumChildWindows(
@@ -529,6 +580,35 @@ fn trigger_dialog_ok(dialog: HWND) -> Result<(), String> {
         .map_err(|e| format!("无法提交对话框操作：{e}"))
 }
 
+/// Focus an open external dialog window (e.g. when switching back from FilesMate picker).
+pub fn focus_dialog(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        let _ = unsafe { SetForegroundWindow(dialog) };
+        let _ = unsafe { BringWindowToTop(dialog) };
+    }
+}
+
+/// Cancel an open external Windows Common File Dialog cleanly.
+pub fn cancel_dialog(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return;
+    }
+    let cancel_btn = unsafe { GetDlgItem(Some(dialog), IDCANCEL) }.ok();
+    let wparam = WPARAM(((BN_CLICKED << 16) | (IDCANCEL as u32)) as usize);
+    let lparam = LPARAM(cancel_btn.map_or(0, |h| h.0 as isize));
+    if unsafe { PostMessageW(Some(dialog), WM_COMMAND, wparam, lparam) }.is_err() {
+        let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Navigate an open third-party Windows Common File Dialog to `folder` without closing it.
 /// In Save dialogs, preserves the user's current filename text after jumping folders.
 pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) -> Result<(), String> {
@@ -550,7 +630,7 @@ pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) 
     if let Some(saved_name) = previous {
         let dialog_raw = raw_hwnd;
         let _ = thread::Builder::new().name("fm-dialog-restore-name".into()).spawn(move || {
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(160));
             let dlg = HWND(dialog_raw as *mut _);
             if unsafe { IsWindow(Some(dlg)) }.as_bool() {
                 if let Some(edit) = find_filename_edit(dlg) {
@@ -562,7 +642,52 @@ pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) 
     Ok(())
 }
 
-/// Hand off a file or folder path picked in FilesMate directly into the third-party dialog and commit it.
+/// Hand off one or more file/folder paths picked in FilesMate directly into the third-party dialog and commit it.
+pub fn submit_paths_to_dialog(raw_hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
+    let Some(first) = paths.first() else {
+        return Err("未选择任何路径".into());
+    };
+    if paths.len() == 1 {
+        return submit_path_to_dialog(raw_hwnd, first);
+    }
+    if raw_hwnd == 0 {
+        return Err("无效的目标对话框".into());
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return Err("目标系统对话框已关闭".into());
+    }
+    let Some(parent) = first.parent() else {
+        return submit_path_to_dialog(raw_hwnd, first);
+    };
+    let same_parent = paths.iter().all(|p| p.parent() == Some(parent));
+    if !same_parent {
+        return submit_path_to_dialog(raw_hwnd, first);
+    }
+    let quoted: String = paths
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| format!("\"{}\"", n.to_string_lossy())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if quoted.is_empty() {
+        return submit_path_to_dialog(raw_hwnd, first);
+    }
+    let _ = unsafe { SetForegroundWindow(dialog) };
+    let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
+    send_text_to_edit(edit, parent)?;
+    trigger_dialog_ok(dialog)?;
+    thread::sleep(Duration::from_millis(240));
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return Ok(());
+    }
+    let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
+    send_str_to_edit(edit, &quoted)?;
+    thread::sleep(Duration::from_millis(60));
+    trigger_dialog_ok(dialog)?;
+    Ok(())
+}
+
+/// Hand off a single file or folder path picked in FilesMate directly into the third-party dialog and commit it.
 pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String> {
     if raw_hwnd == 0 {
         return Err("无效的目标对话框".into());
@@ -574,25 +699,86 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
     let _ = unsafe { SetForegroundWindow(dialog) };
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_text_to_edit(edit, path)?;
+    thread::sleep(Duration::from_millis(60));
     trigger_dialog_ok(dialog)?;
+    // On Windows 11 IFileOpenDialog(FOS_PICKFOLDERS), the first IDOK navigates into the folder;
+    // if the dialog stays open after 250ms, clear the edit box and send IDOK once more to confirm.
+    if path.is_dir() {
+        thread::sleep(Duration::from_millis(260));
+        if is_dialog_alive(raw_hwnd) {
+            if let Some(edit2) = find_filename_edit(dialog) {
+                let _ = send_str_to_edit(edit2, "");
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = trigger_dialog_ok(dialog);
+        }
+    }
     Ok(())
 }
 
-/// Compute screen dock geometry (physical px) for a companion bar attached to a dialog rect.
-pub fn compute_dock_rect(dialog: DialogRect, bar_height_logical: f32, screen_bottom: i32, screen_left: i32, screen_right: i32) -> (i32, i32, i32, i32) {
+fn work_area_for(target: DialogRect) -> (i32, i32, i32, i32) {
+    let rc = RECT {
+        left: target.left,
+        top: target.top,
+        right: target.right,
+        bottom: target.bottom,
+    };
+    let mon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if !mon.is_invalid() {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut info) }.as_bool() {
+            let w = info.rcWork;
+            if w.right > w.left && w.bottom > w.top {
+                return (w.left, w.top, w.right, w.bottom);
+            }
+        }
+    }
+    let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let v_right = v_left + unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1280);
+    let v_bottom = v_top + unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(720);
+    (v_left, v_top, v_right, v_bottom)
+}
+
+/// Compute screen dock geometry (physical px) for a companion bar attached to a dialog rect within monitor work area.
+pub fn compute_dock_rect(
+    dialog: DialogRect,
+    bar_height_logical: f32,
+    work_bottom: i32,
+    work_left: i32,
+    work_right: i32,
+) -> (i32, i32, i32, i32) {
+    compute_dock_rect_in_work(dialog, bar_height_logical, work_left, 0, work_right, work_bottom)
+}
+
+pub fn compute_dock_rect_in_work(
+    dialog: DialogRect,
+    bar_height_logical: f32,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> (i32, i32, i32, i32) {
     let scale = dialog.scale();
     let bar_h = (bar_height_logical * scale).round() as i32;
     let gap = (6.0 * scale).round() as i32;
-    let min_w = (460.0 * scale).round() as i32;
-    let max_w = (880.0 * scale).round() as i32;
-    let width = dialog.width().clamp(min_w, max_w).min((screen_right - screen_left).max(min_w));
+    let min_w = (480.0 * scale).round() as i32;
+    let max_w = (920.0 * scale).round() as i32;
+    let avail_w = (work_right - work_left).max(min_w);
+    let width = dialog.width().clamp(min_w, max_w).min(avail_w);
     let left = (dialog.left + (dialog.width() - width) / 2)
-        .clamp(screen_left, (screen_right - width).max(screen_left));
+        .clamp(work_left, (work_right - width).max(work_left));
     let below_top = dialog.bottom + gap;
-    let top = if below_top + bar_h <= screen_bottom {
+    let above_top = dialog.top - bar_h - gap;
+    let top = if below_top + bar_h <= work_bottom {
         below_top
+    } else if above_top >= work_top {
+        above_top
     } else {
-        (dialog.top - bar_h - gap).max(0)
+        (work_bottom - bar_h - gap).max(work_top)
     };
     (left, top, width, bar_h)
 }
@@ -606,11 +792,9 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
-    let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let v_right = v_left + unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1280);
-    let v_bottom = v_top + unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(720);
-    let (left, top, width, height) = compute_dock_rect(target, bar_height_logical, v_bottom, v_left, v_right);
+    let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
+    let (left, top, width, height) =
+        compute_dock_rect_in_work(target, bar_height_logical, w_left, w_top, w_right, w_bottom);
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let desired = ex
@@ -629,6 +813,38 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+/// Center a FilesMate handoff dialog topmost over the target external dialog so background focus locks never hide it.
+pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f32, logical_h: f32) {
+    if picker_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(picker_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
+    let scale = target.scale();
+    let width = ((logical_w * scale).round() as i32).min((w_right - w_left - 24).max(480));
+    let height = ((logical_h * scale).round() as i32).min((w_bottom - w_top - 24).max(380));
+    let cx = target.left + target.width() / 2;
+    let cy = target.top + target.height() / 2;
+    let left = (cx - width / 2).clamp(w_left + 12, (w_right - width - 12).max(w_left));
+    let top = (cy - height / 2).clamp(w_top + 12, (w_bottom - height - 12).max(w_top));
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            left,
+            top,
+            width,
+            height,
+            SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
     }
 }
 
@@ -664,6 +880,7 @@ pub fn make_no_activate_topmost(companion_hwnd: isize) {
 struct HookState {
     tx: SyncSender<CompanionEvent>,
     tracked_hwnd: AtomicIsize,
+    tracked_rect: Mutex<Option<DialogRect>>,
     own_companion_hwnd: AtomicIsize,
 }
 
@@ -683,41 +900,156 @@ pub fn set_own_companion_hwnd(hwnd: isize) {
     }
 }
 
+fn root_hwnd(hwnd: HWND) -> HWND {
+    if hwnd.0.is_null() {
+        return hwnd;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() { hwnd } else { root }
+}
+
+fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
+    let prev = state.tracked_hwnd.swap(dialog.hwnd, Ordering::AcqRel);
+    let mut rect_guard = state.tracked_rect.lock().ok();
+    let changed_rect = rect_guard.as_deref().copied().flatten() != Some(dialog.rect);
+    if let Some(slot) = rect_guard.as_deref_mut() {
+        *slot = Some(dialog.rect);
+    }
+    if prev != dialog.hwnd {
+        let _ = state.tx.try_send(CompanionEvent::Attached(dialog));
+    } else if changed_rect {
+        let _ = state.tx.try_send(CompanionEvent::Updated(dialog));
+    }
+}
+
+fn emit_detached(state: &HookState, hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    state.tracked_hwnd.store(0, Ordering::Release);
+    if let Ok(mut slot) = state.tracked_rect.lock() {
+        *slot = None;
+    }
+    let _ = state.tx.try_send(CompanionEvent::Detached(hwnd));
+}
+
+struct TopDialogScan {
+    found: Option<ExternalDialog>,
+}
+
+unsafe extern "system" fn scan_top_dialog_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let scan = unsafe { &mut *(lparam.0 as *mut TopDialogScan) };
+    if let Some(dialog) = classify_dialog(hwnd.0 as isize) {
+        scan.found = Some(dialog);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// Lightweight periodic scan (~0.05ms) to catch Windows 11 dialogs that initialize controls after EVENT_SYSTEM_FOREGROUND
+/// and to keep rect/alive status synchronized reliably.
+fn scan_active_dialog() {
+    let Ok(guard) = hook_state_slot().lock() else { return };
+    let Some(state) = guard.as_ref() else { return };
+    let tracked = state.tracked_hwnd.load(Ordering::Acquire);
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_root = root_hwnd(fg);
+
+    // 1. If foreground window is a third-party file dialog, attach/update immediately.
+    if !fg_root.0.is_null() {
+        if let Some(dialog) = classify_dialog(fg_root.0 as isize) {
+            emit_attached_or_updated(state, dialog);
+            return;
+        }
+    }
+
+    // 2. Check if our own process (companion bar or FilesMate handoff picker) is currently focused.
+    let fg_is_own = if !fg_root.0.is_null() {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg_root, Some(&mut pid)) };
+        pid == std::process::id()
+    } else {
+        false
+    };
+
+    // 3. If we already have a tracked dialog, keep it alive if it is still visible (either while our own UI is active, or when fg is empty).
+    if tracked != 0 {
+        if let Some(dialog) = classify_dialog(tracked) {
+            if fg_is_own || fg_root.0.is_null() {
+                emit_attached_or_updated(state, dialog);
+                return;
+            }
+            // Foreground moved to another unrelated external app: detach cleanly.
+            emit_detached(state, tracked);
+            return;
+        } else {
+            emit_detached(state, tracked);
+            return;
+        }
+    }
+
+    // 4. Fallback Z-order scan when foreground is empty or an auxiliary/host window:
+    //    catches dialogs whose child controls just finished mounting or whose parent owns them.
+    if fg_root.0.is_null() || !fg_is_own {
+        let mut scan = TopDialogScan { found: None };
+        let _ = unsafe {
+            EnumWindows(
+                Some(scan_top_dialog_proc),
+                LPARAM((&mut scan as *mut TopDialogScan) as isize),
+            )
+        };
+        if let Some(dialog) = scan.found {
+            // Attach when either no foreground exists, or the dialog belongs to the foreground app's process.
+            let mut fg_pid = 0u32;
+            if !fg_root.0.is_null() {
+                unsafe { GetWindowThreadProcessId(fg_root, Some(&mut fg_pid)) };
+            }
+            if fg_root.0.is_null() || fg_pid == dialog.pid {
+                emit_attached_or_updated(state, dialog);
+            }
+        }
+    }
+}
+
 fn handle_win_event(event: u32, hwnd: HWND) {
-    let raw = hwnd.0 as isize;
+    let root = root_hwnd(hwnd);
+    let raw = root.0 as isize;
     let Ok(guard) = hook_state_slot().lock() else { return };
     let Some(state) = guard.as_ref() else { return };
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
     let companion = state.own_companion_hwnd.load(Ordering::Acquire);
     match event {
-        EVENT_SYSTEM_FOREGROUND => {
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => {
             if raw == companion && companion != 0 {
                 return;
             }
             if let Some(dialog) = classify_dialog(raw) {
-                state.tracked_hwnd.store(dialog.hwnd, Ordering::Release);
-                let _ = state.tx.try_send(CompanionEvent::Attached(dialog));
-            } else if tracked != 0 {
-                // Keep attached only if our own FilesMate picker wasn't opened, or detach cleanly.
+                emit_attached_or_updated(state, dialog);
+            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 {
                 let mut pid = 0u32;
-                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
                 if pid != std::process::id() {
-                    state.tracked_hwnd.store(0, Ordering::Release);
-                    let _ = state.tx.try_send(CompanionEvent::Detached(tracked));
+                    emit_detached(state, tracked);
+                }
+            }
+        }
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW => {
+            if raw != 0 && raw != companion {
+                if let Some(dialog) = classify_dialog(raw) {
+                    emit_attached_or_updated(state, dialog);
                 }
             }
         }
         EVENT_OBJECT_LOCATIONCHANGE => {
             if raw != 0 && raw == tracked {
                 if let Some(dialog) = classify_dialog(raw) {
-                    let _ = state.tx.try_send(CompanionEvent::Updated(dialog));
+                    emit_attached_or_updated(state, dialog);
                 }
             }
         }
         EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY => {
-            if raw != 0 && raw == tracked {
-                state.tracked_hwnd.store(0, Ordering::Release);
-                let _ = state.tx.try_send(CompanionEvent::Detached(tracked));
+            if hwnd.0 as isize == tracked && tracked != 0 {
+                emit_detached(state, tracked);
             }
         }
         _ => {}
@@ -733,7 +1065,10 @@ unsafe extern "system" fn win_event_callback(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if id_object != OBJID_WINDOW && event != EVENT_SYSTEM_FOREGROUND {
+    if id_object != OBJID_WINDOW
+        && event != EVENT_SYSTEM_FOREGROUND
+        && event != EVENT_SYSTEM_DIALOGSTART
+    {
         return;
     }
     handle_win_event(event, hwnd);
@@ -749,12 +1084,13 @@ impl Watcher {
         if WATCHER_RUNNING.swap(true, Ordering::AcqRel) {
             return Err("dialog companion watcher already running".into());
         }
-        let (tx, rx) = mpsc::sync_channel(32);
+        let (tx, rx) = mpsc::sync_channel(64);
         {
             let mut slot = hook_state_slot().lock().map_err(|e| e.to_string())?;
             *slot = Some(HookState {
                 tx,
                 tracked_hwnd: AtomicIsize::new(0),
+                tracked_rect: Mutex::new(None),
                 own_companion_hwnd: AtomicIsize::new(0),
             });
         }
@@ -769,7 +1105,7 @@ impl Watcher {
                 let hook_fg = unsafe {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
-                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_DIALOGSTART,
                         std::ptr::null_mut(),
                         win_event_callback,
                         0,
@@ -779,7 +1115,7 @@ impl Watcher {
                 };
                 let hook_obj = unsafe {
                     SetWinEventHook(
-                        EVENT_OBJECT_DESTROY,
+                        EVENT_OBJECT_CREATE,
                         EVENT_OBJECT_LOCATIONCHANGE,
                         std::ptr::null_mut(),
                         win_event_callback,
@@ -788,21 +1124,30 @@ impl Watcher {
                         flags,
                     )
                 };
-                // Check current foreground window once on startup.
-                let fg = unsafe { GetForegroundWindow() };
-                if !fg.0.is_null() {
-                    handle_win_event(EVENT_SYSTEM_FOREGROUND, fg);
-                }
+                // 140ms fallback timer catches dialogs whose COM controls mount asynchronously after foreground.
+                let timer_id = unsafe { SetTimer(None, 0, 140, None) };
+                scan_active_dialog();
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message == WM_TIMER {
+                        scan_active_dialog();
+                        continue;
+                    }
                     let _ = unsafe { TranslateMessage(&msg) };
                     unsafe { DispatchMessageW(&msg) };
                 }
+                if timer_id != 0 {
+                    let _ = unsafe { KillTimer(None, timer_id) };
+                }
                 if !hook_fg.is_null() {
-                    unsafe { let _ = UnhookWinEvent(hook_fg); }
+                    unsafe {
+                        let _ = UnhookWinEvent(hook_fg);
+                    }
                 }
                 if !hook_obj.is_null() {
-                    unsafe { let _ = UnhookWinEvent(hook_obj); }
+                    unsafe {
+                        let _ = UnhookWinEvent(hook_obj);
+                    }
                 }
                 WATCHER_THREAD_ID.store(0, Ordering::Release);
                 if let Ok(mut slot) = hook_state_slot().lock() {
@@ -815,7 +1160,13 @@ impl Watcher {
                 e.to_string()
             })?;
         let thread_id = tid_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
-        Ok((Self { thread_id, handle: Some(handle) }, rx))
+        Ok((
+            Self {
+                thread_id,
+                handle: Some(handle),
+            },
+            rx,
+        ))
     }
 
     pub fn stop(&mut self) {
@@ -849,6 +1200,14 @@ mod tests {
         assert_eq!(infer_dialog_kind("选择文件夹", false), ExternalDialogKind::SelectFolder);
         assert_eq!(infer_dialog_kind("Select Folder", false), ExternalDialogKind::SelectFolder);
         assert_eq!(infer_dialog_kind("任何标题", true), ExternalDialogKind::SelectFolder);
+        assert_eq!(
+            infer_dialog_kind_with_button("打开", "选择文件夹(&S)", false),
+            ExternalDialogKind::SelectFolder
+        );
+        assert_eq!(
+            infer_dialog_kind_with_button("下载", "保存(&S)", false),
+            ExternalDialogKind::Save
+        );
     }
 
     #[test]

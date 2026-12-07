@@ -389,7 +389,7 @@ impl Browser {
         cmds.extend([
             PaletteCommand {
                 id: CommandId::SwitchToFrecencyJump,
-                title: "高频目录快速跳转 (Zoxide 风格)",
+                title: "高频目录快速跳转",
                 subtitle: "按访问频率与模糊匹配秒开常用文件夹",
                 keywords: "jump zoxide frecency 跳转 常用 目录 文件夹",
                 shortcut: "Ctrl+J",
@@ -430,7 +430,7 @@ impl Browser {
             PaletteCommand {
                 id: CommandId::CopyFileStem,
                 title: "智能复制：文件名（不含扩展名）",
-                subtitle: "仅复制主文件名（Yazi 风格）",
+                subtitle: "仅复制不含扩展名的主文件名",
                 keywords: "copy stem basename 复制 主文件名 无扩展名",
                 shortcut: "",
                 glyph: Glyph::Copy,

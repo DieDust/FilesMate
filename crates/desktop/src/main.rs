@@ -7450,7 +7450,14 @@ fn main() {
         updates::install(update_owner, ops.clone(), cx);
         app_lifecycle::install(ops.clone(),activation,cx);
         quick_hotkey::install(root.clone(),target.clone(),folder_default,theme.clone(),ops.clone(),display,cx);
-        dialog_companion::configure(shared_preferences::entity(cx).read(cx).prefs.dialog_companion_enabled(), cx);
+        {
+            let prefs = &shared_preferences::entity(cx).read(cx).prefs;
+            dialog_companion::configure(
+                prefs.dialog_companion_enabled(),
+                prefs.dialog_companion_auto_handoff(),
+                cx,
+            );
+        }
         open_browser(path, root, target, theme, ops, false, position, display, Some(initial_directories), cx);
         if first_use {
             if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0) {
