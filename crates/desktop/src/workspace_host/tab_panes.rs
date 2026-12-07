@@ -1594,7 +1594,7 @@ fn panel(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>
         .child(div().min_w_0().flex_1().overflow_hidden()
             .child(crate::ui_elided_label::label(label.clone(), t.font_size,
                 crate::ui_elided_label::Elide::Middle)));
-    div()
+    crate::main_chrome::with_mouse_history(div(), cx)
         // Stable for every pane, whether its action wrapper currently owns
         // shared chrome or is embedded in a non-active grid slot.
         .id(("pane-browser", cx.entity_id()))

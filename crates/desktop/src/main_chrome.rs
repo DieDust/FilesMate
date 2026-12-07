@@ -19,8 +19,22 @@ struct PageSearchInput {
     _subscriptions: [Subscription; 2],
 }
 
+pub(crate) fn with_mouse_history(mut surface: Div, cx: &mut Context<Browser>) -> Div {
+    surface.interactivity().on_any_mouse_up(cx.listener(|host, event: &MouseUpEvent, _, cx| {
+        let MouseButton::Navigate(direction) = event.button else { return };
+        if host.workspace_shortcuts_available(cx)
+            && host.tags.mode != host_tags::Mode::Selection
+            && !host.tags.inline_definition
+        {
+            host.history(direction == NavigationDirection::Forward, cx);
+        }
+        cx.stop_propagation();
+    }));
+    surface
+}
+
 pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
-    root.on_action(cx.listener(|host, _: &FocusViewSearch, window, cx| {
+    with_mouse_history(root, cx).on_action(cx.listener(|host, _: &FocusViewSearch, window, cx| {
         if host.workspace_shortcuts_available(cx) { host.focus_view_search(window, cx); }
         cx.stop_propagation();
     }))
