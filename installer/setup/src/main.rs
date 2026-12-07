@@ -18,6 +18,9 @@ mod process;
 mod uninstall;
 #[cfg(windows)]
 mod update;
+#[cfg(windows)]
+#[path = "../../windows_version.rs"]
+mod windows_version;
 
 #[cfg(windows)]
 fn main() {

@@ -55,9 +55,10 @@ impl Setup<'_> {
             if !explicit && !install.target.join(MARKER).exists() {
                 continue;
             }
-            let previous = self.package.previous(&install).with_context(|| {
-                format!("Checking the existing installation {}", path.display())
-            })?;
+            let previous = self
+                .package
+                .previous(&install, explicit)
+                .with_context(|| format!("Checking the existing installation {}", path.display()))?;
             entries.push(Destination {
                 install,
                 previous: Some(previous),
@@ -310,7 +311,7 @@ impl Setup<'_> {
 
     pub(crate) fn launch(&self, path: &Path) -> Result<()> {
         let install = self.target(path)?;
-        let current = self.package.previous(&install)?;
+        let current = self.package.previous(&install, false)?;
         ensure!(
             current.owner.version == self.package.manifest.version,
             "The installation version changed before launch"

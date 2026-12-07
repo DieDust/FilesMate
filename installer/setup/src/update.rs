@@ -96,7 +96,7 @@ pub(crate) fn apply(setup: &Setup<'_>, executable: &Path, request: &Path) -> Res
     );
     request_exit(target, old)?;
     if let Err(error) = setup.install(&selected) {
-        if let Ok(previous) = setup.package.previous(&selected.install) {
+        if let Ok(previous) = setup.package.previous(&selected.install, false) {
             if previous.owner.version == request.from_version && setup.env.fixture.is_none() {
                 let _ = std::process::Command::new(source)
                     .current_dir(target)

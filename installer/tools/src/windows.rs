@@ -2,19 +2,18 @@ use std::{
     env,
     fs::{self, File},
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    ptr, thread,
+    thread,
     time::{Duration, Instant},
 };
 
 use ::windows::{
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, WPARAM},
-        Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -35,7 +34,7 @@ use ::windows::{
             },
         },
     },
-    core::{Interface, PCWSTR, PWSTR, w},
+    core::{Interface, PWSTR, w},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -47,37 +46,12 @@ const HOTKEY: &str = "Ctrl+Alt+Shift+F5";
 const QUERY: &str = "fm-packaging-";
 const SAMPLES: [&str; 2] = ["fm-packaging-east.txt", "fm-packaging-west.txt"];
 
+#[path = "../../windows_version.rs"]
+mod windows_version;
+
 pub(crate) fn product_version(executable: &Path) -> Result<String> {
-    let filename: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
-    let filename = PCWSTR(filename.as_ptr());
-    // The version string returned by Windows is borrowed from the resource buffer.
-    unsafe {
-        let size = GetFileVersionInfoSizeW(filename, None);
-        ensure!(size != 0, "No version resource in {}", executable.display());
-        let mut resource = vec![0u32; (size as usize).div_ceil(4)];
-        let buffer = resource.as_mut_ptr().cast();
-        GetFileVersionInfoW(filename, None, size, buffer)?;
-        let mut value = ptr::null_mut();
-        let mut words = 0;
-        ensure!(
-            VerQueryValueW(
-                buffer,
-                w!("\\StringFileInfo\\040904b0\\ProductVersion"),
-                &mut value,
-                &mut words
-            )
-            .as_bool()
-                && !value.is_null()
-                && words > 0,
-            "No ProductVersion string in {}",
-            executable.display()
-        );
-        Ok(
-            String::from_utf16(std::slice::from_raw_parts(value.cast(), words as usize))?
-                .trim_end_matches('\0')
-                .to_owned(),
-        )
-    }
+    windows_version::VersionInfo::read(executable)?
+        .string(w!("\\StringFileInfo\\040904b0\\ProductVersion"))
 }
 
 #[derive(Deserialize)]

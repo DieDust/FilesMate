@@ -6,12 +6,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use windows::core::w;
 
 use crate::ownership::{
     self, Channel, Install, LEGACY_UNINSTALLER, MAIN, OwnedFile, Owner, UNINSTALLER, no_reparse,
     relative_path, require_hash, require_separate, sha_bytes, sha_stream, validate_file_table,
     verify_file,
 };
+
+use crate::windows_version::VersionInfo;
 
 const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/PackageManifest.json"));
 const OLD_UNINSTALL_HASH: &str = "366b937b48d9995edc45a78e2176977a7a33e3e19ee96ecbdb87952a04ea39c4";
@@ -154,14 +157,12 @@ impl Package {
         Ok(files)
     }
 
-    pub(crate) fn previous(&self, install: &Install) -> Result<Previous> {
-        let (owner, marker_bytes) = install.read_owner(self.channel)?;
+    pub(crate) fn previous(&self, install: &Install, registered: bool) -> Result<Previous> {
+        let (mut owner, marker_bytes) = install.read_owner(self.channel)?;
         require_version(&owner.version, &self.manifest.version, false)?;
-        for file in &owner.files {
-            install.owned_path(file)?;
-        }
         let actual = file_table(&owner.files);
         let mut tray_exit = false;
+        let mut registered_tray_exit = false;
         let mut qualified = false;
         if owner.version == self.manifest.version {
             let mut expected: Vec<_> = self
@@ -195,17 +196,53 @@ impl Package {
             let mut columns = line.split('\t');
             if columns.next() == Some(&owner.version) {
                 let supports_tray = columns.next() == Some("tray");
+                registered_tray_exit |= supports_tray;
                 if columns.any(|value| value == actual) {
                     qualified = true;
                     tray_exit |= supports_tray;
                 }
             }
         }
-        ensure!(
-            qualified,
-            "The installed version or file table is not supported by this package ({}). File table SHA-256 {actual}",
-            owner.version
-        );
+        if !qualified {
+            ensure!(
+                registered,
+                "Choose the FilesMate installation registered for this product"
+            );
+            let incoming: BTreeSet<_> = self
+                .manifest
+                .files
+                .iter()
+                .map(|file| file.path.to_lowercase())
+                .collect();
+            // A registered build can have a different payload. Only replace FilesMate
+            // paths also owned by this package, and preserve the other old files.
+            owner.files.retain(|file| {
+                incoming.contains(&file.path.to_lowercase())
+                    || file.path.eq_ignore_ascii_case(UNINSTALLER)
+                    || (file.path.eq_ignore_ascii_case(LEGACY_UNINSTALLER)
+                        && file.sha256.eq_ignore_ascii_case(OLD_UNINSTALL_HASH))
+            });
+            ensure!(
+                owner.files.iter().any(|file| file.path.eq_ignore_ascii_case(MAIN)),
+                "The registered FilesMate installation is missing its main executable record"
+            );
+            tray_exit = registered_tray_exit || owner.version == self.manifest.version;
+        }
+        for file in &owner.files {
+            let path = install.owned_path(file)?;
+            if !qualified && file.path.eq_ignore_ascii_case(MAIN) {
+                let version = VersionInfo::read(&path)
+                    .context("Verifying the registered FilesMate program")?;
+                ensure!(
+                    version.string(w!("\\StringFileInfo\\040904b0\\ProductName"))? == "FilesMate"
+                        && version.string(w!("\\StringFileInfo\\040904b0\\OriginalFilename"))?
+                            .eq_ignore_ascii_case(MAIN)
+                        && version.string(w!("\\StringFileInfo\\040904b0\\ProductVersion"))? == owner.version,
+                    "The registered executable does not match FilesMate version {}",
+                    owner.version
+                );
+            }
+        }
         Ok(Previous {
             owner,
             marker_bytes,
