@@ -334,8 +334,6 @@ impl Browser {
         )
         .occlude()
         .w(px(33.))
-        .cursor_pointer()
-        .hover(|control| control.bg(rgb(crate::ui_style::blend(t.accent, t.canvas, 0.16))))
         .track_focus(&focus)
         .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
             if key_focus.is_focused(w) && !e.is_held
