@@ -47,12 +47,20 @@ impl Tab {
 }
 impl Browser {
     pub(crate) fn page_window_title(&self, cx: &App) -> String {
+        if let Some(picker) = &self.picker_session {
+            return format!("FilesMate · {}", picker.title);
+        }
         // Keep the stable catalog key; its display values no longer contain Rust.
         if !self.is_primary { return fm_settings::localization::tr("FilesMate Rust · 搜索").into(); }
         let page = self.tabs.get(self.active).map(|tab| tab.page_label(cx)).unwrap_or_default();
         let tag_page = matches!(self.tags.mode, crate::host_tags::Mode::Results(_))
             .then(|| self.tag_page_title());
-        format_title(&visible_page_label(self.profile_compat.open, tag_page.as_deref(), &page))
+        let title = format_title(&visible_page_label(self.profile_compat.open, tag_page.as_deref(), &page));
+        #[cfg(windows)]
+        if fm_platform_windows::elevation::is_elevated() {
+            return format!("{title} [管理员]");
+        }
+        title
     }
 }
 

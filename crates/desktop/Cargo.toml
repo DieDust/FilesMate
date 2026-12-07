@@ -34,7 +34,7 @@ libwebp-sys = "=0.14.4"
 tempfile = "=3.27.0"
 lopdf = { version = "=0.47.0", default-features = false }
 raw-window-handle = "=0.6.2"
-windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"] }
+windows = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant", "Win32_Media_MediaFoundation"] }
 
 [features]
 internal-diagnostics = ["fm-contracts/internal-diagnostics"]

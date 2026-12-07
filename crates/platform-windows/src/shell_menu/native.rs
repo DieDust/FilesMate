@@ -29,6 +29,11 @@ pub(super) const CLOSE: u32 = WM_APP + 32;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
 }
 pub(super) struct Apartment {
     previous_dpi: isize,
@@ -553,8 +558,25 @@ impl NativeMenu {
             .map_err(|e| e.to_string())?;
             let _ = ShowWindow(self.window.0, SW_SHOWNOACTIVATE);
             if !SetForegroundWindow(self.window.0).as_bool() {
-                let _ = ShowWindow(self.window.0, SW_HIDE);
-                return Err("Windows did not grant foreground ownership to the menu helper".into());
+                // Retry foreground activation by briefly joining the originating
+                // FilesMate window's input queue (or the current foreground thread).
+                // Never abort early before TrackPopupMenuEx; let TrackPopupMenuEx
+                // itself report any genuine Win32 popup failure.
+                let me = GetCurrentThreadId();
+                let owner_tid = GetWindowThreadProcessId(HWND(self.request.owner as *mut _), None);
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let attach_tid = if owner_tid != 0 && owner_tid != me {
+                    owner_tid
+                } else if fg_tid != 0 && fg_tid != me {
+                    fg_tid
+                } else {
+                    0
+                };
+                if attach_tid != 0 && AttachThreadInput(me, attach_tid, 1) != 0 {
+                    let _ = BringWindowToTop(self.window.0);
+                    let _ = SetForegroundWindow(self.window.0);
+                    let _ = AttachThreadInput(me, attach_tid, 0);
+                }
             }
         }
         let selected = track_popup_command(menu, self.window.0, x, y);

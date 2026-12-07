@@ -24,8 +24,9 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND},
         Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileAttributesW, GetFileInformationByHandle,
-            GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, VOLUME_NAME_DOS,
+            BY_HANDLE_FILE_INFORMATION, FindClose, FindFirstFileW, GetFileAttributesW,
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES,
+            VOLUME_NAME_DOS, WIN32_FIND_DATAW,
         },
         System::Com::{
             COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -48,6 +49,36 @@ fn info_file_id(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
         volume: info.dwVolumeSerialNumber as u64,
         object: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
     }
+}
+
+pub(crate) fn is_reparse_tag_name_surrogate(tag: u32) -> bool {
+    (tag & 0x2000_0000) != 0
+}
+
+/// Distinguish actual path-redirecting reparse points (symlinks / directory junctions,
+/// which carry `IsReparseTagNameSurrogate`) from transparent filesystem filter tags
+/// such as Windows Cloud Files (OneDrive / iCloud / Dropbox) and WOF compression.
+pub(crate) fn is_name_surrogate_reparse_point(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return false;
+    }
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let trimmed = match raw.iter().rposition(|&c| c != b'\\' as u16 && c != b'/' as u16) {
+        Some(end) => &raw[..=end],
+        None => return false,
+    };
+    let mut query = Vec::with_capacity(trimmed.len() + 1);
+    query.extend_from_slice(trimmed);
+    query.push(0);
+    let mut data = WIN32_FIND_DATAW::default();
+    let Ok(handle) = (unsafe { FindFirstFileW(PCWSTR(query.as_ptr()), &mut data) }) else {
+        return true;
+    };
+    let _ = unsafe { FindClose(handle) };
+    if (data.dwFileAttributes & 0x400) == 0 {
+        return false;
+    }
+    is_reparse_tag_name_surrogate(data.dwReserved0)
 }
 
 fn path_attributes_fast(path: &Path) -> std::io::Result<u32> {
@@ -179,7 +210,7 @@ fn prepare_scoped(
             for part in source.path.ancestors() {
                 let attrs = path_attributes_fast(part)
                     .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
-                if attrs & 0x400 != 0 {
+                if attrs & 0x400 != 0 && is_name_surrogate_reparse_point(part) {
                     return Err("系统命令拒绝链接或重解析目标".into());
                 }
             }
@@ -187,7 +218,7 @@ fn prepare_scoped(
                 .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
             let info = handle_info(&lease)
                 .map_err(|e| format!("系统目标已失效或无法访问：{e}"))?;
-            if info.dwFileAttributes & 0x400 != 0 {
+            if info.dwFileAttributes & 0x400 != 0 && is_name_surrogate_reparse_point(&source.path) {
                 return Err("系统命令拒绝链接或重解析目标".into());
             }
             if info_file_id(&info) != source.id {
@@ -242,6 +273,7 @@ fn prepare_scoped(
                 .file_attributes()
                 & 0x400
                 != 0
+                && is_name_surrogate_reparse_point(&part)
             {
                 return Err("系统命令拒绝链接或重解析目标".into());
             }

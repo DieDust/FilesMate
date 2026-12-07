@@ -239,9 +239,85 @@ actions!(
     ]
 );
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingElevation {
+    pub id: u64,
+    pub op: fm_platform_windows::elevation::ElevatedOp,
+    pub reason: String,
+}
+
+fn elevated_op_from_request(
+    req: &FileRequest,
+    failed_only: Option<&FileReport>,
+) -> Option<fm_platform_windows::elevation::ElevatedOp> {
+    use fm_platform_windows::elevation::ElevatedOp;
+    let sources: Vec<PathBuf> = if let Some(report) = failed_only {
+        let mut failed = Vec::new();
+        for item in &report.items {
+            let is_denied = match &item.state {
+                ItemState::Failed(err) | ItemState::OutcomeUnknown(err) => {
+                    fm_platform_windows::elevation::is_access_denied_error(err)
+                }
+                _ => false,
+            };
+            if is_denied {
+                if let Some(src) = &item.source {
+                    failed.push(src.path.clone());
+                } else if let Some(src) = req.captured.sources.get(item.item) {
+                    failed.push(src.path.clone());
+                }
+            }
+        }
+        if failed.is_empty() {
+            req.captured.sources.iter().map(|f| f.path.clone()).collect()
+        } else {
+            failed
+        }
+    } else {
+        req.captured.sources.iter().map(|f| f.path.clone()).collect()
+    };
+    match &req.command {
+        FileCommand::Transfer(OperationKind::Copy) if !sources.is_empty() => {
+            Some(ElevatedOp::Copy {
+                sources,
+                target_dir: req.captured.target.path.clone(),
+            })
+        }
+        FileCommand::Transfer(OperationKind::Move) if !sources.is_empty() => {
+            Some(ElevatedOp::Move {
+                sources,
+                target_dir: req.captured.target.path.clone(),
+            })
+        }
+        FileCommand::Recycle if !sources.is_empty() => Some(ElevatedOp::Recycle { sources }),
+        FileCommand::Rename { name } if !sources.is_empty() => Some(ElevatedOp::Rename {
+            source: sources[0].clone(),
+            new_name: name.clone(),
+        }),
+        FileCommand::Create { name, directory } => Some(ElevatedOp::Create {
+            parent_dir: req.captured.target.path.clone(),
+            name: name.clone(),
+            directory: *directory,
+        }),
+        FileCommand::CreateFromTemplate { name, .. } => Some(ElevatedOp::Create {
+            parent_dir: req.captured.target.path.clone(),
+            name: name.clone(),
+            directory: false,
+        }),
+        _ => None,
+    }
+}
+
 struct OperationHub {
     settings_activity: std::collections::VecDeque<operation_history::SettingsActivity>,
     delete_feedback: delete_feedback::State,
+    active_file_request: Option<FileRequest>,
+    pending_elevation: Option<PendingElevation>,
+    elevation_running: Option<(
+        std::sync::mpsc::Receiver<Result<fm_platform_windows::elevation::ElevatedOutcome, String>>,
+        Vec<PathBuf>,
+        &'static str,
+    )>,
     inbound_moves: std::collections::HashMap<u64,host_collection::inbound_move::PendingMove>,
     inbound_receipts: std::collections::HashMap<u64,(gpui::ExternalMove,bool)>,
     operation_policy: fm_application::operation_policy::Gate,
@@ -327,13 +403,107 @@ impl OperationHub {
         // Admission failures can have no new durable history row.
         // Keep their exact error visible instead of substituting
         // an older history summary as if this operation completed.
+        let submitted_request = self.active_file_request.take();
         if attention.is_empty() && errors.is_empty() { self.terminal_message=Some(self.message.clone()); }
         else {
             if !attention.is_empty() { self.message=format!("{} · {attention}",self.message); }
             self.terminal_message=None;
+            #[cfg(windows)]
+            if !fm_platform_windows::elevation::is_elevated()
+                && fm_platform_windows::elevation::is_access_denied_error(&errors)
+                && let Some(req) = submitted_request
+                && let Some(op) = elevated_op_from_request(&req, Some(&report))
+            {
+                self.pending_elevation = Some(PendingElevation {
+                    id: report.operation,
+                    op,
+                    reason: errors.clone(),
+                });
+            }
         }
         self.delete_feedback.finish(&report);
         self.history = Some(history);
+    }
+
+    pub(crate) fn start_elevation_retry(&mut self, id: u64, owner_hwnd: isize, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_elevation.take() else { return; };
+        if pending.id != id {
+            self.pending_elevation = Some(pending);
+            return;
+        }
+        if self.busy || self.elevation_running.is_some() {
+            self.message = "请等待当前文件操作结束".into();
+            cx.notify();
+            return;
+        }
+        let op = pending.op;
+        let label = op.action_label();
+        let affected = op.affected_paths();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("fm-uac-elevation".into())
+            .spawn(move || {
+                let _ = tx.send(fm_platform_windows::elevation::run_elevated_op(owner_hwnd, &op));
+            })
+        {
+            Ok(_) => {
+                self.busy = true;
+                self.elevation_running = Some((rx, affected, label));
+                self.message = format!("正在请求管理员权限以{label}…");
+            }
+            Err(e) => {
+                self.message = format!("无法启动提权线程：{e}");
+            }
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_elevation_retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.pending_elevation.as_ref().is_some_and(|p| p.id == id) {
+            self.pending_elevation = None;
+            self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn poll_elevation(&mut self) -> bool {
+        let Some((rx, _, _)) = self.elevation_running.as_ref() else { return false; };
+        let result = match rx.try_recv() {
+            Ok(res) => res,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("管理员操作线程意外结束，请检查目标位置".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+        };
+        let (_, affected, label) = self.elevation_running.take().unwrap();
+        self.busy = false;
+        match result {
+            Ok(outcome) => {
+                if outcome.succeeded > 0 {
+                    self.changed_paths = affected;
+                    self.resync_required = true;
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                if outcome.failed.is_empty() {
+                    self.message = format!("已以管理员权限完成{label}（{} 项）", outcome.succeeded);
+                    self.terminal_message = Some(self.message.clone());
+                } else {
+                    let err_preview = outcome.failed.iter().take(2).cloned().collect::<Vec<_>>().join(" · ");
+                    self.message = format!(
+                        "管理员{label}部分失败（成功 {} 项，失败 {} 项）：{err_preview}",
+                        outcome.succeeded,
+                        outcome.failed.len()
+                    );
+                    self.terminal_message = None;
+                }
+            }
+            Err(err) => {
+                self.message = err;
+                self.terminal_message = None;
+            }
+        }
+        true
     }
 
     fn new(roots: Vec<PathBuf>, user_operations: bool, cx: &mut Context<Self>) -> Self {
@@ -429,12 +599,16 @@ impl OperationHub {
                 s.runtime.poll_history_checks();
                 s.pump_recycle(cx);
                 s.poll_shell(cx);
+                if s.poll_elevation() { dirty = true; }
                 if dirty {s.history_ui_revision=s.history_ui_revision.wrapping_add(1);cx.notify();}
             }).is_err(){break;}
         }).detach();
         Self {
             settings_activity: Default::default(),
             delete_feedback: Default::default(),
+            active_file_request: None,
+            pending_elevation: None,
+            elevation_running: None,
             inbound_moves: Default::default(),
             inbound_receipts: Default::default(),
             operation_policy: Default::default(),
@@ -581,6 +755,7 @@ enum CapturedAction {
     Clipboard(bool),
     ClipboardCapture(clipboard_transfer::Capture),
     System(SystemRequest, Option<RowId>, Option<fm_query::ranking::OpenContext>),
+    PickerConfirm,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -599,6 +774,15 @@ struct PrimaryWindow(WindowHandle<Browser>);
 impl Global for PrimaryWindow {}
 struct IndependentSearchWindow(WindowHandle<Browser>);
 impl Global for IndependentSearchWindow {}
+#[derive(Clone)]
+struct PickerAppServices {
+    root: PathBuf,
+    target: PathBuf,
+    theme: Entity<ThemeSnapshot>,
+    operations: Entity<OperationHub>,
+    display: Option<DisplayId>,
+}
+impl Global for PickerAppServices {}
 // A previously accepted projection may stay on screen while a new Open is
 // pending. It remains bound to its old ticket and cannot authorize interaction.
 struct NavigationFrame {
@@ -977,6 +1161,7 @@ struct Browser {
     properties_focus_return: bool,
     properties_requests: host_properties::RequestGate,
     command_palette: command_palette::PaletteState,
+    picker_session: Option<file_dialog::PickerSession>,
     pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, FileId)>,
     preferences: Entity<settings::State>,
     font_picker: font_picker::FontPickerState,
@@ -1068,6 +1253,37 @@ impl Browser {
         workspace: Option<workspace_host::Binding>,
         directories: Option<DirectoryRuntime>,
         initial_file: Option<LocatedFile>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_picker(
+            path,
+            root,
+            target,
+            theme,
+            operations,
+            display,
+            primary,
+            workspace,
+            directories,
+            initial_file,
+            None,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_picker(
+        path: PathBuf,
+        root: PathBuf,
+        target: PathBuf,
+        theme: Entity<ThemeSnapshot>,
+        operations: Entity<OperationHub>,
+        display: Option<DisplayId>,
+        primary: bool,
+        workspace: Option<workspace_host::Binding>,
+        directories: Option<DirectoryRuntime>,
+        initial_file: Option<LocatedFile>,
+        picker_init: Option<file_dialog::PickerInit>,
         cx: &mut Context<Self>,
     ) -> Self {
         let preferences = settings::entity(cx);
@@ -1518,6 +1734,7 @@ impl Browser {
             properties_focus_return: false,
             properties_requests: Default::default(),
             command_palette,
+            picker_session: picker_init.map(|init| file_dialog::PickerSession::new(init, theme.clone(), cx)),
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),
@@ -1586,7 +1803,12 @@ impl Browser {
         };
         s.sync_font_settings(cx);
         s.sync_depth_settings(cx);
-        if primary && path.as_os_str().is_empty()
+        if s.picker_session.is_some() {
+            if let Err(error) = s.add_tab(path, cx) {
+                s.ensure_recovery_home(cx).expect("initial Home allocation");
+                s.operation_error(error, cx);
+            }
+        } else if primary && path.as_os_str().is_empty()
             && s.workspace.as_ref().is_some_and(|b| b.ordinary_chrome || b.embedded.is_some())
         {
             // A new tool pane or transfer seed does not need a directory actor.
@@ -2799,9 +3021,14 @@ impl Browser {
                             CapturedAction::NativeDrag(binding) => self.begin_native_drag(ticket, binding, files, cx),
                             CapturedAction::Properties(capture) => self.captured_properties(capture,files,cx),
                             CapturedAction::PropertiesSystem(capture) => self.captured_properties_system(capture,files,cx),
+                            CapturedAction::PickerConfirm => self.picker_confirm_captured(files, cx),
                             CapturedAction::System(mut request, _, context) => {
                                 if request.command == SystemCommand::Open
                                     && !self.operations.read(cx).navigation_intents.current(request.session, request.id) {
+                                    continue;
+                                }
+                                if self.is_picker() && request.command == SystemCommand::Open {
+                                    self.picker_handle_open(files, cx);
                                     continue;
                                 }
                                 request.files = files;
@@ -5331,7 +5558,14 @@ impl Render for Browser {
         w.set_async_external_moves(true);
         self.cancel_stale_marquee(w,cx);
         self.sidebar_drag_tick(cx);
-        if !w.is_window_active(){self.cancel_pointer_gestures("inactive_render",w,cx);}
+        // Clicking an unfocused FilesMate window and immediately fast-dragging fires
+        // WM_LBUTTONDOWN + WM_MOUSEMOVE before GPUI's async WM_ACTIVATE callback flips
+        // is_window_active() to true. Do not tear down a live left-button drag press.
+        let live_pointer_drag = self.item_interaction.drag_press().is_some()
+            && fm_platform_windows::native_drag::left_button_down();
+        if !w.is_window_active() && !live_pointer_drag {
+            self.cancel_pointer_gestures("inactive_render", w, cx);
+        }
         workspace_host::prepare_panes(self,cx);
         workspace_host::tick_column_reorder(self,w,cx);
         self.sync_directory_presentation();
@@ -5410,7 +5644,7 @@ impl Render for Browser {
         let properties_popup = self.render_properties(w,cx);
         let command_palette_popup = self.render_command_palette(w, cx);
         let directory_feedback_popup = self.render_directory_feedback(w, cx);
-        if self.is_primary {
+        if self.is_primary && !self.is_picker() {
             let dirs: Vec<PathBuf> = self
                 .tabs
                 .iter()
@@ -5418,6 +5652,9 @@ impl Render for Browser {
                 .map(|t| t.session.directory.clone())
                 .collect();
             file_dialog::sync_open_tab_directories(dirs, cx);
+        }
+        if self.is_picker() {
+            self.picker_sync_selection(cx);
         }
         if self.last_scale != Some(w.scale_factor()) {
             self.last_scale = Some(w.scale_factor());
@@ -5772,7 +6009,38 @@ impl Render for Browser {
                 s.tab_context(None, event.position, window, cx); cx.stop_propagation();
             }))
             .child(add_button), None, cx);
-        let controls = if has_window_controls { self.render_window_controls(&frame, cx) } else { div().into_any_element() };
+        let controls = if has_window_controls {
+            let win_controls = self.render_window_controls(&frame, cx);
+            #[cfg(windows)]
+            let elevated = fm_platform_windows::elevation::is_elevated();
+            #[cfg(not(windows))]
+            let elevated = false;
+            if elevated {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(999.))
+                            .border_1()
+                            .border_color(rgba(0xF59E0B70))
+                            .bg(rgba(0xF59E0B22))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if t.skin == Skin::Dark { 0xFCD34D } else { 0xB45309 }))
+                            .child("管理员"),
+                    )
+                    .child(win_controls)
+                    .into_any_element()
+            } else {
+                win_controls
+            }
+        } else {
+            div().into_any_element()
+        };
         let new_tab=self.motion_tab_target(None,new_tab.into_any_element(),w,cx);
         let owns_caption = self.workspace.as_ref().is_none_or(|binding| binding.embedded.is_none());
         let wheel_switches = owns_caption && self.preferences.read(cx).prefs.workspace.wheel_switches_tabs;
@@ -5800,7 +6068,11 @@ impl Render for Browser {
             .on_mouse_down(MouseButton::Right,cx.listener(|s,e:&MouseDownEvent,w,cx|{
                 s.tab_context(None,e.position,w,cx);cx.stop_propagation();
             }));
-        let tabs=tabs.relative().child(tab_detach::surface(cx.weak_entity(), t.accent)).into_any_element();
+        let tabs = if self.is_picker() {
+            self.render_picker_header(&t, &frame, cx)
+        } else {
+            tabs.relative().child(tab_detach::surface(cx.weak_entity(), t.accent)).into_any_element()
+        };
         if self.profile_compat.open {
             let page=self.render_compat_manager(&frame,cx);
             return workspace_host::mount_panes(self,tabs,page,w,cx);
@@ -5812,10 +6084,12 @@ impl Render for Browser {
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
         }
         if self.tabs[self.active].kind == TabKind::Home {
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
             let page=div().size_full().flex().flex_col()
                 .bg(ui_style::surface(&t, t.canvas))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
+                .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
@@ -6518,12 +6792,20 @@ impl Render for Browser {
             .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
                 bar.bg(crate::ui_style::surface(&t, t.panel))
             });
+        let (bookmarks_slot, status_slot) = if self.is_picker() {
+            (div().into_any_element(), self.render_picker_footer(&t, w, cx))
+        } else {
+            (
+                self.render_bookmark_bar(viewport_width, sidebar_width, w, cx),
+                semantic::element(status_bar, 69640, 1, fm_platform_windows::accessibility::Role::Label, state, None, None, &frame).into_any_element(),
+            )
+        };
         let shell = workspace_host::pane_shell(self,tabs,chrome_ui::ShellSlots {
             tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
-            bookmarks: self.render_bookmark_bar(viewport_width,sidebar_width,w,cx), toolbar: top,
+            bookmarks: bookmarks_slot, toolbar: top,
             collection: Some(collection.into_any_element()),
             content: content.into_any_element(), preview: inspector,
-            status: semantic::element(status_bar,69640,1,fm_platform_windows::accessibility::Role::Label,state,None,None,&frame).into_any_element(),
+            status: status_slot,
         }, w, cx);
         let operation_decision = self.operation_decision_open(cx);
         let operation_overlay = self.render_operation_decision(w, &frame, cx);
@@ -6617,7 +6899,11 @@ impl Render for Browser {
                     if s.view_menu.open {
                         s.close_view_menu(cx)
                     } else if !s.active_search_panel(cx).update(cx, |p, cx| p.dismiss_popup(cx)) {
-                        s.cancel(cx)
+                        if s.is_picker() {
+                            s.picker_cancel(Some(window), cx);
+                        } else {
+                            s.cancel(cx);
+                        }
                     }
                 }))
                 .on_action(cx.listener(|s, _: &CopyTarget, _, cx| {
@@ -6966,6 +7252,120 @@ fn open_browser(
         Err(e) => eprintln!("open window: {e}"),
     }
 }
+
+pub(crate) fn open_picker_browser(
+    start_dir: PathBuf,
+    init: file_dialog::PickerInit,
+    cx: &mut App,
+) {
+    let Some(services) = cx.try_global::<PickerAppServices>().cloned() else {
+        let mut reply = init.reply;
+        reply.cancel();
+        return;
+    };
+    let handoff = init.handoff;
+    let picker_w = 1060.0_f32;
+    let picker_h = 680.0_f32;
+    let bounds = if let Some(h) = handoff {
+        let scale = h.target_rect.scale();
+        let left = ((h.target_rect.left + (h.target_rect.width() - (picker_w * scale) as i32) / 2) as f32 / scale).max(20.0);
+        let top = ((h.target_rect.top + (h.target_rect.height() - (picker_h * scale) as i32) / 2) as f32 / scale).max(20.0);
+        Bounds::new(point(px(left), px(top)), size(px(picker_w), px(picker_h)))
+    } else {
+        Bounds::centered(services.display, size(px(picker_w), px(picker_h)), cx)
+    };
+    let win_title = format!("FilesMate · {}", init.title);
+    let init_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(init)));
+    let init_for_window = init_slot.clone();
+    let result = cx.open_window(
+        WindowOptions {
+            #[cfg(windows)]
+            host_native_children: true,
+            display_id: services.display,
+            kind: WindowKind::Normal,
+            is_resizable: true,
+            is_minimizable: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(win_title.into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(720.), px(480.))),
+            focus: false,
+            show: false,
+            ..Default::default()
+        },
+        move |window, cx| {
+            crate::ui_scale::observe(window, cx);
+            let picker_init = init_for_window.borrow_mut().take();
+            let entity = cx.new(|cx| {
+                Browser::new_with_picker(
+                    start_dir,
+                    services.root,
+                    services.target,
+                    services.theme,
+                    services.operations,
+                    services.display,
+                    true,
+                    None,
+                    None,
+                    None,
+                    picker_init,
+                    cx,
+                )
+            });
+            crate::shared_preferences::skin_editor::theme_policy::observe(
+                settings::entity(cx),
+                window,
+                cx,
+            )
+            .detach();
+            let weak = entity.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |s, cx| s.request_window_close(window, cx))
+                    .unwrap_or(true)
+            });
+            entity.update(cx, |s, _| {
+                s.session_window = Some(window.window_handle());
+                if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                    if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
+                        s.native_handle = h.hwnd.get();
+                        let bridge = fm_platform_windows::accessibility::Bridge::workspace(h.hwnd.get());
+                        s.accessibility = Some(std::rc::Rc::new(std::cell::RefCell::new(bridge)));
+                    }
+                }
+            });
+            let hwnd = host_search::native_window_handle(window);
+            if let Some(h) = handoff {
+                fm_platform_windows::dialog_companion::center_topmost_over(
+                    hwnd,
+                    h.target_rect,
+                    picker_w,
+                    picker_h,
+                );
+                cx.defer(move |_| {
+                    fm_platform_windows::dialog_companion::center_topmost_over(
+                        hwnd,
+                        h.target_rect,
+                        picker_w,
+                        picker_h,
+                    );
+                });
+            } else {
+                fm_platform_windows::show_without_activation(hwnd);
+                window.activate_window();
+            }
+            entity
+        },
+    );
+    if let Err(e) = result {
+        eprintln!("open picker browser: {e}");
+        if let Some(mut init) = init_slot.borrow_mut().take() {
+            init.reply.cancel();
+        }
+    }
+}
 fn value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|s| s == flag)
@@ -7044,6 +7444,10 @@ fn main() {
     if std::env::args_os().any(|a| a == "--lock-owner-worker") {std::process::exit(host_lock_owners::worker_entry());}
     if std::env::args_os().any(|a| a == "--audio-waveform-worker") {
         std::process::exit(media_controls::waveform_worker());
+    }
+    #[cfg(windows)]
+    if let Some(code) = fm_platform_windows::elevation::run_helper_if_requested() {
+        std::process::exit(code);
     }
     if let Some(code) = fm_platform_windows::shell_commands::handoff::run_helper_if_requested() {
         std::process::exit(code);
@@ -7196,6 +7600,10 @@ fn main() {
     } else {
         open_path.map_or(LaunchTarget::Activate, LaunchTarget::Path)
     };
+    #[cfg(windows)]
+    if let Some(wait_pid) = value(&args, "--wait-pid").and_then(|s| s.parse::<u32>().ok()) {
+        fm_platform_windows::elevation::wait_for_pid_exit(wait_pid, 10_000);
+    }
     let instance = {
         let coordination = if compact_launch.is_some() {
             fm_settings::single_instance::coordinate(&profile, false)
@@ -7458,6 +7866,13 @@ fn main() {
                 cx,
             );
         }
+        cx.set_global(PickerAppServices {
+            root: root.clone(),
+            target: target.clone(),
+            theme: theme.clone(),
+            operations: ops.clone(),
+            display,
+        });
         open_browser(path, root, target, theme, ops, false, position, display, Some(initial_directories), cx);
         if first_use {
             if let Some(primary) = cx.try_global::<PrimaryWindow>().map(|p| p.0) {

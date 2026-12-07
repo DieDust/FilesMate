@@ -373,6 +373,7 @@ impl Browser {
             properties_focus_return: false,
             properties_requests: Default::default(),
             command_palette,
+            picker_session: None,
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),

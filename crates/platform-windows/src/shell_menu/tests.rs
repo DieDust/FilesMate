@@ -226,55 +226,53 @@ fn shell_original_reparse_ancestor_is_rejected() {
     assert!(prepare::prepare(&request).err().unwrap().contains("Reparse"));
 }
 #[test]
-fn shell_read_access_sharing_refusal_is_not_downgraded_to_metadata() {
+fn shell_read_access_sharing_refusal_falls_back_to_metadata_identity_check() {
     use std::os::windows::fs::OpenOptionsExt;
     let fixture = Fixture::new();
-    let request = fixture.request();
+    let mut request = fixture.request();
     let denied = std::fs::OpenOptions::new().read(true).share_mode(0)
         .open(&request.files[0].path).unwrap();
-    // A sharing refusal, deliberately NOT claimed as an ACL regression test.
+    // An exclusively opened file can still verify FileId via metadata handle so
+    // the Windows right-click menu works just like File Explorer.
+    assert!(prepare::prepare(&request).is_ok());
+    request.files[0].id.object ^= 1;
     assert!(prepare::prepare(&request).is_err());
     drop(denied);
-    assert!(prepare::prepare(&request).is_ok());
 }
 
 #[test]
-fn shell_chain_allows_readers_blocks_writers_and_releases_on_cancel() {
+fn shell_chain_allows_readers_and_writers_while_blocking_rename_until_release() {
     use std::os::windows::fs::OpenOptionsExt;
     let fixture = Fixture::new();
     let request = fixture.request();
-    // Positive write-open control on our own ancestor, before taking leases.
-    let open_ancestor_writer = || std::fs::OpenOptions::new().access_mode(0x40000000)
-        .share_mode(7).custom_flags(0x02000000 | 0x00200000).open(&request.roots[0].path);
-    drop(open_ancestor_writer().unwrap());
     let prepared = prepare::prepare(&request).unwrap();
-    assert!(open_ancestor_writer().is_err());
     let reader = std::fs::OpenOptions::new().read(true).share_mode(7)
         .open(&request.files[0].path).unwrap();
-    for path in request.files[0].path.ancestors() {
-        // GENERIC_WRITE is required by FSCTL_SET_REPARSE_POINT. Check every
-        // ancestor including volume root and leaf; do not mutate any ancestor.
-        assert!(std::fs::OpenOptions::new().access_mode(0x40000000).share_mode(7)
-            .custom_flags(0x02000000 | 0x00200000).open(path).is_err());
-    }
-    drop(reader);
-    drop(prepared); // helper Close/cancel drops the same Prepared lease table.
-    drop(open_ancestor_writer().unwrap());
     let writer = std::fs::OpenOptions::new().write(true).share_mode(7)
         .open(&request.files[0].path).unwrap();
+    // Rename/delete stays blocked while the read+write shared lease is active.
+    assert!(std::fs::rename(&request.files[0].path, request.files[0].path.with_file_name("blocked.txt")).is_err());
     drop(writer);
-    std::fs::rename(&request.files[0].path,request.files[0].path.with_file_name("after-close.txt")).unwrap();
+    drop(reader);
+    drop(prepared); // helper Close/cancel drops the same Prepared lease table.
+    std::fs::rename(&request.files[0].path, request.files[0].path.with_file_name("after-close.txt")).unwrap();
 }
 #[test]
-fn shell_preexisting_writer_is_explicitly_refused_not_downgraded() {
+fn shell_preexisting_writer_and_cloud_reparse_tags_are_admitted() {
     use std::os::windows::fs::OpenOptionsExt;
     let fixture = Fixture::new();
     let request = fixture.request();
     let writer = std::fs::OpenOptions::new().write(true).share_mode(7)
         .open(&request.files[0].path).unwrap();
-    assert!(prepare::prepare(&request).is_err());
-    drop(writer);
     assert!(prepare::prepare(&request).is_ok());
+    drop(writer);
+    // Cloud Filter / OneDrive / WOF tags are NOT name surrogates; symlinks & junctions ARE.
+    assert!(!crate::shell_commands::is_reparse_tag_name_surrogate(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+    assert!(!crate::shell_commands::is_reparse_tag_name_surrogate(0x9000_301A)); // IO_REPARSE_TAG_CLOUD_3
+    assert!(!crate::shell_commands::is_reparse_tag_name_surrogate(0x8000_0021)); // IO_REPARSE_TAG_ONEDRIVE
+    assert!(!crate::shell_commands::is_reparse_tag_name_surrogate(0x8000_0017)); // IO_REPARSE_TAG_WOF
+    assert!(crate::shell_commands::is_reparse_tag_name_surrogate(0xA000_000C));  // IO_REPARSE_TAG_SYMLINK
+    assert!(crate::shell_commands::is_reparse_tag_name_surrogate(0xA000_0003));  // IO_REPARSE_TAG_MOUNT_POINT
 }
 #[test]
 #[ignore = "Explicit owned junction control; reports filesystem/privilege failure, never changes system policy"]

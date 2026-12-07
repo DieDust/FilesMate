@@ -1175,8 +1175,29 @@ impl Browser {
                 }))
                 .when(expected.is_some() && !editing_name && crate::directory_marquee::feedback::drag_ready(self.directory_selection_is_fresh(index),self.directory_marquee.selection_pending()), |element| element
                     .on_drag(drag, move |d: &FileDrag, offset, w, cx| {
-                        if let Some(owner)=drag_owner.upgrade(){owner.read(cx).bind_native_drag_press(d,owner.entity_id().as_u64());}
-                        crate::drag_visuals::file_drag_view(d,offset,w,cx)
+                        let started_outside = !Bounds::new(point(px(0.), px(0.)), w.viewport_size()).contains(&w.mouse_position());
+                        if let Some(owner)=drag_owner.upgrade(){
+                            owner.read(cx).bind_native_drag_press(d,owner.entity_id().as_u64());
+                        }
+                        let ghost = crate::drag_visuals::file_drag_view(d,offset,w,cx);
+                        if started_outside {
+                            // A fast flick from an exposed/unfocused window can cross the
+                            // viewport on the exact move that exceeds DRAG_THRESHOLD (which
+                            // stops propagation before Capture-phase external_drag_move).
+                            // Trigger native OLE handoff immediately without waiting for
+                            // another WM_MOUSEMOVE.
+                            let drag_clone = d.clone();
+                            let handle = w.window_handle();
+                            let owner_weak = drag_owner.clone();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = owner_weak.update(cx, |host, cx| {
+                                        host.try_handoff_drag_outside(drag_clone, window, cx);
+                                    });
+                                });
+                            });
+                        }
+                        ghost
                     }))
                 .when(drop_directory, |element| {
                     let internal_directory = e.file.clone();
@@ -1286,12 +1307,61 @@ impl Browser {
             if let LoadState::Failed(reason) = &tab.session.state {
                 let theme = self.view_presentation_theme(cx);
                 let label = crate::directory_read_status::directory_label(reason);
-                let body = div().id("directory-read-error").size_full().min_w_0().min_h_0()
-                    .p(px(theme.gap * 2.)).flex().flex_col().gap(px(theme.gap))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr(label)));
+                let detail = crate::directory_read_status::directory_message(reason);
+                #[cfg(windows)]
+                let can_elevate = !fm_platform_windows::elevation::is_elevated()
+                    && (fm_platform_windows::elevation::is_access_denied_error(reason)
+                        || fm_platform_windows::elevation::is_access_denied_error(label)
+                        || fm_platform_windows::elevation::is_access_denied_error(&detail));
+                #[cfg(not(windows))]
+                let can_elevate = false;
+                let body = div()
+                    .id("directory-read-error")
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(theme.gap * 2.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme.gap))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::tr(label)))
+                    .when(!detail.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(theme.details_font_size))
+                                .text_color(rgb(theme.muted))
+                                .child(detail.clone()),
+                        )
+                    })
+                    .when(can_elevate, |d| {
+                        d.child(
+                            div()
+                                .mt(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("directory-error-elevate-btn")
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme.accent))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.92))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.relaunch_as_administrator(cx);
+                                        }))
+                                        .child("以管理员身份重启并打开此文件夹"),
+                                ),
+                        )
+                    });
                 return semantic::element(body, 69614, 1, fm_platform_windows::accessibility::Role::Group,
                     fm_settings::localization::tr(label), None, None, frame)
-                    .description(Some(crate::directory_read_status::directory_message(reason))).into_any_element();
+                    .description(Some(detail)).into_any_element();
             }
         }
         let g = self.tabs[self.active].geometry;

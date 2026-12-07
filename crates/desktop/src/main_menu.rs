@@ -769,6 +769,25 @@ impl Browser {
         rows.push(b.item(68656,fm_settings::localization::tr("磁盘谁在占用"),Glyph::Info.into(),owner_root.is_some(),None,move|s,cx|{
             if let Some(root)=&owner_root{s.open_drive_lock_owners(root.clone(),cx);}
         }));
+        #[cfg(windows)]
+        {
+            if fm_platform_windows::elevation::is_elevated() {
+                rows.push(
+                    Item::command(68670, "当前已以管理员身份运行")
+                        .enabled(false),
+                );
+                b.icons.insert(68670, Glyph::Info.into());
+            } else {
+                rows.push(b.item(
+                    68670,
+                    "以管理员身份重启",
+                    Glyph::Info.into(),
+                    true,
+                    None,
+                    |s, cx| s.relaunch_as_administrator(cx),
+                ));
+            }
+        }
         let plan=self.functionality.toolbar.borrow().clone();
         let keys=&plan.overflow;
         let has_toolbar_command=|key:&str|plan.primary.iter().chain(&plan.overflow).any(|item|item==key);

@@ -23,9 +23,13 @@ const REQUEST_LIMIT: usize = 256 * 1024;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const SOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 const FRAME_LIMIT: u64 = 32 * 1024 * 1024;
+const HIRES_SOURCE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const HIRES_FRAME_LIMIT: u64 = 1024 * 1024 * 1024;
 const BINS: usize = 256;
 const WALL_LIMIT: Duration = Duration::from_secs(3);
 const CPU_LIMIT_MS: u64 = 1000;
+const HIRES_WALL_LIMIT: Duration = Duration::from_secs(12);
+const HIRES_CPU_LIMIT_MS: u64 = 8000;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -184,14 +188,25 @@ fn analyze_inner(file: &LocatedFile, cancel: &Cancel, observed: &mut Option<Metr
     cancelled(cancel)?;
     // Keep both the global decoder permit and read interlock until the owned
     // sidecar has exited. Source open/metadata stay inside its hard deadline.
-    if !file.path.extension().and_then(|ext|ext.to_str()).is_some_and(|ext|ext.eq_ignore_ascii_case("wav")) {
-        let (waveform,source)=super::waveform_mf::analyze_versioned(file,cancel)?;
-        return Ok(VerifiedWaveform {waveform,source});
+    let is_wav = file
+        .path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
+    let req_type = if is_wav { "hires_request" } else { "mf_request" };
+    match exchange(file, cancel, req_type, observed)
+        .and_then(|(bytes, nonce)| parse_hires_versioned_response(&bytes, nonce, file.id))
+    {
+        Ok(result) => {
+            cancelled(cancel)?;
+            Ok(result)
+        }
+        Err(err) if !is_wav && err.starts_with("[unsupported]") => {
+            let (waveform, source) = super::waveform_mf::analyze_versioned(file, cancel)?;
+            Ok(VerifiedWaveform { waveform, source })
+        }
+        Err(err) => Err(err),
     }
-    let bytes=exchange(file,cancel,"request",observed)?;
-    let result=parse_versioned_response(&bytes.0,bytes.1,file.id)?;
-    cancelled(cancel)?;
-    Ok(result)
 }
 /// Background-only metadata RPC. No host source open, seek or metadata call.
 /// Shares the existing single-child permit and keeps ReadGuard until child exit.
@@ -219,13 +234,17 @@ fn exchange(file:&LocatedFile,cancel:&Cancel,request_type:&str,observed:&mut Opt
     let mut command = Command::new(std::env::current_exe().map_err(read_error)?);
     command.arg("--audio-waveform-worker").stdin(Stdio::piped()).stdout(Stdio::piped())
         .stderr(Stdio::null()).creation_flags(0x08000000);
+    let is_hires = matches!(request_type, "hires_request" | "mf_request");
+    let wall_limit = if is_hires { HIRES_WALL_LIMIT } else { WALL_LIMIT };
+    let cpu_limit_ms = if is_hires { HIRES_CPU_LIMIT_MS } else { CPU_LIMIT_MS };
+    let read_limit = if is_hires { HIRES_SOURCE_LIMIT } else { SOURCE_LIMIT };
     let started = Instant::now();
     let mut child = OwnedChild(command.spawn().map_err(read_error)?);
     *observed = Some(Metrics { pid:child.0.id(), ..Metrics::default() });
     let metrics = observed.as_mut().unwrap();
     crate::record(json!({"event":"audio_waveform_start","request_type":request_type,"file_id":file.id,"pid":metrics.pid,
-        "wall_limit_ms":3000,"cpu_limit_ms":CPU_LIMIT_MS,
-        "read_limit_bytes":SOURCE_LIMIT,"single_verified_child_lease":true}));
+        "wall_limit_ms":wall_limit.as_millis() as u64,"cpu_limit_ms":cpu_limit_ms,
+        "read_limit_bytes":read_limit,"single_verified_child_lease":true}));
     let handle = fm_platform_windows::pdf_preview::process_handle(child.0.as_raw_handle());
     let job = fm_platform_windows::pdf_preview::DecoderJob::limit(handle).map_err(read_error);
     let result = (|| {
@@ -256,11 +275,11 @@ fn exchange(file:&LocatedFile,cancel:&Cancel,request_type:&str,observed:&mut Opt
                     metrics.cancelled = true; stop(&mut child.0,metrics);
                     break Err(failure("cancelled","waveform analysis cancelled"));
                 }
-                if started.elapsed() >= WALL_LIMIT || metrics.cpu_ms > CPU_LIMIT_MS {
-                    metrics.timed_out = started.elapsed() >= WALL_LIMIT;
-                    metrics.cpu_budget_exceeded = metrics.cpu_ms > CPU_LIMIT_MS;
+                if started.elapsed() >= wall_limit || metrics.cpu_ms > cpu_limit_ms {
+                    metrics.timed_out = started.elapsed() >= wall_limit;
+                    metrics.cpu_budget_exceeded = metrics.cpu_ms > cpu_limit_ms;
                     stop(&mut child.0,metrics);
-                    break Err(failure("budget",if metrics.cpu_budget_exceeded {"CPU limit (1000ms)"} else {"process deadline (3000ms)"}));
+                    break Err(failure("budget",if metrics.cpu_budget_exceeded { format!("CPU limit ({cpu_limit_ms}ms)") } else { format!("process deadline ({}ms)", wall_limit.as_millis()) }));
                 }
                 match child.0.try_wait() {
                     Ok(Some(status)) => { metrics.exit_code = status.code(); break Ok(status); }
@@ -289,9 +308,9 @@ fn exchange(file:&LocatedFile,cancel:&Cancel,request_type:&str,observed:&mut Opt
         metrics.cancelled = true;
         return Err(failure("cancelled","waveform analysis cancelled before result commit"));
     }
-    if metrics.cpu_ms > CPU_LIMIT_MS {
+    if metrics.cpu_ms > cpu_limit_ms {
         metrics.cpu_budget_exceeded = true;
-        return Err(failure("budget","CPU limit (1000ms)"));
+        return Err(failure("budget", format!("CPU limit ({cpu_limit_ms}ms)")));
     }
     result
 }
@@ -325,7 +344,69 @@ fn waveform_json(wave: &pcm::Waveform) -> Value {
     json!({"metadata":{"sample_rate":wave.metadata.sample_rate,"channels":wave.metadata.channels,
         "bits_per_sample":wave.metadata.bits_per_sample,"frame_count":wave.metadata.frame_count},
         "bins":wave.bins.iter().map(|b|json!({"minimum":b.minimum,"maximum":b.maximum,"frames":b.frames})).collect::<Vec<_>>(),
-        "bytes_read":wave.bytes_read,"complete":wave.complete})
+        "bytes_read":wave.bytes_read,"complete":wave.complete,
+        "presentation":wave.presentation.map(|p|json!({"first_timestamp_100ns":p.first_timestamp_100ns,"span_100ns":p.span_100ns}))})
+}
+fn parse_hires_versioned_response(bytes:&[u8],nonce:u64,id:fm_contracts::FileId)->Result<VerifiedWaveform,String> {
+    let value = unframe(bytes,RESPONSE_LIMIT)?;
+    if number(&value,"schema")? != SCHEMA || number(&value,"nonce")? != nonce || value["type"] != "result" {
+        return Err(failure("protocol","response provenance mismatch"));
+    }
+    if number(&value["file_id"],"volume")? != id.volume || number(&value["file_id"],"object")? != id.object {
+        return Err(failure("changed","worker source identity mismatch"));
+    }
+    let kind = value["kind"].as_str().ok_or_else(||failure("protocol","missing result kind"))?;
+    if kind != "ok" {
+        if !matches!(kind,"unsupported"|"budget"|"changed"|"read"|"protocol") {
+            return Err(failure("protocol","unknown worker result kind"));
+        }
+        return Err(failure(kind,value["detail"].as_str().unwrap_or("analysis did not complete")));
+    }
+    let version = Version::parse(&value["source"])?;
+    if version.volume != id.volume || version.object != id.object {
+        return Err(failure("changed","analyzed lease identity mismatch"));
+    }
+    let wave = &value["waveform"];
+    if wave["complete"].as_bool() != Some(true) { return Err(failure("protocol","partial waveform is not a complete result")); }
+    let meta = &wave["metadata"];
+    let rate = number(meta,"sample_rate")?;
+    let channels = number(meta,"channels")?;
+    let bits = number(meta,"bits_per_sample")?;
+    let frames = number(meta,"frame_count")?;
+    let bytes_read = number(wave,"bytes_read")?;
+    if rate == 0 || rate > u32::MAX as u64 || !(1..=32).contains(&channels) || !matches!(bits, 8 | 16 | 24 | 32)
+        || frames == 0 || frames > HIRES_FRAME_LIMIT || bytes_read > HIRES_SOURCE_LIMIT {
+        return Err(failure("protocol","invalid hires waveform metadata"));
+    }
+    let input = wave["bins"].as_array().filter(|b| !b.is_empty() && b.len() <= pcm::MAX_BINS)
+        .ok_or_else(||failure("protocol","invalid hires waveform bin count"))?;
+    let mut bins = Vec::with_capacity(input.len());
+    for value in input {
+        let minimum = value["minimum"].as_i64().filter(|n| (i16::MIN as i64..=i16::MAX as i64).contains(n))
+            .ok_or_else(|| failure("protocol","invalid PCM minimum"))? as i16;
+        let maximum = value["maximum"].as_i64().filter(|n| (i16::MIN as i64..=i16::MAX as i64).contains(n))
+            .ok_or_else(|| failure("protocol","invalid PCM maximum"))? as i16;
+        let count = number(value,"frames")?;
+        if minimum > maximum || (count == 0 && (minimum != 0 || maximum != 0)) {
+            return Err(failure("protocol","invalid hires bin peak bounds"));
+        }
+        bins.push(pcm::PeakBin { minimum, maximum, frames: count });
+    }
+    let presentation = wave.get("presentation").filter(|v| !v.is_null()).and_then(|p| {
+        let first = p["first_timestamp_100ns"].as_i64()?;
+        let span = p["span_100ns"].as_u64().filter(|&s| s > 0)?;
+        Some(pcm::Presentation { first_timestamp_100ns: first, span_100ns: span })
+    });
+    Ok(VerifiedWaveform {
+        waveform: pcm::Waveform {
+            metadata: pcm::Metadata { sample_rate: rate as u32, channels: channels as u16, bits_per_sample: bits as u16, frame_count: frames },
+            bins,
+            bytes_read,
+            complete: true,
+            presentation,
+        },
+        source: version.stamp(),
+    })
 }
 fn parse_versioned_response(bytes:&[u8],nonce:u64,id:fm_contracts::FileId)->Result<VerifiedWaveform,String> {
     let waveform=parse_response(bytes,nonce,id)?;
@@ -385,15 +466,35 @@ fn parse_response(bytes: &[u8], nonce: u64, id: fm_contracts::FileId) -> Result<
         bits_per_sample:16,frame_count:frames },bins,bytes_read,complete:true,presentation:None })
 }
 
-fn worker_request(bytes: &[u8]) -> Result<(u64,LocatedFile,bool), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerMode {
+    LegacyWav,
+    HiresWav,
+    MediaFoundation,
+    MetadataOnly,
+}
+
+fn worker_request_mode(bytes: &[u8]) -> Result<(u64, LocatedFile, WorkerMode), String> {
     let value = unframe(bytes,REQUEST_LIMIT)?;
-    if number(&value,"schema")? != SCHEMA || number(&value,"nonce")? == 0
-        || !matches!(value["type"].as_str(),Some("request"|"metadata")) {
+    let mode = match value["type"].as_str() {
+        Some("request") => WorkerMode::LegacyWav,
+        Some("hires_request") => WorkerMode::HiresWav,
+        Some("mf_request") => WorkerMode::MediaFoundation,
+        Some("metadata") => WorkerMode::MetadataOnly,
+        _ => return Err(failure("protocol","invalid request provenance")),
+    };
+    if number(&value,"schema")? != SCHEMA || number(&value,"nonce")? == 0 {
         return Err(failure("protocol","invalid request provenance"));
     }
     let file: LocatedFile = serde_json::from_value(value["file"].clone()).map_err(|e|failure("protocol",e))?;
     if !file.path.is_absolute() { return Err(failure("protocol","source path must be absolute")); }
-    Ok((number(&value,"nonce")?,file,value["type"]=="metadata"))
+    Ok((number(&value,"nonce")?, file, mode))
+}
+
+#[cfg(test)]
+fn worker_request(bytes: &[u8]) -> Result<(u64,LocatedFile,bool), String> {
+    let (nonce, file, mode) = worker_request_mode(bytes)?;
+    Ok((nonce, file, mode == WorkerMode::MetadataOnly))
 }
 /// Dispatch before GPUI/runtime initialization when --audio-waveform-worker is
 /// present. Only private stdin/stdout protocol and one verified read lease are
@@ -406,7 +507,8 @@ pub fn worker() -> i32 {
 pub(crate) fn worker_io(input: impl Read, mut output: impl Write) -> i32 {
     let mut bytes = Vec::new();
     if input.take((REQUEST_LIMIT+13) as u64).read_to_end(&mut bytes).is_err() { return 2; }
-    let (nonce,file,metadata_only) = match worker_request(&bytes) { Ok(value)=>value, Err(_)=>return 2 };
+    let (nonce, file, mode) = match worker_request_mode(&bytes) { Ok(value)=>value, Err(_)=>return 2 };
+    let metadata_only = mode == WorkerMode::MetadataOnly;
     let started = Instant::now();
     let mut source_version = None;
     let result = (|| {
@@ -421,15 +523,39 @@ pub(crate) fn worker_io(input: impl Read, mut output: impl Write) -> i32 {
             if Version::read(&source)?!=version {return Err(failure("changed","source version changed during metadata probe"));}
             return Ok(None);
         }
-        let wave = pcm::analyze(&mut source, pcm::Limits { max_read_bytes:SOURCE_LIMIT,max_frames:FRAME_LIMIT,bins:BINS }, || {
-            if started.elapsed() >= WALL_LIMIT { Err(io::Error::new(io::ErrorKind::TimedOut,"waveform analysis deadline")) } else { Ok(()) }
-        }).map_err(|error| match error {
-            pcm::Error::Unsupported(detail) => failure("unsupported",detail),
-            pcm::Error::Budget(detail) => failure("budget",detail),
-            pcm::Error::Aborted(error) => failure("budget",error),
-            pcm::Error::Invalid(detail) => failure("read",format!("invalid WAV: {detail}")),
-            pcm::Error::Io(error) => read_error(error),
-        })?;
+        let wave = match mode {
+            WorkerMode::LegacyWav => {
+                pcm::analyze(&mut source, pcm::Limits { max_read_bytes:SOURCE_LIMIT,max_frames:FRAME_LIMIT,bins:BINS }, || {
+                    if started.elapsed() >= WALL_LIMIT { Err(io::Error::new(io::ErrorKind::TimedOut,"waveform analysis deadline")) } else { Ok(()) }
+                }).map_err(|error| match error {
+                    pcm::Error::Unsupported(detail) => failure("unsupported",detail),
+                    pcm::Error::Budget(detail) => failure("budget",detail),
+                    pcm::Error::Aborted(error) => failure("budget",error),
+                    pcm::Error::Invalid(detail) => failure("read",format!("invalid WAV: {detail}")),
+                    pcm::Error::Io(error) => read_error(error),
+                })?
+            }
+            WorkerMode::HiresWav => {
+                let hires = pcm::analyze_hires(&mut source, pcm::Limits { max_read_bytes:HIRES_SOURCE_LIMIT,max_frames:HIRES_FRAME_LIMIT,bins:BINS }, || {
+                    if started.elapsed() >= HIRES_WALL_LIMIT { Err(io::Error::new(io::ErrorKind::TimedOut,"waveform analysis deadline")) } else { Ok(()) }
+                });
+                match hires {
+                    Ok(wave) => wave,
+                    Err(pcm::Error::Unsupported(_)) => {
+                        // Compressed WAV (e.g. ADPCM / RF64): let Media Foundation decode it cleanly.
+                        super::waveform_mf_stream::analyze_path(&file.path, version.length, BINS, started + HIRES_WALL_LIMIT)?
+                    }
+                    Err(pcm::Error::Budget(detail)) => return Err(failure("budget",detail)),
+                    Err(pcm::Error::Aborted(error)) => return Err(failure("budget",error)),
+                    Err(pcm::Error::Invalid(detail)) => return Err(failure("read",format!("invalid WAV: {detail}"))),
+                    Err(pcm::Error::Io(error)) => return Err(read_error(error)),
+                }
+            }
+            WorkerMode::MediaFoundation => {
+                super::waveform_mf_stream::analyze_path(&file.path, version.length, BINS, started + HIRES_WALL_LIMIT)?
+            }
+            WorkerMode::MetadataOnly => unreachable!(),
+        };
         if Version::read(&source)? != version { return Err(failure("changed","source version changed before result commit")); }
         Ok(Some(wave))
     })();

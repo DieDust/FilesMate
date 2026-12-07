@@ -24,6 +24,7 @@ impl OperationHub {
         content: Option<Vec<u8>>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let fallback_request = request.clone();
         let result = (|| {
             if self.busy || self.system_pending > 0 || self.operation_ids_exhausted {
                 return Err("Shared operation center is busy or unavailable".to_owned());
@@ -37,13 +38,28 @@ impl OperationHub {
                 }
             }
         })();
-        let accepted = result.unwrap_or_else(|error| { self.message = error; false });
+        let accepted = result.unwrap_or_else(|error| {
+            #[cfg(windows)]
+            if !fm_platform_windows::elevation::is_elevated()
+                && fm_platform_windows::elevation::is_access_denied_error(&error)
+                && let Some(op) = elevated_op_from_request(&fallback_request, None)
+            {
+                self.pending_elevation = Some(PendingElevation {
+                    id: fallback_request.captured.id,
+                    op,
+                    reason: error.clone(),
+                });
+            }
+            self.message = error;
+            false
+        });
         self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
         cx.notify();
         accepted
     }
     fn start_preference_request(&mut self, admitted: Admitted, content: Option<Vec<u8>>) -> Result<(), String> {
         let recycle = matches!(admitted.request.command, FileCommand::Recycle);
+        let submitted_copy = admitted.request.clone();
         let tracked=recycle.then(||admitted.request.clone());
         self.runtime.operate_request_with_content(
             admitted.request,
@@ -52,6 +68,8 @@ impl OperationHub {
             admitted.approval,
             content,
         )?;
+        self.active_file_request = Some(submitted_copy);
+        self.pending_elevation = None;
         if let Some(request)=tracked {self.delete_feedback.started(request);}
         self.busy = true;
         self.progress = None;

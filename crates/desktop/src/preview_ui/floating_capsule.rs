@@ -206,8 +206,12 @@ impl DragData {
     }
 
     fn default_origin(&self) -> (f32, f32) {
-        let x = (self.viewport.width - self.capsule.width - RIGHT_DOCK_MARGIN).max(EDGE_MARGIN);
-        let y = ((self.viewport.height - self.capsule.height) * 0.5).max(EDGE_MARGIN);
+        let x = (self.viewport.width - self.capsule.width - RIGHT_DOCK_MARGIN)
+            .max(EDGE_MARGIN)
+            .round();
+        let y = ((self.viewport.height - self.capsule.height) * 0.5)
+            .max(EDGE_MARGIN)
+            .round();
         (x, y)
     }
 
@@ -216,8 +220,8 @@ impl DragData {
         let max_x = (self.viewport.width - self.capsule.width - EDGE_MARGIN).max(EDGE_MARGIN);
         let max_y = (self.viewport.height - self.capsule.height - EDGE_MARGIN).max(EDGE_MARGIN);
         (
-            (dx + self.offset_x).clamp(EDGE_MARGIN, max_x),
-            (dy + self.offset_y).clamp(EDGE_MARGIN, max_y),
+            (dx + self.offset_x).clamp(EDGE_MARGIN, max_x).round(),
+            (dy + self.offset_y).clamp(EDGE_MARGIN, max_y).round(),
         )
     }
 
@@ -427,7 +431,7 @@ pub(crate) fn vertical_divider(theme: &ThemeSnapshot) -> Div {
     div()
         .w(px(16.))
         .h(px(1.))
-        .my(px(1.5))
+        .my(px(2.))
         .flex_none()
         .bg(if dark {
             rgba((0xffffff << 8) | 0x18)
@@ -639,7 +643,7 @@ pub(crate) fn vertical_counter_readout(
         .child(
             div()
                 .w(px(18.))
-                .h(px(2.5))
+                .h(px(3.))
                 .mt(px(2.))
                 .rounded_full()
                 .overflow_hidden()
@@ -673,7 +677,7 @@ pub(crate) fn vertical_scrubber_items(
     on_scrub: Rc<dyn Fn(f32, &mut Window, &mut App)>,
 ) -> Vec<AnyElement> {
     let clamped = ratio.clamp(0., 1.);
-    let active = state.is_active();
+    let dragging_thumb = state.0.borrow().dragging;
     let dark = colors::dark_surface(theme.canvas);
 
     let up_step = on_step.clone();
@@ -806,7 +810,7 @@ pub(crate) fn vertical_scrubber_items(
                     let usable = (h - pad * 2.).max(1.);
                     let cx_pos = f32::from(bounds.left()) + w * 0.5;
                     let top_y = f32::from(bounds.top()) + pad;
-                    let bar_w = if active { 5. } else { 3.5 };
+                    let bar_w = if dragging_thumb { 4.5 } else { 4.0 };
 
                     // Track groove
                     window.paint_quad(
@@ -833,7 +837,7 @@ pub(crate) fn vertical_scrubber_items(
                             )
                             .corner_radii(px(bar_w * 0.5)),
                         );
-                        let thumb_d = if active { 10.5 } else { 8.5 };
+                        let thumb_d = if dragging_thumb { 10. } else { 9. };
                         let thumb_y = top_y + usable * clamped - thumb_d * 0.5;
                         let thumb_bounds = Bounds::new(
                             point(px(cx_pos - thumb_d * 0.5), px(thumb_y)),
@@ -1282,7 +1286,7 @@ pub(crate) fn vertical_overlay_with_flyout(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(2.5))
+        .gap(px(2.))
         .rounded_full()
         .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
         .hover(move |s| s.bg(grip_hover_bg))
@@ -1323,7 +1327,7 @@ pub(crate) fn vertical_overlay_with_flyout(
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(2.5))
+        .gap(px(2.))
         .rounded(px(VERTICAL_WIDTH * 0.5))
         .border_1()
         .border_color(pill_border(theme, dragging))
@@ -1351,10 +1355,13 @@ pub(crate) fn vertical_overlay_with_flyout(
             canvas(
                 move |bounds, window, _| {
                     let mut data = measure_capsule.borrow_mut();
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    let changed = (data.capsule.width - w).abs() > 0.5
-                        || (data.capsule.height - h).abs() > 0.5;
+                    let w = f32::from(bounds.size.width).round();
+                    let h = f32::from(bounds.size.height).round();
+                    // Ignore ±1px sub-pixel DPI rounding jitter; only re-layout on genuine size changes.
+                    let changed = data.capsule.width <= 0.
+                        || data.capsule.height <= 0.
+                        || (data.capsule.width - w).abs() > 1.5
+                        || (data.capsule.height - h).abs() > 1.5;
                     if changed && w > 0. && h > 0. {
                         data.capsule = Size { width: w, height: h };
                         window.request_animation_frame();
@@ -1413,10 +1420,12 @@ pub(crate) fn vertical_overlay_with_flyout(
     let observer = canvas(
         move |bounds, window, _| {
             let mut data = measure_viewport.borrow_mut();
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            let changed = (data.viewport.width - w).abs() > 0.5
-                || (data.viewport.height - h).abs() > 0.5;
+            let w = f32::from(bounds.size.width).round();
+            let h = f32::from(bounds.size.height).round();
+            let changed = data.viewport.width <= 0.
+                || data.viewport.height <= 0.
+                || (data.viewport.width - w).abs() > 1.5
+                || (data.viewport.height - h).abs() > 1.5;
             if changed && w > 0. && h > 0. {
                 data.viewport = Size { width: w, height: h };
                 data.clamp_offset_in_place();

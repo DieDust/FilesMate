@@ -105,15 +105,26 @@ fn hold(prepared: &mut Prepared, path: &std::path::Path) -> Result<(), String> {
     }
     Ok(())
 }
-// A visible menu temporarily prevents writes and rename on the selected chain.
-// Merely denying delete does NOT block in-place reparse edits requiring write.
-// No permission fallback: an existing writer makes capture fail explicitly.
+// Retain an identity-checked lease on the selected chain without breaking normal
+// desktop files that are open for writing by another application (such as active
+// config JSONs, logs, or open documents). Try read + share RW first (still blocks
+// rename/delete while the menu is visible); if an ancestor or locked file refuses
+// read sharing, fall back to a zero-access metadata handle so identity is still
+// verified both before construction and right before InvokeCommand.
 fn lease(path: &std::path::Path) -> Result<File, String> {
+    let flags = 0x02000000 | 0x00200000; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(1)
-        .custom_flags(0x02000000 | 0x00200000)
+        .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .custom_flags(flags)
         .open(path)
+        .or_else(|_| {
+            OpenOptions::new()
+                .access_mode(0)
+                .share_mode(7) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+                .custom_flags(flags)
+                .open(path)
+        })
         .map_err(|e| e.to_string())?;
     if file
         .metadata()
@@ -121,6 +132,7 @@ fn lease(path: &std::path::Path) -> Result<File, String> {
         .file_attributes()
         & 0x400
         != 0
+        && crate::shell_commands::is_name_surrogate_reparse_point(path)
     {
         return Err("Reparse targets are not admitted to Shell menus".into());
     }

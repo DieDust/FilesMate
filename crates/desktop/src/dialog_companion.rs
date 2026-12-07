@@ -1,9 +1,10 @@
 //! Floating, zero-focus-stealing FilesMate Companion Dock & Auto-Handoff for third-party Windows Open/Save/Folder dialogs.
-//! Supports two modes:
-//! 1. Auto-Handoff (default): automatically pops up FilesMate's unified file dialog centered topmost
-//!    over Chrome/Edge/third-party Windows dialogs, pre-filling the target directory and filename,
-//!    and hands the chosen path(s) right back (with a 1-click "切回系统框" fallback).
-//! 2. Companion Dock Bar: docks a sleek FilesMate quick-jump bar cleanly to the native dialog edge.
+//! Supports two seamless modes:
+//! 1. Auto-Handoff (default): visually cloaks the native Windows `#32770` dialog (`WS_EX_LAYERED` alpha=0)
+//!    and opens FilesMate's full native Browser-powered file picker (complete with sidebar, marquee box-selection,
+//!    Details/Icons/Tiles/List view switcher, live search, and Space Quick Preview), with a 1-click "切回系统框" fallback.
+//! 2. System Dialog + Companion Dock Bar: restores the native dialog cleanly (zero bounce-back!) and docks
+//!    a clearly labeled quick-jump bar showing open FilesMate tabs and ALL user pinned bookmarks.
 use crate::{
     file_dialog::{self, ExternalHandoff, HandoffOutcome},
     host_search,
@@ -26,15 +27,15 @@ pub(crate) const SETTING_ID: &str = "settings-dialog-companion";
 pub(crate) const SETTING_CONTROL: u64 = 53531;
 pub(crate) const SETTING_LABEL: &str = "系统文件对话框助手";
 pub(crate) const SETTING_DETAIL: &str =
-    "在其他软件（如浏览器、办公软件）打开或保存文件时联动 FilesMate，一键跳转标签页或使用 FilesMate 统一文件选择器。";
+    "在其他软件（如浏览器、办公软件）打开或保存文件时联动 FilesMate，使用完整的文件浏览器视图或快捷跳转辅助栏。";
 
 pub(crate) const AUTO_HANDOFF_SETTING_ID: &str = "settings-dialog-companion-auto";
 pub(crate) const AUTO_HANDOFF_SETTING_CONTROL: u64 = 53532;
 pub(crate) const AUTO_HANDOFF_LABEL: &str = "自动切换 FilesMate 文件选择器";
 pub(crate) const AUTO_HANDOFF_DETAIL: &str =
-    "开启后，第三方软件弹出系统打开/保存框时自动弹出 FilesMate 统一对话框（右上角可随时切回系统框）；关闭后仅在系统对话框边缘停靠快捷跳转栏。";
+    "开启后，第三方软件弹出系统打开/保存框时自动切换为 FilesMate 文件选择器（右上角可随时切回系统框）；关闭后仅在系统对话框边缘停靠快捷跳转栏。";
 
-const BAR_HEIGHT: f32 = 44.0;
+const BAR_HEIGHT: f32 = 48.0;
 
 struct CompanionRuntime {
     enabled: bool,
@@ -42,9 +43,12 @@ struct CompanionRuntime {
     watcher: Option<Watcher>,
     rx: Option<Receiver<CompanionEvent>>,
     popup: Option<WindowHandle<CompanionBarView>>,
-    dismissed_hwnd: isize,
-    handoff_handled_hwnd: isize,
-    handoff_active_hwnd: isize,
+    /// Per-HWND sets — ONLY pruned when `!win_companion::is_dialog_alive(h)` so transient focus
+    /// transitions can NEVER spawn duplicate pickers or bounce back out of "切回系统框"!
+    dismissed_hwnds: HashSet<isize>,
+    handled_hwnds: HashSet<isize>,
+    system_mode_hwnds: HashSet<isize>,
+    active_handoff_hwnd: isize,
     poll_running: bool,
 }
 
@@ -56,15 +60,27 @@ impl Default for CompanionRuntime {
             watcher: None,
             rx: None,
             popup: None,
-            dismissed_hwnd: 0,
-            handoff_handled_hwnd: 0,
-            handoff_active_hwnd: 0,
+            dismissed_hwnds: HashSet::new(),
+            handled_hwnds: HashSet::new(),
+            system_mode_hwnds: HashSet::new(),
+            active_handoff_hwnd: 0,
             poll_running: false,
         }
     }
 }
 
 impl Global for CompanionRuntime {}
+
+impl CompanionRuntime {
+    fn prune_dead(&mut self) {
+        self.dismissed_hwnds.retain(|&h| win_companion::is_dialog_alive(h));
+        self.handled_hwnds.retain(|&h| win_companion::is_dialog_alive(h));
+        self.system_mode_hwnds.retain(|&h| win_companion::is_dialog_alive(h));
+        if self.active_handoff_hwnd != 0 && !win_companion::is_dialog_alive(self.active_handoff_hwnd) {
+            self.active_handoff_hwnd = 0;
+        }
+    }
+}
 
 /// Enable/disable the third-party System Dialog Companion and update Auto-Handoff mode dynamically.
 pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
@@ -83,9 +99,10 @@ pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
                 rt.enabled = true;
                 rt.watcher = Some(watcher);
                 rt.rx = Some(rx);
-                rt.dismissed_hwnd = 0;
-                rt.handoff_handled_hwnd = 0;
-                rt.handoff_active_hwnd = 0;
+                rt.dismissed_hwnds.clear();
+                rt.handled_hwnds.clear();
+                rt.system_mode_hwnds.clear();
+                rt.active_handoff_hwnd = 0;
                 if !rt.poll_running {
                     rt.poll_running = true;
                     start_poll_loop(cx);
@@ -100,8 +117,9 @@ pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
     }
 }
 
-/// Stop the WinEvent hook thread and close any floating companion bar cleanly on app exit or disable.
+/// Stop the WinEvent hook thread, uncloak any hidden native dialogs, and close any floating companion bar cleanly.
 pub(crate) fn shutdown(cx: &mut App) {
+    win_companion::uncloak_all();
     if !cx.has_global::<CompanionRuntime>() {
         return;
     }
@@ -109,9 +127,10 @@ pub(crate) fn shutdown(cx: &mut App) {
         let rt = cx.global_mut::<CompanionRuntime>();
         rt.enabled = false;
         rt.rx = None;
-        rt.dismissed_hwnd = 0;
-        rt.handoff_handled_hwnd = 0;
-        rt.handoff_active_hwnd = 0;
+        rt.dismissed_hwnds.clear();
+        rt.handled_hwnds.clear();
+        rt.system_mode_hwnds.clear();
+        rt.active_handoff_hwnd = 0;
         (rt.watcher.take(), rt.popup.take())
     };
     win_companion::set_own_companion_hwnd(0);
@@ -185,43 +204,59 @@ fn close_companion_bar(cx: &mut App) {
 fn handle_event(event: CompanionEvent, cx: &mut App) {
     match event {
         CompanionEvent::Attached(dialog) => {
-            let (dismissed, auto_handoff, already_handled) = {
-                let rt = cx.global::<CompanionRuntime>();
+            let (dismissed, auto_handoff, already_handled, in_system_mode, busy_handoff) = {
+                let rt = cx.global_mut::<CompanionRuntime>();
+                rt.prune_dead();
                 (
-                    rt.dismissed_hwnd == dialog.hwnd,
+                    rt.dismissed_hwnds.contains(&dialog.hwnd),
                     rt.auto_handoff,
-                    rt.handoff_handled_hwnd == dialog.hwnd || rt.handoff_active_hwnd == dialog.hwnd,
+                    rt.handled_hwnds.contains(&dialog.hwnd),
+                    rt.system_mode_hwnds.contains(&dialog.hwnd),
+                    rt.active_handoff_hwnd != 0,
                 )
             };
             if dismissed {
                 return;
             }
-            if auto_handoff && !already_handled {
+            // Strict single-instance guard: never launch a second picker while one is active.
+            if busy_handoff {
+                return;
+            }
+            if auto_handoff && !already_handled && !in_system_mode {
                 launch_filesmate_handoff(dialog, true, cx);
             } else {
+                win_companion::uncloak_dialog(dialog.hwnd);
                 show_or_update_bar(dialog, cx);
             }
         }
         CompanionEvent::Updated(dialog) => {
-            let rt = cx.global::<CompanionRuntime>();
-            if rt.dismissed_hwnd == dialog.hwnd || rt.handoff_active_hwnd == dialog.hwnd {
+            let (dismissed, active_handoff) = {
+                let rt = cx.global::<CompanionRuntime>();
+                (
+                    rt.dismissed_hwnds.contains(&dialog.hwnd),
+                    rt.active_handoff_hwnd != 0,
+                )
+            };
+            if dismissed || active_handoff {
                 return;
             }
             show_or_update_bar(dialog, cx);
         }
         CompanionEvent::Detached(hwnd) => {
-            {
+            // Only clean up per-HWND memory if the native dialog was ACTUALLY closed/destroyed!
+            // Never wipe `handled_hwnds` or `system_mode_hwnds` on transient focus shifts.
+            let alive = win_companion::is_dialog_alive(hwnd);
+            if !alive {
                 let rt = cx.global_mut::<CompanionRuntime>();
-                if rt.dismissed_hwnd == hwnd {
-                    rt.dismissed_hwnd = 0;
+                rt.dismissed_hwnds.remove(&hwnd);
+                rt.handled_hwnds.remove(&hwnd);
+                rt.system_mode_hwnds.remove(&hwnd);
+                if rt.active_handoff_hwnd == hwnd {
+                    rt.active_handoff_hwnd = 0;
                 }
-                if rt.handoff_handled_hwnd == hwnd {
-                    rt.handoff_handled_hwnd = 0;
-                }
-                if rt.handoff_active_hwnd == hwnd {
-                    rt.handoff_active_hwnd = 0;
-                }
+                win_companion::uncloak_dialog(hwnd);
             }
+            // Hide the floating companion bar when focus leaves to an unrelated app or dialog closes.
             close_companion_bar(cx);
         }
     }
@@ -230,12 +265,20 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
 fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: bool, cx: &mut App) {
     {
         let rt = cx.global_mut::<CompanionRuntime>();
-        rt.handoff_handled_hwnd = dialog.hwnd;
-        rt.handoff_active_hwnd = dialog.hwnd;
+        if rt.active_handoff_hwnd != 0 {
+            return;
+        }
+        rt.handled_hwnds.insert(dialog.hwnd);
+        rt.system_mode_hwnds.remove(&dialog.hwnd);
+        rt.active_handoff_hwnd = dialog.hwnd;
     }
     close_companion_bar(cx);
 
     let target_hwnd = dialog.hwnd;
+    // Visually cloak the native `#32770` dialog BEFORE opening FilesMate's picker so the user
+    // only ever sees ONE crisp FilesMate window (never stacked over the native Windows dialog!).
+    win_companion::cloak_dialog(target_hwnd);
+
     let handoff = ExternalHandoff {
         target_hwnd,
         target_rect: dialog.rect,
@@ -244,7 +287,7 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
     let title = if dialog.title.trim().is_empty() {
         match dialog.kind {
             ExternalDialogKind::Open => "打开文件".to_owned(),
-            ExternalDialogKind::Save => "保存文件".to_owned(),
+            ExternalDialogKind::Save => "另存为".to_owned(),
             ExternalDialogKind::SelectFolder => "选择文件夹".to_owned(),
         }
     } else {
@@ -277,12 +320,13 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
         let _ = cx.update(|cx| {
             if cx.has_global::<CompanionRuntime>() {
                 let rt = cx.global_mut::<CompanionRuntime>();
-                if rt.handoff_active_hwnd == target_hwnd {
-                    rt.handoff_active_hwnd = 0;
+                if rt.active_handoff_hwnd == target_hwnd {
+                    rt.active_handoff_hwnd = 0;
                 }
             }
             match outcome {
                 HandoffOutcome::Selected(paths) => {
+                    // Submit while still cloaked so the native dialog never flashes!
                     cx.background_executor()
                         .spawn(async move {
                             let _ = win_companion::submit_paths_to_dialog(target_hwnd, &paths);
@@ -290,6 +334,13 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
                         .detach();
                 }
                 HandoffOutcome::SwitchToSystem => {
+                    // Lock this HWND into system mode so we NEVER bounce back to FilesMate!
+                    if cx.has_global::<CompanionRuntime>() {
+                        let rt = cx.global_mut::<CompanionRuntime>();
+                        rt.handled_hwnds.insert(target_hwnd);
+                        rt.system_mode_hwnds.insert(target_hwnd);
+                    }
+                    win_companion::uncloak_dialog(target_hwnd);
                     win_companion::focus_dialog(target_hwnd);
                     if win_companion::is_dialog_alive(target_hwnd) {
                         let latest = win_companion::classify_dialog(target_hwnd)
@@ -301,10 +352,18 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
                     if cancel_native_on_cancel && win_companion::is_dialog_alive(target_hwnd) {
                         win_companion::cancel_dialog(target_hwnd);
                     } else if win_companion::is_dialog_alive(target_hwnd) {
+                        if cx.has_global::<CompanionRuntime>() {
+                            cx.global_mut::<CompanionRuntime>()
+                                .system_mode_hwnds
+                                .insert(target_hwnd);
+                        }
+                        win_companion::uncloak_dialog(target_hwnd);
                         win_companion::focus_dialog(target_hwnd);
                         let latest = win_companion::classify_dialog(target_hwnd)
                             .unwrap_or_else(|| fallback_dialog.clone());
                         show_or_update_bar(latest, cx);
+                    } else {
+                        win_companion::uncloak_dialog(target_hwnd);
                     }
                 }
             }
@@ -313,57 +372,70 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
     .detach();
 }
 
-fn collect_companion_shortcuts(cx: &App) -> Vec<(String, PathBuf, bool)> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+#[derive(Clone, Debug)]
+struct CompanionShortcuts {
+    tabs: Vec<(String, PathBuf)>,
+    pins: Vec<(String, PathBuf)>,
+    using_default_common: bool,
+}
+
+fn collect_companion_shortcuts(cx: &App) -> CompanionShortcuts {
+    let mut tabs = Vec::new();
+    let mut seen_tabs = HashSet::new();
     for dir in file_dialog::open_tab_directories(cx) {
         if dir.is_dir() {
             let key = dir.to_string_lossy().to_ascii_lowercase();
-            if seen.insert(key) {
+            if seen_tabs.insert(key) {
                 let name = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| dir.display().to_string());
-                out.push((name, dir, true));
-                if out.len() >= 4 {
-                    break;
-                }
+                tabs.push((name, dir));
             }
         }
     }
+
+    // Collect ALL user pinned bookmarks (never silently truncated!)
+    let mut pins = Vec::new();
+    let mut seen_pins = HashSet::new();
     if cx.has_global::<crate::shared_preferences::Shared>() {
         let prefs = &crate::shared_preferences::entity(cx).read(cx).prefs;
         for pin in &prefs.navigation.pins {
-            if out.len() >= 6 {
-                break;
-            }
             if pin.directory.path.is_dir() {
                 let key = pin.directory.path.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
+                if seen_pins.insert(key) {
                     let label = crate::known_folder_labels::pin_caption(pin).to_owned();
-                    out.push((label, pin.directory.path.clone(), false));
+                    pins.push((label, pin.directory.path.clone()));
                 }
             }
         }
     }
-    for (folder, label) in [
-        (fm_settings::DefaultPinnedFolder::Desktop, "桌面"),
-        (fm_settings::DefaultPinnedFolder::Downloads, "下载"),
-    ] {
-        if out.len() >= 6 {
-            break;
-        }
-        if let Ok(path) = crate::known_folder_labels::current_path(folder) {
-            if path.is_dir() {
-                let key = path.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
-                    out.push((label.to_owned(), path, false));
+
+    let mut using_default_common = false;
+    if pins.is_empty() {
+        using_default_common = true;
+        for (folder, label) in [
+            (fm_settings::DefaultPinnedFolder::Desktop, "桌面"),
+            (fm_settings::DefaultPinnedFolder::Downloads, "下载"),
+            (fm_settings::DefaultPinnedFolder::Documents, "文档"),
+        ] {
+            if let Ok(path) = crate::known_folder_labels::current_path(folder) {
+                if path.is_dir() {
+                    let key = path.to_string_lossy().to_ascii_lowercase();
+                    if seen_pins.insert(key) {
+                        pins.push((label.to_owned(), path));
+                    }
                 }
             }
         }
     }
-    out
+
+    CompanionShortcuts {
+        tabs,
+        pins,
+        using_default_common,
+    }
 }
 
 fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
@@ -389,7 +461,7 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
         cx.new(|_| ThemeSnapshot::new(fm_contracts::Skin::Light, 0))
     };
     let scale = dialog.rect.scale();
-    let width_logical = ((dialog.rect.width() as f32) / scale).clamp(480.0, 920.0);
+    let width_logical = ((dialog.rect.width() as f32) / scale).clamp(560.0, 980.0);
     let initial_bounds = Bounds {
         origin: point(
             px((dialog.rect.left as f32) / scale),
@@ -417,7 +489,6 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
             win_companion::set_own_companion_hwnd(hwnd);
             win_companion::make_no_activate_topmost(hwnd);
             win_companion::position_companion_window(hwnd, target_rect, BAR_HEIGHT);
-            // Re-apply topmost no-activate geometry on next tick after GPUI finishes initial ShowWindow.
             cx.defer(move |_| {
                 win_companion::make_no_activate_topmost(hwnd);
                 win_companion::position_companion_window(hwnd, target_rect, BAR_HEIGHT);
@@ -427,6 +498,7 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
                 shortcuts,
                 theme,
                 feedback: None,
+                scroll: ScrollHandle::new(),
             })
         },
     );
@@ -437,9 +509,10 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
 
 struct CompanionBarView {
     dialog: ExternalDialog,
-    shortcuts: Vec<(String, PathBuf, bool)>,
+    shortcuts: CompanionShortcuts,
     theme: Entity<ThemeSnapshot>,
     feedback: Option<String>,
+    scroll: ScrollHandle,
 }
 
 impl CompanionBarView {
@@ -471,7 +544,7 @@ impl CompanionBarView {
         let hwnd = self.dialog.hwnd;
         if cx.has_global::<CompanionRuntime>() {
             let rt = cx.global_mut::<CompanionRuntime>();
-            rt.dismissed_hwnd = hwnd;
+            rt.dismissed_hwnds.insert(hwnd);
             rt.popup = None;
         }
         win_companion::set_own_companion_hwnd(0);
@@ -483,75 +556,160 @@ impl Render for CompanionBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
-        let border = ui_style::blend(t.accent, t.border, 0.42);
+        let border = ui_style::blend(t.accent, t.border, 0.36);
         let hover_bg = ui_style::blend(t.accent, t.panel, 0.14);
+        let badge_bg = ui_style::blend(t.border, t.panel, 0.28);
+        let scroll = self.scroll.clone();
 
-        let mut chips = div()
+        let section_tag = |label: &str, count: usize| {
+            let text = if count > 0 {
+                format!("{label} {count}")
+            } else {
+                label.to_owned()
+            };
+            div()
+                .flex_none()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .bg(rgb(badge_bg))
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(t.muted))
+                .child(text)
+        };
+
+        let mut track = div()
+            .id("companion-shortcuts-track")
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
+            .h_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll_wheel(move |event, window, cx| {
+                let delta = event.delta.pixel_delta(px(36.));
+                let step = if f32::from(delta.x).abs() > 0.1 {
+                    f32::from(delta.x)
+                } else {
+                    f32::from(delta.y)
+                };
+                let max_x = f32::from(scroll.max_offset().width).max(0.);
+                if max_x > 0. {
+                    let next = (-f32::from(scroll.offset().x) - step).clamp(0., max_x);
+                    scroll.set_offset(point(px(-next), px(0.)));
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            })
             .flex()
             .items_center()
             .gap(px(5.));
 
-        for (idx, (label, path, is_tab)) in self.shortcuts.iter().enumerate() {
-            let target = path.clone();
-            let chip_bg = if *is_tab {
-                rgba((t.accent << 8) | 0x18)
-            } else {
-                rgb(t.panel).into()
-            };
-            let chip_border = if *is_tab {
-                rgba((t.accent << 8) | 0x45)
-            } else {
-                rgba((t.border << 8) | 0x80)
-            };
-            let chip_fg = if *is_tab { t.accent } else { t.text };
-            chips = chips.child(
+        if !self.shortcuts.tabs.is_empty() {
+            track = track.child(section_tag("标签", self.shortcuts.tabs.len()));
+            for (idx, (label, path)) in self.shortcuts.tabs.iter().enumerate() {
+                let target = path.clone();
+                let tip_text = format!("点击跳转至当前标签目录：\n{}", path.display());
+                let tip_theme = t.clone();
+                track = track.child(
+                    div()
+                        .id(("companion-tab-chip", idx))
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded(px(radii.control.max(6.)))
+                        .border_1()
+                        .border_color(rgba((t.accent << 8) | 0x48))
+                        .bg(rgba((t.accent << 8) | 0x16))
+                        .cursor_pointer()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.accent))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| ui_style::Hint {
+                                text: tip_text.clone(),
+                                theme: tip_theme.clone(),
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_folder(target.clone(), cx);
+                        }))
+                        .child(ui_style::glyph(Glyph::Folder, 12., t.accent))
+                        .child(label.clone()),
+                );
+            }
+        }
+
+        if !self.shortcuts.tabs.is_empty() && !self.shortcuts.pins.is_empty() {
+            track = track.child(
                 div()
-                    .id(("companion-chip", idx))
-                    .h(px(28.))
-                    .px(px(9.))
-                    .rounded(px(radii.control.max(6.)))
-                    .border_1()
-                    .border_color(chip_border)
-                    .bg(chip_bg)
-                    .cursor_pointer()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx(px(2.))
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(12.))
-                    .font_weight(if *is_tab {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(rgb(chip_fg))
-                    .hover(move |s| s.bg(rgb(hover_bg)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_folder(target.clone(), cx);
-                    }))
-                    .child(ui_style::glyph(
-                        if *is_tab { Glyph::Folder } else { Glyph::Pin },
-                        12.,
-                        if *is_tab { t.accent } else { t.muted },
-                    ))
-                    .child(label.clone()),
+                    .bg(rgba((t.border << 8) | 0x90)),
             );
         }
 
-        let pick_label = match self.dialog.kind {
-            ExternalDialogKind::Save => "用 FilesMate 保存",
-            ExternalDialogKind::SelectFolder => "用 FilesMate 选文件夹",
-            ExternalDialogKind::Open => "用 FilesMate 选文件",
-        };
+        if !self.shortcuts.pins.is_empty() {
+            let group_name = if self.shortcuts.using_default_common {
+                "常用"
+            } else {
+                "已固定"
+            };
+            track = track.child(section_tag(group_name, self.shortcuts.pins.len()));
+            for (idx, (label, path)) in self.shortcuts.pins.iter().enumerate() {
+                let target = path.clone();
+                let tip_text = format!("点击跳转至{group_name}目录（滚轮可横向浏览全部）：\n{}", path.display());
+                let tip_theme = t.clone();
+                track = track.child(
+                    div()
+                        .id(("companion-pin-chip", idx))
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded(px(radii.control.max(6.)))
+                        .border_1()
+                        .border_color(rgba((t.border << 8) | 0x85))
+                        .bg(rgb(t.panel))
+                        .cursor_pointer()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .text_color(rgb(t.text))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| ui_style::Hint {
+                                text: tip_text.clone(),
+                                theme: tip_theme.clone(),
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_folder(target.clone(), cx);
+                        }))
+                        .child(ui_style::glyph(Glyph::Pin, 11.5, t.muted))
+                        .child(label.clone()),
+                );
+            }
+        }
+
+        let pick_tip_theme = t.clone();
+        let brand_tip_theme = t.clone();
 
         div()
             .id("filesmate-dialog-companion-bar")
             .size_full()
             .px(px(10.))
-            .rounded(px(8.))
+            .rounded(px(10.))
             .border_1()
             .border_color(rgb(border))
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
@@ -563,24 +721,33 @@ impl Render for CompanionBarView {
             .gap(px(8.))
             .child(
                 div()
+                    .id("companion-brand-hint")
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| ui_style::Hint {
+                            text: "FilesMate 目录快跳条：点击任意目录可让当前系统对话框直接跳转（滚轮可横向查看全部固定书签）".into(),
+                            theme: brand_tip_theme.clone(),
+                        })
+                        .into()
+                    })
                     .child(crate::ui_icons::brand(18.))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.accent))
-                            .child("FilesMate"),
+                            .text_size(px(12.))
+                            .text_color(rgb(t.text))
+                            .child("快跳"),
                     ),
             )
-            .child(div().w(px(1.)).h(px(18.)).bg(rgba((t.border << 8) | 0x90)))
-            .child(chips)
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(rgba((t.border << 8) | 0x90)))
+            .child(track)
             .when_some(self.feedback.clone(), |d, msg| {
                 d.child(
                     div()
-                        .max_w(px(150.))
+                        .max_w(px(140.))
                         .truncate()
                         .text_size(px(11.5))
                         .text_color(rgb(0xd13438))
@@ -590,9 +757,9 @@ impl Render for CompanionBarView {
             .child(
                 div()
                     .id("companion-pick-filesmate")
-                    .h(px(28.))
+                    .h(px(30.))
                     .px(px(11.))
-                    .rounded(px(radii.control.max(6.)))
+                    .rounded(px(radii.control.max(7.)))
                     .bg(rgb(t.accent))
                     .text_color(rgb(0xffffff))
                     .font_weight(FontWeight::MEDIUM)
@@ -603,11 +770,18 @@ impl Render for CompanionBarView {
                     .items_center()
                     .gap(px(5.))
                     .hover(move |s| s.opacity(0.92))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| ui_style::Hint {
+                            text: "切换为 FilesMate 完整文件选择器（支持框选、多视图、侧边栏与空格预览）".into(),
+                            theme: pick_tip_theme.clone(),
+                        })
+                        .into()
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_with_filesmate(cx);
                     }))
                     .child(ui_style::glyph(Glyph::Open, 12., 0xffffff))
-                    .child(pick_label),
+                    .child("切回 FilesMate"),
             )
             .child(
                 div()

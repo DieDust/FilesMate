@@ -17,6 +17,7 @@ pub(crate) enum Decision {
     Conflict(u64, usize),
     Recycle(u64),
     Empty(crate::host_recycle_page::empty_entry::Pending),
+    Elevation(u64),
 }
 
 pub(crate) const SKIP: Action = Action {
@@ -56,6 +57,14 @@ pub(crate) const EMPTY: Action = Action {
     key: "operation-confirm-empty",
     node: 56532,
 };
+pub(crate) const CANCEL_ELEVATION: Action = Action {
+    key: "operation-cancel-elevation",
+    node: 56540,
+};
+pub(crate) const CONFIRM_ELEVATION: Action = Action {
+    key: "operation-confirm-elevation",
+    node: 56541,
+};
 
 impl Decision {
     fn actions(self, host: &Browser, cx: &App) -> &'static [Action] {
@@ -76,6 +85,7 @@ impl Decision {
                 &[CANCEL_EMPTY, EMPTY]
             }
             Self::Empty(_) => &[CANCEL_EMPTY],
+            Self::Elevation(_) => &[CANCEL_ELEVATION, CONFIRM_ELEVATION],
         }
     }
 
@@ -88,6 +98,7 @@ impl Decision {
             Self::Empty(pending) => {
                 crate::host_recycle_page::empty_entry::decide(host, pending, false, cx)
             }
+            Self::Elevation(operation) => host.cancel_elevation_retry(operation, cx),
         }
     }
 }
@@ -104,6 +115,9 @@ impl Browser {
             .pending_delete_operation()
         {
             return Some(Decision::Recycle(operation));
+        }
+        if let Some(pending) = &self.operations.read(cx).pending_elevation {
+            return Some(Decision::Elevation(pending.id));
         }
         crate::host_recycle_page::empty_entry::pending(self, cx).map(Decision::Empty)
     }
@@ -203,6 +217,7 @@ impl Browser {
             Decision::Empty(pending) => {
                 crate::host_recycle_page::empty_entry::render(self, pending, window, frame, cx)
             }
+            Decision::Elevation(id) => self.render_elevation_confirmation(id, window, frame, cx),
         }?;
         let viewport = window.viewport_size();
         let backdrop = div()
@@ -225,6 +240,131 @@ impl Browser {
             .with_priority(PRIORITY)
             .into_any_element(),
         )
+    }
+
+    pub(crate) fn confirm_elevation_retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        let hwnd = self.native_handle;
+        self.operations.update(cx, |hub, cx| hub.start_elevation_retry(id, hwnd, cx));
+    }
+
+    pub(crate) fn cancel_elevation_retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.operations.update(cx, |hub, cx| hub.cancel_elevation_retry(id, cx));
+    }
+
+    pub(crate) fn relaunch_as_administrator(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            if fm_platform_windows::elevation::is_elevated() {
+                self.operation_notice("当前已经以管理员身份运行".into(), cx);
+                return;
+            }
+            let current_dir = self
+                .tabs
+                .get(self.active)
+                .filter(|t| t.kind == crate::TabKind::Directory)
+                .map(|t| t.session.directory.clone());
+            match fm_platform_windows::elevation::relaunch_as_admin(
+                self.native_handle,
+                current_dir.as_deref(),
+            ) {
+                Ok(()) => {
+                    // User approved UAC: cleanly exit this non-elevated instance
+                    // so the elevated child acquires the single-instance & settings lock.
+                    crate::app_lifecycle::request_exit(cx);
+                }
+                Err(err) => {
+                    self.operation_error(err, cx);
+                }
+            }
+        }
+    }
+
+    fn render_elevation_confirmation(
+        &self,
+        id: u64,
+        window: &Window,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = self
+            .operations
+            .read(cx)
+            .pending_elevation
+            .as_ref()
+            .filter(|p| p.id == id)?
+            .clone();
+        let theme = self.theme.read(cx).clone();
+        let dialog_w = width(window, 468.);
+        let action_label = pending.op.action_label();
+        let count = pending.op.item_count();
+        let target_hint = pending.op.target_hint();
+        let summary = format!("「{action_label}」操作（共 {count} 项）被系统权限拒绝访问。");
+        let reason_short: String = pending.reason.chars().take(160).collect();
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(heading("需要管理员权限才能继续", Glyph::Info, &theme))
+            .child(subtitle(summary, &theme));
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                section(&theme, Some(0xD97706))
+                    .child(section_title("受限目标", if theme.skin == fm_contracts::Skin::Dark { 0xFCD34D } else { 0xB45309 }, &theme))
+                    .child(line("elevation-target-path", target_hint, &theme, ui_elided_label::Elide::Middle))
+                    .when(!reason_short.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(theme.details_font_size - 0.5))
+                                .text_color(rgb(theme.muted))
+                                .whitespace_normal()
+                                .child(reason_short),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.details_font_size))
+                    .text_color(rgb(theme.muted))
+                    .whitespace_normal()
+                    .child("点击下方按钮后将弹出 Windows UAC 确认框，仅对本次文件操作临时提权，主窗口继续保持普通权限运行（不影响拖放与网络映射盘）。"),
+            );
+
+        let cancel_btn = button(
+            self,
+            CANCEL_ELEVATION,
+            "取消",
+            Tone::Neutral,
+            true,
+            move |host, cx| host.cancel_elevation_retry(id, cx),
+            frame,
+            cx,
+        );
+        let confirm_btn = button(
+            self,
+            CONFIRM_ELEVATION,
+            "以管理员权限重试",
+            Tone::Primary,
+            true,
+            move |host, cx| host.confirm_elevation_retry(id, cx),
+            frame,
+            cx,
+        );
+        let footer = actions().child(cancel_btn).child(confirm_btn);
+
+        Some(panel(
+            "operation-elevation-dialog",
+            window,
+            dialog_w,
+            &theme,
+            header,
+            body,
+            footer,
+        ))
     }
 
     pub(crate) fn with_operation_decision(

@@ -95,6 +95,29 @@ impl Browser {
             return;
         }
         let source = event.drag(cx).clone();
+        self.begin_external_drag_handoff(source, window, cx);
+    }
+    pub(crate) fn try_handoff_drag_outside(
+        &mut self,
+        source: FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_active_drag() {
+            return;
+        }
+        let client = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        if client.contains(&window.mouse_position()) {
+            return;
+        }
+        self.begin_external_drag_handoff(source, window, cx);
+    }
+    fn begin_external_drag_handoff(
+        &mut self,
+        source: FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let FileDragSource::Directory { client, ticket, revision, selection_revision, one } = &source.source else {
             // Keep the internal gesture for GPUI to forward to another FilesMate
             // window. A release over desktop space naturally ends the drag.
@@ -121,11 +144,15 @@ impl Browser {
         let binding = CaptureBinding { ticket: *ticket, revision: *revision,
             query_generation: view.query_generation, selection_revision: *selection_revision,
             expected_count: source.count, preview:source.preview.borrow().upgrade(), press, source_cancel: tab.task.clone(), source_claim:source.claim.clone() };
-        if !binding.accepts(self, *ticket) || !source.claim.take() { return; }
-        // Stop only the GPUI visual now. Retain our OS capture while identity
-        // resolution is pending so an outside release revokes this exact press.
-        if !cx.stop_active_drag(window)
-            || !fm_platform_windows::native_drag::owns_capture(self.native_handle) { return; }
+        // Verify OS capture BEFORE consuming the drop claim or stopping GPUI's drag card.
+        // During a fast drag out of an unfocused window, Windows may transiently release
+        // capture while activation settles; reclaim it if the physical left button is held.
+        if !binding.accepts(self, *ticket)
+            || !fm_platform_windows::native_drag::ensure_capture(self.native_handle)
+            || !source.claim.take()
+        {
+            return;
+        }
         let request = next();
         match client.send(DirectoryCommand::CaptureSelection {
             ticket:*ticket,
@@ -136,6 +163,9 @@ impl Browser {
             reply: self.directories.reply.clone(),
         }) {
             Ok(()) => {
+                // Stop only the GPUI visual now that capture is verified and
+                // identity resolution is queued. Retain OS capture until OLE starts.
+                let _ = cx.stop_active_drag(window);
                 self.pending_operations
                     .insert(request, CapturedAction::NativeDrag(binding));
                 record(

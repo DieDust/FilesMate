@@ -1,5 +1,7 @@
-//! Spotlight-style Command Palette (Ctrl+Shift+P) & Yazi/Zoxide-inspired Frecency Folder Jump (Ctrl+J).
-//! Zero background polling; lightweight bounded frecency table (max 200 entries).
+//! Unified Command Palette (Ctrl+K) & Quick Folder Jump (Ctrl+J).
+//! Clean Spotlight-inspired overlay matching FilesMate's Launcher design language:
+//! single-row search header with segmented mode switch, left-accent active indicator,
+//! grouped practical commands/locations, Ctrl+Enter new-tab jump, and bounded frecency store.
 use crate::{Browser, archive_extract, file_dialog, file_hash, input, ui_catalog::Glyph, ui_style};
 use fm_contracts::Cancel;
 use gpui::{prelude::*, *};
@@ -83,7 +85,7 @@ fn ensure_loaded(cx: &mut App) {
     store.loaded = true;
 }
 
-/// Record a directory visit to power Yazi/Zoxide-style Frecency Folder Jump (Ctrl+J).
+/// Record a directory visit to power Quick Folder Jump (Ctrl+J).
 pub(crate) fn record_directory_visit(dir: &Path, cx: &mut App) {
     if dir.as_os_str().is_empty() || !dir.is_dir() {
         return;
@@ -205,39 +207,43 @@ enum CommandId {
     HashSelected,
     ExtractZipSubfolder,
     ExtractZipCurrent,
+    OpenTerminalHere,
     CopyFullPath,
     CopyFileName,
     CopyFileStem,
     CopyParentDir,
     CopyForwardSlash,
     CopyQuotedPath,
-    OpenTerminalHere,
-    JumpWithFileDialog,
-    SwitchToFrecencyJump,
-    ToggleHiddenFiles,
-    TogglePreviewPane,
-    ToggleSplitPane,
     NewFolder,
     NewTab,
-    RefreshDir,
-    OpenQuickSearch,
+    TogglePreviewPane,
+    ToggleSplitPane,
+    ToggleHiddenFiles,
     ToggleSkinTheme,
+    RefreshDir,
+    SwitchToFrecencyJump,
+    OpenQuickSearch,
     OpenSettings,
-    OpenDialogCompanionSettings,
+    RelaunchAsAdmin,
 }
 
 struct PaletteCommand {
     id: CommandId,
+    group: &'static str,
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: String,
     keywords: &'static str,
     shortcut: &'static str,
+    state_pill: Option<(&'static str, bool)>,
     glyph: Glyph,
+    /// When true, only shown when user types a filter query (keeps default palette uncluttered).
+    search_only: bool,
 }
 
 struct JumpCandidate {
     path: PathBuf,
     label: String,
+    group: &'static str,
     badge: &'static str,
     score: f64,
 }
@@ -258,8 +264,9 @@ impl PaletteState {
         cx: &mut Context<Browser>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let mut i = input::Input::new("输入命令或文件夹名筛选...", theme, cx);
-            i.role = input::InputRole::MenuFilter;
+            let mut i = input::Input::new("搜索命令或功能…", theme, cx);
+            i.chrome = false;
+            i.role = input::InputRole::ChromeField;
             i
         });
         let sub = cx.observe(&input, |browser, _, cx| {
@@ -280,7 +287,6 @@ impl PaletteState {
 
 fn launch_terminal_at(dir: &Path) -> Result<(), String> {
     use std::process::Command;
-    // Prefer Windows Terminal (wt.exe) if installed, falling back cleanly to PowerShell.
     if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
         return Ok(());
     }
@@ -296,6 +302,24 @@ fn launch_terminal_at(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("无法打开终端：{e}"))
 }
 
+fn compact_path_display(path: &Path) -> String {
+    let s = path.display().to_string();
+    if s.chars().count() <= 54 {
+        return s;
+    }
+    let parts: Vec<&str> = s.split('\\').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 4 {
+        format!(
+            "{}\\…\\{}\\{}",
+            parts[0],
+            parts[parts.len() - 2],
+            parts[parts.len() - 1]
+        )
+    } else {
+        s
+    }
+}
+
 impl Browser {
     pub(crate) fn open_command_palette_deferred(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
         ensure_loaded(cx);
@@ -305,8 +329,8 @@ impl Browser {
         self.command_palette.selected = 0;
         self.command_palette.pending_focus = true;
         let placeholder = match mode {
-            PaletteMode::Commands => "输入命令（如 校验 / 解压 / 终端 / 复制 / 隐藏 / 分栏）…",
-            PaletteMode::FrecencyJump => "快速跳转高频目录（如 Downloads / Projects / 桌面）…",
+            PaletteMode::Commands => "输入关键词（如 终端、校验、解压、分栏、管理员）…",
+            PaletteMode::FrecencyJump => "输入文件夹名或路径快速直达…",
         };
         self.command_palette.input.update(cx, |i, cx| {
             i.set_placeholder(placeholder);
@@ -352,192 +376,263 @@ impl Browser {
             })
     }
 
-    fn palette_commands(&self) -> Vec<PaletteCommand> {
+    fn palette_commands(&self, cx: &App) -> Vec<PaletteCommand> {
         let selected = self.palette_selected_file();
         let selected_is_file = selected.as_ref().is_some_and(|p| p.is_file());
         let selected_is_zip = selected.as_ref().is_some_and(|p| archive_extract::is_zip(p));
+        let prefs = &self.preferences.read(cx).prefs;
+        let show_hidden = prefs.view.show_hidden;
+        let is_dark = prefs.skin == fm_contracts::Skin::Dark;
+        let preview_on = self.preview_sidebar;
 
         let mut cmds = Vec::new();
         if selected_is_zip {
             cmds.push(PaletteCommand {
                 id: CommandId::ExtractZipSubfolder,
-                title: "解压 ZIP 到同名文件夹",
-                subtitle: "安全流式解压（自动防重名与路径穿越校验）",
+                group: "当前项",
+                title: "解压到同名文件夹",
+                subtitle: "流式解压并自动防路径穿越".into(),
                 keywords: "extract unzip zip 解压 压缩包 同名文件夹",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Folder,
+                search_only: false,
             });
             cmds.push(PaletteCommand {
                 id: CommandId::ExtractZipCurrent,
-                title: "解压 ZIP 到当前文件夹",
-                subtitle: "直接释放到压缩包所在目录",
+                group: "当前项",
+                title: "解压到当前目录",
+                subtitle: "直接释放到压缩包所在位置".into(),
                 keywords: "extract unzip zip 解压 压缩包 当前目录",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Folder,
+                search_only: false,
             });
         }
         if selected_is_file {
             cmds.push(PaletteCommand {
                 id: CommandId::HashSelected,
-                title: "计算文件校验值 (MD5 / SHA-1 / SHA-256 / SHA-512)",
-                subtitle: "单遍流式计算哈希并支持粘贴自动比对",
+                group: "当前项",
+                title: "校验文件哈希",
+                subtitle: "MD5 · SHA-1 · SHA-256 · SHA-512 一键比对".into(),
                 keywords: "hash checksum md5 sha1 sha256 sha512 校验 哈希 验证",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Check,
+                search_only: false,
             });
         }
         cmds.extend([
             PaletteCommand {
-                id: CommandId::SwitchToFrecencyJump,
-                title: "高频目录快速跳转",
-                subtitle: "按访问频率与模糊匹配秒开常用文件夹",
-                keywords: "jump zoxide frecency 跳转 常用 目录 文件夹",
-                shortcut: "Ctrl+J",
-                glyph: Glyph::Search,
-            },
-            PaletteCommand {
                 id: CommandId::OpenTerminalHere,
-                title: "在当前目录打开终端 (Windows Terminal / PowerShell)",
-                subtitle: "立即在当前文件夹路径打开命令行",
+                group: "当前项",
+                title: "在当前目录打开终端",
+                subtitle: "Windows Terminal / PowerShell".into(),
                 keywords: "terminal powershell wt cmd shell 终端 命令行",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Application,
-            },
-            PaletteCommand {
-                id: CommandId::JumpWithFileDialog,
-                title: "用 FilesMate 文件夹选择器跳转…",
-                subtitle: "打开 FilesMate 统一风格目录选择框",
-                keywords: "folder picker dialog 选择 文件夹 对话框",
-                shortcut: "",
-                glyph: Glyph::Open,
+                search_only: false,
             },
             PaletteCommand {
                 id: CommandId::CopyFullPath,
-                title: "智能复制：完整路径",
-                subtitle: "复制当前选中项或当前目录的完整路径",
+                group: "当前项",
+                title: "复制完整路径",
+                subtitle: "选中项或当前目录的完整路径".into(),
                 keywords: "copy full path 复制 完整 路径",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Copy,
+                search_only: false,
             },
             PaletteCommand {
                 id: CommandId::CopyFileName,
-                title: "智能复制：仅文件名",
-                subtitle: "只复制文件或文件夹名称（含扩展名）",
+                group: "当前项",
+                title: "复制文件名",
+                subtitle: "仅名称（含扩展名）".into(),
                 keywords: "copy filename name 复制 文件名 名称",
                 shortcut: "",
+                state_pill: None,
                 glyph: Glyph::Copy,
-            },
-            PaletteCommand {
-                id: CommandId::CopyFileStem,
-                title: "智能复制：文件名（不含扩展名）",
-                subtitle: "仅复制不含扩展名的主文件名",
-                keywords: "copy stem basename 复制 主文件名 无扩展名",
-                shortcut: "",
-                glyph: Glyph::Copy,
-            },
-            PaletteCommand {
-                id: CommandId::CopyParentDir,
-                title: "智能复制：所在文件夹路径",
-                subtitle: "复制父目录路径到剪贴板",
-                keywords: "copy parent folder dir 复制 父目录 所在文件夹",
-                shortcut: "",
-                glyph: Glyph::Copy,
-            },
-            PaletteCommand {
-                id: CommandId::CopyForwardSlash,
-                title: "智能复制：正斜杠路径 (/)",
-                subtitle: "将反斜杠转为 / 方便粘贴到代码或终端",
-                keywords: "copy unix slash forward path 复制 正斜杠 代码",
-                shortcut: "",
-                glyph: Glyph::Copy,
-            },
-            PaletteCommand {
-                id: CommandId::CopyQuotedPath,
-                title: "智能复制：带双引号路径 (\"...\")",
-                subtitle: "自动包裹引号，防止空格路径在脚本中断开",
-                keywords: "copy quoted path 复制 引号 路径",
-                shortcut: "",
-                glyph: Glyph::Copy,
-            },
-            PaletteCommand {
-                id: CommandId::ToggleHiddenFiles,
-                title: "切换隐藏文件显示",
-                subtitle: "显示或隐藏系统/隐藏属性文件",
-                keywords: "hidden files toggle 隐藏 文件 显示",
-                shortcut: "",
-                glyph: Glyph::View,
-            },
-            PaletteCommand {
-                id: CommandId::TogglePreviewPane,
-                title: "切换右侧预览/信息栏",
-                subtitle: "展开或收起右侧文件预览面板",
-                keywords: "preview sidebar inspector 预览 侧边栏 信息栏",
-                shortcut: "Alt+P",
-                glyph: Glyph::Preview,
-            },
-            PaletteCommand {
-                id: CommandId::ToggleSplitPane,
-                title: "切换双栏分窗视图",
-                subtitle: "左右并排浏览与拖放两个目录",
-                keywords: "split dual pane 分栏 双栏 分窗",
-                shortcut: "Ctrl+Alt+2",
-                glyph: Glyph::View,
+                search_only: false,
             },
             PaletteCommand {
                 id: CommandId::NewFolder,
+                group: "当前项",
                 title: "新建文件夹",
-                subtitle: "在当前目录创建新文件夹",
+                subtitle: "在当前目录快速创建".into(),
                 keywords: "new folder mkdir 新建 文件夹",
                 shortcut: "Ctrl+Shift+N",
+                state_pill: None,
                 glyph: Glyph::NewFolder,
+                search_only: false,
             },
+            // Extra copy variants: searchable on demand without bloating the default list
             PaletteCommand {
-                id: CommandId::NewTab,
-                title: "新建标签页",
-                subtitle: "在顶栏打开新的目录标签页",
-                keywords: "new tab 新建 标签页",
-                shortcut: "Ctrl+T",
-                glyph: Glyph::Add,
-            },
-            PaletteCommand {
-                id: CommandId::RefreshDir,
-                title: "刷新当前目录",
-                subtitle: "重新扫描并同步当前目录列表",
-                keywords: "refresh reload 刷新 重载",
-                shortcut: "F5",
-                glyph: Glyph::Refresh,
-            },
-            PaletteCommand {
-                id: CommandId::OpenQuickSearch,
-                title: "打开全局快速搜索",
-                subtitle: "秒搜本地文件与正文内容",
-                keywords: "search quick launcher 搜索 查找",
+                id: CommandId::CopyFileStem,
+                group: "更多复制",
+                title: "复制主文件名（不含扩展名）",
+                subtitle: "去掉扩展名后的纯名称".into(),
+                keywords: "copy stem basename 复制 主文件名 无扩展名",
                 shortcut: "",
-                glyph: Glyph::Search,
+                state_pill: None,
+                glyph: Glyph::Copy,
+                search_only: true,
+            },
+            PaletteCommand {
+                id: CommandId::CopyParentDir,
+                group: "更多复制",
+                title: "复制所在文件夹路径",
+                subtitle: "复制父目录路径".into(),
+                keywords: "copy parent folder dir 复制 父目录 所在文件夹",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Copy,
+                search_only: true,
+            },
+            PaletteCommand {
+                id: CommandId::CopyForwardSlash,
+                group: "更多复制",
+                title: "复制正斜杠路径 (/)",
+                subtitle: "反斜杠自动转为 /".into(),
+                keywords: "copy unix slash forward path 复制 正斜杠 代码",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Copy,
+                search_only: true,
+            },
+            PaletteCommand {
+                id: CommandId::CopyQuotedPath,
+                group: "更多复制",
+                title: "复制带双引号路径",
+                subtitle: "用 \"...\" 包裹含空格路径".into(),
+                keywords: "copy quoted path 复制 引号 路径",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Copy,
+                search_only: true,
+            },
+            // View & Layout
+            PaletteCommand {
+                id: CommandId::TogglePreviewPane,
+                group: "视图与布局",
+                title: "右侧预览面板",
+                subtitle: "展开或收起侧边预览栏".into(),
+                keywords: "preview sidebar inspector 预览 侧边栏 信息栏",
+                shortcut: "Alt+P",
+                state_pill: Some((if preview_on { "已开启" } else { "已关闭" }, preview_on)),
+                glyph: Glyph::Preview,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::ToggleSplitPane,
+                group: "视图与布局",
+                title: "双栏分窗",
+                subtitle: "左右并排浏览与拖拽文件".into(),
+                keywords: "split dual pane 分栏 双栏 分窗",
+                shortcut: "Ctrl+Alt+2",
+                state_pill: None,
+                glyph: Glyph::View,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::ToggleHiddenFiles,
+                group: "视图与布局",
+                title: "显示隐藏文件",
+                subtitle: "切换隐藏与系统属性文件可见性".into(),
+                keywords: "hidden files toggle 隐藏 文件 显示",
+                shortcut: "",
+                state_pill: Some((if show_hidden { "已显示" } else { "已隐藏" }, show_hidden)),
+                glyph: Glyph::View,
+                search_only: false,
             },
             PaletteCommand {
                 id: CommandId::ToggleSkinTheme,
-                title: "快速切换浅色 / 深色外观",
-                subtitle: "一键切换默认浅色与深色皮肤",
-                keywords: "theme skin dark light 皮肤 主题 深色 浅色",
+                group: "视图与布局",
+                title: "切换浅色 / 深色主题",
+                subtitle: "即时切换窗口外观配色".into(),
+                keywords: "theme skin dark light 皮肤 主题 深色 浅色 外观",
                 shortcut: "",
+                state_pill: Some((if is_dark { "当前深色" } else { "当前浅色" }, is_dark)),
                 glyph: Glyph::Theme,
+                search_only: false,
             },
             PaletteCommand {
-                id: CommandId::OpenDialogCompanionSettings,
-                title: "设置：系统文件对话框助手",
-                subtitle: "配置第三方软件打开/保存框停靠助手",
-                keywords: "dialog companion system settings 对话框 助手 设置",
+                id: CommandId::RefreshDir,
+                group: "视图与布局",
+                title: "刷新当前目录",
+                subtitle: "重新读取目录列表".into(),
+                keywords: "refresh reload 刷新 重载",
+                shortcut: "F5",
+                state_pill: None,
+                glyph: Glyph::Refresh,
+                search_only: false,
+            },
+            // Navigation & Tools
+            PaletteCommand {
+                id: CommandId::SwitchToFrecencyJump,
+                group: "导航与工具",
+                title: "快速直达文件夹",
+                subtitle: "在常用目录、标签和固定书签间一键跳转".into(),
+                keywords: "jump frecency 跳转 直达 常用 目录 文件夹",
+                shortcut: "Ctrl+J",
+                state_pill: None,
+                glyph: Glyph::Folder,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::NewTab,
+                group: "导航与工具",
+                title: "新建标签页",
+                subtitle: "在顶栏新增一个浏览标签".into(),
+                keywords: "new tab 新建 标签页",
+                shortcut: "Ctrl+T",
+                state_pill: None,
+                glyph: Glyph::Add,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::OpenQuickSearch,
+                group: "导航与工具",
+                title: "打开全局快速搜索",
+                subtitle: "搜索本地文件与内容".into(),
+                keywords: "search quick launcher 搜索 查找",
                 shortcut: "",
-                glyph: Glyph::Settings,
+                state_pill: None,
+                glyph: Glyph::Search,
+                search_only: false,
             },
             PaletteCommand {
                 id: CommandId::OpenSettings,
-                title: "打开 FilesMate 设置",
-                subtitle: "管理常规、外观、文件、索引与快捷键",
-                keywords: "settings preferences 设置 偏好",
+                group: "导航与工具",
+                title: "打开设置",
+                subtitle: "常规、外观、文件、索引与对话框助手".into(),
+                keywords: "settings preferences dialog companion 设置 偏好 对话框 助手",
                 shortcut: "Ctrl+,",
+                state_pill: None,
                 glyph: Glyph::Settings,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::RelaunchAsAdmin,
+                group: "导航与工具",
+                title: if fm_platform_windows::elevation::is_elevated() {
+                    "当前已以管理员身份运行"
+                } else {
+                    "以管理员身份重启 FilesMate"
+                },
+                subtitle: if fm_platform_windows::elevation::is_elevated() {
+                    "当前会话已持有管理员权限，可操作受保护目录".into()
+                } else {
+                    "通过 UAC 提权重启，用于浏览或修改受系统权限保护的目录".into()
+                },
+                keywords: "admin administrator uac elevate root 管理员 提权 权限 重启",
+                shortcut: "",
+                state_pill: fm_platform_windows::elevation::is_elevated()
+                    .then_some(("管理员", true)),
+                glyph: Glyph::Info,
+                search_only: false,
             },
         ]);
         cmds
@@ -561,8 +656,9 @@ impl Browser {
                     raw.push(JumpCandidate {
                         path: dir,
                         label,
-                        badge: "已打开",
-                        score: 80.0,
+                        group: "当前标签",
+                        badge: "标签",
+                        score: 90.0,
                     });
                 }
             }
@@ -570,23 +666,28 @@ impl Browser {
 
         // 2. Recorded frecency directories
         if let Some(store) = cx.try_global::<FrecencyStore>() {
-            for entry in &store.entries {
-                if entry.path.is_dir() {
-                    let key = entry.path.to_string_lossy().to_ascii_lowercase();
-                    if seen.insert(key) {
-                        let label = entry
-                            .path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| entry.path.display().to_string());
-                        raw.push(JumpCandidate {
-                            path: entry.path.clone(),
-                            label,
-                            badge: "高频",
-                            score: frecency_score(entry, now) * 10.0,
-                        });
-                    }
+            let mut recent: Vec<&FrecencyEntry> = store.entries.iter().filter(|e| e.path.is_dir()).collect();
+            recent.sort_by(|a, b| {
+                frecency_score(b, now)
+                    .partial_cmp(&frecency_score(a, now))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for entry in recent {
+                let key = entry.path.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    let label = entry
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| entry.path.display().to_string());
+                    raw.push(JumpCandidate {
+                        path: entry.path.clone(),
+                        label,
+                        group: "常去目录",
+                        badge: "常去",
+                        score: 60.0 + frecency_score(entry, now).min(40.0),
+                    });
                 }
             }
         }
@@ -600,14 +701,15 @@ impl Browser {
                     raw.push(JumpCandidate {
                         path: pin.directory.path.clone(),
                         label: crate::known_folder_labels::pin_caption(pin).to_owned(),
-                        badge: "已固定",
-                        score: 50.0,
+                        group: "已固定",
+                        badge: "固定",
+                        score: 55.0,
                     });
                 }
             }
         }
 
-        // 4. Common folders
+        // 4. System common folders
         for (folder, label) in [
             (fm_settings::DefaultPinnedFolder::Desktop, "桌面"),
             (fm_settings::DefaultPinnedFolder::Downloads, "下载"),
@@ -621,7 +723,8 @@ impl Browser {
                         raw.push(JumpCandidate {
                             path,
                             label: label.to_owned(),
-                            badge: "常用",
+                            group: "系统位置",
+                            badge: "系统",
                             score: 35.0,
                         });
                     }
@@ -629,16 +732,35 @@ impl Browser {
             }
         }
 
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            // Preserve clean grouped order when query is empty!
+            return raw.into_iter().take(36).collect();
+        }
+
         let mut scored: Vec<(f64, JumpCandidate)> = raw
             .into_iter()
             .filter_map(|cand| {
                 let hay = format!("{} {}", cand.label, cand.path.display());
-                let m = fuzzy_score(query, &hay)?;
+                let m = fuzzy_score(trimmed, &hay)?;
                 Some((m as f64 + cand.score, cand))
             })
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().take(40).map(|(_, c)| c).collect()
+        scored.into_iter().take(36).map(|(_, c)| c).collect()
+    }
+
+    fn navigate_jump_dir(&mut self, dir: PathBuf, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_command_palette(window, cx);
+        if new_tab {
+            if let Ok(idx) = self.add_tab(dir, cx) {
+                self.active = idx;
+                self.update_path(cx);
+                cx.notify();
+            }
+        } else {
+            self.navigate(dir, cx);
+        }
     }
 
     fn execute_palette_command(&mut self, id: CommandId, w: &mut Window, cx: &mut Context<Self>) {
@@ -680,26 +802,6 @@ impl Browser {
                     self.operation_error(err, cx);
                 }
             }
-            CommandId::JumpWithFileDialog => {
-                let reply = file_dialog::prompt_for_paths_with_dir(
-                    PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: Some("选择要跳转的文件夹".into()),
-                    },
-                    Some(current_dir),
-                    cx,
-                );
-                cx.spawn(async move |host, cx| {
-                    if let Ok(Ok(Some(paths))) = reply.await {
-                        if let Some(dir) = paths.into_iter().next() {
-                            let _ = host.update(cx, |host, cx| host.navigate(dir, cx));
-                        }
-                    }
-                })
-                .detach();
-            }
             CommandId::ToggleHiddenFiles => {
                 self.toggle_hidden_files(cx);
             }
@@ -732,8 +834,11 @@ impl Browser {
                     state.change(|p| p.skin = next_skin, cx);
                 });
             }
-            CommandId::OpenSettings | CommandId::OpenDialogCompanionSettings => {
+            CommandId::OpenSettings => {
                 self.open_settings(cx);
+            }
+            CommandId::RelaunchAsAdmin => {
+                self.relaunch_as_administrator(cx);
             }
             CommandId::SwitchToFrecencyJump => {}
         }
@@ -807,11 +912,12 @@ impl Browser {
             window.focus(&focus);
         }
         let t = self.theme.read(cx).clone();
-        let radii = ui_style::CornerRadii::new(&t);
-        let divider = ui_style::blend(t.border, t.panel, 0.56);
-        let hover_bg = ui_style::blend(t.accent, t.panel, 0.10);
-        let selected_bg = ui_style::blend(t.accent, t.panel, 0.18);
+        let divider = ui_style::blend(t.border, t.panel, 0.48);
+        let hover_bg = ui_style::blend(t.accent, t.panel, 0.08);
+        let selected_bg = ui_style::blend(t.accent, t.panel, 0.14);
+        let seg_track = ui_style::blend(t.border, t.panel, 0.28);
         let query = self.command_palette.input.read(cx).buffer.text.clone();
+        let has_query = !query.trim().is_empty();
         let mode = self.command_palette.mode;
 
         enum RowAction {
@@ -819,38 +925,66 @@ impl Browser {
             Jump(PathBuf),
         }
 
-        let mut rows: Vec<(Glyph, String, String, String, RowAction)> = Vec::new();
+        struct DisplayRow {
+            group: &'static str,
+            glyph: Glyph,
+            title: String,
+            subtitle: String,
+            badge: String,
+            state_pill: Option<(&'static str, bool)>,
+            action: RowAction,
+        }
+
+        let mut rows: Vec<DisplayRow> = Vec::new();
         match mode {
             PaletteMode::Commands => {
-                let mut matched: Vec<(i32, PaletteCommand)> = self
-                    .palette_commands()
-                    .into_iter()
-                    .filter_map(|cmd| {
-                        let hay = format!("{} {} {}", cmd.title, cmd.subtitle, cmd.keywords);
-                        let score = fuzzy_score(&query, &hay)?;
-                        Some((score, cmd))
-                    })
-                    .collect();
-                matched.sort_by(|a, b| b.0.cmp(&a.0));
-                for (_, cmd) in matched {
-                    rows.push((
-                        cmd.glyph,
-                        cmd.title.to_owned(),
-                        cmd.subtitle.to_owned(),
-                        cmd.shortcut.to_owned(),
-                        RowAction::Command(cmd.id),
-                    ));
+                let all = self.palette_commands(cx);
+                if !has_query {
+                    for cmd in all.into_iter().filter(|c| !c.search_only) {
+                        rows.push(DisplayRow {
+                            group: cmd.group,
+                            glyph: cmd.glyph,
+                            title: cmd.title.to_owned(),
+                            subtitle: cmd.subtitle,
+                            badge: cmd.shortcut.to_owned(),
+                            state_pill: cmd.state_pill,
+                            action: RowAction::Command(cmd.id),
+                        });
+                    }
+                } else {
+                    let mut matched: Vec<(i32, PaletteCommand)> = all
+                        .into_iter()
+                        .filter_map(|cmd| {
+                            let hay = format!("{} {} {}", cmd.title, cmd.subtitle, cmd.keywords);
+                            let score = fuzzy_score(&query, &hay)?;
+                            Some((score, cmd))
+                        })
+                        .collect();
+                    matched.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, cmd) in matched {
+                        rows.push(DisplayRow {
+                            group: "",
+                            glyph: cmd.glyph,
+                            title: cmd.title.to_owned(),
+                            subtitle: cmd.subtitle,
+                            badge: cmd.shortcut.to_owned(),
+                            state_pill: cmd.state_pill,
+                            action: RowAction::Command(cmd.id),
+                        });
+                    }
                 }
             }
             PaletteMode::FrecencyJump => {
                 for cand in self.palette_jump_candidates(&query, cx) {
-                    rows.push((
-                        Glyph::Folder,
-                        cand.label,
-                        cand.path.display().to_string(),
-                        cand.badge.to_owned(),
-                        RowAction::Jump(cand.path),
-                    ));
+                    rows.push(DisplayRow {
+                        group: if has_query { "" } else { cand.group },
+                        glyph: Glyph::Folder,
+                        title: cand.label,
+                        subtitle: compact_path_display(&cand.path),
+                        badge: cand.badge.to_owned(),
+                        state_pill: None,
+                        action: RowAction::Jump(cand.path),
+                    });
                 }
             }
         }
@@ -861,11 +995,11 @@ impl Browser {
         }
         let active_idx = self.command_palette.selected;
 
-        let active_action_id: Option<CommandId> = rows.get(active_idx).and_then(|r| match &r.4 {
+        let active_action_id: Option<CommandId> = rows.get(active_idx).and_then(|r| match &r.action {
             RowAction::Command(id) => Some(*id),
             RowAction::Jump(_) => None,
         });
-        let active_jump_path: Option<PathBuf> = rows.get(active_idx).and_then(|r| match &r.4 {
+        let active_jump_path: Option<PathBuf> = rows.get(active_idx).and_then(|r| match &r.action {
             RowAction::Jump(p) => Some(p.clone()),
             RowAction::Command(_) => None,
         });
@@ -874,9 +1008,10 @@ impl Browser {
             .id("command-palette-list")
             .track_scroll(&self.command_palette.scroll)
             .w_full()
-            .max_h(px(340.))
+            .max_h(px(368.))
             .overflow_y_scroll()
-            .p(px(6.))
+            .px(px(8.))
+            .py(px(6.))
             .flex()
             .flex_col()
             .gap(px(2.));
@@ -885,140 +1020,255 @@ impl Browser {
             list = list.child(
                 div()
                     .w_full()
-                    .py(px(26.))
+                    .py(px(36.))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(t.muted))
-                    .child(if mode == PaletteMode::Commands {
-                        "未找到匹配的命令"
-                    } else {
-                        "没有匹配的常用文件夹"
-                    }),
+                    .gap(px(6.))
+                    .child(ui_style::glyph(Glyph::Search, 20., t.muted))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(t.muted))
+                            .child(if mode == PaletteMode::Commands {
+                                "没有找到匹配的命令"
+                            } else {
+                                "没有找到匹配的文件夹"
+                            }),
+                    ),
             );
         } else {
-            for (idx, (glyph, title, subtitle, badge, action)) in rows.into_iter().enumerate() {
+            let mut last_group = "";
+            for (idx, row) in rows.into_iter().enumerate() {
+                if !row.group.is_empty() && row.group != last_group {
+                    last_group = row.group;
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .pt(px(if idx == 0 { 2. } else { 8. }))
+                            .pb(px(3.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.muted))
+                            .child(row.group),
+                    );
+                }
                 let selected = idx == active_idx;
+                let is_jump = matches!(row.action, RowAction::Jump(_));
+                let new_tab_path = match &row.action {
+                    RowAction::Jump(p) => Some(p.clone()),
+                    RowAction::Command(_) => None,
+                };
+                let icon_color = if selected { t.accent } else { t.muted };
+                let row_hover_bg = hover_bg;
+                let keycap_bg = ui_style::blend(t.border, t.panel, 0.25);
+
+                let text_col: AnyElement = if is_jump {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(13.5))
+                                .text_color(rgb(t.text))
+                                .child(row.title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.muted))
+                                .child(row.subtitle),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(13.))
+                                .text_color(rgb(t.text))
+                                .child(row.title),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(t.muted))
+                                .child(row.subtitle),
+                        )
+                        .into_any_element()
+                };
+
+                let tip_theme = t.clone();
                 let row_el = div()
                     .id(("palette-item", idx))
+                    .relative()
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(radii.row.max(7.)))
+                    .pl(px(12.))
+                    .pr(px(10.))
+                    .py(px(if is_jump { 7. } else { 8. }))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .when(selected, |d| {
-                        d.bg(rgb(selected_bg))
-                            .border_1()
-                            .border_color(rgba((t.accent << 8) | 0x45))
+                        d.bg(rgb(selected_bg)).child(
+                            div()
+                                .absolute()
+                                .left(px(3.))
+                                .top(px(7.))
+                                .bottom(px(7.))
+                                .w(px(3.))
+                                .rounded_full()
+                                .bg(rgb(t.accent)),
+                        )
                     })
-                    .when(!selected, |d| d.hover(move |s| s.bg(rgb(hover_bg))))
-                    .on_click(cx.listener(move |host, _, window, cx| match &action {
+                    .when(!selected, |d| d.hover(move |s| s.bg(rgb(row_hover_bg))))
+                    .on_click(cx.listener(move |host, event: &ClickEvent, window, cx| match &row.action {
                         RowAction::Command(id) => host.execute_palette_command(*id, window, cx),
                         RowAction::Jump(dir) => {
-                            let target = dir.clone();
-                            host.close_command_palette(window, cx);
-                            host.navigate(target, cx);
+                            let new_tab = event.modifiers().control;
+                            host.navigate_jump_dir(dir.clone(), new_tab, window, cx);
                         }
                     }))
                     .child(
                         div()
-                            .size(px(28.))
+                            .size(px(26.))
                             .flex_none()
                             .rounded(px(7.))
-                            .bg(rgba((t.accent << 8) | if selected { 0x26 } else { 0x14 }))
+                            .bg(rgba((t.accent << 8) | if selected { 0x24 } else { 0x10 }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(ui_style::glyph(glyph, 14., if selected { t.accent } else { t.muted })),
+                            .child(ui_style::glyph(row.glyph, 13.5, icon_color)),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(t.font_size))
-                                    .text_color(rgb(t.text))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px((t.font_size - 2.0).max(11.)))
-                                    .text_color(rgb(t.muted))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .when(!badge.is_empty(), |d| {
+                    .child(text_col)
+                    .when_some(row.state_pill, |d, (label, on)| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(999.))
+                                .bg(if on {
+                                    rgba((t.accent << 8) | 0x1e)
+                                } else {
+                                    rgb(keycap_bg).into()
+                                })
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if on { t.accent } else { t.muted }))
+                                .child(label),
+                        )
+                    })
+                    .when_some(new_tab_path.filter(|_| selected), |d, dir| {
+                        d.child(
+                            div()
+                                .id(("palette-newtab", idx))
+                                .size(px(24.))
+                                .flex_none()
+                                .rounded(px(6.))
+                                .bg(rgb(keycap_bg))
+                                .hover(move |s| s.bg(rgba((t.accent << 8) | 0x26)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| ui_style::Hint {
+                                        text: "在新标签页打开 · Ctrl+Enter".into(),
+                                        theme: tip_theme.clone(),
+                                    })
+                                    .into()
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |host, _, window, cx| {
+                                    host.navigate_jump_dir(dir.clone(), true, window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(ui_style::glyph(Glyph::Add, 12., t.accent)),
+                        )
+                    })
+                    .when(!row.badge.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex_none()
                                 .px(px(7.))
                                 .py(px(2.))
                                 .rounded(px(5.))
-                                .border_1()
-                                .border_color(rgb(divider))
-                                .bg(rgb(t.raised))
+                                .bg(rgb(keycap_bg))
                                 .text_size(px(11.))
+                                .font_family("Consolas")
                                 .text_color(rgb(t.muted))
-                                .child(badge),
+                                .child(row.badge),
                         )
                     });
                 list = list.child(row_el);
             }
         }
 
-        let mode_pill = |target: PaletteMode, label: &'static str, hint: &'static str| {
+        let seg_btn = |target: PaletteMode, label: &'static str| {
             let active = mode == target;
             div()
                 .id(("palette-mode", usize::from(target == PaletteMode::FrecencyJump)))
-                .h(px(26.))
+                .h(px(24.))
                 .px(px(10.))
-                .rounded(px(999.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(5.))
                 .text_size(px(12.))
                 .when(active, |d| {
-                    d.bg(rgb(t.accent))
-                        .text_color(rgb(0xffffff))
+                    d.bg(rgb(t.panel))
+                        .text_color(rgb(t.text))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .shadow_sm()
                 })
                 .when(!active, |d| {
-                    d.bg(rgb(t.raised))
-                        .text_color(rgb(t.muted))
-                        .hover(move |s| s.bg(rgb(hover_bg)))
+                    d.text_color(rgb(t.muted))
+                        .hover(move |s| s.text_color(rgb(t.text)))
                 })
                 .on_click(cx.listener(move |host, _, window, cx| {
                     host.open_command_palette(target, window, cx);
                 }))
                 .child(label)
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .opacity(0.8)
-                        .child(hint),
-                )
         };
 
-        let card_r = ui_style::Metrics::new(&t).card_radius.max(12.);
+        let keycap = |k: &'static str| {
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(rgb(seg_track))
+                .font_family("Consolas")
+                .text_size(px(10.5))
+                .text_color(rgb(t.text))
+                .child(k)
+        };
+
         let card = div()
             .id("filesmate-command-palette-card")
-            .w(px(580.))
+            .w(px(600.))
             .max_w_full()
-            .rounded(px(card_r))
+            .rounded(px(14.))
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.72)))
+            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.78)))
             .bg(ui_style::role_surface(&t, ui_style::SurfaceRole::Floating))
             .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
             .font(ui_style::font(&t))
@@ -1036,6 +1286,9 @@ impl Browser {
                     "down" => {
                         if total > 0 {
                             host.command_palette.selected = (host.command_palette.selected + 1) % total;
+                            host.command_palette
+                                .scroll
+                                .scroll_to_item(host.command_palette.selected);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -1044,6 +1297,9 @@ impl Browser {
                         if total > 0 {
                             host.command_palette.selected =
                                 (host.command_palette.selected + total - 1) % total;
+                            host.command_palette
+                                .scroll
+                                .scroll_to_item(host.command_palette.selected);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -1058,69 +1314,123 @@ impl Browser {
                         cx.stop_propagation();
                     }
                     "enter" => {
+                        let new_tab = event.keystroke.modifiers.control;
                         if let Some(id) = active_action_id {
                             host.execute_palette_command(id, window, cx);
                         } else if let Some(path) = active_jump_path.clone() {
-                            host.close_command_palette(window, cx);
-                            host.navigate(path, cx);
+                            host.navigate_jump_dir(path, new_tab, window, cx);
                         }
                         cx.stop_propagation();
                     }
                     _ => {}
                 }
             }))
+            // Sleek single-row Spotlight search header with integrated segmented mode toggle
             .child(
                 div()
                     .w_full()
-                    .px(px(12.))
-                    .pt(px(10.))
-                    .pb(px(8.))
+                    .h(px(50.))
+                    .px(px(14.))
                     .border_b_1()
                     .border_color(rgb(divider))
                     .flex()
-                    .flex_col()
-                    .gap(px(8.))
+                    .items_center()
+                    .gap(px(10.))
+                    .child(ui_style::glyph(
+                        if mode == PaletteMode::Commands {
+                            Glyph::Search
+                        } else {
+                            Glyph::Folder
+                        },
+                        16.,
+                        t.accent,
+                    ))
                     .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(mode_pill(PaletteMode::Commands, "快捷命令", "Ctrl+K"))
-                                    .child(mode_pill(PaletteMode::FrecencyJump, "高频目录跳转", "Ctrl+J")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(t.muted))
-                                    .child("Tab 切换 · ↑↓ 选择 · Enter 执行"),
-                            ),
+                            .child(self.command_palette.input.clone()),
                     )
+                    .when(has_query, |d| {
+                        d.child(
+                            div()
+                                .id("palette-clear-query")
+                                .size(px(22.))
+                                .flex_none()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(move |s| s.bg(rgb(seg_track)))
+                                .on_click(cx.listener(|host, _, _, cx| {
+                                    host.command_palette.input.update(cx, |i, cx| {
+                                        i.buffer.text.clear();
+                                        i.buffer.selection = 0..0;
+                                        i.buffer.anchor = 0;
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(ui_style::glyph(Glyph::Close, 11., t.muted)),
+                        )
+                    })
                     .child(
                         div()
-                            .w_full()
-                            .h(px(34.))
-                            .child(self.command_palette.input.clone()),
+                            .flex_none()
+                            .p(px(2.))
+                            .rounded(px(8.))
+                            .bg(rgb(seg_track))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(seg_btn(PaletteMode::Commands, "命令"))
+                            .child(seg_btn(PaletteMode::FrecencyJump, "直达")),
                     ),
             )
-            .child(list);
+            .child(list)
+            // Sleek footer bar matching Launcher design language
+            .child(
+                div()
+                    .w_full()
+                    .h(px(34.))
+                    .px(px(14.))
+                    .border_t_1()
+                    .border_color(rgb(divider))
+                    .bg(ui_style::surface(&t, t.raised))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.muted))
+                    .child(format!("共 {total} 项"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Enter")).child(if mode == PaletteMode::Commands { "执行" } else { "跳转" }))
+                            .when(mode == PaletteMode::FrecencyJump, |d| {
+                                d.child(div().flex().items_center().gap(px(4.)).child(keycap("Ctrl+Enter")).child("新标签"))
+                            })
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Tab")).child("切换"))
+                            .child(div().flex().items_center().gap(px(4.)).child(keycap("Esc")).child("关闭")),
+                    ),
+            );
 
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .occlude()
-                .pt(px(72.))
+                .pt(px(64.))
                 .px(px(16.))
                 .flex()
                 .items_start()
                 .justify_center()
-                .bg(rgba(0x00000040))
+                .bg(rgba(0x0000002c))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|host, _, window, cx| {

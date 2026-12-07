@@ -127,8 +127,8 @@ impl Session {
             return Err("Native helper is not ready".into());
         }
         // Call from the foreground UI input handler, never a background auto-popup.
-        unsafe { AllowSetForegroundWindow(pid) }
-            .map_err(|e| format!("Foreground grant for native menu helper was denied: {e}"))?;
+        if unsafe { AllowSetForegroundWindow(pid) }.is_err() { let _ = unsafe { AllowSetForegroundWindow(u32::MAX) }; }
+        // Best-effort foreground grant: do not fail native menu popup if Windows denies transfer.
         self.tx
             .try_send(Command::Show {
                 token: self.token,
@@ -141,7 +141,7 @@ impl Session {
     pub fn choose(&self,index:u32,x:i32,y:i32)->Result<(),String>{
         if self.mode!=Mode::Interactive || index>=128 {return Err("Audit or invalid index cannot select Shell entries".into())}
         let pid=self.pid.load(Ordering::Acquire);if pid==0{return Err("Native helper is not ready".into())}
-        unsafe {AllowSetForegroundWindow(pid)}.map_err(|e|e.to_string())?;
+        if unsafe { AllowSetForegroundWindow(pid) }.is_err() { let _ = unsafe { AllowSetForegroundWindow(u32::MAX) }; }
         self.tx.try_send(Command::Choose{token:self.token,index,x,y}).map_err(|e|e.to_string())
     }
     pub fn expand(&self,node:u32)->Result<(),String>{

@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod presentation;
 #[path = "audio_waveform_pcm.rs"]
 mod pcm;
+#[path = "audio_waveform_mf_stream.rs"]
+mod waveform_mf_stream;
 #[path = "audio_waveform_worker.rs"]
 mod waveform;
 pub(crate) use waveform::change_time as file_change_time;

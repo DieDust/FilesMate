@@ -56,6 +56,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
     fn GetAsyncKeyState(key: i32) -> i16;
+    fn SetCapture(h: Raw) -> Raw;
     fn ReleaseCapture() -> i32;
     fn GetCapture() -> Raw;
     fn GetWindowThreadProcessId(h: Raw, pid: *mut u32) -> u32;
@@ -301,6 +302,24 @@ pub fn left_button_down() -> bool {
 }
 pub fn owns_capture(owner: isize) -> bool {
     owner != 0 && unsafe { GetCapture() == owner as Raw }
+}
+/// Reclaim mouse capture for `owner` when a fast click-to-activate drag from an
+/// unfocused window momentarily lost capture while the physical left button is
+/// still held down. Never steals capture already owned by another window.
+pub fn ensure_capture(owner: isize) -> bool {
+    if owner == 0 || !left_button_down() {
+        return false;
+    }
+    if owns_capture(owner) {
+        return true;
+    }
+    unsafe {
+        if !IsWindow(Some(HWND(owner as Raw))).as_bool() || !GetCapture().is_null() {
+            return false;
+        }
+        let _ = SetCapture(owner as Raw);
+        GetCapture() == owner as Raw
+    }
 }
 pub fn release_owned_capture(owner: isize) -> bool {
     unsafe {
@@ -832,7 +851,7 @@ fn preflight_cancelled(guard: &Option<(Cancel, Cancel)>) -> bool {
     guard.as_ref().is_some_and(|(press, source)| press.is_cancelled() || source.is_cancelled())
 }
 fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<PathBuf>>, guard: Option<(Cancel, Cancel)>, preview:Option<Arc<preview::Preview>>) -> Result<Handoff, String> {
-    if preflight_cancelled(&guard) || (guard.is_some() && !owns_capture(owner)) || !left_button_down() {
+    if preflight_cancelled(&guard) || !left_button_down() || (guard.is_some() && !ensure_capture(owner)) {
         return Err("鼠标左键已释放；没有启动原生拖出".into());
     }
     let bytes = payload(&files)?;
@@ -909,7 +928,11 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                     // InputAttachment joins only the source queue. Keep its OS
                     // capture through all expensive preparation/image work, then
                     // release immediately before the unchanged OLE handoff.
-                    if preflight_cancelled(&guard) || !owns_capture(owner)
+                    // During fast unfocused click-to-activate drags, Windows may
+                    // drop capture to NULL while the physical button stays down;
+                    // only refuse if another window owns capture or the press ended.
+                    let capture_ok = owns_capture(owner) || unsafe { GetCapture().is_null() };
+                    if preflight_cancelled(&guard) || !capture_ok
                         || !left_button_down() || !release_owned_capture(owner)
                         || preflight_cancelled(&guard) || !left_button_down() {
                         return Err("Native drag press ended before OLE handoff".into());

@@ -3,6 +3,7 @@
 //! so modern Windows 11 asynchronous COM dialogs (Chrome, Edge, Office, Notepad, WinForms, Electron)
 //! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
 use std::{
+    collections::HashMap,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -16,18 +17,19 @@ use std::{
 };
 use windows::core::BOOL;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, RECT, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
         DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
         GetClassNameW, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-        IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, PostMessageW, PostThreadMessageW,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        TranslateMessage, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT,
-        WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW,
+        PostThreadMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
+        WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WM_TIMER,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
 
@@ -580,11 +582,90 @@ fn trigger_dialog_ok(dialog: HWND) -> Result<(), String> {
         .map_err(|e| format!("无法提交对话框操作：{e}"))
 }
 
+static CLOAKED_DIALOGS: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
+
+fn cloaked_map() -> &'static Mutex<HashMap<isize, bool>> {
+    CLOAKED_DIALOGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Visually cloak a third-party `#32770` file dialog (`WS_EX_LAYERED` + `alpha = 0`) while keeping
+/// its modal message loop alive and responsive to `WM_SETTEXT` / `WM_COMMAND`.
+pub fn cloak_dialog(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let had_layered = (ex & (WS_EX_LAYERED.0 as isize)) != 0;
+    if !had_layered {
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as isize));
+        }
+    }
+    let ok = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA) }.is_ok();
+    if ok {
+        if let Ok(mut map) = cloaked_map().lock() {
+            map.entry(raw_hwnd).or_insert(had_layered);
+        }
+    }
+    ok
+}
+
+/// Restore a previously cloaked `#32770` dialog back to 100% opaque visibility.
+pub fn uncloak_dialog(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let had_layered = cloaked_map()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&raw_hwnd));
+    let hwnd = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+    if had_layered == Some(false) {
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let stripped = ex & !(WS_EX_LAYERED.0 as isize);
+        if stripped != ex {
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+/// Safety net: restore every cloaked dialog on shutdown or disable so no hidden dialog is ever orphaned.
+pub fn uncloak_all() {
+    let hwnds: Vec<isize> = cloaked_map()
+        .lock()
+        .ok()
+        .map(|map| map.keys().copied().collect())
+        .unwrap_or_default();
+    for h in hwnds {
+        uncloak_dialog(h);
+    }
+}
+
 /// Focus an open external dialog window (e.g. when switching back from FilesMate picker).
 pub fn focus_dialog(raw_hwnd: isize) {
     if raw_hwnd == 0 {
         return;
     }
+    uncloak_dialog(raw_hwnd);
     let dialog = HWND(raw_hwnd as *mut _);
     if unsafe { IsWindow(Some(dialog)) }.as_bool() {
         let _ = unsafe { SetForegroundWindow(dialog) };
@@ -599,6 +680,7 @@ pub fn cancel_dialog(raw_hwnd: isize) {
     }
     let dialog = HWND(raw_hwnd as *mut _);
     if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        uncloak_dialog(raw_hwnd);
         return;
     }
     let cancel_btn = unsafe { GetDlgItem(Some(dialog), IDCANCEL) }.ok();
@@ -607,6 +689,15 @@ pub fn cancel_dialog(raw_hwnd: isize) {
     if unsafe { PostMessageW(Some(dialog), WM_COMMAND, wparam, lparam) }.is_err() {
         let _ = unsafe { PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
+    // Safety net: if the dialog stayed open (e.g. app confirmation prompt), uncloak it after 300ms.
+    let _ = thread::Builder::new().name("fm-dialog-uncloak-guard".into()).spawn(move || {
+        thread::sleep(Duration::from_millis(320));
+        if is_dialog_alive(raw_hwnd) {
+            uncloak_dialog(raw_hwnd);
+        } else if let Ok(mut map) = cloaked_map().lock() {
+            map.remove(&raw_hwnd);
+        }
+    });
 }
 
 /// Navigate an open third-party Windows Common File Dialog to `folder` without closing it.
@@ -684,7 +775,21 @@ pub fn submit_paths_to_dialog(raw_hwnd: isize, paths: &[PathBuf]) -> Result<(), 
     send_str_to_edit(edit, &quoted)?;
     thread::sleep(Duration::from_millis(60));
     trigger_dialog_ok(dialog)?;
+    schedule_uncloak_if_still_open(raw_hwnd);
     Ok(())
+}
+
+fn schedule_uncloak_if_still_open(raw_hwnd: isize) {
+    let _ = thread::Builder::new().name("fm-dialog-submit-guard".into()).spawn(move || {
+        thread::sleep(Duration::from_millis(650));
+        if is_dialog_alive(raw_hwnd) {
+            // e.g. overwrite confirmation or extension filter warning — make sure user can see it!
+            uncloak_dialog(raw_hwnd);
+            focus_dialog(raw_hwnd);
+        } else if let Ok(mut map) = cloaked_map().lock() {
+            map.remove(&raw_hwnd);
+        }
+    });
 }
 
 /// Hand off a single file or folder path picked in FilesMate directly into the third-party dialog and commit it.
@@ -696,7 +801,6 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
     if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
         return Err("目标系统对话框已关闭".into());
     }
-    let _ = unsafe { SetForegroundWindow(dialog) };
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_text_to_edit(edit, path)?;
     thread::sleep(Duration::from_millis(60));
@@ -713,6 +817,7 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
             let _ = trigger_dialog_ok(dialog);
         }
     }
+    schedule_uncloak_if_still_open(raw_hwnd);
     Ok(())
 }
 
@@ -793,8 +898,18 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
         return;
     }
     let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
-    let (left, top, width, height) =
-        compute_dock_rect_in_work(target, bar_height_logical, w_left, w_top, w_right, w_bottom);
+    let effective_target = DialogRect {
+        dpi: unsafe { GetDpiForWindow(hwnd) }.max(target.dpi).max(96),
+        ..target
+    };
+    let (left, top, width, height) = compute_dock_rect_in_work(
+        effective_target,
+        bar_height_logical,
+        w_left,
+        w_top,
+        w_right,
+        w_bottom,
+    );
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let desired = ex
@@ -816,7 +931,8 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
     }
 }
 
-/// Center a FilesMate handoff dialog topmost over the target external dialog so background focus locks never hide it.
+/// Center a FilesMate handoff picker cleanly in front of the target external dialog
+/// without leaving WS_EX_TOPMOST stuck (so Space Quick Preview windows render cleanly on top!).
 pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f32, logical_h: f32) {
     if picker_hwnd == 0 {
         return;
@@ -826,14 +942,18 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
         return;
     }
     let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
-    let scale = target.scale();
-    let width = ((logical_w * scale).round() as i32).min((w_right - w_left - 24).max(480));
-    let height = ((logical_h * scale).round() as i32).min((w_bottom - w_top - 24).max(380));
+    // Use the picker window's own Per-Monitor V2 DPI when higher than a legacy
+    // DPI-unaware external dialog's 96 DPI so the picker never shrinks on High-DPI monitors.
+    let scale = (unsafe { GetDpiForWindow(hwnd) }.max(target.dpi).max(96) as f32) / 96.0;
+    let width = ((logical_w * scale).round() as i32).min((w_right - w_left - 24).max(720));
+    let height = ((logical_h * scale).round() as i32).min((w_bottom - w_top - 24).max(480));
     let cx = target.left + target.width() / 2;
     let cy = target.top + target.height() / 2;
     let left = (cx - width / 2).clamp(w_left + 12, (w_right - width - 12).max(w_left));
     let top = (cy - height / 2).clamp(w_top + 12, (w_bottom - height - 12).max(w_top));
     unsafe {
+        // Briefly raise to TOPMOST to defeat Windows foreground lock, then release to NOTOPMOST
+        // so Space Quick Preview and context menus appear naturally above the picker!
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -842,6 +962,15 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
             width,
             height,
             SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = SetForegroundWindow(hwnd);
         let _ = BringWindowToTop(hwnd);
@@ -880,6 +1009,7 @@ pub fn make_no_activate_topmost(companion_hwnd: isize) {
 struct HookState {
     tx: SyncSender<CompanionEvent>,
     tracked_hwnd: AtomicIsize,
+    tracked_pid: AtomicU32,
     tracked_rect: Mutex<Option<DialogRect>>,
     own_companion_hwnd: AtomicIsize,
 }
@@ -910,6 +1040,7 @@ fn root_hwnd(hwnd: HWND) -> HWND {
 
 fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
     let prev = state.tracked_hwnd.swap(dialog.hwnd, Ordering::AcqRel);
+    state.tracked_pid.store(dialog.pid, Ordering::Release);
     let mut rect_guard = state.tracked_rect.lock().ok();
     let changed_rect = rect_guard.as_deref().copied().flatten() != Some(dialog.rect);
     if let Some(slot) = rect_guard.as_deref_mut() {
@@ -927,6 +1058,7 @@ fn emit_detached(state: &HookState, hwnd: isize) {
         return;
     }
     state.tracked_hwnd.store(0, Ordering::Release);
+    state.tracked_pid.store(0, Ordering::Release);
     if let Ok(mut slot) = state.tracked_rect.lock() {
         *slot = None;
     }
@@ -963,23 +1095,22 @@ fn scan_active_dialog() {
         }
     }
 
-    // 2. Check if our own process (companion bar or FilesMate handoff picker) is currently focused.
-    let fg_is_own = if !fg_root.0.is_null() {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(fg_root, Some(&mut pid)) };
-        pid == std::process::id()
-    } else {
-        false
-    };
+    // 2. Check foreground process ownership (own process OR the tracked dialog's own process).
+    let mut fg_pid = 0u32;
+    if !fg_root.0.is_null() {
+        unsafe { GetWindowThreadProcessId(fg_root, Some(&mut fg_pid)) };
+    }
+    let fg_is_own = fg_pid != 0 && fg_pid == std::process::id();
 
-    // 3. If we already have a tracked dialog, keep it alive if it is still visible (either while our own UI is active, or when fg is empty).
+    // 3. If we already have a tracked dialog, keep it attached while it is alive AND foreground
+    //    is own process, empty, or the dialog's own app (prevents transient Chrome/Edge focus bounce!).
     if tracked != 0 {
         if let Some(dialog) = classify_dialog(tracked) {
-            if fg_is_own || fg_root.0.is_null() {
+            if fg_is_own || fg_root.0.is_null() || fg_pid == dialog.pid {
                 emit_attached_or_updated(state, dialog);
                 return;
             }
-            // Foreground moved to another unrelated external app: detach cleanly.
+            // Foreground moved to another unrelated third-party app: detach cleanly.
             emit_detached(state, tracked);
             return;
         } else {
@@ -1028,7 +1159,8 @@ fn handle_win_event(event: u32, hwnd: HWND) {
             } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-                if pid != std::process::id() {
+                let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
+                if pid != std::process::id() && (tracked_pid == 0 || pid != tracked_pid) {
                     emit_detached(state, tracked);
                 }
             }
@@ -1090,6 +1222,7 @@ impl Watcher {
             *slot = Some(HookState {
                 tx,
                 tracked_hwnd: AtomicIsize::new(0),
+                tracked_pid: AtomicU32::new(0),
                 tracked_rect: Mutex::new(None),
                 own_companion_hwnd: AtomicIsize::new(0),
             });

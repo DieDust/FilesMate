@@ -499,6 +499,10 @@ pub(crate) fn schedule_memory_release(cx: &mut App) {
 
 impl Browser {
     pub(super) fn request_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_picker() {
+            self.picker_cancel(None, cx);
+            return true;
+        }
         if self.session_close_hidden && self.session_closing.is_some() {return false;}
         if compact_owns_window_close(cx){return false;}
         if !workspace_host::panes_close_idle(self,cx) {

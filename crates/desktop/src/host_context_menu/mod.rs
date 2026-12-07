@@ -320,6 +320,9 @@ impl Browser {
             return self.show_copy_only_file_context(cx);
         }
         if native {
+            if !window.is_window_active() {
+                window.activate_window();
+            }
             self.file_context_warm.clear();
             self.file_context.full_menu = Some(FullMenuRequest::new());
         } else {
@@ -1531,8 +1534,26 @@ impl Browser {
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
         if self.file_context.full_menu_failed && let Some(last) = view_model.items.len().checked_sub(1) {
-            view_model.items.insert(last, Item::heading(
-                fm_settings::localization::tr("context.compact.full_menu_failed")));
+            let reason_heading = match self.file_context.native_error.as_deref() {
+                Some(err) if err.contains("Reparse") || err.contains("重解析") || err.contains("链接") => {
+                    "无法打开 Windows 完整菜单（目标位于链接目录）".to_string()
+                }
+                Some(err) if err.contains("Mixed-parent") => {
+                    "无法打开 Windows 完整菜单（跨目录多选不支持）".to_string()
+                }
+                Some(err) if err.contains("timeout") || err.contains("timed out") || err.contains("超时") => {
+                    "无法打开 Windows 完整菜单（系统响应超时）".to_string()
+                }
+                Some(err) if err.contains("Access") || err.contains("拒绝访问") || err.contains("os error 5") => {
+                    "无法打开 Windows 完整菜单（权限受限）".to_string()
+                }
+                Some(err) if !err.trim().is_empty() => {
+                    let short: String = err.trim().chars().take(28).collect();
+                    format!("{}（{short}）", fm_settings::localization::tr("context.compact.full_menu_failed"))
+                }
+                _ => fm_settings::localization::tr("context.compact.full_menu_failed").to_string(),
+            };
+            view_model.items.insert(last, Item::heading(reason_heading));
         }
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
