@@ -3079,5 +3079,17 @@
   "launcher.copy_name": "複製檔案名稱",
   "launcher.search_parent": "在所在資料夾中搜尋",
   "launcher.opening_app": "正在開啟…",
-  "preview.reader.reset_zoom": "重設閱讀縮放（Ctrl+0）"
+  "preview.reader.reset_zoom": "重設閱讀縮放（Ctrl+0）",
+  "回收站已清空": "資源回收筒已清空",
+  "清空回收站失败": "清空資源回收筒失敗",
+  "已取消清空回收站": "已取消清空資源回收筒",
+  "正在永久删除 {count} 个项目…": "正在永久刪除 {count} 個項目…",
+  "正在永久清空所有驱动器的回收站…": "正在永久清空所有磁碟機的資源回收筒…",
+  "已清理 {done} / {total} 项": "已清理 {done} / {total} 項",
+  "已清理 {done} / {total} 项 · {done_size} / {total_size}": "已清理 {done} / {total} 項 · {done_size} / {total_size}",
+  "已永久清理 {count} 个项目": "已永久清理 {count} 個項目",
+  "已永久清理 {count} 个项目 · {size}": "已永久清理 {count} 個項目 · {size}",
+  "已用时 {seconds} 秒": "已用時 {seconds} 秒",
+  "回收站当前为空": "資源回收筒目前為空",
+  "删除可能已部分生效，列表已同步或可手动刷新核对。": "刪除可能已部分生效，清單已同步或可手動重新整理核對。"
 }

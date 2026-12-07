@@ -571,6 +571,43 @@ impl Provider for WindowsProvider {
             SHEmptyRecycleBinW(None,PCWSTR::null(),SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND)
         }.map_err(native))
     }
+    fn empty_confirmed_with_progress(
+        &mut self,
+        scope: EmptyScope,
+        cancel: &Cancel,
+        progress: &(dyn Fn(EmptyProgress) + Send + Sync),
+    ) -> Result<(), Failure> {
+        match scope { EmptyScope::CurrentUserAllDrives => {} }
+        confirmed_empty_with_monitor(
+            cancel,
+            std::time::Duration::from_millis(120),
+            query_recycle_bin_totals,
+            progress,
+            || {
+                unsafe {
+                    SHEmptyRecycleBinW(
+                        None,
+                        PCWSTR::null(),
+                        SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+                    )
+                }
+                .map_err(native)
+            },
+        )
+    }
+}
+
+fn query_recycle_bin_totals() -> Option<(u64, u64)> {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.ok()?;
+    Some((
+        u64::try_from(info.i64NumItems.max(0)).unwrap_or(0),
+        u64::try_from(info.i64Size.max(0)).unwrap_or(0),
+    ))
 }
 
 // The injectable call is exercised only with mocks in tests, never the real bin.
@@ -583,6 +620,81 @@ fn confirmed_empty(cancel:&Cancel,run:impl FnOnce()->Result<(),Failure>)->Result
         failure.kind = ErrorKind::OutcomeUnknown;
         failure
     })
+}
+
+fn confirmed_empty_with_monitor(
+    cancel: &Cancel,
+    poll_interval: std::time::Duration,
+    query: impl Fn() -> Option<(u64, u64)> + Sync,
+    progress: &(dyn Fn(EmptyProgress) + Send + Sync),
+    run: impl FnOnce() -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if cancel.is_cancelled() {
+        return Err(Failure::new(ErrorKind::Cancelled, "Cancelled before emptying"));
+    }
+    let initial = query().filter(|&(items, bytes)| items > 0 || bytes > 0);
+    if let Some((total_items, total_bytes)) = initial {
+        progress(EmptyProgress {
+            completed_items: 0,
+            total_items,
+            completed_bytes: 0,
+            total_bytes,
+        });
+    }
+    let done = (Mutex::new(false), std::sync::Condvar::new());
+    let done_ref = &done;
+    let query_ref = &query;
+    let result = std::thread::scope(|scope| {
+        let monitor = initial.map(|(total_items, total_bytes)| {
+            scope.spawn(move || {
+                let (lock, cvar) = done_ref;
+                let mut last_items = 0u64;
+                let mut last_bytes = 0u64;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    let (guard, _) = cvar
+                        .wait_timeout(finished, poll_interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = guard;
+                    if *finished {
+                        break;
+                    }
+                    drop(finished);
+                    if let Some((rem_items, rem_bytes)) = query_ref() {
+                        // Never report 100% completion before the system call actually returns.
+                        let item_cap = total_items.saturating_sub(1);
+                        let byte_cap = total_bytes.saturating_sub(1);
+                        let done_items = total_items.saturating_sub(rem_items).min(item_cap);
+                        let done_bytes = total_bytes.saturating_sub(rem_bytes).min(byte_cap);
+                        let next_items = last_items.max(done_items);
+                        let next_bytes = last_bytes.max(done_bytes);
+                        if next_items != last_items || next_bytes != last_bytes {
+                            last_items = next_items;
+                            last_bytes = next_bytes;
+                            progress(EmptyProgress {
+                                completed_items: next_items,
+                                total_items,
+                                completed_bytes: next_bytes,
+                                total_bytes,
+                            });
+                        }
+                    }
+                    finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+        });
+        let outcome = confirmed_empty(cancel, run);
+        {
+            let (lock, cvar) = &done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = monitor {
+            let _ = handle.join();
+        }
+        outcome
+    });
+    result
 }
 
 /// Pin destination ancestry against rename and reject redirected destinations.
@@ -1264,5 +1376,53 @@ mod tests {
         )));
         assert_eq!(error.kind, ErrorKind::Permission);
         assert_eq!(error.hresult, Some(0x80070005u32 as i32));
+    }
+    #[test]
+    fn empty_monitor_returns_immediately_for_fast_completion() {
+        let reported = Mutex::new(Vec::new());
+        let started = std::time::Instant::now();
+        let result = confirmed_empty_with_monitor(
+            &Cancel::default(),
+            std::time::Duration::from_secs(5),
+            || Some((2, 100)),
+            &|step| reported.lock().unwrap().push(step),
+            || Ok(()),
+        );
+        assert!(result.is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "fast empty must not wait for poll interval"
+        );
+        let steps = reported.lock().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].total_items, 2);
+        assert_eq!(steps[0].completed_items, 0);
+    }
+    #[test]
+    fn empty_monitor_reports_monotonic_progress_without_premature_completion() {
+        let remaining = std::sync::atomic::AtomicU64::new(10);
+        let reported = Mutex::new(Vec::new());
+        let result = confirmed_empty_with_monitor(
+            &Cancel::default(),
+            std::time::Duration::from_millis(10),
+            || {
+                let rem = remaining.load(Ordering::SeqCst);
+                Some((rem, rem * 100))
+            },
+            &|step| reported.lock().unwrap().push(step),
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                remaining.store(4, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                remaining.store(0, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        let steps = reported.lock().unwrap();
+        assert!(steps.len() >= 2, "expected incremental progress updates");
+        assert!(steps.iter().all(|s| s.completed_items < s.total_items));
+        assert!(steps.last().unwrap().completed_items >= 6);
     }
 }

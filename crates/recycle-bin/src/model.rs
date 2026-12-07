@@ -120,6 +120,42 @@ pub struct RestoreItemReport {
     pub error: Option<Failure>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EmptyProgress {
+    pub completed_items: u64,
+    pub total_items: u64,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl EmptyProgress {
+    pub fn to_detail(self) -> Option<fm_contracts::OperationProgressDetail> {
+        (self.total_items > 0).then_some(fm_contracts::OperationProgressDetail::Steps {
+            completed: self.completed_items.min(self.total_items),
+            total: self.total_items,
+            source: None,
+        })
+    }
+
+    pub fn from_operation_progress(progress: &OperationProgress) -> Option<Self> {
+        let (completed_items, total_items) = match &progress.detail {
+            Some(fm_contracts::OperationProgressDetail::Steps {
+                completed, total, ..
+            }) => (*completed, *total),
+            _ => (0, 0),
+        };
+        if total_items == 0 && progress.total_bytes == 0 {
+            return None;
+        }
+        Some(Self {
+            completed_items: completed_items.min(total_items),
+            total_items,
+            completed_bytes: progress.completed_bytes.min(progress.total_bytes),
+            total_bytes: progress.total_bytes,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EmptyScope {
     /// Current user's bin across all drives. Confirmation must say all drives.

@@ -85,12 +85,13 @@ impl Browser {
         let t = self.view_presentation_theme(cx);
         let m = ui_style::Metrics::new(&theme);
         let session = self.tabs[self.active].session.id;
-        let (total, ticket, selected, status, error, refresh_required) = {
+        let (total, ticket, selected, status, error, refresh_required, empty_feedback, load_state) = {
             let hub = self.operations.read(cx);
             let page = hub.recycle.page(session);
+            let feedback = hub.recycle.empty_feedback(session).cloned();
             let status = page.map(|p| {
                 if p.running {
-                    if let Some(progress) = &p.progress { return super::progress_text(&progress.phase); }
+                    if let Some(progress) = &p.progress { return super::progress_label(progress); }
                     if hub.recycle.emptying(session) {return fm_settings::localization::tr("正在清空回收站…").into();}
                     return fm_settings::localization::tr(if matches!(p.load, LoadState::Loading) {
                         "正在读取回收站…"
@@ -108,7 +109,8 @@ impl Browser {
             }).unwrap_or_else(|| fm_settings::localization::tr("回收站页已关闭").into());
             (page.map_or(0, |p| p.entries.len()), page.and_then(|p| p.ticket),
                 page.map_or(0, |p| p.selected_count()), status, page.and_then(|p| p.error.clone()),
-                hub.recycle.refresh_required(session))
+                hub.recycle.refresh_required(session), feedback,
+                page.map(|p| p.load.clone()).unwrap_or(LoadState::Unknown))
         };
         let projection = self.recycle_projection(cx);
         let count = projection.as_ref().map_or(0, |p| p.sources.len());
@@ -261,6 +263,26 @@ impl Browser {
             })).track_scroll(self.tabs[self.active].scroll.clone()).w(px(extent)).h_full();
         let list = semantic::element(list, 56501, 1, fm_platform_windows::accessibility::Role::ListBox,
             fm_settings::localization::tr("回收站项目"), Some(semantic::Route::RecycleList {session}), None, frame);
+        let emptying_now = empty_feedback.as_ref().is_some_and(empty_motion::EmptyFeedback::is_emptying);
+        let motion_ok = empty_motion::motion_enabled(&theme);
+        let list_view = if emptying_now {
+            if let Some(empty_motion::EmptyFeedback::Emptying { operation, .. }) = &empty_feedback {
+                if motion_ok {
+                    div().size_full().child(list).with_animation(
+                        ("recycle-list-dim", *operation),
+                        Animation::new(std::time::Duration::from_millis(160))
+                            .with_easing(ui_style::motion::ease_out),
+                        |el, delta| el.opacity(1.0 - 0.72 * delta),
+                    ).into_any_element()
+                } else {
+                    div().size_full().opacity(0.32).child(list).into_any_element()
+                }
+            } else {
+                list.into_any_element()
+            }
+        } else {
+            list.into_any_element()
+        };
         // One horizontal viewport contains both header and virtual list. Vertical
         // scrolling stays on the existing tab handle used by keyboard selection.
         let pointer_owner = cx.weak_entity();
@@ -288,7 +310,7 @@ impl Browser {
                 w.on_mouse_event(move |event: &MouseMoveEvent, phase, w, cx| {
                     if phase == DispatchPhase::Capture && owner.update(cx, |s, cx| s.recycle_marquee_update(event, w, cx)).unwrap_or(false) { cx.stop_propagation(); }
                 });
-            }).absolute().size_full()).child(list).child(marquee);
+            }).absolute().size_full()).child(list_view).child(marquee);
         let mut table = div().id("recycle-table-scroll").flex_1().min_w_0().min_h_0()
             .track_scroll(&self.tabs[self.active].horizontal)
             .overflow_x_scroll()
@@ -309,7 +331,8 @@ impl Browser {
         let bar = div().w(px(12.)).h_full().flex_shrink_0().flex().flex_col()
             .child(div().h(px(header_height)).flex_shrink_0())
             .child(div().flex_1().min_h_0().child(bar));
-        let empty_hint = (count == 0 && error.is_none()).then(|| {
+        let empty_completed = matches!(&empty_feedback, Some(empty_motion::EmptyFeedback::Completed { .. }));
+        let empty_hint = (!emptying_now && !empty_completed && count == 0 && error.is_none()).then(|| {
             if status.is_empty() {
                 fm_settings::localization::tr("没有匹配项").to_owned()
             } else {
@@ -321,10 +344,28 @@ impl Browser {
             div().relative().flex_1().min_w_0().min_h_0().flex().flex_col()
                 .child(div().flex_1().min_w_0().min_h_0().flex().child(table).child(bar))
                 .child(horizontal), &theme)
+            .when_some(empty_feedback.as_ref().filter(|f| f.is_emptying()), |table, feedback| {
+                table.child(self.render_recycle_emptying_overlay(feedback, header_height, &theme, frame))
+            })
+            .when_some(
+                empty_feedback.as_ref().filter(|f| f.is_completed() && count == 0 && error.is_none()),
+                |table, feedback| {
+                    table.child(self.render_recycle_completed_overlay(feedback, header_height, &theme, frame))
+                },
+            )
             .when_some(empty_hint.as_ref(), |table, label| {
+                let steady_empty = matches!(load_state, LoadState::Empty);
                 let text = div().absolute().inset_0().top(px(header_height))
-                    .flex().items_center().justify_center().px(px(m.gap))
-                    .text_color(rgb(theme.muted)).child(label.clone());
+                    .flex().flex_col().items_center().justify_center().gap(px(10.)).px(px(m.gap))
+                    .when(steady_empty, |d| {
+                        d.child(
+                            div().size(px(44.)).rounded_full().flex().items_center().justify_center()
+                                .bg(rgba((theme.muted << 8) | 0x16))
+                                .border_1().border_color(rgba((theme.border << 8) | 0x60))
+                                .child(ui_style::glyph(ui_catalog::Glyph::Recycle, 19., theme.muted)),
+                        )
+                    })
+                    .child(div().text_color(rgb(theme.muted)).child(label.clone()));
                 table.child(semantic::element(text, 56504, 1,
                     fm_platform_windows::accessibility::Role::Label, label.clone(), None, None, frame))
             });
@@ -332,7 +373,7 @@ impl Browser {
             if selected == 0 { "{count} 项" } else { "{count} 项 · 已选 {selected} 项" },
             &[("count", count_label), ("selected", selected.to_string())],
         );
-        let footer_text = if status.is_empty() || empty_hint.is_some() { summary } else { format!("{status} · {summary}") };
+        let footer_text = if status.is_empty() || empty_hint.is_some() || empty_completed { summary } else { format!("{status} · {summary}") };
         let status_actions = div().flex().items_center().gap(px(m.gap))
             .when(self.chrome_action_enabled("recycle-cancel", cx), |actions| {
                 actions.child(self.command_button("recycle-cancel", "", |s, cx| {
@@ -341,15 +382,20 @@ impl Browser {
             })
             .child(self.render_main_recent(frame, cx));
         let footer = crate::chrome_ui::status(footer_text, status_actions.into_any_element(), &theme);
-        let notices = div().id("recycle-notices").min_h_0().max_h(px(row_height(&theme) * 3.))
-            .overflow_y_scroll()
-            .when(refresh_required, |d| d.child(div().px(px(m.gap)).text_color(rgb(theme.muted))
-                .child(fm_settings::localization::tr("数据可能已变化，请刷新后再恢复。"))))
-            .when_some(error, |d, e| d.child(div().px(px(m.gap)).text_color(rgb(theme.danger)).child(failure_text(&e))));
-        let body = div().id("recycle-body").flex_1().min_w_0().min_h_0().flex().flex_col()
-            .child(notices)
+        // Fixed-position notice stack anchored inside recycle-body so notices never reflow
+        // or push the Details table header and item list.
+        let fixed_notices = self.render_recycle_fixed_notices(
+            session,
+            refresh_required,
+            error.as_ref(),
+            empty_feedback.as_ref(),
+            &theme,
+            frame,
+            cx,
+        );
+        let body = div().id("recycle-body").relative().flex_1().min_w_0().min_h_0().flex().flex_col()
             .child(table)
-            ;
+            .when_some(fixed_notices, |body, notices| body.child(notices));
         let body = self.recycle_file_drop_target(body, CommandOrigin::List, 2, cx);
         let sidebar = self.render_main_sidebar(density, chrome_width, frame, cx);
         let sidebar = if shared_chrome { sidebar } else {
@@ -397,5 +443,671 @@ impl Browser {
         let root = self.with_operation_decision(root, w, frame, cx);
         semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
             "FilesMate", None, None, frame).root(workspace_host::pane_native_bridge(self)).into_any_element()
+    }
+
+    fn render_recycle_emptying_overlay(
+        &self,
+        feedback: &empty_motion::EmptyFeedback,
+        header_height: f32,
+        theme: &ThemeSnapshot,
+        frame: &semantic::Frame,
+    ) -> AnyElement {
+        let empty_motion::EmptyFeedback::Emptying {
+            operation,
+            started_at,
+            initial_items,
+            initial_bytes,
+            partial,
+            progress,
+            ..
+        } = feedback
+        else {
+            return div().into_any_element();
+        };
+        let op = *operation;
+        let animate = empty_motion::motion_enabled(theme);
+        let accent = theme.accent;
+        let elapsed = started_at.elapsed();
+        let (subtitle, elapsed_hint) = empty_motion::emptying_texts(
+            *initial_items,
+            *initial_bytes,
+            *partial,
+            *progress,
+            elapsed,
+            columns::format_size,
+        );
+        let ratio = empty_motion::progress_ratio(*initial_items, *initial_bytes, *progress);
+        let title_str = fm_settings::localization::tr("正在清空回收站…");
+        let accessible = match &elapsed_hint {
+            Some(hint) => format!("{title_str} · {subtitle} · {hint}"),
+            None => format!("{title_str} · {subtitle}"),
+        };
+
+        let icon_core = div()
+            .size(px(36.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba((accent << 8) | 0x1a))
+            .border_1()
+            .border_color(rgba((accent << 8) | 0x38))
+            .child(ui_style::glyph(ui_catalog::Glyph::Recycle, 16., accent));
+
+        let badge = if animate {
+            let halo = div()
+                .size(px(44.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .child(icon_core);
+            halo.with_animation(
+                ("recycle-empty-halo", op),
+                Animation::new(std::time::Duration::from_millis(1400)).repeat(),
+                move |el, delta| {
+                    let alpha = empty_motion::halo_alpha(delta);
+                    el.bg(rgba((accent << 8) | (alpha / 2)))
+                        .border_color(rgba((accent << 8) | alpha))
+                },
+            )
+            .into_any_element()
+        } else {
+            div()
+                .size(px(44.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba((accent << 8) | 0x0e))
+                .border_1()
+                .border_color(rgba((accent << 8) | 0x24))
+                .child(icon_core)
+                .into_any_element()
+        };
+
+        let track_bg = rgba((theme.border << 8) | 0x7a);
+        let bar = if let Some(fill_ratio) = ratio {
+            let fill = div()
+                .relative()
+                .h_full()
+                .w(relative(fill_ratio))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(accent));
+            let fill = if animate {
+                let on_accent = theme.on_accent;
+                fill.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(0.32))
+                        .rounded_full()
+                        .bg(rgba((on_accent << 8) | 0x42))
+                        .with_animation(
+                            ("recycle-empty-sheen", op),
+                            Animation::new(std::time::Duration::from_millis(1150)).repeat(),
+                            |el, delta| {
+                                let left = -0.35 + 1.4 * delta;
+                                el.left(relative(left))
+                            },
+                        ),
+                )
+                .into_any_element()
+            } else {
+                fill.into_any_element()
+            };
+            div()
+                .id("recycle-empty-progress-track")
+                .w_full()
+                .h(px(6.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(track_bg)
+                .child(fill)
+        } else {
+            let capsule = if animate {
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .rounded_full()
+                    .bg(rgb(accent))
+                    .with_animation(
+                        ("recycle-empty-indeterminate", op),
+                        Animation::new(std::time::Duration::from_millis(1350)).repeat(),
+                        |el, delta| {
+                            let (left, width) = empty_motion::indeterminate_capsule(delta);
+                            el.left(relative(left)).w(relative(width))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .h_full()
+                    .w(relative(0.38))
+                    .rounded_full()
+                    .opacity(0.68)
+                    .bg(rgb(accent))
+                    .into_any_element()
+            };
+            div()
+                .id("recycle-empty-progress-track")
+                .relative()
+                .w_full()
+                .h(px(6.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(track_bg)
+                .child(capsule)
+        };
+
+        let percent_tag = ratio.map(|r| format!("{}%", (r * 100.0).round() as u32));
+        let card = crate::notification_card::surface(theme, "recycle-empty-progress-card", 360.)
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(badge)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme.text))
+                                            .child(title_str),
+                                    )
+                                    .when_some(percent_tag, |row, pct| {
+                                        row.child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(theme.details_font_size))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(accent))
+                                                .child(pct),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme.details_font_size))
+                                    .text_color(rgb(theme.muted))
+                                    .whitespace_normal()
+                                    .child(subtitle),
+                            )
+                            .when_some(elapsed_hint, |col, hint| {
+                                col.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                                        .text_color(rgb(theme.muted))
+                                        .child(hint),
+                                )
+                            }),
+                    ),
+            )
+            .child(bar);
+
+        let card_el = if animate {
+            ui_style::appear(("recycle-empty-progress-appear", op), card, theme)
+        } else {
+            card.into_any_element()
+        };
+
+        let container = div()
+            .id("recycle-empty-progress-overlay")
+            .absolute()
+            .inset_0()
+            .top(px(header_height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .child(card_el);
+
+        semantic::element(
+            container,
+            56505,
+            1,
+            fm_platform_windows::accessibility::Role::Label,
+            accessible,
+            None,
+            None,
+            frame,
+        )
+        .into_any_element()
+    }
+
+    fn render_recycle_completed_overlay(
+        &self,
+        feedback: &empty_motion::EmptyFeedback,
+        header_height: f32,
+        theme: &ThemeSnapshot,
+        frame: &semantic::Frame,
+    ) -> AnyElement {
+        let empty_motion::EmptyFeedback::Completed {
+            operation,
+            removed_items,
+            removed_bytes,
+            partial,
+            ..
+        } = feedback
+        else {
+            return div().into_any_element();
+        };
+        let op = *operation;
+        let animate = empty_motion::motion_enabled(theme);
+        let accent = theme.accent;
+        let title_str = fm_settings::localization::tr("回收站已清空");
+        let subtitle_str = empty_motion::completed_subtitle(
+            *removed_items,
+            *removed_bytes,
+            *partial,
+            columns::format_size,
+        );
+        let accessible = format!("{title_str} · {subtitle_str}");
+
+        let content = div()
+            .id("recycle-empty-completed-card")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .px(px(18.))
+            .py(px(14.))
+            .child(
+                div()
+                    .size(px(44.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba((accent << 8) | 0x18))
+                    .border_1()
+                    .border_color(rgba((accent << 8) | 0x36))
+                    .child(ui_style::glyph(ui_catalog::Glyph::Check, 19., accent)),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.text))
+                    .child(title_str),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.details_font_size))
+                    .text_color(rgb(theme.muted))
+                    .child(subtitle_str),
+            )
+            .child(
+                div()
+                    .mt(px(2.))
+                    .w(px(132.))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(rgb(accent)),
+            );
+
+        let animated = if animate {
+            content
+                .with_animation(
+                    ("recycle-empty-complete-enter", op),
+                    Animation::new(std::time::Duration::from_millis(200))
+                        .with_easing(ui_style::motion::ease_out),
+                    |el, delta| el.opacity(0.35 + 0.65 * delta).mt(px((1.0 - delta) * 6.0)),
+                )
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
+
+        let container = div()
+            .id("recycle-empty-completed-overlay")
+            .absolute()
+            .inset_0()
+            .top(px(header_height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(animated);
+
+        semantic::element(
+            container,
+            56504,
+            1,
+            fm_platform_windows::accessibility::Role::Label,
+            accessible,
+            None,
+            None,
+            frame,
+        )
+        .into_any_element()
+    }
+
+    fn render_recycle_fixed_notices(
+        &self,
+        session: u64,
+        refresh_required: bool,
+        page_error: Option<&Failure>,
+        empty_feedback: Option<&empty_motion::EmptyFeedback>,
+        theme: &ThemeSnapshot,
+        frame: &semantic::Frame,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let empty_failure = empty_feedback.and_then(empty_motion::EmptyFeedback::failure);
+        let cancel_notice = empty_feedback
+            .is_some_and(empty_motion::EmptyFeedback::is_confirmation_cancelled);
+        // Avoid duplicating the exact same failure when page.error equals empty_failure.
+        let list_error = page_error.filter(|err| empty_failure != Some(*err));
+        if empty_failure.is_none() && !cancel_notice && list_error.is_none() && !refresh_required {
+            return None;
+        }
+        let can_refresh = self.chrome_action_enabled("recycle-refresh", cx);
+        let radii = ui_style::CornerRadii::new(theme);
+        let mut stack = div()
+            .id("recycle-notices")
+            .absolute()
+            .right(px(14.))
+            .bottom(px(16.))
+            .w(px(372.))
+            .max_w(px(372.))
+            .flex()
+            .flex_col()
+            .gap(px(8.));
+
+        if let Some(failure) = empty_failure {
+            let title = empty_motion::failure_title(failure);
+            let detail = failure_text(failure);
+            let hint = fm_settings::localization::tr(
+                "删除可能已部分生效，列表已同步或可手动刷新核对。",
+            );
+            let accent = theme.danger;
+            let dismiss = div()
+                .id("recycle-empty-error-dismiss")
+                .size(px(24.))
+                .flex_none()
+                .rounded(px(radii.control))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(ui_style::surface(theme, theme.hover)))
+                .child(ui_style::glyph(ui_catalog::Glyph::Close, 11., theme.muted))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.operations.update(cx, |hub, cx| {
+                        hub.recycle.dismiss_empty_feedback(session);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }));
+            let refresh_btn = div()
+                .id("recycle-empty-error-refresh")
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(radii.control))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(ui_style::surface(theme, theme.panel))
+                .text_size(px(theme.details_font_size))
+                .text_color(rgb(if can_refresh { theme.text } else { theme.disabled }))
+                .when(can_refresh, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(ui_style::surface(theme, theme.hover)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.recycle_command(session, false, cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(fm_settings::localization::tr("刷新"));
+            let card = crate::notification_card::surface(theme, "recycle-empty-error-card", 372.)
+                .p(px(12.))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(30.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba((accent << 8) | 0x1a))
+                                .border_1()
+                                .border_color(rgba((accent << 8) | 0x30))
+                                .child(ui_style::glyph(ui_catalog::Glyph::Info, 14., accent)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.text))
+                                .child(title),
+                        )
+                        .child(dismiss),
+                )
+                .child(
+                    div()
+                        .pl(px(40.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(theme.details_font_size))
+                                .text_color(rgb(theme.danger))
+                                .whitespace_normal()
+                                .child(detail.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px((theme.details_font_size - 0.5).max(11.)))
+                                .text_color(rgb(theme.muted))
+                                .whitespace_normal()
+                                .child(hint),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(rgba((theme.border << 8) | 0x52))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(refresh_btn),
+                );
+            let card = semantic::element(
+                card,
+                56506,
+                1,
+                fm_platform_windows::accessibility::Role::Label,
+                format!("{title} · {detail}"),
+                None,
+                None,
+                frame,
+            );
+            stack = stack.child(card);
+        }
+
+        if cancel_notice {
+            let msg = fm_settings::localization::tr("已取消清空回收站，未执行删除。");
+            let dismiss = div()
+                .id("recycle-empty-cancel-dismiss")
+                .size(px(22.))
+                .flex_none()
+                .rounded(px(radii.control))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|d| d.bg(ui_style::surface(theme, theme.hover)))
+                .child(ui_style::glyph(ui_catalog::Glyph::Close, 10., theme.muted))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.operations.update(cx, |hub, cx| {
+                        hub.recycle.dismiss_empty_feedback(session);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }));
+            let card = crate::notification_card::surface(theme, "recycle-empty-cancel-card", 372.)
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba((theme.muted << 8) | 0x18))
+                                .child(ui_style::glyph(ui_catalog::Glyph::Info, 13., theme.muted)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(theme.details_font_size))
+                                .text_color(rgb(theme.text))
+                                .whitespace_normal()
+                                .child(msg),
+                        )
+                        .child(dismiss),
+                );
+            let card = semantic::element(
+                card,
+                56507,
+                1,
+                fm_platform_windows::accessibility::Role::Label,
+                msg,
+                None,
+                None,
+                frame,
+            );
+            stack = stack.child(card);
+        }
+
+        if let Some(err) = list_error {
+            let detail = failure_text(err);
+            let card = crate::notification_card::surface(theme, "recycle-list-error-card", 372.)
+                .px(px(12.))
+                .py(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba((theme.danger << 8) | 0x1a))
+                                .child(ui_style::glyph(ui_catalog::Glyph::Info, 13., theme.danger)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(theme.details_font_size))
+                                .text_color(rgb(theme.danger))
+                                .whitespace_normal()
+                                .child(detail.clone()),
+                        ),
+                );
+            stack = stack.child(card);
+        }
+
+        if refresh_required {
+            let msg = fm_settings::localization::tr("数据可能已变化，请刷新后再恢复。");
+            let refresh_btn = div()
+                .id("recycle-refresh-notice-action")
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(radii.control))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .bg(ui_style::surface(theme, theme.panel))
+                .text_size(px(theme.details_font_size))
+                .text_color(rgb(if can_refresh { theme.accent } else { theme.disabled }))
+                .when(can_refresh, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(ui_style::surface(theme, theme.hover)))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.recycle_command(session, false, cx);
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(fm_settings::localization::tr("刷新"));
+            let card = crate::notification_card::surface(theme, "recycle-refresh-notice-card", 372.)
+                .px(px(12.))
+                .py(px(9.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(26.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba((theme.accent << 8) | 0x16))
+                                .child(ui_style::glyph(ui_catalog::Glyph::Refresh, 13., theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(theme.details_font_size))
+                                .text_color(rgb(theme.muted))
+                                .whitespace_normal()
+                                .child(msg),
+                        )
+                        .child(refresh_btn),
+                );
+            stack = stack.child(card);
+        }
+
+        Some(stack.into_any_element())
     }
 }
