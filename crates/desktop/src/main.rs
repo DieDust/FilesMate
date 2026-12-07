@@ -253,33 +253,22 @@ pub(crate) struct PendingElevation {
 
 fn elevated_op_from_request(
     req: &FileRequest,
-    failed_only: Option<&FileReport>,
+    report: Option<&FileReport>,
 ) -> Option<fm_platform_windows::elevation::ElevatedOp> {
     use fm_platform_windows::elevation::ElevatedOp;
-    let sources: Vec<PathBuf> = if let Some(report) = failed_only {
-        let mut failed = Vec::new();
-        for item in &report.items {
-            let is_denied = match &item.state {
-                ItemState::Failed(err) | ItemState::OutcomeUnknown(err) => {
-                    fm_platform_windows::elevation::is_access_denied_error(err)
-                }
-                _ => false,
-            };
-            if is_denied {
-                if let Some(src) = &item.source {
-                    failed.push(src.path.clone());
-                } else if let Some(src) = req.captured.sources.get(item.item) {
-                    failed.push(src.path.clone());
-                }
-            }
-        }
-        if failed.is_empty() {
-            req.captured.sources.iter().map(|f| f.path.clone()).collect()
-        } else {
-            failed
-        }
+    let sources: Vec<PathBuf> = if let Some(report) = report {
+        let mut denied = report.items.iter().filter(|item| {
+            matches!(&item.state, ItemState::Failed(error)
+                if fm_platform_windows::elevation::is_access_denied_error(error))
+        }).peekable();
+        denied.peek()?;
+        denied.filter_map(|item| {
+            item.source.as_ref().or_else(|| req.captured.sources.get(item.item))
+                .map(|file| file.path.clone())
+        }).collect()
     } else {
-        req.captured.sources.iter().map(|f| f.path.clone()).collect()
+        // Admission failed before any item ran.
+        req.captured.sources.iter().map(|file| file.path.clone()).collect()
     };
     match &req.command {
         FileCommand::Transfer(OperationKind::Copy) if !sources.is_empty() => {
@@ -303,11 +292,13 @@ fn elevated_op_from_request(
             parent_dir: req.captured.target.path.clone(),
             name: name.clone(),
             directory: *directory,
+            contents: Vec::new(),
         }),
-        FileCommand::CreateFromTemplate { name, .. } => Some(ElevatedOp::Create {
+        FileCommand::CreateFromTemplate { name, format } => Some(ElevatedOp::Create {
             parent_dir: req.captured.target.path.clone(),
             name: name.clone(),
-            directory: false,
+            directory: *format == fm_contracts::NewFileFormat::Folder,
+            contents: fm_operations::new_file_templates::content(format).to_vec(),
         }),
         _ => None,
     }

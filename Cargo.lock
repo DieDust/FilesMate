@@ -1637,6 +1637,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]

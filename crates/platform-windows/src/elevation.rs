@@ -6,9 +6,15 @@
 //!   main UI process elevated by default.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    os::windows::ffi::OsStrExt,
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -19,6 +25,7 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
         System::Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
             WaitForSingleObject,
@@ -37,6 +44,7 @@ use windows::{
 
 static ELEVATED_CACHE: OnceLock<bool> = OnceLock::new();
 static OP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_OP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Returns true if this process is running with an elevated Administrator token.
 pub fn is_elevated() -> bool {
@@ -188,6 +196,7 @@ pub enum ElevatedOp {
         parent_dir: PathBuf,
         name: String,
         directory: bool,
+        contents: Vec<u8>,
     },
 }
 
@@ -272,6 +281,48 @@ pub struct ElevatedOutcome {
     pub failed: Vec<String>,
 }
 
+fn request_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_exchange_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || metadata.len() > MAX_OP_BYTES as u64
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid elevation exchange file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_OP_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_OP_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "elevation exchange file too large"));
+    }
+    Ok(bytes)
+}
+
+fn write_exchange_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() > MAX_OP_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "elevation exchange file too large"));
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
+}
+
+fn approved_operation(bytes: &[u8], expected_digest: &str) -> Result<ElevatedOp, String> {
+    if request_digest(bytes) != expected_digest {
+        return Err("管理员授权的文件操作内容已变化".into());
+    }
+    serde_json::from_slice(bytes).map_err(|e| format!("无效的提权任务：{e}"))
+}
+
 /// Spawn a one-shot UAC-elevated worker (`--elevated-file-op`) and wait for its
 /// completion receipt. Always call on a background worker thread.
 pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOutcome, String> {
@@ -283,7 +334,7 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
         .unwrap_or(0);
     let temp = std::env::temp_dir();
     let op_path = temp.join(format!("fm-uac-op-{}-{seq}-{stamp}.json", std::process::id()));
-    let out_path = temp.join(format!("fm-uac-out-{}-{seq}-{stamp}.json", std::process::id()));
+    let out_path = op_path.with_extension("receipt");
 
     struct TempCleanup(PathBuf, PathBuf);
     impl Drop for TempCleanup {
@@ -292,15 +343,15 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
             let _ = std::fs::remove_file(&self.1);
         }
     }
+    let bytes = serde_json::to_vec(op).map_err(|e| e.to_string())?;
+    write_exchange_file(&op_path, &bytes).map_err(|e| format!("无法写入提权任务：{e}"))?;
     let _cleanup = TempCleanup(op_path.clone(), out_path.clone());
 
-    let bytes = serde_json::to_vec(op).map_err(|e| e.to_string())?;
-    std::fs::write(&op_path, &bytes).map_err(|e| format!("无法写入提权任务：{e}"))?;
-
+    // Bind the approved operation to the arguments passed through the UAC prompt.
     let params = format!(
         "--elevated-file-op {} {}",
         quote_arg(&op_path.to_string_lossy()),
-        quote_arg(&out_path.to_string_lossy())
+        request_digest(&bytes)
     );
     let exe_w = wide_null(exe.as_os_str());
     let params_w = wide_null(OsStr::new(&params));
@@ -350,43 +401,44 @@ pub fn run_elevated_op(owner_hwnd: isize, op: &ElevatedOp) -> Result<ElevatedOut
         let _ = unsafe { CloseHandle(proc_handle) };
     }
 
-    let out_bytes = std::fs::read(&out_path)
+    let out_bytes = read_exchange_file(&out_path)
         .map_err(|_| "管理员执行进程未返回结果，请检查目标位置".to_string())?;
     let outcome: ElevatedOutcome =
         serde_json::from_slice(&out_bytes).map_err(|e| format!("无法解析管理员执行结果：{e}"))?;
     Ok(outcome)
 }
 
-/// Early CLI entry point for `--elevated-file-op <op_path> <out_path>`.
+/// Early CLI entry point for `--elevated-file-op <op_path> <request_sha256>`.
 pub fn run_helper_if_requested() -> Option<i32> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let idx = args.iter().position(|a| a == "--elevated-file-op")?;
-    let (Some(op_path), Some(out_path)) = (args.get(idx + 1), args.get(idx + 2)) else {
+    let [op_path, digest] = &args[idx + 1..] else {
         return Some(2);
     };
-    Some(execute_helper(Path::new(op_path), Path::new(out_path)))
+    let path = Path::new(op_path);
+    let Some(digest) = digest.to_str().filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        return Some(2);
+    };
+    if !is_elevated() || !path.is_absolute() {
+        return Some(2);
+    }
+    Some(execute_helper(path, digest))
 }
 
-fn execute_helper(op_path: &Path, out_path: &Path) -> i32 {
-    let outcome = if !is_elevated() {
-        ElevatedOutcome {
+fn execute_helper(op_path: &Path, digest: &str) -> i32 {
+    let outcome = match read_exchange_file(op_path)
+        .map_err(|e| format!("无法读取已授权的文件操作：{e}"))
+        .and_then(|bytes| approved_operation(&bytes, digest))
+    {
+        Ok(op) => execute_op(&op),
+        Err(error) => ElevatedOutcome {
             succeeded: 0,
-            failed: vec!["当前进程未获得管理员权限".into()],
-        }
-    } else {
-        match std::fs::read(op_path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<ElevatedOp>(&b).map_err(|e| e.to_string()))
-        {
-            Ok(op) => execute_op(&op),
-            Err(e) => ElevatedOutcome {
-                succeeded: 0,
-                failed: vec![format!("无效的提权任务：{e}")],
-            },
-        }
+            failed: vec![error],
+        },
     };
-    if let Ok(bytes) = serde_json::to_vec(&outcome) {
-        let _ = std::fs::write(out_path, bytes);
+    let Ok(bytes) = serde_json::to_vec(&outcome) else { return 2 };
+    if write_exchange_file(&op_path.with_extension("receipt"), &bytes).is_err() {
+        return 2;
     }
     if outcome.failed.is_empty() { 0 } else { 1 }
 }
@@ -517,7 +569,7 @@ pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
                 out.failed.push("无法重命名根目录".into());
             }
         }
-        ElevatedOp::Create { parent_dir, name, directory } => {
+        ElevatedOp::Create { parent_dir, name, directory, contents } => {
             if let Err(e) = valid_leaf_name(name) {
                 out.failed.push(e);
             } else {
@@ -525,11 +577,11 @@ pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {
                 let res = if *directory {
                     std::fs::create_dir(&dst)
                 } else {
-                    std::fs::OpenOptions::new()
+                    OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&dst)
-                        .map(|_| ())
+                        .and_then(|mut file| file.write_all(contents))
                 };
                 match res {
                     Ok(()) => out.succeeded += 1,
@@ -563,6 +615,22 @@ mod tests {
     }
 
     #[test]
+    fn elevated_request_must_match_the_operation_confirmed_before_the_prompt() {
+        let op = ElevatedOp::Create {
+            parent_dir: PathBuf::from(r"C:\fixture"),
+            name: "confirmed.txt".into(),
+            directory: false,
+            contents: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&op).unwrap();
+        let digest = request_digest(&bytes);
+        assert_eq!(approved_operation(&bytes, &digest), Ok(op));
+        let mut changed = bytes;
+        changed.push(b' ');
+        assert!(approved_operation(&changed, &digest).is_err());
+    }
+
+    #[test]
     fn execute_op_copy_move_rename_create_work_in_isolated_temp() {
         let root = std::env::temp_dir().join(format!("fm-elev-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -575,10 +643,12 @@ mod tests {
             parent_dir: src_dir.clone(),
             name: "alpha.txt".into(),
             directory: false,
+            contents: b"template content".to_vec(),
         });
         assert_eq!(create_out.succeeded, 1);
         assert!(create_out.failed.is_empty());
         assert!(src_dir.join("alpha.txt").exists());
+        assert_eq!(std::fs::read(src_dir.join("alpha.txt")).unwrap(), b"template content");
 
         let rename_out = execute_op(&ElevatedOp::Rename {
             source: src_dir.join("alpha.txt"),

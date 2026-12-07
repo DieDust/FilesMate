@@ -6,6 +6,7 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "=0.10.9"
 fm-contracts.workspace = true
 windows = { workspace = true, features = ["Win32_Security_Authorization", "ApplicationModel", "Management_Deployment", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemInformation"] }
 windows-core = "=0.61.2"
