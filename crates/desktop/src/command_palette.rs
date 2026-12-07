@@ -248,6 +248,7 @@ pub(crate) struct PaletteState {
     pub input: Entity<input::Input>,
     pub selected: usize,
     pub scroll: ScrollHandle,
+    pub pending_focus: bool,
     _sub: Subscription,
 }
 
@@ -271,6 +272,7 @@ impl PaletteState {
             input,
             selected: 0,
             scroll: ScrollHandle::new(),
+            pending_focus: false,
             _sub: sub,
         }
     }
@@ -295,12 +297,13 @@ fn launch_terminal_at(dir: &Path) -> Result<(), String> {
 }
 
 impl Browser {
-    pub(crate) fn open_command_palette(&mut self, mode: PaletteMode, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_command_palette_deferred(&mut self, mode: PaletteMode, cx: &mut Context<Self>) {
         ensure_loaded(cx);
         self.menu = false;
         self.command_palette.open = true;
         self.command_palette.mode = mode;
         self.command_palette.selected = 0;
+        self.command_palette.pending_focus = true;
         let placeholder = match mode {
             PaletteMode::Commands => "输入命令（如 校验 / 解压 / 终端 / 复制 / 隐藏 / 分栏）…",
             PaletteMode::FrecencyJump => "快速跳转高频目录（如 Downloads / Projects / 桌面）…",
@@ -312,14 +315,20 @@ impl Browser {
             i.buffer.anchor = 0;
             cx.notify();
         });
+        cx.notify();
+    }
+
+    pub(crate) fn open_command_palette(&mut self, mode: PaletteMode, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_palette_deferred(mode, cx);
+        self.command_palette.pending_focus = false;
         let focus = self.command_palette.input.read(cx).focus.clone();
         w.focus(&focus);
-        cx.notify();
     }
 
     pub(crate) fn close_command_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.command_palette.open {
             self.command_palette.open = false;
+            self.command_palette.pending_focus = false;
             w.focus(&self.focus);
             cx.notify();
         }
@@ -786,11 +795,16 @@ impl Browser {
 
     pub(crate) fn render_command_palette(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.command_palette.open {
             return None;
+        }
+        if self.command_palette.pending_focus {
+            self.command_palette.pending_focus = false;
+            let focus = self.command_palette.input.read(cx).focus.clone();
+            window.focus(&focus);
         }
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);

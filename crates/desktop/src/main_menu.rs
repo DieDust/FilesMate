@@ -114,7 +114,13 @@ impl Browser {
                 cx.defer(move |cx| crate::file_hash::open_dialog(target, theme, cx));
             }));
         }
-        rows.push(builder.item(7_160_112, tr("快捷命令与高频目录跳转"), Glyph::Search.into(), true, None, |s, cx| {
+        rows.push(builder.item(7_160_113, tr("快捷命令面板 (Ctrl+K)"), Glyph::Search.into(), true, None, |s, cx| {
+            s.open_command_palette_deferred(crate::command_palette::PaletteMode::Commands, cx);
+        }));
+        rows.push(builder.item(7_160_114, tr("高频目录快跳 (Ctrl+J)"), Glyph::Folder.into(), true, None, |s, cx| {
+            s.open_command_palette_deferred(crate::command_palette::PaletteMode::FrecencyJump, cx);
+        }));
+        rows.push(builder.item(7_160_112, tr("用 FilesMate 文件夹选择器跳转…"), Glyph::Folder.into(), true, None, |s, cx| {
             let tab_dir = s.tabs.get(s.active).map(|t| t.session.directory.clone());
             let reply = crate::file_dialog::prompt_for_paths_with_dir(
                 PathPromptOptions {

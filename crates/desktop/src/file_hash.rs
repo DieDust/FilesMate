@@ -252,7 +252,7 @@ pub(crate) fn open_dialog(path: PathBuf, theme: Entity<ThemeSnapshot>, cx: &mut 
             clip_composition_corners: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(640.), px(452.)),
+                size(px(640.), px(548.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -263,7 +263,7 @@ pub(crate) fn open_dialog(path: PathBuf, theme: Entity<ThemeSnapshot>, cx: &mut 
             show: true,
             focus: true,
             is_minimizable: false,
-            window_min_size: Some(size(px(500.), px(380.))),
+            window_min_size: Some(size(px(520.), px(480.))),
             ..Default::default()
         },
         move |window, cx| cx.new(|cx| HashVerifierView::new(path, theme, window, cx)),
@@ -446,10 +446,11 @@ impl Render for HashVerifierView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(16.))
+                    .px(px(16.))
+                    .py(px(12.))
                     .flex()
                     .flex_col()
-                    .gap(px(10.));
+                    .gap(px(8.));
 
                 for (idx, (alg, digest)) in rows.into_iter().enumerate() {
                     let copied = self.copied_key == Some(alg);
@@ -457,7 +458,8 @@ impl Render for HashVerifierView {
                     col = col.child(
                         div()
                             .w_full()
-                            .p(px(10.))
+                            .px(px(10.))
+                            .py(px(8.))
                             .rounded(px(radii.control.max(8.)))
                             .border_1()
                             .border_color(rgb(divider))
