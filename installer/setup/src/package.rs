@@ -203,7 +203,7 @@ impl Package {
         }
         ensure!(
             qualified,
-            "The installed version or file table is not supported by this package ({})",
+            "The installed version or file table is not supported by this package ({}). File table SHA-256 {actual}",
             owner.version
         );
         Ok(Previous {
