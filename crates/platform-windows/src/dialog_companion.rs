@@ -26,10 +26,10 @@ use windows::Win32::{
         GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
         IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW, PostThreadMessageW,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
         SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
-        WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WM_TIMER, WS_EX_LAYERED,
+        WM_GETTEXT, WM_GETTEXTLENGTH, WM_NULL, WM_QUIT, WM_SETTEXT, WM_TIMER, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
@@ -999,6 +999,46 @@ pub fn focus_dialog(raw_hwnd: isize) {
     }
 }
 
+/// Give the cloaked system dialog focus before its foreground replacement closes.
+pub fn return_picker_focus(picker_hwnd: isize, dialog_hwnd: isize, dialog_pid: u32) {
+    if picker_hwnd == 0 {
+        return;
+    }
+    if ACTIVE_PICKER_HWND
+        .compare_exchange(picker_hwnd, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err_and(|active| active != 0)
+    {
+        return;
+    }
+    if unsafe { GetForegroundWindow() }.0 as isize != picker_hwnd
+        || !is_dialog_alive(dialog_hwnd)
+    {
+        return;
+    }
+
+    let dialog = HWND(dialog_hwnd as *mut _);
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(dialog, Some(&mut pid)) };
+    if pid != dialog_pid || pid == 0 {
+        return;
+    }
+    if unsafe { SetForegroundWindow(dialog) }.as_bool() {
+        // Activation crosses input queues. Give the owner time to process it before
+        // closing our window, with a short limit for an unresponsive caller.
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                dialog,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                40,
+                None,
+            )
+        };
+    }
+}
+
 /// Cancel an open external Windows Common File Dialog cleanly.
 pub fn cancel_dialog(raw_hwnd: isize) {
     if raw_hwnd == 0 {
@@ -1089,7 +1129,6 @@ pub fn submit_paths_to_dialog(raw_hwnd: isize, paths: &[PathBuf]) -> Result<(), 
     if quoted.is_empty() {
         return submit_path_to_dialog(raw_hwnd, first);
     }
-    let _ = unsafe { SetForegroundWindow(dialog) };
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_text_to_edit(edit, parent)?;
     trigger_dialog_ok(dialog)?;

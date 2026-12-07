@@ -316,6 +316,7 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
 
     let handoff = ExternalHandoff {
         target_hwnd,
+        target_pid: dialog.pid,
         target_rect: dialog.rect,
     };
     let initial_dir = dialog.current_dir.clone();

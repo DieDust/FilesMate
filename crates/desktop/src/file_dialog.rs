@@ -139,6 +139,7 @@ pub(crate) enum HandoffOutcome {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExternalHandoff {
     pub target_hwnd: isize,
+    pub target_pid: u32,
     pub target_rect: fm_platform_windows::dialog_companion::DialogRect,
 }
 
@@ -577,14 +578,14 @@ impl Browser {
     }
 
     fn picker_close_self(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self
-            .picker_session
-            .as_ref()
-            .is_some_and(|s| s.handoff.is_some())
-        {
-            win_companion::set_active_picker_hwnd(0);
-        }
         self.picker_close_preview(cx);
+        if let Some(handoff) = self.picker_session.as_ref().and_then(|session| session.handoff) {
+            win_companion::return_picker_focus(
+                self.native_handle,
+                handoff.target_hwnd,
+                handoff.target_pid,
+            );
+        }
         if let Some(w) = window {
             w.remove_window();
         } else if let Some(handle) = self.session_window {
