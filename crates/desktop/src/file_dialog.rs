@@ -991,7 +991,11 @@ impl Browser {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| dir.display().to_string());
-            let tip_text = format!("跳转到主窗口标签目录：\n{}", dir.display());
+            let tip_text = format!(
+                "{}\n{}",
+                fm_settings::localization::tr("转到主窗口标签的文件夹"),
+                dir.display()
+            );
             let tip_theme = t.clone();
             let target = dir.clone();
             track = track.child(
@@ -1059,7 +1063,7 @@ impl Browser {
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(rgb(t.muted))
-                    .child("主窗口标签"),
+                    .child(fm_settings::localization::tr("主窗口标签")),
             )
             .child(track)
             .into_any_element()
@@ -1273,7 +1277,7 @@ impl Browser {
                         .on_click(cx.listener(|browser, _, window, cx| {
                             browser.picker_cancel(Some(window), cx);
                         }))
-                        .child("取消"),
+                        .child(fm_settings::localization::tr("取消")),
                 )
                 .child(
                     div()
@@ -1462,10 +1466,11 @@ impl Browser {
                     .into_any_element()
             }
             DialogMode::OpenFiles { multiple, .. } => {
+                let open = fm_settings::localization::tr("打开");
                 let label = if selected_count > 1 && multiple {
-                    format!("打开 ({selected_count})")
+                    format!("{open} ({selected_count})")
                 } else {
-                    "打开".to_owned()
+                    open.to_owned()
                 };
                 let tab_strip =
                     self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx);
