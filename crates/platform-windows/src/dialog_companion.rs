@@ -3,7 +3,7 @@
 //! so modern Windows 11 asynchronous COM dialogs (Chrome, Edge, Office, Notepad, WinForms, Electron)
 //! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::core::BOOL;
 use windows::Win32::{
@@ -21,15 +21,16 @@ use windows::Win32::{
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
         DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-        GetClassNameW, GetDlgItem, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
-        HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW,
-        PostThreadMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
-        WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WM_TIMER,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetClassNameW, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetParent,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
+        IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW, PostThreadMessageW,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
+        WM_GETTEXT, WM_GETTEXTLENGTH, WM_QUIT, WM_SETTEXT, WM_TIMER, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
 
@@ -45,9 +46,18 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const OBJID_WINDOW: i32 = 0;
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
+const IDC_COMBO_FILTER: i32 = 1136;
 const IDC_COMBO_FILENAME: i32 = 1148;
 const IDC_EDIT_FILENAME: i32 = 1152;
+const IDC_COMBO_FILENAME_MODERN: i32 = 41477;
 const BN_CLICKED: u32 = 0;
+const CBN_SELCHANGE: u32 = 1;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+const CB_SETCURSEL: u32 = 0x014E;
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 
 type WinEventProc = unsafe extern "system" fn(
     hook: *mut c_void,
@@ -73,6 +83,17 @@ unsafe extern "system" {
     fn UnhookWinEvent(hook: *mut c_void) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn BringWindowToTop(hwnd: HWND) -> i32;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -127,6 +148,16 @@ impl DialogRect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogFileFilter {
+    pub label: String,
+    /// Lowercase glob patterns (e.g. `["*.pdf"]`, `["*.png", "*.jpg"]`).
+    /// Empty means show all files (`*.*`).
+    pub patterns: Vec<String>,
+    /// Index in the native `#32770` filter ComboBox, if backed by a real native entry.
+    pub native_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalDialog {
     pub hwnd: isize,
     pub pid: u32,
@@ -135,6 +166,8 @@ pub struct ExternalDialog {
     pub rect: DialogRect,
     pub current_dir: Option<PathBuf>,
     pub initial_filename: Option<String>,
+    pub filters: Vec<DialogFileFilter>,
+    pub active_filter_index: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -469,6 +502,11 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
         .and_then(control_text_timeout)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let (filters, active_filter_index) = if kind == ExternalDialogKind::SelectFolder {
+        (Vec::new(), 0)
+    } else {
+        read_dialog_filters(hwnd)
+    };
     Some(ExternalDialog {
         hwnd: raw_hwnd,
         pid,
@@ -483,7 +521,276 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
         },
         current_dir: probe.address_path,
         initial_filename,
+        filters,
+        active_filter_index,
     })
+}
+
+/// Parse a Windows Common Item Dialog filter ComboBox entry such as `"PDF 文件 (*.pdf)"`,
+/// `"图片文件 (*.png; *.jpg; *.webp)"`, or `"所有文件 (*.*)"`.
+pub fn parse_dialog_filter_label(label: &str, native_index: Option<usize>) -> DialogFileFilter {
+    let trimmed = label.trim().to_owned();
+    let mut paren_groups: Vec<&str> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' | '（' => {
+                start = Some(idx + ch.len_utf8());
+            }
+            ')' | '）' => {
+                if let Some(s) = start.take() {
+                    if s < idx && idx <= bytes.len() {
+                        paren_groups.push(&trimmed[s..idx]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let extract_tokens = |src: &str| -> (bool, Vec<String>) {
+        let mut all_files = false;
+        let mut pats = Vec::new();
+        for raw in src.split(|c: char| matches!(c, ';' | ',' | '；' | '、') || c.is_whitespace()) {
+            let tok = raw.trim().to_ascii_lowercase();
+            if tok.is_empty() {
+                continue;
+            }
+            if tok == "*" || tok == "*.*" {
+                all_files = true;
+                continue;
+            }
+            if tok.contains('*') || tok.contains('?') {
+                if !pats.contains(&tok) {
+                    pats.push(tok);
+                }
+            } else if let Some(ext) = tok.strip_prefix('.') {
+                if !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+                    let norm = format!("*.{ext}");
+                    if !pats.contains(&norm) {
+                        pats.push(norm);
+                    }
+                }
+            }
+        }
+        (all_files, pats)
+    };
+
+    let mut chosen_patterns: Option<Vec<String>> = None;
+    for group in paren_groups.into_iter().rev() {
+        let (all_files, pats) = extract_tokens(group);
+        if all_files {
+            chosen_patterns = Some(Vec::new());
+            break;
+        }
+        if !pats.is_empty() {
+            chosen_patterns = Some(pats);
+            break;
+        }
+    }
+    let patterns = match chosen_patterns {
+        Some(pats) => pats,
+        None => {
+            let (all_files, pats) = extract_tokens(&trimmed);
+            if all_files { Vec::new() } else { pats }
+        }
+    };
+    DialogFileFilter {
+        label: trimmed,
+        patterns,
+        native_index,
+    }
+}
+
+fn combo_count(combo: HWND) -> usize {
+    let mut res: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            combo,
+            CB_GETCOUNT,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut res),
+        )
+    };
+    if ok.0 == 0 || (res as isize) <= 0 {
+        0
+    } else {
+        res.min(64)
+    }
+}
+
+fn combo_cursel(combo: HWND) -> usize {
+    let mut res: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            combo,
+            CB_GETCURSEL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut res),
+        )
+    };
+    if ok.0 == 0 || (res as isize) < 0 {
+        0
+    } else {
+        res
+    }
+}
+
+fn combo_item_text(combo: HWND, index: usize) -> Option<String> {
+    let mut len: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            combo,
+            CB_GETLBTEXTLEN,
+            WPARAM(index),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut len),
+        )
+    };
+    if ok.0 == 0 || (len as isize) <= 0 || len > 1024 {
+        return None;
+    }
+    let mut buf = vec![0u16; len + 2];
+    let mut copied: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            combo,
+            CB_GETLBTEXT,
+            WPARAM(index),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut copied),
+        )
+    };
+    if ok.0 == 0 || (copied as isize) <= 0 {
+        return None;
+    }
+    let end = copied.min(buf.len());
+    let nul = buf[..end].iter().position(|&c| c == 0).unwrap_or(end);
+    let text = String::from_utf16_lossy(&buf[..nul]).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+struct FilterComboFinder {
+    found: Option<HWND>,
+}
+
+unsafe extern "system" fn find_filter_combo_child(child: HWND, lparam: LPARAM) -> BOOL {
+    let finder = unsafe { &mut *(lparam.0 as *mut FilterComboFinder) };
+    if window_class(child) != "ComboBox" {
+        return BOOL(1);
+    }
+    let ctrl_id = unsafe { GetDlgCtrlID(child) };
+    if ctrl_id == IDC_COMBO_FILENAME || ctrl_id == IDC_COMBO_FILENAME_MODERN {
+        return BOOL(1);
+    }
+    if let Ok(parent) = unsafe { GetParent(child) } {
+        if window_class(parent) == "ComboBoxEx32" {
+            return BOOL(1);
+        }
+    }
+    let mut edit_check = EditFinder { found: None };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(child),
+            Some(find_edit_child),
+            LPARAM((&mut edit_check as *mut EditFinder) as isize),
+        )
+    };
+    if edit_check.found.is_some() {
+        return BOOL(1);
+    }
+    if combo_count(child) > 0 {
+        finder.found = Some(child);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn find_filter_combobox(dialog: HWND) -> Option<HWND> {
+    if let Ok(combo) = unsafe { GetDlgItem(Some(dialog), IDC_COMBO_FILTER) } {
+        if !combo.0.is_null() && window_class(combo) == "ComboBox" && combo_count(combo) > 0 {
+            return Some(combo);
+        }
+    }
+    let mut finder = FilterComboFinder { found: None };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(dialog),
+            Some(find_filter_combo_child),
+            LPARAM((&mut finder as *mut FilterComboFinder) as isize),
+        )
+    };
+    finder.found
+}
+
+fn read_dialog_filters(dialog: HWND) -> (Vec<DialogFileFilter>, usize) {
+    let Some(combo) = find_filter_combobox(dialog) else {
+        return (Vec::new(), 0);
+    };
+    let count = combo_count(combo);
+    if count == 0 {
+        return (Vec::new(), 0);
+    }
+    let cur = combo_cursel(combo);
+    let mut filters = Vec::with_capacity(count + 1);
+    let mut active_idx = 0usize;
+    for i in 0..count {
+        if let Some(label) = combo_item_text(combo, i) {
+            if i == cur {
+                active_idx = filters.len();
+            }
+            filters.push(parse_dialog_filter_label(&label, Some(i)));
+        }
+    }
+    if !filters.is_empty() && !filters.iter().any(|f| f.patterns.is_empty()) {
+        filters.push(DialogFileFilter {
+            label: "所有文件 (*.*)".to_owned(),
+            patterns: Vec::new(),
+            native_index: None,
+        });
+    }
+    let clamped = active_idx.min(filters.len().saturating_sub(1));
+    (filters, clamped)
+}
+
+/// Sync a user-chosen filter index back into the cloaked native `#32770` ComboBox.
+pub fn set_dialog_filter_index(raw_hwnd: isize, native_index: usize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+        return;
+    }
+    let Some(combo) = find_filter_combobox(dialog) else {
+        return;
+    };
+    let mut res = 0usize;
+    let _ = unsafe {
+        SendMessageTimeoutW(
+            combo,
+            CB_SETCURSEL,
+            WPARAM(native_index),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut res),
+        )
+    };
+    let ctrl_id = unsafe { GetDlgCtrlID(combo) } as u32;
+    let notify_target = unsafe { GetParent(combo) }.unwrap_or(dialog);
+    let wparam = WPARAM(((CBN_SELCHANGE << 16) | (ctrl_id & 0xFFFF)) as usize);
+    let _ = unsafe { PostMessageW(Some(notify_target), WM_COMMAND, wparam, LPARAM(combo.0 as isize)) };
 }
 
 struct EditFinder {
@@ -588,8 +895,9 @@ fn cloaked_map() -> &'static Mutex<HashMap<isize, bool>> {
     CLOAKED_DIALOGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Visually cloak a third-party `#32770` file dialog (`WS_EX_LAYERED` + `alpha = 0`) while keeping
-/// its modal message loop alive and responsive to `WM_SETTEXT` / `WM_COMMAND`.
+/// Visually cloak a third-party `#32770` file dialog (`WS_EX_LAYERED` + `alpha = 0` + DWM
+/// transitions disabled) while keeping its modal message loop alive and responsive to
+/// `WM_SETTEXT` / `WM_COMMAND`.
 pub fn cloak_dialog(raw_hwnd: isize) -> bool {
     if raw_hwnd == 0 {
         return false;
@@ -597,6 +905,15 @@ pub fn cloak_dialog(raw_hwnd: isize) -> bool {
     let hwnd = HWND(raw_hwnd as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return false;
+    }
+    let disable_transitions: u32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disable_transitions as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let had_layered = (ex & (WS_EX_LAYERED.0 as isize)) != 0;
@@ -626,6 +943,15 @@ pub fn uncloak_dialog(raw_hwnd: isize) {
     let hwnd = HWND(raw_hwnd as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
+    }
+    let enable_transitions: u32 = 0;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&enable_transitions as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
     }
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
     if had_layered == Some(false) {
@@ -931,8 +1257,82 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
     }
 }
 
-/// Center a FilesMate handoff picker cleanly in front of the target external dialog
-/// without leaving WS_EX_TOPMOST stuck (so Space Quick Preview windows render cleanly on top!).
+fn force_foreground(hwnd: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let me = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let attach_fg = fg_tid != 0 && fg_tid != me;
+        let attach_target = target_tid != 0 && target_tid != me && target_tid != fg_tid;
+        if attach_fg {
+            let _ = AttachThreadInput(me, fg_tid, 1);
+        }
+        if attach_target {
+            let _ = AttachThreadInput(me, target_tid, 1);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attach_target {
+            let _ = AttachThreadInput(me, target_tid, 0);
+        }
+        if attach_fg {
+            let _ = AttachThreadInput(me, fg_tid, 0);
+        }
+    }
+}
+
+/// Toggle `HWND_TOPMOST` / `HWND_NOTOPMOST` on any FilesMate window (e.g. Quick Preview launched from a topmost picker).
+pub fn set_window_topmost(raw_hwnd: isize, topmost: bool) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Raise and focus our topmost handoff picker (e.g. when the user clicks the modal-blocked caller window).
+pub fn focus_topmost_picker(picker_hwnd: isize) {
+    if picker_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(picker_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+    }
+    force_foreground(hwnd);
+}
+
+/// Center a FilesMate handoff picker cleanly in front of the target external dialog,
+/// keeping it genuinely `HWND_TOPMOST` with locked keyboard focus (just like a native modal file dialog).
 pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f32, logical_h: f32) {
     if picker_hwnd == 0 {
         return;
@@ -952,8 +1352,6 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
     let left = (cx - width / 2).clamp(w_left + 12, (w_right - width - 12).max(w_left));
     let top = (cy - height / 2).clamp(w_top + 12, (w_bottom - height - 12).max(w_top));
     unsafe {
-        // Briefly raise to TOPMOST to defeat Windows foreground lock, then release to NOTOPMOST
-        // so Space Quick Preview and context menus appear naturally above the picker!
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -963,18 +1361,8 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
             height,
             SWP_SHOWWINDOW,
         );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
-        let _ = BringWindowToTop(hwnd);
     }
+    force_foreground(hwnd);
 }
 
 pub fn make_no_activate_topmost(companion_hwnd: isize) {
@@ -1006,17 +1394,71 @@ pub fn make_no_activate_topmost(companion_hwnd: isize) {
     }
 }
 
+struct TrackedMeta {
+    rect: DialogRect,
+    current_dir: Option<PathBuf>,
+    filters: Vec<DialogFileFilter>,
+    active_filter_index: usize,
+}
+
 struct HookState {
     tx: SyncSender<CompanionEvent>,
     tracked_hwnd: AtomicIsize,
     tracked_pid: AtomicU32,
-    tracked_rect: Mutex<Option<DialogRect>>,
+    tracked_meta: Mutex<Option<TrackedMeta>>,
     own_companion_hwnd: AtomicIsize,
+    provisional_cloaks: Mutex<HashMap<isize, Instant>>,
 }
 
 static HOOK_STATE: OnceLock<Mutex<Option<HookState>>> = OnceLock::new();
 static WATCHER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+static AUTO_HANDOFF_ENABLED: AtomicBool = AtomicBool::new(true);
+static ACTIVE_PICKER_HWND: AtomicIsize = AtomicIsize::new(0);
+static SYSTEM_MODE_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+fn system_mode_set() -> &'static Mutex<HashSet<isize>> {
+    SYSTEM_MODE_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn set_auto_handoff(enabled: bool) {
+    AUTO_HANDOFF_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn mark_system_mode(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut set) = system_mode_set().lock() {
+        set.insert(hwnd);
+    }
+}
+
+pub fn clear_system_mode(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut set) = system_mode_set().lock() {
+        set.remove(&hwnd);
+    }
+}
+
+pub fn clear_all_system_mode() {
+    if let Ok(mut set) = system_mode_set().lock() {
+        set.clear();
+    }
+}
+
+fn is_system_mode(hwnd: isize) -> bool {
+    system_mode_set()
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(&hwnd))
+}
+
+pub fn set_active_picker_hwnd(hwnd: isize) {
+    ACTIVE_PICKER_HWND.store(hwnd, Ordering::Release);
+}
 
 fn hook_state_slot() -> &'static Mutex<Option<HookState>> {
     HOOK_STATE.get_or_init(|| Mutex::new(None))
@@ -1038,17 +1480,88 @@ fn root_hwnd(hwnd: HWND) -> HWND {
     if root.0.is_null() { hwnd } else { root }
 }
 
+fn should_pre_cloak(root: HWND) -> bool {
+    let raw = root.0 as isize;
+    if raw == 0 || !AUTO_HANDOFF_ENABLED.load(Ordering::Acquire) || is_system_mode(raw) {
+        return false;
+    }
+    if ACTIVE_PICKER_HWND.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    window_class(root) == "#32770"
+}
+
+fn maybe_pre_cloak_dialog(state: &HookState, root: HWND) {
+    if !should_pre_cloak(root) {
+        return;
+    }
+    let raw = root.0 as isize;
+    if cloak_dialog(raw) {
+        if let Ok(mut prov) = state.provisional_cloaks.lock() {
+            prov.entry(raw).or_insert_with(Instant::now);
+        }
+    }
+}
+
+fn expire_unclaimed_provisional_cloaks(state: &HookState) {
+    let tracked = state.tracked_hwnd.load(Ordering::Acquire);
+    let mut expired = Vec::new();
+    if let Ok(mut prov) = state.provisional_cloaks.lock() {
+        let now = Instant::now();
+        prov.retain(|&h, since| {
+            if h == tracked || !unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool() {
+                return false;
+            }
+            if now.duration_since(*since) >= Duration::from_millis(450) {
+                expired.push(h);
+                return false;
+            }
+            true
+        });
+    }
+    for h in expired {
+        uncloak_dialog(h);
+    }
+}
+
 fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
+    if let Ok(mut prov) = state.provisional_cloaks.lock() {
+        prov.remove(&dialog.hwnd);
+    }
     let prev = state.tracked_hwnd.swap(dialog.hwnd, Ordering::AcqRel);
     state.tracked_pid.store(dialog.pid, Ordering::Release);
-    let mut rect_guard = state.tracked_rect.lock().ok();
-    let changed_rect = rect_guard.as_deref().copied().flatten() != Some(dialog.rect);
-    if let Some(slot) = rect_guard.as_deref_mut() {
-        *slot = Some(dialog.rect);
+    if prev != dialog.hwnd
+        && AUTO_HANDOFF_ENABLED.load(Ordering::Acquire)
+        && !is_system_mode(dialog.hwnd)
+        && ACTIVE_PICKER_HWND.load(Ordering::Acquire) == 0
+    {
+        // Cloak right inside the hook thread before waking the UI so zero frames flash on screen.
+        let _ = cloak_dialog(dialog.hwnd);
+    }
+    let new_meta = TrackedMeta {
+        rect: dialog.rect,
+        current_dir: dialog.current_dir.clone(),
+        filters: dialog.filters.clone(),
+        active_filter_index: dialog.active_filter_index,
+    };
+    let mut meta_guard = state.tracked_meta.lock().ok();
+    let changed = meta_guard.as_deref().and_then(|opt| opt.as_ref()).is_none_or(|old| {
+        old.rect != new_meta.rect
+            || old.current_dir != new_meta.current_dir
+            || old.filters != new_meta.filters
+            || old.active_filter_index != new_meta.active_filter_index
+    });
+    if let Some(slot) = meta_guard.as_deref_mut() {
+        *slot = Some(new_meta);
     }
     if prev != dialog.hwnd {
         let _ = state.tx.try_send(CompanionEvent::Attached(dialog));
-    } else if changed_rect {
+    } else if changed {
         let _ = state.tx.try_send(CompanionEvent::Updated(dialog));
     }
 }
@@ -1059,8 +1572,11 @@ fn emit_detached(state: &HookState, hwnd: isize) {
     }
     state.tracked_hwnd.store(0, Ordering::Release);
     state.tracked_pid.store(0, Ordering::Release);
-    if let Ok(mut slot) = state.tracked_rect.lock() {
+    if let Ok(mut slot) = state.tracked_meta.lock() {
         *slot = None;
+    }
+    if !is_dialog_alive(hwnd) {
+        clear_system_mode(hwnd);
     }
     let _ = state.tx.try_send(CompanionEvent::Detached(hwnd));
 }
@@ -1079,15 +1595,29 @@ unsafe extern "system" fn scan_top_dialog_proc(hwnd: HWND, lparam: LPARAM) -> BO
 }
 
 /// Lightweight periodic scan (~0.05ms) to catch Windows 11 dialogs that initialize controls after EVENT_SYSTEM_FOREGROUND
-/// and to keep rect/alive status synchronized reliably.
+/// and to keep rect/dir/filter/alive status synchronized reliably.
 fn scan_active_dialog() {
     let Ok(guard) = hook_state_slot().lock() else { return };
     let Some(state) = guard.as_ref() else { return };
+    expire_unclaimed_provisional_cloaks(state);
+
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
+    let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
     let fg = unsafe { GetForegroundWindow() };
     let fg_root = root_hwnd(fg);
 
-    // 1. If foreground window is a third-party file dialog, attach/update immediately.
+    // 1. If a FilesMate handoff picker is actively open for the tracked dialog, keep it tracked
+    //    as long as the native dialog is still alive (never detach on transient focus bounce).
+    if tracked != 0 && active_picker != 0 {
+        if let Some(dialog) = classify_dialog(tracked) {
+            emit_attached_or_updated(state, dialog);
+        } else if !is_dialog_alive(tracked) {
+            emit_detached(state, tracked);
+        }
+        return;
+    }
+
+    // 2. If foreground window is a third-party file dialog, attach/update immediately.
     if !fg_root.0.is_null() {
         if let Some(dialog) = classify_dialog(fg_root.0 as isize) {
             emit_attached_or_updated(state, dialog);
@@ -1095,14 +1625,14 @@ fn scan_active_dialog() {
         }
     }
 
-    // 2. Check foreground process ownership (own process OR the tracked dialog's own process).
+    // 3. Check foreground process ownership (own process OR the tracked dialog's own process).
     let mut fg_pid = 0u32;
     if !fg_root.0.is_null() {
         unsafe { GetWindowThreadProcessId(fg_root, Some(&mut fg_pid)) };
     }
     let fg_is_own = fg_pid != 0 && fg_pid == std::process::id();
 
-    // 3. If we already have a tracked dialog, keep it attached while it is alive AND foreground
+    // 4. If we already have a tracked dialog, keep it attached while it is alive AND foreground
     //    is own process, empty, or the dialog's own app (prevents transient Chrome/Edge focus bounce!).
     if tracked != 0 {
         if let Some(dialog) = classify_dialog(tracked) {
@@ -1119,7 +1649,21 @@ fn scan_active_dialog() {
         }
     }
 
-    // 4. Fallback Z-order scan when foreground is empty or an auxiliary/host window:
+    // 5. Check provisionally cloaked dialogs first so pre-cloaked dialogs attach in <35ms!
+    let provisional_list: Vec<isize> = state
+        .provisional_cloaks
+        .lock()
+        .ok()
+        .map(|m| m.keys().copied().collect())
+        .unwrap_or_default();
+    for cand in provisional_list {
+        if let Some(dialog) = classify_dialog(cand) {
+            emit_attached_or_updated(state, dialog);
+            return;
+        }
+    }
+
+    // 6. Fallback Z-order scan when foreground is empty or an auxiliary/host window:
     //    catches dialogs whose child controls just finished mounting or whose parent owns them.
     if fg_root.0.is_null() || !fg_is_own {
         let mut scan = TopDialogScan { found: None };
@@ -1130,7 +1674,6 @@ fn scan_active_dialog() {
             )
         };
         if let Some(dialog) = scan.found {
-            // Attach when either no foreground exists, or the dialog belongs to the foreground app's process.
             let mut fg_pid = 0u32;
             if !fg_root.0.is_null() {
                 unsafe { GetWindowThreadProcessId(fg_root, Some(&mut fg_pid)) };
@@ -1149,14 +1692,26 @@ fn handle_win_event(event: u32, hwnd: HWND) {
     let Some(state) = guard.as_ref() else { return };
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
     let companion = state.own_companion_hwnd.load(Ordering::Acquire);
+    let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
     match event {
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => {
             if raw == companion && companion != 0 {
                 return;
             }
+            // Modal focus bounce: if the user clicked the disabled caller app (e.g. Chrome),
+            // Windows activates the cloaked `#32770` modal dialog — immediately bounce focus
+            // right back to our topmost FilesMate picker!
+            if event == EVENT_SYSTEM_FOREGROUND
+                && active_picker != 0
+                && raw != 0
+                && raw == tracked
+            {
+                focus_topmost_picker(active_picker);
+                return;
+            }
             if let Some(dialog) = classify_dialog(raw) {
                 emit_attached_or_updated(state, dialog);
-            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 {
+            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 && active_picker == 0 {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
                 let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
@@ -1165,8 +1720,36 @@ fn handle_win_event(event: u32, hwnd: HWND) {
                 }
             }
         }
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW => {
+        EVENT_OBJECT_CREATE => {
             if raw != 0 && raw != companion {
+                // Pre-show stealth cloak: the instant Windows mounts a File Dialog shell container
+                // (`DUIViewWndClassName`, `SHELLDLL_DefView`, or `SHBrowseForFolder`) inside a
+                // third-party `#32770`, cloak the `#32770` BEFORE `ShowWindow` paints a single pixel!
+                let cls = window_class(hwnd);
+                if matches!(
+                    cls.as_str(),
+                    "DUIViewWndClassName"
+                        | "SHELLDLL_DefView"
+                        | "SHBrowseForFolder ShellNameSpace Control"
+                ) {
+                    maybe_pre_cloak_dialog(state, root);
+                }
+                if let Some(dialog) = classify_dialog(raw) {
+                    emit_attached_or_updated(state, dialog);
+                }
+            }
+        }
+        EVENT_OBJECT_SHOW => {
+            if raw != 0 && raw != companion {
+                let cls = window_class(hwnd);
+                if matches!(
+                    cls.as_str(),
+                    "DUIViewWndClassName"
+                        | "SHELLDLL_DefView"
+                        | "SHBrowseForFolder ShellNameSpace Control"
+                ) {
+                    maybe_pre_cloak_dialog(state, root);
+                }
                 if let Some(dialog) = classify_dialog(raw) {
                     emit_attached_or_updated(state, dialog);
                 }
@@ -1223,8 +1806,9 @@ impl Watcher {
                 tx,
                 tracked_hwnd: AtomicIsize::new(0),
                 tracked_pid: AtomicU32::new(0),
-                tracked_rect: Mutex::new(None),
+                tracked_meta: Mutex::new(None),
                 own_companion_hwnd: AtomicIsize::new(0),
+                provisional_cloaks: Mutex::new(HashMap::new()),
             });
         }
         let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
@@ -1257,8 +1841,9 @@ impl Watcher {
                         flags,
                     )
                 };
-                // 140ms fallback timer catches dialogs whose COM controls mount asynchronously after foreground.
-                let timer_id = unsafe { SetTimer(None, 0, 140, None) };
+                // 35ms fallback timer catches dialogs whose COM controls mount asynchronously
+                // right after pre-show cloaking and expires any unclaimed provisional cloaks.
+                let timer_id = unsafe { SetTimer(None, 0, 35, None) };
                 scan_active_dialog();
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -1369,5 +1954,22 @@ mod tests {
     fn enumerates_at_least_one_ready_drive() {
         let drives = list_drives();
         assert!(!drives.is_empty(), "expected at least one local Windows drive");
+    }
+
+    #[test]
+    fn parses_dialog_filter_entries_for_pdf_images_and_all_files() {
+        let pdf = parse_dialog_filter_label("PDF 文件 (*.pdf)", Some(0));
+        assert_eq!(pdf.label, "PDF 文件 (*.pdf)");
+        assert_eq!(pdf.patterns, vec!["*.pdf"]);
+        assert_eq!(pdf.native_index, Some(0));
+
+        let imgs = parse_dialog_filter_label("图片文件 (Web) (*.PNG; *.jpg; *.webp)", Some(1));
+        assert_eq!(imgs.patterns, vec!["*.png", "*.jpg", "*.webp"]);
+
+        let all = parse_dialog_filter_label("所有文件 (*.*)", Some(2));
+        assert!(all.patterns.is_empty());
+
+        let all_en = parse_dialog_filter_label("All Files (*.*)", Some(3));
+        assert!(all_en.patterns.is_empty());
     }
 }

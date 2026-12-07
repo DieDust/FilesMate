@@ -370,6 +370,21 @@ fn insert_flat_rows(db: &Connection, root: RowId, panel: u64, show_hidden: bool,
         params![root.0, panel as i64, show_hidden])
 }
 
+fn insert_flat_rows_filtered(
+    db: &Connection,
+    root: RowId,
+    panel: u64,
+    show_hidden: bool,
+    patterns: &str,
+    order: &str,
+) -> rusqlite::Result<usize> {
+    db.execute(&format!("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY {order})-1,id,0
+        FROM node WHERE parent=?1
+          AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)
+          AND fm_matches_patterns(dir,key,?4)"),
+        params![root.0, panel as i64, show_hidden, patterns])
+}
+
 pub struct Catalog {
     pub(crate) native_date_display: bool,
     #[cfg(windows)]
@@ -436,6 +451,28 @@ impl Catalog {
         db.execute_batch(crate::folder_size_order::SCHEMA).map_err(err)?;
         sort_metadata::install(&db)?;
         tag_projection::install(&db)?;
+        db.create_scalar_function(
+            "fm_matches_patterns",
+            3,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let dir = ctx.get::<i64>(0)?;
+                if dir != 0 {
+                    return Ok(1i64);
+                }
+                let patterns = ctx.get::<String>(2)?;
+                if patterns.is_empty() {
+                    return Ok(1i64);
+                }
+                let key = ctx.get::<String>(1)?;
+                let matched = patterns
+                    .split(';')
+                    .any(|pat| fm_contracts::glob_match_ci(&key, pat));
+                Ok(i64::from(matched))
+            },
+        )
+        .map_err(err)?;
         let projection_reuse=projection_reuse::Reuse::install(&db)?;
         Ok(Self { db, native_date_display: false, #[cfg(windows)] fresh_name_order: None,
             projection_reuse, folder_sizes:Default::default(), tags: std::cell::RefCell::new(tag_projection::Catalog::new(tag_root)), navigation_roots:Default::default(), foreground_retirement:Default::default() })
@@ -1292,6 +1329,8 @@ impl Catalog {
         {let _phase=fm_contracts::directory_timing::Span::new("project_clear_visible",Path::new(""));
         tx.execute("DELETE FROM visible WHERE panel=?", [panel as i64])?;}
         let fill=fm_contracts::directory_timing::Span::new("project_fill_visible",Path::new(""));
+        let patterns_arg: String = options.allowed_file_patterns.join(";");
+        let has_patterns = !patterns_arg.is_empty();
         let (total, rows): (usize, usize);
         if reused {
             rows = tx.execute("INSERT INTO visible SELECT ?1,seq,node,depth FROM projection_reuse ORDER BY seq",[panel as i64])?;
@@ -1301,56 +1340,60 @@ impl Catalog {
             // Only matching descendants are rows; ancestors are not context results.
             let q=options.query.as_ref().unwrap().to_lowercase();
             let cte="WITH RECURSIVE descendants(id) AS(SELECT id FROM node WHERE parent=?1 UNION SELECT n.id FROM node n JOIN descendants d ON n.parent=d.id JOIN node p ON p.id=d.id WHERE p.dir=1 AND p.link=0) ";
-            let selected="SELECT n.* FROM node n JOIN descendants d ON n.id=d.id WHERE instr(n.key,?2)>0 AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)";
-            total=tx.query_row(&format!("{cte}SELECT count(*) FROM ({selected})"),params![root.0,q,options.show_hidden],|r|r.get(0))?;
-            rows = tx.execute(&format!("{cte}INSERT INTO visible SELECT ?4,row_number() OVER(ORDER BY {order})-1,id,0 FROM ({selected} ORDER BY {order} LIMIT ?5 OFFSET ?6)"),params![root.0,q,options.show_hidden,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?;
+            let selected="SELECT n.* FROM node n JOIN descendants d ON n.id=d.id WHERE instr(n.key,?2)>0 AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0) AND (?4='' OR fm_matches_patterns(n.dir,n.key,?4))";
+            total=tx.query_row(&format!("{cte}SELECT count(*) FROM ({selected})"),params![root.0,q,options.show_hidden,&patterns_arg],|r|r.get(0))?;
+            rows = tx.execute(&format!("{cte}INSERT INTO visible SELECT ?5,row_number() OVER(ORDER BY {order})-1,id,0 FROM ({selected} ORDER BY {order} LIMIT ?6 OFFSET ?7)"),params![root.0,q,options.show_hidden,&patterns_arg,panel as i64,MAX_PAGE as i64,options.query_offset as i64])?;
         } else if let Some(q) = &options.query {
             total = tx
                 .query_row(
-                    "SELECT count(*) FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)",
-                    params![root.0, q.to_lowercase(), options.show_hidden],
+                    "SELECT count(*) FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) AND (?='' OR fm_matches_patterns(dir,key,?))",
+                    params![root.0, q.to_lowercase(), options.show_hidden, &patterns_arg, &patterns_arg],
                     |r| r.get(0),
                 )
                 ?;
             rows = tx.execute(&format!("INSERT INTO visible SELECT ?,row_number() OVER(ORDER BY {order})-1,id,0 FROM
-                (SELECT * FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) ORDER BY {order} LIMIT ? OFFSET ?)"),params![panel as i64,root.0,q.to_lowercase(),options.show_hidden,MAX_PAGE as i64,options.query_offset as i64])?;
+                (SELECT * FROM node WHERE parent=? AND instr(key,?)>0 AND (? OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0) AND (?='' OR fm_matches_patterns(dir,key,?)) ORDER BY {order} LIMIT ? OFFSET ?)"),params![panel as i64,root.0,q.to_lowercase(),options.show_hidden,&patterns_arg,&patterns_arg,MAX_PAGE as i64,options.query_offset as i64])?;
         } else if direct_children {
             // An ordinary directory has no visible descendants. Do not visit,
             // rank or construct recursive ord strings for its cached subtrees.
             // The exact existing comparator, hidden predicate and stable RowId
             // tie-break still order the complete direct membership before paging.
             let order = native_date_order.as_deref().unwrap_or(&order);
-            #[cfg(windows)]
-            let ordered = if options.sort == SortKey::Name && !options.descending {
-                self.fresh_name_order.as_ref().filter(|proof|
-                    proof.root == root && proof.revision != u64::MAX
-                    && proof.revision == self.projection_reuse.node_revision()
-                    && proof.order.matches(options.grouping))
-                    .filter(|proof| tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v == proof.data_version))
-            } else { None };
-            #[cfg(windows)]
-            if let Some(proof) = ordered {
-                let first = if options.show_hidden || !proof.order.has_hidden {
-                    let (first, last) = tx.query_row("SELECT
-                        (SELECT id FROM node WHERE parent=?1 ORDER BY id LIMIT 1),
-                        (SELECT id FROM node WHERE parent=?1 ORDER BY id DESC LIMIT 1)",
-                        [root.0], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)))?;
-                    first.zip(last).filter(|(first, last)| last - first + 1 == proof.count as i64)
-                        .map(|(first, _)| first)
-                } else { None };
-                if let Some(first) = first {
-                    rows = tx.execute("INSERT INTO visible SELECT ?2,id-?3,id,0 FROM node WHERE parent=?1 ORDER BY id",
-                        params![root.0, panel as i64, first])?;
-                } else {
-                    rows = tx.execute("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY id)-1,id,0
-                        FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)",
-                        params![root.0,panel as i64,options.show_hidden])?;
-                }
+            if has_patterns {
+                rows = insert_flat_rows_filtered(&tx, root, panel, options.show_hidden, &patterns_arg, order)?;
             } else {
-                rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?;
+                #[cfg(windows)]
+                let ordered = if options.sort == SortKey::Name && !options.descending {
+                    self.fresh_name_order.as_ref().filter(|proof|
+                        proof.root == root && proof.revision != u64::MAX
+                        && proof.revision == self.projection_reuse.node_revision()
+                        && proof.order.matches(options.grouping))
+                        .filter(|proof| tx.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0)).is_ok_and(|v| v == proof.data_version))
+                } else { None };
+                #[cfg(windows)]
+                if let Some(proof) = ordered {
+                    let first = if options.show_hidden || !proof.order.has_hidden {
+                        let (first, last) = tx.query_row("SELECT
+                            (SELECT id FROM node WHERE parent=?1 ORDER BY id LIMIT 1),
+                            (SELECT id FROM node WHERE parent=?1 ORDER BY id DESC LIMIT 1)",
+                            [root.0], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)))?;
+                        first.zip(last).filter(|(first, last)| last - first + 1 == proof.count as i64)
+                            .map(|(first, _)| first)
+                    } else { None };
+                    if let Some(first) = first {
+                        rows = tx.execute("INSERT INTO visible SELECT ?2,id-?3,id,0 FROM node WHERE parent=?1 ORDER BY id",
+                            params![root.0, panel as i64, first])?;
+                    } else {
+                        rows = tx.execute("INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY id)-1,id,0
+                            FROM node WHERE parent=?1 AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)",
+                            params![root.0,panel as i64,options.show_hidden])?;
+                    }
+                } else {
+                    rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?;
+                }
+                #[cfg(not(windows))]
+                { rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?; }
             }
-            #[cfg(not(windows))]
-            { rows = insert_flat_rows(&tx, root, panel, options.show_hidden, order)?; }
             total = rows;
         } else if options.filter.is_empty() {
             // Build the hierarchy from expanded directories, not every file leaf.
@@ -1363,19 +1406,20 @@ impl Catalog {
                   AND (?3 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0)),
                 ranked AS(SELECT id,parent,dir,row_number() OVER(PARTITION BY parent ORDER BY {order}) rn
                 FROM node WHERE parent IN(SELECT id FROM parents)
-                  AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)),
+                  AND (?3 OR (coalesce(json_extract(details,'$.attributes'),0)&2)=0)
+                  AND (?4='' OR fm_matches_patterns(dir,key,?4))),
                 dirs(id,depth,ord) AS(SELECT ?1,-1,'' UNION ALL
                 SELECT n.id,d.depth+1,d.ord||printf('%012d',n.rn)||'/' FROM ranked n JOIN dirs d ON n.parent=d.id
                 WHERE n.dir=1 AND EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=n.id))
                 INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY d.ord||printf('%012d',n.rn))-1,n.id,d.depth+1
                 FROM ranked n JOIN dirs d ON n.parent=d.id");
-            rows = tx.execute(&sql,params![root.0,panel as i64,options.show_hidden])?;
+            rows = tx.execute(&sql,params![root.0,panel as i64,options.show_hidden,&patterns_arg])?;
             total = rows;
         } else {
             // Without a filter, only expanded parents contribute visible rows.
             // Do not sort cached descendants of collapsed siblings. Filtering
             // still searches the full cached scope and keeps matching ancestors.
-            let sql=format!("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE (?4 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0) AND (s.id=?1 OR ?3!='' OR EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=s.id))),
+            let sql=format!("WITH RECURSIVE scope(id) AS(VALUES(?1) UNION ALL SELECT n.id FROM node n JOIN scope s ON n.parent=s.id WHERE (?4 OR (coalesce(json_extract(n.details,'$.attributes'),0)&2)=0) AND (?5='' OR fm_matches_patterns(n.dir,n.key,?5)) AND (s.id=?1 OR ?3!='' OR EXISTS(SELECT 1 FROM expanded WHERE panel=?2 AND node=s.id))),
                 keep(id) AS(SELECT id FROM node WHERE id IN(SELECT id FROM scope) AND instr(key,?3)>0 UNION SELECT n.parent FROM node n JOIN keep k ON n.id=k.id WHERE n.parent IS NOT NULL),
                 ranked AS(SELECT n.id,n.parent,row_number() OVER(PARTITION BY parent ORDER BY {order}) rn FROM node n WHERE id IN(SELECT id FROM scope)),
                 tree(id,depth,ord) AS(SELECT id,0,printf('%012d',rn) FROM ranked WHERE parent=?1 AND (?3='' OR id IN(SELECT id FROM keep))
@@ -1384,7 +1428,7 @@ impl Catalog {
                 INSERT INTO visible SELECT ?2,row_number() OVER(ORDER BY ord)-1,id,depth FROM tree");
             rows = tx.execute(
                 &sql,
-                params![root.0, panel as i64, options.filter.to_lowercase(), options.show_hidden],
+                params![root.0, panel as i64, options.filter.to_lowercase(), options.show_hidden, &patterns_arg],
             )
             ?;
             total = rows;

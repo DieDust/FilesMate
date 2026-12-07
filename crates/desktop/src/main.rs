@@ -2012,6 +2012,10 @@ impl Browser {
                     .collect();
             }
             self.normalize_restored_folder_scope(self.tabs.len() - 1, cx);
+            let picker_patterns = self.picker_active_file_patterns();
+            if !picker_patterns.is_empty() {
+                self.tabs[inserted].options.allowed_file_patterns = picker_patterns;
+            }
             if defer_io {return inserted;}
             if kind==TabKind::Search {
                 if let Some(saved)=saved {
@@ -2699,6 +2703,14 @@ impl Browser {
             self.install_saved(index, saved);
         }
         self.normalize_restored_folder_scope(index, cx);
+        let picker_patterns = self.picker_active_file_patterns();
+        if self.is_picker() {
+            self.tabs[index].options.allowed_file_patterns = picker_patterns;
+            if let Some(session) = self.picker_session.as_mut() {
+                session.user_navigated = true;
+                session.filter_menu_open = false;
+            }
+        }
         self.tabs[index].pending_navigation = self.saved_tab(index).map(|point| {
             let mut point = point.navigation_only();
             // An unresolved new target is loading, not the previous root's
@@ -4052,9 +4064,14 @@ impl Browser {
         if let Some(handle) = preview_handle {
             let renderer = host_chrome::preview_command_renderer(self.theme.clone());
             let quick_owner = (!self.is_primary).then(||cx.entity().downgrade());
+            let raise_topmost = self.is_picker();
             let _ = handle.update(cx, |card, window, cx| {
                 card.set_command_renderer(renderer, cx);
                 card.register_following(self.quick_preview.clone(), handle);
+                if raise_topmost {
+                    let preview_hwnd = host_search::native_window_handle(window);
+                    fm_platform_windows::dialog_companion::set_window_topmost(preview_hwnd, true);
+                }
                 if fullscreen { card.enter_pdf_fullscreen(window, cx); }
                 if let Some(owner) = quick_owner {
                     cx.observe_window_activation(window, move |_, window, cx| {
@@ -6226,11 +6243,33 @@ impl Render for Browser {
                         };
                         let title_hint = label.clone();
                         let hint_theme = t.clone();
+                        let hover_progress = self.tab_hover_progress(tab_session);
                         let item=semantic::element(
                             {let face=
                             chrome_ui::tab_on_surface_with_segments(("tab", tab_session), display,
                                 icon, close,
                                 active, tab_width, &t, t.panel, face_divider, i + 1 != self.active, &pane_titles, Some(&decorate))
+                                .relative()
+                                .when_some(hover_progress, |d, progress| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(6.))
+                                            .right(px(6.))
+                                            .bottom(px(1.))
+                                            .h(px(2.5))
+                                            .rounded(px(2.))
+                                            .bg(rgba((t.accent << 8) | 0x30))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(progress.clamp(0.08, 1.0)))
+                                                    .rounded(px(2.))
+                                                    .bg(rgb(t.accent)),
+                                            ),
+                                    )
+                                })
                                 .tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: title_hint.clone(), theme: hint_theme.clone() }).into())
                                 .when(source_placeholder, |d| {
                                     let lifted = self.functionality.insertion.borrow().source_lifted(2,tab_session);
@@ -6264,6 +6303,15 @@ impl Render for Browser {
                                         drag_destination::offer(e, w, cx, folder, 1, e.bounds);
                                     }
                                     if is_directory { s.file_tab_hover_move(tab_session,e,w,cx); }
+                                }))
+                                .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<workspace_host::FolderTabDrag>, w, cx| {
+                                    let drag = e.drag(cx);
+                                    if !drag.handled.get() && drag.can_leave_pane() {
+                                        s.tab_drag_hover_move(tab_session, None, e.bounds, e.event.position, w, cx);
+                                    }
+                                }))
+                                .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<workspace_host::PaneTitleDrag>, w, cx| {
+                                    s.tab_drag_hover_move(tab_session, None, e.bounds, e.event.position, w, cx);
                                 }))
                                 .on_drop(cx.listener(move |s, d: &navigation::TabDrag, w, cx| {
                                     s.motion_tab_drop(d, Some(tab_session), w, cx)
@@ -7250,6 +7298,10 @@ impl Render for Browser {
                     if s.cancel_collection_drop(cx) {cx.stop_propagation();return;}
                     if s.dismiss_context_popup(cx) {cx.stop_propagation();return;}
                     if s.cancel_address_edit(window, cx) { cx.stop_propagation(); return; }
+                    if s.picker_dismiss_filter_menu(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.view_menu.open {
                         s.close_view_menu(cx)
                     } else if !s.active_search_panel(cx).update(cx, |p, cx| p.dismiss_popup(cx)) {
@@ -7611,13 +7663,14 @@ pub(crate) fn open_picker_browser(
     start_dir: PathBuf,
     init: file_dialog::PickerInit,
     cx: &mut App,
-) {
+) -> Option<WindowHandle<Browser>> {
     let Some(services) = cx.try_global::<PickerAppServices>().cloned() else {
         let mut reply = init.reply;
         reply.cancel();
-        return;
+        return None;
     };
     let handoff = init.handoff;
+    let is_save = matches!(init.mode, file_dialog::DialogMode::SaveFile { .. });
     let picker_w = 1060.0_f32;
     let picker_h = 680.0_f32;
     let bounds = if let Some(h) = handoff {
@@ -7646,7 +7699,7 @@ pub(crate) fn open_picker_browser(
                 ..Default::default()
             }),
             window_min_size: Some(size(px(720.), px(480.))),
-            focus: false,
+            focus: true,
             show: false,
             ..Default::default()
         },
@@ -7682,6 +7735,9 @@ pub(crate) fn open_picker_browser(
             });
             entity.update(cx, |s, _| {
                 s.session_window = Some(window.window_handle());
+                if !is_save {
+                    s.restore_list_focus = true;
+                }
                 if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(window) {
                     if let raw_window_handle::RawWindowHandle::Win32(h) = h.as_raw() {
                         s.native_handle = h.hwnd.get();
@@ -7692,19 +7748,25 @@ pub(crate) fn open_picker_browser(
             });
             let hwnd = host_search::native_window_handle(window);
             if let Some(h) = handoff {
+                fm_platform_windows::dialog_companion::set_active_picker_hwnd(hwnd);
                 fm_platform_windows::dialog_companion::center_topmost_over(
                     hwnd,
                     h.target_rect,
                     picker_w,
                     picker_h,
                 );
-                cx.defer(move |_| {
+                window.activate_window();
+                let handle = window.window_handle();
+                cx.defer(move |cx| {
                     fm_platform_windows::dialog_companion::center_topmost_over(
                         hwnd,
                         h.target_rect,
                         picker_w,
                         picker_h,
                     );
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
                 });
             } else {
                 fm_platform_windows::show_without_activation(hwnd);
@@ -7713,10 +7775,14 @@ pub(crate) fn open_picker_browser(
             entity
         },
     );
-    if let Err(e) = result {
-        eprintln!("open picker browser: {e}");
-        if let Some(mut init) = init_slot.borrow_mut().take() {
-            init.reply.cancel();
+    match result {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("open picker browser: {e}");
+            if let Some(mut init) = init_slot.borrow_mut().take() {
+                init.reply.cancel();
+            }
+            None
         }
     }
 }

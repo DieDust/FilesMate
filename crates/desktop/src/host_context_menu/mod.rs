@@ -797,7 +797,36 @@ impl Browser {
             self.close_file_context(cx);return true;
         }
         let phase=hub.shell.controller.phase().clone();
+        let selected_new_folder = hub.shell.controller.selected_is_new_folder();
         let reservation=hub.shell.reservation;
+        if phase == Phase::AwaitingAuthorization
+            && selected_new_folder
+            && matches!(target, LocationMenuTarget::Background { .. })
+            && reservation.is_none()
+        {
+            // Handle Windows native "New -> Folder" through FilesMate's own zero-flash
+            // inline-create flow so it appears immediately focused in rename mode without
+            // triggering an external read-pause/resync flash.
+            self.operations.update(cx, |hub, _| hub.shell.dismiss_feedback());
+            self.close_file_context(cx);
+            self.new_file_format(fm_contracts::NewFileFormat::Folder, cx);
+            self.workspace_policy.focus_inline_rename = true;
+            if let Some(handle) = self.session_window {
+                let entity = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        let _ = entity.update(cx, |browser, cx| {
+                            if browser.workspace_policy.inline_create.is_some() {
+                                let focus = browser.name_input.read(cx).focus.clone();
+                                window.focus(&focus);
+                            }
+                        });
+                    });
+                });
+            }
+            return true;
+        }
         let result=match phase {
             Phase::Ready=>self.operations.update(cx,|hub,cx|{
                 if !hub.shell_available(){return Err("文件操作正在进行，未打开系统菜单。".into());}

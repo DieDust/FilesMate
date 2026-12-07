@@ -23,6 +23,9 @@ impl Hub {
     pub(super) fn requested(&mut self) {
         if let Some(key)=self.feedback_key(){self.feedback.request(key);}
     }
+    pub(super) fn dismiss_feedback(&mut self) {
+        if let Some(key)=self.feedback_key(){self.feedback.consume(key);}
+    }
 }
 // Called only after the Runtime has dropped its read-pause guard. Effects describe
 // filesystem mutation, not whether a cancelled read query needs to be resumed.

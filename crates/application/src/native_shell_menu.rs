@@ -38,6 +38,7 @@ pub struct Controller {
     snapshot: Option<Snapshot>,
     classic_only: bool,
     selected: Option<u32>,
+    selected_new_folder: bool,
     effects: ExternalEffects,
 }
 impl Default for Controller {
@@ -52,6 +53,7 @@ impl Default for Controller {
             snapshot: None,
             classic_only: false,
             selected: None,
+            selected_new_folder: false,
             effects: ExternalEffects::default(),
         }
     }
@@ -89,6 +91,9 @@ impl Controller {
     }
     pub fn effects(&self) -> ExternalEffects {
         self.effects
+    }
+    pub fn selected_is_new_folder(&self) -> bool {
+        self.selected_new_folder
     }
     pub fn binding(&self) -> Option<Binding> {
         self.binding
@@ -164,6 +169,7 @@ impl Controller {
         self.snapshot = None;
         self.classic_only = false;
         self.selected = None;
+        self.selected_new_folder = false;
         self.effects = ExternalEffects::default();
         Ok(())
     }
@@ -236,6 +242,7 @@ impl Controller {
         self.snapshot = None;
         self.classic_only = false;
         self.selected = None;
+        self.selected_new_folder = false;
         if !matches!(
             self.phase,
             Phase::Closed | Phase::Submitted | Phase::Failed(_)
@@ -298,8 +305,13 @@ impl Controller {
             Event::ExpansionFailed {node,..} if self.phase==Phase::Ready && self.expanding.remove(node) => {
                 self.branches.insert(*node,ProjectedBranch{items:Vec::new(),truncated:false,error:true});
             }
-            Event::Selected { offset, .. } if self.phase == Phase::Showing => {
+            Event::Selected {
+                offset,
+                native_new_folder,
+                ..
+            } if self.phase == Phase::Showing => {
                 self.selected = Some(*offset);
+                self.selected_new_folder = *native_new_folder;
                 self.phase = Phase::AwaitingAuthorization;
             }
             Event::InvokeStarted { .. } => {
@@ -422,6 +434,7 @@ mod tests {
         c.accept(&Event::Selected {
             token: 11,
             offset: 0,
+            native_new_folder: false,
         });
         assert_eq!(c.phase, Phase::Constructing);
         let Event::Ready(mut wrong) = ready() else {
@@ -444,6 +457,7 @@ mod tests {
         c.accept(&Event::Selected {
             token: 11,
             offset: 0,
+            native_new_folder: false,
         });
         assert_eq!(c.phase, Phase::AwaitingAuthorization);
         assert!(c.authorize(binding(), false).is_err());

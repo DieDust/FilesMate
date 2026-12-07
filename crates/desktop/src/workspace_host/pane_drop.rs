@@ -208,7 +208,7 @@ pub(crate) fn drop_native_tab(drag: &TabDrag, owner: &WeakEntity<Browser>, targe
 
 enum MoveSource {
     TopTab(u64),
-    LocalFolderTab(folder_tabs::Target, u64),
+    LocalFolderTab(u64, folder_tabs::Target, u64),
     ExternalFolderTab(WeakEntity<Browser>, u64, folder_tabs::Target, u64),
 }
 
@@ -245,12 +245,16 @@ fn folder_tab_split_eligible(
     owner_id: EntityId,
     drag: &folder_tabs::FolderTabDrag,
 ) -> Option<LocatedFile> {
-    if !drag.can_leave_pane() {
+    if !drag.can_leave_pane() || drag.owner.entity_id() != owner_id {
         return None;
     }
-    let _ = folder_tabs::source_physical_slot(s, owner_id, drag)?;
+    let active_session = s.tabs.get(s.active)?.session.id;
+    let same_group = drag.group == active_session;
+    if same_group {
+        let _ = folder_tabs::source_physical_slot(s, owner_id, drag)?;
+    }
     let (saved, _, count) = folder_tabs::extract_folder_tab_snapshot(s, drag)?;
-    if count <= 1 {
+    if same_group && count <= 1 {
         return None;
     }
     saved.directory.located()
@@ -316,8 +320,8 @@ fn submit(
                     Some(MoveSource::TopTab(source_session)) => {
                         s.remove_moved_tab(source_session, cx);
                     }
-                    Some(MoveSource::LocalFolderTab(source_target, tab_id)) => {
-                        folder_tabs::finish_remove_source_folder_tab(s, session, source_target, tab_id, cx);
+                    Some(MoveSource::LocalFolderTab(src_group, source_target, tab_id)) => {
+                        folder_tabs::finish_remove_source_folder_tab(s, src_group, source_target, tab_id, cx);
                     }
                     Some(MoveSource::ExternalFolderTab(src_owner, src_group, src_target, tab_id)) => {
                         cx.defer(move |cx| {
@@ -537,7 +541,7 @@ pub(super) fn zone(s: &Browser, cx: &Context<Browser>) -> Option<AnyElement> {
                     session,
                     plan,
                     PaneContent::Folder(file),
-                    Some(MoveSource::LocalFolderTab(drag.pane, drag.tab)),
+                    Some(MoveSource::LocalFolderTab(drag.group, drag.pane, drag.tab)),
                     cx,
                 );
                 return;

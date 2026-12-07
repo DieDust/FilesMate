@@ -202,6 +202,8 @@ pub enum Event {
     Selected {
         token: u64,
         offset: u32,
+        #[serde(default, skip_serializing_if = "false_value")]
+        native_new_folder: bool,
     },
     InvokeStarted {
         token: u64,

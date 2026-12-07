@@ -59,7 +59,8 @@ fn shell_menu_protocol_bounds_and_audit_receipts_are_enforced() {
     assert!(
         Event::Selected {
             token: 19,
-            offset: ID_LAST
+            offset: ID_LAST,
+            native_new_folder: false,
         }
         .validate(19)
         .is_err()

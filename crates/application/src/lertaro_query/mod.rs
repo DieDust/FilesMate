@@ -734,6 +734,13 @@ fn query_rows(
         if expected.is_some_and(|e| entry.file != *e) { return Err("Owned identity changed before display".into()); }
         if !verified_result_kind(entry.is_dir, hit.is_dir, expected.is_some())? { continue; }
         if !options.show_hidden && entry.details.attributes.is_some_and(|a| a & 2 != 0) { continue; }
+        if !fm_contracts::matches_allowed_file_patterns(
+            entry.is_dir,
+            &entry.name,
+            &options.allowed_file_patterns,
+        ) {
+            continue;
+        }
         rows.push(DirectoryRow { tree_lines: None, id: RowId(0), entry, depth: 0, expanded: false, selected: false, available: true, state: LoadState::Complete });
     }
 

@@ -35,6 +35,7 @@ fn supported(options: &ViewOptions) -> bool {
         && options.search.is_none()
         && options.index_directory.is_none()
         && options.filter.is_empty()
+        && options.allowed_file_patterns.is_empty()
         && matches!(options.sort, SortKey::Name | SortKey::Type | SortKey::Extension
             | SortKey::Location | SortKey::FullPath | SortKey::NameLength | SortKey::Modified)
 }

@@ -254,7 +254,7 @@ fn serve(
                 Command::ChooseNode {node,..} => {
                     if request.mode!=Mode::Interactive || chosen.is_some(){return Err("Projected choice is not admitted".into());}
                     menu.resume_projection()?;
-                    let offset=menu.choose_projected(node)?;chosen=Some(offset);emit(&Event::Selected{token,offset})?;
+                    let offset=menu.choose_projected(node)?;chosen=Some(offset);emit(&Event::Selected{token,offset,native_new_folder:false})?;
                 }
                 Command::Show { x, y, .. } => {
                     if request.mode == Mode::Audit {
@@ -268,7 +268,12 @@ fn serve(
                     match menu.popup(x, y)? {
                         Some(offset) => {
                             chosen = Some(offset);
-                            emit(&Event::Selected { token, offset })?;
+                            let native_new_folder = menu.selected_is_new_folder(offset);
+                            emit(&Event::Selected {
+                                token,
+                                offset,
+                                native_new_folder,
+                            })?;
                         }
                         None => {
                             closed.store(true, Ordering::Release);
@@ -281,7 +286,7 @@ fn serve(
                     menu.resume_projection()?;
                     let expected=snapshot.items.get(index as usize).ok_or("Unknown snapshot entry")?;
                     match menu.choose(index,expected,x,y)? {
-                        Some(offset)=>{chosen=Some(offset);emit(&Event::Selected{token,offset})?;}
+                        Some(offset)=>{chosen=Some(offset);emit(&Event::Selected{token,offset,native_new_folder:false})?;}
                         None=>{closed.store(true,Ordering::Release);break;}
                     }
                 }

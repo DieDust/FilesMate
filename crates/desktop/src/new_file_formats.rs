@@ -86,7 +86,10 @@ impl Browser {
                     input.buffer.marked = None;
                     cx.notify();
                 });
-                if inline {crate::record(serde_json::json!({"event":"inline_create_begin","session":self.tabs[self.active].session.id,"directory":target}));}
+                if inline {
+                    self.workspace_policy.focus_inline_rename = true;
+                    crate::record(serde_json::json!({"event":"inline_create_begin","session":self.tabs[self.active].session.id,"directory":target}));
+                }
                 cx.notify();
             }
             Err(e) => self.operation_error(e, cx),

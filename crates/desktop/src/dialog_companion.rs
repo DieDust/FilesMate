@@ -19,8 +19,7 @@ use gpui::{prelude::*, *};
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
+    thread,
 };
 
 pub(crate) const SETTING_ID: &str = "settings-dialog-companion";
@@ -41,15 +40,15 @@ struct CompanionRuntime {
     enabled: bool,
     auto_handoff: bool,
     watcher: Option<Watcher>,
-    rx: Option<Receiver<CompanionEvent>>,
     popup: Option<WindowHandle<CompanionBarView>>,
+    active_picker: Option<WindowHandle<crate::Browser>>,
     /// Per-HWND sets — ONLY pruned when `!win_companion::is_dialog_alive(h)` so transient focus
     /// transitions can NEVER spawn duplicate pickers or bounce back out of "切回系统框"!
     dismissed_hwnds: HashSet<isize>,
     handled_hwnds: HashSet<isize>,
     system_mode_hwnds: HashSet<isize>,
     active_handoff_hwnd: isize,
-    poll_running: bool,
+    poll_generation: u64,
 }
 
 impl Default for CompanionRuntime {
@@ -58,13 +57,13 @@ impl Default for CompanionRuntime {
             enabled: false,
             auto_handoff: true,
             watcher: None,
-            rx: None,
             popup: None,
+            active_picker: None,
             dismissed_hwnds: HashSet::new(),
             handled_hwnds: HashSet::new(),
             system_mode_hwnds: HashSet::new(),
             active_handoff_hwnd: 0,
-            poll_running: false,
+            poll_generation: 0,
         }
     }
 }
@@ -78,6 +77,8 @@ impl CompanionRuntime {
         self.system_mode_hwnds.retain(|&h| win_companion::is_dialog_alive(h));
         if self.active_handoff_hwnd != 0 && !win_companion::is_dialog_alive(self.active_handoff_hwnd) {
             self.active_handoff_hwnd = 0;
+            self.active_picker = None;
+            win_companion::set_active_picker_hwnd(0);
         }
     }
 }
@@ -88,6 +89,7 @@ pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
         cx.set_global(CompanionRuntime::default());
     }
     cx.global_mut::<CompanionRuntime>().auto_handoff = auto_handoff;
+    win_companion::set_auto_handoff(enabled && auto_handoff);
     let already = cx.global::<CompanionRuntime>().enabled;
     if already == enabled {
         return;
@@ -95,21 +97,35 @@ pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
     if enabled {
         match Watcher::start() {
             Ok((watcher, rx)) => {
-                let rt = cx.global_mut::<CompanionRuntime>();
-                rt.enabled = true;
-                rt.watcher = Some(watcher);
-                rt.rx = Some(rx);
-                rt.dismissed_hwnds.clear();
-                rt.handled_hwnds.clear();
-                rt.system_mode_hwnds.clear();
-                rt.active_handoff_hwnd = 0;
-                if !rt.poll_running {
-                    rt.poll_running = true;
-                    start_poll_loop(cx);
-                }
+                let (async_tx, async_rx) = async_channel::unbounded::<CompanionEvent>();
+                let _ = thread::Builder::new()
+                    .name("fm-dialog-relay".into())
+                    .spawn(move || {
+                        while let Ok(ev) = rx.recv() {
+                            if async_tx.send_blocking(ev).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                let generation = {
+                    let rt = cx.global_mut::<CompanionRuntime>();
+                    rt.enabled = true;
+                    rt.watcher = Some(watcher);
+                    rt.dismissed_hwnds.clear();
+                    rt.handled_hwnds.clear();
+                    rt.system_mode_hwnds.clear();
+                    rt.active_handoff_hwnd = 0;
+                    rt.active_picker = None;
+                    rt.poll_generation = rt.poll_generation.wrapping_add(1);
+                    rt.poll_generation
+                };
+                win_companion::clear_all_system_mode();
+                win_companion::set_active_picker_hwnd(0);
+                start_event_loop(generation, async_rx, cx);
             }
             Err(_) => {
                 cx.global_mut::<CompanionRuntime>().enabled = false;
+                win_companion::set_auto_handoff(false);
             }
         }
     } else {
@@ -119,64 +135,56 @@ pub(crate) fn configure(enabled: bool, auto_handoff: bool, cx: &mut App) {
 
 /// Stop the WinEvent hook thread, uncloak any hidden native dialogs, and close any floating companion bar cleanly.
 pub(crate) fn shutdown(cx: &mut App) {
+    win_companion::set_auto_handoff(false);
+    win_companion::set_active_picker_hwnd(0);
+    win_companion::clear_all_system_mode();
     win_companion::uncloak_all();
     if !cx.has_global::<CompanionRuntime>() {
         return;
     }
-    let (mut watcher, popup) = {
+    let (mut watcher, popup, picker) = {
         let rt = cx.global_mut::<CompanionRuntime>();
         rt.enabled = false;
-        rt.rx = None;
+        rt.poll_generation = rt.poll_generation.wrapping_add(1);
         rt.dismissed_hwnds.clear();
         rt.handled_hwnds.clear();
         rt.system_mode_hwnds.clear();
         rt.active_handoff_hwnd = 0;
-        (rt.watcher.take(), rt.popup.take())
+        (rt.watcher.take(), rt.popup.take(), rt.active_picker.take())
     };
     win_companion::set_own_companion_hwnd(0);
     if let Some(handle) = popup {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some(handle) = picker {
+        let _ = handle.update(cx, |browser, window, cx| browser.picker_cancel(Some(window), cx));
     }
     if let Some(w) = watcher.as_mut() {
         w.stop();
     }
 }
 
-fn start_poll_loop(cx: &mut App) {
+fn start_event_loop(generation: u64, async_rx: async_channel::Receiver<CompanionEvent>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        loop {
-            Timer::after(Duration::from_millis(60)).await;
+        while let Ok(first) = async_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = async_rx.try_recv() {
+                batch.push(more);
+            }
             let keep = cx
                 .update(|cx| {
                     if !cx.has_global::<CompanionRuntime>() {
                         return false;
                     }
-                    let enabled = cx.global::<CompanionRuntime>().enabled;
-                    if !enabled {
-                        cx.global_mut::<CompanionRuntime>().poll_running = false;
+                    let (enabled, cur_gen) = {
+                        let rt = cx.global::<CompanionRuntime>();
+                        (rt.enabled, rt.poll_generation)
+                    };
+                    if !enabled || cur_gen != generation {
                         return false;
                     }
-                    let mut events = Vec::new();
-                    let mut disconnected = false;
-                    if let Some(rx) = cx.global::<CompanionRuntime>().rx.as_ref() {
-                        loop {
-                            match rx.try_recv() {
-                                Ok(ev) => events.push(ev),
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    for ev in events {
+                    for ev in batch {
                         handle_event(ev, cx);
-                    }
-                    if disconnected {
-                        shutdown(cx);
-                        cx.global_mut::<CompanionRuntime>().poll_running = false;
-                        return false;
                     }
                     true
                 })
@@ -230,14 +238,28 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
             }
         }
         CompanionEvent::Updated(dialog) => {
-            let (dismissed, active_handoff) = {
+            let (dismissed, active_handoff, active_picker) = {
                 let rt = cx.global::<CompanionRuntime>();
                 (
                     rt.dismissed_hwnds.contains(&dialog.hwnd),
-                    rt.active_handoff_hwnd != 0,
+                    rt.active_handoff_hwnd,
+                    rt.active_picker,
                 )
             };
-            if dismissed || active_handoff {
+            if dismissed {
+                return;
+            }
+            if active_handoff != 0 {
+                if active_handoff == dialog.hwnd
+                    && let Some(handle) = active_picker
+                {
+                    let filters = dialog.filters.clone();
+                    let active_idx = dialog.active_filter_index;
+                    let dir = dialog.current_dir.clone();
+                    let _ = handle.update(cx, |browser, _, cx| {
+                        browser.picker_apply_late_dialog_update(filters, active_idx, dir, cx);
+                    });
+                }
                 return;
             }
             show_or_update_bar(dialog, cx);
@@ -247,14 +269,26 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
             // Never wipe `handled_hwnds` or `system_mode_hwnds` on transient focus shifts.
             let alive = win_companion::is_dialog_alive(hwnd);
             if !alive {
-                let rt = cx.global_mut::<CompanionRuntime>();
-                rt.dismissed_hwnds.remove(&hwnd);
-                rt.handled_hwnds.remove(&hwnd);
-                rt.system_mode_hwnds.remove(&hwnd);
-                if rt.active_handoff_hwnd == hwnd {
-                    rt.active_handoff_hwnd = 0;
-                }
+                let orphan_picker = {
+                    let rt = cx.global_mut::<CompanionRuntime>();
+                    rt.dismissed_hwnds.remove(&hwnd);
+                    rt.handled_hwnds.remove(&hwnd);
+                    rt.system_mode_hwnds.remove(&hwnd);
+                    if rt.active_handoff_hwnd == hwnd {
+                        rt.active_handoff_hwnd = 0;
+                        win_companion::set_active_picker_hwnd(0);
+                        rt.active_picker.take()
+                    } else {
+                        None
+                    }
+                };
+                win_companion::clear_system_mode(hwnd);
                 win_companion::uncloak_dialog(hwnd);
+                if let Some(handle) = orphan_picker {
+                    let _ = handle.update(cx, |browser, window, cx| {
+                        browser.picker_cancel(Some(window), cx);
+                    });
+                }
             }
             // Hide the floating companion bar when focus leaves to an unrelated app or dialog closes.
             close_companion_bar(cx);
@@ -275,6 +309,7 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
     close_companion_bar(cx);
 
     let target_hwnd = dialog.hwnd;
+    win_companion::clear_system_mode(target_hwnd);
     // Visually cloak the native `#32770` dialog BEFORE opening FilesMate's picker so the user
     // only ever sees ONE crisp FilesMate window (never stacked over the native Windows dialog!).
     win_companion::cloak_dialog(target_hwnd);
@@ -284,6 +319,8 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
         target_rect: dialog.rect,
     };
     let initial_dir = dialog.current_dir.clone();
+    let filters = dialog.filters.clone();
+    let active_filter = dialog.active_filter_index;
     let title = if dialog.title.trim().is_empty() {
         match dialog.kind {
             ExternalDialogKind::Open => "打开文件".to_owned(),
@@ -294,21 +331,38 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
         dialog.title.clone()
     };
 
-    let reply = match dialog.kind {
+    let (reply, picker_handle) = match dialog.kind {
         ExternalDialogKind::Save => file_dialog::prompt_handoff_save(
             title,
             initial_dir,
             dialog.initial_filename.clone(),
+            filters,
+            active_filter,
             handoff,
             cx,
         ),
-        ExternalDialogKind::SelectFolder => {
-            file_dialog::prompt_handoff_paths(title, true, false, initial_dir, handoff, cx)
-        }
-        ExternalDialogKind::Open => {
-            file_dialog::prompt_handoff_paths(title, false, true, initial_dir, handoff, cx)
-        }
+        ExternalDialogKind::SelectFolder => file_dialog::prompt_handoff_paths(
+            title,
+            true,
+            false,
+            initial_dir,
+            Vec::new(),
+            0,
+            handoff,
+            cx,
+        ),
+        ExternalDialogKind::Open => file_dialog::prompt_handoff_paths(
+            title,
+            false,
+            true,
+            initial_dir,
+            filters,
+            active_filter,
+            handoff,
+            cx,
+        ),
     };
+    cx.global_mut::<CompanionRuntime>().active_picker = picker_handle;
 
     let fallback_dialog = dialog;
     cx.spawn(async move |cx| {
@@ -318,10 +372,12 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
             _ => HandoffOutcome::Canceled,
         };
         let _ = cx.update(|cx| {
+            win_companion::set_active_picker_hwnd(0);
             if cx.has_global::<CompanionRuntime>() {
                 let rt = cx.global_mut::<CompanionRuntime>();
                 if rt.active_handoff_hwnd == target_hwnd {
                     rt.active_handoff_hwnd = 0;
+                    rt.active_picker = None;
                 }
             }
             match outcome {
@@ -334,7 +390,9 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
                         .detach();
                 }
                 HandoffOutcome::SwitchToSystem => {
-                    // Lock this HWND into system mode so we NEVER bounce back to FilesMate!
+                    // Lock this HWND into system mode BEFORE uncloaking so the WinEvent hook
+                    // NEVER re-cloaks or bounces back to FilesMate!
+                    win_companion::mark_system_mode(target_hwnd);
                     if cx.has_global::<CompanionRuntime>() {
                         let rt = cx.global_mut::<CompanionRuntime>();
                         rt.handled_hwnds.insert(target_hwnd);
@@ -352,6 +410,7 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
                     if cancel_native_on_cancel && win_companion::is_dialog_alive(target_hwnd) {
                         win_companion::cancel_dialog(target_hwnd);
                     } else if win_companion::is_dialog_alive(target_hwnd) {
+                        win_companion::mark_system_mode(target_hwnd);
                         if cx.has_global::<CompanionRuntime>() {
                             cx.global_mut::<CompanionRuntime>()
                                 .system_mode_hwnds

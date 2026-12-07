@@ -96,6 +96,64 @@ struct ForwardState {
 thread_local! {static FORWARD:RefCell<Option<Rc<ForwardState>>>=const{RefCell::new(None)};}
 thread_local! {
     static POPUP_LOOP_ENTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POPUP_NEW_SUBMENU_LABELS: RefCell<std::collections::HashMap<u32, String>> = RefCell::new(std::collections::HashMap::new());
+    static POPUP_ROOT_MENU: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn menu_is_under_new_submenu(root: HMENU, target: HMENU) -> bool {
+    if root.0.is_null() || target.0.is_null() {
+        return false;
+    }
+    let mut stack = vec![(root, 0usize, false)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((menu, depth, in_new)) = stack.pop() {
+        if depth > 12 || !seen.insert(menu.0 as usize) {
+            continue;
+        }
+        if menu.0 == target.0 {
+            return in_new;
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        if count <= 0 {
+            continue;
+        }
+        for index in 0..count as u32 {
+            let Ok((item, submenu)) = menu_item(menu, index) else {
+                continue;
+            };
+            if item.submenu && !submenu.0.is_null() {
+                let child_in_new = in_new || is_new_submenu_label(&item.label);
+                if submenu.0 == target.0 {
+                    return child_in_new;
+                }
+                stack.push((submenu, depth + 1, child_in_new));
+            }
+        }
+    }
+    false
+}
+
+fn capture_new_submenu_items(submenu: HMENU) {
+    let root = POPUP_ROOT_MENU.with(|slot| HMENU(slot.get() as *mut _));
+    if !menu_is_under_new_submenu(root, submenu) {
+        return;
+    }
+    let count = unsafe { GetMenuItemCount(Some(submenu)) };
+    if count <= 0 {
+        return;
+    }
+    POPUP_NEW_SUBMENU_LABELS.with(|map| {
+        let mut map = map.borrow_mut();
+        for index in 0..count as u32 {
+            if let Ok((item, _)) = menu_item(submenu, index)
+                && !item.separator
+                && !item.submenu
+                && item.id >= ID_FIRST
+            {
+                map.insert(item.id, item.label);
+            }
+        }
+    });
 }
 // A projected top-level Shell submenu is tracked as a popup root by Windows.
 // Preserve its position in the original COM-owned parent for dynamic initialization.
@@ -154,12 +212,18 @@ unsafe extern "system" fn window_proc(
                     if unsafe { cm3.HandleMenuMsg2(message, wparam, lparam, Some(&mut result)) }
                         .is_ok()
                     {
+                        if message == WM_INITMENUPOPUP {
+                            capture_new_submenu_items(HMENU(wparam.0 as *mut _));
+                        }
                         return Some(result);
                     }
                 }
                 if message != WM_MENUCHAR {
                     if let Some(cm2) = &state.cm2 {
                         if unsafe { cm2.HandleMenuMsg(message, wparam, lparam) }.is_ok() {
+                            if message == WM_INITMENUPOPUP {
+                                capture_new_submenu_items(HMENU(wparam.0 as *mut _));
+                            }
                             return Some(LRESULT(
                                 if matches!(message, WM_DRAWITEM | WM_MEASUREITEM) {
                                     1
@@ -169,6 +233,9 @@ unsafe extern "system" fn window_proc(
                             ));
                         }
                     }
+                }
+                if message == WM_INITMENUPOPUP {
+                    capture_new_submenu_items(HMENU(wparam.0 as *mut _));
                 }
             }
         }
@@ -589,7 +656,10 @@ impl NativeMenu {
                 }
             }
         }
+        POPUP_NEW_SUBMENU_LABELS.with(|map| map.borrow_mut().clear());
+        POPUP_ROOT_MENU.with(|slot| slot.set(self.menu.0.0 as usize));
         let selected = track_popup_command(menu, self.window.0, x, y);
+        POPUP_ROOT_MENU.with(|slot| slot.set(0));
         unsafe {
             let _ = PostMessageW(Some(self.window.0), WM_NULL, WPARAM(0), LPARAM(0));
             let restore = GetForegroundWindow() == self.window.0;
@@ -607,7 +677,14 @@ impl NativeMenu {
         if selected >= ID_FIRST && selected < ID_FIRST + self.allocated {
             let offset = selected - ID_FIRST;
             let verb = query_command_verb(&self.context, offset);
-            let label_info = find_menu_leaf_info(self.menu.0, selected);
+            let label_info = find_menu_leaf_info(self.menu.0, selected).or_else(|| {
+                POPUP_NEW_SUBMENU_LABELS.with(|map| {
+                    map.borrow()
+                        .get(&selected)
+                        .cloned()
+                        .map(|label| (label, true))
+                })
+            });
             let is_new_folder = is_new_folder_command(
                 verb.as_deref(),
                 label_info.as_ref().map(|(l, n)| (l.as_str(), *n)),
@@ -620,6 +697,18 @@ impl NativeMenu {
         }
         self.validate_id(selected)?;
         Ok(Some(selected - ID_FIRST))
+    }
+    pub fn selected_is_new_folder(&self, offset: u32) -> bool {
+        if self.request.target != Target::DirectoryBackground {
+            return false;
+        }
+        let Some(command_id) = offset.checked_add(ID_FIRST) else {
+            return false;
+        };
+        self.selected_hint
+            .borrow()
+            .as_ref()
+            .is_some_and(|hint| hint.id == command_id && hint.is_new_folder)
     }
     fn validate_id(&self, id: u32) -> Result<(), String> {
         if id < ID_FIRST || id >= ID_FIRST + self.allocated {

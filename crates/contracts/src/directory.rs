@@ -110,6 +110,10 @@ pub struct ViewOptions {
     pub query_regex: bool,
     #[serde(default)]
     pub query_extended: bool,
+    /// Optional picker file-type glob filter (e.g. `["*.pdf"]`, `["*.png", "*.jpg"]`).
+    /// Directories always remain visible; empty means show all files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_file_patterns: Vec<String>,
 }
 fn default_show_hidden() -> bool { true }
 impl Default for ViewOptions {
@@ -130,8 +134,56 @@ impl Default for ViewOptions {
             query_path: false,
             query_regex: false,
             query_extended: false,
+            allowed_file_patterns: Vec::new(),
         }
     }
+}
+
+/// Match a filename against Windows file-dialog glob patterns (case-insensitive).
+/// Directories (`is_dir == true`) always match so users can browse subfolders.
+pub fn matches_allowed_file_patterns(is_dir: bool, name: &str, patterns: &[String]) -> bool {
+    if is_dir || patterns.is_empty() {
+        return true;
+    }
+    let lower = name.to_lowercase();
+    patterns.iter().any(|raw| glob_match_ci(&lower, raw))
+}
+
+/// Match a pre-lowercased filename against a single glob pattern (`*` and `?`).
+pub fn glob_match_ci(lower_name: &str, raw_pattern: &str) -> bool {
+    let pat = raw_pattern.trim().to_lowercase();
+    if pat.is_empty() || pat == "*" || pat == "*.*" {
+        return true;
+    }
+    if let Some(ext) = pat.strip_prefix("*.") {
+        if !ext.contains(['*', '?']) {
+            return lower_name.ends_with(&format!(".{ext}"));
+        }
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = lower_name.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (None::<usize>, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_s = si;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Expansion {
@@ -484,5 +536,18 @@ fn entry(dir:bool)->Entry { Entry {file:LocatedFile{id:FileId{volume:1,object:2}
   assert!(matches!(restored,DirectoryUpdate::ProvisionalRows{provisional_epoch:0,..}));
   let roundtrip:DirectoryUpdate=serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
   assert!(matches!(roundtrip,DirectoryUpdate::ProvisionalRows{provisional_epoch:9,..}));
+ }
+ #[test] fn allowed_file_patterns_filter_files_and_keep_directories(){
+  let pdf = vec!["*.pdf".to_owned()];
+  assert!(matches_allowed_file_patterns(true, "SubFolder", &pdf));
+  assert!(matches_allowed_file_patterns(false, "Contract.PDF", &pdf));
+  assert!(!matches_allowed_file_patterns(false, "notes.txt", &pdf));
+  assert!(!matches_allowed_file_patterns(false, "mypdf", &pdf));
+  let multi = vec!["*.png".to_owned(), "*.jpg".to_owned(), "invoice_*.xlsx".to_owned()];
+  assert!(matches_allowed_file_patterns(false, "photo.JPG", &multi));
+  assert!(matches_allowed_file_patterns(false, "invoice_2026.xlsx", &multi));
+  assert!(!matches_allowed_file_patterns(false, "other.xlsx", &multi));
+  assert!(matches_allowed_file_patterns(false, "anything.bin", &["*.*".to_owned()]));
+  assert!(matches_allowed_file_patterns(false, "anything.bin", &[]));
  }
 }

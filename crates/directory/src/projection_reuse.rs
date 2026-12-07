@@ -95,7 +95,7 @@ impl Reuse {
 
     pub fn candidate(&self, db: &Connection, panel: u64, root: RowId, options: &ViewOptions) -> rusqlite::Result<Option<Key>> {
         #[cfg(test)] if !self.enabled {return Ok(None);}
-        if options.query.is_some() || !options.filter.is_empty()
+        if options.query.is_some() || !options.filter.is_empty() || !options.allowed_file_patterns.is_empty()
             || !matches!(options.sort, SortKey::Name | SortKey::Type | SortKey::Extension | SortKey::Location | SortKey::FullPath) {
             // Metadata display provenance and the separate tag catalog have additional
             // dependencies. Keep their full existing path, including its live functions.

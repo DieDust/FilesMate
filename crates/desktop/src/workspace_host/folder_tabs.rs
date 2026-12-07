@@ -1706,8 +1706,20 @@ pub(super) fn finish_remove_source_folder_tab(
         };
         if let Some(peer_entity) = &peer {
             peer_entity.update(cx, nav);
-        } else {
+        } else if tab_index == owner.active {
             nav(owner, cx);
+        } else {
+            let path = saved.directory.path.clone();
+            let expected = saved.directory.id;
+            owner.navigate_configured_with_identity(
+                tab_index,
+                path,
+                Some(saved),
+                false,
+                expected,
+                None,
+                cx,
+            );
         }
     } else if was_active {
         if let Some(peer_entity) = &peer {
@@ -1817,17 +1829,20 @@ fn move_folder_tab_within_owner(
     before: Option<u64>,
     cx: &mut Context<Browser>,
 ) -> bool {
-    if source == target || source.session != target.session {
+    if source == target {
         return false;
     }
-    let Some((tab_index, _)) = physical_for_target(owner, source) else {
+    let Some((src_tab_index, _)) = physical_for_target(owner, source) else {
         return false;
     };
-    if tab_index != owner.active {
+    let Some((dst_tab_index, _)) = physical_for_target(owner, target) else {
+        return false;
+    };
+    if dst_tab_index != owner.active {
         return false;
     }
     let (saved, custom_title) = {
-        let tabs = owner.tabs[tab_index].panes.folder_tabs.borrow();
+        let tabs = owner.tabs[src_tab_index].panes.folder_tabs.borrow();
         let Some(item) = tabs.slots[source.slot].tab(tab_id) else {
             return false;
         };
@@ -1839,7 +1854,7 @@ fn move_folder_tab_within_owner(
     if !insert_saved_into_pane(owner, target, before, saved, custom_title, cx) {
         return false;
     }
-    finish_remove_source_folder_tab(owner, target.session, source, tab_id, cx);
+    finish_remove_source_folder_tab(owner, source.session, source, tab_id, cx);
     // Re-focus the destination pane in case closing the emptied source pane shifted slots.
     if let Some((idx, new_physical)) = physical_for_target(owner, target)
         && idx == owner.active

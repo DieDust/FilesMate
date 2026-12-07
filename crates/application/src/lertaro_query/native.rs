@@ -218,6 +218,11 @@ impl Source {
             && scope.is_none_or(|root| path != root && path.starts_with(root));
         let visible = |entry: &Entry| entry.file.id.volume == self.root.id.volume
             && (options.show_hidden || entry.details.attributes.is_none_or(|a| a & 2 == 0))
+            && fm_contracts::matches_allowed_file_patterns(
+                entry.is_dir,
+                &entry.name,
+                &options.allowed_file_patterns,
+            )
             && !hidden.contains(&entry.file.id);
         let name_matches = |name: &str, is_dir| {
             (filter.is_empty() || name.to_lowercase().contains(&filter))

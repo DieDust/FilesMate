@@ -94,8 +94,11 @@ impl Browser{
   let t=self.theme.read(cx).clone();let owner=cx.weak_entity();let state=self.functionality.insertion.clone();let session=id.unwrap_or(0);
   tab_motion_slot(&state, id, item, &t, false, w, cx)
    .on_drag_move::<navigation::TabDrag>(move|event,w,cx|{
-    let drag = event.drag(cx);
-    let width = tab_detach::preview_width(drag,cx);
+    let (drag_session, drag_handled, drag_source_id) = {
+        let drag = event.drag(cx);
+        (drag.session, drag.handled.get(), drag.source.entity_id())
+    };
+    let width = tab_detach::preview_width(event.drag(cx), cx);
     let mut edge = Edge::Before;
     let mut allowed = false;
     let mut same = false;
@@ -103,20 +106,31 @@ impl Browser{
     if let Some(browser) = owner.upgrade() {
         let host = browser.read(cx);
         let target = id.and_then(|id| host.tabs.iter().position(|tab| tab.session.id == id));
-        same = drag.source.entity_id() == browser.entity_id();
-        let origin = same.then(|| host.tabs.iter().position(|tab| tab.session.id == drag.session)).flatten();
+        same = drag_source_id == browser.entity_id();
+        let origin = same.then(|| host.tabs.iter().position(|tab| tab.session.id == drag_session)).flatten();
         edge = crate::insertion_policy::tab_edge(origin,target);
-        allowed = width.is_some() && !drag.handled.get() && (!same || id != Some(drag.session))
+        allowed = width.is_some() && !drag_handled && (!same || id != Some(drag_session))
             && (id.is_none() || target.is_some()) && host.session_closing.is_none();
         #[cfg(windows)]
         if !same && tab_detach::native_mouse_down() { allowed = false; }
         if same { order.extend(host.tabs.iter().map(|tab| tab.session.id)); }
     }
     let inside = event.bounds.contains(&event.event.position);
+    if let Some(target_session) = id
+        && !drag_handled
+        && let Some(browser) = owner.upgrade()
+    {
+        let src_session = same.then_some(drag_session);
+        let bounds = event.bounds;
+        let position = event.event.position;
+        browser.update(cx, |host, cx| {
+            host.tab_drag_hover_move(target_session, src_session, bounds, position, w, cx);
+        });
+    }
     let changed = {
         let mut layout = state.borrow_mut();
-        let extent = layout.tab_extent(drag.session).or(width).unwrap_or(0.);
-        layout.hover_tab(session, drag.session, same.then_some(order.as_slice()), edge, extent, inside, allowed)
+        let extent = layout.tab_extent(drag_session).or(width).unwrap_or(0.);
+        layout.hover_tab(session, drag_session, same.then_some(order.as_slice()), edge, extent, inside, allowed)
     };
     if changed {
      let _=owner.update(cx,|_,cx|cx.notify());
