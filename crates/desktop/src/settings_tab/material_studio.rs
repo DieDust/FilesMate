@@ -206,19 +206,18 @@ impl Browser {
         let gap = d.card_gap;
 
         // 1. Curated One-Click Presets
-        let preset_tile_w = if width >= 540. {
-            ((width - gap * 2.) / 5.).clamp(92., 138.)
-        } else if width >= 340. {
-            ((width - gap) / 3.).clamp(96., 156.)
+        let preset_columns = if width >= 690. {
+            5
+        } else if width >= 410. {
+            3
         } else {
-            ((width - gap * 0.5) / 2.).clamp(96., 180.)
+            2
         };
         let mut preset_row = div()
             .w_full()
             .min_w_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
+            .grid()
+            .grid_cols(preset_columns)
             .gap(px(gap * 0.5));
         for (preset_idx, preset) in MATERIAL_PRESETS.into_iter().enumerate() {
             let active = preset_matches(&preset, &mat, opacity);
@@ -236,8 +235,8 @@ impl Browser {
             preset_row = preset_row.child(
                 div()
                     .id(("material-preset", preset_idx))
-                    .w(px(preset_tile_w))
-                    .flex_none()
+                    .w_full()
+                    .min_w_0()
                     .p(px(6.))
                     .rounded(px(radii.control))
                     .border_1()
@@ -399,10 +398,10 @@ impl Browser {
                 img_path.clone()
             } else {
                 l10n(
-                    "支持 PNG / JPG / WebP / BMP，可自由调节透明度、明暗与磨砂模糊",
-                    "支援 PNG / JPG / WebP / BMP，可自由調整透明度、明暗與磨砂模糊",
-                    "Supports PNG / JPG / WebP / BMP with opacity, brightness & frosted blur",
-                    "PNG / JPG / WebP / BMP に対応。透明度・明暗・ぼかしを自由に調整できます",
+                    "支持 PNG、JPG、WebP 和 BMP",
+                    "支援 PNG、JPG、WebP 和 BMP",
+                    "Supports PNG, JPG, WebP, and BMP",
+                    "PNG、JPG、WebP、BMP に対応",
                 )
                 .to_owned()
             }
