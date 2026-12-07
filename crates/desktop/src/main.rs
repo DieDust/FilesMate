@@ -3943,38 +3943,34 @@ impl Browser {
             return;
         };
         let source = file.clone();
+        let selected_source = source.clone();
         let ticket = view.ticket;
         let revision = view.revision;
-        let previous = index > 0;
-        let next = index.saturating_add(1) < view.rows;
+        let playlist_rows = if fm_application::is_media(&file.path) {
+            tab.cache.iter()
+                .filter(|(index, row)| **index < view.rows && row.available && fm_application::is_media(&row.entry.file.path))
+                .map(|(&index, row)| (row.entry.file.clone(), index))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let owner = cx.entity().downgrade();
-        let run = std::rc::Rc::new(move |step: i32, file: &LocatedFile, app: &mut App| {
+        let select = std::rc::Rc::new(move |target: usize, app: &mut App| {
             let _ = owner.update(app, |s, cx| {
                 if s.is_primary && !s.directory_projection_current() { return; }
                 let tab = &mut s.tabs[s.active];
                 if tab
                     .primary
                     .as_ref()
-                    .is_none_or(|(_, current)| current != file)
+                    .is_none_or(|(_, current)| current != &selected_source)
                 {
                     return;
                 }
                 let Some(view) = tab
                     .view
                     .as_ref()
-                    .filter(|view| view.ticket == ticket && view.revision == revision)
+                    .filter(|view| view.ticket == ticket && view.revision == revision && target < view.rows)
                 else {
-                    return;
-                };
-                let Some(index) = view.primary_index else {
-                    return;
-                };
-                let target = if step < 0 {
-                    index.checked_sub(1)
-                } else {
-                    index.checked_add(1).filter(|index| *index < view.rows)
-                };
-                let Some(target) = target else {
                     return;
                 };
                 let request = DirectoryCommand::Select {
@@ -4005,11 +4001,10 @@ impl Browser {
             card.set_navigation(
                 preview_window::FileNavigation {
                     file: source,
-                    previous,
-                    next,
-                    position: index + 1,
+                    index,
                     total: view.rows,
-                    run,
+                    playlist_rows: playlist_rows.into(),
+                    select,
                 },
                 cx,
             )

@@ -78,11 +78,28 @@ pub(crate) type FollowingSelection = (
 #[derive(Clone)]
 pub struct FileNavigation {
     pub file: LocatedFile,
-    pub previous: bool,
-    pub next: bool,
-    pub position: usize,
+    pub index: usize,
     pub total: usize,
-    pub run: std::rc::Rc<dyn Fn(i32, &LocatedFile, &mut App)>,
+    pub playlist_rows: std::rc::Rc<[(LocatedFile, usize)]>,
+    pub select: std::rc::Rc<dyn Fn(usize, &mut App)>,
+}
+impl FileNavigation {
+    fn index_for(&self, file: &LocatedFile) -> Option<usize> {
+        if &self.file == file {
+            return Some(self.index);
+        }
+        self.playlist_rows
+            .iter()
+            .find_map(|(candidate, index)| (candidate == file).then_some(*index))
+    }
+
+    fn neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        if forward {
+            index.checked_add(1).filter(|next| *next < self.total)
+        } else {
+            index.checked_sub(1)
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInformation {
@@ -2314,14 +2331,13 @@ impl PreviewWindow {
         if self.aggregate || !self.available {
             return Some(fm_settings::localization::tr("当前选择不能切换文件"));
         }
-        let Some(navigation) = self.navigation.as_ref().filter(|nav| nav.file == self.file) else {
+        let Some(navigation) = &self.navigation else {
             return Some(fm_settings::localization::tr("文件导航尚未接入当前视图"));
         };
-        if if forward {
-            navigation.next
-        } else {
-            navigation.previous
-        } {
+        let Some(index) = navigation.index_for(&self.file) else {
+            return Some(fm_settings::localization::tr("文件导航尚未接入当前视图"));
+        };
+        if navigation.neighbor(index, forward).is_some() {
             None
         } else {
             Some(if forward {
@@ -2340,8 +2356,11 @@ impl PreviewWindow {
             self.open_gallery_file(index, cx);
             return;
         }
-        if let Some(navigation) = self.navigation.clone() {
-            (navigation.run)(if forward { 1 } else { -1 }, &self.file, cx);
+        if let Some(navigation) = &self.navigation
+            && let Some(index) = navigation.index_for(&self.file)
+            && let Some(target) = navigation.neighbor(index, forward)
+        {
+            (navigation.select)(target, cx);
         }
     }
     fn set_mode(&mut self, mode: PaneMode, cx: &mut Context<Self>) {
@@ -3114,8 +3133,8 @@ impl PreviewWindow {
         }
         self.navigation
             .as_ref()
-            .filter(|nav| nav.file == self.file && nav.total > 1)
-            .map(|nav| (nav.position.saturating_add(1).min(nav.total), nav.total))
+            .filter(|nav| nav.total > 1)
+            .and_then(|nav| nav.index_for(&self.file).map(|index| (index + 1, nav.total)))
     }
 
     fn header_zoom_pill(
@@ -4235,7 +4254,7 @@ impl Render for PreviewWindow {
             actions.push(common_header::action_divider(&t));
         }
         if !image_metadata && (self.gallery.as_ref().and_then(gallery::Gallery::position).is_some()
-            || self.navigation.as_ref().is_some_and(|nav| nav.file == self.file && nav.total > 1)) {
+            || self.navigation.as_ref().is_some_and(|nav| nav.total > 1 && nav.index_for(&self.file).is_some())) {
             actions.push(self.button(77, tr("上一个文件"), 5, &frame, cx).into_any_element());
             actions.push(self.button(78, tr("下一个文件"), 6, &frame, cx).into_any_element());
         }
