@@ -41,12 +41,54 @@ pub(super) struct PathTarget {
     slot: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VisualCandidate {
+    pub key: String,
+    pub openable: bool,
+    pub host_selected: bool,
+    pub focused: bool,
+}
+
+/// Resolve the single visually selected row key for the Quick Launcher so at most
+/// one row can ever appear selected across query editing, keyboard list navigation,
+/// side preview interaction, and unfocused/toolbar states.
+pub(super) fn resolve_visual_selected(
+    candidates: &[VisualCandidate],
+    keyboard_row: Option<&str>,
+    side_key: Option<&str>,
+    editor_focused: bool,
+) -> Option<String> {
+    if let Some(row) = candidates.iter().find(|c| c.focused) {
+        return Some(row.key.clone());
+    }
+    if let Some(key) = keyboard_row
+        && candidates.iter().any(|c| c.key == key)
+    {
+        return Some(key.to_owned());
+    }
+    if !editor_focused
+        && let Some(key) = side_key
+        && candidates.iter().any(|c| c.key == key)
+    {
+        return Some(key.to_owned());
+    }
+    if editor_focused {
+        return candidates.iter().find(|c| c.openable).map(|c| c.key.clone());
+    }
+    candidates
+        .iter()
+        .find(|c| c.host_selected)
+        .or_else(|| candidates.iter().find(|c| c.openable))
+        .map(|c| c.key.clone())
+}
+
 #[derive(Default)]
 pub(super) struct Interaction {
     pub rows: Vec<ResultRow>,
     pub query: Option<SavedSearch>,
     side: Option<Side>,
     keyboard_row: Option<String>,
+    visual_selected: Option<String>,
     path_result: Option<ResultIdentity>,
     path_clicks: quick_path_click::State<PathTarget>,
 }
@@ -71,19 +113,13 @@ pub(crate) fn pane_width(width: f32, gap: f32) -> f32 {
     (width * 0.50).min(420.).min((width - gap - 150.).max(0.))
 }
 
-fn path_pointer(event: &MouseDownEvent) -> quick_path_click::Pointer {
-    quick_path_click::Pointer {
-        position: [f32::from(event.position.x), f32::from(event.position.y)],
-        count: event.click_count,
-    }
-}
-
 impl Interaction {
     pub fn reset(&mut self) {
         self.rows.clear();
         self.query = None;
         self.side = None;
         self.keyboard_row = None;
+        self.visual_selected = None;
         self.path_result = None;
         self.path_clicks.cancel();
     }
@@ -98,6 +134,7 @@ impl Interaction {
         }
         self.query = query;
         self.path_result = path_result;
+        self.visual_selected = None;
         self.rows.clear();
     }
 
@@ -187,20 +224,37 @@ impl SearchPanel {
     }
 
     pub(super) fn quick_path_input(&self, cx: &Context<Self>) -> AnyElement {
-        let pointer = cx.weak_entity();
-        let wheel = pointer.clone();
+        let move_ptr = cx.weak_entity();
+        let up_ptr = move_ptr.clone();
+        let wheel = move_ptr.clone();
         canvas(|_, _, _| (), move |_, (), window, _| {
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture { return; }
-                let _ = pointer.update(cx, |panel, _| {
-                    let pointer = (event.button == MouseButton::Left).then(|| path_pointer(event));
-                    panel.quick_interaction.path_clicks.press(pointer, Instant::now(),
-                        crate::item_interaction::click_timing(window.scale_factor()));
+                let _ = move_ptr.update(cx, |panel, cx| {
+                    let pos = [f32::from(event.position.x), f32::from(event.position.y)];
+                    if panel.quick_interaction.path_clicks.move_pointer(
+                        pos,
+                        crate::item_interaction::click_timing(window.scale_factor()),
+                    ) {
+                        cx.notify();
+                    }
+                });
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left { return; }
+                let _ = up_ptr.update(cx, |panel, cx| {
+                    if panel.quick_interaction.path_clicks.release_pointer() {
+                        cx.notify();
+                    }
                 });
             });
             window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = wheel.update(cx, |panel, _| panel.cancel_quick_path());
+                    let _ = wheel.update(cx, |panel, cx| {
+                        if panel.quick_interaction.path_clicks.cancel() {
+                            cx.notify();
+                        }
+                    });
                 }
             });
         }).absolute().size_full().into_any_element()
@@ -213,33 +267,69 @@ impl SearchPanel {
         self.quick_interaction.rows.iter().find(|row| row.key == target.key)
     }
 
-    pub(super) fn quick_path_click(&mut self, target: &PathTarget, depth: usize, event: &ClickEvent,
+    pub(super) fn begin_quick_path_hold(
+        &mut self,
+        target: &PathTarget,
+        depth: usize,
+        event: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count != 1 || self.composing(cx) {
+            self.quick_interaction.path_clicks.cancel();
+            return;
+        }
+        if self.quick_path_row(target, w, cx).and_then(|row| row.narrow.as_ref()).is_none() {
+            return;
+        }
+        let origin = [f32::from(event.position.x), f32::from(event.position.y)];
+        let (token, delay) = self.quick_interaction.path_clicks.begin_hold(
+            target.clone(),
+            depth,
+            origin,
+            Instant::now(),
+        );
+        w.request_animation_frame();
+        cx.notify();
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn_in(w, async move |panel, cx| {
+            timer.await;
+            let _ = cx.update(|w, cx| {
+                let _ = panel.update(cx, |panel, cx| panel.finish_quick_path(token, w, cx));
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn quick_path_hold_progress(
+        &self,
+        target: &PathTarget,
+        depth: usize,
+    ) -> Option<f32> {
+        self.quick_interaction
+            .path_clicks
+            .hold_progress(target, depth, Instant::now())
+    }
+
+    pub(super) fn quick_path_click(&mut self, target: &PathTarget, _depth: usize, event: &ClickEvent,
         w: &mut Window, cx: &mut Context<Self>) {
         let ClickEvent::Mouse(mouse) = event else { return; };
         if !event.standard_click() || mouse.down.click_count != mouse.up.click_count { return; }
         let Some(open) = self.quick_path_row(target, w, cx).and_then(|row| row.open.clone()) else { return; };
-        let up = [f32::from(mouse.up.position.x), f32::from(mouse.up.position.y)];
-        let timing = crate::item_interaction::click_timing(w.scale_factor());
-        match self.quick_interaction.path_clicks.click(target.clone(), depth, path_pointer(&mouse.down),
-            up, Instant::now(), timing) {
-            quick_path_click::Decision::Ignore => {}
-            quick_path_click::Decision::Open => self.dispatch(Action::Host(Some(open)), cx),
-            quick_path_click::Decision::Wait { token, delay } => {
-                let timer = cx.background_executor().timer(delay);
-                cx.spawn_in(w, async move |panel, cx| {
-                    timer.await;
-                    let _ = cx.update(|w, cx| {
-                        let _ = panel.update(cx, |panel, cx| panel.finish_quick_path(token, w, cx));
-                    });
-                }).detach();
+        match self.quick_interaction.path_clicks.take_click_action(target, mouse.up.click_count) {
+            quick_path_click::ClickOutcome::ConsumedByLongPress => {}
+            quick_path_click::ClickOutcome::Open => self.dispatch(Action::Host(Some(open)), cx),
+            quick_path_click::ClickOutcome::SelectRow => {
+                self.quick_follow_clicked(&target.key, w, cx);
             }
         }
     }
 
     fn finish_quick_path(&mut self, token: u64, w: &Window, cx: &mut Context<Self>) {
-        let Some((target, depth)) = self.quick_interaction.path_clicks.finish(token) else { return; };
+        let Some((target, depth)) = self.quick_interaction.path_clicks.finish_hold(token) else { return; };
         let Some(run) = self.quick_path_row(&target, w, cx).and_then(|row| row.narrow.clone()) else { return; };
         self.dispatch(Action::Host(Some(Rc::new(move |host, cx| run(depth, host, cx)))), cx);
+        cx.notify();
     }
 
     pub(crate) fn launcher_preview_file(&self, cx: &App) -> Option<fm_contracts::LocatedFile> {
@@ -267,9 +357,21 @@ impl SearchPanel {
         }
     }
 
-    pub(super) fn quick_result_active(&self, key: &str, w: &Window, cx: &App) -> bool {
-        self.quick_interaction.keyboard_row.as_deref() == Some(key)
-            && self.query.read(cx).focus.is_focused(w)
+    pub(super) fn update_quick_visual_selected(
+        &mut self,
+        candidates: &[VisualCandidate],
+        w: &Window,
+        cx: &App,
+    ) {
+        let editor_focused = self.query.read(cx).focus.is_focused(w);
+        let keyboard_row = self.quick_interaction.keyboard_row.as_deref();
+        let side_key = self.quick_interaction.side.as_ref().map(|s| s.key.as_str());
+        self.quick_interaction.visual_selected =
+            resolve_visual_selected(candidates, keyboard_row, side_key, editor_focused);
+    }
+
+    pub(super) fn quick_visual_selected(&self, key: &str) -> bool {
+        self.quick_interaction.visual_selected.as_deref() == Some(key)
     }
 
     pub(super) fn quick_list_active(&self, w: &Window, cx: &App) -> bool {
@@ -605,5 +707,36 @@ mod tests {
         for text in ["0", "10", "q", " "] { assert_eq!(shortcut(ctrl, text), None); }
         assert_eq!(shortcut(Modifiers { platform: true, ..Default::default() }, "2"), None);
         assert_eq!(shortcut(Modifiers { alt: true, ..ctrl }, "2"), None);
+    }
+
+    #[test]
+    fn visual_selection_is_always_unique_across_preview_and_editing_focus() {
+        let rows = vec![
+            VisualCandidate { key: "r0".into(), openable: true, host_selected: false, focused: false },
+            VisualCandidate { key: "r1".into(), openable: true, host_selected: true, focused: false },
+            VisualCandidate { key: "r2".into(), openable: true, host_selected: false, focused: false },
+        ];
+        // Returning to query editing clears keyboard_row; only default Enter target (r0) highlights, not stale r1.
+        assert_eq!(
+            resolve_visual_selected(&rows, None, None, true).as_deref(),
+            Some("r0")
+        );
+        // Clicking inside right-side Preview pane blurs query while keyboard_row/side remain on r1: only r1 highlights!
+        assert_eq!(
+            resolve_visual_selected(&rows, Some("r1"), Some("r1"), false).as_deref(),
+            Some("r1")
+        );
+        // Unfocused with no keyboard_row keeps host_selected (r1) alone without also lighting r0.
+        assert_eq!(
+            resolve_visual_selected(&rows, None, None, false).as_deref(),
+            Some("r1")
+        );
+        // Direct focus on r2 always wins alone.
+        let mut focused_rows = rows.clone();
+        focused_rows[2].focused = true;
+        assert_eq!(
+            resolve_visual_selected(&focused_rows, Some("r1"), Some("r1"), false).as_deref(),
+            Some("r2")
+        );
     }
 }

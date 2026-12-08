@@ -318,6 +318,7 @@ impl Browser {
         let seen_revision = operations.read(cx).revision;
         let command_palette = command_palette::PaletteState::new(theme.clone(), cx);
         let nas_index_path = cx.new(|cx| input::Input::new(r"\\NAS\Share", theme.clone(), cx));
+        let transfer_ui = transfer_ui::State::new(&theme, cx);
         let mut s = Self {
             window_title: Default::default(),
             workspace,
@@ -375,6 +376,7 @@ impl Browser {
             properties_requests: Default::default(),
             command_palette,
             nas_index_path,
+            transfer_ui,
             picker_session: None,
             pending_rebind_retry: None,
             pending_pin_bindings: Default::default(),

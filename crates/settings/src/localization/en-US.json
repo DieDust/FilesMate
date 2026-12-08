@@ -3106,5 +3106,17 @@
   "已永久清理 {count} 个项目 · {size}": "Permanently cleared {count} items · {size}",
   "已用时 {seconds} 秒": "{seconds}s elapsed",
   "回收站当前为空": "Recycle Bin is empty",
-  "删除可能已部分生效，列表已同步或可手动刷新核对。": "Some items may have been removed. Refresh to verify the remaining items."
+  "删除可能已部分生效，列表已同步或可手动刷新核对。": "Some items may have been removed. Refresh to verify the remaining items.",
+  "白名单模式": "Whitelist Mode",
+  "传输队列": "Transfers",
+  "发送到设备": "Send to Device",
+  "附近与远程": "Nearby & Remote",
+  "黑名单模式": "Blacklist Mode",
+  "快传": "Quick Send",
+  "连接远程服务器": "Connect Server",
+  "扫码网页收发": "QR Web Drop",
+  "扫描附近设备": "Scan Nearby",
+  "设备与传输": "Devices & Transfer",
+  "手动添加设备": "Add Device by IP",
+  "远端设备": "Remote"
 }

@@ -480,7 +480,14 @@ impl Browser {
         match preview_command(trigger) {
             Some(PreviewCommand::ToggleCard) => self.preview_popup(cx),
             Some(PreviewCommand::ToggleDetails) => {
-                crate::workspace_host::toggle_inspector(self,cx);
+                if self.remote_drawer_visible(cx) {
+                    self.close_remote_drawer(cx);
+                    if !crate::workspace_host::inspector_visible(self) {
+                        crate::workspace_host::toggle_inspector(self, cx);
+                    }
+                } else {
+                    crate::workspace_host::toggle_inspector(self, cx);
+                }
             }
             None => {}
         }

@@ -10,9 +10,19 @@ impl Browser {
             CommandOrigin::Toolbar
         };
         match action {
-            ToolbarAction::Refresh => self.refresh_active(cx),
+            ToolbarAction::Refresh => {
+                if self.remote_drawer_is_active(cx) {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_refresh(cx));
+                } else {
+                    self.refresh_active(cx);
+                }
+            }
             ToolbarAction::Parent => {
-                self.navigate_parent(cx)
+                if self.remote_drawer_is_active(cx) {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_up(cx));
+                } else {
+                    self.navigate_parent(cx);
+                }
             }
             ToolbarAction::CopyTarget => self.selected_operation(OperationKind::Copy, origin, cx),
             ToolbarAction::MoveTarget => self.selected_operation(OperationKind::Move, origin, cx),

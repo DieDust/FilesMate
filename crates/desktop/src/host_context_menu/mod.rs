@@ -23,6 +23,18 @@ const REVEAL_ID:u64=56800; const PREVIEW_ID:u64=56801;
 const COPY_UNAVAILABLE_PATH_ID:u64=56802;
 const SEARCH_MENU_ID: u64 = 56803;
 const COMPRESS_ID: u64 = 56804;
+const SEND_TO_DEVICE_MENU_ID: u64 = 56805;
+const SEND_QUICK_PANEL_ID: u64 = 56806;
+const SEND_QR_WEB_ID: u64 = 56807;
+const SEND_TARGET_SLOTS: u64 = 4; // +0 default inbox, +1 recent[0], +2 recent[1], +3 open Hub folder picker
+const SEND_TARGET_MAX: u64 = 16;
+const SEND_PEER_BASE_ID: u64 = 56820; // 56820..56884
+const SEND_PEER_SUB_BASE_ID: u64 = 56884; // 56884..56900
+const SEND_WEBDAV_BASE_ID: u64 = 56900; // 56900..56964
+const SEND_WEBDAV_SUB_BASE_ID: u64 = 56964; // 56964..56980
+const SEND_SFTP_BASE_ID: u64 = 56980; // 56980..57044
+const SEND_SFTP_SUB_BASE_ID: u64 = 57044; // 57044..57060
+const SEND_MENU_ID_END: u64 = 57060;
 const WINDOWS_EXTENSIONS_ID: u64 = 73203;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
@@ -1560,6 +1572,162 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
+        let mut send_extra_icons: Vec<(u64, chrome_ui::Icon)> = Vec::new();
+        if current.selected > 0
+            && self.is_primary
+            && !self.is_picker()
+            && prefs.prefs.transfer.enabled
+        {
+            let tp = &prefs.prefs.transfer;
+            let mut send_children = Vec::new();
+
+            // 1. Online / trusted LAN peers (FilesMate peers get nested folder destinations!)
+            for (idx, peer) in self
+                .transfer_ui
+                .snapshot
+                .peers
+                .iter()
+                .take(SEND_TARGET_MAX as usize)
+                .enumerate()
+            {
+                if !peer.online && !peer.trusted {
+                    continue;
+                }
+                let base = SEND_PEER_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
+                let sub_id = SEND_PEER_SUB_BASE_ID + idx as u64;
+                let dev_icon: chrome_ui::Icon =
+                    crate::transfer_ui::device_glyph(peer.device_kind, peer.protocol).into();
+                let is_def = tp.default_target_peer_id.as_deref() == Some(peer.id.as_str());
+                let title = if is_def {
+                    format!("{}（默认）", peer.alias)
+                } else {
+                    peer.alias.clone()
+                };
+
+                if peer.supports_fmlink() {
+                    let mut sub_items = Vec::new();
+                    sub_items.push(Item::command(
+                        base,
+                        crate::transfer_ui::l10n("默认接收目录", "預設接收資料夾", "Default Receive Folder", "既定の受信フォルダー"),
+                    ));
+                    send_extra_icons.push((base, Glyph::Download.into()));
+
+                    for (r_idx, recent) in tp
+                        .recent_custom_targets
+                        .iter()
+                        .filter(|r| r.peer_id == peer.id)
+                        .take(2)
+                        .enumerate()
+                    {
+                        let cid = base + 1 + r_idx as u64;
+                        sub_items.push(Item::command(cid, recent.label.clone()));
+                        send_extra_icons.push((cid, Glyph::Folder.into()));
+                    }
+                    sub_items.push(Item::separator());
+                    sub_items.push(Item::command(
+                        base + 3,
+                        crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…"),
+                    ));
+                    send_extra_icons.push((base + 3, Glyph::Open.into()));
+                    send_children.push(Item::submenu(sub_id, title, sub_items));
+                    send_extra_icons.push((sub_id, dev_icon));
+                } else {
+                    send_children.push(Item::command(base, format!("{title} (LocalSend)")));
+                    send_extra_icons.push((base, dev_icon));
+                }
+            }
+
+            // 2. Saved WebDAV servers (direct upload or nested recent folders!)
+            for (idx, srv) in tp
+                .webdav_servers
+                .iter()
+                .take(SEND_TARGET_MAX as usize)
+                .enumerate()
+            {
+                let base = SEND_WEBDAV_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
+                let sub_id = SEND_WEBDAV_SUB_BASE_ID + idx as u64;
+                let key = format!("webdav:{}", srv.id);
+                let recents: Vec<_> = tp
+                    .recent_custom_targets
+                    .iter()
+                    .filter(|r| r.peer_id == key)
+                    .take(2)
+                    .collect();
+                let title = format!("{} (WebDAV)", srv.label);
+                if recents.is_empty() {
+                    send_children.push(Item::command(base, title));
+                    send_extra_icons.push((base, Glyph::Files.into()));
+                } else {
+                    let mut sub_items = Vec::new();
+                    sub_items.push(Item::command(base, crate::transfer_ui::l10n("默认目录", "預設目錄", "Default Folder", "既定フォルダー")));
+                    send_extra_icons.push((base, Glyph::Download.into()));
+                    for (r_idx, recent) in recents.iter().enumerate() {
+                        let cid = base + 1 + r_idx as u64;
+                        sub_items.push(Item::command(cid, recent.label.clone()));
+                        send_extra_icons.push((cid, Glyph::Folder.into()));
+                    }
+                    sub_items.push(Item::separator());
+                    sub_items.push(Item::command(base + 3, crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…")));
+                    send_extra_icons.push((base + 3, Glyph::Open.into()));
+                    send_children.push(Item::submenu(sub_id, title, sub_items));
+                    send_extra_icons.push((sub_id, Glyph::Files.into()));
+                }
+            }
+
+            // 3. Saved SFTP servers
+            for (idx, srv) in tp
+                .sftp_servers
+                .iter()
+                .take(SEND_TARGET_MAX as usize)
+                .enumerate()
+            {
+                let base = SEND_SFTP_BASE_ID + (idx as u64) * SEND_TARGET_SLOTS;
+                let sub_id = SEND_SFTP_SUB_BASE_ID + idx as u64;
+                let key = format!("sftp:{}", srv.id);
+                let recents: Vec<_> = tp
+                    .recent_custom_targets
+                    .iter()
+                    .filter(|r| r.peer_id == key)
+                    .take(2)
+                    .collect();
+                let title = format!("{} (SFTP)", srv.label);
+                if recents.is_empty() {
+                    send_children.push(Item::command(base, title));
+                    send_extra_icons.push((base, Glyph::Files.into()));
+                } else {
+                    let mut sub_items = Vec::new();
+                    sub_items.push(Item::command(base, crate::transfer_ui::l10n("默认目录", "預設目錄", "Default Folder", "既定フォルダー")));
+                    send_extra_icons.push((base, Glyph::Download.into()));
+                    for (r_idx, recent) in recents.iter().enumerate() {
+                        let cid = base + 1 + r_idx as u64;
+                        sub_items.push(Item::command(cid, recent.label.clone()));
+                        send_extra_icons.push((cid, Glyph::Folder.into()));
+                    }
+                    sub_items.push(Item::separator());
+                    sub_items.push(Item::command(base + 3, crate::transfer_ui::l10n("选择其他目录…", "選擇其他目錄…", "Choose Another Folder…", "別のフォルダーを選択…")));
+                    send_extra_icons.push((base + 3, Glyph::Open.into()));
+                    send_children.push(Item::submenu(sub_id, title, sub_items));
+                    send_extra_icons.push((sub_id, Glyph::Files.into()));
+                }
+            }
+
+            if !send_children.is_empty() {
+                send_children.push(Item::separator());
+            }
+            send_children.push(Item::command(
+                SEND_QR_WEB_ID,
+                crate::transfer_ui::l10n("手机扫码收发…", "手機掃碼收發…", "QR Phone Drop…", "スマホ QR 送受信…"),
+            ));
+            send_children.push(Item::command(
+                SEND_QUICK_PANEL_ID,
+                crate::transfer_ui::l10n("打开快传窗口…", "開啟快傳視窗…", "Open Transfer Hub…", "転送ウィンドウを開く…"),
+            ));
+            captured_model.items.push(Item::submenu(
+                SEND_TO_DEVICE_MENU_ID,
+                crate::transfer_ui::l10n("快速传送", "快速傳送", "Quick Transfer", "クイック転送"),
+                send_children,
+            ));
+        }
         let layout = self.file_context_layout.get(presentation);
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
@@ -1588,6 +1756,12 @@ impl Browser {
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
         icons.insert(COMPRESS_ID, Glyph::Files.into());
+        icons.insert(SEND_TO_DEVICE_MENU_ID, Glyph::Share.into());
+        icons.insert(SEND_QR_WEB_ID, Glyph::QrCode.into());
+        icons.insert(SEND_QUICK_PANEL_ID, Glyph::Share.into());
+        for (cmd_id, icon) in send_extra_icons {
+            icons.insert(cmd_id, icon);
+        }
         icons.insert(WINDOWS_EXTENSIONS_ID, Glyph::Folder.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
@@ -1663,6 +1837,132 @@ impl Browser {
             Some(pinned::Route::Expand(_)) => return,
             None => id,
         };
+        let context_paths = || -> Vec<PathBuf> {
+            let captured: Vec<PathBuf> = self
+                .file_context
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            if !captured.is_empty() {
+                captured
+            } else {
+                self.selected_local_paths_for_transfer()
+            }
+        };
+        if id == SEND_QUICK_PANEL_ID {
+            let paths = context_paths();
+            self.close_file_context(cx);
+            self.open_quick_send(paths, cx);
+            return;
+        }
+        if id == SEND_QR_WEB_ID {
+            let paths = context_paths();
+            self.close_file_context(cx);
+            self.start_web_drop_with_paths(paths, cx);
+            return;
+        }
+        if (SEND_PEER_BASE_ID..SEND_PEER_SUB_BASE_ID).contains(&id) {
+            let offset = id - SEND_PEER_BASE_ID;
+            let idx = (offset / SEND_TARGET_SLOTS) as usize;
+            let slot = offset % SEND_TARGET_SLOTS;
+            let peer_id = self.transfer_ui.snapshot.peers.get(idx).map(|p| p.id.clone());
+            let paths = context_paths();
+            self.close_file_context(cx);
+            if let Some(pid) = peer_id {
+                match slot {
+                    0 => self.send_paths_to_peer(pid, paths, None, cx),
+                    1 | 2 => {
+                        let recent = self
+                            .preferences
+                            .read(cx)
+                            .prefs
+                            .transfer
+                            .recent_custom_targets
+                            .iter()
+                            .filter(|r| r.peer_id == pid)
+                            .nth((slot - 1) as usize)
+                            .cloned();
+                        let target = recent.map(|r| (r.root_id, r.rel_path, r.label));
+                        self.send_paths_to_peer(pid, paths, target, cx);
+                    }
+                    _ => self.open_quick_send_for_target(paths, pid, true, cx),
+                }
+            }
+            return;
+        }
+        if (SEND_WEBDAV_BASE_ID..SEND_WEBDAV_SUB_BASE_ID).contains(&id) {
+            let offset = id - SEND_WEBDAV_BASE_ID;
+            let idx = (offset / SEND_TARGET_SLOTS) as usize;
+            let slot = offset % SEND_TARGET_SLOTS;
+            let sid = self
+                .preferences
+                .read(cx)
+                .prefs
+                .transfer
+                .webdav_servers
+                .get(idx)
+                .map(|s| s.id.clone());
+            let paths = context_paths();
+            self.close_file_context(cx);
+            if let Some(sid) = sid {
+                let key = format!("webdav:{sid}");
+                match slot {
+                    0 => self.upload_paths_to_webdav(sid, paths, None, cx),
+                    1 | 2 => {
+                        let rel = self
+                            .preferences
+                            .read(cx)
+                            .prefs
+                            .transfer
+                            .recent_custom_targets
+                            .iter()
+                            .filter(|r| r.peer_id == key)
+                            .nth((slot - 1) as usize)
+                            .map(|r| r.rel_path.clone());
+                        self.upload_paths_to_webdav(sid, paths, rel, cx);
+                    }
+                    _ => self.open_quick_send_for_target(paths, key, true, cx),
+                }
+            }
+            return;
+        }
+        if (SEND_SFTP_BASE_ID..SEND_SFTP_SUB_BASE_ID).contains(&id) {
+            let offset = id - SEND_SFTP_BASE_ID;
+            let idx = (offset / SEND_TARGET_SLOTS) as usize;
+            let slot = offset % SEND_TARGET_SLOTS;
+            let sid = self
+                .preferences
+                .read(cx)
+                .prefs
+                .transfer
+                .sftp_servers
+                .get(idx)
+                .map(|s| s.id.clone());
+            let paths = context_paths();
+            self.close_file_context(cx);
+            if let Some(sid) = sid {
+                let key = format!("sftp:{sid}");
+                match slot {
+                    0 => self.upload_paths_to_sftp(sid, paths, None, cx),
+                    1 | 2 => {
+                        let rel = self
+                            .preferences
+                            .read(cx)
+                            .prefs
+                            .transfer
+                            .recent_custom_targets
+                            .iter()
+                            .filter(|r| r.peer_id == key)
+                            .nth((slot - 1) as usize)
+                            .map(|r| r.rel_path.clone());
+                        self.upload_paths_to_sftp(sid, paths, rel, cx);
+                    }
+                    _ => self.open_quick_send_for_target(paths, key, true, cx),
+                }
+            }
+            return;
+        }
         if id == COMPRESS_ID {
             let Some(current) = self.file_context(cx) else { return; };
             if !self.context_compression_ready(current, cx) { return; }
@@ -1811,7 +2111,8 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID);
+                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup
                     // remains open. A node is issued once per command in this popup's lifetime.

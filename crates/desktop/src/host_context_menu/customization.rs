@@ -53,9 +53,10 @@ impl Layout {
     }
 }
 
-fn flatten(items:Vec<Item>,level:MenuLevel,out:&mut Vec<(String,MenuLevel,Item)>,rest:&mut Vec<Item>,native_keys:&std::collections::BTreeMap<u64,String>){
+fn flatten(items:Vec<Item>,level:MenuLevel,out:&mut Vec<(String,MenuLevel,Item)>,rest:&mut Vec<Item>,transfer:&mut Option<Item>,native_keys:&std::collections::BTreeMap<u64,String>){
  for row in items {
-  if row.id == 73201 {if let Kind::Submenu(children)=row.kind {flatten(children,MenuLevel::Secondary,out,rest,native_keys);}continue;}
+  if row.id == 73201 {if let Kind::Submenu(children)=row.kind {flatten(children,MenuLevel::Secondary,out,rest,transfer,native_keys);}continue;}
+  if row.id == super::SEND_TO_DEVICE_MENU_ID { *transfer = Some(row); continue; }
   let extra = match row.id {
       super::REVEAL_ID => Some("system-reveal"),
       super::PREVIEW_ID => Some("system-preview"),
@@ -74,9 +75,9 @@ fn flatten(items:Vec<Item>,level:MenuLevel,out:&mut Vec<(String,MenuLevel,Item)>
 pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BTreeMap<u64,String>,
  labels:Option<&fm_settings::Preferences>, extension_status: Option<&Item>)->Model {
 
- let mut rows=Vec::new();let mut rest=Vec::new();
- if let Some(quick)=model.quick{flatten(quick.into(),MenuLevel::Root,&mut rows,&mut rest,native_keys);}
- flatten(model.items,MenuLevel::Root,&mut rows,&mut rest,native_keys);
+ let mut rows=Vec::new();let mut rest=Vec::new();let mut transfer_menu=None;
+ if let Some(quick)=model.quick{flatten(quick.into(),MenuLevel::Root,&mut rows,&mut rest,&mut transfer_menu,native_keys);}
+ flatten(model.items,MenuLevel::Root,&mut rows,&mut rest,&mut transfer_menu,native_keys);
  if let Some(labels) = labels {
     for (key,_,item) in &mut rows {
         if let Some(title) = crate::shell_ui::context_menu::editor::editing::alias(labels, key) {
@@ -108,6 +109,17 @@ pub(super) fn apply_layout(model:Model,layout:&Layout,batch:bool,native_keys:&BT
  if let Some(rename) = batch_rename {
     result.items.insert(0,rename);
  }
+ // Place "快速传送" directly at top level so users can pick any device/folder immediately!
+ if let Some(transfer) = transfer_menu {
+    let at = result
+        .items
+        .iter()
+        .position(|i| i.id == super::COMPRESS_ID)
+        .map(|i| i + 1)
+        .or_else(|| result.items.iter().position(|i| matches!(i.kind, Kind::Separator)).map(|i| i + 1))
+        .unwrap_or_else(|| result.items.len().saturating_sub(2));
+    result.items.insert(at.min(result.items.len()), transfer);
+ }
  // Recursive-view controls have their own captured IDs and remain available.
  if !rest.is_empty(){let at=result.items.len().saturating_sub(2);result.items.insert(at,Item::submenu(73402,"文件夹视图",rest));}
  result
@@ -118,7 +130,8 @@ fn apply(model: Model, preferences: &ContextMenuPreferences, batch: bool,
     native_keys: &BTreeMap<u64, String>, labels: Option<&fm_settings::Preferences>) -> Model {
     let mut preferences = preferences.clone();
     let mut rows = Vec::new();
-    flatten(model.items.clone(), MenuLevel::Root, &mut rows, &mut Vec::new(), native_keys);
+    let mut transfer = None;
+    flatten(model.items.clone(), MenuLevel::Root, &mut rows, &mut Vec::new(), &mut transfer, native_keys);
     preferences.remember(rows.into_iter().filter_map(|(key, _, _)| key.strip_prefix("shell:").map(str::to_owned)).collect());
     apply_layout(model, &Layout::compile(&preferences), batch, native_keys, labels, None)
 }

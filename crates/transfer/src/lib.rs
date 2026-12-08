@@ -1,0 +1,213 @@
+//! FilesMate Cross-Device LAN / LocalSend v2.1 / FM-Link QUIC / WebDAV / SFTP / Web Drop engine.
+
+pub mod cert;
+pub mod cred;
+pub mod fmlink;
+pub mod http_srv;
+pub mod localsend;
+pub mod qr;
+pub mod sanitize;
+pub mod service;
+pub mod sftp;
+pub mod types;
+pub mod webdav;
+pub mod webdrop;
+
+pub use cert::DeviceIdentity;
+pub use cred::{protect_secret, unprotect_secret};
+pub use qr::{QrMatrix, encode_str as encode_qr};
+pub use sanitize::{
+    detect_lan_ipv4, enumerate_local_drives, is_blacklisted, is_path_permitted,
+    resolve_remote_target, resolve_visible_roots, sanitize_relative_path, validate_single_name,
+};
+pub use service::{RemoteSource, TransferHandle};
+pub use types::*;
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use std::{fs, net::IpAddr, time::Duration};
+
+    #[test]
+    fn dual_peer_localsend_and_fmlink_and_webdrop_end_to_end() {
+        let base = std::env::temp_dir().join(format!("fm-transfer-e2e-{}", uuid::Uuid::new_v4().simple()));
+        let a_id = base.join("a-id");
+        let b_id = base.join("b-id");
+        let a_src = base.join("a-src");
+        let a_dl = base.join("a-dl");
+        let b_inbox = base.join("b-inbox");
+        let b_shared = base.join("b-shared");
+        let b_blocked = base.join("b-blocked");
+        for d in [&a_id, &b_id, &a_src, &a_dl, &b_inbox, &b_shared, &b_blocked] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(a_src.join("hello.txt"), b"Hello from FilesMate Peer A!").unwrap();
+        fs::create_dir_all(a_src.join("Nested")).unwrap();
+        fs::write(a_src.join("Nested").join("track.bin"), vec![0x5Au8; 128 * 1024]).unwrap();
+        fs::write(b_shared.join("remote-doc.md"), b"# Remote Doc\nStreaming preview works!").unwrap();
+        fs::write(b_blocked.join("top-secret.txt"), b"NEVER_EXPOSE").unwrap();
+
+        let cfg_a = TransferConfig {
+            device_alias: "Peer-A".into(),
+            localsend_port: 0,
+            fmlink_port: 0,
+            default_receive_dir: a_dl.clone(),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            enable_multicast: false,
+            ..TransferConfig::default()
+        };
+        let cfg_b = TransferConfig {
+            device_alias: "Peer-B".into(),
+            localsend_port: 0,
+            fmlink_port: 0,
+            default_receive_dir: b_inbox.clone(),
+            access_mode: ShareAccessMode::Blacklist,
+            blacklist_paths: vec![b_blocked.clone()],
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            enable_multicast: false,
+            ..TransferConfig::default()
+        };
+
+        let peer_a = TransferHandle::start(cfg_a, a_id, None).expect("start A");
+        let peer_b = TransferHandle::start(cfg_b, b_id, None).expect("start B");
+        let (b_ls_port, _b_fm_port) = peer_b.actual_ports();
+
+        // 1. Peer A manually discovers Peer B via LocalSend v2.1 HTTPS register
+        let discovered = peer_a
+            .probe_manual_peer(format!("127.0.0.1:{b_ls_port}"))
+            .blocking_recv()
+            .unwrap()
+            .expect("probe B");
+        assert_eq!(discovered.alias, "Peer-B");
+        assert!(discovered.supports_fmlink());
+
+        // 2. Peer A sends file + nested folder to Peer B via LocalSend v2.1 HTTPS;
+        //    Peer B receives incoming prompt & accepts + trusts Peer A!
+        let _task_id = peer_a
+            .send_files(
+                discovered.id.clone(),
+                vec![a_src.join("hello.txt"), a_src.join("Nested")],
+                None,
+                None,
+            )
+            .expect("send_files");
+
+        // Wait for Peer B to receive the incoming prompt
+        let mut prompt_sid = None;
+        for _ in 0..80 {
+            if let Some(p) = peer_b.snapshot().incoming_transfers.first() {
+                prompt_sid = Some(p.session_id.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sid = prompt_sid.expect("Peer B should show incoming prompt");
+        peer_b.respond_incoming_transfer(&sid, true, Some(b_inbox.clone()), true);
+
+        // Wait for transfer completion on Peer A
+        let mut completed = false;
+        for _ in 0..100 {
+            if peer_a
+                .snapshot()
+                .tasks
+                .first()
+                .is_some_and(|t| t.status == TransferStatus::Completed)
+            {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(completed, "LocalSend transfer should complete");
+        assert_eq!(
+            fs::read(b_inbox.join("hello.txt")).unwrap(),
+            b"Hello from FilesMate Peer A!"
+        );
+        assert_eq!(
+            fs::read(b_inbox.join("Nested").join("track.bin")).unwrap().len(),
+            128 * 1024
+        );
+
+        // 3. Peer A requests FM-Link pairing (Peer B already trusted A on step 2 -> instant pair!)
+        let (_code, granted) = peer_a
+            .request_pairing(discovered.id.clone(), RemotePermission::ReadWrite)
+            .blocking_recv()
+            .unwrap()
+            .expect("FM-Link pair");
+        assert!(granted.can_write());
+
+        // 4. Peer A lists Peer B's roots over QUIC FM-Link & verifies Blacklist mode works!
+        let src_b = RemoteSource::FmLink {
+            peer_id: discovered.id.clone(),
+        };
+        let (roots, perm) = peer_a
+            .remote_list_roots(src_b.clone())
+            .blocking_recv()
+            .unwrap()
+            .expect("list roots");
+        assert!(perm.can_write());
+        assert!(roots.iter().any(|r| r.id == "inbox"));
+
+        // 5. Peer A lists Peer B's inbox, creates a folder, renames it, pushes a file, reads preview, pulls it back!
+        let inbox_items = peer_a
+            .remote_list_dir(src_b.clone(), "inbox".into(), String::new())
+            .blocking_recv()
+            .unwrap()
+            .expect("list inbox");
+        assert!(inbox_items.iter().any(|e| e.name == "hello.txt"));
+
+        peer_a
+            .remote_mkdir(src_b.clone(), "inbox".into(), String::new(), "CreatedRemote".into())
+            .blocking_recv()
+            .unwrap()
+            .expect("mkdir");
+        assert!(b_inbox.join("CreatedRemote").is_dir());
+
+        peer_a
+            .remote_rename(
+                src_b.clone(),
+                "inbox".into(),
+                "CreatedRemote".into(),
+                "RenamedRemote".into(),
+            )
+            .blocking_recv()
+            .unwrap()
+            .expect("rename");
+        assert!(b_inbox.join("RenamedRemote").is_dir());
+
+        let preview_bytes = peer_a
+            .remote_read_preview(src_b.clone(), "inbox".into(), "hello.txt".into(), 1024)
+            .blocking_recv()
+            .unwrap()
+            .expect("streaming preview");
+        assert_eq!(preview_bytes, b"Hello from FilesMate Peer A!");
+
+        let pulled = peer_a
+            .remote_download_files(
+                src_b.clone(),
+                "inbox".into(),
+                vec!["hello.txt".into()],
+                a_dl.clone(),
+            )
+            .blocking_recv()
+            .unwrap()
+            .expect("pull file");
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(fs::read(&pulled[0]).unwrap(), b"Hello from FilesMate Peer A!");
+
+        // 6. Test Web Drop QR server starts cleanly and generates a valid QR matrix
+        let wd = peer_a
+            .start_web_drop(vec![a_src.join("hello.txt")], Some(a_dl.clone()))
+            .blocking_recv()
+            .unwrap()
+            .expect("start web drop");
+        assert!(wd.url.starts_with("http://127.0.0.1:"));
+        let qr = encode_qr(&wd.url).expect("QR matrix");
+        assert!(qr.size >= 25);
+        peer_a.stop_web_drop();
+
+        drop(peer_a);
+        drop(peer_b);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

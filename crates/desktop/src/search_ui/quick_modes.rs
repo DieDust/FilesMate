@@ -265,7 +265,7 @@ impl SearchPanel {
                 select: None, context: None, excerpt: Some(hit.display_lines(8).map(|(text, _)| text)
                     .collect::<Vec<_>>().join("\n")),
             });
-            let active = self.quick_result_active(&key, w, cx);
+            let active = self.quick_visual_selected(&key);
             let filename=hit.entry.name.clone();
             let kind = crate::columns::type_badge(&hit.entry);
             let (actions, _) = self.quick_row_trailing(&key, &format!("quick-body-{i}"), &format!("body-{i}"),

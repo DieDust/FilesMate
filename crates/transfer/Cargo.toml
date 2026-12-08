@@ -1,0 +1,36 @@
+[package]
+name = "fm-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fm-contracts.workspace = true
+fm-platform-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-channel = "=2.5.0"
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+http = "=1.5.0"
+http-body = "=1.1.0"
+http-body-util = "=0.1.5"
+httparse = "=1.10.1"
+hyper = { version = "=1.12.0", features = ["http1", "client"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "http1", "client-legacy"] }
+percent-encoding = "=2.3.2"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "=0.8.4"
+rustls-pki-types = "=1.15.1"
+sha2 = "=0.10.9"
+socket2 = "=0.6.5"
+tokio = { version = "=1.53.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros", "process"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "=2.5.8"
+uuid = { version = "=1.28.0", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Memory"] }

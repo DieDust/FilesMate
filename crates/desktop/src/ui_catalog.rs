@@ -64,7 +64,15 @@ pub enum Glyph {
     Hidden,
     OpenPane,
     ClosePane,
+    Share,
+    Devices,
+    Phone,
+    DesktopPc,
     Globe,
+    QrCode,
+    Download,
+    Upload,
+    Shield,
 }
 impl Glyph {
     pub fn text(self) -> &'static str {
@@ -131,7 +139,15 @@ impl Glyph {
             Self::PreviewClose => Self::Close.text(),
             Self::OpenPane => "\u{e8a0}",
             Self::ClosePane => "\u{e89f}",
+            Self::Share => "\u{e72d}",
+            Self::Devices => "\u{e772}",
+            Self::Phone => "\u{e8ea}",
+            Self::DesktopPc => "\u{e7f4}",
             Self::Globe => "\u{e774}",
+            Self::QrCode => "\u{ed14}",
+            Self::Download => "\u{e896}",
+            Self::Upload => "\u{e898}",
+            Self::Shield => "\u{ea18}",
         }
     }
 }

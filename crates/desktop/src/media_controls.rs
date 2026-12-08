@@ -26,6 +26,9 @@ pub(crate) use audio_ui::{audio_default_size, is_audio_file};
 pub fn waveform_worker() -> i32 { waveform::worker() }
 pub struct MediaView {
     file: LocatedFile,
+    /// Original file that the host attached this `MediaView` for, so playlist track
+    /// switches (next/prev/click) are not wiped out when the host re-syncs its selection.
+    source_file: LocatedFile,
     theme: Entity<ThemeSnapshot>,
     runtime: Runtime,
     events: crate::preview_window::event_pump::EventPump,
@@ -120,6 +123,7 @@ impl MediaView {
         initial_playlist.seed_with(&file, is_audio_file(&file.path));
         Self {
             session: Session::new(next(), file.path.clone()),
+            source_file: file.clone(),
             file,
             theme,
             runtime,
@@ -298,8 +302,17 @@ impl MediaView {
             }
             return false;
         };
-        if slot.as_ref().is_some_and(|v| v.read(cx).file == *file) {
-            return false;
+        if let Some(existing) = slot.as_ref() {
+            let matches_current = {
+                let m = existing.read(cx);
+                m.file == *file || m.source_file == *file
+            };
+            if matches_current {
+                if existing.read(cx).source_file != *file {
+                    existing.update(cx, |m, _| m.source_file = file.clone());
+                }
+                return false;
+            }
         }
         if let Some(old) = slot.take() {
             old.update(cx, |m, cx| m.deactivate(cx));
@@ -981,6 +994,10 @@ impl MediaView {
     #[cfg(test)]
     pub(crate) fn set_playlist_expanded_for_test(&mut self, expanded: bool) {
         self.playlist.expanded = expanded;
+    }
+    #[cfg(test)]
+    pub(crate) fn playlist_scroll_for_test(&self) -> ScrollHandle {
+        self.playlist.scroll.clone()
     }
     pub fn set_volume(&mut self, value: f64, cx: &mut Context<Self>) {
         self.apply_volume(value, true, cx);
@@ -2055,12 +2072,22 @@ impl Render for MediaView {
             crate::ui_style::blend(t.text, t.canvas, 0.07)
         };
         let play_hint = fm_settings::localization::tr("播放");
+        let avail_h = self
+            .viewport_height
+            .unwrap_or_else(|| f32::from(w.viewport_size().height));
+        let stage_min_h = if self.playlist.expanded && avail_h < 460. {
+            88.
+        } else if self.compact_transport {
+            140.
+        } else {
+            150.
+        };
         let stage = crate::preview_window::body_style::panel(
             div()
                 .w_full()
                 .flex_1()
                 .min_w_0()
-                .min_h(px(if self.compact_transport { 140. } else { 150. })),
+                .min_h(px(stage_min_h)),
             &t,
             stage_bg,
         )

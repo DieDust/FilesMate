@@ -75,6 +75,28 @@ impl Browser {
             if self.workspace_tools_enabled(){workspace_host::open_from_browser(self,false,cx)}
             return;
         }
+        if self.remote_drawer_is_active(cx) {
+            match key {
+                "toolbar-new-folder" => {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_begin_new_folder(cx));
+                    return;
+                }
+                "toolbar-rename" => {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_begin_rename(cx));
+                    return;
+                }
+                "toolbar-recycle" => {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_recycle_selected(cx));
+                    return;
+                }
+                "back" | "forward" => {
+                    let forward = key == "forward";
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_history(forward, cx));
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key=="back" || key=="forward" {self.history(key=="forward",cx);return;}
         if self.is_primary && matches!(key, "toolbar-new-folder" | "sort-menu" | "view-menu" | "folder-size-menu" | "menu") {
             self.queue_main_menu(key,cx);

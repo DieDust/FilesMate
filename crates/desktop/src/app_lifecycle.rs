@@ -455,6 +455,7 @@ fn finish(cx: &mut App) {
     if crate::compact_owner::is_present(cx)&&!matches!(crate::compact_owner::exit_status(cx),Some(crate::compact_owner::ExitStatus::Drained)){return;}
     quick_hotkey::stop(cx);
     crate::dialog_companion::shutdown(cx);
+    crate::transfer_ui::shutdown_shared_service();
     crate::command_palette::flush_frecency(cx);
     LAUNCHER_ONLY.store(false, Ordering::Release);
     ui_icons::system::stop();

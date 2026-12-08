@@ -16,11 +16,12 @@ pub(crate) enum Category {
     Diagnostics = 10,
     Tags = 11,
     Shortcuts = 12,
+    Devices = 13,
 }
 
 impl Category {
-    pub const COUNT: usize = 13;
-    pub const NAVIGATION: [Self; 11] = [
+    pub const COUNT: usize = 14;
+    pub const NAVIGATION: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Files,
@@ -29,6 +30,7 @@ impl Category {
         Self::History,
         Self::ViewPreview,
         Self::SearchIndex,
+        Self::Devices,
         Self::Shortcuts,
         Self::Toolbar,
         Self::Diagnostics,
@@ -54,6 +56,7 @@ impl Category {
             10 => Self::Diagnostics,
             11 => Self::Tags,
             12 => Self::Shortcuts,
+            13 => Self::Devices,
             _ => Self::General,
         }
     }
@@ -74,6 +77,7 @@ impl Category {
         match self {
             Self::Tags => 52348,
             Self::Shortcuts => 52346,
+            Self::Devices => 52345,
             // 52360 is the Light theme choice on the Appearance page.
             Self::Diagnostics => 52347,
             _ => 52350 + self.index() as u64,
@@ -95,6 +99,7 @@ impl Category {
             Self::History => fm_settings::localization::tr("历史记录"),
             Self::Diagnostics => fm_settings::localization::tr("诊断与恢复"),
             Self::Shortcuts => fm_settings::localization::tr("shortcuts.title"),
+            Self::Devices => fm_settings::localization::tr("设备与传输"),
         }
     }
 
@@ -122,7 +127,7 @@ mod tests {
             assert_eq!(Category::from_index(category.index()), category);
             assert!(ids.insert(category.navigation_id()));
         }
-        assert_eq!(visits, [1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(visits, [1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1]);
         assert_eq!(Category::from_index(6).destination(), Category::Appearance);
         assert_eq!(Category::from_index(7).destination(), Category::FilterSort);
         assert_eq!(Category::FilterSort.navigation_destination(), Category::Files);

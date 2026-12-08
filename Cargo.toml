@@ -1,5 +1,5 @@
 [workspace]
-members = ["experimental/compact-index-core", "crates/contracts", "crates/platform-windows", "crates/directory", "crates/operations", "crates/query", "crates/guarded-sql", "crates/index", "crates/preview", "crates/settings", "crates/application", "crates/desktop", "crates/recycle-bin", "crates/office-preview-worker"]
+members = ["experimental/compact-index-core", "crates/contracts", "crates/platform-windows", "crates/directory", "crates/operations", "crates/query", "crates/guarded-sql", "crates/index", "crates/preview", "crates/settings", "crates/application", "crates/desktop", "crates/recycle-bin", "crates/office-preview-worker", "crates/transfer"]
 resolver = "3"
 
 [workspace.package]
@@ -19,6 +19,7 @@ fm-index = { path = "crates/index" }
 fm-preview = { path = "crates/preview" }
 fm-settings = { path = "crates/settings" }
 fm-application = { path = "crates/application" }
+fm-transfer = { path = "crates/transfer" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["raw_value"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }

@@ -21,6 +21,7 @@ fm-application.workspace = true
 fm-index.workspace = true
 fm-operations.workspace = true
 fm-settings.workspace = true
+fm-transfer.workspace = true
 fm-platform-windows.workspace = true
 gpui.workspace = true
 notify.workspace = true

@@ -36,6 +36,7 @@ mod folder_view_scope;
 mod depth_controls;
 mod thumbnail_settings;
 mod preview;
+pub(crate) mod transfer_page;
 pub(crate) mod folder_presenter;
 pub mod layout;
 // Existing preference models are the only source of view values.

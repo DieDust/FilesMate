@@ -404,10 +404,11 @@ impl Browser {
         let navigation = self.render_global_page_navigation(chrome_width, frame, w, cx);
         let bookmarks = self.render_bookmark_bar(chrome_width, chrome_sidebar_width, w, cx);
         let collection = self.render_collection_panel(w, frame, cx);
+        let preview = self.render_remote_drawer_or_inspector(None, w, cx);
         let shell = workspace_host::page_shell(self, crate::chrome_ui::ShellSlots {
             tabs: div().h(px(0.)).into_any_element(), navigation, sidebar,
             bookmarks, toolbar, collection: Some(collection),
-            content: body.into_any_element(), preview: None, status: footer.into_any_element(),
+            content: body.into_any_element(), preview, status: footer.into_any_element(),
         }, &theme, w, cx);
         let root = crate::main_chrome::workspace_actions(div(), cx).size_full().min_w_0().flex().flex_col()
             .text_color(rgb(theme.text))
@@ -419,7 +420,7 @@ impl Browser {
             .on_action(cx.listener(|s, _: &NewSearch, w, cx| s.focus_page_global_search(w, cx)))
             .on_action(cx.listener(|s, _: &FocusAddress, w, cx| s.focus_address(w, cx)))
             .on_action(cx.listener(|s, _: &CancelTask, w, cx| {
-                if !cx.stop_active_drag(w) && !s.cancel_collection_drop(cx)
+                if !s.dismiss_transfer_popups(cx) && !cx.stop_active_drag(w) && !s.cancel_collection_drop(cx)
                     && !s.cancel_address_edit(w, cx) && !s.dismiss_context_popup(cx) {
                     s.cancel_recycle(cx);
                 }

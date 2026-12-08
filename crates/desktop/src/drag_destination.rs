@@ -20,8 +20,8 @@ struct Offer {
     target: StoredTarget,
 }
 
-enum Target<'a> { Folder(&'a LocatedFile), Recycle }
-enum StoredTarget { Folder(LocatedFile), Recycle }
+enum Target<'a> { Folder(&'a LocatedFile), Recycle, Transfer(String) }
+enum StoredTarget { Folder(LocatedFile), Recycle, Transfer(String) }
 
 const INVALID: &str = "drag.destination.invalid";
 
@@ -50,6 +50,7 @@ impl Hint {
             StoredTarget::Recycle => Some(tr(if recycle_allowed(modifiers) && count > 0 {
                 "移到回收站"
             } else { INVALID }).to_owned()),
+            StoredTarget::Transfer(label) => (count > 0).then(|| label.clone()),
         }
     }
 }
@@ -126,6 +127,16 @@ pub(crate) fn offer_recycle(event: &DragMoveEvent<FileDrag>, window: &Window, cx
     priority: u8, bounds: Bounds<Pixels>) {
     offer_target(event, window, cx, Target::Recycle, priority, bounds);
 }
+pub(crate) fn offer_transfer(
+    event: &DragMoveEvent<FileDrag>,
+    window: &Window,
+    cx: &App,
+    label: String,
+    priority: u8,
+    bounds: Bounds<Pixels>,
+) {
+    offer_target(event, window, cx, Target::Transfer(label), priority, bounds);
+}
 fn offer_target(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App, target: Target<'_>,
     priority: u8, bounds: Bounds<Pixels>) {
     let position = event.event.position;
@@ -150,11 +161,27 @@ fn offer_target(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App, targ
         target: match target {
             Target::Folder(folder) => StoredTarget::Folder(folder.clone()),
             Target::Recycle => StoredTarget::Recycle,
+            Target::Transfer(label) => StoredTarget::Transfer(label),
         },
     });
 }
 
 impl Browser {
+    pub(crate) fn drag_source_paths(&self, drag: &FileDrag) -> Vec<PathBuf> {
+        let captured: Vec<PathBuf> = drag
+            .destination
+            .0
+            .borrow()
+            .sources
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        if !captured.is_empty() {
+            return captured;
+        }
+        self.selected_local_paths_for_transfer()
+    }
+
     pub(crate) fn capture_drag_hint(&self, drag: &FileDrag, one: Option<RowId>) {
         let sources = self.tabs[self.active]
             .cache
