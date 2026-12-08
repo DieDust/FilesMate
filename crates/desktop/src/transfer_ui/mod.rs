@@ -172,6 +172,7 @@ pub(crate) fn device_glyph(kind: DeviceKind, protocol: ProtocolKind) -> Glyph {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemoteSortCol {
     Name,
+    Type,
     Size,
     Modified,
 }
@@ -266,7 +267,7 @@ impl RemoteDrawerState {
             pairing_status: None,
             filter_input: cx.new(|cx| {
                 input::Input::new(
-                    l10n("筛选远端文件...", "篩選遠端檔案...", "Filter remote files...", "リモート検索..."),
+                    l10n("筛选...", "篩選...", "Filter...", "検索..."),
                     theme.clone(),
                     cx,
                 )

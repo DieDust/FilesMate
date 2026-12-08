@@ -37,6 +37,9 @@ unsafe extern "system" {
 const HWND_TOPMOST: isize = -1;
 const HWND_NOTOPMOST: isize = -2;
 const SWP_TOPMOST_FLAGS: u32 = 0x0013; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+const HUB_WIDTH: f32 = 404.;
+const HUB_SEND_HEIGHT: f32 = 468.;
+const HUB_QR_HEIGHT: f32 = 366.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubTab {
@@ -180,7 +183,7 @@ pub(crate) fn open_or_focus_hub(
         && let Some(existing) = *guard
     {
         let updated = existing.update(cx, |view, window, cx| {
-            view.apply_open_intent(initial_tab, cx);
+            view.apply_open_intent(initial_tab, Some(window), cx);
             if !initial_paths.is_empty() {
                 view.stage_paths_for_send(initial_paths.clone(), cx);
             }
@@ -193,13 +196,18 @@ pub(crate) fn open_or_focus_hub(
         *guard = None;
     }
 
+    let initial_height = if initial_tab == HubTab::QrDrop {
+        HUB_QR_HEIGHT
+    } else {
+        HUB_SEND_HEIGHT
+    };
     let handle_res = cx.open_window(
         WindowOptions {
             #[cfg(windows)]
             clip_composition_corners: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(404.), px(468.)),
+                size(px(HUB_WIDTH), px(initial_height)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
@@ -210,7 +218,7 @@ pub(crate) fn open_or_focus_hub(
             show: true,
             focus: true,
             is_minimizable: true,
-            window_min_size: Some(size(px(372.), px(416.))),
+            window_min_size: Some(size(px(372.), px(340.))),
             ..Default::default()
         },
         move |window, cx| {
@@ -362,23 +370,40 @@ impl TransferHubView {
         view
     }
 
-    fn apply_open_intent(&mut self, intent: HubTab, cx: &mut Context<Self>) {
+    fn apply_open_intent(
+        &mut self,
+        intent: HubTab,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         match intent {
             HubTab::QrDrop => {
                 self.tab = HubTab::QrDrop;
                 self.add_panel_open = false;
                 self.refresh_service_handle(cx);
                 self.ensure_qr_started(cx);
+                if let Some(w) = window {
+                    let cur_w = w.viewport_size().width.max(px(HUB_WIDTH));
+                    w.resize(size(cur_w, px(HUB_QR_HEIGHT)));
+                }
             }
             HubTab::Servers => {
                 self.tab = HubTab::Send;
                 self.add_panel_open = true;
                 self.set_add_kind(AddDeviceKind::WebDav, cx);
                 self.refresh_service_handle(cx);
+                if let Some(w) = window {
+                    let cur_w = w.viewport_size().width.max(px(HUB_WIDTH));
+                    w.resize(size(cur_w, px(HUB_SEND_HEIGHT)));
+                }
             }
             HubTab::Send => {
                 self.tab = HubTab::Send;
                 self.refresh_service_handle(cx);
+                if let Some(w) = window {
+                    let cur_w = w.viewport_size().width.max(px(HUB_WIDTH));
+                    w.resize(size(cur_w, px(HUB_SEND_HEIGHT)));
+                }
             }
         }
         cx.notify();
@@ -1354,8 +1379,8 @@ impl Render for TransferHubView {
                 })
                 .when(!active, |d| d.hover(|s| s.bg(ui_style::surface(&t, t.hover))))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.apply_open_intent(kind, cx);
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.apply_open_intent(kind, Some(window), cx);
                     cx.stop_propagation();
                 }))
                 .child(
@@ -1457,9 +1482,13 @@ impl Render for TransferHubView {
                             &t,
                             radii,
                         )
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.tab = HubTab::Send;
-                            v.add_panel_open = !v.add_panel_open;
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            if v.tab == HubTab::QrDrop {
+                                v.apply_open_intent(HubTab::Send, Some(window), cx);
+                                v.add_panel_open = true;
+                            } else {
+                                v.add_panel_open = !v.add_panel_open;
+                            }
                             cx.notify();
                             cx.stop_propagation();
                         })),
@@ -3439,10 +3468,10 @@ impl TransferHubView {
 
         let wd = self.snapshot.web_drop.clone();
         let qr_widget = wd.as_ref().and_then(|s| encode_qr(&s.url)).map(|matrix| {
-            let cell = (164.0 / matrix.size as f32).floor().max(3.0);
+            let cell = (160.0 / matrix.size as f32).floor().max(3.0);
             let total_px = cell * matrix.size as f32;
             div()
-                .p(px(12.))
+                .p(px(10.))
                 .rounded(px(12.))
                 .bg(rgb(0xffffff))
                 .border_1()
@@ -3492,7 +3521,8 @@ impl TransferHubView {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(14.))
-            .py(px(12.))
+            .pt(px(10.))
+            .pb(px(10.))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
@@ -3510,8 +3540,7 @@ impl TransferHubView {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(
                 div()
                     .text_center()
