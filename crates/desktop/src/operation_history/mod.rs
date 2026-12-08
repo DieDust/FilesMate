@@ -16,6 +16,7 @@ mod popup_scroll;
 mod selection;
 pub(crate) mod scroll_rail;
 mod recovery;
+mod transfers;
 pub(crate) use popup_policy::{undo_target,redo_target};
 
 actions!(operation_history, [UndoHistory, RedoHistory, CancelHistory]);
@@ -35,6 +36,8 @@ pub enum HistoryAction {
     RemoveWorkspaceRecord(WorkspaceKey),
     ClearRecords,
     Cancel,
+    CancelTransfer(String),
+    OpenTransferFolder(PathBuf),
     Open(LocatedFile),
     Locate(LocatedFile),
     OpenRecycleBin,
@@ -94,6 +97,7 @@ pub struct HistoryPanel {
     pub(crate) workspace_records: Vec<WorkspaceRecord>,
     pub(crate) settings_activity: std::collections::VecDeque<SettingsActivity>,
     pub(crate) settings_redo: Option<u64>,
+    transfers: transfers::Records,
     theme: Entity<ThemeSnapshot>,
     snapshot: Option<HistorySnapshot>,
     busy: bool,
@@ -137,6 +141,7 @@ impl HistoryPanel {
             workspace_records: Vec::new(),
             settings_activity: Default::default(),
             settings_redo: None,
+            transfers: Default::default(),
             theme,
             snapshot: None,
             busy: false,
@@ -410,6 +415,7 @@ impl HistoryPanel {
             .filter_map(|entry| matches!(entry.key, WorkspaceKey::DeletedTag(_)).then_some(entry.key)));
         self.hidden_records.clear();
         self.picked_records.clear();
+        self.transfers.clear_finished();
         self.pending_hide = None;
         self.pending_reveal = None;
         self.receipt_selection.clear();
@@ -634,6 +640,7 @@ impl HistoryPanel {
         let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.))
             .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
             .when(self.active_operation, |d| d.child(self.running_row(t, cx)))
+            .children(self.render_transfers(t, cx))
             .when(!self.picked_records.is_empty(), |panel| panel.child(div().flex().items_center().gap(px(6.))
                 .child(div().flex_1().child(format("history.card.selection_count", &[("count", self.picked_records.len().to_string())])))
                 .child(self.row_action(9_720_011, tr("history.card.clear_selection"), HistoryAction::ClearPickedRecords, true, t, cx))

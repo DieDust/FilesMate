@@ -1,5 +1,18 @@
 //! Clear the GPUI gesture before crossing into native OLE; foreign execution is never retried.
 use crate::*;
+
+struct TransferDrop(std::collections::BTreeSet<String>);
+impl Global for TransferDrop {}
+
+/// Remember an OLE drop that was consumed by our own transfer surface.
+pub(crate) fn transfer_drop_paths(paths: &ExternalPaths, cx: &mut App) -> Vec<PathBuf> {
+    let paths = paths.paths().to_vec();
+    if fm_platform_windows::native_drag::is_active() && !paths.is_empty() {
+        cx.set_global(TransferDrop(paths.iter().map(|path| fm_contracts::path_key(path)).collect()));
+    }
+    paths
+}
+
 #[derive(Clone)]
 pub(crate) struct BoundPress { owner:u64,ticket:Ticket,press:crate::item_interaction::DragPress }
 impl BoundPress {
@@ -202,6 +215,9 @@ impl Browser {
         };
         match handoff {
             Ok(task) => {
+                if cx.has_global::<TransferDrop>() {
+                    cx.remove_global::<TransferDrop>();
+                }
                 self.native_drag = Some(task);
                 record(
                     serde_json::json!({"event":"native_drag_started","hwnd":self.native_handle,"count":count,"allowed":7,
@@ -233,6 +249,16 @@ impl Browser {
             _ => return waiting,
         };
         self.native_drag = None;
+        if cx.has_global::<TransferDrop>() {
+            let received = cx.remove_global::<TransferDrop>();
+            if let Ok(outcome) = &result {
+                let sources: std::collections::BTreeSet<_> = outcome.sources.iter()
+                    .map(|(file, _)| fm_contracts::path_key(&file.path)).collect();
+                if outcome.assessment().confirmed_effect == Some(1) && received.0 == sources {
+                    return true;
+                }
+            }
+        }
         let assessment=result.as_ref().ok().map(|outcome|outcome.assessment());
         record(
             serde_json::json!({"event":"native_drag_terminal","hwnd":self.native_handle,"result":result,

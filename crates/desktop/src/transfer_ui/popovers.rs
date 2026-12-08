@@ -1,102 +1,15 @@
 //! Frosted-glass Transfer Popovers & Micro-Interactions:
 //! 1. Quick Send Popover (click = send to default inbox; hover 360ms / chevron = spring-expand target folders)
-//! 2. Bottom Status Bar Live Transfer Capsule + 24-bar Throughput Sparkline Queue Popover
-//! 3. Incoming Transfer & 6-Digit Pairing Request Floating Glass Cards
-//! 4. Vector GPUI QR Code Web Drop Modal
-//! 5. Add WebDAV / SFTP Server Modal
+//! 2. Incoming transfer and pairing requests inside the operation history
+//! 3. Vector GPUI QR Code Web Drop Modal
+//! 4. Add WebDAV / SFTP Server Modal
 
 use super::{ServerModalKind, device_glyph, l10n, next_permission, permission_label};
 use crate::{Browser, ui_catalog::Glyph, ui_style};
-use fm_transfer::{
-    ProtocolKind, TransferDirection, TransferStatus, encode_qr, format_bytes, format_speed,
-};
+use fm_transfer::{ProtocolKind, encode_qr, format_bytes};
 use gpui::{prelude::*, *};
 
 impl Browser {
-    /// Bottom status bar right-side Live Transfer Capsule (placed right next to 操作记录).
-    /// Completely hidden when Cross-Device Transfer is disabled.
-    pub(crate) fn render_transfer_status_capsule(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.is_picker()
-            || !self.is_primary
-            || !self.preferences.read(cx).prefs.transfer.enabled
-        {
-            return div().into_any_element();
-        }
-        let t = self.theme.read(cx).clone();
-        let radii = ui_style::CornerRadii::new(&t);
-        let snap = &self.transfer_ui.snapshot;
-        let active_count = snap.active_count();
-        let speed = snap.active_speed_bps();
-        let online_peers = snap.peers.iter().filter(|p| p.online).count();
-        let incoming = snap.incoming_transfers.len() + snap.incoming_pairings.len();
-
-        let (label, highlight) = if active_count > 0 {
-            let pct = snap
-                .tasks
-                .iter()
-                .find(|task| task.status == TransferStatus::Running)
-                .map(|task| (task.progress_ratio() * 100.0).round() as u32)
-                .unwrap_or(0);
-            let arrow = snap
-                .tasks
-                .iter()
-                .find(|task| task.status == TransferStatus::Running)
-                .map(|task| {
-                    if task.direction == TransferDirection::Send {
-                        "↑"
-                    } else {
-                        "↓"
-                    }
-                })
-                .unwrap_or("⇅");
-            (format!("{arrow} {} · {pct}%", format_speed(speed)), true)
-        } else if incoming > 0 {
-            (format!("待确认 ({incoming})"), true)
-        } else if online_peers > 0 {
-            (format!("{} · {online_peers}", fm_settings::localization::tr("快传")), false)
-        } else {
-            (fm_settings::localization::tr("快传").to_owned(), false)
-        };
-
-        let dark = t.skin == fm_contracts::Skin::Dark;
-        let active_bg = rgba((t.accent << 8) | if dark { 0x30 } else { 0x1a });
-
-        div()
-            .id("status-transfer-capsule")
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(px(radii.control))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .when(highlight || self.transfer_ui.queue_open, |d| d.bg(active_bg))
-            .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-            .on_click(cx.listener(|s, _, _, cx| {
-                s.open_quick_send_for_selection(cx);
-                cx.stop_propagation();
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(|s, _, _, cx| {
-                s.init_transfer_runtime(cx);
-                s.transfer_ui.queue_open = !s.transfer_ui.queue_open;
-                s.transfer_ui.quick_send_open = false;
-                cx.notify();
-                cx.stop_propagation();
-            }))
-            .child(ui_style::glyph(
-                Glyph::Share,
-                11.,
-                if highlight { t.accent } else { t.muted },
-            ))
-            .child(
-                div()
-                    .text_size(px(t.details_font_size))
-                    .text_color(rgb(if highlight { t.accent } else { t.text }))
-                    .child(label),
-            )
-            .into_any_element()
-    }
-
     /// Renders all active transfer overlays above the Browser surface.
     pub(crate) fn render_transfer_overlays(
         &mut self,
@@ -106,10 +19,7 @@ impl Browser {
         if self.is_picker() || !self.is_primary {
             return None;
         }
-        let has_incoming = !self.transfer_ui.snapshot.incoming_transfers.is_empty()
-            || !self.transfer_ui.snapshot.incoming_pairings.is_empty();
-        let has_flyout = self.transfer_ui.flyout_notice.is_some();
-        if !self.transfer_ui.has_any_popup() && !has_incoming && !has_flyout {
+        if !self.transfer_ui.has_any_popup() {
             return None;
         }
 
@@ -117,11 +27,6 @@ impl Browser {
             .transfer_ui
             .quick_send_open
             .then(|| self.render_quick_send_popover(cx));
-        let queue_popover = self
-            .transfer_ui
-            .queue_open
-            .then(|| self.render_queue_popover(cx));
-        let incoming_stack = has_incoming.then(|| self.render_incoming_toasts(cx));
         let web_drop_modal = self
             .transfer_ui
             .web_drop_modal_open
@@ -131,21 +36,12 @@ impl Browser {
             .server_modal
             .is_some()
             .then(|| self.render_add_server_modal(cx));
-        let flyout = self
-            .transfer_ui
-            .flyout_notice
-            .as_ref()
-            .map(|(msg, _)| self.render_flyout_toast(msg.clone(), cx));
-
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .size_full()
                 .children(quick_send)
-                .children(queue_popover)
-                .children(incoming_stack)
-                .children(flyout)
                 .children(web_drop_modal)
                 .children(server_modal)
                 .into_any_element(),
@@ -661,357 +557,13 @@ impl Browser {
             .into_any_element()
     }
 
-    fn render_queue_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_transfer_requests(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let snap = &self.transfer_ui.snapshot;
+        if snap.incoming_transfers.is_empty() && snap.incoming_pairings.is_empty() {
+            return None;
+        }
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
-        let snap = &self.transfer_ui.snapshot;
-        let max_speed = snap
-            .speed_history_bps
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(1)
-            .max(1024);
-
-        // 24-bar throughput Sparkline
-        let spark_bars = snap.speed_history_bps.iter().enumerate().map(|(i, &bps)| {
-            let ratio = (bps as f32 / max_speed as f32).clamp(0.06, 1.0);
-            div()
-                .id(("spark-bar", i))
-                .flex_1()
-                .h(px(26. * ratio))
-                .rounded_t(px(2.))
-                .bg(if bps > 0 {
-                    Hsla::from(rgb(t.accent))
-                } else {
-                    ui_style::surface(&t, t.hover)
-                })
-        });
-
-        let task_rows: Vec<AnyElement> = snap
-            .tasks
-            .iter()
-            .enumerate()
-            .map(|(idx, task)| {
-                let tid = task.id.clone();
-                let open_dir = task.destination_dir.clone();
-                let pct = (task.progress_ratio() * 100.0).round() as u32;
-                let dir_glyph = if task.direction == TransferDirection::Send {
-                    Glyph::Upload
-                } else {
-                    Glyph::Download
-                };
-                let status_color = match task.status {
-                    TransferStatus::Running => t.accent,
-                    TransferStatus::Completed => 0x10b981,
-                    TransferStatus::Failed => 0xef4444,
-                    TransferStatus::Cancelled => t.muted,
-                    _ => 0xf59e0b,
-                };
-                let status_text = match task.status {
-                    TransferStatus::Running => format!(
-                        "{} · {pct}% ({}/{})",
-                        format_speed(task.speed_bps),
-                        task.completed_files,
-                        task.total_files
-                    ),
-                    TransferStatus::Completed => format!(
-                        "已完成 · {} 个文件 · {}",
-                        task.total_files,
-                        format_bytes(task.transferred_bytes)
-                    ),
-                    TransferStatus::Failed => task
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "传输失败".to_owned()),
-                    TransferStatus::Cancelled => "已取消".to_owned(),
-                    _ => "等待对方确认...".to_owned(),
-                };
-                div()
-                    .id(("transfer-task-row", idx))
-                    .w_full()
-                    .p(px(10.))
-                    .rounded(px(radii.surface))
-                    .border_1()
-                    .border_color(rgb(ui_style::blend(t.border, t.panel, 0.5)))
-                    .bg(ui_style::surface(&t, t.panel))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(ui_style::glyph(dir_glyph, 12.5, status_color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t.text))
-                                    .child(format!(
-                                        "{} · {}",
-                                        task.peer_alias,
-                                        if task.current_file.is_empty() {
-                                            task.target_label.as_str()
-                                        } else {
-                                            task.current_file.as_str()
-                                        }
-                                    )),
-                            )
-                            .when(task.status == TransferStatus::Running, |d| {
-                                d.child(
-                                    div()
-                                        .id(("task-cancel", idx))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(radii.control))
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(0xef4444))
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            if let Some(svc) = &s.transfer_ui.service {
-                                                svc.cancel_task(&tid);
-                                            }
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(l10n("取消", "取消", "Cancel", "中止")),
-                                )
-                            })
-                            .when_some(
-                                open_dir.filter(|_| task.status == TransferStatus::Completed),
-                                |d, dir| {
-                                    d.child(
-                                        div()
-                                            .id(("task-open-dir", idx))
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(radii.control))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(ui_style::surface(&t, t.selected)))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(t.accent))
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.transfer_ui.queue_open = false;
-                                                s.open_transfer_directory_tab(dir.clone(), cx);
-                                                cx.stop_propagation();
-                                            }))
-                                            .child(l10n("打开目录", "開啟目錄", "Open", "開く")),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded(px(999.))
-                            .bg(ui_style::surface(&t, t.hover))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(task.progress_ratio()))
-                                    .bg(rgb(status_color)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(if task.status == TransferStatus::Failed {
-                                0xef4444
-                            } else {
-                                t.muted
-                            }))
-                            .truncate()
-                            .child(status_text),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .id("queue-popover-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                s.transfer_ui.queue_open = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("transfer-queue-popover")
-                    .absolute()
-                    .bottom(px(34.))
-                    .right(px(18.))
-                    .w(px(400.))
-                    .max_h(px(460.))
-                    .rounded(px(radii.surface))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(ui_style::blend(t.border, t.panel, 0.7)))
-                    .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(10.))
-                            .rounded_t(px(radii.surface))
-                            .border_b_1()
-                            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.5)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.text))
-                                            .child(fm_settings::localization::tr("传输队列")),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(t.muted))
-                                            .child(format!(
-                                                "{} · LocalSend {}:{} · QUIC {}",
-                                                snap.local_alias,
-                                                snap.local_ip,
-                                                snap.localsend_port,
-                                                snap.fmlink_port
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .id("queue-open-settings")
-                                            .px(px(7.))
-                                            .py(px(3.))
-                                            .rounded(px(radii.control))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                                            .text_size(px(11.))
-                                            .text_color(rgb(t.accent))
-                                            .on_click(cx.listener(|s, _, _, cx| {
-                                                s.transfer_ui.queue_open = false;
-                                                s.open_settings_category(
-                                                    crate::settings_tab::category::Category::Devices
-                                                        .index(),
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }))
-                                            .child(l10n("设置", "設定", "Settings", "設定")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("queue-clear-done")
-                                            .px(px(7.))
-                                            .py(px(3.))
-                                            .rounded(px(radii.control))
-                                            .cursor_pointer()
-                                            .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                                            .text_size(px(11.))
-                                            .text_color(rgb(t.muted))
-                                            .on_click(cx.listener(|s, _, _, cx| {
-                                                if let Some(svc) = &s.transfer_ui.service {
-                                                    svc.clear_finished_tasks();
-                                                }
-                                                cx.stop_propagation();
-                                            }))
-                                            .child(l10n("清空已完成", "清除已完成", "Clear", "クリア")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(14.))
-                            .py(px(8.))
-                            .bg(ui_style::surface(&t, t.panel))
-                            .border_b_1()
-                            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.45)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(t.muted))
-                                    .child(l10n("实时吞吐率", "即時吞吐量", "Live Throughput", "リアルタイム速度"))
-                                    .child(format_speed(snap.active_speed_bps())),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(28.))
-                                    .flex()
-                                    .items_end()
-                                    .gap(px(2.))
-                                    .children(spark_bars),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("transfer-queue-list")
-                            .flex_1()
-                            .min_h(px(90.))
-                            .max_h(px(280.))
-                            .rounded_b(px(radii.surface))
-                            .overflow_y_scroll()
-                            .p(px(10.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .when(task_rows.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .py(px(22.))
-                                        .text_center()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(t.muted))
-                                        .child(l10n(
-                                            "当前没有进行中的跨设备传输",
-                                            "目前沒有進行中的跨裝置傳輸",
-                                            "No active device transfers",
-                                            "進行中の転送はありません",
-                                        )),
-                                )
-                            })
-                            .children(task_rows),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_incoming_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme.read(cx).clone();
-        let radii = ui_style::CornerRadii::new(&t);
-        let snap = &self.transfer_ui.snapshot;
         let grant_perm = self.transfer_ui.pairing_grant_perm;
 
         let transfer_cards = snap
@@ -1033,13 +585,12 @@ impl Browser {
                     .join("、");
                 div()
                     .id(("incoming-transfer-card", idx))
-                    .w(px(360.))
+                    .w_full().min_w_0()
                     .p(px(14.))
                     .rounded(px(radii.surface))
                     .border_1()
                     .border_color(rgb(t.accent))
                     .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1182,13 +733,12 @@ impl Browser {
                 };
                 div()
                     .id(("incoming-pairing-card", idx))
-                    .w(px(360.))
+                    .w_full().min_w_0()
                     .p(px(14.))
                     .rounded(px(radii.surface))
                     .border_1()
                     .border_color(rgb(0x0284c7))
                     .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1292,16 +842,15 @@ impl Browser {
                     )
             });
 
-        div()
-            .absolute()
-            .bottom(px(38.))
-            .right(px(18.))
+        Some(div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .children(pairing_cards)
             .children(transfer_cards)
-            .into_any_element()
+            .into_any_element())
     }
 
     fn render_web_drop_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1757,25 +1306,4 @@ impl Browser {
             .into_any_element()
     }
 
-    fn render_flyout_toast(&self, msg: String, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme.read(cx).clone();
-        let radii = ui_style::CornerRadii::new(&t);
-        div()
-            .absolute()
-            .bottom(px(36.))
-            .left(px(240.))
-            .px(px(12.))
-            .py(px(7.))
-            .rounded(px(radii.control))
-            .border_1()
-            .border_color(rgb(ui_style::blend(t.border, t.panel, 0.7)))
-            .bg(ui_style::surface(&t, t.canvas))
-            .shadow_md()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(ui_style::glyph(Glyph::Share, 12., t.accent))
-            .child(div().text_size(px(12.)).text_color(rgb(t.text)).child(msg))
-            .into_any_element()
-    }
 }

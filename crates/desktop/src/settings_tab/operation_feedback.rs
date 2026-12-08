@@ -271,7 +271,8 @@ impl Browser {
                 .child(div().flex_1()).child(clear).child(close))
             .child(div().relative().w_full().min_w_0().flex_none()
               .child(div().id("operation-history-scroll").w_full().pr(px(12.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
-                .overflow_y_scroll().track_scroll(&scroll)
+                .overflow_y_scroll().track_scroll(&scroll).flex().flex_col().gap(px(8.))
+                .children(self.render_transfer_requests(cx))
                 .child(self.history_panel.clone()))
               .child(crate::operation_history::scroll_rail::render(self.history_panel.clone(),frame,&t,cx)));
         let card = ui_style::appear_menu(entry, card, &t, true);

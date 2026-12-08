@@ -326,11 +326,21 @@ pub struct TransferTaskSnapshot {
     pub error: Option<String>,
     pub started_ms: u64,
     pub finished_ms: Option<u64>,
+    #[serde(default)]
+    pub can_cancel: bool,
     pub can_pause: bool,
     pub can_retry: bool,
 }
 
 impl TransferTaskSnapshot {
+    pub fn is_active(&self) -> bool {
+        matches!(self.status, TransferStatus::PendingApproval | TransferStatus::Running | TransferStatus::Paused)
+    }
+
+    pub fn cancellation_available(&self) -> bool {
+        self.can_cancel && self.is_active()
+    }
+
     pub fn progress_ratio(&self) -> f32 {
         if self.status == TransferStatus::Completed {
             return 1.0;

@@ -1306,7 +1306,7 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.remote_drawer_upload_local_paths(paths.paths().to_vec(), cx);
+                s.remote_drawer_upload_local_paths(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                 cx.stop_propagation();
             }))
             .child(pane_header)

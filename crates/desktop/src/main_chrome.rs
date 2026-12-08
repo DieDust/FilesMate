@@ -700,7 +700,6 @@ impl Browser {
             .when_some(visible_feedback,|d,label|d.child(semantic::element(
                 div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),
                 54011,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame)))
-            .child(self.render_transfer_status_capsule(cx))
             .child(recent)
             .into_any_element()
     }

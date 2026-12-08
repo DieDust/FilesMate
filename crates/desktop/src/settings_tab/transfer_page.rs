@@ -306,7 +306,7 @@ impl Browser {
                                     st.change(|p| p.transfer.device_alias = name, cx);
                                 });
                                 s.sync_transfer_preferences(cx);
-                                s.set_flyout_notice("已更新本机设备名称".into(), cx);
+                                s.record_transfer_notice("已更新本机设备名称".into(), cx);
                             }
                         },
                         cx,
@@ -444,7 +444,7 @@ impl Browser {
                                 st.change(|p| p.transfer.pin = pin, cx);
                             });
                             s.sync_transfer_preferences(cx);
-                            s.set_flyout_notice("已保存 PIN 码".into(), cx);
+                            s.record_transfer_notice("已保存 PIN 码".into(), cx);
                         },
                         cx,
                     )),
@@ -1025,7 +1025,7 @@ impl Browser {
                         st.change(|p| p.transfer.default_receive_dir = Some(dir.clone()), cx);
                     });
                     s.sync_transfer_preferences(cx);
-                    s.set_flyout_notice(format!("默认接收目录已更新：{}", dir.display()), cx);
+                    s.record_transfer_notice(format!("默认接收目录已更新：{}", dir.display()), cx);
                 });
             }
         })
@@ -1092,7 +1092,7 @@ impl Browser {
         }
         let path = std::path::PathBuf::from(&raw);
         if !path.is_absolute() {
-            self.set_flyout_notice("请输入完整绝对路径，例如 D:\\Work".into(), cx);
+            self.record_transfer_notice("请输入完整绝对路径，例如 D:\\Work".into(), cx);
             return;
         }
         self.transfer_ui.settings_custom_path.update(cx, |inp, cx| {

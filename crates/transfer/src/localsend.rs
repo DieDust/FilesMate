@@ -934,52 +934,57 @@ where
     let prep: PrepareUploadResponse =
         serde_json::from_slice(&resp_bytes).map_err(|e| format!("Invalid prepare response: {e}"))?;
 
-    let mut completed = 0usize;
-    for item in items {
-        if cancel.is_cancelled() {
-            let cancel_path = format!("/api/localsend/v2/cancel?sessionId={}", prep.session_id);
-            let _ = http_request(
+    let result = async {
+        let mut completed = 0usize;
+        for item in items {
+            if cancel.is_cancelled() {
+                return Err("已取消传输".to_owned());
+            }
+            let Some(token) = prep.files.get(&item.id) else {
+                completed += 1;
+                on_progress(&item.rel_name, 0, completed);
+                continue;
+            };
+
+            let upload_path = format!(
+                "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
+                prep.session_id, item.id, token
+            );
+            stream_upload_file(
                 addr,
                 peer.localsend_https,
-                Method::POST,
-                &cancel_path,
-                None,
-                Bytes::new(),
+                &upload_path,
+                &item.local_path,
+                item.size,
                 identity,
-                None,
-                None,
-                Duration::from_secs(5),
+                (!peer.fingerprint.is_empty()).then(|| peer.fingerprint.clone()),
+                &cancel,
+                |delta| on_progress(&item.rel_name, delta, completed),
             )
-            .await;
-            return Err("已取消传输".into());
-        }
-        let Some(token) = prep.files.get(&item.id) else {
-            // Receiver skipped this file
+            .await?;
             completed += 1;
             on_progress(&item.rel_name, 0, completed);
-            continue;
-        };
+        }
+        Ok(())
+    }.await;
 
-        let upload_path = format!(
-            "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
-            prep.session_id, item.id, token
-        );
-        stream_upload_file(
+    if result.is_err() && cancel.is_cancelled() {
+        let session_id: String = url::form_urlencoded::byte_serialize(prep.session_id.as_bytes()).collect();
+        let cancel_path = format!("/api/localsend/v2/cancel?sessionId={session_id}");
+        let _ = http_request(
             addr,
             peer.localsend_https,
-            &upload_path,
-            &item.local_path,
-            item.size,
+            Method::POST,
+            &cancel_path,
+            None,
+            Bytes::new(),
             identity,
             (!peer.fingerprint.is_empty()).then(|| peer.fingerprint.clone()),
-            &cancel,
-            |delta| on_progress(&item.rel_name, delta, completed),
-        )
-        .await?;
-        completed += 1;
-        on_progress(&item.rel_name, 0, completed);
+            None,
+            Duration::from_secs(5),
+        ).await;
     }
-    Ok(())
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

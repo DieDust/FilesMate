@@ -81,6 +81,25 @@ mod integration_tests {
         assert_eq!(discovered.alias, "Peer-B");
         assert!(discovered.supports_fmlink());
 
+        // Cancel before approval, then let the peer accept to verify that no payload follows.
+        let unapproved = a_src.join("cancel-before-approval.txt");
+        fs::write(&unapproved, b"test cancellation").unwrap();
+        let cancelled_task = peer_a
+            .send_files(discovered.id.clone(), vec![unapproved], None, None)
+            .unwrap();
+        let mut pending = None;
+        for _ in 0..80 {
+            pending = peer_b.snapshot().incoming_transfers.first().map(|prompt| prompt.session_id.clone());
+            if pending.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        peer_a.cancel_task(&cancelled_task);
+        peer_b.respond_incoming_transfer(&pending.expect("pending cancellation fixture"), true, Some(b_inbox.clone()), false);
+        assert!(peer_a.snapshot().tasks.iter().any(|task|
+            task.id == cancelled_task && task.status == TransferStatus::Cancelled));
+
         // 2. Peer A sends file + nested folder to Peer B via LocalSend v2.1 HTTPS;
         //    Peer B receives incoming prompt & accepts + trusts Peer A!
         let _task_id = peer_a
@@ -119,6 +138,7 @@ mod integration_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(completed, "LocalSend transfer should complete");
+        assert!(!b_inbox.join("cancel-before-approval.txt").exists());
         assert_eq!(
             fs::read(b_inbox.join("hello.txt")).unwrap(),
             b"Hello from FilesMate Peer A!"

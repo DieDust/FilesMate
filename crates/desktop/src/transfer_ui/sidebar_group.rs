@@ -92,7 +92,7 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.quick_drop_paths_to_default_or_hub(paths.paths().to_vec(), cx);
+                s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                 cx.stop_propagation();
             }))
             .child(heading_inner)
@@ -220,7 +220,7 @@ impl Browser {
                         cx.stop_propagation();
                     }))
                     .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                        s.send_paths_to_peer(peer_id_ext.clone(), paths.paths().to_vec(), None, cx);
+                        s.send_paths_to_peer(peer_id_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
                         cx.stop_propagation();
                     }));
                 rows.push(
@@ -329,7 +329,7 @@ impl Browser {
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            s.upload_paths_to_webdav(sid_ext.clone(), paths.paths().to_vec(), None, cx);
+                            s.upload_paths_to_webdav(sid_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
                             cx.stop_propagation();
                         }))
                         .into_any_element(),
@@ -422,7 +422,7 @@ impl Browser {
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
-                            s.upload_paths_to_sftp(sid_ext.clone(), paths.paths().to_vec(), None, cx);
+                            s.upload_paths_to_sftp(sid_ext.clone(), crate::external_drag::transfer_drop_paths(paths, cx), None, cx);
                             cx.stop_propagation();
                         }))
                         .into_any_element(),
@@ -505,7 +505,7 @@ impl Browser {
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    s.quick_drop_paths_to_default_or_hub(paths.paths().to_vec(), cx);
+                    s.quick_drop_paths_to_default_or_hub(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                     cx.stop_propagation();
                 }));
             rows.push(
@@ -638,7 +638,7 @@ impl Browser {
                     cx.stop_propagation();
                 }))
                 .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    s.start_web_drop_with_paths(paths.paths().to_vec(), cx);
+                    s.start_web_drop_with_paths(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                     cx.stop_propagation();
                 }));
             rows.push(

@@ -268,6 +268,11 @@ impl Browser {
             }
             HistoryAction::RemoveWorkspaceRecord(WorkspaceKey::DeletedTag(_)) => cx.notify(),
             HistoryAction::ClearRecords => {
+                if let Some(service) = &self.transfer_ui.service {
+                    service.clear_finished_tasks();
+                    self.transfer_ui.snapshot = service.snapshot();
+                    self.sync_transfer_history(cx);
+                }
                 if !self.closed_tabs.is_empty() {
                     self.closed_tabs.clear();
                     self.persist_workspace(cx);
@@ -291,6 +296,15 @@ impl Browser {
                     });
                 } else { self.cancel_active_operation(cx); }
             }
+            HistoryAction::CancelTransfer(id) => {
+                if let Some(service) = &self.transfer_ui.service {
+                    service.cancel_task(&id);
+                    self.transfer_ui.snapshot = service.snapshot();
+                    self.sync_transfer_history(cx);
+                    cx.notify();
+                }
+            }
+            HistoryAction::OpenTransferFolder(path) => self.open_transfer_directory_tab(path, cx),
             HistoryAction::ReviewJournal(_) => {
                 self.operations.update(cx, |h, cx| h.review_history(cx))
             }

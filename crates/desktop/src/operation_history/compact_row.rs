@@ -83,6 +83,7 @@ impl HistoryPanel{
             .filter(|entry| !self.record_hidden(entry)).take(128).count())
             + self.settings_activity.len()
             + self.workspace_records.iter().filter(|entry| !self.hidden_workspace.contains(&entry.key)).count()
+            + self.transfers.count()
     }
     pub(crate) fn active_operation(&mut self, active: bool, progress: Option<FileOperationProgress>) {
         self.active_operation = active;

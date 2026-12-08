@@ -2647,7 +2647,7 @@ impl TransferHubView {
                     .bg(rgba((accent_drag << 8) | 0x16))
             })
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                v.stage_paths_for_send(paths.paths().to_vec(), cx);
+                v.stage_paths_for_send(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
@@ -4450,7 +4450,7 @@ impl TransferHubView {
                                         }
                                     )),
                             )
-                            .when(task.status == TransferStatus::Running, |d| {
+                            .when(task.cancellation_available(), |d| {
                                 d.child(
                                     div()
                                         .id(("hub-task-cancel", idx))
@@ -4670,7 +4670,7 @@ impl TransferHubView {
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                v.add_qr_share_files(paths.paths().to_vec(), cx);
+                v.add_qr_share_files(crate::external_drag::transfer_drop_paths(paths, cx), cx);
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {

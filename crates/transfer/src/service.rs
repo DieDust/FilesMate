@@ -65,7 +65,7 @@ struct ServiceInner {
     web_drop_theme: Arc<StdRwLock<String>>,
     state: Arc<StdRwLock<SharedState>>,
     events_tx: async_channel::Sender<TransferEvent>,
-    events_rx: async_channel::Receiver<TransferEvent>,
+    event_listeners: Arc<Mutex<Vec<async_channel::Sender<TransferEvent>>>>,
     scan_tx: mpsc::Sender<()>,
     runtime_handle: tokio::runtime::Handle,
     fmlink_client: Arc<FmLinkClient>,
@@ -101,7 +101,9 @@ impl TransferHandle {
         on_config_persist: Option<Arc<dyn Fn(TransferConfig) + Send + Sync>>,
     ) -> Result<Self, String> {
         let identity = DeviceIdentity::load_or_create(&identity_dir, &config.device_alias)?;
-        let (events_tx, events_rx) = async_channel::bounded(256);
+        let (events_tx, events_rx) = async_channel::bounded::<TransferEvent>(256);
+        let event_listeners = Arc::new(Mutex::new(Vec::<async_channel::Sender<TransferEvent>>::new()));
+        let runtime_listeners = event_listeners.clone();
         let (scan_tx, scan_rx) = mpsc::channel(16);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -182,6 +184,15 @@ impl TransferHandle {
                 };
                 let handle = rt.handle().clone();
                 rt.block_on(async move {
+                    let broadcaster = tokio::spawn(async move {
+                        while let Ok(event) = events_rx.recv().await {
+                            if let Ok(mut listeners) = runtime_listeners.lock() {
+                                listeners.retain(|sender| {
+                                    !matches!(sender.try_send(event.clone()), Err(async_channel::TrySendError::Closed(_)))
+                                });
+                            }
+                        }
+                    });
                     let cfg_now = thread_config.read().await.clone();
                     let bind_ip = cfg_now.bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
@@ -396,6 +407,7 @@ impl TransferHandle {
                     let _ = ready_tx.send(Ok((handle, fmlink_client, actual_ls_port, actual_fm_port)));
 
                     let _ = shutdown_rx.await;
+                    broadcaster.abort();
                     h_tick.abort();
                     h_ls.abort();
                     if let Some(h) = h_udp {
@@ -423,7 +435,7 @@ impl TransferHandle {
                 web_drop_theme: Arc::default(),
                 state,
                 events_tx,
-                events_rx,
+                event_listeners,
                 scan_tx,
                 runtime_handle,
                 fmlink_client,
@@ -435,7 +447,12 @@ impl TransferHandle {
     }
 
     pub fn events(&self) -> async_channel::Receiver<TransferEvent> {
-        self.inner.events_rx.clone()
+        let (sender, receiver) = async_channel::bounded(256);
+        if let Ok(mut listeners) = self.inner.event_listeners.lock() {
+            listeners.retain(|listener| !listener.is_closed());
+            listeners.push(sender);
+        }
+        receiver
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {
@@ -668,6 +685,7 @@ impl TransferHandle {
                     error: None,
                     started_ms: now_ms(),
                     finished_ms: None,
+                    can_cancel: true,
                     can_pause: false,
                     can_retry: false,
                 },
@@ -931,18 +949,15 @@ impl TransferHandle {
 
     pub fn cancel_task(&self, task_id: &str) {
         if let Ok(mut guard) = self.inner.state.write() {
-            if let Some(ctrl) = guard.task_controls.get(task_id) {
-                ctrl.cancel.cancel();
-            }
-            if let Some(t) = guard.snapshot.tasks.iter_mut().find(|t| t.id == task_id)
-                && matches!(
-                    t.status,
-                    TransferStatus::Running | TransferStatus::PendingApproval | TransferStatus::Paused
-                )
+            let Some(control) = guard.task_controls.get(task_id) else { return };
+            let cancel = control.cancel.clone();
+            if let Some(task) = guard.snapshot.tasks.iter_mut()
+                .find(|task| task.id == task_id && task.cancellation_available())
             {
-                t.status = TransferStatus::Cancelled;
-                t.speed_bps = 0;
-                t.finished_ms = Some(now_ms());
+                cancel.cancel();
+                task.status = TransferStatus::Cancelled;
+                task.speed_bps = 0;
+                task.finished_ms = Some(now_ms());
             }
         }
         let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
@@ -1626,6 +1641,7 @@ impl TransferHandle {
                         error: None,
                         started_ms: now_ms(),
                         finished_ms: None,
+                        can_cancel: protocol == ProtocolKind::FilesMateLan,
                         can_pause: false,
                         can_retry: false,
                     },
@@ -1822,6 +1838,7 @@ impl TransferHandle {
                                 error: None,
                                 started_ms: now_ms(),
                                 finished_ms: None,
+                                can_cancel: false,
                                 can_pause: false,
                                 can_retry: false,
                             },
@@ -1915,6 +1932,7 @@ impl TransferHandle {
                                 error: None,
                                 started_ms: now_ms(),
                                 finished_ms: None,
+                                can_cancel: false,
                                 can_pause: false,
                                 can_retry: false,
                             },
@@ -2297,6 +2315,7 @@ impl LocalSendCallbacks for ServiceCallbacks {
                     error: None,
                     started_ms: now_ms(),
                     finished_ms: None,
+                    can_cancel: false,
                     can_pause: false,
                     can_retry: false,
                 },
@@ -2413,6 +2432,7 @@ impl FmLinkCallbacks for ServiceCallbacks {
                     error: None,
                     started_ms: now_ms(),
                     finished_ms: None,
+                    can_cancel: false,
                     can_pause: false,
                     can_retry: false,
                 },
@@ -2476,15 +2496,13 @@ impl WebDropCallbacks for WebDropCb {
                     error: None,
                     started_ms: now_ms(),
                     finished_ms: Some(now_ms()),
+                    can_cancel: false,
                     can_pause: false,
                     can_retry: false,
                 },
             );
             g.snapshot.status_notice = Some(format!("网页快传已接收：{file_name}"));
         }
-        let _ = self
-            .events_tx
-            .try_send(TransferEvent::Notice(format!("网页快传已接收：{file_name}")));
         let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
 
@@ -2495,20 +2513,21 @@ impl WebDropCallbacks for WebDropCb {
             }
             g.snapshot.status_notice = Some(format!("网页端已下载：{file_name}"));
         }
+        let _ = self.events_tx.try_send(TransferEvent::Notice(format!("网页端已下载：{file_name}")));
         let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
 
-    fn on_text_received(&self, item: WebDropTextItem) {
-        let preview: String = item.text.chars().take(36).collect();
+    fn on_text_received(&self, _item: WebDropTextItem) {
+        let notice = "收到扫码网页发来的文字";
         if let Ok(mut g) = self.state.write() {
             if let Some(wd) = g.active_web_drop.as_ref() {
                 g.snapshot.web_drop = Some(wd.snapshot());
             }
-            g.snapshot.status_notice = Some(format!("收到手机文字：{preview}"));
+            g.snapshot.status_notice = Some(notice.to_owned());
         }
         let _ = self
             .events_tx
-            .try_send(TransferEvent::Notice(format!("收到手机文字：{preview}")));
+            .try_send(TransferEvent::Notice(notice.to_owned()));
         let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
 

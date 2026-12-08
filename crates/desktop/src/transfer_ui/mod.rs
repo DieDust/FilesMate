@@ -392,12 +392,10 @@ pub(crate) struct State {
     pub manual_ip_input: Entity<input::Input>,
     pub manual_connecting: bool,
     pub manual_error: Option<String>,
-    pub queue_open: bool,
     pub web_drop_modal_open: bool,
     pub web_drop_copied: bool,
     pub remote_drawer: RemoteDrawerState,
     pub server_modal: Option<ServerModalState>,
-    pub flyout_notice: Option<(String, Instant)>,
     pub pairing_grant_perm: RemotePermission,
     // Settings page text editors
     pub settings_alias: Entity<input::Input>,
@@ -421,12 +419,10 @@ impl State {
             }),
             manual_connecting: false,
             manual_error: None,
-            queue_open: false,
             web_drop_modal_open: false,
             web_drop_copied: false,
             remote_drawer: RemoteDrawerState::new(theme, cx),
             server_modal: None,
-            flyout_notice: None,
             pairing_grant_perm: RemotePermission::ReadWriteRecycle,
             settings_alias: cx.new(|cx| input::Input::new("FilesMate-PC", theme.clone(), cx)),
             settings_pin: cx.new(|cx| input::Input::new("PIN", theme.clone(), cx)),
@@ -439,7 +435,6 @@ impl State {
 
     pub(crate) fn has_any_popup(&self) -> bool {
         self.quick_send_open
-            || self.queue_open
             || self.web_drop_modal_open
             || self.server_modal.is_some()
     }
@@ -549,16 +544,16 @@ impl Browser {
         let events_rx = handle.events();
         let handle_for_loop = handle.clone();
         self.transfer_ui.service = Some(handle);
+        self.sync_transfer_history(cx);
 
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = events_rx.recv().await {
                 let snap = handle_for_loop.snapshot();
                 let ok = this.update(cx, |s, cx| {
                     s.transfer_ui.snapshot = snap;
-                    if let TransferEvent::TaskFinished { message, .. } = &ev {
-                        s.transfer_ui.flyout_notice = Some((message.clone(), Instant::now()));
-                    } else if let TransferEvent::Notice(msg) = &ev {
-                        s.transfer_ui.flyout_notice = Some((msg.clone(), Instant::now()));
+                    s.sync_transfer_history(cx);
+                    if let TransferEvent::Notice(msg) = ev {
+                        s.record_transfer_notice(msg, cx);
                     }
                     cx.notify();
                 });
@@ -577,6 +572,7 @@ impl Browser {
             self.transfer_ui.service = None;
             self.transfer_ui.init_attempted = false;
             self.transfer_ui.snapshot = TransferSnapshot::default();
+            self.sync_transfer_history(cx);
             self.transfer_ui.remote_drawer.open = false;
             self.transfer_ui.remote_drawer.source = None;
             self.dismiss_transfer_popups(cx);
@@ -782,37 +778,28 @@ impl Browser {
     ) {
         self.init_transfer_runtime(cx);
         if sources.is_empty() {
-            self.set_flyout_notice("请先选择或拖入要上传的文件".into(), cx);
+            self.record_transfer_notice("请先选择或拖入要上传的文件".into(), cx);
             return;
         }
         let Some(svc) = self.transfer_ui.service.clone() else {
-            self.set_flyout_notice("跨设备传输服务尚未就绪".into(), cx);
+            self.record_transfer_notice("跨设备传输服务尚未就绪".into(), cx);
             return;
         };
-        let label = self
-            .preferences
-            .read(cx)
-            .prefs
-            .transfer
-            .webdav_servers
-            .iter()
-            .find(|s| s.id == server_id)
-            .map(|s| s.label.clone())
-            .unwrap_or_else(|| "WebDAV".to_owned());
-        let count = sources.len();
+        let source = RemoteSource::WebDav { server_id };
         let rel = dest_rel.unwrap_or_default();
-        self.set_flyout_notice(format!("已开始向 {label} (WebDAV) 上传 {count} 项"), cx);
-        let rx = svc.remote_upload_files(
-            RemoteSource::WebDav { server_id },
-            "root".into(),
-            rel,
-            sources,
-        );
+        let rx = svc.remote_upload_files(source.clone(), "root".into(), rel.clone(), sources);
         cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| match res {
-                Ok(Ok(())) => s.set_flyout_notice(format!("已上传 {count} 项到 {label}"), cx),
-                Ok(Err(e)) => s.set_flyout_notice(format!("上传到 {label} 失败：{e}"), cx),
+            let result = rx.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(())) => {
+                    let drawer = &s.transfer_ui.remote_drawer;
+                    if drawer.open && drawer.source.as_ref() == Some(&source)
+                        && drawer.current_rel_path.trim_end_matches('/') == rel.trim_end_matches('/')
+                    {
+                        s.remote_drawer_refresh(cx);
+                    }
+                }
+                Ok(Err(error)) => s.record_transfer_notice(error, cx),
                 Err(_) => {}
             });
         })
@@ -828,14 +815,14 @@ impl Browser {
     ) {
         self.init_transfer_runtime(cx);
         if sources.is_empty() {
-            self.set_flyout_notice("请先选择或拖入要上传的文件".into(), cx);
+            self.record_transfer_notice("请先选择或拖入要上传的文件".into(), cx);
             return;
         }
         let Some(svc) = self.transfer_ui.service.clone() else {
-            self.set_flyout_notice("跨设备传输服务尚未就绪".into(), cx);
+            self.record_transfer_notice("跨设备传输服务尚未就绪".into(), cx);
             return;
         };
-        let (label, default_dir) = self
+        let default_dir = self
             .preferences
             .read(cx)
             .prefs
@@ -843,22 +830,23 @@ impl Browser {
             .sftp_servers
             .iter()
             .find(|s| s.id == server_id)
-            .map(|s| (s.label.clone(), s.default_remote_dir.clone()))
-            .unwrap_or_else(|| ("SFTP".to_owned(), "/".to_owned()));
-        let count = sources.len();
+            .map(|s| s.default_remote_dir.clone())
+            .unwrap_or_else(|| "/".to_owned());
+        let source = RemoteSource::Sftp { server_id };
         let rel = dest_rel.unwrap_or(default_dir);
-        self.set_flyout_notice(format!("已开始向 {label} (SFTP) 上传 {count} 项"), cx);
-        let rx = svc.remote_upload_files(
-            RemoteSource::Sftp { server_id },
-            "root".into(),
-            rel,
-            sources,
-        );
+        let rx = svc.remote_upload_files(source.clone(), "root".into(), rel.clone(), sources);
         cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| match res {
-                Ok(Ok(())) => s.set_flyout_notice(format!("已上传 {count} 项到 {label}"), cx),
-                Ok(Err(e)) => s.set_flyout_notice(format!("上传到 {label} 失败：{e}"), cx),
+            let result = rx.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(())) => {
+                    let drawer = &s.transfer_ui.remote_drawer;
+                    if drawer.open && drawer.source.as_ref() == Some(&source)
+                        && drawer.current_rel_path.trim_end_matches('/') == rel.trim_end_matches('/')
+                    {
+                        s.remote_drawer_refresh(cx);
+                    }
+                }
+                Ok(Err(error)) => s.record_transfer_notice(error, cx),
                 Err(_) => {}
             });
         })
@@ -1180,7 +1168,6 @@ impl Browser {
             || self.transfer_ui.remote_drawer.inline_action.is_some()
             || self.transfer_ui.remote_drawer.preview.is_some();
         self.transfer_ui.quick_send_open = false;
-        self.transfer_ui.queue_open = false;
         self.transfer_ui.web_drop_modal_open = false;
         self.transfer_ui.server_modal = None;
         self.transfer_ui.remote_drawer.root_picker_open = false;
@@ -1202,7 +1189,7 @@ impl Browser {
     ) {
         self.init_transfer_runtime(cx);
         if sources.is_empty() {
-            self.set_flyout_notice(
+            self.record_transfer_notice(
                 l10n(
                     "请先选择要发送的文件或文件夹",
                     "請先選擇要傳送的檔案或資料夾",
@@ -1225,50 +1212,30 @@ impl Browser {
                 None
             }
         };
-        let count = sources.len();
-        let peer_name = self
-            .transfer_ui
-            .snapshot
-            .peers
-            .iter()
-            .find(|p| p.id == peer_id)
-            .map(|p| p.alias.clone())
-            .unwrap_or_else(|| "目标设备".into());
         match svc.send_files(peer_id, sources, target_root, pin) {
             Ok(_) => {
                 self.transfer_ui.quick_send_open = false;
                 self.transfer_ui.snapshot = svc.snapshot();
-                self.set_flyout_notice(
-                    format!("已开始向 {peer_name} 复制发送 {count} 项"),
-                    cx,
-                );
+                self.sync_transfer_history(cx);
+                cx.notify();
             }
             Err(e) => {
-                self.set_flyout_notice(format!("发送失败：{e}"), cx);
+                self.record_transfer_notice(format!("发送失败：{e}"), cx);
             }
         }
     }
 
-    pub(crate) fn set_flyout_notice(&mut self, msg: String, cx: &mut Context<Self>) {
-        let stamped = Instant::now();
-        self.transfer_ui.flyout_notice = Some((msg, stamped));
+    pub(crate) fn record_transfer_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.history_panel.update(cx, |panel, cx| panel.push_transfer_notice(message, cx));
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2800))
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                if s.transfer_ui
-                    .flyout_notice
-                    .as_ref()
-                    .is_some_and(|(_, at)| *at == stamped)
-                {
-                    s.transfer_ui.flyout_notice = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    }
+
+    pub(crate) fn sync_transfer_history(&self, cx: &mut Context<Self>) {
+        let snapshot = &self.transfer_ui.snapshot;
+        let pending = snapshot.incoming_transfers.len() + snapshot.incoming_pairings.len();
+        self.history_panel.update(cx, |panel, cx| {
+            panel.sync_transfer_tasks(&snapshot.tasks, pending, cx);
+        });
     }
 
     pub(crate) fn trigger_manual_peer_probe(&mut self, cx: &mut Context<Self>) {
@@ -1309,7 +1276,7 @@ impl Browser {
                     Ok(Ok(peer)) => {
                         s.transfer_ui.manual_error = None;
                         s.transfer_ui.snapshot = svc.snapshot();
-                        s.set_flyout_notice(format!("已发现并连接设备：{}", peer.alias), cx);
+                        s.record_transfer_notice(format!("已发现并连接设备：{}", peer.alias), cx);
                     }
                     Ok(Err(e)) => {
                         s.transfer_ui.manual_error = Some(e);
@@ -1782,7 +1749,7 @@ impl Browser {
             let _ = this.update(cx, |s, cx| {
                 match res {
                     Ok(Ok(())) => {
-                        s.set_flyout_notice("已发送删除信号（默认移入对方回收站）".into(), cx);
+                        s.record_transfer_notice("已发送删除信号（默认移入对方回收站）".into(), cx);
                         s.remote_drawer_refresh(cx);
                     }
                     Ok(Err(e)) => {
@@ -1812,8 +1779,6 @@ impl Browser {
         };
         let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
         let rel = self.transfer_ui.remote_drawer.current_rel_path.clone();
-        let count = paths.len();
-        self.set_flyout_notice(format!("正在复制上传 {count} 项到远端目录（不删除本地源文件）"), cx);
         let rx = svc.remote_upload_files(source, rid, rel, paths);
         cx.spawn(async move |this, cx| {
             let res = rx.await;
@@ -1852,7 +1817,7 @@ impl Browser {
             return;
         };
         if entry.is_dir {
-            self.set_flyout_notice("请进入文件夹后选择文件复制下载".into(), cx);
+            self.record_transfer_notice("请进入文件夹后选择文件复制下载".into(), cx);
             return;
         }
         let Some(svc) = self.transfer_ui.service.clone() else {
@@ -1866,24 +1831,12 @@ impl Browser {
             .or_else(|| self.preferences.read(cx).prefs.transfer.default_receive_dir.clone())
             .unwrap_or_else(fm_transfer::default_receive_directory);
         let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
-        self.set_flyout_notice(format!("正在复制下载 {} 到当前目录...", entry.name), cx);
         let rx = svc.remote_download_files(source, rid, vec![sel], dest);
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |s, cx| {
                 match res {
-                    Ok(Ok(saved)) => {
-                        if let Some(p) = saved.first() {
-                            s.set_flyout_notice(
-                                format!(
-                                    "已复制到本地：{}",
-                                    p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-                                ),
-                                cx,
-                            );
-                        }
-                        s.refresh_active(cx);
-                    }
+                    Ok(Ok(_)) => s.refresh_active(cx),
                     Ok(Err(e)) => {
                         s.transfer_ui.remote_drawer.error = Some(e);
                         cx.notify();
@@ -1974,7 +1927,6 @@ impl Browser {
     fn _legacy_open_add_server_modal(&mut self, kind: ServerModalKind, cx: &mut Context<Self>) {
         let theme = self.theme.clone();
         self.transfer_ui.quick_send_open = false;
-        self.transfer_ui.queue_open = false;
         self.transfer_ui.server_modal = Some(ServerModalState {
             kind,
             label: cx.new(|cx| input::Input::new("我的 NAS / 云盘", theme.clone(), cx)),
