@@ -1129,20 +1129,62 @@ mod application_scale_tests {
 /// Conservative structural-loss check. Added defaults are allowed, removed input
 /// keys are not. Even an unknown null key blocks writing rather than guessing.
 fn preserved_json_fields(original:&serde_json::Value,normalized:&serde_json::Value)->Result<(),String>{
+ preserved_json_fields_at("", original, normalized)
+}
+
+fn preserved_json_fields_at(path:&str,original:&serde_json::Value,normalized:&serde_json::Value)->Result<(),String>{
  match (original,normalized) {
   (serde_json::Value::Object(a),serde_json::Value::Object(b))=>for (key,value) in a {
    let target=b.get(key).ok_or_else(||format!("Unrecognized settings field {key}; original retained read-only"))?;
-   preserved_json_fields(value,target)?;
+   let child = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+   preserved_json_fields_at(&child,value,target)?;
   },
   (serde_json::Value::Array(a),serde_json::Value::Array(b))=>{
+   // Additive built-in sidebar group upgrades (e.g. 5 -> 6 groups adding "devices")
+   // preserve every existing group without losing user order.
+   if (path == "preferences.sidebar.order" || path == "sidebar.order")
+    && a.len() <= b.len()
+    && a.iter().all(|item| b.contains(item))
+   {
+    return Ok(());
+   }
    if a.len()!=b.len(){return Err("Settings sequence changed during migration; original retained read-only".into());}
-   for (x,y) in a.iter().zip(b){preserved_json_fields(x,y)?;}
+   for (x,y) in a.iter().zip(b){preserved_json_fields_at(path,x,y)?;}
   },
   _=>{},
  }
  Ok(())
 }
 
+#[cfg(test)]
+mod sidebar_order_migration_tests {
+    use super::*;
+    #[test]
+    fn legacy_five_group_sidebar_order_upgrades_writable_without_readonly_block() {
+        let dir = std::env::temp_dir().join(format!(
+            "fm-sidebar-upgrade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = br#"{"schema":17,"revision":5,"preferences":{"sidebar":{"order":["pins","drives","tags","cloud","tools"],"collapsed":[]}}}"#;
+        std::fs::write(dir.join("settings.json"), legacy).unwrap();
+        let (mut store, mut loaded) = Store::open(dir.clone(), None).unwrap();
+        assert!(loaded.writable, "expected writable upgrade, got notice: {}", loaded.notice);
+        assert!(loaded.notice.is_empty(), "unexpected notice: {}", loaded.notice);
+        assert!(loaded.snapshot.preferences.sidebar.order.contains(&sidebar::Group::Devices));
+        loaded.snapshot.preferences.sidebar.collapsed.insert(sidebar::Group::Drives);
+        loaded.snapshot.preferences.transfer.require_pin = true;
+        loaded.snapshot.preferences.transfer.pin = "1234".into();
+        loaded.snapshot.revision += 1;
+        store.save(&loaded.snapshot).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 #[cfg(test)]
 #[path="fresh_initialization_tests.rs"]
 mod fresh_initialization_tests;

@@ -14,8 +14,12 @@ use gpui::{prelude::*, *};
 
 impl Browser {
     /// Bottom status bar right-side Live Transfer Capsule (placed right next to 操作记录).
+    /// Completely hidden when Cross-Device Transfer is disabled.
     pub(crate) fn render_transfer_status_capsule(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.is_picker() || !self.is_primary {
+        if self.is_picker()
+            || !self.is_primary
+            || !self.preferences.read(cx).prefs.transfer.enabled
+        {
             return div().into_any_element();
         }
         let t = self.theme.read(cx).clone();
@@ -69,6 +73,10 @@ impl Browser {
             .when(highlight || self.transfer_ui.queue_open, |d| d.bg(active_bg))
             .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
             .on_click(cx.listener(|s, _, _, cx| {
+                s.open_quick_send_for_selection(cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, _, _, cx| {
                 s.init_transfer_runtime(cx);
                 s.transfer_ui.queue_open = !s.transfer_ui.queue_open;
                 s.transfer_ui.quick_send_open = false;
@@ -789,7 +797,7 @@ impl Browser {
                                             .text_color(rgb(t.accent))
                                             .on_click(cx.listener(move |s, _, _, cx| {
                                                 s.transfer_ui.queue_open = false;
-                                                s.navigate(dir.clone(), cx);
+                                                s.open_transfer_directory_tab(dir.clone(), cx);
                                                 cx.stop_propagation();
                                             }))
                                             .child(l10n("打开目录", "開啟目錄", "Open", "開く")),
@@ -856,17 +864,22 @@ impl Browser {
                         div()
                             .px(px(14.))
                             .py(px(10.))
+                            .rounded_t(px(radii.surface))
                             .border_b_1()
                             .border_color(rgb(ui_style::blend(t.border, t.panel, 0.5)))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(t.text))
@@ -874,6 +887,7 @@ impl Browser {
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(10.5))
                                             .text_color(rgb(t.muted))
                                             .child(format!(
@@ -887,6 +901,7 @@ impl Browser {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -966,6 +981,7 @@ impl Browser {
                             .flex_1()
                             .min_h(px(90.))
                             .max_h(px(280.))
+                            .rounded_b(px(radii.surface))
                             .overflow_y_scroll()
                             .p(px(10.))
                             .flex()

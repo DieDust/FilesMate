@@ -1,8 +1,11 @@
 //! Desktop integration for FilesMate Cross-Device LAN / LocalSend v2.1 / FM-Link QUIC / WebDAV / SFTP / Web Drop.
 
+mod hub_window;
 mod popovers;
 mod remote_drawer;
 mod sidebar_group;
+
+pub(crate) use hub_window::HubTab;
 
 use crate::{Browser, TabKind, input, ui_catalog::Glyph};
 use fm_contracts::ThemeSnapshot;
@@ -146,6 +149,7 @@ pub(crate) fn config_from_settings(
                 default_remote_dir: s.default_remote_dir.clone(),
             })
             .collect(),
+        saved_manual_peers: prefs.saved_manual_peers.clone(),
         active_local_dir: active_dir,
         bind_ip: None,
         enable_multicast: true,
@@ -329,6 +333,13 @@ impl State {
     }
 }
 
+pub(crate) fn shared_transfer_handle() -> Option<TransferHandle> {
+    SHARED_SERVICE
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
 pub(crate) fn shutdown_shared_service() {
     if let Some(lock) = SHARED_SERVICE.get()
         && let Ok(mut guard) = lock.lock()
@@ -345,8 +356,11 @@ impl Browser {
         {
             return;
         }
-        self.transfer_ui.init_attempted = true;
         let prefs = self.preferences.read(cx).prefs.transfer.clone();
+        if !prefs.enabled {
+            return;
+        }
+        self.transfer_ui.init_attempted = true;
         let active_dir = self.active_local_directory_path();
         let cfg = config_from_settings(&prefs, active_dir);
 
@@ -445,11 +459,126 @@ impl Browser {
     }
 
     pub(crate) fn sync_transfer_preferences(&mut self, cx: &mut Context<Self>) {
+        let prefs = self.preferences.read(cx).prefs.transfer.clone();
+        if !prefs.enabled {
+            shutdown_shared_service();
+            self.transfer_ui.service = None;
+            self.transfer_ui.init_attempted = false;
+            self.transfer_ui.snapshot = TransferSnapshot::default();
+            self.transfer_ui.remote_drawer.open = false;
+            self.transfer_ui.remote_drawer.source = None;
+            self.dismiss_transfer_popups(cx);
+            hub_window::close_hub_window(cx);
+            cx.notify();
+            return;
+        }
+        if self.transfer_ui.service.is_none() {
+            self.transfer_ui.init_attempted = false;
+            self.init_transfer_runtime(cx);
+        }
         if let Some(svc) = &self.transfer_ui.service {
-            let prefs = self.preferences.read(cx).prefs.transfer.clone();
             let active_dir = self.active_local_directory_path();
             svc.update_config(config_from_settings(&prefs, active_dir));
+            svc.trigger_scan();
+            self.transfer_ui.snapshot = svc.snapshot();
         }
+        cx.notify();
+    }
+
+    pub(crate) fn open_transfer_hub_window(
+        &mut self,
+        initial_paths: Vec<PathBuf>,
+        tab: HubTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.read(cx).prefs.transfer.enabled {
+            self.init_transfer_runtime(cx);
+        }
+        self.dismiss_transfer_popups(cx);
+        let owner = cx.weak_entity();
+        let prefs = self.preferences.clone();
+        let theme = self.theme.clone();
+        cx.defer(move |cx| {
+            hub_window::open_or_focus_hub(owner, prefs, theme, initial_paths, tab, cx);
+        });
+    }
+
+    pub(crate) fn open_transfer_directory_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let target_key = fm_contracts::path_key(&path);
+        let existing = self
+            .tabs
+            .iter()
+            .find(|tab| {
+                tab.kind == TabKind::Directory
+                    && fm_contracts::path_key(&tab.session.directory) == target_key
+            })
+            .map(|tab| tab.session.id);
+        let session = existing
+            .map(Ok)
+            .unwrap_or_else(|| self.add_tab(path, cx).map(|index| self.tabs[index].session.id));
+        match session {
+            Ok(session) => {
+                self.activate_page_host(session, cx);
+            }
+            Err(error) => self.operation_error(error, cx),
+        }
+    }
+
+    pub(crate) fn open_remote_drawer_launcher(&mut self, cx: &mut Context<Self>) {
+        self.init_transfer_runtime(cx);
+        self.dismiss_transfer_popups(cx);
+        // If a remote source is already loaded, simply toggle/open it;
+        // otherwise pick the first online FM-Link peer or saved server, or open the launcher list.
+        if self.transfer_ui.remote_drawer.source.is_some() {
+            self.transfer_ui.remote_drawer.open = true;
+            cx.notify();
+            return;
+        }
+        if let Some(peer) = self
+            .transfer_ui
+            .snapshot
+            .peers
+            .iter()
+            .find(|p| p.online && p.supports_fmlink())
+            .cloned()
+        {
+            self.open_remote_peer(peer.id, cx);
+            return;
+        }
+        let first_dav = self
+            .preferences
+            .read(cx)
+            .prefs
+            .transfer
+            .webdav_servers
+            .first()
+            .map(|s| s.id.clone());
+        if let Some(sid) = first_dav {
+            self.open_remote_webdav(sid, cx);
+            return;
+        }
+        let first_sftp = self
+            .preferences
+            .read(cx)
+            .prefs
+            .transfer
+            .sftp_servers
+            .first()
+            .map(|s| s.id.clone());
+        if let Some(sid) = first_sftp {
+            self.open_remote_sftp(sid, cx);
+            return;
+        }
+        let rd = &mut self.transfer_ui.remote_drawer;
+        rd.open = true;
+        rd.source = None;
+        rd.title = l10n("远端文件抽屉", "遠端檔案抽屜", "Remote Files", "リモートファイル").into();
+        rd.protocol_badge = l10n("双端实时浏览 · WebDAV · SFTP", "雙端即時瀏覽 · WebDAV · SFTP", "FM-Link · WebDAV · SFTP", "FM-Link · WebDAV · SFTP").into();
+        rd.needs_pairing = false;
+        rd.error = None;
+        rd.roots.clear();
+        rd.entries.clear();
+        cx.notify();
     }
 
     pub(crate) fn sync_transfer_active_dir(&self) {
@@ -492,15 +621,7 @@ impl Browser {
     }
 
     pub(crate) fn open_quick_send(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.init_transfer_runtime(cx);
-        self.transfer_ui.quick_send_sources = sources;
-        self.transfer_ui.quick_send_open = true;
-        self.transfer_ui.queue_open = false;
-        self.transfer_ui.manual_error = None;
-        if let Some(svc) = &self.transfer_ui.service {
-            svc.trigger_scan();
-        }
-        cx.notify();
+        self.open_transfer_hub_window(sources, HubTab::Send, cx);
     }
 
     pub(crate) fn dismiss_transfer_popups(&mut self, cx: &mut Context<Self>) -> bool {
@@ -647,38 +768,12 @@ impl Browser {
     }
 
     pub(crate) fn start_web_drop_for_selection(&mut self, cx: &mut Context<Self>) {
-        self.init_transfer_runtime(cx);
-        let Some(svc) = self.transfer_ui.service.clone() else {
-            return;
-        };
         let files = self
             .selected_local_paths_for_transfer()
             .into_iter()
             .filter(|p| p.is_file())
             .collect::<Vec<_>>();
-        let upload_dir = self.active_local_directory_path();
-        self.transfer_ui.quick_send_open = false;
-        self.transfer_ui.web_drop_modal_open = true;
-        self.transfer_ui.web_drop_copied = false;
-        cx.notify();
-        let rx = svc.start_web_drop(files, upload_dir);
-        cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| {
-                match res {
-                    Ok(Ok(_snap)) => {
-                        s.transfer_ui.snapshot = svc.snapshot();
-                    }
-                    Ok(Err(e)) => {
-                        s.transfer_ui.web_drop_modal_open = false;
-                        s.set_flyout_notice(format!("网页快传启动失败：{e}"), cx);
-                    }
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.open_transfer_hub_window(files, HubTab::QrDrop, cx);
     }
 
     pub(crate) fn open_remote_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
@@ -1219,7 +1314,12 @@ impl Browser {
         .detach();
     }
 
-    pub(crate) fn open_add_server_modal(&mut self, kind: ServerModalKind, cx: &mut Context<Self>) {
+    pub(crate) fn open_add_server_modal(&mut self, _kind: ServerModalKind, cx: &mut Context<Self>) {
+        self.open_transfer_hub_window(Vec::new(), HubTab::Servers, cx);
+    }
+
+    #[allow(dead_code)]
+    fn _legacy_open_add_server_modal(&mut self, kind: ServerModalKind, cx: &mut Context<Self>) {
         let theme = self.theme.clone();
         self.transfer_ui.quick_send_open = false;
         self.transfer_ui.queue_open = false;

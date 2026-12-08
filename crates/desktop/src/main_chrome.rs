@@ -575,8 +575,12 @@ impl Browser {
         let home = div().w_full().flex().items_center().gap(px(3.))
             .child(div().flex_1().min_w_0().child(home)).child(toggle).into_any_element();
         let mut groups=vec![home];
+        let transfer_enabled = self.preferences.read(cx).prefs.transfer.enabled;
         for group in self.sidebar_group_order(cx) {
             use fm_settings::sidebar::Group;
+            if group == Group::Devices && !transfer_enabled {
+                continue;
+            }
             let body=match group {
                 Group::Pins=>div().mt(px(if compact {0.}else{12.})).flex_shrink_0().child(self.render_pins(compact,frame,cx)).into_any_element(),
                 Group::Drives=>self.render_main_drives(density,frame,cx),

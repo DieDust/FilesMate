@@ -170,6 +170,8 @@ pub struct TransferConfig {
     pub trusted_peers: Vec<TrustedPeerRecord>,
     pub webdav_servers: Vec<WebDavEndpoint>,
     pub sftp_servers: Vec<SftpEndpoint>,
+    #[serde(default)]
+    pub saved_manual_peers: Vec<String>,
     /// Optional active directory reported by UI for quick-send targeting.
     #[serde(skip)]
     pub active_local_dir: Option<PathBuf>,
@@ -204,6 +206,7 @@ impl Default for TransferConfig {
             trusted_peers: Vec::new(),
             webdav_servers: Vec::new(),
             sftp_servers: Vec::new(),
+            saved_manual_peers: Vec::new(),
             active_local_dir: None,
             bind_ip: None,
             enable_multicast: true,

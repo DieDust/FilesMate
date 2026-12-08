@@ -13,7 +13,10 @@ impl Browser {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.transfer_ui.remote_drawer.open || self.is_picker() {
+        if !self.transfer_ui.remote_drawer.open
+            || self.is_picker()
+            || !self.preferences.read(cx).prefs.transfer.enabled
+        {
             return inspector;
         }
         Some(self.render_remote_drawer_panel(inspector.is_some(), cx))
@@ -223,7 +226,8 @@ impl Browser {
         });
 
         // Navigation + Action toolbar
-        let toolbar = (!needs_pairing).then(|| {
+        let has_source = self.transfer_ui.remote_drawer.source.is_some();
+        let toolbar = (has_source && !needs_pairing).then(|| {
             let has_sel = selected_rel.is_some();
             let path_display = if current_rel_path.is_empty() {
                 "/".to_owned()
@@ -485,8 +489,205 @@ impl Browser {
                 )
         });
 
-        // Main body: Pairing gate OR File list
-        let body: AnyElement = if needs_pairing {
+        // Main body: Launcher (no device selected yet) OR Pairing gate OR File list
+        let body: AnyElement = if !has_source {
+            let peers = self.transfer_ui.snapshot.peers.clone();
+            let davs = self.preferences.read(cx).prefs.transfer.webdav_servers.clone();
+            let sftps = self.preferences.read(cx).prefs.transfer.sftp_servers.clone();
+            let mut choices: Vec<AnyElement> = Vec::new();
+            for (idx, peer) in peers.iter().enumerate() {
+                if !peer.supports_fmlink() {
+                    continue;
+                }
+                let pid = peer.id.clone();
+                choices.push(
+                    div()
+                        .id(("drawer-pick-peer", idx))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                        .bg(ui_style::surface(&t, t.panel))
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(rgb(accent_bar_color)))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.open_remote_peer(pid.clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(ui_style::glyph(Glyph::DesktopPc, 14., 0x10b981))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.text))
+                                .child(peer.alias.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.muted))
+                                .child(peer.ip.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+            for (idx, srv) in davs.iter().enumerate() {
+                let sid = srv.id.clone();
+                choices.push(
+                    div()
+                        .id(("drawer-pick-dav", idx))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                        .bg(ui_style::surface(&t, t.panel))
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(rgb(accent_bar_color)))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.open_remote_webdav(sid.clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(ui_style::glyph(Glyph::Globe, 14., 0x3b82f6))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(t.text))
+                                .child(srv.label.clone()),
+                        )
+                        .child(div().text_size(px(10.5)).text_color(rgb(0x3b82f6)).child("WebDAV"))
+                        .into_any_element(),
+                );
+            }
+            for (idx, srv) in sftps.iter().enumerate() {
+                let sid = srv.id.clone();
+                choices.push(
+                    div()
+                        .id(("drawer-pick-sftp", idx))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                        .bg(ui_style::surface(&t, t.panel))
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(rgb(accent_bar_color)))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.open_remote_sftp(sid.clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(ui_style::glyph(Glyph::Globe, 14., 0x8b5cf6))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(t.text))
+                                .child(srv.label.clone()),
+                        )
+                        .child(div().text_size(px(10.5)).text_color(rgb(0x8b5cf6)).child("SFTP"))
+                        .into_any_element(),
+                );
+            }
+            div()
+                .flex_1()
+                .w_full()
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(44.))
+                        .rounded(px(12.))
+                        .bg(rgba((accent_bar_color << 8) | 0x1c))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui_style::glyph(Glyph::OpenPane, 20., accent_bar_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .child("选择要实时浏览的远端设备"),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.muted))
+                        .child("远端文件会固定在右侧抽屉内，不干扰左侧本地分屏；支持双向拖拽复制、新建、重命名与预览。"),
+                )
+                .children(choices)
+                .child(
+                    div()
+                        .pt(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("drawer-launch-hub")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(radii.control))
+                                .bg(rgb(t.accent))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.on_accent))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.open_transfer_hub_window(Vec::new(), super::HubTab::Send, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child("打开快传添加 IP"),
+                        )
+                        .child(
+                            div()
+                                .id("drawer-launch-srv")
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(radii.control))
+                                .border_1()
+                                .border_color(rgb(ui_style::blend(t.border, t.panel, 0.56)))
+                                .bg(ui_style::surface(&t, t.panel))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.text))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.open_transfer_hub_window(Vec::new(), super::HubTab::Servers, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child("连接 WebDAV / SFTP"),
+                        ),
+                )
+                .into_any_element()
+        } else if needs_pairing {
             div()
                 .flex_1()
                 .w_full()

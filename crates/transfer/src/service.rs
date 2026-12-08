@@ -289,13 +289,17 @@ impl TransferHandle {
                     };
                     let h_fm = fmlink::spawn_fmlink_server(quic_ep.clone(), fm_ctx);
 
-                    // Rolling 1-second sparkline + peer presence maintenance task
+                    // Rolling 1-second sparkline + peer presence maintenance + saved manual IP auto-scan
                     let spark_state = thread_state.clone();
                     let spark_events = thread_events.clone();
+                    let spark_config = thread_config.clone();
+                    let spark_identity = thread_identity.clone();
                     let h_tick = tokio::spawn(async move {
                         let mut interval = tokio::time::interval(Duration::from_secs(1));
+                        let mut tick_count: u64 = 0;
                         loop {
                             interval.tick().await;
+                            tick_count = tick_count.wrapping_add(1);
                             let mut changed = false;
                             let now = now_ms();
                             if let Ok(mut guard) = spark_state.write() {
@@ -339,6 +343,51 @@ impl TransferHandle {
                             }
                             if changed {
                                 let _ = spark_events.try_send(TransferEvent::SnapshotChanged);
+                            }
+                            // Auto-probe persisted manual peer IPs on startup (tick 1) and every 15s
+                            if tick_count == 1 || tick_count % 15 == 0 {
+                                let cfg_snap = spark_config.read().await.clone();
+                                if !cfg_snap.saved_manual_peers.is_empty() {
+                                    let local_dto = build_local_announcement(
+                                        &cfg_snap,
+                                        &spark_identity,
+                                        actual_ls_port,
+                                        actual_fm_port,
+                                        false,
+                                    );
+                                    for raw_addr in cfg_snap.saved_manual_peers.clone() {
+                                        let trimmed = raw_addr.trim().to_owned();
+                                        let addr_str = if trimmed.contains(':') {
+                                            trimmed
+                                        } else {
+                                            format!("{trimmed}:{LOCALSEND_DEFAULT_PORT}")
+                                        };
+                                        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                                            continue;
+                                        };
+                                        let id_clone = spark_identity.clone();
+                                        let dto_clone = local_dto.clone();
+                                        let st_clone = spark_state.clone();
+                                        let cfg_clone = cfg_snap.clone();
+                                        let ev_clone = spark_events.clone();
+                                        tokio::spawn(async move {
+                                            let probed = match probe_peer_register(addr, true, &id_clone, &dto_clone).await {
+                                                Ok((dto, tls_fp)) => Ok((dto, true, tls_fp)),
+                                                Err(_) => probe_peer_register(addr, false, &id_clone, &dto_clone)
+                                                    .await
+                                                    .map(|(dto, _)| (dto, false, None)),
+                                            };
+                                            if let Ok((mut dto, used_https, tls_fp)) = probed {
+                                                dto.port = addr.port();
+                                                dto.protocol = if used_https { "https" } else { "http" }.into();
+                                                if let Some(fp) = tls_fp && dto.fingerprint.is_empty() {
+                                                    dto.fingerprint = fp;
+                                                }
+                                                let _ = register_discovered_peer(&st_clone, &cfg_clone, dto, addr.ip(), &ev_clone);
+                                            }
+                                        });
+                                    }
+                                }
                             }
                         }
                     });
@@ -443,6 +492,53 @@ impl TransferHandle {
         }
         let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
         let _ = self.inner.scan_tx.try_send(());
+
+        // Also actively probe all persisted manual peer IPs on every manual refresh!
+        let inner = self.inner.clone();
+        self.inner.runtime_handle.spawn(async move {
+            let cfg = inner.config.read().await.clone();
+            if !cfg.saved_manual_peers.is_empty() {
+                let local_dto = build_local_announcement(
+                    &cfg,
+                    &inner.identity,
+                    inner.actual_localsend_port,
+                    inner.actual_fmlink_port,
+                    false,
+                );
+                for raw_addr in cfg.saved_manual_peers.clone() {
+                    let trimmed = raw_addr.trim().to_owned();
+                    let addr_str = if trimmed.contains(':') {
+                        trimmed
+                    } else {
+                        format!("{trimmed}:{LOCALSEND_DEFAULT_PORT}")
+                    };
+                    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                        continue;
+                    };
+                    let id_clone = inner.identity.clone();
+                    let dto_clone = local_dto.clone();
+                    let st_clone = inner.state.clone();
+                    let cfg_clone = cfg.clone();
+                    let ev_clone = inner.events_tx.clone();
+                    tokio::spawn(async move {
+                        let probed = match probe_peer_register(addr, true, &id_clone, &dto_clone).await {
+                            Ok((dto, tls_fp)) => Ok((dto, true, tls_fp)),
+                            Err(_) => probe_peer_register(addr, false, &id_clone, &dto_clone)
+                                .await
+                                .map(|(dto, _)| (dto, false, None)),
+                        };
+                        if let Ok((mut dto, used_https, tls_fp)) = probed {
+                            dto.port = addr.port();
+                            dto.protocol = if used_https { "https" } else { "http" }.into();
+                            if let Some(fp) = tls_fp && dto.fingerprint.is_empty() {
+                                dto.fingerprint = fp;
+                            }
+                            let _ = register_discovered_peer(&st_clone, &cfg_clone, dto, addr.ip(), &ev_clone);
+                        }
+                    });
+                }
+            }
+        });
 
         let state = self.inner.state.clone();
         let events = self.inner.events_tx.clone();

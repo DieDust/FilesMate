@@ -111,7 +111,8 @@ fn default_blacklist() -> Vec<PathBuf> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransferPreferences {
-    #[serde(default = "default_true")]
+    /// Disabled by default until the user enables Cross-Device Transfer in Settings.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_alias")]
     pub device_alias: String,
@@ -123,6 +124,16 @@ pub struct TransferPreferences {
     pub multicast_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_receive_dir: Option<PathBuf>,
+    /// When false (default), drag/drop sends straight to the peer's default receive directory.
+    /// When true, prompts/asks which target folder to send into before starting transfer.
+    #[serde(default)]
+    pub ask_target_on_send: bool,
+    /// Optional preferred default target device ID/fingerprint when none is explicitly selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target_peer_id: Option<String>,
+    /// Persisted manual peer addresses (`IP` or `IP:PORT`) automatically scanned alongside LAN multicast.
+    #[serde(default)]
+    pub saved_manual_peers: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_accept_trusted: bool,
     #[serde(default)]
@@ -152,12 +163,15 @@ pub struct TransferPreferences {
 impl Default for TransferPreferences {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             device_alias: default_alias(),
             localsend_port: DEFAULT_LOCALSEND_PORT,
             fmlink_port: DEFAULT_FMLINK_PORT,
             multicast_addr: DEFAULT_MULTICAST_ADDR.to_owned(),
             default_receive_dir: None,
+            ask_target_on_send: false,
+            default_target_peer_id: None,
+            saved_manual_peers: Vec::new(),
             auto_accept_trusted: true,
             require_pin: false,
             pin: String::new(),

@@ -361,6 +361,56 @@ impl Browser {
                 .into_any_element(),
             );
 
+            let drawer_label = l10n("远端文件抽屉", "遠端檔案抽屜", "Remote Drawer", "リモートドロワー");
+            let drawer_btn = div()
+                .id("sidebar-devices-remote-drawer")
+                .w_full()
+                .h(px(chrome::sidebar_tool_height(&t)))
+                .px(px(if compact { 4. } else { 8. }))
+                .rounded(px(ui_style::CornerRadii::new(&t).control))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .when(drawer_open, |d| d.bg(ui_style::surface(&t, t.selected)))
+                .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
+                .child(ui_style::glyph(
+                    Glyph::OpenPane,
+                    12.5,
+                    if drawer_open { t.accent } else { t.muted },
+                ))
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(t.font_size - 0.5))
+                            .text_color(rgb(t.text))
+                            .child(drawer_label),
+                    )
+                })
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.open_remote_drawer_launcher(cx);
+                    cx.stop_propagation();
+                }));
+            rows.push(
+                semantic::element(
+                    drawer_btn,
+                    62482,
+                    1,
+                    fm_platform_windows::accessibility::Role::Button,
+                    drawer_label,
+                    Some(semantic::Route::Button {
+                        key: "sidebar-remote-drawer",
+                        run: std::rc::Rc::new(|s, cx| s.open_remote_drawer_launcher(cx)),
+                    }),
+                    None,
+                    frame,
+                )
+                .into_any_element(),
+            );
+
             let qr_label = fm_settings::localization::tr("扫码网页收发");
             let qr_btn = div()
                 .id("sidebar-devices-web-drop")

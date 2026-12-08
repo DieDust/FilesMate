@@ -1564,7 +1564,11 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
-        if current.selected > 0 && self.is_primary && !self.is_picker() {
+        if current.selected > 0
+            && self.is_primary
+            && !self.is_picker()
+            && prefs.prefs.transfer.enabled
+        {
             let mut send_children = Vec::new();
             for (idx, peer) in self.transfer_ui.snapshot.peers.iter().take(SEND_PEER_MAX as usize).enumerate() {
                 if !peer.online && !peer.trusted {

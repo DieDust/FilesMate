@@ -398,7 +398,7 @@ impl Browser {
                 Category::ViewPreview => content.child(self.render_settings_view_preferences(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::SearchIndex => content.child(self.render_settings_search_page(layout.content_width, frame, window, cx)),
                 Category::Shortcuts => content.child(self.render_shortcut_settings(layout.content_width, settings_ui.clone(), window, cx)),
-                Category::Devices => content.child(self.render_settings_transfer_page(layout.content_width, cx)),
+                Category::Devices => content.child(self.render_settings_transfer_page(layout.content_width, window, cx)),
                 Category::FilterSort => content.child(self.render_settings_filter_sort_page(layout.content_width, settings_ui.clone(), window, cx)),
                 Category::Bookmarks => content.child(self.render_settings_bookmarks(layout.content_width, settings_ui.clone(), &scroll, frame, window, cx)),
                 Category::Tags => content.child(self.render_tag_settings(layout.content_width, frame, window, cx)),
