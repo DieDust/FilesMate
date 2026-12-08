@@ -1366,7 +1366,7 @@ pub(crate) fn page_shell(
 ) -> AnyElement {
     if !panel_mode(s) {
         slots.content = measured_single_content(s, slots.content, w, cx);
-        return chrome_ui::shell(slots, theme).into_any_element();
+        return chrome_ui::shell_contents(slots, theme).into_any_element();
     }
     let width = s.tabs[s.active].panes.shell_width.get();
     let sidebar_width = s.main_sidebar_width(width, chrome_ui::Density::for_width(width), cx);
@@ -1404,10 +1404,7 @@ pub(crate) fn mount(
     cx: &mut Context<Browser>,
 ) -> AnyElement {
     if !panel_mode(s) {
-        // Tool pages mount the tab strip outside their own canvas; unlike the
-        // directory shell, this wrapper has no painted parent. Back only its
-        // caption slot with the same theme canvas (including user opacity).
-        // Do not layer a second canvas behind the entire tool page.
+        // The caption and tool page share the frame over the material backdrop.
         let theme = s.theme.read(cx).clone();
         let (window_material, window_opacity) = {
             let prefs = &s.preferences.read(cx).prefs;
@@ -1421,21 +1418,22 @@ pub(crate) fn mount(
         } else {
             None
         };
-        let mut canvas = ui_style::layered_canvas(&theme, theme.canvas, wallpaper_active);
-        if !wallpaper_active {
-            canvas.a = canvas.a + (1. - canvas.a) * canvas.a;
-        }
-        let caption = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().bg(canvas).child(tabs);
+        let canvas = if backdrop.is_some() {
+            transparent_black()
+        } else {
+            ui_style::layered_canvas(&theme, theme.canvas, wallpaper_active)
+        };
         return div()
             .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .flex()
-            .flex_col()
+            .bg(canvas)
             .children(backdrop)
-            .child(caption)
-            .child(div().flex_1().min_h_0().min_w_0().child(primary))
+            .child(div().size_full().min_w_0().min_h_0().flex().flex_col()
+                .bg(ui_style::browser_frame(&theme))
+                .child(tabs)
+                .child(div().flex_1().min_h_0().min_w_0().child(primary)))
             .into_any_element();
     }
     let mut slots = if let Some(slots) = s.tabs[s.active].panes.page_chrome.take() {

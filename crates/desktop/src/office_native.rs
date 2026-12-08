@@ -134,11 +134,6 @@ impl NativeOffice {
 // A geometry-only GPUI overlay. The real, bounded summary remains visible until
 // the broker paints its owned child HWND; a "ready" receipt is not pixels.
 impl NativeOffice {
- pub(crate) fn standalone_anchor(view:&Entity<Self>,cx:&App)->Option<AnyElement>{
-  let v=view.read(cx);
-  if matches!(v.last,Status::Failed(_)|Status::Stopped){return None}
-  Some(viewport_anchor(v.shared.clone(),!v.suspended,None).into_any_element())
- }
  pub(crate) fn floating_anchor(view: &Entity<Self>, cx: &App) -> Option<AnyElement> {
     let view = view.read(cx);
     if matches!(view.last, Status::Failed(_) | Status::Stopped) {
@@ -148,10 +143,14 @@ impl NativeOffice {
         }
         return None;
     }
-    Some(viewport_anchor(view.shared.clone(), !view.suspended, Some(view.host.clone())).into_any_element())
+    Some(viewport_anchor(view.shared.clone(), !view.suspended, view.host.clone()).into_any_element())
  }
 }
-fn viewport_anchor(shared:Arc<Shared>,show:bool,host:Option<Rc<RefCell<Option<viewport::Host>>>>)->impl IntoElement {
+fn viewport_anchor(
+    shared: Arc<Shared>,
+    show: bool,
+    host: Rc<RefCell<Option<viewport::Host>>>,
+) -> impl IntoElement {
  canvas(|bounds,_,_|bounds,move|_,bounds,w,_|{
     use raw_window_handle::{HasWindowHandle,RawWindowHandle};
     if let Ok(handle) = w.window_handle() {
@@ -168,23 +167,21 @@ fn viewport_anchor(shared:Arc<Shared>,show:bool,host:Option<Rc<RefCell<Option<vi
             let height = physical(bottom).saturating_sub(physical(top)).max(0);
             let (x, y) = (physical(left), physical(top));
             let visible = show && width > 0 && height > 0;
-            let mut rect = Viewport { parent: owner, x, y, width, height, visible, floating: false };
-            if let Some(slot) = host.as_ref() {
-                let mut slot = slot.borrow_mut();
-                if slot.is_none() && visible {
-                    *slot = viewport::Host::create(owner);
-                    if slot.is_none() {
-                        *shared.status.lock().unwrap() = Status::Failed("只读摘要".into());
-                    }
+            let mut slot = host.borrow_mut();
+            if slot.is_none() && visible {
+                *slot = viewport::Host::create(owner);
+                if slot.is_none() {
+                    *shared.status.lock().unwrap() = Status::Failed("只读摘要".into());
                 }
-                let Some(host) = slot.as_ref() else { return };
-                let bounds = windows::Win32::Foundation::RECT {
-                    left: x, top: y, right: x + width, bottom: y + height,
-                };
-                host.place(bounds, visible && shared.presented.load(Ordering::Acquire));
-                rect = Viewport { parent: host.hwnd(), x: 0, y: 0, floating: true, ..rect };
             }
-            *shared.viewport.lock().unwrap() = Some(rect);
+            let Some(host) = slot.as_ref() else { return };
+            let bounds = windows::Win32::Foundation::RECT {
+                left: x, top: y, right: x + width, bottom: y + height,
+            };
+            host.place(bounds, visible && shared.presented.load(Ordering::Acquire));
+            *shared.viewport.lock().unwrap() = Some(Viewport {
+                parent: host.hwnd(), x: 0, y: 0, width, height, visible, floating: true,
+            });
         }
     }
    }).absolute().inset_0().size_full()

@@ -357,15 +357,22 @@ pub fn search_highlight(t: &ThemeSnapshot) -> HighlightStyle {
         background_color: Some(rgb(t.search_hit).into()), ..Default::default() }
 }
 
-/// The selected tab and the L-shaped browser frame are adjacent regions painted
-/// once over the same canvas. Keep the custom sidebar hue, not an opaque white fallback.
+/// Common fill behind the tabs, navigation row, and sidebar.
 pub(crate) fn browser_frame(t: &ThemeSnapshot) -> Hsla {
-    surface(t, blend(t.sidebar, t.panel, 0.35))
+    underlay_surface(t, blend(t.sidebar, t.panel, 0.35))
 }
 
 pub fn surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
     let mut color: Hsla = rgb(ink).into();
     color.a = t.background_alpha.clamp(0., 1.);
+    color
+}
+
+/// Divide the canvas opacity between overlapping background fills. Two such
+/// fills combine to the user's chosen opacity while controls keep their contrast.
+pub(crate) fn underlay_surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
+    let mut color = surface(t, ink);
+    color.a = 1. - (1. - color.a).sqrt();
     color
 }
 
@@ -377,9 +384,10 @@ pub fn card_surface(t: &ThemeSnapshot, ink: u32) -> Hsla {
 }
 
 pub fn layered_canvas(t: &ThemeSnapshot, ink: u32, wallpaper_active: bool) -> Hsla {
-    let mut color: Hsla = rgb(ink).into();
-    let a = t.background_alpha.clamp(0., 1.);
-    color.a = if wallpaper_active { (a * 0.42).clamp(0.06, 0.72) } else { a };
+    let mut color = underlay_surface(t, ink);
+    if wallpaper_active {
+        color.a = (t.background_alpha * 0.42).clamp(0.06, 0.72);
+    }
     color
 }
 

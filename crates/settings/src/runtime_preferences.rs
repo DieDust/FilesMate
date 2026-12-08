@@ -75,6 +75,11 @@ impl WindowMaterialStyle {
         Self::FrostedGlass,
         Self::Transparent,
     ];
+
+    pub fn default_opacity(self) -> u8 {
+        MATERIAL_PRESETS.iter().find(|preset| preset.style == self)
+            .map_or(MAX_BACKGROUND_OPACITY, |preset| preset.opacity)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +155,7 @@ pub const MATERIAL_PRESETS: [WindowMaterialPreset; 5] = [
     WindowMaterialPreset {
         id: "mica_soft",
         style: WindowMaterialStyle::Mica,
-        opacity: 86,
+        opacity: 76,
         image_opacity: 38,
         image_brightness: 0,
         image_blur: 16,
@@ -158,7 +163,7 @@ pub const MATERIAL_PRESETS: [WindowMaterialPreset; 5] = [
     WindowMaterialPreset {
         id: "frosted_glass",
         style: WindowMaterialStyle::FrostedGlass,
-        opacity: 72,
+        opacity: 64,
         image_opacity: 48,
         image_brightness: -6,
         image_blur: 36,
@@ -166,7 +171,7 @@ pub const MATERIAL_PRESETS: [WindowMaterialPreset; 5] = [
     WindowMaterialPreset {
         id: "deep_acrylic",
         style: WindowMaterialStyle::Acrylic,
-        opacity: 58,
+        opacity: 56,
         image_opacity: 55,
         image_brightness: -14,
         image_blur: 24,

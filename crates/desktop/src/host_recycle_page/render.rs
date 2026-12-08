@@ -410,7 +410,7 @@ impl Browser {
             content: body.into_any_element(), preview: None, status: footer.into_any_element(),
         }, &theme, w, cx);
         let root = crate::main_chrome::workspace_actions(div(), cx).size_full().min_w_0().flex().flex_col()
-            .bg(ui_style::surface(&theme, theme.canvas)).text_color(rgb(theme.text))
+            .text_color(rgb(theme.text))
             .font(ui_style::font(&theme)).text_size(px(theme.font_size)).track_focus(&self.focus).key_context("Browser")
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close_active_tab(cx)))
             .on_action(cx.listener(|s, _: &NewTab, _, cx| s.new_navigation_tab(cx)))

@@ -584,7 +584,6 @@ impl Browser {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(ui_style::surface(&theme, theme.canvas))
                 .text_color(rgb(theme.text))
                 .font(ui_style::font(&theme))
                 .text_size(px(theme.font_size))

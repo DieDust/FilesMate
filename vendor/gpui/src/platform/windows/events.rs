@@ -1145,6 +1145,29 @@ impl WindowsWindowInner {
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        if self.clip_composition_corners && !self.state.borrow().is_maximized() {
+            // The client fills the whole rounded frame, including the resize band.
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+                let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) };
+                let left = cursor_point.x < frame_x;
+                let right = cursor_point.x >= client.right - frame_x;
+                let top = cursor_point.y < frame_y;
+                let bottom = cursor_point.y >= client.bottom - frame_y;
+                let edge = match (left, right, top, bottom) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ => HTCLIENT,
+                };
+                return Some(edge as isize);
+            }
+        }
         if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
             return Some(HTTOP as _);
         }

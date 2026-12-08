@@ -22,6 +22,11 @@ pub struct ShellSlots {
 }
 
 pub fn shell(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
+    shell_contents(slots, t).bg(ui_style::browser_frame(t))
+}
+
+/// Tool pages inherit the same frame as the caption from their outer wrapper.
+pub(crate) fn shell_contents(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
     div()
         .relative()
         .size_full()
@@ -32,11 +37,8 @@ pub fn shell(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
         .font(ui_style::font(t))
         .text_size(px(t.font_size))
         .text_color(rgb(t.text))
-        .bg(ui_style::surface(t, t.canvas))
         .child(slots.tabs)
-        // One continuous paint owner for the navigation row and rail. Regions
-        // touching the active tab must not accumulate an extra layer of alpha.
-        .child(div().flex().flex_col().flex_1().min_h_0().bg(ui_style::browser_frame(t))
+        .child(div().flex().flex_col().flex_1().min_h_0()
             .child(slots.navigation)
             .child(div().flex().flex_1().min_h_0().child(slots.sidebar).child(
                 div()
@@ -48,7 +50,7 @@ pub fn shell(slots: ShellSlots, t: &ThemeSnapshot) -> Div {
                     .rounded_tl(px(super::metrics(t).card_radius))
                     .overflow_hidden()
                     .border_t_1().border_l_1().border_color(rgb(t.border))
-                    .bg(ui_style::surface(t, t.panel))
+                    .bg(ui_style::underlay_surface(t, t.panel))
                     .child(slots.bookmarks)
                     .child(slots.toolbar)
                     .children(slots.collection)

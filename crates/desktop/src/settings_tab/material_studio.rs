@@ -56,22 +56,22 @@ fn style_description(style: WindowMaterialStyle) -> &'static str {
             "くっきりした単色サーフェス。高い視認性を保ち、透明度や背景画像と併用できます。",
         ),
         WindowMaterialStyle::Mica => l10n(
-            "Windows 11 原生云母质感，柔和映射桌面色调，兼顾层次与低功耗。",
-            "Windows 11 原生雲母質感，柔和映射桌面色調，兼顧層次與低功耗。",
-            "Native Windows 11 Mica subtly reflects desktop tones with calm depth.",
-            "Windows 11 ネイティブのマイカ質感で、デスクトップの色調を穏やかに映します。",
+            "柔和的主题色和轻微透感，支持时使用 Windows 云母。",
+            "柔和的主題色和輕微透感，支援時使用 Windows 雲母。",
+            "A soft theme tint with subtle translucency. Uses Windows Mica where supported.",
+            "テーマ色を淡く重ねた、ほのかな透過。対応時は Windows のマイカを使います。",
         ),
         WindowMaterialStyle::Acrylic => l10n(
-            "实时桌面高斯模糊背景，搭配半透明层级，呈现立体通透的亚克力景深。",
-            "即時桌面高斯模糊背景，搭配半透明層級，呈現立體通透的壓克力景深。",
-            "Live translucent blur behind the window for layered Acrylic depth.",
-            "ウィンドウ背面のリアルタイムぼかしで、立体的なアクリル奥行きを表現します。",
+            "较明显的透感和主题色层次。最大化时可使用系统模糊。",
+            "較明顯的透感和主題色層次。最大化時可使用系統模糊。",
+            "Stronger translucency with a layered theme tint. Can use system blur when maximized.",
+            "テーマ色に奥行きをつけた透過。最大化すると、対応環境ではシステムのぼかしを使います。",
         ),
         WindowMaterialStyle::FrostedGlass => l10n(
-            "融合实时模糊与柔和微光漫反射，打造温润通透的磨砂玻璃质感。",
-            "融合即時模糊與柔和微光漫反射，打造溫潤通透的磨砂玻璃質感。",
-            "Soft blur blended with a luminous satin sheen for refined frosted glass.",
-            "リアルタイムぼかしと柔らかな光沢ベールで、上品なすりガラス質感を演出します。",
+            "柔和的亮面弱化窗后内容，让文字更容易读清。",
+            "柔和的亮面弱化視窗後方的內容，讓文字更容易讀清。",
+            "A soft matte sheen reduces the prominence of the background and keeps text readable.",
+            "やわらかな艶消しの質感で、背後の内容を目立たせず、文字を読みやすくします。",
         ),
         WindowMaterialStyle::Transparent => l10n(
             "无模糊纯透明窗口，可低至 15% 不透明度，悬浮菜单与卡片仍保持清晰可读。",
@@ -341,18 +341,12 @@ impl Browser {
                             pref_state.change(
                                 |p| {
                                     let mut next_mat = p.window_material();
-                                    next_mat.style = style;
-                                    p.set_window_material(next_mat);
-                                    // Give immediate visual feedback when switching from 100% Solid to a translucent material
-                                    if style != WindowMaterialStyle::Solid && p.background_opacity == 100 {
-                                        p.background_opacity = match style {
-                                            WindowMaterialStyle::Mica => 86,
-                                            WindowMaterialStyle::FrostedGlass => 74,
-                                            WindowMaterialStyle::Acrylic => 66,
-                                            WindowMaterialStyle::Transparent => 45,
-                                            WindowMaterialStyle::Solid => 100,
-                                        };
+                                    if next_mat.style == style {
+                                        return;
                                     }
+                                    next_mat.style = style;
+                                    p.background_opacity = style.default_opacity();
+                                    p.set_window_material(next_mat);
                                 },
                                 cx,
                             );

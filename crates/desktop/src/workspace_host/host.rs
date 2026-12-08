@@ -84,7 +84,7 @@ fn open_inner(
         .open_window(
             WindowOptions {
                 #[cfg(windows)]
-                host_native_children: true,
+                clip_composition_corners: true,
                 display_id: display,
                 kind: WindowKind::Normal,
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -579,13 +579,12 @@ impl Render for Host {
                 (p.window_material(), p.background_opacity, p.runtime.hardware_rendering)
             })
             .unwrap_or_else(|| (Default::default(), 100, true));
-        let dark_surface = !ui_style::color_math::light_surface(theme.panel);
         crate::window_material::sync_window_backdrop(
             w,
             cx,
             &material,
             window_opacity,
-            dark_surface,
+            &theme,
             hardware_rendering,
             true,
         );

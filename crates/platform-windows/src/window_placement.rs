@@ -8,8 +8,8 @@ use windows::{
             MONITORINFOEXW, MonitorFromWindow,
         },
         UI::WindowsAndMessaging::{
-            GetWindowPlacement, GetWindowThreadProcessId, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-            SetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+            GetWindowPlacement, GetWindowThreadProcessId, IsZoomed, SW_HIDE, SW_SHOWMAXIMIZED,
+            SetWindowPlacement, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
         },
     },
     core::BOOL,
@@ -129,10 +129,10 @@ fn fitting(saved: &Saved, monitors: &[Monitor]) -> Option<[i32; 4]> {
     Some([x as i32, y as i32, (x + width) as i32, (y + height) as i32])
 }
 
-pub fn show(window: isize, saved: &Saved) -> bool {
-    let Some(hwnd) = owned(window) else {
-        return false;
-    };
+/// Apply the remembered normal bounds while the new window is still hidden.
+/// The returned flag tells the caller to show it maximized after initialization.
+pub fn restore_hidden(window: isize, saved: &Saved) -> Option<bool> {
+    let hwnd = owned(window)?;
     let mut monitors: Vec<Monitor> = Vec::new();
     unsafe extern "system" fn add(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         let monitors = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
@@ -149,15 +149,9 @@ pub fn show(window: isize, saved: &Saved) -> bool {
             LPARAM((&mut monitors as *mut Vec<Monitor>) as isize),
         )
     };
-    let Some([left, top, right, bottom]) = fitting(saved, &monitors) else {
-        return false;
-    };
+    let [left, top, right, bottom] = fitting(saved, &monitors)?;
     let placement = WINDOWPLACEMENT {
-        showCmd: if saved.maximized {
-            SW_SHOWMAXIMIZED.0 as u32
-        } else {
-            SW_SHOWNOACTIVATE.0 as u32
-        },
+        showCmd: SW_HIDE.0 as u32,
         rcNormalPosition: RECT {
             left,
             top,
@@ -166,7 +160,18 @@ pub fn show(window: isize, saved: &Saved) -> bool {
         },
         ..native()
     };
-    unsafe { SetWindowPlacement(hwnd, &placement) }.is_ok()
+    unsafe { SetWindowPlacement(hwnd, &placement) }.ok()?;
+    Some(saved.maximized)
+}
+
+pub fn show_maximized(window: isize) -> bool {
+    let Some(hwnd) = owned(window) else {
+        return false;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        IsZoomed(hwnd).as_bool()
+    }
 }
 
 #[cfg(test)]

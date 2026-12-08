@@ -149,10 +149,30 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
             return require_stopped(&paths);
         }
         for (entry, expected) in &known {
-            if requested.contains(&(entry.pid, entry.started))
-                || !is_main(&entry.path)
-                || !entry.same_user()?
-            {
+            if !is_main(&entry.path) {
+                continue;
+            }
+            // A verified build can expose the tray exit command even when its
+            // version and file table are newer than the installer's known list.
+            let (window, message, command) = if let Some(window) = tray_window(entry.pid) {
+                (window, WM_COMMAND, 2)
+            } else {
+                let expects_tray = previous.tray_exit
+                    || include_str!("known-tray-executables.txt")
+                        .lines()
+                        .any(|sha| sha.eq_ignore_ascii_case(expected));
+                if expects_tray {
+                    continue;
+                }
+                let Some(window) = main_window(entry.pid) else {
+                    continue;
+                };
+                (window, WM_CLOSE, 0)
+            };
+            // A legacy window close can hide the UI while the tray starts.
+            // Still send the tray exit request if that endpoint appears later.
+            let request = (entry.pid, entry.started, message);
+            if requested.contains(&request) || !entry.same_user()? {
                 continue;
             }
             verify_file(&entry.path, expected)?;
@@ -165,38 +185,27 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
                     && current.same_user()?,
                 "The FilesMate process changed before setup could close it"
             );
-            let tray = previous.tray_exit
-                || include_str!("known-tray-executables.txt")
-                    .lines()
-                    .any(|sha| sha.eq_ignore_ascii_case(expected));
-            let endpoint = if tray {
-                tray_window(entry.pid)
-            } else {
-                main_window(entry.pid)
+            ensure!(
+                window_owner(window) == entry.pid,
+                "The FilesMate window owner changed"
+            );
+            let result = unsafe {
+                SendMessageTimeoutW(
+                    window,
+                    message,
+                    WPARAM(command),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                    2000,
+                    None,
+                )
             };
-            if let Some(window) = endpoint {
-                ensure!(
-                    window_owner(window) == entry.pid,
-                    "The FilesMate window owner changed"
+            if result.0 == 0 && window_owner(window) == entry.pid {
+                anyhow::bail!(
+                    "FilesMate did not respond to the normal close request. Exit it and retry setup"
                 );
-                let result = unsafe {
-                    SendMessageTimeoutW(
-                        window,
-                        if tray { WM_COMMAND } else { WM_CLOSE },
-                        WPARAM(if tray { 2 } else { 0 }),
-                        LPARAM(0),
-                        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                        2000,
-                        None,
-                    )
-                };
-                if result.0 == 0 && window_owner(window) == entry.pid {
-                    anyhow::bail!(
-                        "FilesMate did not respond to the normal close request. Exit it and retry setup"
-                    );
-                }
-                requested.insert((entry.pid, entry.started));
             }
+            requested.insert(request);
         }
         thread::sleep(Duration::from_millis(100));
     }

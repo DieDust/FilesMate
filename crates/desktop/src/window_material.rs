@@ -38,11 +38,12 @@ static WALLPAPER_STORE: Mutex<WallpaperStore> = Mutex::new(WallpaperStore {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AppliedBackdrop {
     style: WindowMaterialStyle,
-    opacity: u8,
-    has_wallpaper: bool,
+    translucent: bool,
     dark: bool,
     hardware: bool,
     is_primary: bool,
+    corner_radius: u8,
+    scale: u32,
 }
 
 /// Synchronizes GPUI composition appearance and Windows 11 DWM backdrop attributes
@@ -52,17 +53,23 @@ pub(crate) fn sync_window_backdrop(
     cx: &mut App,
     material: &WindowMaterialSettings,
     opacity: u8,
-    dark: bool,
+    theme: &ThemeSnapshot,
     hardware_rendering: bool,
     is_primary: bool,
 ) {
+    let corner_radius = if is_primary && !window.is_maximized() && !window.is_fullscreen() {
+        theme.radius.round().clamp(0., 8.) as u8
+    } else {
+        0
+    };
     let key = AppliedBackdrop {
         style: material.style,
-        opacity,
-        has_wallpaper: material.has_background_image(),
-        dark,
+        translucent: opacity < 100,
+        dark: !ui_style::color_math::light_surface(theme.panel),
         hardware: hardware_rendering,
         is_primary,
+        corner_radius,
+        scale: window.scale_factor().to_bits(),
     };
     let cached = window.use_keyed_state("filesmate-window-material-backdrop", cx, |_, _| {
         std::cell::Cell::new(None::<AppliedBackdrop>)
@@ -72,107 +79,99 @@ pub(crate) fn sync_window_backdrop(
     }
     cached.read(cx).set(Some(key));
 
-    let translucent = !is_primary || opacity < 100 || material.style != WindowMaterialStyle::Solid;
-    let gpui_appearance = if !hardware_rendering {
-        if translucent {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        }
-    } else if !is_primary {
-        if opacity < 100
-            && matches!(
-                material.style,
-                WindowMaterialStyle::Acrylic | WindowMaterialStyle::FrostedGlass
-            )
-        {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Transparent
-        }
-    } else {
-        match material.style {
-            WindowMaterialStyle::Solid => {
-                if opacity < 100 {
-                    WindowBackgroundAppearance::Transparent
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                }
-            }
-            WindowMaterialStyle::Mica => {
-                // DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_MAINWINDOW renders behind DirectComposition
-                // when ACCENT_DISABLED (Opaque) is set and DWM frame extends into client area.
-                WindowBackgroundAppearance::Opaque
-            }
-            WindowMaterialStyle::Acrylic | WindowMaterialStyle::FrostedGlass => {
-                WindowBackgroundAppearance::Blurred
-            }
-            WindowMaterialStyle::Transparent => WindowBackgroundAppearance::Transparent,
-        }
+    let blurred = matches!(
+        material.style,
+        WindowMaterialStyle::Acrylic | WindowMaterialStyle::FrostedGlass
+    );
+    let composited = is_primary && window.set_composition_corner_radius(px(f32::from(corner_radius)));
+    let rounded = composited && corner_radius > 0;
+    // Whole-window DWM backdrops also fill the pixels outside the compositor's corner mask.
+    let use_native_material = is_primary && hardware_rendering && key.translucent && !rounded
+        && (blurred || material.style == WindowMaterialStyle::Mica);
+    let gpui_appearance = match (is_primary, key.translucent, hardware_rendering, blurred) {
+        (false, true, true, true) => WindowBackgroundAppearance::Blurred,
+        (false, _, _, _) => WindowBackgroundAppearance::Transparent,
+        _ => WindowBackgroundAppearance::Opaque,
     };
-
     ui_style::sync_window_material(window, cx, gpui_appearance);
 
     #[cfg(windows)]
-    apply_win32_backdrop(window, material.style, dark, hardware_rendering && is_primary);
+    if !apply_win32_backdrop(window, key, use_native_material, rounded)
+        && use_native_material && blurred
+    {
+        ui_style::sync_window_material(window, cx, WindowBackgroundAppearance::Blurred);
+    }
 }
 
 #[cfg(windows)]
 fn apply_win32_backdrop(
     window: &Window,
-    style: WindowMaterialStyle,
-    dark: bool,
-    allow_dwm_backdrop: bool,
-) {
+    key: AppliedBackdrop,
+    use_native_material: bool,
+    rounded: bool,
+) -> bool {
     use std::mem::size_of_val;
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-            DWMSBT_MAINWINDOW, DWMSBT_NONE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            DWMNCRP_ENABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         },
         UI::Controls::MARGINS,
     };
     let hwnd_raw = crate::host_search::native_window_handle(window);
     if hwnd_raw == 0 {
-        return;
+        return false;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
-    let dark_val: u32 = u32::from(dark);
-    let backdrop: DWM_SYSTEMBACKDROP_TYPE = if allow_dwm_backdrop && style == WindowMaterialStyle::Mica {
-        DWMSBT_MAINWINDOW
-    } else {
-        DWMSBT_NONE
+    let dark_val: u32 = u32::from(key.dark);
+    let backdrop = match (use_native_material, key.style) {
+        (true, WindowMaterialStyle::Mica) => DWMSBT_MAINWINDOW,
+        (true, WindowMaterialStyle::Acrylic | WindowMaterialStyle::FrostedGlass) => {
+            DWMSBT_TRANSIENTWINDOW
+        }
+        _ => DWMSBT_NONE,
     };
-    let margins = if allow_dwm_backdrop && style == WindowMaterialStyle::Mica {
-        MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        }
+    // A thin, equal frame gives the system an outline to cast its shadow.
+    // Suppress the border color so the frame cannot paint a caption accent.
+    let inset = if use_native_material {
+        -1
+    } else if rounded {
+        1
     } else {
-        MARGINS {
-            cxLeftWidth: 0,
-            cxRightWidth: 0,
-            cyTopHeight: 0,
-            cyBottomHeight: 0,
-        }
+        0
+    };
+    let margins = MARGINS {
+        cxLeftWidth: inset, cxRightWidth: inset, cyTopHeight: inset, cyBottomHeight: inset,
     };
     unsafe {
+        if key.is_primary {
+            let corners = if key.corner_radius > 0 { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+            let border_none = 0xffff_fffe_u32;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY,
+                std::ptr::from_ref(&DWMNCRP_ENABLED).cast(), size_of_val(&DWMNCRP_ENABLED) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&corners).cast(), size_of_val(&corners) as u32);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&border_none).cast(), size_of_val(&border_none) as u32);
+        }
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             std::ptr::from_ref(&dark_val).cast(),
             size_of_val(&dark_val) as u32,
         );
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let _ = DwmSetWindowAttribute(
+        let frame = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let backdrop = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             std::ptr::from_ref(&backdrop).cast(),
             size_of_val(&backdrop) as u32,
         );
+        frame.is_ok() && backdrop.is_ok()
     }
 }
 
@@ -289,8 +288,9 @@ pub(crate) fn render_backdrop_layers(
     let has_wallpaper = wallpaper.is_some() && material.image_opacity > 0;
     let is_frosted = material.style == WindowMaterialStyle::FrostedGlass;
     let is_mica = material.style == WindowMaterialStyle::Mica;
+    let is_acrylic = material.style == WindowMaterialStyle::Acrylic;
 
-    if !has_wallpaper && !is_frosted && !is_mica {
+    if !has_wallpaper && !is_frosted && !is_mica && !is_acrylic {
         return None;
     }
 
@@ -334,9 +334,9 @@ pub(crate) fn render_backdrop_layers(
     if is_frosted {
         // Luminous satin sheen characteristic of frosted glass
         let (top_alpha, bottom_alpha, frost_rgb) = if dark {
-            (0.075_f32, 0.020_f32, 0xe8f1ff_u32)
+            (0.14_f32, 0.04_f32, 0xe8f1ff_u32)
         } else {
-            (0.24_f32, 0.08_f32, 0xffffff_u32)
+            (0.36_f32, 0.16_f32, 0xffffff_u32)
         };
         let mut top_c: Hsla = rgb(frost_rgb).into();
         top_c.a = top_alpha;
@@ -349,11 +349,21 @@ pub(crate) fn render_backdrop_layers(
                 linear_color_stop(bot_c, 1.),
             )),
         );
-    } else if is_mica && !has_wallpaper {
-        // Subtle directional Mica tint veil harmonizing with Win11 wallpaper backdrop
-        let mut tint: Hsla = rgb(if dark { theme.canvas } else { theme.raised }).into();
-        tint.a = (base_alpha * 0.25).clamp(0.04, 0.25);
-        layer = layer.child(div().absolute().inset_0().bg(tint));
+    } else if (is_mica || is_acrylic) && !has_wallpaper {
+        let color = if is_acrylic {
+            ui_style::blend(theme.accent, theme.canvas, if dark { 0.52 } else { 0.40 })
+        } else {
+            ui_style::blend(theme.accent, theme.canvas, 0.12)
+        };
+        let mut top: Hsla = rgb(color).into();
+        top.a = if is_acrylic { 0.36 } else { 0.17 };
+        let mut bottom: Hsla = rgb(theme.canvas).into();
+        bottom.a = if is_acrylic { 0.11 } else { 0.06 };
+        layer = layer.child(div().absolute().inset_0().bg(linear_gradient(
+            155.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 1.),
+        )));
     }
 
     Some(layer.into_any_element())

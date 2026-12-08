@@ -300,7 +300,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     if let Some(office) = office {
         crate::office_native::NativeOffice::suspend(office, overlay, cx);
     }
-    let office_anchor = office.as_ref().and_then(|view| crate::office_native::NativeOffice::standalone_anchor(view, cx));
+    let office_anchor = office.as_ref().and_then(|view| crate::office_native::NativeOffice::floating_anchor(view, cx));
     let office_notice = office.as_ref().and_then(|view| crate::office_native::NativeOffice::status_label(view, cx))
         .or_else(||office_entry.as_ref().map(|_|fm_settings::localization::tr("preview.office.read_only").into()));
     let office_showing = office.as_ref().is_some_and(|view| crate::office_native::NativeOffice::showing(view, cx));

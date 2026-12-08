@@ -1824,6 +1824,13 @@ impl Window {
             .retain(&(), |callback| callback(self, cx));
     }
 
+    /// Synchronize layout after a synchronous Windows placement change while
+    /// the app is borrowed and the native resize callback cannot re-enter it.
+    #[cfg(target_os = "windows")]
+    pub fn sync_native_geometry(&mut self, cx: &mut App) {
+        self.bounds_changed(cx);
+    }
+
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()

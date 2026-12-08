@@ -6038,13 +6038,12 @@ impl Render for Browser {
         let wallpaper_active = self.is_primary
             && window_material.has_background_image()
             && window_material.image_opacity > 0;
-        let dark_surface = !ui_style::color_math::light_surface(t.panel);
         crate::window_material::sync_window_backdrop(
             w,
             cx,
             &window_material,
             window_opacity,
-            dark_surface,
+            &t,
             hardware_rendering,
             self.is_primary,
         );
@@ -6517,7 +6516,6 @@ impl Render for Browser {
         if self.tabs[self.active].kind == TabKind::Home {
             let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
             let page=div().size_full().flex().flex_col()
-                .bg(ui_style::layered_canvas(&t, t.canvas, wallpaper_active))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .children(picker_footer)
@@ -6528,7 +6526,6 @@ impl Render for Browser {
         }
         if self.tabs[self.active].kind == TabKind::Recycle {
             let page=div().size_full().flex().flex_col()
-                .bg(ui_style::layered_canvas(&t, t.canvas, wallpaper_active))
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
@@ -6552,7 +6549,7 @@ impl Render for Browser {
             }, &t, w, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
-            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().bg(crate::ui_style::layered_canvas(&t, t.canvas, wallpaper_active)).text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
+            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
                 .on_action(cx.listener(|s,_:&NewTab,_,cx|s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s,_:&NewFileWindow,_,cx|workspace_host::open_from_browser(s,false,cx)))
                 .on_action(cx.listener(|s,_:&SplitWorkspace,_,cx|workspace_host::request_split(s,cx)))
@@ -7597,10 +7594,14 @@ fn open_browser(
     });
     #[cfg(not(feature = "internal-diagnostics"))]
     let search_popup = search;
+    #[cfg(windows)]
+    let mut restore_maximized = false;
+    #[cfg(windows)]
+    let restore_maximized_at_creation = &mut restore_maximized;
     let result = cx.open_window(
         WindowOptions {
             #[cfg(windows)]
-            host_native_children: !search,
+            clip_composition_corners: !search,
             display_id: display,
             kind: if search_popup { WindowKind::PopUp } else { WindowKind::Normal },
             is_resizable: true,
@@ -7627,6 +7628,15 @@ fn open_browser(
             ..Default::default()
         },
         move |window, cx| {
+            #[cfg(windows)]
+            if let Some(maximized) = placement.as_ref().and_then(|saved| {
+                fm_platform_windows::window_placement::restore_hidden(
+                    crate::host_search::native_window_handle(window), saved,
+                )
+            }) {
+                *restore_maximized_at_creation = maximized;
+                window.sync_native_geometry(cx);
+            }
             crate::ui_scale::observe(window, cx);
             let entity =
                 cx.new(|cx| Browser::new(path, root, target, theme, ops, display, !search, None, directories, None, cx));
@@ -7675,11 +7685,17 @@ fn open_browser(
                             // Quick stays hidden until its captured invocation has positioned it.
                             if !search {
                                 #[cfg(windows)]
-                                let restored=placement.as_ref().is_some_and(|saved|
-                                    fm_platform_windows::window_placement::show(h.hwnd.get(),saved));
+                                let maximized = restore_maximized
+                                    && fm_platform_windows::window_placement::show_maximized(h.hwnd.get());
+                                #[cfg(windows)]
+                                if maximized {
+                                    w.sync_native_geometry(cx);
+                                }
                                 #[cfg(not(windows))]
-                                let restored=false;
-                                if !restored {fm_platform_windows::show_without_activation(h.hwnd.get());}
+                                let maximized = false;
+                                if !maximized {
+                                    fm_platform_windows::show_without_activation(h.hwnd.get());
+                                }
                             }
                         }
                     }
