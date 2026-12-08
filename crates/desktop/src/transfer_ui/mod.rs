@@ -215,6 +215,8 @@ pub(crate) struct ServerModalState {
 
 pub(crate) struct RemoteDrawerState {
     pub open: bool,
+    pub active: bool,
+    pub root_picker_open: bool,
     pub expanded_wide: bool,
     pub source: Option<RemoteSource>,
     pub title: String,
@@ -246,6 +248,8 @@ impl RemoteDrawerState {
     fn new(theme: &Entity<ThemeSnapshot>, cx: &mut App) -> Self {
         Self {
             open: false,
+            active: false,
+            root_picker_open: false,
             expanded_wide: false,
             source: None,
             title: String::new(),
@@ -547,6 +551,8 @@ impl Browser {
         // otherwise pick the first online FM-Link peer or saved server, or open the launcher list.
         if self.transfer_ui.remote_drawer.source.is_some() {
             self.transfer_ui.remote_drawer.open = true;
+            self.transfer_ui.remote_drawer.active = true;
+            self.transfer_ui.remote_drawer.root_picker_open = false;
             cx.notify();
             return;
         }
@@ -813,12 +819,42 @@ impl Browser {
         self.open_quick_send(sources, cx);
     }
 
+    pub(crate) fn remote_drawer_visible(&self, cx: &App) -> bool {
+        self.transfer_ui.remote_drawer.open
+            && !self.is_picker()
+            && self.preferences.read(cx).prefs.transfer.enabled
+    }
+
+    pub(crate) fn remote_drawer_is_active(&self, cx: &App) -> bool {
+        let rd = &self.transfer_ui.remote_drawer;
+        self.remote_drawer_visible(cx) && rd.active && rd.source.is_some() && !rd.needs_pairing
+    }
+
+    pub(crate) fn set_remote_drawer_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.transfer_ui.remote_drawer.active != active {
+            self.transfer_ui.remote_drawer.active = active;
+            if !active {
+                self.transfer_ui.remote_drawer.context_menu = None;
+                self.transfer_ui.remote_drawer.root_picker_open = false;
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn dismiss_transfer_popups(&mut self, cx: &mut Context<Self>) -> bool {
-        let had = self.transfer_ui.has_any_popup();
+        let had = self.transfer_ui.has_any_popup()
+            || self.transfer_ui.remote_drawer.root_picker_open
+            || self.transfer_ui.remote_drawer.inline_action.is_some()
+            || self.transfer_ui.remote_drawer.context_menu.is_some()
+            || self.transfer_ui.remote_drawer.preview.is_some();
         self.transfer_ui.quick_send_open = false;
         self.transfer_ui.queue_open = false;
         self.transfer_ui.web_drop_modal_open = false;
         self.transfer_ui.server_modal = None;
+        self.transfer_ui.remote_drawer.root_picker_open = false;
+        self.transfer_ui.remote_drawer.inline_action = None;
+        self.transfer_ui.remote_drawer.context_menu = None;
+        self.transfer_ui.remote_drawer.preview = None;
         if had {
             cx.notify();
         }
@@ -988,6 +1024,8 @@ impl Browser {
         }
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
+        rd.active = true;
+        rd.root_picker_open = false;
         rd.source = Some(RemoteSource::FmLink {
             peer_id: peer.id.clone(),
         });
@@ -1025,6 +1063,8 @@ impl Browser {
         };
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
+        rd.active = true;
+        rd.root_picker_open = false;
         rd.source = Some(RemoteSource::WebDav { server_id });
         rd.title = server.label;
         rd.protocol_badge = "WebDAV".into();
@@ -1055,6 +1095,8 @@ impl Browser {
         };
         let rd = &mut self.transfer_ui.remote_drawer;
         rd.open = true;
+        rd.active = true;
+        rd.root_picker_open = false;
         rd.source = Some(RemoteSource::Sftp { server_id });
         rd.title = server.label;
         rd.protocol_badge = format!("SFTP · {}:{}", server.host, server.port);
@@ -1186,6 +1228,7 @@ impl Browser {
         rd.selected_rel = None;
         rd.preview = None;
         rd.inline_action = None;
+        rd.root_picker_open = false;
         rd.loading = true;
         rd.error = None;
         if push_history {

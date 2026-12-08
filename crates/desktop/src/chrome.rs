@@ -46,6 +46,39 @@ impl Browser {
         if key.starts_with("index-") {
             return self.index_command_state(key, cx);
         }
+        if self.remote_drawer_is_active(cx) {
+            let rd = &self.transfer_ui.remote_drawer;
+            match key {
+                "toolbar-new-folder" => {
+                    return ui_catalog::CommandState::enabled(rd.permission.can_write());
+                }
+                "toolbar-rename" => {
+                    return ui_catalog::CommandState::enabled(
+                        rd.selected_rel.is_some() && rd.permission.can_write(),
+                    );
+                }
+                "toolbar-recycle" => {
+                    return ui_catalog::CommandState::enabled(
+                        rd.selected_rel.is_some() && rd.permission.can_recycle(),
+                    );
+                }
+                "back" => {
+                    return ui_catalog::CommandState::enabled(rd.history_pos > 0);
+                }
+                "forward" => {
+                    return ui_catalog::CommandState::enabled(rd.history_pos + 1 < rd.history.len());
+                }
+                "parent" => {
+                    return ui_catalog::CommandState::enabled(
+                        !rd.current_rel_path.trim_matches('/').is_empty(),
+                    );
+                }
+                "refresh" => {
+                    return ui_catalog::CommandState::enabled(true);
+                }
+                _ => {}
+            }
+        }
         let Some(id) = ui_catalog::from_action_key(key) else {
             return ui_catalog::CommandState::enabled(true);
         };

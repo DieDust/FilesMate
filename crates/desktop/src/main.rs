@@ -6718,7 +6718,9 @@ impl Render for Browser {
                     .overflow_hidden()
                     .bg(crate::ui_style::surface(&t, t.panel))
                     .when(self.is_primary && self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |d| {
+                        let local_dual_active = self.remote_drawer_visible(cx) && !self.transfer_ui.remote_drawer.active;
                         views::presentation::details_surface(d, &t)
+                            .when(local_dual_active, |s| s.border_color(rgba((t.accent << 8) | 0x55)))
                     })
                     .child(table)
                     .children(alphabet_lane)
@@ -7218,9 +7220,21 @@ impl Render for Browser {
             state.push_str(" · ");
             state.push_str(notice);
         }
-        let state = if let Some((_, message)) = &self.functionality.navigation_drop_notice {
+        let mut state = if let Some((_, message)) = &self.functionality.navigation_drop_notice {
             format!("{state} · {message}")
         } else { state };
+        if self.remote_drawer_visible(cx)
+            && self.transfer_ui.remote_drawer.source.is_some()
+            && !self.transfer_ui.remote_drawer.needs_pairing
+        {
+            let rd = &self.transfer_ui.remote_drawer;
+            let count = rd.entries.len();
+            if rd.selected_rel.is_some() {
+                state.push_str(&format!(" · 远端 {}：{count} 项 (已选 1)", rd.title));
+            } else {
+                state.push_str(&format!(" · 远端 {}：{count} 项", rd.title));
+            }
+        }
         let status_content = div().min_w_0().truncate().child(state.clone()).into_any_element();
         let icon_zoom = self.render_footer_zoom(viewport_width, &t, w, &frame, cx);
         let status_actions = div().flex().min_w_0().items_center().gap(px(t.gap))
@@ -7320,7 +7334,13 @@ impl Render for Browser {
                 .on_action(cx.listener(|s, _: &CopyPathSelected, _, cx| {
                     s.system_command(SystemCommand::CopyPath, CommandOrigin::Keyboard, None, cx)
                 }))
-                .on_action(cx.listener(|s, _: &Refresh, _, cx| s.refresh_active(cx)))
+                .on_action(cx.listener(|s, _: &Refresh, _, cx| {
+                    if s.remote_drawer_is_active(cx) {
+                        s.remote_drawer_refresh(cx);
+                    } else {
+                        s.refresh_active(cx);
+                    }
+                }))
                 .on_action(cx.listener(|s, _: &CancelTask, window, cx| {
                     if s.dismiss_operation_decision(cx) { cx.stop_propagation(); return; }
                     if s.show_history && s.history_panel.read(cx).focus_handle(cx).contains_focused(window, cx) {
@@ -7391,7 +7411,13 @@ impl Render for Browser {
                 .on_action(cx.listener(|s, _: &RecycleFiles, _, cx| {
                     s.selected_command(FileCommand::Recycle, CommandOrigin::Keyboard, cx)
                 }))
-                .on_action(cx.listener(|s, _: &NewFolder, _, cx| s.new_item(true, cx)))
+                .on_action(cx.listener(|s, _: &NewFolder, _, cx| {
+                    if s.remote_drawer_is_active(cx) {
+                        s.remote_drawer_begin_new_folder(cx);
+                    } else {
+                        s.new_item(true, cx);
+                    }
+                }))
                 .capture_any_mouse_down(cx.listener(|s, event: &MouseDownEvent, _, _| {
                     if let Some(paste) = &mut s.workspace_policy.pasted { paste.cancel_rename(); }
                     s.item_interaction.pointer_down();

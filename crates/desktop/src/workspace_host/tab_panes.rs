@@ -1332,10 +1332,28 @@ fn panel_content(mut slots: chrome_ui::ShellSlots) -> (chrome_ui::ShellSlots, An
     slots.content = div().into_any_element();
     (slots, content)
 }
+pub(crate) fn remote_pane_header_insets(s: &Browser, cx: &App) -> (f32, f32) {
+    let has_folder_tabs = folder_tabs::available(s, s.active, cx);
+    if panel_mode(s) {
+        if has_folder_tabs {
+            (4., 3.)
+        } else {
+            (1., 0.)
+        }
+    } else if has_folder_tabs {
+        (3., 3.)
+    } else {
+        (0., 4.)
+    }
+}
+
 fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mut Context<Browser>) -> AnyElement {
     let measured = content_bounds(s);
     let owner = cx.weak_entity();
     let content = div().relative().size_full().min_w_0().min_h_0().flex().flex_col()
+        .capture_any_mouse_down(cx.listener(|s, _, _, cx| {
+            s.set_remote_drawer_active(false, cx);
+        }))
         .child(canvas(move |bounds, _, cx| {
             if measured.replace(bounds) != bounds {
                 let owner = owner.clone();
@@ -1343,17 +1361,100 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
             }
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(content).children(drop_zone::zone(s, cx));
-    if !folder_tabs::available(s, s.active, cx) {
-        return content.into_any_element();
+    if folder_tabs::available(s, s.active, cx)
+        && let Some(strip) = folder_tabs::controls(s, &pane_caption(s), w, cx)
+    {
+        let theme = s.theme.read(cx);
+        return div().size_full().min_w_0().min_h_0().flex().flex_col()
+            .child(pane_title_bar(theme, true, true).child(strip))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+            .into_any_element();
     }
-    let Some(strip) = folder_tabs::controls(s, &pane_caption(s), w, cx) else {
-        return content.into_any_element();
-    };
-    let theme = s.theme.read(cx);
-    div().size_full().min_w_0().min_h_0().flex().flex_col()
-        .child(pane_title_bar(theme, true, true).child(strip))
-        .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
-        .into_any_element()
+    if s.remote_drawer_visible(cx) {
+        let t = s.theme.read(cx).clone();
+        let m = chrome_ui::metrics(&t);
+        let local_active = !s.transfer_ui.remote_drawer.active;
+        let label = pane_caption(s);
+        let tab = &s.tabs[s.active];
+        let hint = tab.session.directory.to_string_lossy().into_owned();
+        let icon = match tab.kind {
+            TabKind::Recycle => chrome_ui::Icon::RecycleBin,
+            TabKind::Search => ui_catalog::Glyph::Search.into(),
+            _ => chrome_ui::Icon::File { name: "", directory: true },
+        };
+        let surface = if local_active {
+            ui_style::blend(t.selected, t.panel, 0.64)
+        } else {
+            t.panel
+        };
+        let border_col = if local_active {
+            rgba((t.accent << 8) | 0x45)
+        } else {
+            rgba((t.border << 8) | 0x40)
+        };
+        let hint_theme = t.clone();
+        let header = div()
+            .id("local-dual-pane-header")
+            .h(px(m.control_height))
+            .flex_shrink_0()
+            .mx(px(t.gap))
+            .mb(px(4.))
+            .px(px(t.gap))
+            .rounded(px(m.control_radius))
+            .border_1()
+            .border_color(border_col)
+            .bg(ui_style::surface(&t, surface))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(t.gap * 0.75))
+            .text_size(px(t.font_size))
+            .font_weight(if local_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+            .text_color(rgb(if local_active { t.text } else { t.muted }))
+            .tooltip(move |_, cx| {
+                cx.new(|_| ui_style::Hint {
+                    text: hint.clone(),
+                    theme: hint_theme.clone(),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|s, _, w, cx| {
+                s.set_remote_drawer_active(false, cx);
+                w.focus(&s.focus);
+                cx.stop_propagation();
+            }))
+            .child(div().flex_shrink_0().opacity(if local_active { 1. } else { 0.7 }).child(
+                icon.render(&t, 14., if local_active { t.accent } else { t.muted }),
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(crate::ui_elided_label::label(
+                        label,
+                        t.font_size,
+                        crate::ui_elided_label::Elide::Middle,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(chrome_ui::ChromeRoles::LABEL))
+                    .text_color(rgb(t.muted))
+                    .child(fm_settings::localization::tr("本机")),
+            );
+        return div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+            .into_any_element();
+    }
+    content.into_any_element()
 }
 
 /// The page keeps its native keyboard/actions wrapper; only its outer chrome is lifted.
@@ -1752,6 +1853,7 @@ fn assemble(
             // remain free to take focus before this fallback in Bubble.
             .track_focus(&pane_focus)
             .capture_any_mouse_down(cx.listener(move |s, _, w, cx| {
+                s.set_remote_drawer_active(false, cx);
                 if s.tabs[s.active].session.id != session
                     || index >= s.tabs[s.active].panes.model.geometry.layout.count()
                 { return; }

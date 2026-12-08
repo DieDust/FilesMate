@@ -1,16 +1,20 @@
-//! Right Remote Device Pane — built directly with FilesMate's OWN native chrome & Details components
-//! (`chrome_ui::action`, `chrome_ui::toolbar`, `chrome_ui::status`, `ui_icons::file_icon`,
-//!  `presentation::main_details_theme`, `presentation::DetailsMetrics::main`, `presentation::header_frame`,
-//!  `presentation::details_surface`, `presentation::details_band`, `table_parts::name_content`,
-//!  `table_parts::type_cell`, `table_parts::type_badge`, `table_parts::metadata_cell`),
-//! swapping only the backing data source to FM-Link QUIC / WebDAV / SFTP.
+//! Right Remote Device Pane — true native FilesMate dual-pane peer.
+//!
+//! Shares the main window's single top toolbar and bottom status bar (zero duplicate toolbar or
+//! duplicate footer), matches the left pane's slim native pane header height (`m.control_height`),
+//! `presentation::details_surface`, `presentation::header_frame`, `views::geometry::physical_row_height`,
+//! `columns::Layout` left/right insets, and `table_parts` cells so left and right table headers and
+//! every file row align horizontally to the exact pixel.
 
 use super::{RemoteInlineAction, RemoteSortCol, l10n, permission_label};
 use crate::{
     Browser, FileDrag, chrome_ui as chrome, columns,
     ui_catalog::Glyph,
     ui_icons, ui_style,
-    views::presentation::{self, table_parts},
+    views::{
+        geometry,
+        presentation::{self, table_parts},
+    },
 };
 use fm_settings::Column;
 use fm_transfer::{RemoteEntry, RemoteRootKind, format_bytes};
@@ -32,33 +36,85 @@ fn remote_type_badge_label(entry: &RemoteEntry) -> String {
     }
 }
 
+/// Compact 22×22 icon button for the slim native pane header bar — guaranteed never to inflate
+/// the bar beyond `chrome::metrics(t).control_height`.
+fn slim_header_icon_btn(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    tip: &'static str,
+    enabled: bool,
+    active: bool,
+    t: &fm_contracts::ThemeSnapshot,
+) -> Stateful<Div> {
+    let radii = ui_style::CornerRadii::new(t);
+    let hover_bg = ui_style::role_surface(t, ui_style::SurfaceRole::ControlHover);
+    let fg = if !enabled {
+        t.muted
+    } else if active {
+        t.accent
+    } else {
+        t.text
+    };
+    let hint_theme = t.clone();
+    div()
+        .id(id)
+        .size(px(22.))
+        .flex_none()
+        .rounded(px(radii.row))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active && enabled, |d| d.bg(rgba((t.accent << 8) | 0x18)))
+        .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+        .when(!enabled, |d| d.opacity(0.38))
+        .tooltip(move |_, cx| {
+            cx.new(|_| ui_style::Hint {
+                text: tip.to_owned(),
+                theme: hint_theme.clone(),
+            })
+            .into()
+        })
+        .child(ui_style::glyph(glyph, 12.5, fg))
+}
+
 impl Browser {
     pub(crate) fn render_remote_drawer_or_inspector(
         &mut self,
         inspector: Option<AnyElement>,
-        _w: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.transfer_ui.remote_drawer.open
-            || self.is_picker()
-            || !self.preferences.read(cx).prefs.transfer.enabled
-        {
+        if !self.remote_drawer_visible(cx) {
             return inspector;
         }
-        Some(self.render_remote_drawer_panel(cx))
+        Some(self.render_remote_drawer_panel(w, cx))
     }
 
-    fn render_remote_drawer_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_remote_drawer_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme.read(cx).clone();
         let dt = presentation::main_details_theme(&t);
         let details = presentation::DetailsMetrics::main(&dt);
         let m = chrome::metrics(&t);
         let radii = ui_style::CornerRadii::new(&t);
         let alternating = self.preferences.read(cx).prefs.view.alternating_rows;
+        let scale = self.last_scale.unwrap_or(1.);
+
+        // Responsive 50/50 split width that mirrors FilesMate's native dual-pane proportion.
+        let vp_w = f32::from(w.viewport_size().width).max(960.);
+        let density = chrome::Density::for_width(vp_w);
+        let sidebar_w = self.main_sidebar_width(vp_w, density, cx);
+        let avail_w = (vp_w - sidebar_w).max(640.);
 
         let rd = &self.transfer_ui.remote_drawer;
         let expanded_wide = rd.expanded_wide;
-        let width = if expanded_wide { 620. } else { 508. };
+        let remote_active = rd.active;
+        let root_picker_open = rd.root_picker_open;
+        let width = if expanded_wide {
+            (avail_w * 0.56).clamp(440., 700.).round()
+        } else {
+            (avail_w * 0.49).clamp(380., 560.).round()
+        };
+
         let title = if rd.title.is_empty() {
             l10n("远端设备", "遠端裝置", "Remote Device", "リモートデバイス").to_owned()
         } else {
@@ -81,14 +137,9 @@ impl Browser {
         let pairing_status = rd.pairing_status.clone();
         let inline_action = rd.inline_action.clone();
         let preview = rd.preview.clone();
-        let filter_query = rd.filter_input.read(cx).buffer.text.trim().to_lowercase();
+        let inline_input = rd.inline_input.clone();
 
-        let mut entries: Vec<RemoteEntry> = rd
-            .entries
-            .iter()
-            .filter(|e| filter_query.is_empty() || e.name.to_lowercase().contains(&filter_query))
-            .cloned()
-            .collect();
+        let mut entries: Vec<RemoteEntry> = rd.entries.clone();
         entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
                 let ord = match sort_col {
@@ -109,19 +160,18 @@ impl Browser {
             .map(|e| (e.rel_path.clone(), e.is_dir))
             .collect();
         let can_back = rd.history_pos > 0;
-        let can_fwd = rd.history_pos + 1 < rd.history.len();
         let can_up = !current_rel_path.trim_matches('/').is_empty();
         let has_source = rd.source.is_some();
-        let has_sel = selected_rel.is_some();
-        let filter_input = rd.filter_input.clone();
-        let inline_input = rd.inline_input.clone();
         let active_root_label = roots
             .iter()
             .find(|r| r.id == current_root_id)
             .map(|r| r.label.clone())
             .unwrap_or_else(|| "/".to_owned());
 
-        // ── 1. Native Pane Navigation & Breadcrumb Address Bar (matches main address bar!) ──
+        // Exact vertical header insets matching the left pane (`workspace_host::remote_pane_header_insets`).
+        let (header_mt, header_mb) = crate::workspace_host::remote_pane_header_insets(self, cx);
+
+        // ── 1. Slim Native Pane Header Bar (IDENTICAL height & insets to Left Pane Header!) ──
         let segments: Vec<(String, String)> = {
             let mut acc = Vec::new();
             let mut running = String::new();
@@ -139,71 +189,103 @@ impl Browser {
             acc
         };
         let root_for_crumb = current_root_id.clone();
+        let has_multiple_roots = roots.len() > 1;
         let peer_tooltip = if proto.is_empty() {
             title.clone()
         } else {
             format!("{title} · {proto} · {}", permission_label(perm))
         };
         let t_peer_tip = t.clone();
+        let header_surface = if remote_active {
+            ui_style::blend(t.selected, t.panel, 0.64)
+        } else {
+            t.panel
+        };
+        let header_border = if remote_active {
+            rgba((t.accent << 8) | 0x45)
+        } else {
+            rgba((t.border << 8) | 0x40)
+        };
+        let hover_ctrl = ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover);
 
-        let nav_bar = div()
-            .w_full()
-            .h(px(chrome::navigation_height(&t).min(40.)))
-            .flex_none()
-            .px(px(m.gap))
-            .border_b_1()
-            .border_color(rgba((t.border << 8) | 0x45))
+        let pane_header = div()
+            .id("remote-dual-pane-header")
+            .h(px(m.control_height))
+            .flex_shrink_0()
+            .mt(px(header_mt))
+            .mb(px(header_mb))
+            .mr(px(t.gap))
+            .px(px((t.gap * 0.65).max(5.)))
+            .rounded(px(m.control_radius))
+            .border_1()
+            .border_color(header_border)
+            .bg(ui_style::surface(&t, header_surface))
             .flex()
             .items_center()
-            .gap(px(m.gap * 0.5))
-            // Native chrome Back / Forward / Up / Refresh buttons
+            .gap(px(4.))
+            .text_size(px(t.font_size))
+            .text_color(rgb(if remote_active { t.text } else { t.muted }))
+            // Compact Back / Up / Refresh buttons (22×22)
             .when(has_source && !needs_pairing, |row| {
                 row.child(
-                    chrome::action("remote-back", l10n("后退", "上一頁", "Back", "戻る"), Glyph::Back.into(), false, can_back, false, &t)
-                        .when(can_back, |b| {
-                            b.on_click(cx.listener(|s, _, _, cx| {
-                                s.remote_drawer_history(false, cx);
-                                cx.stop_propagation();
-                            }))
-                        }),
-                )
-                .child(
-                    chrome::action("remote-forward", l10n("前进", "下一頁", "Forward", "進む"), Glyph::Forward.into(), false, can_fwd, false, &t)
-                        .when(can_fwd, |b| {
-                            b.on_click(cx.listener(|s, _, _, cx| {
-                                s.remote_drawer_history(true, cx);
-                                cx.stop_propagation();
-                            }))
-                        }),
-                )
-                .child(
-                    chrome::action("remote-up", l10n("上一级", "上一層", "Up", "上へ"), Glyph::Up.into(), false, can_up, false, &t)
-                        .when(can_up, |b| {
-                            b.on_click(cx.listener(|s, _, _, cx| {
-                                s.remote_drawer_up(cx);
-                                cx.stop_propagation();
-                            }))
-                        }),
-                )
-                .child(
-                    chrome::action("remote-refresh", l10n("刷新", "重新整理", "Refresh", "更新"), Glyph::Refresh.into(), false, true, false, &t)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.remote_drawer_refresh(cx);
+                    slim_header_icon_btn(
+                        "remote-back",
+                        Glyph::Back,
+                        l10n("后退", "上一頁", "Back", "戻る"),
+                        can_back,
+                        false,
+                        &t,
+                    )
+                    .when(can_back, |b| {
+                        b.on_click(cx.listener(|s, _, window, cx| {
+                            s.set_remote_drawer_active(true, cx);
+                            window.focus(&s.transfer_ui.remote_drawer.focus);
+                            s.remote_drawer_history(false, cx);
                             cx.stop_propagation();
-                        })),
+                        }))
+                    }),
                 )
+                .child(
+                    slim_header_icon_btn(
+                        "remote-up",
+                        Glyph::Up,
+                        l10n("上一级 (Backspace)", "上一層 (Backspace)", "Up (Backspace)", "上へ"),
+                        can_up,
+                        false,
+                        &t,
+                    )
+                    .when(can_up, |b| {
+                        b.on_click(cx.listener(|s, _, window, cx| {
+                            s.set_remote_drawer_active(true, cx);
+                            window.focus(&s.transfer_ui.remote_drawer.focus);
+                            s.remote_drawer_up(cx);
+                            cx.stop_propagation();
+                        }))
+                    }),
+                )
+                .child(
+                    slim_header_icon_btn(
+                        "remote-refresh",
+                        Glyph::Refresh,
+                        l10n("刷新远端目录", "重新整理遠端目錄", "Refresh remote folder", "更新"),
+                        true,
+                        false,
+                        &t,
+                    )
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.set_remote_drawer_active(true, cx);
+                        window.focus(&s.transfer_ui.remote_drawer.focus);
+                        s.remote_drawer_refresh(cx);
+                        cx.stop_propagation();
+                    })),
+                )
+                .child(div().w(px(1.)).h(px(13.)).mx(px(1.)).bg(rgba((t.border << 8) | 0x55)))
             })
-            // Native rounded address bar pill containing Remote Device Badge + Clickable Breadcrumbs
+            // Device identity + clickable root/subpath breadcrumbs
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(m.input_height.min(30.)))
-                    .px(px(6.))
-                    .rounded(px(m.address_radius))
-                    .border_1()
-                    .border_color(rgb(t.border))
-                    .bg(ui_style::surface(&t, t.panel))
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -211,14 +293,13 @@ impl Browser {
                     .child(
                         div()
                             .id("remote-addr-device")
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(radii.row))
-                            .bg(rgba((t.accent << 8) | 0x16))
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .flex_none()
+                            .gap(px(5.))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .rounded(px(radii.row))
                             .tooltip(move |_, cx| {
                                 cx.new(|_| ui_style::Hint {
                                     text: peer_tooltip.clone(),
@@ -226,41 +307,85 @@ impl Browser {
                                 })
                                 .into()
                             })
-                            .child(ui_style::glyph(Glyph::DesktopPc, 11.5, t.accent))
+                            .child(ui_style::glyph(
+                                Glyph::DesktopPc,
+                                13.,
+                                if remote_active { t.accent } else { t.muted },
+                            ))
                             .child(
                                 div()
-                                    .max_w(px(108.))
+                                    .max_w(px(118.))
                                     .truncate()
-                                    .text_size(px(chrome::ChromeRoles::LABEL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t.accent))
+                                    .font_weight(if remote_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if remote_active { t.text } else { t.muted }))
                                     .child(title),
                             ),
                     )
                     .when(has_source && !needs_pairing, |bar| {
                         let rid = root_for_crumb.clone();
+                        let has_segs = !segments.is_empty();
                         bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
                             .child(
                                 div()
                                     .id("remote-crumb-root")
+                                    .flex_none()
+                                    .max_w(px(124.))
                                     .px(px(5.))
-                                    .py(px(2.))
+                                    .py(px(1.))
                                     .rounded(px(radii.row))
                                     .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(ui_style::role_surface(
-                                            &t,
-                                            ui_style::SurfaceRole::ControlHover,
-                                        ))
-                                    })
-                                    .text_size(px(chrome::ChromeRoles::NAVIGATION))
-                                    .text_color(rgb(if segments.is_empty() { t.text } else { t.muted }))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
+                                    .when(root_picker_open, |d| d.bg(hover_ctrl))
+                                    .hover(move |s| s.bg(hover_ctrl))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .text_size(px(t.font_size))
+                                    .text_color(rgb(if !has_segs && remote_active {
+                                        t.text
+                                    } else {
+                                        t.muted
+                                    }))
+                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                        s.set_remote_drawer_active(true, cx);
+                                        window.focus(&s.transfer_ui.remote_drawer.focus);
+                                        if has_multiple_roots && !has_segs {
+                                            s.transfer_ui.remote_drawer.root_picker_open =
+                                                !s.transfer_ui.remote_drawer.root_picker_open;
+                                            cx.notify();
+                                        } else if has_segs {
+                                            s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
+                                        }
                                         cx.stop_propagation();
                                     }))
-                                    .child(active_root_label),
+                                    .child(div().min_w_0().truncate().child(active_root_label))
+                                    .when(has_multiple_roots, |d| {
+                                        d.child(ui_style::glyph(Glyph::ChevronDown, 9., t.muted))
+                                    }),
                             )
+                            .when(has_multiple_roots && has_segs, |bar| {
+                                bar.child(
+                                    slim_header_icon_btn(
+                                        "remote-root-switch-trigger",
+                                        Glyph::ChevronDown,
+                                        l10n("切换远端共享根目录", "切換遠端共享根目錄", "Switch remote root", "ルート切替"),
+                                        true,
+                                        root_picker_open,
+                                        &t,
+                                    )
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        s.set_remote_drawer_active(true, cx);
+                                        window.focus(&s.transfer_ui.remote_drawer.focus);
+                                        s.transfer_ui.remote_drawer.root_picker_open =
+                                            !s.transfer_ui.remote_drawer.root_picker_open;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    })),
+                                )
+                            })
                             .children(segments.iter().enumerate().map(|(idx, (name, full_rel))| {
                                 let is_last = idx + 1 == segments.len();
                                 let rid = root_for_crumb.clone();
@@ -269,25 +394,27 @@ impl Browser {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.))
+                                    .min_w_0()
                                     .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
                                     .child(
                                         div()
                                             .id(("remote-crumb-seg", idx))
-                                            .max_w(px(104.))
-                                            .px(px(5.))
-                                            .py(px(2.))
+                                            .max_w(px(100.))
+                                            .px(px(4.))
+                                            .py(px(1.))
                                             .rounded(px(radii.row))
                                             .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(ui_style::role_surface(
-                                                    &t,
-                                                    ui_style::SurfaceRole::ControlHover,
-                                                ))
-                                            })
+                                            .hover(move |s| s.bg(hover_ctrl))
                                             .truncate()
-                                            .text_size(px(chrome::ChromeRoles::NAVIGATION))
-                                            .text_color(rgb(if is_last { t.text } else { t.muted }))
-                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                            .text_size(px(t.font_size))
+                                            .text_color(rgb(if is_last && remote_active {
+                                                t.text
+                                            } else {
+                                                t.muted
+                                            }))
+                                            .on_click(cx.listener(move |s, _, window, cx| {
+                                                s.set_remote_drawer_active(true, cx);
+                                                window.focus(&s.transfer_ui.remote_drawer.focus);
                                                 s.remote_drawer_navigate(
                                                     rid.clone(),
                                                     rel_go.clone(),
@@ -301,21 +428,20 @@ impl Browser {
                             }))
                     }),
             )
-            // Native chrome pane width toggle & close controls
+            // Compact width toggle + close button (22×22)
             .child(
-                chrome::action(
+                slim_header_icon_btn(
                     "remote-drawer-wide",
                     if expanded_wide {
-                        l10n("标准分栏宽度", "標準分欄寬度", "Standard split", "標準幅")
+                        Glyph::ClosePane
                     } else {
-                        l10n("加宽远端分栏", "加寬遠端分欄", "Wider split", "幅を広げる")
+                        Glyph::OpenPane
                     },
                     if expanded_wide {
-                        Glyph::ClosePane.into()
+                        l10n("恢复标准双栏宽度", "恢復標準雙欄寬度", "Standard split width", "標準幅に戻す")
                     } else {
-                        Glyph::OpenPane.into()
+                        l10n("加宽远端分栏", "加寬遠端分欄", "Wider remote split", "幅を広げる")
                     },
-                    false,
                     true,
                     expanded_wide,
                     &t,
@@ -328,231 +454,418 @@ impl Browser {
                 })),
             )
             .child(
-                chrome::action(
+                slim_header_icon_btn(
                     "remote-drawer-close",
+                    Glyph::Close,
                     l10n("关闭远端分栏", "關閉遠端分欄", "Close remote pane", "閉じる"),
-                    Glyph::Close.into(),
-                    false,
                     true,
                     false,
                     &t,
                 )
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.transfer_ui.remote_drawer.open = false;
+                    s.transfer_ui.remote_drawer.active = false;
                     s.transfer_ui.remote_drawer.context_menu = None;
+                    s.transfer_ui.remote_drawer.root_picker_open = false;
                     cx.notify();
                     cx.stop_propagation();
                 })),
             );
 
-        // ── 2. Native `chrome::toolbar` (EXACT same toolbar component & primary button as left pane!) ──
-        let native_toolbar = (has_source && !needs_pairing).then(|| {
-            let mut left_controls: Vec<AnyElement> = Vec::new();
-            // Primary green "新建" button — identical to the left pane's "新建" button!
-            left_controls.push(
-                chrome::action_with_emphasis(
-                    "remote-act-mkdir",
-                    l10n("新建", "新增", "New", "新規"),
-                    Glyph::NewFolder.into(),
-                    true,
-                    perm.can_write(),
-                    false,
-                    true,
-                    &t,
-                )
-                .when(perm.can_write(), |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        s.remote_drawer_begin_new_folder(cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
+        // ── 2. Main Content: Launcher OR Pairing OR Native FilesMate Details Table! ──
+        // ZERO toolbar above the table so `名称 ▴` and Row 1 align at 0.0px with the Left Pane!
+        let body: AnyElement = if !has_source {
+            let inner = self.render_remote_launcher(&t, radii, cx);
+            presentation::details_surface(
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(inner),
+                &t,
+            )
+            .ml(px(0.))
+            .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
+            .into_any_element()
+        } else if needs_pairing {
+            let inner = self.render_remote_pairing_gate(
+                &t,
+                radii,
+                pairing_busy,
+                pairing_status,
+                error.clone(),
+                cx,
             );
-            left_controls.push(
-                chrome::action(
-                    "remote-act-upload",
-                    l10n("上传本地选中项到此目录", "上傳本機選取項目到此目錄", "Upload local selection", "アップロード"),
-                    Glyph::Upload.into(),
-                    false,
-                    perm.can_write(),
-                    false,
-                    &t,
-                )
-                .when(perm.can_write(), |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        let paths = s.selected_local_paths_for_transfer();
-                        s.remote_drawer_upload_local_paths(paths, cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
-            );
-            left_controls.push(
-                chrome::action(
-                    "remote-act-download",
-                    l10n("复制到当前本地目录", "複製到目前本機目錄", "Copy to local folder", "ローカルへコピー"),
-                    Glyph::Download.into(),
-                    false,
-                    has_sel,
-                    false,
-                    &t,
-                )
-                .when(has_sel, |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        s.remote_drawer_download_selected(cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
-            );
-            left_controls.push(
-                chrome::action(
-                    "remote-act-rename",
-                    l10n("重命名 (F2)", "重新命名 (F2)", "Rename (F2)", "名前変更 (F2)"),
-                    Glyph::Rename.into(),
-                    false,
-                    has_sel && perm.can_write(),
-                    false,
-                    &t,
-                )
-                .when(has_sel && perm.can_write(), |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        s.remote_drawer_begin_rename(cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
-            );
-            left_controls.push(
-                chrome::action(
-                    "remote-act-recycle",
-                    l10n("移入对方回收站 (Delete)", "移至對方回收筒 (Delete)", "Move to peer Recycle Bin", "相手のごみ箱へ"),
-                    Glyph::Recycle.into(),
-                    false,
-                    has_sel && perm.can_recycle(),
-                    false,
-                    &t,
-                )
-                .when(has_sel && perm.can_recycle(), |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        s.remote_drawer_recycle_selected(cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
-            );
-            left_controls.push(
-                chrome::action(
-                    "remote-act-preview",
-                    l10n("流式预览", "串流預覽", "Preview", "プレビュー"),
-                    Glyph::Preview.into(),
-                    false,
-                    has_sel,
-                    preview.is_some(),
-                    &t,
-                )
-                .when(has_sel, |b| {
-                    b.on_click(cx.listener(|s, _, _, cx| {
-                        s.remote_drawer_preview_selected(cx);
-                        cx.stop_propagation();
-                    }))
-                })
-                .into_any_element(),
-            );
+            presentation::details_surface(
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(inner),
+                &t,
+            )
+            .ml(px(0.))
+            .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
+            .into_any_element()
+        } else {
+            // Exact `columns::Layout` outer insets matching `columns.rs:283-284` (`gap*1.5` / `gap*2.0`)
+            let inner_w = (width - t.gap - 2.).max(320.);
+            let left_pad = dt.gap * 1.5;
+            let right_pad = dt.gap * 2.0;
+            let type_w = 78.;
+            let size_w = 68.;
+            let show_modified = inner_w >= 430.;
+            let mod_w = if show_modified {
+                if expanded_wide { 148. } else { 134. }
+            } else {
+                0.
+            };
+            let name_w = (inner_w - left_pad - right_pad - type_w - size_w - mod_w).max(140.);
+            let mut cells = vec![
+                (Column::Name, name_w),
+                (Column::Type, type_w),
+                (Column::Size, size_w),
+            ];
+            if show_modified {
+                cells.push((Column::Modified, mod_w));
+            }
+            let layout = columns::Layout {
+                cells,
+                content_width: left_pad + name_w + type_w + size_w + mod_w + right_pad,
+                gap: 0.,
+                left: left_pad,
+                right: right_pad,
+            };
+            let name_leading = presentation::name_leading_with(&layout, &dt, &details);
+            let name_inset = table_parts::name_inset(&layout, &dt, &details);
+            // EXACT same DPI-snapped row height as Left Pane (`views/mod.rs:194`)!
+            let row_h = geometry::physical_row_height(dt.row_height, scale);
+            let highlight_h = (row_h - 2.).max(1.);
+            let row_radius = presentation::file_row_radius(&dt, highlight_h);
 
-            // Right side of toolbar: shared root pills (if >1) + compact filter input
-            let mut right_controls: Vec<AnyElement> = Vec::new();
-            if roots.len() > 1 {
-                for (idx, root) in roots.iter().enumerate() {
-                    let is_active = root.id == current_root_id;
-                    let rid = root.id.clone();
-                    let icon: chrome::Icon = match root.kind {
-                        RemoteRootKind::Inbox => Glyph::Download.into(),
-                        RemoteRootKind::ActiveFolder => Glyph::Open.into(),
-                        RemoteRootKind::Drive => Glyph::DesktopPc.into(),
-                        RemoteRootKind::WebDav | RemoteRootKind::Sftp => Glyph::Files.into(),
-                        RemoteRootKind::Folder => Glyph::Folder.into(),
+            // Native `presentation::header_frame` matching Left Pane's exact typography & sort arrows
+            let col_header = presentation::header_frame(&layout, &dt)
+                .w(px(layout.content_width))
+                .min_w_full()
+                .children(layout.cells.iter().enumerate().map(|(cidx, &(col, col_w))| {
+                    let target_sort = match col {
+                        Column::Name => RemoteSortCol::Name,
+                        Column::Type => RemoteSortCol::Type,
+                        Column::Size => RemoteSortCol::Size,
+                        _ => RemoteSortCol::Modified,
                     };
-                    right_controls.push(
-                        chrome::action(
-                            ("remote-root-pill", idx),
-                            root.label.clone(),
-                            icon,
-                            true,
-                            true,
-                            is_active,
-                            &t,
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.transfer_ui.remote_drawer.context_menu = None;
-                            s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
+                    let active = sort_col == target_sort;
+                    let inset_l = if col == Column::Name {
+                        name_leading
+                    } else {
+                        details.cell_padding
+                    };
+                    let is_last = cidx + 1 == layout.cells.len();
+                    let heading = presentation::column_heading(col);
+                    div()
+                        .id(("remote-col-hdr", cidx))
+                        .relative()
+                        .w(px(col_w))
+                        .h_full()
+                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .pl(px(inset_l))
+                        .pr(px(details.cell_padding))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(dt.gap / 2.))
+                        .when(col == Column::Size, |d| d.justify_end().text_right())
+                        .when(col == Column::Type && !details.left_align_type, |d| {
+                            d.justify_center()
+                        })
+                        .text_size(px(dt.details_font_size))
+                        .text_color(rgb(dt.muted))
+                        .hover(|s| s.text_color(rgb(dt.text)))
+                        .on_click(cx.listener(move |s, _, window, cx| {
+                            s.set_remote_drawer_active(true, cx);
+                            window.focus(&s.transfer_ui.remote_drawer.focus);
+                            let rd = &mut s.transfer_ui.remote_drawer;
+                            if rd.sort_col == target_sort {
+                                rd.sort_asc = !rd.sort_asc;
+                            } else {
+                                rd.sort_col = target_sort;
+                                rd.sort_asc =
+                                    matches!(target_sort, RemoteSortCol::Name | RemoteSortCol::Type);
+                            }
+                            cx.notify();
                             cx.stop_propagation();
                         }))
-                        .into_any_element(),
-                    );
-                }
-            }
-            right_controls.push(
-                div()
-                    .w(px(if expanded_wide { 132. } else { 84. }))
-                    .h(px(m.control_height))
-                    .child(filter_input)
-                    .into_any_element(),
-            );
+                        .child(div().min_w_0().truncate().child(heading))
+                        .when(active, |d| {
+                            d.child(ui_style::glyph(
+                                if sort_asc {
+                                    Glyph::SortAscending
+                                } else {
+                                    Glyph::SortDescending
+                                },
+                                10.,
+                                dt.muted,
+                            ))
+                        })
+                        .when(!is_last, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top(px(6.))
+                                    .bottom(px(6.))
+                                    .w(px(1.))
+                                    .bg(rgba((dt.border << 8) | 0x45)),
+                            )
+                        })
+                }));
 
-            div()
+            // Native FilesMate Details Rows built with `table_parts` + `ui_icons::file_icon` + `type_badge`
+            let rows = entries.into_iter().enumerate().map(|(idx, entry)| {
+                let is_sel = selected_rel.as_deref() == Some(entry.rel_path.as_str());
+                let rel_click = entry.rel_path.clone();
+                let rel_dbl = entry.rel_path.clone();
+                let rel_ctx = entry.rel_path.clone();
+                let is_dir = entry.is_dir;
+                let rid = current_root_id.clone();
+
+                let icon = ui_icons::file_icon(&entry.name, is_dir, details.icon_size)
+                    .into_any_element();
+                let label = crate::ui_elided_label::label(
+                    entry.name.clone(),
+                    dt.font_size,
+                    crate::ui_elided_label::Elide::Tail,
+                )
+                .into_any_element();
+                let badge_label = remote_type_badge_label(&entry);
+                let size_text = if is_dir {
+                    String::new()
+                } else {
+                    columns::format_size(entry.size)
+                };
+                let mod_text = if entry.modified_ms == 0 {
+                    "—".to_owned()
+                } else {
+                    columns::format_local_timestamp(entry.modified_ms)
+                };
+
+                let hover_fill = presentation::file_row_hover(&dt, is_sel);
+                let selected_fill = ui_style::role_surface(&dt, ui_style::SurfaceRole::FileSelected);
+                let selected_border =
+                    ui_style::role_surface(&dt, ui_style::SurfaceRole::FileHoverBorder);
+
+                let base_row = div()
+                    .id(("remote-entry-row", idx))
+                    .relative()
+                    .h(px(row_h))
+                    .flex_shrink_0()
+                    .pl(px(layout.left))
+                    .pr(px(layout.right))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer();
+                let banded = if is_sel {
+                    base_row.w_full().child(
+                        div()
+                            .absolute()
+                            .left(px(layout.left))
+                            .right(px(layout.right * 0.5))
+                            .top(px(1.))
+                            .h(px(highlight_h))
+                            .rounded(px(row_radius))
+                            .border_1()
+                            .border_color(selected_border)
+                            .bg(selected_fill),
+                    )
+                } else {
+                    presentation::details_band(base_row, idx, alternating, &dt)
+                };
+
+                banded
+                    .hover(move |d| d.bg(hover_fill))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            s.set_remote_drawer_active(true, cx);
+                            window.focus(&s.transfer_ui.remote_drawer.focus);
+                            s.transfer_ui.remote_drawer.root_picker_open = false;
+                            s.transfer_ui.remote_drawer.selected_rel = Some(rel_ctx.clone());
+                            s.transfer_ui.remote_drawer.context_menu =
+                                Some((e.position, Some(rel_ctx.clone())));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                        s.set_remote_drawer_active(true, cx);
+                        window.focus(&s.transfer_ui.remote_drawer.focus);
+                        s.transfer_ui.remote_drawer.context_menu = None;
+                        s.transfer_ui.remote_drawer.root_picker_open = false;
+                        s.transfer_ui.remote_drawer.selected_rel = Some(rel_click.clone());
+                        if e.click_count() >= 2 {
+                            if is_dir {
+                                s.remote_drawer_navigate(rid.clone(), rel_dbl.clone(), true, cx);
+                            } else {
+                                s.remote_drawer_preview_selected(cx);
+                            }
+                        } else {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    // Column 1: Name
+                    .child(
+                        table_parts::cell(Column::Name, name_w, &dt)
+                            .child(table_parts::name_content(name_w, name_inset, icon, label, &details)),
+                    )
+                    // Column 2: Type
+                    .child(
+                        table_parts::type_cell(table_parts::cell(Column::Type, type_w, &dt), type_w, &details)
+                            .child(table_parts::type_badge(
+                                badge_label,
+                                &entry.name,
+                                is_dir,
+                                is_sel,
+                                1.0,
+                                &dt,
+                                &details,
+                            )),
+                    )
+                    // Column 3: Size
+                    .child(table_parts::metadata_cell(
+                        table_parts::cell(Column::Size, size_w, &dt),
+                        Column::Size,
+                        size_text,
+                        &dt,
+                        &details,
+                    ))
+                    // Column 4: Modified (responsive)
+                    .when(show_modified, |row| {
+                        row.child(table_parts::metadata_cell(
+                            table_parts::cell(Column::Modified, mod_w, &dt),
+                            Column::Modified,
+                            mod_text,
+                            &dt,
+                            &details,
+                        ))
+                    })
+            });
+
+            let table_inner = div()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .h(px(m.toolbar_height))
-                .flex_shrink_0()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(m.gap))
-                .px(px(m.gap))
+                .flex_col()
+                .child(col_header)
                 .child(
                     div()
-                        .id("remote-toolbar-left")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(chrome::ChromeRoles::TOOL_GAP))
-                        .children(left_controls),
-                )
-                .child(
-                    div()
-                        .id("remote-toolbar-right")
+                        .id("remote-drawer-list")
                         .flex_1()
-                        .min_w_0()
-                        .overflow_x_scroll()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
                         .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(chrome::ChromeRoles::TOOL_GAP))
-                        .children(right_controls),
-                )
-        });
+                        .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, window, cx| {
+                                s.set_remote_drawer_active(true, cx);
+                                window.focus(&s.transfer_ui.remote_drawer.focus);
+                                if s.transfer_ui.remote_drawer.context_menu.is_some()
+                                    || s.transfer_ui.remote_drawer.root_picker_open
+                                {
+                                    s.transfer_ui.remote_drawer.context_menu = None;
+                                    s.transfer_ui.remote_drawer.root_picker_open = false;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                                s.set_remote_drawer_active(true, cx);
+                                window.focus(&s.transfer_ui.remote_drawer.focus);
+                                s.transfer_ui.remote_drawer.root_picker_open = false;
+                                s.transfer_ui.remote_drawer.context_menu = Some((e.position, None));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .when_some(error, |d, err| {
+                            d.child(
+                                div()
+                                    .m(px(8.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(radii.control))
+                                    .bg(rgba((0xef4444 << 8) | 0x16))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0xef4444))
+                                    .child(err),
+                            )
+                        })
+                        .when(loading, |d| {
+                            d.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(16.))
+                                    .text_center()
+                                    .text_size(px(dt.font_size))
+                                    .text_color(rgb(dt.muted))
+                                    .child(l10n("正在加载远端目录…", "正在載入遠端目錄…", "Loading…", "読み込み中…")),
+                            )
+                        })
+                        .when(!loading && total_visible == 0, |d| {
+                            d.child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(28.))
+                                    .text_center()
+                                    .text_size(px(dt.font_size))
+                                    .text_color(rgb(dt.muted))
+                                    .child(l10n(
+                                        "此远端目录为空 · 可直接从左侧拖入文件复制上传",
+                                        "此遠端目錄為空 · 可直接從左側拖入檔案複製上傳",
+                                        "Folder is empty · drag files here to copy",
+                                        "フォルダーは空です・ドロップでコピー送信",
+                                    )),
+                            )
+                        })
+                        .children(rows),
+                );
 
-        // ── 3. Inline New Folder / Rename Editor Bar ─────────────────────────────
-        let inline_bar = inline_action.map(|act| {
+            presentation::details_surface(table_inner, &t)
+                .ml(px(0.))
+                .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+        };
+
+        // ── 3. Floating Inline Editor Overlay (New Folder / Rename — 0px when closed!) ──
+        let inline_overlay = inline_action.map(|act| {
             let label = match act {
                 RemoteInlineAction::NewFolder => {
-                    l10n("新建文件夹：", "新增資料夾：", "New folder:", "新規フォルダー:")
+                    l10n("新建文件夹", "新增資料夾", "New folder", "新規フォルダー")
                 }
                 RemoteInlineAction::Rename { .. } => {
-                    l10n("重命名为：", "重新命名為：", "Rename to:", "新しい名前:")
+                    l10n("重命名", "重新命名", "Rename", "名前変更")
                 }
             };
             div()
-                .w_full()
-                .flex_none()
-                .px(px(m.gap))
-                .py(px(5.))
-                .border_b_1()
-                .border_color(rgba((t.border << 8) | 0x45))
-                .bg(rgba((t.accent << 8) | 0x10))
+                .absolute()
+                .top(px(header_mt + m.control_height + header_mb + 6.))
+                .left(px(8.))
+                .right(px(t.gap + 8.))
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(radii.surface))
+                .border_1()
+                .border_color(rgb(t.accent))
+                .bg(ui_style::floating_material(&t))
+                .shadow(ui_style::elevation::shadows(
+                    &t,
+                    ui_style::elevation::Elevation::Popover,
+                ))
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .text_size(px(chrome::ChromeRoles::LABEL))
@@ -595,329 +908,115 @@ impl Browser {
                 )
         });
 
-        // ── 4. Main Content: Launcher OR Pairing OR Native FilesMate Details Table! ──
-        let body: AnyElement = if !has_source {
-            self.render_remote_launcher(&t, radii, cx)
-        } else if needs_pairing {
-            self.render_remote_pairing_gate(&t, radii, pairing_busy, pairing_status, error.clone(), cx)
-        } else {
-            // Exact FilesMate columns::Layout matching the left pane (Name | Type | Size | Modified)
-            let inner_w = (width - dt.gap * 2. - 2.).max(320.);
-            let left_pad = dt.gap;
-            let right_pad = dt.gap;
-            let type_w = 72.;
-            let size_w = 68.;
-            let mod_w = if expanded_wide { 150. } else { 142. };
-            let name_w = (inner_w - left_pad - right_pad - type_w - size_w - mod_w).max(148.);
-            let layout = columns::Layout {
-                cells: vec![
-                    (Column::Name, name_w),
-                    (Column::Type, type_w),
-                    (Column::Size, size_w),
-                    (Column::Modified, mod_w),
-                ],
-                content_width: left_pad + name_w + type_w + size_w + mod_w + right_pad,
-                gap: 0.,
-                left: left_pad,
-                right: right_pad,
-            };
-            let name_leading = presentation::name_leading_with(&layout, &dt, &details);
-            let name_inset = table_parts::name_inset(&layout, &dt, &details);
-            let row_h = dt.row_height;
-            let row_radius = presentation::file_row_radius(&dt, row_h);
-
-            // Native `presentation::header_frame` with clickable sortable column headers + vertical hairlines
-            let col_header = presentation::header_frame(&layout, &dt)
-                .w(px(layout.content_width))
-                .min_w_full()
-                .children(layout.cells.iter().enumerate().map(|(cidx, &(col, col_w))| {
-                    let target_sort = match col {
-                        Column::Name => RemoteSortCol::Name,
-                        Column::Type => RemoteSortCol::Type,
-                        Column::Size => RemoteSortCol::Size,
-                        _ => RemoteSortCol::Modified,
-                    };
-                    let active = sort_col == target_sort;
-                    let inset_l = if col == Column::Name {
-                        name_leading
-                    } else {
-                        details.cell_padding
-                    };
-                    let is_last = cidx + 1 == layout.cells.len();
-                    div()
-                        .id(("remote-col-hdr", cidx))
-                        .relative()
-                        .w(px(col_w))
-                        .h_full()
-                        .flex_none()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .pl(px(inset_l))
-                        .pr(px(details.cell_padding))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(col == Column::Size, |d| d.justify_end().text_right())
-                        .when(col == Column::Type && !details.left_align_type, |d| {
-                            d.justify_center()
-                        })
-                        .text_color(rgb(if active { dt.text } else { dt.muted }))
-                        .hover(|s| s.text_color(rgb(dt.text)))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            let rd = &mut s.transfer_ui.remote_drawer;
-                            if rd.sort_col == target_sort {
-                                rd.sort_asc = !rd.sort_asc;
-                            } else {
-                                rd.sort_col = target_sort;
-                                rd.sort_asc = matches!(target_sort, RemoteSortCol::Name | RemoteSortCol::Type);
-                            }
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(presentation::column_heading(col)),
-                        )
-                        .when(active, |d| {
-                            d.child(ui_style::glyph(
-                                if sort_asc {
-                                    Glyph::SortAscending
-                                } else {
-                                    Glyph::SortDescending
-                                },
-                                9.,
-                                dt.muted,
-                            ))
-                        })
-                        .when(!is_last, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .right_0()
-                                    .top(px(6.))
-                                    .bottom(px(6.))
-                                    .w(px(1.))
-                                    .bg(rgba((dt.border << 8) | 0x45)),
-                            )
-                        })
-                }));
-
-            // Native FilesMate Details Rows built with `table_parts` + `ui_icons::file_icon` + `type_badge`!
-            let rows = entries.into_iter().enumerate().map(|(idx, entry)| {
-                let is_sel = selected_rel.as_deref() == Some(entry.rel_path.as_str());
-                let rel_click = entry.rel_path.clone();
-                let rel_dbl = entry.rel_path.clone();
-                let rel_ctx = entry.rel_path.clone();
-                let is_dir = entry.is_dir;
-                let rid = current_root_id.clone();
-
-                let icon = ui_icons::file_icon(&entry.name, is_dir, details.icon_size)
-                    .into_any_element();
-                let label = crate::ui_elided_label::label(
-                    entry.name.clone(),
-                    dt.font_size,
-                    crate::ui_elided_label::Elide::Tail,
-                )
-                .into_any_element();
-                let badge_label = remote_type_badge_label(&entry);
-                let size_text = if is_dir {
-                    String::new()
-                } else {
-                    columns::format_size(entry.size)
-                };
-                let mod_text = if entry.modified_ms == 0 {
-                    "—".to_owned()
-                } else {
-                    columns::format_local_timestamp(entry.modified_ms)
-                };
-
-                let hover_fill = presentation::file_row_hover(&dt, is_sel);
-                let base_row = div()
-                    .id(("remote-entry-row", idx))
-                    .h(px(row_h))
-                    .pl(px(layout.left))
-                    .pr(px(layout.right))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .when(is_sel, |d| {
-                        d.rounded(px(row_radius))
-                            .bg(ui_style::role_surface(&dt, ui_style::SurfaceRole::FileSelected))
-                    });
-                let banded = if is_sel {
-                    base_row.w_full()
-                } else {
-                    presentation::details_band(base_row, idx, alternating, &dt)
-                };
-
-                banded
-                    .hover(move |d| d.bg(hover_fill))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                            window.focus(&s.transfer_ui.remote_drawer.focus);
-                            s.transfer_ui.remote_drawer.selected_rel = Some(rel_ctx.clone());
-                            s.transfer_ui.remote_drawer.context_menu =
-                                Some((e.position, Some(rel_ctx.clone())));
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                        window.focus(&s.transfer_ui.remote_drawer.focus);
-                        s.transfer_ui.remote_drawer.context_menu = None;
-                        s.transfer_ui.remote_drawer.selected_rel = Some(rel_click.clone());
-                        if e.click_count() >= 2 {
-                            if is_dir {
-                                s.remote_drawer_navigate(rid.clone(), rel_dbl.clone(), true, cx);
-                            } else {
-                                s.remote_drawer_preview_selected(cx);
-                            }
-                        } else {
-                            cx.notify();
-                        }
+        // ── 4. Floating Root Picker Popover (0px when closed — replaces redundant root toolbar!) ──
+        let root_picker_overlay = (root_picker_open && roots.len() > 1).then(|| {
+            let cur_rid = current_root_id.clone();
+            let menu_hover = ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover);
+            div()
+                .id("remote-root-picker-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        s.transfer_ui.remote_drawer.root_picker_open = false;
+                        cx.notify();
                         cx.stop_propagation();
-                    }))
-                    // Column 1: Name (real `table_parts::name_content` + `ui_icons::file_icon`)
-                    .child(
-                        table_parts::cell(Column::Name, name_w, &dt)
-                            .child(table_parts::name_content(name_w, name_inset, icon, label, &details)),
-                    )
-                    // Column 2: Type (real `table_parts::type_cell` + `table_parts::type_badge`!)
-                    .child(
-                        table_parts::type_cell(table_parts::cell(Column::Type, type_w, &dt), type_w, &details)
-                            .child(table_parts::type_badge(
-                                badge_label,
-                                &entry.name,
-                                is_dir,
-                                is_sel,
-                                1.0,
-                                &dt,
-                                &details,
-                            )),
-                    )
-                    // Column 3: Size (real `table_parts::metadata_cell`)
-                    .child(table_parts::metadata_cell(
-                        table_parts::cell(Column::Size, size_w, &dt),
-                        Column::Size,
-                        size_text,
-                        &dt,
-                        &details,
-                    ))
-                    // Column 4: Modified (real `table_parts::metadata_cell`)
-                    .child(table_parts::metadata_cell(
-                        table_parts::cell(Column::Modified, mod_w, &dt),
-                        Column::Modified,
-                        mod_text,
-                        &dt,
-                        &details,
-                    ))
-            });
-
-            let table_inner = div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(col_header)
+                    }),
+                )
                 .child(
                     div()
-                        .id("remote-drawer-list")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_y_scroll()
+                        .absolute()
+                        .top(px(header_mt + m.control_height + 2.))
+                        .left(px(88.))
+                        .w(px(210.))
+                        .p(px(4.))
+                        .rounded(px(radii.surface))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .bg(ui_style::floating_material(&t))
+                        .shadow(ui_style::elevation::shadows(
+                            &t,
+                            ui_style::elevation::Elevation::Popover,
+                        ))
                         .flex()
                         .flex_col()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|s, _, window, cx| {
-                                window.focus(&s.transfer_ui.remote_drawer.focus);
-                                if s.transfer_ui.remote_drawer.context_menu.is_some() {
-                                    s.transfer_ui.remote_drawer.context_menu = None;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|s, e: &MouseDownEvent, window, cx| {
-                                window.focus(&s.transfer_ui.remote_drawer.focus);
-                                s.transfer_ui.remote_drawer.context_menu = Some((e.position, None));
-                                cx.notify();
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .when_some(error, |d, err| {
-                            d.child(
-                                div()
-                                    .m(px(8.))
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(px(radii.control))
-                                    .bg(rgba((0xef4444 << 8) | 0x16))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(0xef4444))
-                                    .child(err),
-                            )
-                        })
-                        .when(loading, |d| {
-                            d.child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(16.))
-                                    .text_center()
-                                    .text_size(px(dt.font_size))
-                                    .text_color(rgb(dt.muted))
-                                    .child(l10n("正在加载远端目录…", "正在載入遠端目錄…", "Loading…", "読み込み中…")),
-                            )
-                        })
-                        .when(!loading && total_visible == 0, |d| {
-                            d.child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(28.))
-                                    .text_center()
-                                    .text_size(px(dt.font_size))
-                                    .text_color(rgb(dt.muted))
-                                    .child(if filter_query.is_empty() {
-                                        l10n(
-                                            "此远端目录为空 · 可直接从左侧拖入文件复制上传",
-                                            "此遠端目錄為空 · 可直接從左側拖入檔案複製上傳",
-                                            "Folder is empty · drag files here to copy",
-                                            "フォルダーは空です・ドロップでコピー送信",
-                                        )
-                                    } else {
-                                        l10n("没有匹配筛选条件的文件", "沒有符合篩選條件的檔案", "No matching files", "一致する項目がありません")
-                                    }),
-                            )
-                        })
-                        .children(rows),
-                );
+                        .gap(px(1.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(roots.iter().enumerate().map(|(idx, root)| {
+                            let is_active = root.id == cur_rid;
+                            let rid = root.id.clone();
+                            let icon = match root.kind {
+                                RemoteRootKind::Inbox => Glyph::Download,
+                                RemoteRootKind::ActiveFolder => Glyph::Open,
+                                RemoteRootKind::Drive => Glyph::DesktopPc,
+                                RemoteRootKind::WebDav | RemoteRootKind::Sftp => Glyph::Files,
+                                RemoteRootKind::Folder => Glyph::Folder,
+                            };
+                            div()
+                                .id(("remote-root-menu-item", idx))
+                                .w_full()
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(px(radii.control - 1.5))
+                                .cursor_pointer()
+                                .when(is_active, |d| d.bg(rgba((t.accent << 8) | 0x14)))
+                                .hover(move |s| s.bg(menu_hover))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.set_remote_drawer_active(true, cx);
+                                    window.focus(&s.transfer_ui.remote_drawer.focus);
+                                    s.transfer_ui.remote_drawer.root_picker_open = false;
+                                    s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(ui_style::glyph(
+                                    icon,
+                                    12.5,
+                                    if is_active { t.accent } else { t.muted },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(if is_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(t.text))
+                                        .child(root.label.clone()),
+                                )
+                                .when(is_active, |d| d.child(ui_style::glyph(Glyph::Check, 11.5, t.accent)))
+                        })),
+                )
+        });
 
-            presentation::details_surface(table_inner, &dt)
-                .flex_1()
-                .min_h_0()
-                .into_any_element()
-        };
-
-        // ── 5. Optional Streaming Quick Preview Card ─────────────────────────────
+        // ── 5. Optional Streaming Quick Preview Card (overlay inside bottom of right pane) ──
         let preview_card = preview.map(|pv| {
             div()
-                .w_full()
+                .absolute()
+                .left(px(0.))
+                .right(px(t.gap))
+                .bottom(px(t.gap))
                 .max_h(px(200.))
-                .flex_none()
-                .border_t_1()
+                .rounded(px(m.control_radius))
+                .border_1()
                 .border_color(rgb(t.border))
-                .bg(ui_style::surface(&t, t.panel))
+                .bg(ui_style::floating_material(&t))
+                .shadow(ui_style::elevation::shadows(
+                    &t,
+                    ui_style::elevation::Elevation::Popover,
+                ))
                 .p(px(10.))
                 .flex()
                 .flex_col()
                 .gap(px(5.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -935,12 +1034,19 @@ impl Browser {
                                 .child(format!("{} · {}", pv.file_name, format_bytes(pv.size))),
                         )
                         .child(
-                            chrome::action("remote-preview-close", "关闭预览", Glyph::Close.into(), false, true, false, &t)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.transfer_ui.remote_drawer.preview = None;
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                })),
+                            slim_header_icon_btn(
+                                "remote-preview-close",
+                                Glyph::Close,
+                                l10n("关闭预览", "關閉預覽", "Close preview", "閉じる"),
+                                true,
+                                false,
+                                &t,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.transfer_ui.remote_drawer.preview = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            })),
                         ),
                 )
                 .child(
@@ -961,26 +1067,7 @@ impl Browser {
                 )
         });
 
-        // ── 6. Native `chrome::status` Bar (EXACT same component as main window bottom bar!) ──
-        let status_left = if !has_source || needs_pairing {
-            l10n("远端文件分栏", "遠端檔案分欄", "Remote Pane", "リモートペイン").to_owned()
-        } else if has_sel {
-            format!("{total_visible} 项 · 已选择 1")
-        } else {
-            format!("{total_visible} 项")
-        };
-        let status_right = div()
-            .text_color(rgb(t.muted))
-            .child(l10n(
-                "拖入默认复制 · 删除入回收站",
-                "拖入預設複製 · 刪除入回收筒",
-                "Drop to copy · Delete to Recycle Bin",
-                "ドロップでコピー・削除はごみ箱へ",
-            ))
-            .into_any_element();
-        let footer = chrome::status(status_left, status_right, &t);
-
-        // ── 7. Native Right-Click Context Menu Overlay ───────────────────────────
+        // ── 6. Native Right-Click Context Menu Overlay ───────────────────────────
         let ctx_menu_overlay = context_menu.map(|(pos, target_rel)| {
             self.render_remote_context_menu(pos, target_rel, perm, &t, radii, cx)
         });
@@ -996,10 +1083,13 @@ impl Browser {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(ui_style::underlay_surface(&t, t.panel))
-            .border_l_1()
-            .border_color(rgb(t.border))
             .track_focus(&drawer_focus)
+            .capture_any_mouse_down(cx.listener(|s, _, window, cx| {
+                s.set_remote_drawer_active(true, cx);
+                if s.transfer_ui.remote_drawer.inline_action.is_none() {
+                    window.focus(&s.transfer_ui.remote_drawer.focus);
+                }
+            }))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
                 if s.transfer_ui.remote_drawer.inline_action.is_some() {
                     if e.keystroke.key == "enter" {
@@ -1014,7 +1104,11 @@ impl Browser {
                 }
                 match e.keystroke.key.as_str() {
                     "escape" => {
-                        if s.transfer_ui.remote_drawer.context_menu.is_some() {
+                        if s.transfer_ui.remote_drawer.root_picker_open {
+                            s.transfer_ui.remote_drawer.root_picker_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if s.transfer_ui.remote_drawer.context_menu.is_some() {
                             s.transfer_ui.remote_drawer.context_menu = None;
                             cx.notify();
                             cx.stop_propagation();
@@ -1074,8 +1168,8 @@ impl Browser {
                     _ => {}
                 }
             }))
-            .drag_over::<FileDrag>(move |s, _, _, _| s.border_color(rgb(accent)))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(rgb(accent)))
+            .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
             .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
                 let paths = s.drag_source_paths(drag);
                 s.remote_drawer_upload_local_paths(paths, cx);
@@ -1085,12 +1179,11 @@ impl Browser {
                 s.remote_drawer_upload_local_paths(paths.paths().to_vec(), cx);
                 cx.stop_propagation();
             }))
-            .child(nav_bar)
-            .children(native_toolbar)
-            .children(inline_bar)
+            .child(pane_header)
             .child(body)
+            .children(inline_overlay)
+            .children(root_picker_overlay)
             .children(preview_card)
-            .child(footer)
             .children(ctx_menu_overlay)
             .into_any_element()
     }
@@ -1251,7 +1344,7 @@ impl Browser {
                     .text_center()
                     .text_size(px(11.5))
                     .text_color(rgb(t.muted))
-                    .child("远端目录直接以 FilesMate 原生列表呈现在右侧，不干扰左侧分屏。"),
+                    .child("远端目录直接以 FilesMate 原生双栏呈现，共享顶部工具栏与拖拽互传。"),
             )
             .children(choices)
             .child(
@@ -1516,7 +1609,7 @@ impl Browser {
                     d.child(menu_item(
                         "remote-ctx-download",
                         Glyph::Download,
-                        "复制到本地目录",
+                        "复制到当前本地目录",
                         "",
                         false,
                         true,
