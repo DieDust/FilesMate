@@ -652,7 +652,7 @@ impl Browser {
                                                 s.open_add_server_modal(ServerModalKind::WebDav, cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child(ui_style::glyph(Glyph::Globe, 13., 0x3b82f6))
+                                            .child(ui_style::glyph(Glyph::Files, 13., 0x3b82f6))
                                             .child(l10n("WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP")),
                                     ),
                             ),

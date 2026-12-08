@@ -1,16 +1,18 @@
-//! Standalone Floating, Draggable, Always-on-Top ("置顶") Native Transfer Hub Window.
+//! Standalone Floating, Draggable, Always-on-Top Native Transfer Hub Window (V3 Compact Quick-Preview Aesthetic).
 //! Unifies:
-//! 1. LAN & Saved-IP Device Discovery (multi-select + default target + direct Remote Drawer launcher + drag-and-drop send)
-//! 2. Integrated Mobile QR Web Drop (zero extra popup windows)
-//! 3. Integrated WebDAV / SFTP Server Manager (zero extra popup windows)
+//! 1. Unified "快传" tab: LAN FilesMate & LocalSend devices, Saved IPs, WebDAV & SFTP servers all in one cohesive list,
+//!    with Quick-Preview icon-only header, 3-slot target folder selector (Default + 2 recent custom folders + inline folder picker),
+//!    and drag-and-drop instant copy sending.
+//! 2. Compact "扫码" tab: Mobile browser QR Web Drop with live in-place file updates (URL/QR never changes when adding files).
 
-use super::{ServerModalKind, device_glyph, l10n, shared_transfer_handle};
-use crate::{Browser, FileDrag, input, ui_catalog::Glyph, ui_style};
+use super::{device_glyph, l10n, shared_transfer_handle};
+use crate::{Browser, FileDrag, input, preview_window::common_header, ui_catalog::Glyph, ui_style};
 use fm_contracts::ThemeSnapshot;
-use fm_settings::transfer::{SftpServerSetting, WebDavServerSetting};
+use fm_settings::transfer::{CustomTargetSetting, SftpServerSetting, WebDavServerSetting};
 use fm_transfer::{
-    PeerDevice, ProtocolKind, TransferDirection, TransferHandle, TransferSnapshot,
-    TransferStatus, encode_qr, format_bytes, format_speed,
+    PeerDevice, ProtocolKind, RemoteEntry, RemotePermission, RemoteRoot, RemoteRootKind,
+    RemoteSource, TransferDirection, TransferHandle, TransferSnapshot, TransferStatus, encode_qr,
+    format_bytes, format_speed,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -40,7 +42,78 @@ const SWP_TOPMOST_FLAGS: u32 = 0x0013; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVA
 pub(crate) enum HubTab {
     Send,
     QrDrop,
+    /// Opens the unified Send tab with the inline Add Device (WebDAV/SFTP) drawer expanded.
     Servers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddDeviceKind {
+    FixedIp,
+    WebDav,
+    Sftp,
+}
+
+#[derive(Clone, Debug)]
+enum UnifiedTarget {
+    Lan(PeerDevice),
+    WebDav(WebDavServerSetting),
+    Sftp(SftpServerSetting),
+}
+
+impl UnifiedTarget {
+    fn key(&self) -> String {
+        match self {
+            Self::Lan(p) => p.id.clone(),
+            Self::WebDav(s) => format!("webdav:{}", s.id),
+            Self::Sftp(s) => format!("sftp:{}", s.id),
+        }
+    }
+
+    fn display_name(&self) -> &str {
+        match self {
+            Self::Lan(p) => &p.alias,
+            Self::WebDav(s) => &s.label,
+            Self::Sftp(s) => &s.label,
+        }
+    }
+
+    fn supports_custom_folder(&self) -> bool {
+        match self {
+            Self::Lan(p) => p.online && p.supports_fmlink(),
+            Self::WebDav(_) | Self::Sftp(_) => true,
+        }
+    }
+
+    fn remote_source(&self) -> Option<RemoteSource> {
+        match self {
+            Self::Lan(p) if p.supports_fmlink() => Some(RemoteSource::FmLink {
+                peer_id: p.id.clone(),
+            }),
+            Self::Lan(_) => None,
+            Self::WebDav(s) => Some(RemoteSource::WebDav {
+                server_id: s.id.clone(),
+            }),
+            Self::Sftp(s) => Some(RemoteSource::Sftp {
+                server_id: s.id.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RemoteFolderPickerState {
+    target_key: String,
+    source: RemoteSource,
+    roots: Vec<RemoteRoot>,
+    /// Empty means browsing the root list (for FM-Link); otherwise inside `current_root_id`.
+    current_root_id: String,
+    current_root_label: String,
+    current_rel_path: String,
+    entries: Vec<RemoteEntry>,
+    loading: bool,
+    error: Option<String>,
+    needs_pairing: bool,
+    pairing_busy: bool,
 }
 
 static HUB_WINDOW: OnceLock<Mutex<Option<WindowHandle<TransferHubView>>>> = OnceLock::new();
@@ -52,6 +125,44 @@ pub(crate) fn close_hub_window(cx: &mut App) {
     {
         let _ = handle.update(cx, |_, window, _| {
             window.remove_window();
+        });
+    }
+}
+
+pub(crate) fn open_or_focus_hub_targeted(
+    owner: WeakEntity<Browser>,
+    preferences: Entity<crate::settings::State>,
+    theme: Entity<ThemeSnapshot>,
+    initial_paths: Vec<PathBuf>,
+    target_key: String,
+    open_picker: bool,
+    cx: &mut App,
+) {
+    open_or_focus_hub(owner, preferences, theme, Vec::new(), HubTab::Send, cx);
+    if let Some(lock) = HUB_WINDOW.get()
+        && let Ok(guard) = lock.lock()
+        && let Some(handle) = *guard
+    {
+        let _ = handle.update(cx, |view, window, cx| {
+            view.tab = HubTab::Send;
+            view.selected_target_ids = vec![target_key.clone()];
+            view.chosen_target = None;
+            for p in initial_paths {
+                if !view.staged_paths.contains(&p) {
+                    view.staged_paths.push(p);
+                }
+            }
+            if open_picker
+                && let Some(tgt) = view
+                    .all_available_targets(cx)
+                    .into_iter()
+                    .find(|t| t.key() == target_key)
+            {
+                view.folder_picker = None;
+                view.open_folder_picker(&tgt, cx);
+            }
+            window.activate_window();
+            cx.notify();
         });
     }
 }
@@ -69,7 +180,7 @@ pub(crate) fn open_or_focus_hub(
         && let Some(existing) = *guard
     {
         let updated = existing.update(cx, |view, window, cx| {
-            view.set_tab(initial_tab, cx);
+            view.apply_open_intent(initial_tab, cx);
             if !initial_paths.is_empty() {
                 view.stage_paths_for_send(initial_paths.clone(), cx);
             }
@@ -88,18 +199,18 @@ pub(crate) fn open_or_focus_hub(
             clip_composition_corners: true,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(464.), px(628.)),
+                size(px(404.), px(468.)),
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("FilesMate · 极速快传".into()),
+                title: Some("FilesMate · 快传".into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
             show: true,
             focus: true,
             is_minimizable: true,
-            window_min_size: Some(size(px(412.), px(500.))),
+            window_min_size: Some(size(px(372.), px(416.))),
             ..Default::default()
         },
         move |window, cx| {
@@ -129,32 +240,25 @@ pub(crate) struct TransferHubView {
     preferences: Entity<crate::settings::State>,
     theme: Entity<ThemeSnapshot>,
     focus: FocusHandle,
+    /// Only two visual tabs: `HubTab::Send` ("快传") and `HubTab::QrDrop` ("扫码").
     tab: HubTab,
     pinned: bool,
     snapshot: TransferSnapshot,
     service: Option<TransferHandle>,
-    /// Multi-selected target peer IDs; empty means auto-target default peer or first online peer.
-    selected_peer_ids: Vec<String>,
-    /// Pre-selected target folder for single FilesMate peer: (root_id, rel_path, label).
-    chosen_target: Option<(String, String, String)>,
-    /// Staged files waiting for confirmation (when ask_target_on_send is true, or pre-loaded, or no online peer).
+    /// Multi-selected target keys (`peer.id`, `webdav:{id}`, `sftp:{id}`). Empty = default target.
+    selected_target_ids: Vec<String>,
+    /// Active custom destination override for single target: (target_key, root_id, rel_path, label).
+    chosen_target: Option<(String, String, String, String)>,
+    /// Inline remote folder browser for the "自定义…" destination slot.
+    folder_picker: Option<RemoteFolderPickerState>,
+    /// Staged local paths waiting for confirmation (when ask_target_on_send is true or no target online).
     staged_paths: Vec<PathBuf>,
-    /// Manual IP input & feedback
+    /// Collapsible inline "+ 添加设备" drawer (Fixed IP / WebDAV / SFTP).
+    add_panel_open: bool,
+    add_kind: AddDeviceKind,
     manual_ip_input: Entity<input::Input>,
     manual_busy: bool,
     manual_error: Option<String>,
-    /// Animated refresh burst epoch
-    scan_epoch: u64,
-    scan_anim_until: Option<Instant>,
-    /// Status banner feedback inside hub
-    notice: Option<(String, bool, Instant)>,
-    /// QR Web Drop state
-    qr_copied: bool,
-    qr_starting: bool,
-    qr_shared_paths: Vec<PathBuf>,
-    /// Inline WebDAV / SFTP add form state (inside Servers tab — zero extra modal!)
-    add_server_open: bool,
-    server_kind: ServerModalKind,
     srv_label: Entity<input::Input>,
     srv_host: Entity<input::Input>,
     srv_port: Entity<input::Input>,
@@ -164,6 +268,15 @@ pub(crate) struct TransferHubView {
     srv_allow_http: bool,
     srv_allow_self_tls: bool,
     srv_error: Option<String>,
+    /// Animated refresh burst epoch
+    scan_epoch: u64,
+    scan_anim_until: Option<Instant>,
+    /// Quiet inline status notice
+    notice: Option<(String, bool, Instant)>,
+    /// QR Web Drop state
+    qr_copied: bool,
+    qr_starting: bool,
+    qr_shared_paths: Vec<PathBuf>,
     _subs: Vec<Subscription>,
 }
 
@@ -183,7 +296,11 @@ impl TransferHubView {
         let manual_ip_input = cx.new(|cx| input::Input::new("192.168.1.x:53317", theme.clone(), cx));
         let srv_label = cx.new(|cx| input::Input::new("我的 NAS / 服务器", theme.clone(), cx));
         let srv_host = cx.new(|cx| input::Input::new("https://nas.example.com/dav", theme.clone(), cx));
-        let srv_port = cx.new(|cx| input::Input::new("22", theme.clone(), cx));
+        let srv_port = cx.new(|cx| {
+            let mut i = input::Input::new("22", theme.clone(), cx);
+            i.buffer.text = "22".into();
+            i
+        });
         let srv_user = cx.new(|cx| input::Input::new("admin", theme.clone(), cx));
         let srv_secret = cx.new(|cx| input::Input::new("密码（Windows DPAPI 加密）", theme.clone(), cx));
         let srv_dir = cx.new(|cx| input::Input::new("/", theme.clone(), cx));
@@ -196,29 +313,30 @@ impl TransferHubView {
             }),
         ];
 
+        let (visual_tab, open_add, add_kind) = match initial_tab {
+            HubTab::QrDrop => (HubTab::QrDrop, false, AddDeviceKind::FixedIp),
+            HubTab::Servers => (HubTab::Send, true, AddDeviceKind::WebDav),
+            HubTab::Send => (HubTab::Send, false, AddDeviceKind::FixedIp),
+        };
+
         let mut view = Self {
             owner,
             preferences,
             theme,
             focus,
-            tab: initial_tab,
+            tab: visual_tab,
             pinned: false,
             snapshot: TransferSnapshot::default(),
             service: None,
-            selected_peer_ids: Vec::new(),
+            selected_target_ids: Vec::new(),
             chosen_target: None,
+            folder_picker: None,
             staged_paths: initial_paths,
+            add_panel_open: open_add,
+            add_kind,
             manual_ip_input,
             manual_busy: false,
             manual_error: None,
-            scan_epoch: 0,
-            scan_anim_until: None,
-            notice: None,
-            qr_copied: false,
-            qr_starting: false,
-            qr_shared_paths: Vec::new(),
-            add_server_open: false,
-            server_kind: ServerModalKind::WebDav,
             srv_label,
             srv_host,
             srv_port,
@@ -228,14 +346,42 @@ impl TransferHubView {
             srv_allow_http: false,
             srv_allow_self_tls: false,
             srv_error: None,
+            scan_epoch: 0,
+            scan_anim_until: None,
+            notice: None,
+            qr_copied: false,
+            qr_starting: false,
+            qr_shared_paths: Vec::new(),
             _subs: subs,
         };
         view.refresh_service_handle(cx);
         view.trigger_scan_with_anim(cx);
-        if initial_tab == HubTab::QrDrop {
+        if visual_tab == HubTab::QrDrop {
             view.ensure_qr_started(cx);
         }
         view
+    }
+
+    fn apply_open_intent(&mut self, intent: HubTab, cx: &mut Context<Self>) {
+        match intent {
+            HubTab::QrDrop => {
+                self.tab = HubTab::QrDrop;
+                self.add_panel_open = false;
+                self.refresh_service_handle(cx);
+                self.ensure_qr_started(cx);
+            }
+            HubTab::Servers => {
+                self.tab = HubTab::Send;
+                self.add_panel_open = true;
+                self.set_add_kind(AddDeviceKind::WebDav, cx);
+                self.refresh_service_handle(cx);
+            }
+            HubTab::Send => {
+                self.tab = HubTab::Send;
+                self.refresh_service_handle(cx);
+            }
+        }
+        cx.notify();
     }
 
     fn refresh_service_handle(&mut self, cx: &mut Context<Self>) {
@@ -271,7 +417,7 @@ impl TransferHubView {
         self.notice = Some((msg, is_err, stamp));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(3200)).await;
+            Timer::after(Duration::from_millis(3000)).await;
             let _ = this.update(cx, |v, cx| {
                 if v.notice.as_ref().is_some_and(|(_, _, at)| *at == stamp) {
                     v.notice = None;
@@ -280,15 +426,6 @@ impl TransferHubView {
             });
         })
         .detach();
-    }
-
-    fn set_tab(&mut self, tab: HubTab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        self.refresh_service_handle(cx);
-        if tab == HubTab::QrDrop {
-            self.ensure_qr_started(cx);
-        }
-        cx.notify();
     }
 
     fn toggle_pinned(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -313,11 +450,10 @@ impl TransferHubView {
             svc.trigger_scan();
         }
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
-        let until = Instant::now() + Duration::from_millis(1500);
-        self.scan_anim_until = Some(until);
+        self.scan_anim_until = Some(Instant::now() + Duration::from_millis(1400));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(1550)).await;
+            Timer::after(Duration::from_millis(1450)).await;
             let _ = this.update(cx, |v, cx| {
                 if v.scan_anim_until.is_some_and(|t| t <= Instant::now()) {
                     v.scan_anim_until = None;
@@ -350,6 +486,325 @@ impl TransferHubView {
         cx.notify();
     }
 
+    // ── Unified Targets (LAN Peers + WebDAV + SFTP) ──────────────────────────
+
+    fn all_available_targets(&self, cx: &App) -> Vec<UnifiedTarget> {
+        let tp = &self.preferences.read(cx).prefs.transfer;
+        let mut out = Vec::new();
+        for p in &self.snapshot.peers {
+            if p.online {
+                out.push(UnifiedTarget::Lan(p.clone()));
+            }
+        }
+        for s in &tp.webdav_servers {
+            out.push(UnifiedTarget::WebDav(s.clone()));
+        }
+        for s in &tp.sftp_servers {
+            out.push(UnifiedTarget::Sftp(s.clone()));
+        }
+        out
+    }
+
+    fn effective_targets(&self, cx: &App) -> Vec<UnifiedTarget> {
+        let all = self.all_available_targets(cx);
+        if !self.selected_target_ids.is_empty() {
+            let picked: Vec<UnifiedTarget> = all
+                .iter()
+                .filter(|t| self.selected_target_ids.contains(&t.key()))
+                .cloned()
+                .collect();
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+        if let Some(def_id) = &self.preferences.read(cx).prefs.transfer.default_target_peer_id
+            && let Some(t) = all.iter().find(|item| match item {
+                UnifiedTarget::Lan(p) => {
+                    &p.id == def_id || p.fingerprint.eq_ignore_ascii_case(def_id)
+                }
+                UnifiedTarget::WebDav(s) => format!("webdav:{}", s.id) == *def_id,
+                UnifiedTarget::Sftp(s) => format!("sftp:{}", s.id) == *def_id,
+            })
+        {
+            return vec![t.clone()];
+        }
+        all.first().cloned().into_iter().collect()
+    }
+
+    fn active_chosen_for(&self, target_key: &str) -> Option<(String, String, String)> {
+        self.chosen_target.as_ref().and_then(|(tk, rid, rel, lbl)| {
+            (tk == target_key).then(|| (rid.clone(), rel.clone(), lbl.clone()))
+        })
+    }
+
+    fn record_recent_custom_target(
+        &mut self,
+        target_key: String,
+        root_id: String,
+        rel_path: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.chosen_target = Some((
+            target_key.clone(),
+            root_id.clone(),
+            rel_path.clone(),
+            label.clone(),
+        ));
+        let entry = CustomTargetSetting {
+            peer_id: target_key.clone(),
+            root_id: root_id.clone(),
+            rel_path: rel_path.clone(),
+            label: label.clone(),
+        };
+        let _ = self.owner.update(cx, |browser, cx| {
+            browser.preferences.update(cx, |st, cx| {
+                st.change(
+                    |p| {
+                        // Separate entries for this device vs other devices; keep at most 2 temporary
+                        // slots per target device so choosing a 3rd automatically replaces the oldest!
+                        let mut for_peer: Vec<CustomTargetSetting> = p
+                            .transfer
+                            .recent_custom_targets
+                            .iter()
+                            .filter(|x| {
+                                x.peer_id == target_key
+                                    && !(x.root_id == root_id && x.rel_path == rel_path)
+                            })
+                            .cloned()
+                            .collect();
+                        for_peer.insert(0, entry.clone());
+                        for_peer.truncate(2);
+                        p.transfer
+                            .recent_custom_targets
+                            .retain(|x| x.peer_id != target_key);
+                        p.transfer.recent_custom_targets.extend(for_peer);
+                    },
+                    cx,
+                );
+            });
+        });
+        self.folder_picker = None;
+        self.set_notice(format!("目标目录已设为「{label}」"), false, cx);
+        cx.notify();
+    }
+
+    // ── Inline Remote Folder Picker ("自定义…") ──────────────────────────────
+
+    fn open_folder_picker(&mut self, target: &UnifiedTarget, cx: &mut Context<Self>) {
+        self.refresh_service_handle(cx);
+        let Some(svc) = self.service.clone() else {
+            self.set_notice("请先启用传输服务".into(), true, cx);
+            return;
+        };
+        let Some(source) = target.remote_source() else {
+            self.set_notice("该设备仅支持发送至默认接收目录".into(), false, cx);
+            return;
+        };
+        let tkey = target.key();
+        // Toggle closed if already open for this target
+        if self
+            .folder_picker
+            .as_ref()
+            .is_some_and(|fp| fp.target_key == tkey)
+        {
+            self.folder_picker = None;
+            cx.notify();
+            return;
+        }
+        self.folder_picker = Some(RemoteFolderPickerState {
+            target_key: tkey.clone(),
+            source: source.clone(),
+            roots: Vec::new(),
+            current_root_id: String::new(),
+            current_root_label: String::new(),
+            current_rel_path: String::new(),
+            entries: Vec::new(),
+            loading: true,
+            error: None,
+            needs_pairing: false,
+            pairing_busy: false,
+        });
+        cx.notify();
+
+        let rx = svc.remote_list_roots(source.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(fp) = &mut v.folder_picker else {
+                    return;
+                };
+                if fp.target_key != tkey {
+                    return;
+                }
+                match res {
+                    Ok(Ok((roots, _perm))) => {
+                        let visible: Vec<RemoteRoot> = roots
+                            .into_iter()
+                            .filter(|r| r.kind != RemoteRootKind::Inbox)
+                            .collect();
+                        fp.roots = visible.clone();
+                        fp.loading = false;
+                        fp.error = None;
+                        fp.needs_pairing = false;
+                        // For single-root sources (WebDAV / SFTP), enter the root immediately
+                        if visible.len() == 1
+                            && matches!(
+                                visible[0].kind,
+                                RemoteRootKind::WebDav | RemoteRootKind::Sftp
+                            )
+                        {
+                            let rid = visible[0].id.clone();
+                            let rlbl = visible[0].label.clone();
+                            v.picker_enter_dir(rid, rlbl, String::new(), cx);
+                            return;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        fp.loading = false;
+                        if e.contains("配对") || e.contains("权限") || e.contains("信任") {
+                            fp.needs_pairing = true;
+                        }
+                        fp.error = Some(e);
+                    }
+                    Err(_) => {
+                        fp.loading = false;
+                        fp.error = Some("读取远端目录中断".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn picker_enter_dir(
+        &mut self,
+        root_id: String,
+        root_label: String,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let (tkey, source) = {
+            let Some(fp) = &mut self.folder_picker else {
+                return;
+            };
+            fp.current_root_id = root_id.clone();
+            fp.current_root_label = root_label;
+            fp.current_rel_path = rel_path.clone();
+            fp.entries.clear();
+            fp.loading = true;
+            fp.error = None;
+            (fp.target_key.clone(), fp.source.clone())
+        };
+        cx.notify();
+
+        let rx = svc.remote_list_dir(source, root_id.clone(), rel_path.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(fp) = &mut v.folder_picker else {
+                    return;
+                };
+                if fp.target_key != tkey || fp.current_root_id != root_id {
+                    return;
+                }
+                fp.loading = false;
+                match res {
+                    Ok(Ok(entries)) => {
+                        fp.entries = entries.into_iter().filter(|e| e.is_dir).collect();
+                        fp.error = None;
+                    }
+                    Ok(Err(e)) => {
+                        fp.error = Some(e);
+                    }
+                    Err(_) => {
+                        fp.error = Some("目录列表请求中断".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn picker_go_up(&mut self, cx: &mut Context<Self>) {
+        let Some(fp) = &mut self.folder_picker else {
+            return;
+        };
+        let trimmed = fp.current_rel_path.trim_matches('/');
+        if trimmed.is_empty() {
+            // Back to root selection if multiple roots exist
+            if fp.roots.len() > 1
+                || !matches!(fp.source, RemoteSource::WebDav { .. } | RemoteSource::Sftp { .. })
+            {
+                fp.current_root_id.clear();
+                fp.current_root_label.clear();
+                fp.entries.clear();
+                fp.error = None;
+                cx.notify();
+            }
+            return;
+        }
+        let parent = trimmed
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_owned())
+            .unwrap_or_default();
+        let rid = fp.current_root_id.clone();
+        let rlbl = fp.current_root_label.clone();
+        self.picker_enter_dir(rid, rlbl, parent, cx);
+    }
+
+    fn picker_request_pairing(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let peer_id = match self.folder_picker.as_ref().map(|fp| &fp.source) {
+            Some(RemoteSource::FmLink { peer_id }) => peer_id.clone(),
+            _ => return,
+        };
+        if let Some(fp) = &mut self.folder_picker {
+            fp.pairing_busy = true;
+            fp.error = None;
+        }
+        cx.notify();
+        let rx = svc.request_pairing(peer_id.clone(), RemotePermission::ReadWriteRecycle);
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(fp) = &mut v.folder_picker {
+                    fp.pairing_busy = false;
+                }
+                match res {
+                    Ok(Ok(_)) => {
+                        v.snapshot = svc.snapshot();
+                        if let Some(target) = v
+                            .all_available_targets(cx)
+                            .into_iter()
+                            .find(|t| t.key() == peer_id)
+                        {
+                            v.folder_picker = None;
+                            v.open_folder_picker(&target, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let Some(fp) = &mut v.folder_picker {
+                            fp.error = Some(e);
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── QR Web Drop ──────────────────────────────────────────────────────────
+
     fn ensure_qr_started(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
@@ -374,15 +829,9 @@ impl TransferHubView {
             let _ = this.update(cx, |v, cx| {
                 v.qr_starting = false;
                 match res {
-                    Ok(Ok(_)) => {
-                        v.snapshot = svc.snapshot();
-                    }
-                    Ok(Err(e)) => {
-                        v.set_notice(format!("启动手机扫码服务失败：{e}"), true, cx);
-                    }
-                    Err(_) => {
-                        v.set_notice("扫码网页服务启动中断".into(), true, cx);
-                    }
+                    Ok(Ok(_)) => v.snapshot = svc.snapshot(),
+                    Ok(Err(e)) => v.set_notice(format!("启动扫码服务失败：{e}"), true, cx),
+                    Err(_) => v.set_notice("扫码网页服务启动中断".into(), true, cx),
                 }
                 cx.notify();
             });
@@ -405,12 +854,13 @@ impl TransferHubView {
             }
         }
         if added == 0 {
-            self.set_notice("请选择或拖入单个或多个文件以供手机下载".into(), true, cx);
+            self.set_notice("请选择或拖入单个或多个文件供手机下载".into(), false, cx);
             return;
         }
         self.qr_shared_paths = all_files.clone();
         self.qr_starting = true;
         cx.notify();
+        // Reuses active session in-place so the QR code / URL stays identical!
         let rx = svc.start_web_drop(all_files, None);
         cx.spawn(async move |this, cx| {
             let res = rx.await;
@@ -419,7 +869,11 @@ impl TransferHubView {
                 match res {
                     Ok(Ok(_)) => {
                         v.snapshot = svc.snapshot();
-                        v.set_notice(format!("已添加 {added} 个文件到扫码下载页"), false, cx);
+                        v.set_notice(
+                            format!("已同步 {added} 个文件到手机网页（无需重扫二维码）"),
+                            false,
+                            cx,
+                        );
                     }
                     Ok(Err(e)) => v.set_notice(format!("更新分享失败：{e}"), true, cx),
                     Err(_) => {}
@@ -430,32 +884,7 @@ impl TransferHubView {
         .detach();
     }
 
-    fn effective_target_peers(&self, cx: &App) -> Vec<PeerDevice> {
-        let online_peers: Vec<&PeerDevice> = self
-            .snapshot
-            .peers
-            .iter()
-            .filter(|p| p.online)
-            .collect();
-        if !self.selected_peer_ids.is_empty() {
-            let picked: Vec<PeerDevice> = online_peers
-                .iter()
-                .filter(|p| self.selected_peer_ids.contains(&p.id))
-                .map(|p| (*p).clone())
-                .collect();
-            if !picked.is_empty() {
-                return picked;
-            }
-        }
-        if let Some(def_id) = &self.preferences.read(cx).prefs.transfer.default_target_peer_id
-            && let Some(p) = online_peers
-                .iter()
-                .find(|p| &p.id == def_id || p.fingerprint.eq_ignore_ascii_case(def_id))
-        {
-            return vec![(*p).clone()];
-        }
-        online_peers.first().map(|p| vec![(*p).clone()]).unwrap_or_default()
-    }
+    // ── Sending (Unified LAN + WebDAV + SFTP) ────────────────────────────────
 
     fn stage_paths_for_send(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
@@ -466,7 +895,7 @@ impl TransferHubView {
             return;
         }
         let ask = self.preferences.read(cx).prefs.transfer.ask_target_on_send;
-        let targets = self.effective_target_peers(cx);
+        let targets = self.effective_targets(cx);
         if !ask && !targets.is_empty() {
             self.dispatch_send(paths, targets, cx);
         } else {
@@ -476,17 +905,9 @@ impl TransferHubView {
                 }
             }
             if targets.is_empty() {
-                self.set_notice(
-                    "已暂存文件；待发现设备、添加 IP 或切换「手机扫码」即可发送".into(),
-                    false,
-                    cx,
-                );
+                self.set_notice("已暂存；添加设备或切换「扫码」即可发送".into(), false, cx);
             } else {
-                self.set_notice(
-                    "已开启「每次询问地址」：请确认下方目标目录后点击立即发送".into(),
-                    false,
-                    cx,
-                );
+                self.set_notice("请确认目标目录后点击「立即发送」".into(), false, cx);
             }
             cx.notify();
         }
@@ -495,7 +916,7 @@ impl TransferHubView {
     fn dispatch_send(
         &mut self,
         paths: Vec<PathBuf>,
-        targets: Vec<PeerDevice>,
+        targets: Vec<UnifiedTarget>,
         cx: &mut Context<Self>,
     ) {
         self.refresh_service_handle(cx);
@@ -508,7 +929,7 @@ impl TransferHubView {
             return;
         }
         if targets.is_empty() {
-            self.set_notice("暂未发现可接收的在线设备".into(), true, cx);
+            self.set_notice("暂无在线设备或已保存服务器".into(), true, cx);
             return;
         }
         let pin = {
@@ -519,33 +940,53 @@ impl TransferHubView {
                 None
             }
         };
-        let target_override = if targets.len() == 1 {
-            self.chosen_target.clone()
-        } else {
-            None
-        };
+        let single_key = (targets.len() == 1).then(|| targets[0].key());
         let mut ok_names = Vec::new();
         let mut last_err = None;
-        for peer in targets {
-            match svc.send_files(
-                peer.id.clone(),
-                paths.clone(),
-                target_override.clone(),
-                pin.clone(),
-            ) {
-                Ok(_) => ok_names.push(peer.alias),
-                Err(e) => last_err = Some(e),
+        for target in targets {
+            let chosen = single_key
+                .as_deref()
+                .and_then(|k| self.active_chosen_for(k));
+            match target {
+                UnifiedTarget::Lan(peer) => {
+                    match svc.send_files(peer.id.clone(), paths.clone(), chosen, pin.clone()) {
+                        Ok(_) => ok_names.push(peer.alias),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                UnifiedTarget::WebDav(srv) => {
+                    let dest_rel = chosen.map(|(_, rel, _)| rel).unwrap_or_default();
+                    let _ = svc.remote_upload_files(
+                        RemoteSource::WebDav {
+                            server_id: srv.id.clone(),
+                        },
+                        "root".into(),
+                        dest_rel,
+                        paths.clone(),
+                    );
+                    ok_names.push(srv.label);
+                }
+                UnifiedTarget::Sftp(srv) => {
+                    let dest_rel = chosen
+                        .map(|(_, rel, _)| rel)
+                        .unwrap_or_else(|| srv.default_remote_dir.clone());
+                    let _ = svc.remote_upload_files(
+                        RemoteSource::Sftp {
+                            server_id: srv.id.clone(),
+                        },
+                        "root".into(),
+                        dest_rel,
+                        paths.clone(),
+                    );
+                    ok_names.push(srv.label);
+                }
             }
         }
         self.snapshot = svc.snapshot();
         if !ok_names.is_empty() {
             self.staged_paths.clear();
             self.set_notice(
-                format!(
-                    "已开始向 {} 复制发送 {} 项",
-                    ok_names.join("、"),
-                    paths.len()
-                ),
+                format!("已向 {} 发送 {} 项", ok_names.join("、"), paths.len()),
                 false,
                 cx,
             );
@@ -562,9 +1003,9 @@ impl TransferHubView {
                 multiple: true,
                 prompt: Some(
                     if directories {
-                        l10n("选择要发送的文件夹", "選擇要傳送的資料夾", "Select Folders to Send", "送信するフォルダーを選択")
+                        l10n("选择要发送的文件夹", "選擇要傳送的資料夾", "Select Folders", "フォルダーを選択")
                     } else {
-                        l10n("选择要发送的文件", "選擇要傳送的檔案", "Select Files to Send", "送信するファイルを選択")
+                        l10n("选择要发送的文件", "選擇要傳送的檔案", "Select Files", "ファイルを選択")
                     }
                     .into(),
                 ),
@@ -585,6 +1026,33 @@ impl TransferHubView {
         .detach();
     }
 
+    // ── Inline Add Device (Fixed IP / WebDAV / SFTP) ─────────────────────────
+
+    fn set_add_kind(&mut self, kind: AddDeviceKind, cx: &mut Context<Self>) {
+        self.add_kind = kind;
+        self.srv_error = None;
+        self.manual_error = None;
+        if kind != AddDeviceKind::FixedIp {
+            self.srv_host.update(cx, |inp, cx| {
+                inp.set_placeholder(if kind == AddDeviceKind::WebDav {
+                    "https://nas.example.com/dav"
+                } else {
+                    "192.168.1.10 或 my-server.com"
+                });
+                cx.notify();
+            });
+            self.srv_secret.update(cx, |inp, cx| {
+                inp.set_placeholder(if kind == AddDeviceKind::WebDav {
+                    "密码（Windows DPAPI 加密）"
+                } else {
+                    "SSH 私钥路径（留空使用 ssh-agent）"
+                });
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn probe_and_save_manual_ip(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let addr = self
@@ -595,11 +1063,10 @@ impl TransferHubView {
             .trim()
             .to_owned();
         if addr.is_empty() {
-            self.manual_error = Some("请输入 IP 或 IP:端口（例如 192.168.1.20:53317）".into());
+            self.manual_error = Some("请输入 IP 或 IP:端口（如 192.168.1.20:53317）".into());
             cx.notify();
             return;
         }
-        // Persist in saved_manual_peers so future auto-scans probe it automatically!
         let _ = self.owner.update(cx, |browser, cx| {
             browser.preferences.update(cx, |st, cx| {
                 st.change(
@@ -619,7 +1086,7 @@ impl TransferHubView {
             browser.sync_transfer_preferences(cx);
         });
         let Some(svc) = self.service.clone() else {
-            self.manual_error = Some("已保存该 IP，开启传输服务后将自动探测".into());
+            self.manual_error = Some("已记住该 IP，开启传输服务后将自动探测".into());
             cx.notify();
             return;
         };
@@ -640,6 +1107,7 @@ impl TransferHubView {
                             inp.buffer.selection = 0..0;
                             cx.notify();
                         });
+                        v.add_panel_open = false;
                         v.set_notice(format!("已连接并记住设备：{}", peer.alias), false, cx);
                     }
                     Ok(Err(e)) => {
@@ -654,6 +1122,88 @@ impl TransferHubView {
         })
         .detach();
     }
+
+    fn save_inline_server(&mut self, cx: &mut Context<Self>) {
+        let label = self.srv_label.read(cx).buffer.text.trim().to_owned();
+        let host = self.srv_host.read(cx).buffer.text.trim().to_owned();
+        let port_str = self.srv_port.read(cx).buffer.text.trim().to_owned();
+        let user = self.srv_user.read(cx).buffer.text.trim().to_owned();
+        let secret = self.srv_secret.read(cx).buffer.text.trim().to_owned();
+        let rdir = self.srv_dir.read(cx).buffer.text.trim().to_owned();
+
+        if label.is_empty() || host.is_empty() {
+            self.srv_error = Some("请填写名称与服务器地址".into());
+            cx.notify();
+            return;
+        }
+        let id = format!("srv-{}", fm_transfer::now_ms());
+        match self.add_kind {
+            AddDeviceKind::WebDav => {
+                if !host.starts_with("https://")
+                    && !(self.srv_allow_http && host.starts_with("http://"))
+                {
+                    self.srv_error = Some("请使用 https://，或勾选「允许局域网 HTTP」".into());
+                    cx.notify();
+                    return;
+                }
+                let encrypted_password = if secret.is_empty() {
+                    String::new()
+                } else {
+                    match fm_transfer::protect_secret(&secret) {
+                        Ok(enc) => enc,
+                        Err(e) => {
+                            self.srv_error = Some(e);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                };
+                let entry = WebDavServerSetting {
+                    id: id.clone(),
+                    label: label.clone(),
+                    url: host,
+                    username: user,
+                    encrypted_password,
+                    allow_insecure_http: self.srv_allow_http,
+                    allow_self_signed_tls: self.srv_allow_self_tls,
+                };
+                let _ = self.owner.update(cx, |browser, cx| {
+                    browser.preferences.update(cx, |st, cx| {
+                        st.change(|p| p.transfer.webdav_servers.push(entry), cx);
+                    });
+                    browser.sync_transfer_preferences(cx);
+                });
+                self.add_panel_open = false;
+                self.srv_error = None;
+                self.set_notice(format!("已添加 WebDAV 设备：{label}"), false, cx);
+            }
+            AddDeviceKind::Sftp => {
+                let port: u16 = port_str.parse().unwrap_or(22);
+                let entry = SftpServerSetting {
+                    id: id.clone(),
+                    label: label.clone(),
+                    host,
+                    port,
+                    username: user,
+                    identity_file: (!secret.is_empty()).then(|| PathBuf::from(secret)),
+                    default_remote_dir: if rdir.is_empty() { "/".into() } else { rdir },
+                };
+                let _ = self.owner.update(cx, |browser, cx| {
+                    browser.preferences.update(cx, |st, cx| {
+                        st.change(|p| p.transfer.sftp_servers.push(entry), cx);
+                    });
+                    browser.sync_transfer_preferences(cx);
+                });
+                self.add_panel_open = false;
+                self.srv_error = None;
+                self.set_notice(format!("已添加 SFTP 设备：{label}"), false, cx);
+            }
+            AddDeviceKind::FixedIp => {}
+        }
+        cx.notify();
+    }
+
+    // ── Main Window Bridges ──────────────────────────────────────────────────
 
     fn open_peer_in_main_drawer(&mut self, peer_id: String, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |browser, cx| {
@@ -699,108 +1249,44 @@ impl TransferHubView {
             }
         }
     }
+}
 
-    fn set_server_kind(&mut self, kind: ServerModalKind, cx: &mut Context<Self>) {
-        self.server_kind = kind;
-        self.srv_error = None;
-        self.srv_host.update(cx, |inp, cx| {
-            inp.set_placeholder(if kind == ServerModalKind::WebDav {
-                "https://nas.example.com/dav"
-            } else {
-                "192.168.1.10 或 my-server.com"
-            });
-            cx.notify();
-        });
-        self.srv_secret.update(cx, |inp, cx| {
-            inp.set_placeholder(if kind == ServerModalKind::WebDav {
-                "密码（Windows DPAPI 加密）"
-            } else {
-                "SSH 私钥路径（可选，留空使用 ssh-agent）"
-            });
-            cx.notify();
-        });
-        cx.notify();
-    }
-
-    fn save_inline_server(&mut self, cx: &mut Context<Self>) {
-        let label = self.srv_label.read(cx).buffer.text.trim().to_owned();
-        let host = self.srv_host.read(cx).buffer.text.trim().to_owned();
-        let port_str = self.srv_port.read(cx).buffer.text.trim().to_owned();
-        let user = self.srv_user.read(cx).buffer.text.trim().to_owned();
-        let secret = self.srv_secret.read(cx).buffer.text.trim().to_owned();
-        let rdir = self.srv_dir.read(cx).buffer.text.trim().to_owned();
-
-        if label.is_empty() || host.is_empty() {
-            self.srv_error = Some("请填写名称与服务器地址".into());
-            cx.notify();
-            return;
-        }
-        let id = format!("srv-{}", fm_transfer::now_ms());
-        match self.server_kind {
-            ServerModalKind::WebDav => {
-                if !host.starts_with("https://") && !(self.srv_allow_http && host.starts_with("http://")) {
-                    self.srv_error = Some("请使用 https://，或勾选「允许局域网明文 HTTP」".into());
-                    cx.notify();
-                    return;
-                }
-                let encrypted_password = if secret.is_empty() {
-                    String::new()
-                } else {
-                    match fm_transfer::protect_secret(&secret) {
-                        Ok(enc) => enc,
-                        Err(e) => {
-                            self.srv_error = Some(e);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                };
-                let entry = WebDavServerSetting {
-                    id: id.clone(),
-                    label: label.clone(),
-                    url: host,
-                    username: user,
-                    encrypted_password,
-                    allow_insecure_http: self.srv_allow_http,
-                    allow_self_signed_tls: self.srv_allow_self_tls,
-                };
-                let _ = self.owner.update(cx, |browser, cx| {
-                    browser.preferences.update(cx, |st, cx| {
-                        st.change(|p| p.transfer.webdav_servers.push(entry), cx);
-                    });
-                    browser.sync_transfer_preferences(cx);
-                    browser.open_remote_webdav(id, cx);
-                });
-                self.add_server_open = false;
-                self.srv_error = None;
-                self.set_notice(format!("已保存并连接 WebDAV：{label}"), false, cx);
-                self.activate_main_window(cx);
-            }
-            ServerModalKind::Sftp => {
-                let port: u16 = port_str.parse().unwrap_or(22);
-                let entry = SftpServerSetting {
-                    id: id.clone(),
-                    label: label.clone(),
-                    host,
-                    port,
-                    username: user,
-                    identity_file: (!secret.is_empty()).then(|| PathBuf::from(secret)),
-                    default_remote_dir: if rdir.is_empty() { "/".into() } else { rdir },
-                };
-                let _ = self.owner.update(cx, |browser, cx| {
-                    browser.preferences.update(cx, |st, cx| {
-                        st.change(|p| p.transfer.sftp_servers.push(entry), cx);
-                    });
-                    browser.sync_transfer_preferences(cx);
-                    browser.open_remote_sftp(id, cx);
-                });
-                self.add_server_open = false;
-                self.srv_error = None;
-                self.set_notice(format!("已保存并连接 SFTP：{label}"), false, cx);
-                self.activate_main_window(cx);
-            }
-        }
-    }
+fn header_icon_button(
+    id: &'static str,
+    icon: AnyElement,
+    tooltip_text: &'static str,
+    active: bool,
+    danger: bool,
+    t: &ThemeSnapshot,
+    radii: ui_style::CornerRadii,
+) -> Stateful<Div> {
+    let tip_theme = t.clone();
+    let active_bg = rgba((t.accent << 8) | 0x22);
+    let hover_bg = if danger {
+        Hsla::from(rgba(0xe8112326))
+    } else {
+        ui_style::surface(t, t.hover)
+    };
+    div()
+        .id(id)
+        .size(px(26.))
+        .flex_none()
+        .rounded(px((radii.control - 1.5).max(4.)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(active, |d| d.bg(active_bg))
+        .hover(move |d| d.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(move |_, cx| {
+            cx.new(|_| ui_style::Hint {
+                text: tooltip_text.into(),
+                theme: tip_theme.clone(),
+            })
+            .into()
+        })
+        .child(icon)
 }
 
 impl Render for TransferHubView {
@@ -808,318 +1294,270 @@ impl Render for TransferHubView {
         let t = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&t);
         let frame_radius = ui_style::sync_popup_corners(window, cx, radii.surface);
-        let divider = ui_style::blend(t.border, t.panel, 0.56);
-        let header_bg = ui_style::blend(t.sidebar, t.panel, 0.45);
+        let divider_rgba = common_header::divider_color(&t);
+        let divider_u32 = ui_style::blend(t.border, t.panel, 0.52);
         let tp = self.preferences.read(cx).prefs.transfer.clone();
         let scanning = self.is_scanning_visual();
 
-        // ── Custom Draggable Titlebar with Animated Refresh & Pin ("置顶") ───────
-        let status_subtitle = if !tp.enabled {
-            "未启用传输服务".to_owned()
-        } else if scanning {
-            "正在扫描局域网与固定 IP…".to_owned()
+        // ── Quick-Preview Style Draggable Titlebar (Icon-Only Actions + Compact 2-Tab Pill) ──
+        let status_tip = if !tp.enabled {
+            "跨设备传输服务未开启".to_owned()
         } else if self.snapshot.running
             && self.snapshot.localsend_port > 0
             && !self.snapshot.local_ip.is_empty()
         {
-            format!("{}:{}", self.snapshot.local_ip, self.snapshot.localsend_port)
+            format!(
+                "本机在线 · {}:{} (QUIC {})",
+                self.snapshot.local_ip, self.snapshot.localsend_port, self.snapshot.fmlink_port
+            )
         } else {
-            "正在准备局域网端口…".to_owned()
+            "正在准备局域网传输服务…".to_owned()
+        };
+        let status_dot_color = if !tp.enabled {
+            t.muted
+        } else if scanning {
+            t.accent
+        } else {
+            0x10b981
         };
 
-        let refresh_icon = {
-            let icon = ui_style::glyph(
-                Glyph::Refresh,
-                13.,
-                if scanning { t.accent } else { t.muted },
-            );
+        let refresh_glyph = {
+            let g = ui_style::glyph(Glyph::Refresh, 13., if scanning { t.accent } else { t.muted });
             if scanning {
-                icon.with_animation(
+                g.with_animation(
                     ("hub-refresh-pulse", self.scan_epoch),
                     Animation::new(Duration::from_millis(650))
                         .repeat()
-                        .with_easing(gpui::pulsating_between(0.35, 1.0)),
+                        .with_easing(gpui::pulsating_between(0.32, 1.0)),
                     |el, delta| el.opacity(delta),
                 )
                 .into_any_element()
             } else {
-                icon.into_any_element()
+                g.into_any_element()
             }
         };
 
-        let pin_active = self.pinned;
-        let header = div()
-            .w_full()
-            .h(px(48.))
-            .flex_none()
-            .px(px(14.))
-            .rounded_t(px(frame_radius))
-            .bg(rgb(header_bg))
-            .border_b_1()
-            .border_color(rgb(divider))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                div()
-                    .size(px(28.))
-                    .flex_none()
-                    .rounded(px(8.))
-                    .bg(rgba((t.accent << 8) | 0x20))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(ui_style::glyph(Glyph::Share, 14., t.accent)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.text))
-                            .child(l10n("极速快传", "極速快傳", "Quick Transfer", "クイック転送")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(if scanning { t.accent } else { t.muted }))
-                            .truncate()
-                            .child(status_subtitle),
-                    ),
-            )
-            // Refresh button with live scanning animation
-            .child(
-                div()
-                    .id("hub-btn-refresh")
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(radii.control))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .when(scanning, |d| d.bg(rgba((t.accent << 8) | 0x1a)))
-                    .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.trigger_scan_with_anim(cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(refresh_icon)
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(if scanning { t.accent } else { t.muted }))
-                            .child(if scanning {
-                                l10n("扫描中", "掃描中", "Scanning", "検索中")
-                            } else {
-                                l10n("刷新", "重新整理", "Scan", "更新")
-                            }),
-                    ),
-            )
-            // Pin / Always-on-Top button ("置顶")
-            .child(
-                div()
-                    .id("hub-btn-pin")
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(radii.control))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .when(pin_active, |d| {
-                        d.bg(rgb(t.accent)).text_color(rgb(t.on_accent))
-                    })
-                    .when(!pin_active, |d| {
-                        d.border_1()
-                            .border_color(rgb(divider))
-                            .bg(ui_style::surface(&t, t.raised))
-                            .text_color(rgb(t.text))
-                            .hover(|s| s.bg(ui_style::surface(&t, t.hover)))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|v, _, window, cx| {
-                        v.toggle_pinned(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(ui_style::glyph(
-                        Glyph::Pin,
-                        11.5,
-                        if pin_active { t.on_accent } else { t.muted },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(if pin_active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(if pin_active {
-                                l10n("已置顶", "已置頂", "Pinned", "固定中")
-                            } else {
-                                l10n("置顶", "置頂", "Pin", "最前面")
-                            }),
-                    ),
-            )
-            // Settings button
-            .child(
-                div()
-                    .id("hub-btn-settings")
-                    .size(px(28.))
-                    .rounded(px(radii.control))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|d| d.bg(ui_style::surface(&t, t.hover)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.open_settings_in_main(cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(ui_style::glyph(Glyph::Settings, 13., t.muted)),
-            )
-            // Close button
-            .child(
-                div()
-                    .id("hub-btn-close")
-                    .size(px(28.))
-                    .rounded(px(radii.control))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .hover(|d| d.bg(rgba(0xe8112328)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, window, _| window.remove_window())
-                    .child(ui_style::glyph(Glyph::Close, 12., t.muted)),
-            );
-
-        // Smooth scanning progress shimmer strip right below titlebar
-        let scan_bar = scanning.then(|| {
-            div()
-                .w_full()
-                .h(px(2.))
-                .flex_none()
-                .bg(rgba((t.accent << 8) | 0x22))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(relative(0.42))
-                        .rounded(px(2.))
-                        .bg(rgb(t.accent))
-                        .with_animation(
-                            ("hub-scan-bar", self.scan_epoch),
-                            Animation::new(Duration::from_millis(1000)).repeat(),
-                            |el, delta| el.ml(relative(delta * 0.65)),
-                        ),
-                )
-        });
-
-        // ── Integrated 3-Tab Segmented Bar ───────────────────────────────────────
-        let tab_btn = |id: &'static str, kind: HubTab, icon: Glyph, label: &'static str, cx: &mut Context<Self>| {
+        let seg_pill = |id: &'static str, kind: HubTab, label: &'static str, cx: &mut Context<Self>| {
             let active = self.tab == kind;
             div()
                 .id(id)
-                .flex_1()
-                .h(px(30.))
-                .rounded(px(radii.control - 1.5))
+                .h(px(22.))
+                .px(px(11.))
+                .rounded_full()
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
                 .when(active, |d| {
                     d.bg(rgb(t.raised))
-                        .border_1()
-                        .border_color(rgb(divider))
                         .shadow(vec![ui_style::elevation::control(&t)])
                 })
                 .when(!active, |d| d.hover(|s| s.bg(ui_style::surface(&t, t.hover))))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    v.set_tab(kind, cx);
+                    v.apply_open_intent(kind, cx);
                     cx.stop_propagation();
                 }))
-                .child(ui_style::glyph(icon, 12.5, if active { t.accent } else { t.muted }))
                 .child(
                     div()
-                        .text_size(px(12.))
-                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(rgb(if active { t.text } else { t.muted }))
                         .child(label),
                 )
         };
 
-        let tab_bar = div()
+        let t_tip = t.clone();
+        let header = div()
             .w_full()
+            .h(px(42.))
             .flex_none()
-            .px(px(14.))
-            .pt(px(10.))
-            .pb(px(6.))
+            .px(px(12.))
+            .rounded_t(px(frame_radius))
+            .bg(ui_style::surface(&t, common_header::chrome_color(&t)))
+            .border_b_1()
+            .border_color(divider_rgba)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .window_control_area(WindowControlArea::Drag)
+            // Left: Minimal title + live status dot (hover shows local IP:port)
             .child(
                 div()
-                    .w_full()
-                    .p(px(3.))
-                    .rounded(px(radii.control))
-                    .bg(rgb(t.panel))
-                    .border_1()
-                    .border_color(rgb(divider))
+                    .id("hub-title-identity")
                     .flex()
                     .items_center()
-                    .gap(px(3.))
-                    .child(tab_btn(
-                        "hub-tab-send",
-                        HubTab::Send,
-                        Glyph::Devices,
-                        l10n("局域网快传", "區域網路快傳", "LAN Send", "LAN 送信"),
-                        cx,
-                    ))
-                    .child(tab_btn(
-                        "hub-tab-qr",
-                        HubTab::QrDrop,
-                        Glyph::QrCode,
-                        l10n("手机扫码", "手機掃碼", "QR Drop", "スマホ QR"),
-                        cx,
-                    ))
-                    .child(tab_btn(
-                        "hub-tab-srv",
-                        HubTab::Servers,
-                        Glyph::Globe,
-                        l10n("WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP", "WebDAV / SFTP"),
-                        cx,
-                    )),
+                    .gap(px(7.))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| ui_style::Hint {
+                            text: status_tip.clone(),
+                            theme: t_tip.clone(),
+                        })
+                        .into()
+                    })
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(rgb(status_dot_color)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(l10n("快传", "快傳", "Transfer", "転送")),
+                    ),
+            )
+            // Center: Sleek Quick-Preview 2-tab pill switcher ("快传" | "扫码")
+            .child(
+                common_header::segmented_track(&t)
+                    .gap(px(2.))
+                    .child(seg_pill("hub-tab-send", HubTab::Send, l10n("快传", "快傳", "Devices", "デバイス"), cx))
+                    .child(seg_pill("hub-tab-qr", HubTab::QrDrop, l10n("扫码", "掃碼", "QR", "QR"), cx)),
+            )
+            // Right: Quick-Preview icon-only controls with hover tooltips
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        header_icon_button(
+                            "hub-btn-refresh",
+                            refresh_glyph,
+                            l10n("刷新扫描局域网与固定 IP", "重新掃描區域網路與固定 IP", "Scan LAN & saved IPs", "デバイスを再スキャン"),
+                            scanning,
+                            false,
+                            &t,
+                            radii,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.trigger_scan_with_anim(cx);
+                            cx.stop_propagation();
+                        })),
+                    )
+                    .child(
+                        header_icon_button(
+                            "hub-btn-add-device",
+                            ui_style::glyph(
+                                Glyph::Add,
+                                13.,
+                                if self.add_panel_open { t.accent } else { t.muted },
+                            )
+                            .into_any_element(),
+                            l10n("添加固定 IP / WebDAV / SFTP", "新增固定 IP / WebDAV / SFTP", "Add IP / WebDAV / SFTP", "IP / WebDAV / SFTP を追加"),
+                            self.add_panel_open,
+                            false,
+                            &t,
+                            radii,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.tab = HubTab::Send;
+                            v.add_panel_open = !v.add_panel_open;
+                            cx.notify();
+                            cx.stop_propagation();
+                        })),
+                    )
+                    .child(common_header::action_divider(&t))
+                    .child(
+                        header_icon_button(
+                            "hub-btn-pin",
+                            ui_style::glyph(
+                                Glyph::Pin,
+                                12.5,
+                                if self.pinned { t.accent } else { t.muted },
+                            )
+                            .into_any_element(),
+                            if self.pinned {
+                                l10n("取消置顶", "取消置頂", "Unpin window", "最前面表示を解除")
+                            } else {
+                                l10n("置顶窗口", "置頂視窗", "Keep on top", "常に最前面に表示")
+                            },
+                            self.pinned,
+                            false,
+                            &t,
+                            radii,
+                        )
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.toggle_pinned(window, cx);
+                            cx.stop_propagation();
+                        })),
+                    )
+                    .child(
+                        header_icon_button(
+                            "hub-btn-settings",
+                            ui_style::glyph(Glyph::Settings, 12.5, t.muted).into_any_element(),
+                            l10n("传输设置", "傳輸設定", "Transfer settings", "転送設定"),
+                            false,
+                            false,
+                            &t,
+                            radii,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.open_settings_in_main(cx);
+                            cx.stop_propagation();
+                        })),
+                    )
+                    .child(
+                        header_icon_button(
+                            "hub-btn-close",
+                            ui_style::glyph(Glyph::Close, 11.5, t.muted).into_any_element(),
+                            l10n("关闭", "關閉", "Close", "閉じる"),
+                            false,
+                            true,
+                            &t,
+                            radii,
+                        )
+                        .on_click(|_, window, _| window.remove_window()),
+                    ),
             );
 
-        // Optional inline status notice banner
+        // Subtle shimmer line during active scan
+        let scan_bar = scanning.then(|| {
+            div()
+                .w_full()
+                .h(px(1.5))
+                .flex_none()
+                .bg(rgba((t.accent << 8) | 0x1c))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(0.38))
+                        .bg(rgb(t.accent))
+                        .with_animation(
+                            ("hub-scan-bar", self.scan_epoch),
+                            Animation::new(Duration::from_millis(950)).repeat(),
+                            |el, delta| el.ml(relative(delta * 0.68)),
+                        ),
+                )
+        });
+
         let notice_banner = self.notice.as_ref().map(|(msg, is_err, _)| {
             let tint = if *is_err { 0xef4444 } else { t.accent };
             div()
-                .mx(px(14.))
-                .mb(px(4.))
+                .mx(px(12.))
+                .mt(px(8.))
                 .px(px(10.))
-                .py(px(6.))
+                .py(px(5.))
                 .rounded(px(radii.control))
                 .bg(rgba((tint << 8) | 0x16))
-                .border_1()
-                .border_color(rgba((tint << 8) | 0x45))
                 .text_size(px(11.5))
                 .text_color(rgb(if *is_err { 0xef4444 } else { t.text }))
                 .child(msg.clone())
         });
 
         let body = match self.tab {
-            HubTab::Send => self.render_send_tab(&t, radii, divider, &tp, cx),
-            HubTab::QrDrop => self.render_qr_tab(&t, radii, divider, &tp, cx),
-            HubTab::Servers => self.render_servers_tab(&t, radii, divider, &tp, cx),
+            HubTab::QrDrop => self.render_qr_tab(&t, radii, divider_rgba, divider_u32, &tp, cx),
+            HubTab::Send | HubTab::Servers => {
+                self.render_send_tab(&t, radii, divider_rgba, divider_u32, &tp, cx)
+            }
         };
 
         div()
@@ -1128,7 +1566,7 @@ impl Render for TransferHubView {
             .size_full()
             .rounded(px(frame_radius))
             .border_1()
-            .border_color(rgb(divider))
+            .border_color(divider_rgba)
             .overflow_hidden()
             .bg(rgb(t.canvas))
             .text_color(rgb(t.text))
@@ -1137,15 +1575,22 @@ impl Render for TransferHubView {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, e: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
-                    window.remove_window();
+                    if v.folder_picker.is_some() {
+                        v.folder_picker = None;
+                        cx.notify();
+                    } else if v.add_panel_open {
+                        v.add_panel_open = false;
+                        cx.notify();
+                    } else {
+                        window.remove_window();
+                    }
                     cx.stop_propagation();
                 }
             }))
             .child(header)
             .children(scan_bar)
-            .child(tab_bar)
             .children(notice_banner)
             .child(body)
     }
@@ -1156,456 +1601,552 @@ impl TransferHubView {
         &self,
         t: &ThemeSnapshot,
         radii: ui_style::CornerRadii,
-        divider: u32,
+        divider_rgba: Rgba,
+        divider_u32: u32,
         tp: &fm_settings::transfer::TransferPreferences,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !tp.enabled {
             return div()
                 .flex_1()
-                .p(px(24.))
+                .p(px(20.))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
                     div()
-                        .size(px(48.))
-                        .rounded(px(14.))
-                        .bg(rgba((t.accent << 8) | 0x18))
+                        .size(px(42.))
+                        .rounded(px(12.))
+                        .bg(rgba((t.accent << 8) | 0x16))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(ui_style::glyph(Glyph::Share, 22., t.accent)),
+                        .child(ui_style::glyph(Glyph::Share, 20., t.accent)),
                 )
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(t.text))
-                        .child("跨设备局域网传输未开启"),
+                        .child("跨设备传输未开启"),
                 )
                 .child(
                     div()
                         .text_center()
                         .text_size(px(12.))
                         .text_color(rgb(t.muted))
-                        .child("开启后即可自动发现同一局域网中的 FilesMate 与 LocalSend 设备，支持拖入即传与右侧远端实时浏览。"),
+                        .child("开启后即可自动发现局域网设备，支持拖入发送、手机扫码与 WebDAV / SFTP。"),
                 )
                 .child(
                     div()
                         .id("hub-enable-now")
                         .px(px(16.))
-                        .py(px(8.))
+                        .py(px(7.))
                         .rounded(px(radii.control))
                         .bg(rgb(t.accent))
                         .cursor_pointer()
-                        .text_size(px(12.5))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(t.on_accent))
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.enable_transfer_from_hub(cx);
                             cx.stop_propagation();
                         }))
-                        .child("立即启用跨设备传输"),
+                        .child("立即启用"),
                 )
                 .into_any_element();
         }
 
-        let effective_targets = self.effective_target_peers(cx);
-        let default_peer_id = tp.default_target_peer_id.clone();
+        let effective_targets = self.effective_targets(cx);
+        let single_target = (effective_targets.len() == 1).then(|| effective_targets[0].clone());
+        let ask_mode = tp.ask_target_on_send;
+        let staged_count = self.staged_paths.len();
 
-        // Build online/discovered peer cards
-        let mut peer_cards: Vec<AnyElement> = Vec::new();
-        for (idx, peer) in self.snapshot.peers.iter().enumerate() {
-            let is_checked = self.selected_peer_ids.contains(&peer.id);
-            let is_default = default_peer_id.as_deref() == Some(peer.id.as_str())
-                || (default_peer_id.is_none()
-                    && self.selected_peer_ids.is_empty()
-                    && effective_targets.first().is_some_and(|e| e.id == peer.id));
-            let is_fm = peer.protocol == ProtocolKind::FilesMateLan;
-            let badge_color = if !peer.online {
-                t.muted
-            } else if is_fm {
-                0x10b981
-            } else {
-                0xf59e0b
-            };
-            let pid_toggle = peer.id.clone();
-            let pid_def = peer.id.clone();
-            let pid_browse = peer.id.clone();
+        let target_summary = if effective_targets.is_empty() {
+            "暂无在线设备（可先拖入暂存或点右上角 + 添加）".to_owned()
+        } else if let Some(target) = &single_target {
+            let folder = self
+                .active_chosen_for(&target.key())
+                .map(|(_, _, l)| l)
+                .unwrap_or_else(|| "默认接收目录".to_owned());
+            format!("{} → {}", target.display_name(), folder)
+        } else {
+            format!("已选 {} 台设备 → 各自默认目录", effective_targets.len())
+        };
 
-            peer_cards.push(
+        // ── 3-Slot Target Folder Selector: [默认接收目录] + [up to 2 recent custom slots] + [自定义…] ──
+        let dest_slots_row: Option<AnyElement> = single_target
+            .as_ref()
+            .filter(|tgt| tgt.supports_custom_folder())
+            .map(|tgt| {
+                let tkey = tgt.key();
+                let active_custom = self.active_chosen_for(&tkey);
+                let is_default = active_custom.is_none();
+                let recent_slots: Vec<CustomTargetSetting> = tp
+                    .recent_custom_targets
+                    .iter()
+                    .filter(|r| r.peer_id == tkey)
+                    .take(2)
+                    .cloned()
+                    .collect();
+                let picker_open = self
+                    .folder_picker
+                    .as_ref()
+                    .is_some_and(|fp| fp.target_key == tkey);
+                let tgt_for_picker = tgt.clone();
+
+                let pill_style = |selected: bool| {
+                    let bg = if selected {
+                        Hsla::from(rgba((t.accent << 8) | 0x1c))
+                    } else {
+                        Hsla::from(rgb(t.canvas))
+                    };
+                    let border = if selected {
+                        Hsla::from(rgba((t.accent << 8) | 0x38))
+                    } else {
+                        Hsla::from(divider_rgba)
+                    };
+                    (bg, border)
+                };
+
+                let (def_bg, def_bd) = pill_style(is_default);
                 div()
-                    .id(("hub-peer-card", idx))
                     .w_full()
-                    .px(px(10.))
-                    .py(px(9.))
-                    .rounded(px(radii.control))
-                    .border_1()
-                    .border_color(rgb(if is_checked {
-                        t.accent
-                    } else {
-                        divider
-                    }))
-                    .bg(if is_checked {
-                        rgba((t.accent << 8) | 0x14)
-                    } else {
-                        rgb(t.panel)
-                    })
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(9.))
-                    .cursor_pointer()
-                    .hover(|d| d.border_color(rgb(t.accent)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(pos) = v.selected_peer_ids.iter().position(|x| x == &pid_toggle) {
-                            v.selected_peer_ids.remove(pos);
-                        } else {
-                            v.selected_peer_ids.push(pid_toggle.clone());
-                        }
-                        v.chosen_target = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }))
-                    // Selection check circle
+                    .gap(px(5.))
+                    // Slot 1: Default Receive Directory
                     .child(
                         div()
-                            .size(px(18.))
-                            .flex_none()
-                            .rounded(px(99.))
+                            .id("hub-dest-default")
+                            .h(px(24.))
+                            .px(px(9.))
+                            .rounded(px(radii.control))
                             .border_1()
-                            .border_color(rgb(if is_checked { t.accent } else { divider }))
-                            .bg(if is_checked {
-                                Hsla::from(rgb(t.accent))
+                            .border_color(def_bd)
+                            .bg(def_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(if is_default {
+                                FontWeight::MEDIUM
                             } else {
-                                Hsla::from(rgb(t.canvas))
+                                FontWeight::NORMAL
                             })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(is_checked, |d| d.child(ui_style::glyph(Glyph::Check, 10., t.on_accent))),
+                            .text_color(rgb(if is_default { t.accent } else { t.muted }))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.chosen_target = None;
+                                v.folder_picker = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
+                            .child("默认接收目录"),
                     )
-                    // Device icon + online status dot
-                    .child(
+                    // Slots 2 & 3: Up to 2 recent temporary custom folders (FIFO/LRU replaced on new choice)
+                    .children(recent_slots.into_iter().enumerate().map(|(i, slot)| {
+                        let is_sel = active_custom.as_ref().is_some_and(|(rid, rel, _)| {
+                            *rid == slot.root_id && *rel == slot.rel_path
+                        });
+                        let (s_bg, s_bd) = pill_style(is_sel);
+                        let tk = tkey.clone();
+                        let rid = slot.root_id.clone();
+                        let rel = slot.rel_path.clone();
+                        let lbl = slot.label.clone();
                         div()
-                            .relative()
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(rgba((badge_color << 8) | 0x1e))
+                            .id(("hub-dest-recent", i))
+                            .h(px(24.))
+                            .max_w(px(124.))
+                            .px(px(8.))
+                            .rounded(px(radii.control))
+                            .border_1()
+                            .border_color(s_bd)
+                            .bg(s_bg)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(4.))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.chosen_target = Some((
+                                    tk.clone(),
+                                    rid.clone(),
+                                    rel.clone(),
+                                    lbl.clone(),
+                                ));
+                                v.folder_picker = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }))
                             .child(ui_style::glyph(
-                                device_glyph(peer.device_kind, peer.protocol),
-                                15.,
-                                badge_color,
+                                Glyph::Folder,
+                                10.5,
+                                if is_sel { t.accent } else { t.muted },
                             ))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(-1.))
-                                    .bottom(px(-1.))
-                                    .size(px(7.))
-                                    .rounded(px(99.))
-                                    .bg(rgb(badge_color)),
-                            ),
-                    )
-                    // Alias & IP
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.text))
-                                            .child(peer.alias.clone()),
-                                    )
-                                    .when(is_default, |d| {
-                                        d.child(
-                                            div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(rgba((t.accent << 8) | 0x1e))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(t.accent))
-                                                .child("默认"),
-                                        )
-                                    }),
-                            )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(11.))
-                                    .text_color(rgb(t.muted))
-                                    .child(format!(
-                                        "{} · {}:{}",
-                                        if is_fm { "FilesMate" } else { "LocalSend" },
-                                        peer.ip,
-                                        peer.localsend_port
-                                    )),
-                            ),
-                    )
-                    // Set Default button
-                    .when(!is_default && peer.online, |d| {
-                        d.child(
-                            div()
-                                .id(("hub-peer-def", idx))
-                                .px(px(6.))
-                                .py(px(3.))
-                                .rounded(px(radii.control - 2.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                .text_size(px(10.5))
-                                .text_color(rgb(t.muted))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    let _ = v.owner.update(cx, |b, cx| {
-                                        b.preferences.update(cx, |st, cx| {
-                                            st.change(
-                                                |p| p.transfer.default_target_peer_id = Some(pid_def.clone()),
-                                                cx,
-                                            );
-                                        });
-                                    });
-                                    v.set_notice("已设为默认发送设备".into(), false, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("设为默认"),
-                        )
-                    })
-                    // Direct Remote Drawer button for FilesMate peers
-                    .when(is_fm && peer.online, |d| {
-                        d.child(
-                            div()
-                                .id(("hub-peer-browse", idx))
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(radii.control - 1.))
-                                .border_1()
-                                .border_color(rgb(divider))
-                                .bg(rgb(t.raised))
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(rgb(t.accent)))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(11.))
-                                .text_color(rgb(t.accent))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.open_peer_in_main_drawer(pid_browse.clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(ui_style::glyph(Glyph::OpenPane, 11., t.accent))
-                                .child("远端浏览"),
-                        )
-                    })
-                    .into_any_element(),
-            );
-        }
-
-        // Also show persisted manual IPs that are currently offline so user sees them clearly
-        for (idx, addr) in tp.saved_manual_peers.iter().enumerate() {
-            let ip_part = addr.split(':').next().unwrap_or(addr.as_str());
-            let already_shown = self
-                .snapshot
-                .peers
-                .iter()
-                .any(|p| p.ip.eq_ignore_ascii_case(ip_part));
-            if already_shown {
-                continue;
-            }
-            let addr_rm = addr.clone();
-            peer_cards.push(
-                div()
-                    .id(("hub-saved-ip", idx))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(radii.control))
-                    .border_1()
-                    .border_color(rgb(divider))
-                    .bg(rgb(t.panel))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(ui_style::glyph(Glyph::Devices, 13., t.muted))
-                    .child(
+                                    .font_weight(if is_sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_sel { t.accent } else { t.text }))
+                                    .child(slot.label),
+                            )
+                    }))
+                    // Final Action Slot: Custom Remote Folder Picker ("自定义…")
+                    .child({
+                        let (c_bg, c_bd) = pill_style(picker_open);
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .text_color(rgb(t.muted))
-                            .child(format!("{addr} · 等待上线（自动扫描）")),
-                    )
-                    .child(
-                        div()
-                            .id(("hub-saved-ip-del", idx))
-                            .size(px(22.))
-                            .rounded(px(6.))
+                            .id("hub-dest-custom-btn")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(radii.control))
+                            .border_1()
+                            .border_color(c_bd)
+                            .bg(c_bg)
                             .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .gap(px(4.))
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                let _ = v.owner.update(cx, |b, cx| {
-                                    b.preferences.update(cx, |st, cx| {
-                                        st.change(
-                                            |p| p.transfer.saved_manual_peers.retain(|a| a != &addr_rm),
-                                            cx,
-                                        );
-                                    });
-                                    b.sync_transfer_preferences(cx);
-                                });
+                                v.open_folder_picker(&tgt_for_picker, cx);
                                 cx.stop_propagation();
                             }))
-                            .child(ui_style::glyph(Glyph::Close, 10., t.muted)),
-                    )
-                    .into_any_element(),
-            );
-        }
+                            .child(ui_style::glyph(
+                                Glyph::Open,
+                                10.5,
+                                if picker_open { t.accent } else { t.muted },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if picker_open { t.accent } else { t.muted }))
+                                    .child("自定义…"),
+                            )
+                    })
+                    .into_any_element()
+            });
 
-        // Target summary & optional pre-selection folder chips
-        let target_summary = if effective_targets.is_empty() {
-            "暂无在线设备（可先拖入文件暂存）".to_owned()
-        } else if effective_targets.len() == 1 {
-            let folder = self
-                .chosen_target
-                .as_ref()
-                .map(|(_, _, l)| l.as_str())
-                .unwrap_or("默认接收目录");
-            format!("目标：{} → {}", effective_targets[0].alias, folder)
-        } else {
-            format!(
-                "群发目标：{} 台设备 → 各自默认接收目录",
-                effective_targets.len()
-            )
-        };
+        // ── Inline Remote Folder Picker (expands cleanly only when "自定义…" is clicked) ──
+        let inline_folder_picker = self.folder_picker.as_ref().map(|fp| {
+            let in_root_list = fp.current_root_id.is_empty();
+            let current_crumb = if in_root_list {
+                "选择对方共享位置".to_owned()
+            } else if fp.current_rel_path.is_empty() {
+                fp.current_root_label.clone()
+            } else {
+                format!("{} / {}", fp.current_root_label, fp.current_rel_path)
+            };
+            let confirm_label = if fp.current_rel_path.is_empty() {
+                fp.current_root_label.clone()
+            } else {
+                fp.current_rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&fp.current_root_label)
+                    .to_owned()
+            };
+            let tk_confirm = fp.target_key.clone();
+            let rid_confirm = fp.current_root_id.clone();
+            let rel_confirm = fp.current_rel_path.clone();
+            let can_confirm = !in_root_list && !fp.loading && fp.error.is_none();
 
-        let quick_folder_chips: Option<AnyElement> = (effective_targets.len() == 1
-            && !effective_targets[0].quick_targets.is_empty())
-        .then(|| {
-            let peer = &effective_targets[0];
-            let is_default_dir = self.chosen_target.is_none();
             div()
                 .w_full()
+                .p(px(8.))
+                .rounded(px(radii.control))
+                .border_1()
+                .border_color(divider_rgba)
+                .bg(rgb(t.canvas))
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.))
+                .flex_col()
+                .gap(px(6.))
+                // Picker breadcrumb bar
                 .child(
                     div()
-                        .id("hub-target-default-dir")
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(radii.control - 2.))
-                        .border_1()
-                        .border_color(rgb(if is_default_dir { t.accent } else { divider }))
-                        .bg(if is_default_dir {
-                            rgba((t.accent << 8) | 0x1a)
-                        } else {
-                            rgb(t.panel)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .when(!in_root_list, |d| {
+                            d.child(
+                                div()
+                                    .id("hub-fp-up")
+                                    .size(px(22.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.picker_go_up(cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::Up, 11., t.text)),
+                            )
                         })
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(rgb(if is_default_dir { t.accent } else { t.muted }))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.chosen_target = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .child("默认接收目录"),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.text))
+                                .child(current_crumb),
+                        )
+                        .when(can_confirm, |d| {
+                            d.child(
+                                div()
+                                    .id("hub-fp-confirm")
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(t.accent))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.on_accent))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.record_recent_custom_target(
+                                            tk_confirm.clone(),
+                                            rid_confirm.clone(),
+                                            rel_confirm.clone(),
+                                            confirm_label.clone(),
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }))
+                                    .child("选定此目录"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("hub-fp-close")
+                                .size(px(22.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.folder_picker = None;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
+                                .child(ui_style::glyph(Glyph::Close, 10., t.muted)),
+                        ),
                 )
-                .children(
-                    peer.quick_targets
-                        .iter()
-                        .filter(|root| root.kind != fm_transfer::RemoteRootKind::Inbox)
-                        .enumerate()
-                        .map(|(i, root)| {
-                    let selected = self
-                        .chosen_target
-                        .as_ref()
-                        .is_some_and(|(rid, _, _)| rid == &root.id);
-                    let rid = root.id.clone();
-                    let label = root.label.clone();
+                // Picker body
+                .child(if fp.loading {
                     div()
-                        .id(("hub-target-folder", i))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(radii.control - 2.))
-                        .border_1()
-                        .border_color(rgb(if selected { t.accent } else { divider }))
-                        .bg(if selected {
-                            rgba((t.accent << 8) | 0x1a)
-                        } else {
-                            rgb(t.panel)
-                        })
-                        .cursor_pointer()
+                        .py(px(10.))
+                        .text_center()
                         .text_size(px(11.))
-                        .text_color(rgb(if selected { t.accent } else { t.text }))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.chosen_target = Some((rid.clone(), String::new(), label.clone()));
-                            cx.notify();
-                            cx.stop_propagation();
+                        .text_color(rgb(t.muted))
+                        .child("正在读取远端目录…")
+                        .into_any_element()
+                } else if fp.needs_pairing {
+                    div()
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.muted))
+                                .child("浏览对方自定义目录需要先完成一次安全配对"),
+                        )
+                        .child(
+                            div()
+                                .id("hub-fp-pair")
+                                .h(px(24.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(t.accent))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.on_accent))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.picker_request_pairing(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(if fp.pairing_busy { "等待确认…" } else { "发起配对" }),
+                        )
+                        .into_any_element()
+                } else if let Some(err) = &fp.error {
+                    div()
+                        .py(px(6.))
+                        .text_size(px(11.))
+                        .text_color(rgb(0xef4444))
+                        .child(err.clone())
+                        .into_any_element()
+                } else if in_root_list {
+                    div()
+                        .id("hub-fp-roots")
+                        .max_h(px(118.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(fp.roots.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(8.))
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.muted))
+                                    .child("对方未开放其他自定义目录"),
+                            )
+                        })
+                        .children(fp.roots.iter().enumerate().map(|(i, root)| {
+                            let rid = root.id.clone();
+                            let rlbl = root.label.clone();
+                            let icon = match root.kind {
+                                RemoteRootKind::Drive => Glyph::DesktopPc,
+                                _ => Glyph::Folder,
+                            };
+                            div()
+                                .id(("hub-fp-root", i))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.picker_enter_dir(
+                                        rid.clone(),
+                                        rlbl.clone(),
+                                        String::new(),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(ui_style::glyph(icon, 12., t.accent))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.text))
+                                        .child(root.label.clone()),
+                                )
+                                .child(ui_style::glyph(Glyph::ChevronRight, 10., t.muted))
                         }))
-                        .child(root.label.clone())
-                }))
-                .into_any_element()
+                        .into_any_element()
+                } else {
+                    let rid_now = fp.current_root_id.clone();
+                    let rlbl_now = fp.current_root_label.clone();
+                    div()
+                        .id("hub-fp-entries")
+                        .max_h(px(118.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .when(fp.entries.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(8.))
+                                    .text_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.muted))
+                                    .child("当前目录无子文件夹，可直接点右上角「选定此目录」"),
+                            )
+                        })
+                        .children(fp.entries.iter().enumerate().map(|(i, entry)| {
+                            let rid = rid_now.clone();
+                            let rlbl = rlbl_now.clone();
+                            let next_rel = entry.rel_path.clone();
+                            div()
+                                .id(("hub-fp-sub", i))
+                                .h(px(25.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.picker_enter_dir(
+                                        rid.clone(),
+                                        rlbl.clone(),
+                                        next_rel.clone(),
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }))
+                                .child(ui_style::glyph(Glyph::Folder, 12., 0xd97706))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.text))
+                                        .child(entry.name.clone()),
+                                )
+                                .child(ui_style::glyph(Glyph::ChevronRight, 10., t.muted))
+                        }))
+                        .into_any_element()
+                })
         });
 
-        let ask_mode = tp.ask_target_on_send;
-        let accent_for_drag = t.accent;
-        let targets_for_send = effective_targets.clone();
-        let staged_count = self.staged_paths.len();
-
-        // Drag-and-Drop Zone (accepts BOTH ExternalPaths & FileDrag!)
-        let drop_zone = div()
+        // ── Compact Polished Drag-and-Drop Launchpad Card ────────────────────────
+        let accent_drag = t.accent;
+        let targets_send = effective_targets.clone();
+        let drop_card = div()
             .id("hub-drop-zone")
             .w_full()
-            .p(px(14.))
+            .p(px(11.))
             .rounded(px(radii.surface))
             .border_1()
-            .border_color(rgb(divider))
+            .border_color(divider_rgba)
             .bg(rgb(t.panel))
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style
-                    .border_color(rgb(accent_for_drag))
-                    .bg(rgba((accent_for_drag << 8) | 0x18))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                s.border_color(rgb(accent_drag))
+                    .bg(rgba((accent_drag << 8) | 0x16))
             })
-            .drag_over::<FileDrag>(move |style, _, _, _| {
-                style
-                    .border_color(rgb(accent_for_drag))
-                    .bg(rgba((accent_for_drag << 8) | 0x18))
+            .drag_over::<FileDrag>(move |s, _, _, _| {
+                s.border_color(rgb(accent_drag))
+                    .bg(rgba((accent_drag << 8) | 0x16))
             })
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 v.stage_paths_for_send(paths.paths().to_vec(), cx);
                 cx.stop_propagation();
             }))
-            .on_drop(cx.listener(|v, _drag: &FileDrag, _, cx| {
+            .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
                 let paths = v
                     .owner
-                    .update(cx, |b, _| b.selected_local_paths_for_transfer())
+                    .update(cx, |b, _| b.drag_source_paths(drag))
                     .unwrap_or_default();
                 v.stage_paths_for_send(paths, cx);
                 cx.stop_propagation();
             }))
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(8.))
+            // Row 1: Target summary + compact send-policy pill
             .child(
                 div()
                     .w_full()
@@ -1626,24 +2167,33 @@ impl TransferHubView {
                     .child(
                         div()
                             .id("hub-toggle-ask-dir")
+                            .h(px(21.))
                             .px(px(7.))
-                            .py(px(2.5))
-                            .rounded(px(radii.control - 2.))
-                            .border_1()
-                            .border_color(rgb(if ask_mode { t.accent } else { divider }))
+                            .rounded_full()
                             .bg(if ask_mode {
-                                rgba((t.accent << 8) | 0x1c)
+                                Hsla::from(rgba((t.accent << 8) | 0x1e))
                             } else {
-                                rgb(t.canvas)
+                                Hsla::from(rgb(t.canvas))
+                            })
+                            .border_1()
+                            .border_color(if ask_mode {
+                                Hsla::from(rgba((t.accent << 8) | 0x38))
+                            } else {
+                                Hsla::from(divider_rgba)
                             })
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
                             .text_size(px(10.5))
                             .text_color(rgb(if ask_mode { t.accent } else { t.muted }))
                             .on_click(cx.listener(|v, _, _, cx| {
                                 let _ = v.owner.update(cx, |b, cx| {
                                     b.preferences.update(cx, |st, cx| {
                                         st.change(
-                                            |p| p.transfer.ask_target_on_send = !p.transfer.ask_target_on_send,
+                                            |p| {
+                                                p.transfer.ask_target_on_send =
+                                                    !p.transfer.ask_target_on_send
+                                            },
                                             cx,
                                         );
                                     });
@@ -1651,97 +2201,113 @@ impl TransferHubView {
                                 cx.notify();
                                 cx.stop_propagation();
                             }))
-                            .child(if ask_mode { "每次询问地址：开" } else { "直发默认地址" }),
+                            .child(if ask_mode { "每次询问" } else { "直发默认" }),
                     ),
             )
-            .children(quick_folder_chips)
+            // Row 2: 3-slot destination selector (only when a single browsable device is active)
+            .children(dest_slots_row)
+            // Optional inline folder picker
+            .children(inline_folder_picker)
+            // Row 3: Smooth, flat inset drop well
             .child(
                 div()
                     .w_full()
-                    .py(px(14.))
                     .px(px(10.))
+                    .py(px(11.))
                     .rounded(px(radii.control))
                     .border_1()
-                    .border_color(rgb(ui_style::blend(t.accent, divider, 0.35)))
+                    .border_color(divider_rgba)
                     .bg(rgb(t.canvas))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.))
-                    .child(ui_style::glyph(Glyph::Upload, 20., t.accent))
+                    .gap(px(7.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.text))
-                            .child(if staged_count > 0 {
-                                format!("已暂存 {staged_count} 个项目，可继续拖入或立即发送")
-                            } else if ask_mode {
-                                "把文件或文件夹拖到此处（发送前先选目录）".into()
-                            } else {
-                                "把文件或文件夹直接拖到此处即可发送".into()
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(ui_style::glyph(Glyph::Upload, 15., t.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
+                                    .child(if staged_count > 0 {
+                                        format!("已暂存 {staged_count} 项，可继续拖入或立即发送")
+                                    } else if ask_mode {
+                                        "拖入文件或文件夹（确认目录后发送）".into()
+                                    } else {
+                                        "把文件或文件夹直接拖到此处发送".into()
+                                    }),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .id("hub-pick-files")
+                                    .h(px(26.))
                                     .px(px(10.))
-                                    .py(px(5.))
                                     .rounded(px(radii.control))
                                     .border_1()
-                                    .border_color(rgb(divider))
+                                    .border_color(divider_rgba)
                                     .bg(rgb(t.raised))
                                     .cursor_pointer()
                                     .hover(|d| d.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
                                     .text_size(px(11.5))
                                     .text_color(rgb(t.text))
                                     .on_click(cx.listener(|v, _, _, cx| {
                                         v.pick_files_to_send(false, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("选择文件…"),
+                                    .child("选择文件"),
                             )
                             .child(
                                 div()
                                     .id("hub-pick-folders")
+                                    .h(px(26.))
                                     .px(px(10.))
-                                    .py(px(5.))
                                     .rounded(px(radii.control))
                                     .border_1()
-                                    .border_color(rgb(divider))
+                                    .border_color(divider_rgba)
                                     .bg(rgb(t.raised))
                                     .cursor_pointer()
                                     .hover(|d| d.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
                                     .text_size(px(11.5))
                                     .text_color(rgb(t.text))
                                     .on_click(cx.listener(|v, _, _, cx| {
                                         v.pick_files_to_send(true, cx);
                                         cx.stop_propagation();
                                     }))
-                                    .child("选择文件夹…"),
+                                    .child("选择文件夹"),
                             )
                             .when(staged_count > 0, |d| {
                                 let staged_send = self.staged_paths.clone();
                                 d.child(
                                     div()
                                         .id("hub-send-staged-now")
-                                        .px(px(12.))
-                                        .py(px(5.))
+                                        .h(px(26.))
+                                        .px(px(11.))
                                         .rounded(px(radii.control))
                                         .bg(rgb(t.accent))
                                         .cursor_pointer()
+                                        .flex()
+                                        .items_center()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t.on_accent))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.dispatch_send(
                                                 staged_send.clone(),
-                                                targets_for_send.clone(),
+                                                targets_send.clone(),
                                                 cx,
                                             );
                                             cx.stop_propagation();
@@ -1751,12 +2317,14 @@ impl TransferHubView {
                                 .child(
                                     div()
                                         .id("hub-clear-staged")
-                                        .px(px(8.))
-                                        .py(px(5.))
+                                        .h(px(26.))
+                                        .px(px(7.))
                                         .rounded(px(radii.control))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                        .text_size(px(11.5))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.))
                                         .text_color(rgb(t.muted))
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.staged_paths.clear();
@@ -1769,52 +2337,910 @@ impl TransferHubView {
                     ),
             );
 
-        // Compact inline Add IP bar
-        let add_ip_bar = div()
-            .w_full()
+        // ── Unified Device & Server List (LAN + WebDAV + SFTP + Offline Saved IPs) ──
+        let default_key = tp.default_target_peer_id.clone();
+        let fallback_default_key = effective_targets.first().map(|x| x.key());
+        let mut device_rows: Vec<AnyElement> = Vec::new();
+
+        // 1. Discovered LAN peers
+        for (idx, peer) in self.snapshot.peers.iter().enumerate() {
+            let key = peer.id.clone();
+            let is_checked = self.selected_target_ids.contains(&key);
+            let is_default = default_key.as_deref() == Some(key.as_str())
+                || (default_key.is_none()
+                    && self.selected_target_ids.is_empty()
+                    && fallback_default_key.as_deref() == Some(key.as_str()));
+            let is_fm = peer.protocol == ProtocolKind::FilesMateLan;
+            let tint = if !peer.online {
+                t.muted
+            } else if is_fm {
+                0x10b981
+            } else {
+                0xf59e0b
+            };
+            let key_toggle = key.clone();
+            let key_def = key.clone();
+            let pid_browse = peer.id.clone();
+            let t_tip = t.clone();
+
+            device_rows.push(
+                self.render_unified_device_row(
+                    ("hub-lan-peer", idx),
+                    is_checked,
+                    is_default,
+                    peer.online,
+                    device_glyph(peer.device_kind, peer.protocol),
+                    tint,
+                    peer.alias.clone(),
+                    if is_fm { "FilesMate" } else { "LocalSend" },
+                    format!("{}:{}", peer.ip, peer.localsend_port),
+                    t,
+                    radii,
+                    divider_rgba,
+                    cx.listener(move |v, _, _, cx| {
+                        v.toggle_select_target(&key_toggle, cx);
+                        cx.stop_propagation();
+                    }),
+                    (!is_default && peer.online).then(|| {
+                        div()
+                            .id(("hub-lan-def", idx))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.set_default_target(key_def.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child("设为默认")
+                            .into_any_element()
+                    }),
+                    (is_fm && peer.online).then(|| {
+                        div()
+                            .id(("hub-lan-browse", idx))
+                            .size(px(26.))
+                            .rounded(px(radii.control - 1.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| ui_style::Hint {
+                                    text: "在右侧远端面板中浏览文件".into(),
+                                    theme: t_tip.clone(),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_peer_in_main_drawer(pid_browse.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::OpenPane, 13., t.accent))
+                            .into_any_element()
+                    }),
+                    None,
+                ),
+            );
+        }
+
+        // 2. Unified WebDAV servers (treated seamlessly as devices!)
+        for (idx, srv) in tp.webdav_servers.iter().enumerate() {
+            let key = format!("webdav:{}", srv.id);
+            let is_checked = self.selected_target_ids.contains(&key);
+            let is_default = default_key.as_deref() == Some(key.as_str())
+                || (default_key.is_none()
+                    && self.selected_target_ids.is_empty()
+                    && fallback_default_key.as_deref() == Some(key.as_str()));
+            let key_toggle = key.clone();
+            let key_def = key.clone();
+            let sid_browse = srv.id.clone();
+            let sid_del = srv.id.clone();
+            let t_tip = t.clone();
+
+            device_rows.push(
+                self.render_unified_device_row(
+                    ("hub-dav-dev", idx),
+                    is_checked,
+                    is_default,
+                    true,
+                    Glyph::Files,
+                    0x3b82f6,
+                    srv.label.clone(),
+                    "WebDAV",
+                    srv.url.clone(),
+                    t,
+                    radii,
+                    divider_rgba,
+                    cx.listener(move |v, _, _, cx| {
+                        v.toggle_select_target(&key_toggle, cx);
+                        cx.stop_propagation();
+                    }),
+                    (!is_default).then(|| {
+                        div()
+                            .id(("hub-dav-def", idx))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.set_default_target(key_def.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child("设为默认")
+                            .into_any_element()
+                    }),
+                    Some(
+                        div()
+                            .id(("hub-dav-browse", idx))
+                            .size(px(26.))
+                            .rounded(px(radii.control - 1.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| ui_style::Hint {
+                                    text: "在右侧远端面板中浏览 WebDAV".into(),
+                                    theme: t_tip.clone(),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_webdav_in_main_drawer(sid_browse.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::OpenPane, 13., 0x3b82f6))
+                            .into_any_element(),
+                    ),
+                    Some(
+                        div()
+                            .id(("hub-dav-del", idx))
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let _ = v.owner.update(cx, |b, cx| {
+                                    b.preferences.update(cx, |st, cx| {
+                                        st.change(
+                                            |p| p.transfer.webdav_servers.retain(|s| s.id != sid_del),
+                                            cx,
+                                        );
+                                    });
+                                    b.sync_transfer_preferences(cx);
+                                });
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::Close, 10., t.muted))
+                            .into_any_element(),
+                    ),
+                ),
+            );
+        }
+
+        // 3. Unified SFTP servers
+        for (idx, srv) in tp.sftp_servers.iter().enumerate() {
+            let key = format!("sftp:{}", srv.id);
+            let is_checked = self.selected_target_ids.contains(&key);
+            let is_default = default_key.as_deref() == Some(key.as_str())
+                || (default_key.is_none()
+                    && self.selected_target_ids.is_empty()
+                    && fallback_default_key.as_deref() == Some(key.as_str()));
+            let key_toggle = key.clone();
+            let key_def = key.clone();
+            let sid_browse = srv.id.clone();
+            let sid_del = srv.id.clone();
+            let t_tip = t.clone();
+
+            device_rows.push(
+                self.render_unified_device_row(
+                    ("hub-sftp-dev", idx),
+                    is_checked,
+                    is_default,
+                    true,
+                    Glyph::Files,
+                    0x8b5cf6,
+                    srv.label.clone(),
+                    "SFTP",
+                    format!("{}@{}:{}", srv.username, srv.host, srv.port),
+                    t,
+                    radii,
+                    divider_rgba,
+                    cx.listener(move |v, _, _, cx| {
+                        v.toggle_select_target(&key_toggle, cx);
+                        cx.stop_propagation();
+                    }),
+                    (!is_default).then(|| {
+                        div()
+                            .id(("hub-sftp-def", idx))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.set_default_target(key_def.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child("设为默认")
+                            .into_any_element()
+                    }),
+                    Some(
+                        div()
+                            .id(("hub-sftp-browse", idx))
+                            .size(px(26.))
+                            .rounded(px(radii.control - 1.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| ui_style::Hint {
+                                    text: "在右侧远端面板中浏览 SFTP".into(),
+                                    theme: t_tip.clone(),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_sftp_in_main_drawer(sid_browse.clone(), cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::OpenPane, 13., 0x8b5cf6))
+                            .into_any_element(),
+                    ),
+                    Some(
+                        div()
+                            .id(("hub-sftp-del", idx))
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let _ = v.owner.update(cx, |b, cx| {
+                                    b.preferences.update(cx, |st, cx| {
+                                        st.change(
+                                            |p| p.transfer.sftp_servers.retain(|s| s.id != sid_del),
+                                            cx,
+                                        );
+                                    });
+                                    b.sync_transfer_preferences(cx);
+                                });
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::Close, 10., t.muted))
+                            .into_any_element(),
+                    ),
+                ),
+            );
+        }
+
+        // 4. Offline saved manual IPs (auto-probed periodically)
+        for (idx, addr) in tp.saved_manual_peers.iter().enumerate() {
+            let ip_part = addr.split(':').next().unwrap_or(addr.as_str());
+            if self
+                .snapshot
+                .peers
+                .iter()
+                .any(|p| p.ip.eq_ignore_ascii_case(ip_part))
+            {
+                continue;
+            }
+            let addr_rm = addr.clone();
+            device_rows.push(
+                div()
+                    .id(("hub-saved-ip", idx))
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .rounded(px(radii.control))
+                    .border_1()
+                    .border_color(divider_rgba)
+                    .bg(rgb(t.panel))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui_style::glyph(Glyph::DesktopPc, 12.5, t.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .child(format!("{addr} · 等待上线")),
+                    )
+                    .child(
+                        div()
+                            .id(("hub-saved-ip-del", idx))
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let _ = v.owner.update(cx, |b, cx| {
+                                    b.preferences.update(cx, |st, cx| {
+                                        st.change(
+                                            |p| {
+                                                p.transfer
+                                                    .saved_manual_peers
+                                                    .retain(|a| a != &addr_rm)
+                                            },
+                                            cx,
+                                        );
+                                    });
+                                    b.sync_transfer_preferences(cx);
+                                });
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::Close, 10., t.muted)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // ── Collapsible Inline "+ 添加设备" Form (Fixed IP / WebDAV / SFTP) ───────
+        let inline_add_panel = self
+            .add_panel_open
+            .then(|| self.render_inline_add_panel(t, radii, divider_rgba, divider_u32, cx));
+
+        // ── Compact Active / Recent Transfer Queue ───────────────────────────────
+        let task_cards = self.render_compact_tasks(t, radii, divider_rgba, cx);
+
+        div()
+            .id("hub-send-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .py(px(10.))
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(10.))
+            .child(drop_card)
+            .children(inline_add_panel)
+            // Unified devices section
             .child(
                 div()
                     .w_full()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().h(px(30.)).child(self.manual_ip_input.clone()))
+                    .flex_col()
+                    .gap(px(6.))
                     .child(
                         div()
-                            .id("hub-add-ip-btn")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(px(radii.control))
-                            .bg(rgb(t.accent))
+                            .w_full()
+                            .px(px(2.))
                             .flex()
                             .items_center()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.on_accent))
-                            .when(!self.manual_busy, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.probe_and_save_manual_ip(cx);
-                                        cx.stop_propagation();
-                                    }))
-                            })
-                            .child(if self.manual_busy { "探测中…" } else { "添加 IP" }),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.muted))
+                                    .child(format!("设备与服务器 · {}", device_rows.len())),
+                            )
+                            .when(!self.add_panel_open, |d| {
+                                d.child(
+                                    div()
+                                        .id("hub-inline-add-link")
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.accent))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.add_panel_open = true;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(ui_style::glyph(Glyph::Add, 10., t.accent))
+                                        .child("添加 IP / 服务器"),
+                                )
+                            }),
+                    )
+                    .when(device_rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(12.))
+                                .rounded(px(radii.control))
+                                .border_1()
+                                .border_color(divider_rgba)
+                                .bg(rgb(t.panel))
+                                .text_center()
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.muted))
+                                .child("未发现附近设备 · 可点右上角「+」添加固定 IP、WebDAV 或 SFTP，或切换「扫码」发给手机"),
+                        )
+                    })
+                    .children(device_rows),
+            )
+            .when(!task_cards.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(2.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.muted))
+                                        .child("最近传输"),
+                                )
+                                .child(
+                                    div()
+                                        .id("hub-clear-finished")
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(t.muted))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            if let Some(svc) = &v.service {
+                                                svc.clear_finished_tasks();
+                                                v.snapshot = svc.snapshot();
+                                            }
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }))
+                                        .child("清空已完成"),
+                                ),
+                        )
+                        .children(task_cards),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn toggle_select_target(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.selected_target_ids.iter().position(|x| x == key) {
+            self.selected_target_ids.remove(pos);
+        } else {
+            self.selected_target_ids.push(key.to_owned());
+        }
+        self.folder_picker = None;
+        cx.notify();
+    }
+
+    fn set_default_target(&mut self, key: String, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |b, cx| {
+            b.preferences.update(cx, |st, cx| {
+                st.change(|p| p.transfer.default_target_peer_id = Some(key.clone()), cx);
+            });
+        });
+        self.set_notice("已设为默认目标".into(), false, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_unified_device_row(
+        &self,
+        id: (&'static str, usize),
+        is_checked: bool,
+        is_default: bool,
+        online: bool,
+        icon: Glyph,
+        tint: u32,
+        name: String,
+        proto_tag: &'static str,
+        subtitle: String,
+        t: &ThemeSnapshot,
+        radii: ui_style::CornerRadii,
+        divider_rgba: Rgba,
+        on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        default_action: Option<AnyElement>,
+        browse_action: Option<AnyElement>,
+        remove_action: Option<AnyElement>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .w_full()
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(radii.control))
+            .border_1()
+            .border_color(if is_checked {
+                Hsla::from(rgba((t.accent << 8) | 0x60))
+            } else {
+                Hsla::from(divider_rgba)
+            })
+            .bg(if is_checked {
+                Hsla::from(rgba((t.accent << 8) | 0x12))
+            } else {
+                Hsla::from(rgb(t.panel))
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgba((t.accent << 8) | 0x68)))
+            .on_click(on_toggle)
+            // Compact check circle
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_checked {
+                        Hsla::from(rgb(t.accent))
+                    } else {
+                        Hsla::from(divider_rgba)
+                    })
+                    .bg(if is_checked {
+                        Hsla::from(rgb(t.accent))
+                    } else {
+                        Hsla::from(rgb(t.canvas))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_checked, |d| {
+                        d.child(ui_style::glyph(Glyph::Check, 9.5, t.on_accent))
+                    }),
+            )
+            // Clean soft-tinted icon badge (no crosshair/globe!)
+            .child(
+                div()
+                    .relative()
+                    .size(px(28.))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .bg(rgba((tint << 8) | 0x1a))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui_style::glyph(icon, 14., tint))
+                    .when(online, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(-1.))
+                                .bottom(px(-1.))
+                                .size(px(6.5))
+                                .rounded_full()
+                                .bg(rgb(tint)),
+                        )
+                    }),
+            )
+            // Name + protocol tag + address
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(name),
+                            )
+                            .when(is_default, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(4.5))
+                                        .py(px(0.5))
+                                        .rounded(px(4.))
+                                        .bg(rgba((t.accent << 8) | 0x1c))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.accent))
+                                        .child("默认"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .child(format!("{proto_tag} · {subtitle}")),
                     ),
             )
-            .when_some(self.manual_error.clone(), |d, err| {
-                d.child(div().text_size(px(11.)).text_color(rgb(0xef4444)).child(err))
-            });
+            .children(default_action)
+            .children(browse_action)
+            .children(remove_action)
+            .into_any_element()
+    }
 
-        // Integrated active / recent transfer queue cards
-        let task_cards: Vec<AnyElement> = self
-            .snapshot
+    fn render_inline_add_panel(
+        &self,
+        t: &ThemeSnapshot,
+        radii: ui_style::CornerRadii,
+        divider_rgba: Rgba,
+        divider_u32: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mode_pill = |id: &'static str, kind: AddDeviceKind, label: &'static str, cx: &mut Context<Self>| {
+            let active = self.add_kind == kind;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(24.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(active, |d| {
+                    d.bg(rgb(t.raised))
+                        .shadow(vec![ui_style::elevation::control(t)])
+                })
+                .when(!active, |d| d.hover(|s| s.bg(ui_style::surface(t, t.hover))))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.set_add_kind(kind, cx);
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if active { t.text } else { t.muted }))
+                        .child(label),
+                )
+        };
+
+        let form_body = match self.add_kind {
+            AddDeviceKind::FixedIp => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(28.))
+                                .child(self.manual_ip_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("hub-add-ip-btn")
+                                .h(px(28.))
+                                .px(px(11.))
+                                .rounded(px(radii.control))
+                                .bg(rgb(t.accent))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.on_accent))
+                                .when(!self.manual_busy, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.probe_and_save_manual_ip(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                })
+                                .child(if self.manual_busy { "探测中…" } else { "添加" }),
+                        ),
+                )
+                .when_some(self.manual_error.clone(), |d, err| {
+                    d.child(div().text_size(px(10.5)).text_color(rgb(0xef4444)).child(err))
+                })
+                .into_any_element(),
+            AddDeviceKind::WebDav | AddDeviceKind::Sftp => {
+                let is_dav = self.add_kind == AddDeviceKind::WebDav;
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().w_full().h(px(28.)).child(self.srv_label.clone()))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().h(px(28.)).child(self.srv_host.clone()))
+                            .when(!is_dav, |d| {
+                                d.child(div().w(px(64.)).h(px(28.)).child(self.srv_port.clone()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().h(px(28.)).child(self.srv_user.clone()))
+                            .child(div().flex_1().h(px(28.)).child(self.srv_secret.clone())),
+                    )
+                    .when(!is_dav, |d| {
+                        d.child(div().w_full().h(px(28.)).child(self.srv_dir.clone()))
+                    })
+                    .when(is_dav, |d| {
+                        let allow_http = self.srv_allow_http;
+                        let allow_self = self.srv_allow_self_tls;
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .id("hub-srv-http")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(if allow_http { t.accent } else { t.muted }))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.srv_allow_http = !v.srv_allow_http;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(if allow_http { "☑ 允许局域网 HTTP" } else { "☐ 允许局域网 HTTP" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("hub-srv-self-tls")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(if allow_self { t.accent } else { t.muted }))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.srv_allow_self_tls = !v.srv_allow_self_tls;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(if allow_self { "☑ 信任自签名证书" } else { "☐ 信任自签名证书" }),
+                                ),
+                        )
+                    })
+                    .when_some(self.srv_error.clone(), |d, err| {
+                        d.child(div().text_size(px(10.5)).text_color(rgb(0xef4444)).child(err))
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("hub-srv-cancel")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(radii.control))
+                                    .border_1()
+                                    .border_color(rgb(divider_u32))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.muted))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.add_panel_open = false;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("hub-srv-save")
+                                    .h(px(26.))
+                                    .px(px(12.))
+                                    .rounded(px(radii.control))
+                                    .bg(rgb(t.accent))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.on_accent))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.save_inline_server(cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child("保存设备"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .w_full()
+            .p(px(10.))
+            .rounded(px(radii.surface))
+            .border_1()
+            .border_color(divider_rgba)
+            .bg(rgb(t.panel))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(2.))
+                    .rounded(px(radii.control))
+                    .bg(rgb(t.canvas))
+                    .border_1()
+                    .border_color(divider_rgba)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(mode_pill("hub-add-kind-ip", AddDeviceKind::FixedIp, "固定 IP", cx))
+                    .child(mode_pill("hub-add-kind-dav", AddDeviceKind::WebDav, "WebDAV", cx))
+                    .child(mode_pill("hub-add-kind-sftp", AddDeviceKind::Sftp, "SFTP", cx)),
+            )
+            .child(form_body)
+            .into_any_element()
+    }
+
+    fn render_compact_tasks(
+        &self,
+        t: &ThemeSnapshot,
+        radii: ui_style::CornerRadii,
+        divider_rgba: Rgba,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.snapshot
             .tasks
             .iter()
-            .take(5)
+            .take(4)
             .enumerate()
             .map(|(idx, task)| {
                 let tid = task.id.clone();
@@ -1848,10 +3274,11 @@ impl TransferHubView {
                 div()
                     .id(("hub-task-card", idx))
                     .w_full()
-                    .p(px(9.))
+                    .px(px(9.))
+                    .py(px(7.))
                     .rounded(px(radii.control))
                     .border_1()
-                    .border_color(rgb(divider))
+                    .border_color(divider_rgba)
                     .bg(rgb(t.panel))
                     .flex()
                     .flex_col()
@@ -1867,7 +3294,7 @@ impl TransferHubView {
                                 } else {
                                     Glyph::Download
                                 },
-                                12.,
+                                11.5,
                                 color,
                             ))
                             .child(
@@ -1892,9 +3319,9 @@ impl TransferHubView {
                                 d.child(
                                     div()
                                         .id(("hub-task-cancel", idx))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(5.))
+                                        .px(px(5.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                                         .text_size(px(10.5))
@@ -1914,9 +3341,9 @@ impl TransferHubView {
                                     d.child(
                                         div()
                                             .id(("hub-task-open", idx))
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(5.))
+                                            .px(px(5.))
+                                            .py(px(1.5))
+                                            .rounded(px(4.))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                                             .text_size(px(10.5))
@@ -1928,7 +3355,7 @@ impl TransferHubView {
                                                 v.activate_main_window(cx);
                                                 cx.stop_propagation();
                                             }))
-                                            .child("打开目录"),
+                                            .child("打开"),
                                     )
                                 },
                             ),
@@ -1936,8 +3363,8 @@ impl TransferHubView {
                     .child(
                         div()
                             .w_full()
-                            .h(px(4.))
-                            .rounded(px(99.))
+                            .h(px(3.))
+                            .rounded_full()
                             .bg(rgb(t.canvas))
                             .overflow_hidden()
                             .child(div().h_full().w(relative(task.progress_ratio())).bg(rgb(color))),
@@ -1955,148 +3382,50 @@ impl TransferHubView {
                     )
                     .into_any_element()
             })
-            .collect();
-
-        div()
-            .id("hub-send-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(14.))
-            .py(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(drop_zone)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.muted))
-                                    .child(format!(
-                                        "局域网与固定 IP 设备（勾选可群发，不选发默认设备）· {} 台",
-                                        peer_cards.len()
-                                    )),
-                            ),
-                    )
-                    .when(peer_cards.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .px(px(12.))
-                                .py(px(14.))
-                                .rounded(px(radii.control))
-                                .border_1()
-                                .border_color(rgb(divider))
-                                .bg(rgb(t.panel))
-                                .text_center()
-                                .text_size(px(11.5))
-                                .text_color(rgb(t.muted))
-                                .child("暂未发现局域网内其他 FilesMate 或 LocalSend 设备；可在下方输入对方 IP 添加，或切换「手机扫码」免装 App 传文件。"),
-                        )
-                    })
-                    .children(peer_cards),
-            )
-            .child(add_ip_bar)
-            .when(!task_cards.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.muted))
-                                        .child("最近传输进度"),
-                                )
-                                .child(
-                                    div()
-                                        .id("hub-clear-finished")
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(t.muted))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            if let Some(svc) = &v.service {
-                                                svc.clear_finished_tasks();
-                                                v.snapshot = svc.snapshot();
-                                            }
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }))
-                                        .child("清空已完成"),
-                                ),
-                        )
-                        .children(task_cards),
-                )
-            })
-            .into_any_element()
+            .collect()
     }
 
     fn render_qr_tab(
         &self,
         t: &ThemeSnapshot,
         radii: ui_style::CornerRadii,
-        divider: u32,
+        divider_rgba: Rgba,
+        _divider_u32: u32,
         tp: &fm_settings::transfer::TransferPreferences,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !tp.enabled {
             return div()
                 .flex_1()
-                .p(px(24.))
+                .p(px(20.))
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(12.))
-                .child(ui_style::glyph(Glyph::QrCode, 28., t.accent))
+                .gap(px(10.))
+                .child(ui_style::glyph(Glyph::QrCode, 26., t.accent))
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("手机免装 App 扫码互传"),
+                        .child("手机扫码免装 App 互传"),
                 )
                 .child(
                     div()
                         .text_center()
-                        .text_size(px(12.))
+                        .text_size(px(11.5))
                         .text_color(rgb(t.muted))
-                        .child("开启传输服务后即可生成局域网临时网页二维码，用手机扫码即可直接从电脑下载或向电脑传图/传文件。"),
+                        .child("开启传输服务后自动生成局域网二维码，手机扫码即可收发文件。"),
                 )
                 .child(
                     div()
                         .id("hub-qr-enable")
                         .px(px(16.))
-                        .py(px(8.))
+                        .py(px(7.))
                         .rounded(px(radii.control))
                         .bg(rgb(t.accent))
                         .cursor_pointer()
-                        .text_size(px(12.5))
+                        .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(t.on_accent))
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -2110,14 +3439,14 @@ impl TransferHubView {
 
         let wd = self.snapshot.web_drop.clone();
         let qr_widget = wd.as_ref().and_then(|s| encode_qr(&s.url)).map(|matrix| {
-            let cell = (184.0 / matrix.size as f32).floor().max(3.0);
+            let cell = (164.0 / matrix.size as f32).floor().max(3.0);
             let total_px = cell * matrix.size as f32;
             div()
-                .p(px(14.))
-                .rounded(px(14.))
+                .p(px(12.))
+                .rounded(px(12.))
                 .bg(rgb(0xffffff))
                 .border_1()
-                .border_color(rgb(divider))
+                .border_color(divider_rgba)
                 .shadow_sm()
                 .child(
                     div()
@@ -2131,9 +3460,11 @@ impl TransferHubView {
                                 .flex()
                                 .flex_row()
                                 .children((0..matrix.size).map(|x| {
-                                    div()
-                                        .size(px(cell))
-                                        .bg(rgb(if matrix.get(x, y) { 0x111827 } else { 0xffffff }))
+                                    div().size(px(cell)).bg(rgb(if matrix.get(x, y) {
+                                        0x111827
+                                    } else {
+                                        0xffffff
+                                    }))
                                 }))
                         })),
                 )
@@ -2142,12 +3473,12 @@ impl TransferHubView {
         let url_text = wd
             .as_ref()
             .map(|s| s.url.clone())
-            .unwrap_or_else(|| "正在启动本地临时网页服务…".into());
+            .unwrap_or_else(|| "正在生成局域网链接…".into());
         let url_copy = url_text.clone();
         let copied = self.qr_copied;
         let stats = wd.as_ref().map(|s| {
             format!(
-                "供手机下载：{} 个文件 · 已被下载 {} 次 · 收到手机上传 {} 个文件",
+                "分享 {} · 已下载 {} · 收到上传 {}",
                 s.shared_files.len(),
                 s.downloaded_count,
                 s.uploaded_count
@@ -2160,23 +3491,33 @@ impl TransferHubView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(16.))
+            .px(px(14.))
             .py(px(12.))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
+            .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 v.add_qr_share_files(paths.paths().to_vec(), cx);
+                cx.stop_propagation();
+            }))
+            .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
+                let paths = v
+                    .owner
+                    .update(cx, |b, _| b.drag_source_paths(drag))
+                    .unwrap_or_default();
+                v.add_qr_share_files(paths, cx);
                 cx.stop_propagation();
             }))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(12.))
+            .justify_center()
+            .gap(px(10.))
             .child(
                 div()
                     .text_center()
-                    .text_size(px(12.))
+                    .text_size(px(11.5))
                     .text_color(rgb(t.muted))
-                    .child("手机与电脑在同一 Wi-Fi 下，用手机相机 / 微信 / 浏览器扫码即可免装 App 双向收发文件（也可直接拖文件到此处供手机下载）"),
+                    .child("同 Wi-Fi 扫码双向收发 · 拖入文件实时同步（走浏览器下载目录）"),
             )
             .children(qr_widget)
             .when(wd.is_none(), |d| {
@@ -2195,18 +3536,23 @@ impl TransferHubView {
                             v.ensure_qr_started(cx);
                             cx.stop_propagation();
                         }))
-                        .child(if self.qr_starting { "正在生成二维码…" } else { "启动扫码网页服务" }),
+                        .child(if self.qr_starting {
+                            "正在生成二维码…"
+                        } else {
+                            "启动扫码网页"
+                        }),
                 )
             })
             .when(wd.is_some(), |d| {
                 d.child(
                     div()
                         .w_full()
-                        .px(px(10.))
-                        .py(px(7.))
+                        .h(px(34.))
+                        .pl(px(10.))
+                        .pr(px(4.))
                         .rounded(px(radii.control))
                         .border_1()
-                        .border_color(rgb(divider))
+                        .border_color(divider_rgba)
                         .bg(rgb(t.panel))
                         .flex()
                         .items_center()
@@ -2224,51 +3570,54 @@ impl TransferHubView {
                         .child(
                             div()
                                 .id("hub-qr-copy")
+                                .h(px(26.))
                                 .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(radii.control - 1.))
+                                .rounded(px(radii.control - 1.5))
                                 .bg(rgb(t.accent))
                                 .cursor_pointer()
-                                .text_size(px(11.5))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(t.on_accent))
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        url_copy.clone(),
+                                    ));
                                     v.qr_copied = true;
-                                    v.set_notice("已复制局域网访问链接".into(), false, cx);
+                                    v.set_notice("已复制链接".into(), false, cx);
                                     cx.stop_propagation();
                                 }))
-                                .child(if copied { "已复制" } else { "复制链接" }),
+                                .child(if copied { "已复制" } else { "复制" }),
                         ),
                 )
-                .when_some(stats, |col, st| {
-                    col.child(
+                .when_some(stats, |d, st| {
+                    d.child(
                         div()
-                            .text_center()
-                            .text_size(px(11.5))
+                            .text_size(px(11.))
                             .text_color(rgb(t.muted))
                             .child(st),
                     )
                 })
                 .child(
                     div()
-                        .w_full()
                         .flex()
                         .items_center()
-                        .justify_center()
                         .gap(px(8.))
                         .child(
                             div()
                                 .id("hub-qr-add-files")
+                                .h(px(28.))
                                 .px(px(12.))
-                                .py(px(6.))
                                 .rounded(px(radii.control))
                                 .border_1()
-                                .border_color(rgb(divider))
+                                .border_color(divider_rgba)
                                 .bg(rgb(t.raised))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                .text_size(px(12.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
                                 .text_color(rgb(t.text))
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.pick_files_to_send(false, cx);
@@ -2279,12 +3628,15 @@ impl TransferHubView {
                         .child(
                             div()
                                 .id("hub-qr-stop")
-                                .px(px(12.))
-                                .py(px(6.))
+                                .h(px(28.))
+                                .px(px(11.))
                                 .rounded(px(radii.control))
-                                .bg(rgba((0xef4444 << 8) | 0x1a))
+                                .bg(rgba((0xef4444 << 8) | 0x16))
                                 .cursor_pointer()
-                                .text_size(px(12.))
+                                .hover(|s| s.bg(rgba((0xef4444 << 8) | 0x24)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
                                 .text_color(rgb(0xef4444))
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     if let Some(svc) = &v.service {
@@ -2292,442 +3644,13 @@ impl TransferHubView {
                                         v.snapshot = svc.snapshot();
                                     }
                                     v.qr_shared_paths.clear();
-                                    v.set_notice("已关闭临时网页共享".into(), false, cx);
+                                    cx.notify();
                                     cx.stop_propagation();
                                 }))
                                 .child("停止共享"),
                         ),
                 )
             })
-            .into_any_element()
-    }
-
-    fn render_servers_tab(
-        &self,
-        t: &ThemeSnapshot,
-        radii: ui_style::CornerRadii,
-        divider: u32,
-        tp: &fm_settings::transfer::TransferPreferences,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for (idx, srv) in tp.webdav_servers.iter().enumerate() {
-            let sid_open = srv.id.clone();
-            let sid_del = srv.id.clone();
-            cards.push(
-                div()
-                    .id(("hub-dav-card", idx))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(9.))
-                    .rounded(px(radii.control))
-                    .border_1()
-                    .border_color(rgb(divider))
-                    .bg(rgb(t.panel))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(rgba((0x3b82f6 << 8) | 0x1c))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(ui_style::glyph(Glyph::Globe, 13.5, 0x3b82f6)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(srv.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(t.muted))
-                                    .child(format!("WebDAV · {}", srv.url)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("hub-dav-open", idx))
-                            .px(px(9.))
-                            .py(px(4.))
-                            .rounded(px(radii.control - 1.))
-                            .bg(rgb(t.accent))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.on_accent))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.open_webdav_in_main_drawer(sid_open.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child("远端浏览"),
-                    )
-                    .child(
-                        div()
-                            .id(("hub-dav-del", idx))
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let _ = v.owner.update(cx, |b, cx| {
-                                    b.preferences.update(cx, |st, cx| {
-                                        st.change(
-                                            |p| p.transfer.webdav_servers.retain(|x| x.id != sid_del),
-                                            cx,
-                                        );
-                                    });
-                                    b.sync_transfer_preferences(cx);
-                                });
-                                cx.stop_propagation();
-                            }))
-                            .child(ui_style::glyph(Glyph::Close, 10.5, t.muted)),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        for (idx, srv) in tp.sftp_servers.iter().enumerate() {
-            let sid_open = srv.id.clone();
-            let sid_del = srv.id.clone();
-            cards.push(
-                div()
-                    .id(("hub-sftp-card", idx))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(9.))
-                    .rounded(px(radii.control))
-                    .border_1()
-                    .border_color(rgb(divider))
-                    .bg(rgb(t.panel))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(rgba((0x8b5cf6 << 8) | 0x1c))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(ui_style::glyph(Glyph::Globe, 13.5, 0x8b5cf6)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(srv.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(t.muted))
-                                    .child(format!("SFTP · {}@{}:{}", srv.username, srv.host, srv.port)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("hub-sftp-open", idx))
-                            .px(px(9.))
-                            .py(px(4.))
-                            .rounded(px(radii.control - 1.))
-                            .bg(rgb(t.accent))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(t.on_accent))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.open_sftp_in_main_drawer(sid_open.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child("远端浏览"),
-                    )
-                    .child(
-                        div()
-                            .id(("hub-sftp-del", idx))
-                            .size(px(24.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let _ = v.owner.update(cx, |b, cx| {
-                                    b.preferences.update(cx, |st, cx| {
-                                        st.change(
-                                            |p| p.transfer.sftp_servers.retain(|x| x.id != sid_del),
-                                            cx,
-                                        );
-                                    });
-                                    b.sync_transfer_preferences(cx);
-                                });
-                                cx.stop_propagation();
-                            }))
-                            .child(ui_style::glyph(Glyph::Close, 10.5, t.muted)),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let is_dav = self.server_kind == ServerModalKind::WebDav;
-        let show_form = self.add_server_open || cards.is_empty();
-        let field = |label: &'static str, inp: Entity<input::Input>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(label))
-                .child(div().w_full().h(px(30.)).child(inp))
-        };
-
-        let inline_form = show_form.then(|| {
-            div()
-                .w_full()
-                .p(px(12.))
-                .rounded(px(radii.surface))
-                .border_1()
-                .border_color(rgb(divider))
-                .bg(rgb(t.panel))
-                .flex()
-                .flex_col()
-                .gap(px(9.))
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(3.))
-                        .rounded(px(radii.control))
-                        .bg(rgb(t.canvas))
-                        .border_1()
-                        .border_color(rgb(divider))
-                        .flex()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .id("hub-srv-kind-dav")
-                                .flex_1()
-                                .py(px(5.))
-                                .rounded(px(radii.control - 2.))
-                                .text_center()
-                                .cursor_pointer()
-                                .bg(if is_dav {
-                                    Hsla::from(rgb(t.accent))
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_size(px(11.5))
-                                .font_weight(if is_dav { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                .text_color(rgb(if is_dav { t.on_accent } else { t.muted }))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.set_server_kind(ServerModalKind::WebDav, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("WebDAV (NAS / Alist)"),
-                        )
-                        .child(
-                            div()
-                                .id("hub-srv-kind-sftp")
-                                .flex_1()
-                                .py(px(5.))
-                                .rounded(px(radii.control - 2.))
-                                .text_center()
-                                .cursor_pointer()
-                                .bg(if !is_dav {
-                                    Hsla::from(rgb(t.accent))
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_size(px(11.5))
-                                .font_weight(if !is_dav { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                .text_color(rgb(if !is_dav { t.on_accent } else { t.muted }))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.set_server_kind(ServerModalKind::Sftp, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("SFTP (SSH 服务器)"),
-                        ),
-                )
-                .child(field("服务器名称", self.srv_label.clone()))
-                .child(field(
-                    if is_dav { "WebDAV 地址 (URL)" } else { "主机名 / IP" },
-                    self.srv_host.clone(),
-                ))
-                .when(!is_dav, |d| d.child(field("端口", self.srv_port.clone())))
-                .child(field("用户名", self.srv_user.clone()))
-                .child(field(
-                    if is_dav { "密码（Windows DPAPI 本机加密）" } else { "SSH 私钥路径（可选）" },
-                    self.srv_secret.clone(),
-                ))
-                .when(!is_dav, |d| d.child(field("默认远端目录", self.srv_dir.clone())))
-                .when(is_dav, |d| {
-                    let allow_http = self.srv_allow_http;
-                    let allow_self = self.srv_allow_self_tls;
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .id("hub-srv-http")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.muted))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.srv_allow_http = !v.srv_allow_http;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(if allow_http { "☑" } else { "☐" })
-                                    .child("允许明文 HTTP（仅局域网受信任环境）"),
-                            )
-                            .child(
-                                div()
-                                    .id("hub-srv-self-tls")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.muted))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.srv_allow_self_tls = !v.srv_allow_self_tls;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(if allow_self { "☑" } else { "☐" })
-                                    .child("信任自签名 HTTPS 证书（家庭 NAS）"),
-                            ),
-                    )
-                })
-                .when_some(self.srv_error.clone(), |d, err| {
-                    d.child(div().text_size(px(11.5)).text_color(rgb(0xef4444)).child(err))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .pt(px(2.))
-                        .when(!cards.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id("hub-srv-cancel")
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .rounded(px(radii.control))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(t.muted))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.add_server_open = false;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }))
-                                    .child("收起"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("hub-srv-save")
-                                .px(px(14.))
-                                .py(px(6.))
-                                .rounded(px(radii.control))
-                                .bg(rgb(t.accent))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(t.on_accent))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.save_inline_server(cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("保存并打开远端浏览"),
-                        ),
-                )
-        });
-
-        div()
-            .id("hub-servers-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(14.))
-            .py(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .when(!cards.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.muted))
-                                .child("已保存的远程服务器"),
-                        )
-                        .when(!self.add_server_open, |row| {
-                            row.child(
-                                div()
-                                    .id("hub-srv-add-toggle")
-                                    .px(px(9.))
-                                    .py(px(4.))
-                                    .rounded(px(radii.control - 1.))
-                                    .border_1()
-                                    .border_color(rgb(divider))
-                                    .bg(rgb(t.raised))
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(rgb(t.accent)))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.accent))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.add_server_open = true;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    }))
-                                    .child("+ 添加服务器"),
-                            )
-                        }),
-                )
-            })
-            .children(cards)
-            .children(inline_form)
             .into_any_element()
     }
 }

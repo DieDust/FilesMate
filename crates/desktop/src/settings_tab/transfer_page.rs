@@ -205,6 +205,11 @@ impl Browser {
                 )
         };
 
+        let receive_note = format!(
+            "{}{}",
+            l10n("当前默认保存至：", "目前預設儲存至：", "Current inbox: ", "現在の保存先: "),
+            receive_dir.to_string_lossy()
+        );
         let receive_actions = div()
             .flex()
             .items_center()
@@ -336,15 +341,7 @@ impl Browser {
                                         l10n("默认接收文件夹", "預設接收資料夾", "Default Receive Folder", "既定の受信フォルダー"),
                                         cx,
                                     ))
-                                    .child(self.settings_note(
-                                        l10n(
-                                            "其他设备通过快传或手机扫码发送过来的文件将默认保存到此目录",
-                                            "其他裝置透過快傳或手機掃碼傳送過來的檔案將預設儲存到此目錄",
-                                            "Incoming files from peers and QR Web Drop are saved here by default",
-                                            "他デバイスや QR 経由で受信したファイルの既定保存先です",
-                                        ),
-                                        cx,
-                                    )),
+                                    .child(self.settings_note(&receive_note, cx)),
                             )
                             .child(receive_actions),
                     )
@@ -822,7 +819,7 @@ impl Browser {
             server_rows.push(self.transfer_native_item_row(
                 &srv.label,
                 &format!("WebDAV · {}", srv.url),
-                Glyph::Globe,
+                Glyph::Files,
                 0x3b82f6,
                 vec![
                     self.settings_button(
@@ -854,7 +851,7 @@ impl Browser {
             server_rows.push(self.transfer_native_item_row(
                 &srv.label,
                 &format!("SFTP · {}@{}:{}", srv.username, srv.host, srv.port),
-                Glyph::Globe,
+                Glyph::Files,
                 0x8b5cf6,
                 vec![
                     self.settings_button(
@@ -932,7 +929,7 @@ impl Browser {
             .child(self.settings_card_with_icon(
                 "transfer-servers",
                 l10n("远程服务器（WebDAV / SFTP）", "遠端伺服器（WebDAV / SFTP）", "Remote Servers (WebDAV / SFTP)", "リモートサーバー (WebDAV / SFTP)"),
-                Some(Glyph::Globe),
+                Some(Glyph::Files),
                 width,
                 servers_body,
                 cx,

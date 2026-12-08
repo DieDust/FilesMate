@@ -158,15 +158,22 @@ pub(crate) fn config_from_settings(
 
 pub(crate) fn device_glyph(kind: DeviceKind, protocol: ProtocolKind) -> Glyph {
     match protocol {
-        ProtocolKind::WebDav | ProtocolKind::Sftp => Glyph::Globe,
+        ProtocolKind::WebDav | ProtocolKind::Sftp => Glyph::Files,
         ProtocolKind::WebDrop => Glyph::QrCode,
         _ => match kind {
             DeviceKind::Mobile | DeviceKind::Tablet => Glyph::Phone,
-            DeviceKind::Server => Glyph::Globe,
+            DeviceKind::Server => Glyph::Files,
             DeviceKind::Web => Glyph::QrCode,
             DeviceKind::Desktop | DeviceKind::Laptop => Glyph::DesktopPc,
         },
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteSortCol {
+    Name,
+    Size,
+    Modified,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +224,10 @@ pub(crate) struct RemoteDrawerState {
     pub current_rel_path: String,
     pub entries: Vec<RemoteEntry>,
     pub selected_rel: Option<String>,
+    pub sort_col: RemoteSortCol,
+    pub sort_asc: bool,
+    pub context_menu: Option<(Point<Pixels>, Option<String>)>,
+    pub focus: FocusHandle,
     pub loading: bool,
     pub error: Option<String>,
     pub needs_pairing: bool,
@@ -244,6 +255,10 @@ impl RemoteDrawerState {
             current_rel_path: String::new(),
             entries: Vec::new(),
             selected_rel: None,
+            sort_col: RemoteSortCol::Name,
+            sort_asc: true,
+            context_menu: None,
+            focus: cx.focus_handle(),
             loading: false,
             error: None,
             needs_pairing: false,
@@ -624,6 +639,179 @@ impl Browser {
         self.open_transfer_hub_window(sources, HubTab::Send, cx);
     }
 
+    pub(crate) fn open_quick_send_for_target(
+        &mut self,
+        sources: Vec<PathBuf>,
+        target_key: String,
+        open_picker: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.read(cx).prefs.transfer.enabled {
+            self.init_transfer_runtime(cx);
+        }
+        self.dismiss_transfer_popups(cx);
+        let owner = cx.weak_entity();
+        let prefs = self.preferences.clone();
+        let theme = self.theme.clone();
+        cx.defer(move |cx| {
+            hub_window::open_or_focus_hub_targeted(
+                owner,
+                prefs,
+                theme,
+                sources,
+                target_key,
+                open_picker,
+                cx,
+            );
+        });
+    }
+
+    pub(crate) fn upload_paths_to_webdav(
+        &mut self,
+        server_id: String,
+        sources: Vec<PathBuf>,
+        dest_rel: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.init_transfer_runtime(cx);
+        if sources.is_empty() {
+            self.set_flyout_notice("请先选择或拖入要上传的文件".into(), cx);
+            return;
+        }
+        let Some(svc) = self.transfer_ui.service.clone() else {
+            self.set_flyout_notice("跨设备传输服务尚未就绪".into(), cx);
+            return;
+        };
+        let label = self
+            .preferences
+            .read(cx)
+            .prefs
+            .transfer
+            .webdav_servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "WebDAV".to_owned());
+        let count = sources.len();
+        let rel = dest_rel.unwrap_or_default();
+        self.set_flyout_notice(format!("已开始向 {label} (WebDAV) 上传 {count} 项"), cx);
+        let rx = svc.remote_upload_files(
+            RemoteSource::WebDav { server_id },
+            "root".into(),
+            rel,
+            sources,
+        );
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |s, cx| match res {
+                Ok(Ok(())) => s.set_flyout_notice(format!("已上传 {count} 项到 {label}"), cx),
+                Ok(Err(e)) => s.set_flyout_notice(format!("上传到 {label} 失败：{e}"), cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn upload_paths_to_sftp(
+        &mut self,
+        server_id: String,
+        sources: Vec<PathBuf>,
+        dest_rel: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.init_transfer_runtime(cx);
+        if sources.is_empty() {
+            self.set_flyout_notice("请先选择或拖入要上传的文件".into(), cx);
+            return;
+        }
+        let Some(svc) = self.transfer_ui.service.clone() else {
+            self.set_flyout_notice("跨设备传输服务尚未就绪".into(), cx);
+            return;
+        };
+        let (label, default_dir) = self
+            .preferences
+            .read(cx)
+            .prefs
+            .transfer
+            .sftp_servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| (s.label.clone(), s.default_remote_dir.clone()))
+            .unwrap_or_else(|| ("SFTP".to_owned(), "/".to_owned()));
+        let count = sources.len();
+        let rel = dest_rel.unwrap_or(default_dir);
+        self.set_flyout_notice(format!("已开始向 {label} (SFTP) 上传 {count} 项"), cx);
+        let rx = svc.remote_upload_files(
+            RemoteSource::Sftp { server_id },
+            "root".into(),
+            rel,
+            sources,
+        );
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |s, cx| match res {
+                Ok(Ok(())) => s.set_flyout_notice(format!("已上传 {count} 项到 {label}"), cx),
+                Ok(Err(e)) => s.set_flyout_notice(format!("上传到 {label} 失败：{e}"), cx),
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn quick_drop_paths_to_default_or_hub(
+        &mut self,
+        sources: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        self.init_transfer_runtime(cx);
+        let tp = self.preferences.read(cx).prefs.transfer.clone();
+        if !tp.ask_target_on_send {
+            // 1. Explicit default target (LAN peer, WebDAV, or SFTP)
+            if let Some(def) = tp.default_target_peer_id.as_deref() {
+                if let Some(sid) = def.strip_prefix("webdav:")
+                    && tp.webdav_servers.iter().any(|s| s.id == sid)
+                {
+                    self.upload_paths_to_webdav(sid.to_owned(), sources, None, cx);
+                    return;
+                }
+                if let Some(sid) = def.strip_prefix("sftp:")
+                    && tp.sftp_servers.iter().any(|s| s.id == sid)
+                {
+                    self.upload_paths_to_sftp(sid.to_owned(), sources, None, cx);
+                    return;
+                }
+                if let Some(peer) = self
+                    .transfer_ui
+                    .snapshot
+                    .peers
+                    .iter()
+                    .find(|p| p.online && (p.id == def || p.fingerprint.eq_ignore_ascii_case(def)))
+                {
+                    self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
+                    return;
+                }
+            }
+            // 2. Otherwise first online LAN peer
+            if let Some(peer) = self.transfer_ui.snapshot.peers.iter().find(|p| p.online) {
+                self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
+                return;
+            }
+            // 3. Otherwise first saved WebDAV / SFTP
+            if let Some(srv) = tp.webdav_servers.first() {
+                self.upload_paths_to_webdav(srv.id.clone(), sources, None, cx);
+                return;
+            }
+            if let Some(srv) = tp.sftp_servers.first() {
+                self.upload_paths_to_sftp(srv.id.clone(), sources, None, cx);
+                return;
+            }
+        }
+        self.open_quick_send(sources, cx);
+    }
+
     pub(crate) fn dismiss_transfer_popups(&mut self, cx: &mut Context<Self>) -> bool {
         let had = self.transfer_ui.has_any_popup();
         self.transfer_ui.quick_send_open = false;
@@ -767,13 +955,14 @@ impl Browser {
         .detach();
     }
 
-    pub(crate) fn start_web_drop_for_selection(&mut self, cx: &mut Context<Self>) {
-        let files = self
-            .selected_local_paths_for_transfer()
-            .into_iter()
-            .filter(|p| p.is_file())
-            .collect::<Vec<_>>();
+    pub(crate) fn start_web_drop_with_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let files = paths.into_iter().filter(|p| p.is_file()).collect::<Vec<_>>();
         self.open_transfer_hub_window(files, HubTab::QrDrop, cx);
+    }
+
+    pub(crate) fn start_web_drop_for_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_local_paths_for_transfer();
+        self.start_web_drop_with_paths(paths, cx);
     }
 
     pub(crate) fn open_remote_peer(&mut self, peer_id: String, cx: &mut Context<Self>) {
@@ -810,15 +999,12 @@ impl Browser {
         rd.selected_rel = None;
         rd.history.clear();
         rd.history_pos = 0;
-        rd.needs_pairing = !peer.trusted;
+        rd.needs_pairing = false;
         rd.pairing_status = None;
-        if peer.trusted {
-            self.remote_drawer_load_roots(cx);
-        } else {
-            rd.roots.clear();
-            rd.entries.clear();
-            cx.notify();
-        }
+        rd.roots.clear();
+        rd.entries.clear();
+        self.close_file_context(cx);
+        self.remote_drawer_load_roots(cx);
     }
 
     pub(crate) fn open_remote_webdav(&mut self, server_id: String, cx: &mut Context<Self>) {
@@ -945,9 +1131,14 @@ impl Browser {
             let _ = this.update(cx, |s, cx| {
                 match res {
                     Ok(Ok((roots, perm))) => {
+                        s.transfer_ui.remote_drawer.needs_pairing = false;
                         s.transfer_ui.remote_drawer.permission = perm;
                         s.transfer_ui.remote_drawer.roots = roots.clone();
-                        if let Some(first) = roots.first() {
+                        let initial = roots
+                            .iter()
+                            .find(|r| r.kind != fm_transfer::RemoteRootKind::Inbox)
+                            .or_else(|| roots.first());
+                        if let Some(first) = initial {
                             let rid = first.id.clone();
                             s.remote_drawer_navigate(rid, String::new(), true, cx);
                         } else {
@@ -957,10 +1148,12 @@ impl Browser {
                     }
                     Ok(Err(e)) => {
                         s.transfer_ui.remote_drawer.loading = false;
-                        if e.contains("配对") || e.contains("unpaired") {
+                        if e.contains("配对") || e.contains("权限") || e.contains("信任") || e.contains("unpaired") {
                             s.transfer_ui.remote_drawer.needs_pairing = true;
+                            s.transfer_ui.remote_drawer.error = None;
+                        } else {
+                            s.transfer_ui.remote_drawer.error = Some(e);
                         }
-                        s.transfer_ui.remote_drawer.error = Some(e);
                     }
                     Err(_) => {
                         s.transfer_ui.remote_drawer.loading = false;
@@ -1071,6 +1264,55 @@ impl Browser {
         rd.history_pos = next;
         let (rid, rel) = rd.history[next].clone();
         self.remote_drawer_navigate(rid, rel, false, cx);
+    }
+
+    pub(crate) fn remote_drawer_begin_new_folder(&mut self, cx: &mut Context<Self>) {
+        if !self.transfer_ui.remote_drawer.permission.can_write() {
+            return;
+        }
+        self.transfer_ui.remote_drawer.context_menu = None;
+        self.transfer_ui.remote_drawer.inline_action = Some(RemoteInlineAction::NewFolder);
+        self.transfer_ui
+            .remote_drawer
+            .inline_input
+            .update(cx, |i, cx| {
+                i.buffer.text = "新建文件夹".into();
+                i.buffer.selection = 0..i.buffer.text.len();
+                i.buffer.anchor = 0;
+                cx.notify();
+            });
+        cx.notify();
+    }
+
+    pub(crate) fn remote_drawer_begin_rename(&mut self, cx: &mut Context<Self>) {
+        if !self.transfer_ui.remote_drawer.permission.can_write() {
+            return;
+        }
+        self.transfer_ui.remote_drawer.context_menu = None;
+        if let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone()
+            && let Some(entry) = self
+                .transfer_ui
+                .remote_drawer
+                .entries
+                .iter()
+                .find(|e| e.rel_path == sel)
+        {
+            let orig = entry.name.clone();
+            self.transfer_ui.remote_drawer.inline_action = Some(RemoteInlineAction::Rename {
+                rel_path: sel,
+                original: orig.clone(),
+            });
+            self.transfer_ui
+                .remote_drawer
+                .inline_input
+                .update(cx, |i, cx| {
+                    i.buffer.text = orig;
+                    i.buffer.selection = 0..i.buffer.text.len();
+                    i.buffer.anchor = 0;
+                    cx.notify();
+                });
+            cx.notify();
+        }
     }
 
     pub(crate) fn remote_drawer_commit_inline(&mut self, cx: &mut Context<Self>) {

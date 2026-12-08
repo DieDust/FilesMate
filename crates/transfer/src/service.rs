@@ -968,6 +968,30 @@ impl TransferHandle {
         self.inner.runtime_handle.spawn(async move {
             let cfg = inner.config.read().await.clone();
             let dir = upload_target_dir.unwrap_or(cfg.default_receive_dir.clone());
+            // Reuse active Web Drop session in-place when target directory is unchanged so the
+            // mobile QR code and URL stay stable while the user drags/adds more files!
+            let updated_existing = if let Ok(mut guard) = inner.state.write() {
+                if let Some(existing) = guard.active_web_drop.as_ref()
+                    && existing.upload_target_dir == dir
+                {
+                    match existing.replace_shared_files(shared_files.clone()) {
+                        Ok(snap) => {
+                            guard.snapshot.web_drop = Some(snap.clone());
+                            Some(Ok(snap))
+                        }
+                        Err(e) => Some(Err(e)),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(res) = updated_existing {
+                let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+                let _ = tx.send(res);
+                return;
+            }
             let cb = Arc::new(WebDropCb {
                 state: inner.state.clone(),
                 events_tx: inner.events_tx.clone(),
@@ -1724,15 +1748,76 @@ impl TransferHandle {
                         let _ = tx.send(Err("未找到 SFTP 服务器".into()));
                         return;
                     };
-                    for p in &local_paths {
-                        if p.is_file()
-                            && let Err(e) = sftp::upload_file(&ep, &dest_rel_path, p).await
-                        {
+                    let items = match collect_outbound_files(&local_paths) {
+                        Ok(v) => v,
+                        Err(e) => {
                             let _ = tx.send(Err(e));
                             return;
                         }
+                    };
+                    let task_id = format!("ul-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                    let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+                    if let Ok(mut g) = inner.state.write() {
+                        g.snapshot.tasks.insert(
+                            0,
+                            TransferTaskSnapshot {
+                                id: task_id.clone(),
+                                direction: TransferDirection::Send,
+                                protocol: ProtocolKind::Sftp,
+                                peer_alias: ep.label.clone(),
+                                target_label: if dest_rel_path.is_empty() {
+                                    ep.default_remote_dir.clone()
+                                } else {
+                                    dest_rel_path.clone()
+                                },
+                                destination_dir: None,
+                                total_files: items.len(),
+                                completed_files: 0,
+                                current_file: items[0].rel_name.clone(),
+                                total_bytes,
+                                transferred_bytes: 0,
+                                speed_bps: 0,
+                                status: TransferStatus::Running,
+                                error: None,
+                                started_ms: now_ms(),
+                                finished_ms: None,
+                                can_pause: false,
+                                can_retry: false,
+                            },
+                        );
                     }
-                    let _ = tx.send(Ok(()));
+                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+                    let mut err = None;
+                    for (idx, item) in items.iter().enumerate() {
+                        if let Err(e) = sftp::upload_file(&ep, &dest_rel_path, &item.local_path).await {
+                            err = Some(e);
+                            break;
+                        }
+                        update_task_progress(
+                            &inner.state,
+                            &inner.events_tx,
+                            &task_id,
+                            &item.rel_name,
+                            item.size,
+                            idx + 1,
+                        );
+                    }
+                    match err {
+                        None => {
+                            finish_task(&inner.state, &inner.events_tx, &task_id, true, None);
+                            let _ = tx.send(Ok(()));
+                        }
+                        Some(e) => {
+                            finish_task(
+                                &inner.state,
+                                &inner.events_tx,
+                                &task_id,
+                                false,
+                                Some(e.clone()),
+                            );
+                            let _ = tx.send(Err(e));
+                        }
+                    }
                 });
             }
         }

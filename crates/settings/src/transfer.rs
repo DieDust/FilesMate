@@ -64,6 +64,14 @@ pub struct WebDavServerSetting {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTargetSetting {
+    pub peer_id: String,
+    pub root_id: String,
+    pub rel_path: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SftpServerSetting {
     pub id: String,
     pub label: String,
@@ -134,6 +142,9 @@ pub struct TransferPreferences {
     /// Persisted manual peer addresses (`IP` or `IP:PORT`) automatically scanned alongside LAN multicast.
     #[serde(default)]
     pub saved_manual_peers: Vec<String>,
+    /// Up to 2 recently picked custom remote destination folders (newest first; new picks evict oldest).
+    #[serde(default)]
+    pub recent_custom_targets: Vec<CustomTargetSetting>,
     #[serde(default = "default_true")]
     pub auto_accept_trusted: bool,
     #[serde(default)]
@@ -172,6 +183,7 @@ impl Default for TransferPreferences {
             ask_target_on_send: false,
             default_target_peer_id: None,
             saved_manual_peers: Vec::new(),
+            recent_custom_targets: Vec::new(),
             auto_accept_trusted: true,
             require_pin: false,
             pin: String::new(),
