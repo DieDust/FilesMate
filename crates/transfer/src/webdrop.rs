@@ -1,34 +1,51 @@
-//! Zero-install Browser QR Web Drop (bidirectional LAN download + mobile browser upload).
-//! Mobile-first clean UI with real XHR progress bars, live speed, file-type badges, and
-//! automatic live polling (`GET /s/{token}/api/files`) without re-scanning the QR code.
+//! Zero-install Browser QR Web Drop (bidirectional LAN download + mobile browser upload + text/clipboard drop).
+//! Features:
+//! - Constant-memory streaming downloads with HTTP `Range` support (no OOM on large videos/archives)
+//! - Inline preview endpoint (`/preview/{id}`) for mobile image thumbnails, lightbox, and media streaming
+//! - Zero-dependency streaming Stored-mode ZIP (`/download-all.zip`) for reliable 1-tap multi-file download on iOS/Android
+//! - Recursive folder sharing & live in-place `replace_shared_files` without changing QR/URL
+//! - Bidirectional text / link / clipboard drop (`GET /api/state`, `POST /api/text`, `DELETE /api/text/{id}`)
 
 use crate::{
     http_srv::{self, ParsedRequestHead},
     sanitize::{detect_lan_ipv4, unique_destination_path, validate_single_name},
-    types::{IncomingFilePreview, WebDropSessionSnapshot, format_bytes},
+    types::{
+        IncomingFilePreview, WebDropSessionSnapshot, WebDropTextItem, WebDropUploadedItem,
+        format_bytes, now_ms,
+    },
 };
 use http::StatusCode;
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 use tokio::{
     fs::File,
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     sync::oneshot,
 };
 use url::Url;
 use uuid::Uuid;
 
+const MAX_SHARED_FILES: usize = 2000;
+const MAX_WALK_DEPTH: usize = 12;
+const MAX_TEXT_ITEMS: usize = 30;
+const MAX_RECENT_UPLOADS: usize = 40;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct SharedFileItem {
     id: String,
+    /// Display & zip relative path (forward slashes, e.g. `photo.png` or `设计素材/海报.png`).
     name: String,
+    /// Single-file download filename (leaf basename).
+    download_name: String,
     path: PathBuf,
     size: u64,
     mime: String,
@@ -37,6 +54,10 @@ struct SharedFileItem {
 pub trait WebDropCallbacks: Send + Sync + 'static {
     fn on_upload_received(&self, file_name: String, bytes: u64, dest_dir: PathBuf);
     fn on_download_served(&self, file_name: String);
+    fn on_text_received(&self, item: WebDropTextItem) {
+        let _ = item;
+    }
+    fn on_state_changed(&self) {}
 }
 
 pub struct ActiveWebDrop {
@@ -44,6 +65,8 @@ pub struct ActiveWebDrop {
     pub token: String,
     pub upload_target_dir: PathBuf,
     shared: Arc<RwLock<Vec<SharedFileItem>>>,
+    texts: Arc<RwLock<Vec<WebDropTextItem>>>,
+    recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
     uploaded: Arc<AtomicUsize>,
     downloaded: Arc<AtomicUsize>,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -53,6 +76,16 @@ impl ActiveWebDrop {
     pub fn snapshot(&self) -> WebDropSessionSnapshot {
         let shared = self
             .shared
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let texts = self
+            .texts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let recent_uploads = self
+            .recent_uploads
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -69,6 +102,8 @@ impl ActiveWebDrop {
                     mime: f.mime.clone(),
                 })
                 .collect(),
+            shared_texts: texts,
+            recent_uploads,
             upload_target_dir: self.upload_target_dir.clone(),
             uploaded_count: self.uploaded.load(Ordering::Relaxed),
             downloaded_count: self.downloaded.load(Ordering::Relaxed),
@@ -78,29 +113,48 @@ impl ActiveWebDrop {
     /// Replace the shared downloadable file list in-place without restarting the HTTP listener
     /// or changing the session URL / QR code. Mobile clients pick up changes automatically.
     pub fn replace_shared_files(&self, files: Vec<PathBuf>) -> Result<WebDropSessionSnapshot, String> {
-        let mut next = Vec::new();
-        for (idx, p) in files.into_iter().enumerate() {
-            if !p.is_file() {
-                continue;
-            }
-            let meta = std::fs::metadata(&p).map_err(|e| format!("读取文件失败: {e}"))?;
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-                .to_owned();
-            next.push(SharedFileItem {
-                id: format!("{idx}"),
-                mime: crate::localsend::guess_mime(&name),
-                name,
-                path: p,
-                size: meta.len(),
-            });
-        }
+        let next = collect_shared_items(&files)?;
         if let Ok(mut guard) = self.shared.write() {
             *guard = next;
         }
         Ok(self.snapshot())
+    }
+
+    pub fn push_text(
+        &self,
+        text: String,
+        from_phone: bool,
+    ) -> Result<(WebDropTextItem, WebDropSessionSnapshot), String> {
+        let item = push_text_into(&self.texts, text, from_phone)?;
+        Ok((item, self.snapshot()))
+    }
+
+    pub fn remove_text(&self, id: &str) -> WebDropSessionSnapshot {
+        if let Ok(mut guard) = self.texts.write() {
+            guard.retain(|t| t.id != id);
+        }
+        self.snapshot()
+    }
+
+    pub fn clear_texts(&self) -> WebDropSessionSnapshot {
+        if let Ok(mut guard) = self.texts.write() {
+            guard.clear();
+        }
+        self.snapshot()
+    }
+
+    pub fn shared_paths(&self) -> Vec<PathBuf> {
+        self.shared
+            .read()
+            .map(|g| g.iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn shared_texts(&self) -> Vec<WebDropTextItem> {
+        self.texts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn stop(&mut self) {
@@ -116,6 +170,170 @@ impl Drop for ActiveWebDrop {
     }
 }
 
+fn push_text_into(
+    store: &Arc<RwLock<Vec<WebDropTextItem>>>,
+    raw: String,
+    from_phone: bool,
+) -> Result<WebDropTextItem, String> {
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("发送内容不能为空".into());
+    }
+    if trimmed.len() > MAX_TEXT_BYTES {
+        return Err("单条文本不能超过 64 KB".into());
+    }
+    let item = WebDropTextItem {
+        id: format!("txt-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        text: trimmed,
+        from_phone,
+        created_at_ms: now_ms(),
+    };
+    if let Ok(mut guard) = store.write() {
+        guard.insert(0, item.clone());
+        guard.truncate(MAX_TEXT_ITEMS);
+    }
+    Ok(item)
+}
+
+fn collect_shared_items(inputs: &[PathBuf]) -> Result<Vec<SharedFileItem>, String> {
+    let mut out = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut seen_names = HashSet::new();
+    for p in inputs {
+        if out.len() >= MAX_SHARED_FILES {
+            break;
+        }
+        if p.is_file() {
+            let leaf = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            push_single_shared_file(p, &leaf, &leaf, &mut out, &mut seen_paths, &mut seen_names)?;
+        } else if p.is_dir() {
+            let root_name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Folder")
+                .to_owned();
+            walk_dir_shared(
+                p,
+                &root_name,
+                0,
+                &mut out,
+                &mut seen_paths,
+                &mut seen_names,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+fn walk_dir_shared(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<SharedFileItem>,
+    seen_paths: &mut HashSet<PathBuf>,
+    seen_names: &mut HashSet<String>,
+) -> Result<(), String> {
+    if depth > MAX_WALK_DEPTH || out.len() >= MAX_SHARED_FILES {
+        return Ok(());
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+    for entry in entries {
+        if out.len() >= MAX_SHARED_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let lower = fname.to_ascii_lowercase();
+        if lower == "desktop.ini" || lower == "thumbs.db" || lower == ".ds_store" {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            fname.clone()
+        } else {
+            format!("{prefix}/{fname}")
+        };
+        if ft.is_dir() {
+            walk_dir_shared(&path, &rel, depth + 1, out, seen_paths, seen_names)?;
+        } else if ft.is_file() {
+            push_single_shared_file(&path, &rel, &fname, out, seen_paths, seen_names)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_single_shared_file(
+    path: &Path,
+    display_rel: &str,
+    leaf_name: &str,
+    out: &mut Vec<SharedFileItem>,
+    seen_paths: &mut HashSet<PathBuf>,
+    seen_names: &mut HashSet<String>,
+) -> Result<(), String> {
+    let key_path = path.to_path_buf();
+    if !seen_paths.insert(key_path.clone()) {
+        return Ok(());
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    let unique_name = deduplicate_display_name(display_rel, seen_names);
+    let id = format!("{}", out.len());
+    out.push(SharedFileItem {
+        id,
+        mime: crate::localsend::guess_mime(leaf_name),
+        name: unique_name,
+        download_name: leaf_name.to_owned(),
+        path: key_path,
+        size: meta.len(),
+    });
+    Ok(())
+}
+
+fn deduplicate_display_name(candidate: &str, seen: &mut HashSet<String>) -> String {
+    let lower = candidate.to_ascii_lowercase();
+    if seen.insert(lower) {
+        return candidate.to_owned();
+    }
+    let (dir, leaf) = match candidate.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, candidate),
+    };
+    let (stem, ext) = match leaf.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (leaf, None),
+    };
+    for n in 2..=9999 {
+        let next_leaf = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let next = match dir {
+            Some(d) => format!("{d}/{next_leaf}"),
+            None => next_leaf,
+        };
+        if seen.insert(next.to_ascii_lowercase()) {
+            return next;
+        }
+    }
+    candidate.to_owned()
+}
+
 pub async fn start_web_drop(
     bind_ip: Option<IpAddr>,
     host_alias: String,
@@ -123,29 +341,23 @@ pub async fn start_web_drop(
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
 ) -> Result<ActiveWebDrop, String> {
+    start_web_drop_with_texts(bind_ip, host_alias, files, Vec::new(), upload_target_dir, callbacks)
+        .await
+}
+
+pub async fn start_web_drop_with_texts(
+    bind_ip: Option<IpAddr>,
+    host_alias: String,
+    files: Vec<PathBuf>,
+    initial_texts: Vec<WebDropTextItem>,
+    upload_target_dir: PathBuf,
+    callbacks: Arc<dyn WebDropCallbacks>,
+) -> Result<ActiveWebDrop, String> {
     tokio::fs::create_dir_all(&upload_target_dir)
         .await
         .map_err(|e| format!("无法准备上传接收目录: {e}"))?;
 
-    let mut shared_vec = Vec::new();
-    for (idx, p) in files.into_iter().enumerate() {
-        if !p.is_file() {
-            continue;
-        }
-        let meta = std::fs::metadata(&p).map_err(|e| format!("读取文件失败: {e}"))?;
-        let name = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        shared_vec.push(SharedFileItem {
-            id: format!("{idx}"),
-            mime: crate::localsend::guess_mime(&name),
-            name,
-            path: p,
-            size: meta.len(),
-        });
-    }
+    let shared_vec = collect_shared_items(&files)?;
 
     let listen_ip = bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let listener = TcpListener::bind(SocketAddr::new(listen_ip, 0))
@@ -161,6 +373,8 @@ pub async fn start_web_drop(
     let url = format!("http://{display_ip}:{port}/s/{token}");
 
     let shared = Arc::new(RwLock::new(shared_vec));
+    let texts = Arc::new(RwLock::new(initial_texts));
+    let recent_uploads = Arc::new(RwLock::new(Vec::new()));
     let uploaded = Arc::new(AtomicUsize::new(0));
     let downloaded = Arc::new(AtomicUsize::new(0));
     let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -169,6 +383,8 @@ pub async fn start_web_drop(
         host_alias,
         token: token.clone(),
         shared: shared.clone(),
+        texts: texts.clone(),
+        recent_uploads: recent_uploads.clone(),
         upload_target_dir: upload_target_dir.clone(),
         uploaded: uploaded.clone(),
         downloaded: downloaded.clone(),
@@ -181,6 +397,7 @@ pub async fn start_web_drop(
                 _ = &mut stop_rx => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break; };
+                    let _ = stream.set_nodelay(true);
                     let state = state.clone();
                     tokio::spawn(async move {
                         let _ = handle_webdrop_conn(&mut stream, state).await;
@@ -195,6 +412,8 @@ pub async fn start_web_drop(
         token,
         upload_target_dir,
         shared,
+        texts,
+        recent_uploads,
         uploaded,
         downloaded,
         stop_tx: Some(stop_tx),
@@ -205,6 +424,8 @@ struct WebDropState {
     host_alias: String,
     token: String,
     shared: Arc<RwLock<Vec<SharedFileItem>>>,
+    texts: Arc<RwLock<Vec<WebDropTextItem>>>,
+    recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
     upload_target_dir: PathBuf,
     uploaded: Arc<AtomicUsize>,
     downloaded: Arc<AtomicUsize>,
@@ -236,31 +457,135 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await
         }
-        ("GET", "/api/files") => {
-            let items: Vec<serde_json::Value> = state
-                .shared
-                .read()
-                .map(|g| {
-                    g.iter()
-                        .map(|f| {
-                            serde_json::json!({
-                                "id": f.id,
-                                "name": f.name,
-                                "size": f.size,
-                                "sizeLabel": format_bytes(f.size),
-                                "mime": f.mime,
-                            })
-                        })
-                        .collect()
+        ("GET", "/api/files" | "/api/state") => handle_api_state(stream, &state).await,
+        ("POST", "/api/text") => handle_post_text(stream, &head, state).await,
+        ("DELETE", sub) if sub.starts_with("/api/text/") => {
+            let id = &sub["/api/text/".len()..];
+            handle_delete_text(stream, id, state).await
+        }
+        ("POST", "/api/text/delete") => {
+            let id = query_param(&head.query, "id").unwrap_or_default();
+            handle_delete_text(stream, &id, state).await
+        }
+        ("GET" | "HEAD", sub) if sub.starts_with("/file/") => {
+            let id = &sub["/file/".len()..];
+            serve_shared_file(stream, &head, &state, id, true).await
+        }
+        ("GET" | "HEAD", sub) if sub.starts_with("/preview/") => {
+            let id = &sub["/preview/".len()..];
+            serve_shared_file(stream, &head, &state, id, false).await
+        }
+        ("GET", "/download-all.zip") => serve_download_all_zip(stream, &state).await,
+        ("POST", "/upload") => handle_web_upload(stream, &head, state).await,
+        _ => write_text(stream, StatusCode::NOT_FOUND, "Not Found").await,
+    }
+}
+
+async fn handle_api_state<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &WebDropState,
+) -> Result<(), String> {
+    let mut total_bytes: u64 = 0;
+    let items: Vec<serde_json::Value> = state
+        .shared
+        .read()
+        .map(|g| {
+            g.iter()
+                .map(|f| {
+                    total_bytes = total_bytes.saturating_add(f.size);
+                    serde_json::json!({
+                        "id": f.id,
+                        "name": f.name,
+                        "downloadName": f.download_name,
+                        "size": f.size,
+                        "sizeLabel": format_bytes(f.size),
+                        "mime": f.mime,
+                    })
                 })
-                .unwrap_or_default();
-            let payload = serde_json::json!({
-                "host": state.host_alias,
-                "files": items,
-                "uploaded": state.uploaded.load(Ordering::Relaxed),
-                "downloaded": state.downloaded.load(Ordering::Relaxed),
+                .collect()
+        })
+        .unwrap_or_default();
+    let texts: Vec<serde_json::Value> = state
+        .texts
+        .read()
+        .map(|g| {
+            g.iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.id,
+                        "text": t.text,
+                        "fromPhone": t.from_phone,
+                        "createdAtMs": t.created_at_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let recent_uploads: Vec<serde_json::Value> = state
+        .recent_uploads
+        .read()
+        .map(|g| {
+            g.iter()
+                .map(|u| {
+                    serde_json::json!({
+                        "name": u.name,
+                        "size": u.size,
+                        "sizeLabel": format_bytes(u.size),
+                        "createdAtMs": u.created_at_ms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let payload = serde_json::json!({
+        "host": state.host_alias,
+        "files": items,
+        "texts": texts,
+        "recentUploads": recent_uploads,
+        "totalBytes": total_bytes,
+        "totalSizeLabel": format_bytes(total_bytes),
+        "uploaded": state.uploaded.load(Ordering::Relaxed),
+        "downloaded": state.downloaded.load(Ordering::Relaxed),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    http_srv::write_response(
+        stream,
+        StatusCode::OK,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        &bytes,
+    )
+    .await
+}
+
+async fn handle_post_text<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &ParsedRequestHead,
+    state: Arc<WebDropState>,
+) -> Result<(), String> {
+    let body = match http_srv::read_body_bytes(stream, head, MAX_TEXT_BYTES + 2048).await {
+        Ok(b) => b,
+        Err(e) => return write_text(stream, StatusCode::BAD_REQUEST, &e).await,
+    };
+    let text = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(s) = v.get("text").and_then(|x| x.as_str())
+    {
+        s.to_owned()
+    } else {
+        String::from_utf8_lossy(&body).into_owned()
+    };
+
+    match push_text_into(&state.texts, text, true) {
+        Ok(item) => {
+            state.callbacks.on_text_received(item.clone());
+            let resp = serde_json::json!({
+                "id": item.id,
+                "text": item.text,
+                "fromPhone": item.from_phone,
+                "createdAtMs": item.created_at_ms,
             });
-            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
             http_srv::write_response(
                 stream,
                 StatusCode::OK,
@@ -270,49 +595,280 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await
         }
-        ("GET", sub) if sub.starts_with("/file/") => {
-            let id = &sub["/file/".len()..];
-            let found = state
-                .shared
-                .read()
-                .ok()
-                .and_then(|g| g.iter().find(|f| f.id == id).cloned());
-            if let Some(item) = found {
-                match tokio::fs::read(&item.path).await {
-                    Ok(data) => {
-                        state.downloaded.fetch_add(1, Ordering::Relaxed);
-                        state.callbacks.on_download_served(item.name.clone());
-                        let encoded = percent_encoding::utf8_percent_encode(
-                            &item.name,
-                            percent_encoding::NON_ALPHANUMERIC,
-                        )
-                        .to_string();
-                        let disp = format!("attachment; filename*=UTF-8''{encoded}");
-                        http_srv::write_response(
-                            stream,
-                            StatusCode::OK,
-                            &item.mime,
-                            &[("Content-Disposition", &disp)],
-                            &data,
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        write_text(
-                            stream,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("Read failed: {e}"),
-                        )
-                        .await
-                    }
-                }
-            } else {
-                write_text(stream, StatusCode::NOT_FOUND, "File not found").await
-            }
-        }
-        ("POST", "/upload") => handle_web_upload(stream, &head, state).await,
-        _ => write_text(stream, StatusCode::NOT_FOUND, "Not Found").await,
+        Err(e) => write_text(stream, StatusCode::BAD_REQUEST, &e).await,
     }
+}
+
+async fn handle_delete_text<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    id: &str,
+    state: Arc<WebDropState>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.texts.write() {
+        guard.retain(|t| t.id != id);
+    }
+    state.callbacks.on_state_changed();
+    http_srv::write_response(
+        stream,
+        StatusCode::OK,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        br#"{"ok":true}"#,
+    )
+    .await
+}
+
+async fn serve_shared_file<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &ParsedRequestHead,
+    state: &WebDropState,
+    id: &str,
+    as_attachment: bool,
+) -> Result<(), String> {
+    let found = state
+        .shared
+        .read()
+        .ok()
+        .and_then(|g| g.iter().find(|f| f.id == id).cloned());
+    let Some(item) = found else {
+        return write_text(stream, StatusCode::NOT_FOUND, "File not found").await;
+    };
+    let mut file = match File::open(&item.path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return write_text(
+                stream,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Read failed: {e}"),
+            )
+            .await;
+        }
+    };
+    let actual_len = file
+        .metadata()
+        .await
+        .map(|m| m.len())
+        .unwrap_or(item.size);
+    let head_only = head.method == "HEAD";
+    let range = head.header("range");
+
+    if as_attachment && !head_only && (range.is_none() || range.is_some_and(|r| r.starts_with("bytes=0-"))) {
+        state.downloaded.fetch_add(1, Ordering::Relaxed);
+        state.callbacks.on_download_served(item.name.clone());
+    }
+
+    let encoded = percent_encoding::utf8_percent_encode(
+        &item.download_name,
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let disp_kind = if as_attachment { "attachment" } else { "inline" };
+    let disp = format!("{disp_kind}; filename*=UTF-8''{encoded}");
+    let cache = if as_attachment {
+        "no-store"
+    } else {
+        "private, max-age=60"
+    };
+    http_srv::write_stream_file_response(
+        stream,
+        &mut file,
+        actual_len,
+        &item.mime,
+        &[("Content-Disposition", &disp), ("Cache-Control", cache)],
+        range,
+        head_only,
+    )
+    .await
+}
+
+/// Stream all shared files as a standard Stored-mode ZIP archive (`FilesMate-Share.zip`)
+/// with UTF-8 filenames and Data Descriptor (bit 3 + bit 11) in constant 256 KiB RAM.
+async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &WebDropState,
+) -> Result<(), String> {
+    let items: Vec<SharedFileItem> = state
+        .shared
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if items.is_empty() {
+        return write_text(stream, StatusCode::NOT_FOUND, "No shared files").await;
+    }
+
+    let total_est: u64 = items.iter().map(|i| i.size).sum();
+    if total_est >= 3_800_000_000 {
+        return write_text(
+            stream,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "共享总大小超过 3.8 GB，请逐个下载文件",
+        )
+        .await;
+    }
+
+    http_srv::write_chunked_head(
+        stream,
+        StatusCode::OK,
+        "application/zip",
+        &[
+            (
+                "Content-Disposition",
+                "attachment; filename=\"FilesMate-Share.zip\"",
+            ),
+            ("Cache-Control", "no-store"),
+        ],
+    )
+    .await?;
+
+    struct CdEntry {
+        name_bytes: Vec<u8>,
+        crc32: u32,
+        size: u32,
+        local_offset: u32,
+    }
+
+    let mut offset: u64 = 0;
+    let mut cd_entries: Vec<CdEntry> = Vec::with_capacity(items.len());
+    let mut buf = vec![0u8; 256 * 1024];
+
+    for item in &items {
+        let Ok(mut file) = File::open(&item.path).await else {
+            continue;
+        };
+        let entry_name = item.name.trim_start_matches('/').replace('\\', "/");
+        let name_bytes = entry_name.into_bytes();
+        let local_offset = offset as u32;
+
+        // Local file header (30 bytes + name)
+        // Flags: 0x0808 = bit 3 (data descriptor follows) | bit 11 (UTF-8 filename)
+        let mut lfh = Vec::with_capacity(30 + name_bytes.len());
+        lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes()); // signature
+        lfh.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        lfh.extend_from_slice(&0x0808u16.to_le_bytes()); // flags
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // method: Stored (0)
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        lfh.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date (2024-01-01)
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // crc32 in descriptor
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // comp size in descriptor
+        lfh.extend_from_slice(&0u32.to_le_bytes()); // uncomp size in descriptor
+        lfh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        lfh.extend_from_slice(&name_bytes);
+
+        http_srv::write_chunk(stream, &lfh).await?;
+        offset += lfh.len() as u64;
+
+        let mut crc = 0xFFFF_FFFFu32;
+        let mut written: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            crc = crc32_update(crc, &buf[..n]);
+            http_srv::write_chunk(stream, &buf[..n]).await?;
+            written += n as u64;
+        }
+        let final_crc = !crc;
+        let size_u32 = written as u32;
+        offset += written;
+
+        // Data Descriptor (16 bytes with standard PKZIP signature 0x08074b50)
+        let mut dd = Vec::with_capacity(16);
+        dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+        dd.extend_from_slice(&final_crc.to_le_bytes());
+        dd.extend_from_slice(&size_u32.to_le_bytes());
+        dd.extend_from_slice(&size_u32.to_le_bytes());
+        http_srv::write_chunk(stream, &dd).await?;
+        offset += dd.len() as u64;
+
+        cd_entries.push(CdEntry {
+            name_bytes,
+            crc32: final_crc,
+            size: size_u32,
+            local_offset,
+        });
+    }
+
+    let cd_offset = offset as u32;
+    let mut cd_buf = Vec::new();
+    for entry in &cd_entries {
+        cd_buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // central header sig
+        cd_buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd_buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd_buf.extend_from_slice(&0x0808u16.to_le_bytes()); // flags
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // method: Stored
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        cd_buf.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
+        cd_buf.extend_from_slice(&entry.crc32.to_le_bytes());
+        cd_buf.extend_from_slice(&entry.size.to_le_bytes());
+        cd_buf.extend_from_slice(&entry.size.to_le_bytes());
+        cd_buf.extend_from_slice(&(entry.name_bytes.len() as u16).to_le_bytes());
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        cd_buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        cd_buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        cd_buf.extend_from_slice(&entry.local_offset.to_le_bytes());
+        cd_buf.extend_from_slice(&entry.name_bytes);
+    }
+    let cd_size = cd_buf.len() as u32;
+    let count = cd_entries.len() as u16;
+    // End of Central Directory (22 bytes)
+    cd_buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    cd_buf.extend_from_slice(&count.to_le_bytes());
+    cd_buf.extend_from_slice(&count.to_le_bytes());
+    cd_buf.extend_from_slice(&cd_size.to_le_bytes());
+    cd_buf.extend_from_slice(&cd_offset.to_le_bytes());
+    cd_buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    http_srv::write_chunk(stream, &cd_buf).await?;
+    http_srv::finish_chunked(stream).await?;
+
+    state.downloaded.fetch_add(cd_entries.len().max(1), Ordering::Relaxed);
+    state
+        .callbacks
+        .on_download_served(format!("FilesMate-Share.zip ({} 项)", cd_entries.len()));
+    Ok(())
+}
+
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    })
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    let table = crc32_table();
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    Url::parse(&format!("http://localhost/?{query}"))
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        })
 }
 
 async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
@@ -320,14 +876,7 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
     head: &ParsedRequestHead,
     state: Arc<WebDropState>,
 ) -> Result<(), String> {
-    let raw_name = Url::parse(&format!("http://localhost/?{}", head.query))
-        .ok()
-        .and_then(|u| {
-            u.query_pairs()
-                .find(|(k, _)| k == "name")
-                .map(|(_, v)| v.into_owned())
-        })
-        .unwrap_or_else(|| "upload.bin".to_owned());
+    let raw_name = query_param(&head.query, "name").unwrap_or_else(|| "upload.bin".to_owned());
 
     let clean_name = match validate_single_name(&raw_name) {
         Ok(n) => n,
@@ -395,6 +944,17 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
         .unwrap_or(clean_name);
     let total_written = written.load(Ordering::Relaxed);
     state.uploaded.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guard) = state.recent_uploads.write() {
+        guard.insert(
+            0,
+            WebDropUploadedItem {
+                name: final_name.clone(),
+                size: total_written,
+                created_at_ms: now_ms(),
+            },
+        );
+        guard.truncate(MAX_RECENT_UPLOADS);
+    }
     state.callbacks.on_upload_received(
         final_name.clone(),
         total_written,
@@ -420,313 +980,1302 @@ fn escape_html(s: &str) -> String {
 
 fn render_webdrop_html(state: &WebDropState) -> String {
     let alias = escape_html(&state.host_alias);
-    let token = &state.token;
-    format!(
-        r#"<!DOCTYPE html>
+    WEBDROP_HTML_TEMPLATE
+        .replace("__HOST_ALIAS__", &alias)
+        .replace("__TOKEN__", &state.token)
+}
+
+const WEBDROP_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<title>FilesMate 快传 · {alias}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"/>
+<meta name="color-scheme" content="light dark"/>
+<title>FilesMate 快传 · __HOST_ALIAS__</title>
 <style>
-:root{{
-  --bg:#f4f7f6;
-  --surface:#ffffff;
-  --surface-soft:#f7faf9;
-  --text:#10221d;
-  --muted:#5c706a;
-  --accent:#0f9d76;
-  --accent-soft:rgba(15,157,118,.11);
-  --border:rgba(16,34,29,.09);
-  --danger:#dc2626;
-  --shadow:0 8px 28px rgba(16,34,29,.06);
-}}
-@media(prefers-color-scheme:dark){{
-  :root{{
-    --bg:#111615;
-    --surface:#18201e;
-    --surface-soft:#1e2825;
-    --text:#edf5f2;
-    --muted:#91a59e;
-    --accent:#2ec49b;
-    --accent-soft:rgba(46,196,155,.14);
-    --border:rgba(255,255,255,.09);
+:root{
+  --bg:#f1f5f9;
+  --bg-grad-a:rgba(37,99,235,.13);
+  --bg-grad-b:rgba(16,185,129,.10);
+  --surface:rgba(255,255,255,.88);
+  --surface-solid:#ffffff;
+  --surface-soft:#f8fafc;
+  --surface-hover:#eef2f7;
+  --text:#0f172a;
+  --text-2:#334155;
+  --muted:#64748b;
+  --accent:#2563eb;
+  --accent-2:#0ea5e9;
+  --accent-soft:rgba(37,99,235,.10);
+  --accent-ring:rgba(37,99,235,.22);
+  --ok:#10b981;
+  --ok-soft:rgba(16,185,129,.12);
+  --warn:#f59e0b;
+  --danger:#ef4444;
+  --danger-soft:rgba(239,68,68,.11);
+  --border:rgba(15,23,42,.08);
+  --shadow-sm:0 2px 10px rgba(15,23,42,.04);
+  --shadow:0 12px 32px rgba(15,23,42,.07), 0 2px 6px rgba(15,23,42,.04);
+  --seg-bg:rgba(15,23,42,.06);
+  --seg-active:#ffffff;
+  --radius-card:20px;
+  --radius-item:15px;
+}
+@media(prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0b1120;
+    --bg-grad-a:rgba(59,130,246,.22);
+    --bg-grad-b:rgba(16,185,129,.14);
+    --surface:rgba(20,28,46,.82);
+    --surface-solid:#141c2e;
+    --surface-soft:#1a243a;
+    --surface-hover:#22304c;
+    --text:#f1f5f9;
+    --text-2:#cbd5e1;
+    --muted:#94a3b8;
+    --accent:#3b82f6;
+    --accent-2:#38bdf8;
+    --accent-soft:rgba(59,130,246,.18);
+    --accent-ring:rgba(59,130,246,.34);
+    --ok:#34d399;
+    --ok-soft:rgba(52,211,153,.16);
+    --warn:#fbbf24;
     --danger:#f87171;
-    --shadow:0 10px 30px rgba(0,0,0,.35);
-  }}
-}}
-*{{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}}
-body{{
-  margin:0;
-  min-height:100vh;
-  padding:max(16px,env(safe-area-inset-top)) 14px max(24px,env(safe-area-inset-bottom));
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  background:radial-gradient(900px 420px at 85% -10%,var(--accent-soft),transparent 60%),var(--bg);
+    --danger-soft:rgba(248,113,113,.16);
+    --border:rgba(255,255,255,.09);
+    --shadow-sm:0 2px 10px rgba(0,0,0,.25);
+    --shadow:0 16px 38px rgba(0,0,0,.38);
+    --seg-bg:rgba(255,255,255,.07);
+    --seg-active:#1e2b45;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0b1120;
+  --bg-grad-a:rgba(59,130,246,.22);
+  --bg-grad-b:rgba(16,185,129,.14);
+  --surface:rgba(20,28,46,.82);
+  --surface-solid:#141c2e;
+  --surface-soft:#1a243a;
+  --surface-hover:#22304c;
+  --text:#f1f5f9;
+  --text-2:#cbd5e1;
+  --muted:#94a3b8;
+  --accent:#3b82f6;
+  --accent-2:#38bdf8;
+  --accent-soft:rgba(59,130,246,.18);
+  --accent-ring:rgba(59,130,246,.34);
+  --ok:#34d399;
+  --ok-soft:rgba(52,211,153,.16);
+  --warn:#fbbf24;
+  --danger:#f87171;
+  --danger-soft:rgba(248,113,113,.16);
+  --border:rgba(255,255,255,.09);
+  --shadow-sm:0 2px 10px rgba(0,0,0,.25);
+  --shadow:0 16px 38px rgba(0,0,0,.38);
+  --seg-bg:rgba(255,255,255,.07);
+  --seg-active:#1e2b45;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{margin:0;padding:0;min-height:100%;}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","PingFang SC","HarmonyOS Sans SC","Segoe UI","Microsoft YaHei",sans-serif;
+  background:
+    radial-gradient(620px 340px at 88% -8%, var(--bg-grad-a), transparent 62%),
+    radial-gradient(520px 300px at -10% 18%, var(--bg-grad-b), transparent 60%),
+    var(--bg);
+  background-attachment:fixed;
   color:var(--text);
   display:flex;
   justify-content:center;
-}}
-.app{{width:100%;max-width:520px;display:flex;flex-direction:column;gap:14px;}}
-.topbar{{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:14px 16px;border-radius:16px;
-  background:var(--surface);border:1px solid var(--border);box-shadow:var(--shadow);
-}}
-.brand{{display:flex;align-items:center;gap:11px;min-width:0;}}
-.logo{{
-  width:36px;height:36px;border-radius:11px;flex:none;
-  background:var(--accent-soft);color:var(--accent);
-  display:flex;align-items:center;justify-content:center;
-}}
-.title{{font-size:16px;font-weight:700;letter-spacing:-.01em;}}
-.sub{{font-size:12px;color:var(--muted);margin-top:2px;display:flex;align-items:center;gap:6px;}}
-.dot{{width:7px;height:7px;border-radius:50%;background:var(--accent);flex:none;}}
-.pill-badge{{
-  flex:none;font-size:11px;font-weight:600;color:var(--accent);
-  background:var(--accent-soft);padding:5px 10px;border-radius:999px;
-}}
-.card{{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:16px;padding:16px;box-shadow:var(--shadow);
+  padding:max(14px, env(safe-area-inset-top)) 14px max(32px, env(safe-area-inset-bottom));
+  -webkit-font-smoothing:antialiased;
+}
+.app{width:100%;max-width:520px;display:flex;flex-direction:column;gap:14px;}
+
+/* Header */
+.hero{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 16px;border-radius:var(--radius-card);
+  background:var(--surface);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid var(--border);
+  box-shadow:var(--shadow);
+}
+.brand{display:flex;align-items:center;gap:12px;min-width:0;}
+.brand-mark{
+  width:42px;height:42px;border-radius:14px;flex:none;
+  background:linear-gradient(135deg, var(--accent), var(--accent-2));
+  color:#fff;display:flex;align-items:center;justify-content:center;
+  box-shadow:0 6px 18px var(--accent-ring);
+}
+.brand-info{min-width:0;}
+.brand-title{font-size:16px;font-weight:700;letter-spacing:-.02em;line-height:1.25;}
+.brand-sub{
+  font-size:12px;color:var(--muted);margin-top:3px;
+  display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.pulse{
+  width:8px;height:8px;border-radius:50%;flex:none;
+  background:var(--ok);box-shadow:0 0 0 0 rgba(16,185,129,.55);
+  animation:pulse 2.2s infinite;
+}
+.pulse.offline{background:var(--warn);animation:none;box-shadow:none;}
+@keyframes pulse{
+  0%{box-shadow:0 0 0 0 rgba(16,185,129,.5);}
+  70%{box-shadow:0 0 0 7px rgba(16,185,129,0);}
+  100%{box-shadow:0 0 0 0 rgba(16,185,129,0);}
+}
+.hero-actions{display:flex;align-items:center;gap:8px;flex:none;}
+.lan-chip{
+  font-size:11px;font-weight:600;color:var(--ok);
+  background:var(--ok-soft);padding:5px 10px;border-radius:999px;
+}
+.lan-chip.offline{color:var(--warn);background:rgba(245,158,11,.15);}
+.icon-btn{
+  width:34px;height:34px;border-radius:11px;border:1px solid var(--border);
+  background:var(--surface-soft);color:var(--text-2);cursor:pointer;
+  display:flex;align-items:center;justify-content:center;transition:transform .12s,background .15s;
+}
+.icon-btn:active{transform:scale(.93);}
+
+/* Segmented Tabs */
+.seg{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px;
+  border-radius:16px;background:var(--seg-bg);
+  border:1px solid var(--border);
+}
+.seg-btn{
+  height:40px;border:none;border-radius:12px;background:transparent;
+  color:var(--muted);font-size:13.5px;font-weight:600;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;gap:6px;
+  transition:background .18s,color .18s,box-shadow .18s,transform .12s;
+}
+.seg-btn:active{transform:scale(.97);}
+.seg-btn.active{
+  background:var(--seg-active);color:var(--text);
+  box-shadow:0 3px 12px rgba(15,23,42,.08);
+}
+.badge{
+  min-width:19px;height:19px;padding:0 6px;border-radius:999px;
+  font-size:11px;font-weight:700;display:none;align-items:center;justify-content:center;
+  background:var(--accent);color:#fff;
+}
+.badge.show{display:inline-flex;}
+.seg-btn:not(.active) .badge{background:var(--accent-soft);color:var(--accent);}
+
+/* Panel & Card */
+.panel{display:none;flex-direction:column;gap:12px;animation:fadeUp .2s ease;}
+.panel.active{display:flex;}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px);}to{opacity:1;transform:none;}}
+
+.card{
+  background:var(--surface);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid var(--border);border-radius:var(--radius-card);
+  padding:16px;box-shadow:var(--shadow);
   display:flex;flex-direction:column;gap:12px;
-}}
-.card-head{{display:flex;align-items:center;justify-content:space-between;gap:8px;}}
-.card-title{{font-size:14px;font-weight:650;}}
-.ghost-btn{{
-  border:1px solid var(--border);background:var(--surface-soft);color:var(--text);
-  border-radius:9px;padding:5px 10px;font-size:12px;font-weight:500;cursor:pointer;
-}}
-.ghost-btn:active{{transform:scale(.97);}}
-.dropzone{{
-  border:1.5px dashed var(--accent);border-radius:14px;
-  padding:20px 14px;text-align:center;cursor:pointer;
-  background:var(--accent-soft);transition:background .15s,transform .12s;
-  display:flex;flex-direction:column;align-items:center;gap:8px;
-}}
-.dropzone.over{{background:rgba(15,157,118,.2);transform:scale(.99);}}
-.drop-icon{{
-  width:42px;height:42px;border-radius:12px;background:var(--surface);
-  color:var(--accent);display:flex;align-items:center;justify-content:center;
-  box-shadow:0 4px 12px rgba(0,0,0,.06);
-}}
-.drop-main{{font-size:14px;font-weight:600;}}
-.drop-hint{{font-size:12px;color:var(--muted);}}
-.pick-row{{display:flex;gap:8px;width:100%;margin-top:4px;}}
-.pick-btn{{
-  flex:1;height:40px;border-radius:11px;border:none;cursor:pointer;
-  font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:6px;
-}}
-.pick-primary{{background:var(--accent);color:#fff;}}
-.pick-secondary{{background:var(--surface-soft);color:var(--text);border:1px solid var(--border);}}
-.pick-btn:active{{opacity:.88;transform:scale(.98);}}
-.list{{display:flex;flex-direction:column;gap:8px;}}
-.item{{
-  display:flex;align-items:center;gap:10px;padding:10px 12px;
-  border-radius:12px;background:var(--surface-soft);border:1px solid var(--border);
-}}
-.fbadge{{
-  width:34px;height:34px;border-radius:9px;flex:none;
+}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.card-title{font-size:15px;font-weight:700;letter-spacing:-.01em;}
+.card-meta{font-size:12px;color:var(--muted);margin-top:2px;}
+.head-actions{display:flex;align-items:center;gap:7px;}
+
+.btn{
+  border:none;border-radius:11px;font-size:12.5px;font-weight:600;cursor:pointer;
+  height:34px;padding:0 13px;display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  text-decoration:none;transition:transform .12s,opacity .15s,background .15s;
+}
+.btn:active{transform:scale(.96);opacity:.9;}
+.btn-primary{
+  background:linear-gradient(135deg, var(--accent), var(--accent-2));
+  color:#fff;box-shadow:0 4px 14px var(--accent-ring);
+}
+.btn-soft{
+  background:var(--surface-soft);color:var(--text-2);border:1px solid var(--border);
+}
+.btn-danger{background:var(--danger-soft);color:var(--danger);}
+.btn-sm{height:30px;padding:0 11px;font-size:12px;border-radius:9px;}
+
+/* Receive File Cards */
+.list{display:flex;flex-direction:column;gap:9px;}
+.file-row{
+  display:flex;align-items:center;gap:12px;padding:11px 12px;
+  border-radius:var(--radius-item);background:var(--surface-solid);
+  border:1px solid var(--border);box-shadow:var(--shadow-sm);
+  transition:border-color .15s,transform .12s;
+}
+.thumb-box{
+  width:46px;height:46px;border-radius:12px;flex:none;overflow:hidden;
   display:flex;align-items:center;justify-content:center;
-  font-size:11px;font-weight:700;letter-spacing:.02em;
-}}
-.meta{{flex:1;min-width:0;}}
-.fname{{font-size:13px;font-weight:600;word-break:break-all;line-height:1.35;}}
-.fsub{{font-size:11.5px;color:var(--muted);margin-top:2px;}}
-.dl-btn{{
-  flex:none;background:var(--accent);color:#fff;text-decoration:none;
-  border-radius:9px;padding:7px 13px;font-size:12.5px;font-weight:600;
-}}
-.dl-btn:active{{opacity:.85;}}
-.pbar{{width:100%;height:4px;border-radius:99px;background:var(--border);overflow:hidden;margin-top:6px;}}
-.pfill{{height:100%;width:0%;background:var(--accent);border-radius:99px;transition:width .12s linear;}}
-.empty{{font-size:12.5px;color:var(--muted);text-align:center;padding:10px 6px;}}
-.ok{{color:var(--accent);font-weight:600;}}
-.err{{color:var(--danger);font-weight:600;}}
+  position:relative;cursor:pointer;
+}
+.thumb-box img{width:100%;height:100%;object-fit:cover;display:block;}
+.thumb-zoom{
+  position:absolute;right:3px;bottom:3px;width:18px;height:18px;border-radius:6px;
+  background:rgba(15,23,42,.58);color:#fff;display:flex;align-items:center;justify-content:center;
+}
+.fmeta{flex:1;min-width:0;}
+.fname{
+  font-size:13.5px;font-weight:600;color:var(--text);
+  word-break:break-all;line-height:1.35;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.fsub{
+  font-size:11.5px;color:var(--muted);margin-top:3px;
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+}
+.folder-tag{
+  font-size:10.5px;padding:1px 6px;border-radius:6px;
+  background:var(--surface-soft);border:1px solid var(--border);color:var(--text-2);
+  max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.row-actions{display:flex;align-items:center;gap:6px;flex:none;}
+
+/* Send Touch Action Grid */
+.pick-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.pick-tile{
+  border:1px solid var(--border);border-radius:18px;padding:18px 14px;
+  cursor:pointer;text-align:left;display:flex;flex-direction:column;gap:10px;
+  transition:transform .14s,box-shadow .16s,border-color .16s;
+}
+.pick-tile:active{transform:scale(.97);}
+.pick-tile.primary{
+  background:linear-gradient(145deg, var(--accent), var(--accent-2));
+  color:#fff;border-color:transparent;
+  box-shadow:0 10px 24px var(--accent-ring);
+}
+.pick-tile.secondary{
+  background:var(--surface-solid);color:var(--text);box-shadow:var(--shadow-sm);
+}
+.tile-ico{
+  width:42px;height:42px;border-radius:13px;
+  display:flex;align-items:center;justify-content:center;
+}
+.pick-tile.primary .tile-ico{background:rgba(255,255,255,.2);color:#fff;}
+.pick-tile.secondary .tile-ico{background:var(--accent-soft);color:var(--accent);}
+.tile-title{font-size:14.5px;font-weight:700;line-height:1.25;}
+.tile-sub{font-size:11.5px;opacity:.82;line-height:1.35;}
+.pick-tile.secondary .tile-sub{color:var(--muted);opacity:1;}
+
+.drop-strip{
+  border:1.5px dashed var(--border);border-radius:14px;padding:11px 14px;
+  background:var(--surface-soft);color:var(--muted);font-size:12px;
+  display:flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;
+  transition:border-color .15s,background .15s,color .15s;
+}
+.drop-strip.over{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);}
+
+/* Upload Progress */
+.pbar{width:100%;height:5px;border-radius:99px;background:var(--seg-bg);overflow:hidden;margin-top:6px;}
+.pfill{
+  height:100%;width:0%;border-radius:99px;
+  background:linear-gradient(90deg, var(--accent), var(--accent-2));
+  transition:width .12s linear;
+}
+.pfill.done{background:var(--ok);}
+.pfill.fail{background:var(--danger);}
+.status-ok{color:var(--ok);font-weight:600;}
+.status-err{color:var(--danger);font-weight:600;}
+
+/* Text Drop */
+.composer{
+  background:var(--surface-solid);border:1px solid var(--border);
+  border-radius:16px;padding:12px;display:flex;flex-direction:column;gap:10px;
+  transition:border-color .15s,box-shadow .15s;
+}
+.composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}
+.composer textarea{
+  width:100%;min-height:76px;max-height:200px;resize:vertical;border:none;outline:none;
+  background:transparent;color:var(--text);font:inherit;font-size:14px;line-height:1.5;
+}
+.composer textarea::placeholder{color:var(--muted);}
+.composer-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.char-hint{font-size:11.5px;color:var(--muted);}
+
+.msg-card{
+  padding:13px 14px;border-radius:16px;background:var(--surface-solid);
+  border:1px solid var(--border);box-shadow:var(--shadow-sm);
+  display:flex;flex-direction:column;gap:9px;
+}
+.msg-card.from-pc{border-left:3px solid var(--accent);}
+.msg-card.from-phone{border-left:3px solid var(--ok);}
+.msg-top{display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.msg-tag{
+  font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;
+}
+.msg-card.from-pc .msg-tag{background:var(--accent-soft);color:var(--accent);}
+.msg-card.from-phone .msg-tag{background:var(--ok-soft);color:var(--ok);}
+.msg-time{font-size:11px;color:var(--muted);}
+.msg-body{
+  font-size:14px;line-height:1.55;color:var(--text);
+  white-space:pre-wrap;word-break:break-word;
+}
+.msg-body a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;}
+.msg-actions{display:flex;align-items:center;justify-content:flex-end;gap:7px;}
+
+/* Empty State */
+.empty{
+  padding:28px 16px;text-align:center;
+  display:flex;flex-direction:column;align-items:center;gap:10px;
+}
+.empty-ico{
+  width:52px;height:52px;border-radius:16px;background:var(--accent-soft);color:var(--accent);
+  display:flex;align-items:center;justify-content:center;
+}
+.empty-title{font-size:14.5px;font-weight:700;}
+.empty-sub{font-size:12.5px;color:var(--muted);max-width:290px;line-height:1.5;}
+
+/* Drag Overlay */
+.drag-cover{
+  position:fixed;inset:0;z-index:80;display:none;align-items:center;justify-content:center;
+  background:rgba(15,23,42,.45);backdrop-filter:blur(8px);
+}
+.drag-cover.show{display:flex;}
+.drag-box{
+  padding:28px 34px;border-radius:24px;background:var(--surface-solid);
+  border:2px dashed var(--accent);text-align:center;box-shadow:var(--shadow);
+}
+
+/* Lightbox */
+.lightbox{
+  position:fixed;inset:0;z-index:90;display:none;flex-direction:column;
+  background:rgba(6,10,20,.92);backdrop-filter:blur(12px);
+  padding:max(14px, env(safe-area-inset-top)) 14px max(20px, env(safe-area-inset-bottom));
+}
+.lightbox.show{display:flex;}
+.lb-head{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#fff;padding-bottom:10px;}
+.lb-name{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.lb-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;}
+.lb-stage img,.lb-stage video{max-width:100%;max-height:100%;border-radius:12px;object-fit:contain;}
+.lb-stage audio{width:min(360px, 92%);}
+.lb-foot{display:flex;justify-content:center;gap:10px;padding-top:12px;}
+
+/* Toast */
+.toast{
+  position:fixed;left:50%;bottom:max(22px, env(safe-area-inset-bottom));
+  transform:translate(-50%, 16px);opacity:0;pointer-events:none;z-index:100;
+  background:rgba(15,23,42,.92);color:#fff;font-size:13px;font-weight:600;
+  padding:10px 18px;border-radius:999px;box-shadow:0 10px 28px rgba(0,0,0,.28);
+  transition:opacity .2s,transform .2s;max-width:90vw;text-align:center;
+}
+.toast.show{opacity:1;transform:translate(-50%, 0);}
+
+@media(max-width:360px){
+  .pick-grid{grid-template-columns:1fr;}
+  .lan-chip{display:none;}
+}
 </style>
 </head>
 <body>
 <div class="app">
-  <div class="topbar">
+  <header class="hero">
     <div class="brand">
-      <div class="logo">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
       </div>
-      <div style="min-width:0">
-        <div class="title">FilesMate 快传</div>
-        <div class="sub"><span class="dot"></span><span>已连至 <b>{alias}</b></span></div>
+      <div class="brand-info">
+        <div class="brand-title">FilesMate 快传</div>
+        <div class="brand-sub"><span id="conn-dot" class="pulse"></span><span id="conn-text">已连至 <b>__HOST_ALIAS__</b></span></div>
       </div>
     </div>
-    <span class="pill-badge">局域网直连</span>
-  </div>
+    <div class="hero-actions">
+      <span id="lan-chip" class="lan-chip">局域网直连</span>
+      <button type="button" id="btn-theme" class="icon-btn" title="切换深浅色" aria-label="切换深浅色">
+        <svg id="theme-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+    </div>
+  </header>
 
-  <div class="card">
-    <div class="card-head">
-      <div class="card-title">发送到电脑</div>
-      <span style="font-size:11.5px;color:var(--muted)">原图原画质 · 免压缩</span>
-    </div>
-    <div id="dropzone" class="dropzone">
-      <div class="drop-icon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+  <nav class="seg" role="tablist">
+    <button type="button" class="seg-btn active" data-tab="recv" role="tab">
+      <span>接收文件</span><span id="badge-recv" class="badge">0</span>
+    </button>
+    <button type="button" class="seg-btn" data-tab="send" role="tab">
+      <span>发给电脑</span><span id="badge-send" class="badge">0</span>
+    </button>
+    <button type="button" class="seg-btn" data-tab="text" role="tab">
+      <span>传文字</span><span id="badge-text" class="badge">0</span>
+    </button>
+  </nav>
+
+  <!-- Panel 1: Receive from PC -->
+  <section id="panel-recv" class="panel active">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">电脑分享的文件</div>
+          <div id="recv-summary" class="card-meta">正在同步电脑分享列表…</div>
+        </div>
+        <div class="head-actions">
+          <a id="btn-zip" class="btn btn-primary btn-sm" style="display:none" href="/s/__TOKEN__/download-all.zip">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            打包下载
+          </a>
+          <button type="button" id="btn-refresh" class="icon-btn" title="刷新列表" aria-label="刷新列表">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          </button>
+        </div>
       </div>
-      <div class="drop-main">选择照片、视频或文件上传</div>
-      <div class="drop-hint">自动保存到电脑默认接收目录，支持一次多选</div>
-      <div class="pick-row">
-        <button type="button" class="pick-btn pick-primary" id="btn-media">相册 / 拍照</button>
-        <button type="button" class="pick-btn pick-secondary" id="btn-files">选择文件</button>
+      <div id="shared-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- Panel 2: Send to PC -->
+  <section id="panel-send" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">发送到 __HOST_ALIAS__</div>
+          <div class="card-meta">原图原画质免压缩 · 自动保存到默认接收目录</div>
+        </div>
+      </div>
+      <div class="pick-grid">
+        <button type="button" class="pick-tile primary" id="btn-media">
+          <div class="tile-ico">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+          </div>
+          <div>
+            <div class="tile-title">相册 · 照片与视频</div>
+            <div class="tile-sub">原画质直传，支持批量多选</div>
+          </div>
+        </button>
+        <button type="button" class="pick-tile secondary" id="btn-files">
+          <div class="tile-ico">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          </div>
+          <div>
+            <div class="tile-title">选取手机文件</div>
+            <div class="tile-sub">文档、安装包、音频、压缩包</div>
+          </div>
+        </button>
+      </div>
+      <div id="drop-strip" class="drop-strip">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span>也可将文件直接拖放到页面任意位置上传</span>
       </div>
       <input id="pick-media" type="file" accept="image/*,video/*" multiple style="display:none"/>
       <input id="pick-files" type="file" multiple style="display:none"/>
     </div>
-    <div id="upload-list" class="list" style="display:none"></div>
-  </div>
 
-  <div class="card">
-    <div class="card-head">
-      <div class="card-title">电脑分享的文件 <span id="file-count" style="color:var(--muted);font-weight:500"></span></div>
-      <div style="display:flex;gap:6px">
-        <button type="button" class="ghost-btn" id="btn-dl-all" style="display:none">全部下载</button>
-        <button type="button" class="ghost-btn" id="btn-refresh">刷新</button>
+    <div id="upload-card" class="card" style="display:none">
+      <div class="card-head">
+        <div>
+          <div class="card-title">上传进度</div>
+          <div id="upload-summary" class="card-meta"></div>
+        </div>
+        <button type="button" id="btn-clear-uploads" class="btn btn-soft btn-sm">清空记录</button>
       </div>
+      <div id="upload-list" class="list"></div>
     </div>
-    <div id="shared-list" class="list">
-      <div class="empty">正在读取电脑分享的文件…</div>
+
+    <div id="server-uploads-card" class="card" style="display:none">
+      <div class="card-head">
+        <div>
+          <div class="card-title">电脑本次已接收</div>
+          <div id="server-uploads-meta" class="card-meta"></div>
+        </div>
+      </div>
+      <div id="server-uploads-list" class="list"></div>
     </div>
+  </section>
+
+  <!-- Panel 3: Bidirectional Text / Clipboard -->
+  <section id="panel-text" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">文字与链接互传</div>
+          <div class="card-meta">网址、验证码、备忘录，电脑与手机实时同步</div>
+        </div>
+      </div>
+      <div class="composer">
+        <textarea id="text-input" placeholder="输入或粘贴要发给电脑的文字、网址…"></textarea>
+        <div class="composer-foot">
+          <span id="char-hint" class="char-hint">支持自动识别网址</span>
+          <button type="button" id="btn-send-text" class="btn btn-primary btn-sm">发送到电脑</button>
+        </div>
+      </div>
+      <div id="text-list" class="list"></div>
+    </div>
+  </section>
+</div>
+
+<div id="drag-cover" class="drag-cover">
+  <div class="drag-box">
+    <div style="font-size:17px;font-weight:700;margin-bottom:6px">松手立即上传到 __HOST_ALIAS__</div>
+    <div style="font-size:13px;color:var(--muted)">原文件局域网直传，不经过云端</div>
   </div>
 </div>
+
+<div id="lightbox" class="lightbox" role="dialog" aria-modal="true">
+  <div class="lb-head">
+    <div id="lb-name" class="lb-name"></div>
+    <button type="button" id="lb-close" class="icon-btn" style="background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.16);color:#fff" aria-label="关闭预览">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+  </div>
+  <div id="lb-stage" class="lb-stage"></div>
+  <div class="lb-foot">
+    <a id="lb-dl" class="btn btn-primary" download>下载原文件</a>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
 <script>
-const TOKEN = "{token}";
-const dropzone = document.getElementById('dropzone');
-const pickMedia = document.getElementById('pick-media');
-const pickFiles = document.getElementById('pick-files');
-const uploadList = document.getElementById('upload-list');
-const sharedList = document.getElementById('shared-list');
-const fileCount = document.getElementById('file-count');
-const btnDlAll = document.getElementById('btn-dl-all');
-let latestFiles = [];
+const TOKEN = "__TOKEN__";
+const API_BASE = `/s/${TOKEN}`;
 
-document.getElementById('btn-media').addEventListener('click', e => {{ e.stopPropagation(); pickMedia.click(); }});
-document.getElementById('btn-files').addEventListener('click', e => {{ e.stopPropagation(); pickFiles.click(); }});
-dropzone.addEventListener('click', () => pickFiles.click());
-dropzone.addEventListener('dragover', e => {{ e.preventDefault(); dropzone.classList.add('over'); }});
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('over'));
-dropzone.addEventListener('drop', e => {{
-  e.preventDefault();
-  dropzone.classList.remove('over');
-  if (e.dataTransfer && e.dataTransfer.files.length) uploadBatch(e.dataTransfer.files);
-}});
-pickMedia.addEventListener('change', e => {{ uploadBatch(e.target.files); e.target.value = ''; }});
-pickFiles.addEventListener('change', e => {{ uploadBatch(e.target.files); e.target.value = ''; }});
+const els = {
+  connDot: document.getElementById('conn-dot'),
+  connText: document.getElementById('conn-text'),
+  lanChip: document.getElementById('lan-chip'),
+  btnTheme: document.getElementById('btn-theme'),
+  badgeRecv: document.getElementById('badge-recv'),
+  badgeSend: document.getElementById('badge-send'),
+  badgeText: document.getElementById('badge-text'),
+  recvSummary: document.getElementById('recv-summary'),
+  btnZip: document.getElementById('btn-zip'),
+  btnRefresh: document.getElementById('btn-refresh'),
+  sharedList: document.getElementById('shared-list'),
+  btnMedia: document.getElementById('btn-media'),
+  btnFiles: document.getElementById('btn-files'),
+  dropStrip: document.getElementById('drop-strip'),
+  pickMedia: document.getElementById('pick-media'),
+  pickFiles: document.getElementById('pick-files'),
+  uploadCard: document.getElementById('upload-card'),
+  uploadSummary: document.getElementById('upload-summary'),
+  uploadList: document.getElementById('upload-list'),
+  btnClearUploads: document.getElementById('btn-clear-uploads'),
+  serverUploadsCard: document.getElementById('server-uploads-card'),
+  serverUploadsMeta: document.getElementById('server-uploads-meta'),
+  serverUploadsList: document.getElementById('server-uploads-list'),
+  textInput: document.getElementById('text-input'),
+  charHint: document.getElementById('char-hint'),
+  btnSendText: document.getElementById('btn-send-text'),
+  textList: document.getElementById('text-list'),
+  dragCover: document.getElementById('drag-cover'),
+  lightbox: document.getElementById('lightbox'),
+  lbName: document.getElementById('lb-name'),
+  lbStage: document.getElementById('lb-stage'),
+  lbDl: document.getElementById('lb-dl'),
+  lbClose: document.getElementById('lb-close'),
+  toast: document.getElementById('toast'),
+};
 
-function fmtBytes(n) {{
+let activeTab = 'recv';
+let userPickedTab = false;
+let initialized = false;
+let lastFilesSig = '';
+let lastTextsSig = '';
+let lastUploadsSig = '';
+let knownFileIds = new Set();
+let knownTextIds = new Set();
+let toastTimer = null;
+let uploadTasks = [];
+
+// Theme toggle
+(function initTheme(){
+  const saved = localStorage.getItem('fm-wd-theme');
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+  els.btnTheme.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme')
+      || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('fm-wd-theme', next);
+  });
+})();
+
+function switchTab(tab, manual = true) {
+  if (manual) userPickedTab = true;
+  activeTab = tab;
+  document.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === `panel-${tab}`));
+}
+document.querySelectorAll('.seg-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab, true)));
+(function initHashTab(){
+  const h = (location.hash || '').replace(/^#/, '');
+  if (h === 'recv' || h === 'send' || h === 'text') switchTab(h, true);
+})();
+
+function showToast(msg) {
+  els.toast.textContent = msg;
+  els.toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2400);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function fmtBytes(n) {
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
   return (n / 1073741824).toFixed(2) + ' GB';
-}}
+}
 
-function extBadge(name) {{
-  const m = /\.([^.]+)$/.exec(name || '');
-  const ext = (m ? m[1] : 'FILE').toUpperCase().slice(0, 4);
-  if (/^(PNG|JPG|JPEG|GIF|WEBP|HEIC|AVIF|BMP|SVG)$/.test(ext)) return {{ t: ext, bg: 'rgba(16,185,129,.15)', fg: '#10b981' }};
-  if (/^(MP4|MOV|MKV|AVI|WEBM)$/.test(ext)) return {{ t: ext, bg: 'rgba(139,92,246,.15)', fg: '#8b5cf6' }};
-  if (/^(MP3|FLAC|WAV|AAC|M4A)$/.test(ext)) return {{ t: ext, bg: 'rgba(236,72,153,.15)', fg: '#ec4899' }};
-  if (/^(ZIP|RAR|7Z|TAR|GZ)$/.test(ext)) return {{ t: ext, bg: 'rgba(245,158,11,.16)', fg: '#d97706' }};
-  if (/^(PDF|DOC|DOCX|XLS|XLSX|PPT|PPTX)$/.test(ext)) return {{ t: ext, bg: 'rgba(59,130,246,.15)', fg: '#2563eb' }};
-  return {{ t: ext, bg: 'var(--accent-soft)', fg: 'var(--accent)' }};
-}}
+function fmtTime(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  return d.toTimeString().slice(0, 5);
+}
 
-function esc(s) {{
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}}
+function fileExt(name) {
+  const m = /\.([^./\\]+)$/.exec(name || '');
+  return (m ? m[1] : '').toLowerCase();
+}
+function isImage(mime, name) {
+  return (mime || '').startsWith('image/') || /^(png|jpe?g|gif|webp|avif|bmp|svg)$/.test(fileExt(name));
+}
+function isVideo(mime, name) {
+  return (mime || '').startsWith('video/') || /^(mp4|mov|webm|m4v)$/.test(fileExt(name));
+}
+function isAudio(mime, name) {
+  return (mime || '').startsWith('audio/') || /^(mp3|wav|flac|m4a|aac|ogg)$/.test(fileExt(name));
+}
 
-function sendOne(file) {{
-  return new Promise(resolve => {{
-    uploadList.style.display = 'flex';
-    const b = extBadge(file.name);
-    const el = document.createElement('div');
-    el.className = 'item';
-    el.innerHTML = `<div class="fbadge" style="background:${{b.bg}};color:${{b.fg}}">${{esc(b.t)}}</div>`
-      + `<div class="meta"><div class="fname">${{esc(file.name)}}</div>`
-      + `<div class="fsub">准备发送 · ${{fmtBytes(file.size)}}</div>`
-      + `<div class="pbar"><div class="pfill"></div></div></div>`;
-    uploadList.prepend(el);
-    const sub = el.querySelector('.fsub');
-    const fill = el.querySelector('.pfill');
+function fileIconVisual(name, mime) {
+  const ext = fileExt(name);
+  if (isImage(mime, name)) return { bg: 'linear-gradient(135deg,#10b981,#14b8a6)', svg: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>' };
+  if (isVideo(mime, name)) return { bg: 'linear-gradient(135deg,#8b5cf6,#6366f1)', svg: '<polygon points="5 3 19 12 5 21 5 3"/>' };
+  if (isAudio(mime, name)) return { bg: 'linear-gradient(135deg,#ec4899,#f43f5e)', svg: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>' };
+  if (/^(zip|rar|7z|tar|gz|xz)$/.test(ext)) return { bg: 'linear-gradient(135deg,#f59e0b,#ea580c)', svg: '<path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/>' };
+  if (/^(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|md)$/.test(ext)) return { bg: 'linear-gradient(135deg,#2563eb,#0ea5e9)', svg: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>' };
+  return { bg: 'linear-gradient(135deg,#64748b,#475569)', svg: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>' };
+}
+
+function linkifyHtml(raw) {
+  const escaped = esc(raw);
+  return escaped.replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+
+async function copyText(str) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(str);
+      showToast('已复制到剪贴板');
+      return;
+    }
+  } catch (_) {}
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:-999px;left:-999px;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, str.length);
+  const ok = document.execCommand('copy');
+  ta.remove();
+  showToast(ok ? '已复制到剪贴板' : '请长按文本手动复制');
+}
+
+// Lightbox
+function openLightbox(file) {
+  const previewUrl = `${API_BASE}/preview/${encodeURIComponent(file.id)}`;
+  const dlUrl = `${API_BASE}/file/${encodeURIComponent(file.id)}`;
+  els.lbName.textContent = file.downloadName || file.name;
+  els.lbDl.href = dlUrl;
+  els.lbDl.download = file.downloadName || file.name;
+  if (isImage(file.mime, file.name)) {
+    els.lbStage.innerHTML = `<img src="${previewUrl}" alt="${esc(file.name)}"/>`;
+  } else if (isVideo(file.mime, file.name)) {
+    els.lbStage.innerHTML = `<video src="${previewUrl}" controls autoplay playsinline></video>`;
+  } else if (isAudio(file.mime, file.name)) {
+    els.lbStage.innerHTML = `<audio src="${previewUrl}" controls autoplay></audio>`;
+  }
+  els.lightbox.classList.add('show');
+}
+function closeLightbox() {
+  els.lightbox.classList.remove('show');
+  els.lbStage.innerHTML = '';
+}
+els.lbClose.addEventListener('click', closeLightbox);
+els.lightbox.addEventListener('click', e => { if (e.target === els.lightbox) closeLightbox(); });
+
+// Render Shared Files (PC -> Phone)
+function renderSharedFiles(files, totalSizeLabel) {
+  els.badgeRecv.textContent = files.length;
+  els.badgeRecv.classList.toggle('show', files.length > 0);
+  els.btnZip.style.display = files.length > 1 ? 'inline-flex' : 'none';
+  els.recvSummary.textContent = files.length
+    ? `共 ${files.length} 个文件 · 总计 ${totalSizeLabel}`
+    : '等待电脑添加分享文件';
+
+  if (!files.length) {
+    els.sharedList.innerHTML = `
+      <div class="empty">
+        <div class="empty-ico">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        </div>
+        <div class="empty-title">电脑暂未添加文件</div>
+        <div class="empty-sub">在电脑「扫码」页添加或拖入文件后，这里会自动出现，无需重新扫码。</div>
+        <button type="button" class="btn btn-soft btn-sm" id="btn-go-send">先从手机发文件给电脑 →</button>
+      </div>`;
+    const goBtn = document.getElementById('btn-go-send');
+    if (goBtn) goBtn.addEventListener('click', () => switchTab('send', true));
+    return;
+  }
+
+  els.sharedList.innerHTML = files.map((f, idx) => {
+    const parts = (f.name || '').split('/');
+    const leaf = parts.pop() || f.name;
+    const folder = parts.join('/');
+    const img = isImage(f.mime, leaf);
+    const media = isVideo(f.mime, leaf) || isAudio(f.mime, leaf);
+    const ico = fileIconVisual(leaf, f.mime);
+    const ext = fileExt(leaf).toUpperCase() || 'FILE';
+    const previewUrl = `${API_BASE}/preview/${encodeURIComponent(f.id)}`;
+    const dlUrl = `${API_BASE}/file/${encodeURIComponent(f.id)}`;
+    const thumbHtml = img
+      ? `<div class="thumb-box" data-preview="${idx}" style="background:var(--surface-soft)">
+           <img src="${previewUrl}" loading="lazy" alt="${esc(leaf)}"/>
+           <span class="thumb-zoom"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+         </div>`
+      : `<div class="thumb-box" ${media ? `data-preview="${idx}"` : ''} style="background:${ico.bg};color:#fff">
+           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ico.svg}</svg>
+         </div>`;
+    return `<div class="file-row">
+      ${thumbHtml}
+      <div class="fmeta">
+        <div class="fname">${esc(leaf)}</div>
+        <div class="fsub">
+          <span>${esc(f.sizeLabel)}</span>
+          <span>· ${esc(ext)}</span>
+          ${folder ? `<span class="folder-tag" title="${esc(folder)}">${esc(folder)}</span>` : ''}
+        </div>
+      </div>
+      <div class="row-actions">
+        ${media ? `<button type="button" class="btn btn-soft btn-sm" data-preview="${idx}">预览</button>` : ''}
+        <a class="btn btn-primary btn-sm" data-dl="${idx}" href="${dlUrl}" download="${esc(leaf)}">下载</a>
+      </div>
+    </div>`;
+  }).join('');
+
+  els.sharedList.querySelectorAll('[data-preview]').forEach(el => {
+    el.addEventListener('click', () => {
+      const f = files[Number(el.dataset.preview)];
+      if (f) openLightbox(f);
+    });
+  });
+  els.sharedList.querySelectorAll('[data-dl]').forEach(a => {
+    a.addEventListener('click', () => {
+      const orig = a.textContent;
+      a.textContent = '已开始 ✓';
+      setTimeout(() => { a.textContent = orig; }, 1600);
+    });
+  });
+}
+
+// Render Texts (PC <-> Phone)
+function renderTexts(texts) {
+  els.badgeText.textContent = texts.length;
+  els.badgeText.classList.toggle('show', texts.length > 0);
+  if (!texts.length) {
+    els.textList.innerHTML = `
+      <div class="empty" style="padding:18px 12px">
+        <div class="empty-sub">暂无消息。发送文字或网址后，电脑端与手机端会立即同步。</div>
+      </div>`;
+    return;
+  }
+  els.textList.innerHTML = texts.map((t, idx) => `
+    <div class="msg-card ${t.fromPhone ? 'from-phone' : 'from-pc'}">
+      <div class="msg-top">
+        <span class="msg-tag">${t.fromPhone ? '手机发出' : '来自电脑'}</span>
+        <span class="msg-time">${fmtTime(t.createdAtMs)}</span>
+      </div>
+      <div class="msg-body">${linkifyHtml(t.text)}</div>
+      <div class="msg-actions">
+        <button type="button" class="btn btn-soft btn-sm" data-copy-text="${idx}">复制内容</button>
+        <button type="button" class="btn btn-danger btn-sm" data-del-text="${esc(t.id)}">删除</button>
+      </div>
+    </div>`).join('');
+
+  els.textList.querySelectorAll('[data-copy-text]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = texts[Number(btn.dataset.copyText)];
+      if (item) copyText(item.text);
+    });
+  });
+  els.textList.querySelectorAll('[data-del-text]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.delText;
+      try {
+        await fetch(`${API_BASE}/api/text/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        refreshState();
+      } catch (_) {}
+    });
+  });
+}
+
+// Render Server Recent Uploads
+function renderServerUploads(items, uploadedCount) {
+  const totalBadge = Math.max(uploadedCount || 0, uploadTasks.filter(t => t.state === 'done').length);
+  els.badgeSend.textContent = totalBadge;
+  els.badgeSend.classList.toggle('show', totalBadge > 0);
+  if (!items || !items.length) {
+    els.serverUploadsCard.style.display = 'none';
+    return;
+  }
+  els.serverUploadsCard.style.display = 'flex';
+  els.serverUploadsMeta.textContent = `共 ${items.length} 项已写入电脑接收目录`;
+  els.serverUploadsList.innerHTML = items.slice(0, 10).map(u => {
+    const ico = fileIconVisual(u.name, '');
+    return `<div class="file-row" style="padding:9px 11px">
+      <div class="thumb-box" style="width:36px;height:36px;border-radius:10px;background:${ico.bg};color:#fff">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ico.svg}</svg>
+      </div>
+      <div class="fmeta">
+        <div class="fname" style="font-size:13px">${esc(u.name)}</div>
+        <div class="fsub"><span class="status-ok">✓ 已保存</span><span>· ${esc(u.sizeLabel)}</span><span>· ${fmtTime(u.createdAtMs)}</span></div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// Upload Queue
+function updateUploadSummary() {
+  if (!uploadTasks.length) {
+    els.uploadCard.style.display = 'none';
+    return;
+  }
+  els.uploadCard.style.display = 'flex';
+  const done = uploadTasks.filter(t => t.state === 'done').length;
+  const active = uploadTasks.filter(t => t.state === 'uploading' || t.state === 'queued').length;
+  const failed = uploadTasks.filter(t => t.state === 'error').length;
+  if (active > 0) {
+    els.uploadSummary.textContent = `正在发送 · 已完成 ${done}/${uploadTasks.length}`;
+  } else if (failed > 0) {
+    els.uploadSummary.textContent = `已完成 ${done} 项 · ${failed} 项未完成`;
+  } else {
+    els.uploadSummary.textContent = `全部 ${done} 项已无损保存到电脑`;
+  }
+}
+
+function sendTask(task) {
+  return new Promise(resolve => {
+    task.state = 'uploading';
+    task.fill.className = 'pfill';
+    task.fill.style.width = '2%';
+    task.sub.textContent = `连接中… · ${fmtBytes(task.file.size)}`;
+    task.actBtn.textContent = '取消';
+    task.actBtn.style.display = 'inline-flex';
+    updateUploadSummary();
+
     const startAt = performance.now();
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/s/${{TOKEN}}/upload?name=${{encodeURIComponent(file.name)}}`);
-    xhr.upload.onprogress = ev => {{
+    task.xhr = xhr;
+    xhr.open('POST', `${API_BASE}/upload?name=${encodeURIComponent(task.file.name)}`);
+
+    xhr.upload.onprogress = ev => {
       if (!ev.lengthComputable) return;
-      const pct = Math.min(100, Math.round(ev.loaded * 100 / Math.max(1, ev.total)));
+      const pct = Math.min(99, Math.round(ev.loaded * 100 / Math.max(1, ev.total)));
       const sec = Math.max(0.05, (performance.now() - startAt) / 1000);
       const bps = ev.loaded / sec;
-      fill.style.width = pct + '%';
-      sub.textContent = `${{pct}}% · ${{fmtBytes(bps)}}/s · ${{fmtBytes(ev.loaded)}} / ${{fmtBytes(ev.total)}}`;
-    }};
-    xhr.onload = () => {{
-      if (xhr.status >= 200 && xhr.status < 300) {{
-        fill.style.width = '100%';
-        sub.innerHTML = `<span class="ok">✓ 已保存到电脑</span> · ${{fmtBytes(file.size)}}`;
-      }} else {{
-        sub.innerHTML = `<span class="err">✗ 发送失败</span> · ${{esc(xhr.responseText || xhr.status)}}`;
-      }}
+      task.fill.style.width = pct + '%';
+      task.sub.textContent = `${pct}% · ${fmtBytes(bps)}/s · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
+    };
+    xhr.onload = () => {
+      task.xhr = null;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        task.state = 'done';
+        task.fill.style.width = '100%';
+        task.fill.classList.add('done');
+        task.sub.innerHTML = `<span class="status-ok">✓ 已保存到电脑</span> · ${fmtBytes(task.file.size)}`;
+        task.actBtn.style.display = 'none';
+      } else {
+        task.state = 'error';
+        task.fill.classList.add('fail');
+        task.sub.innerHTML = `<span class="status-err">✗ 发送失败</span> · ${esc(xhr.responseText || xhr.status)}`;
+        task.actBtn.textContent = '重试';
+      }
+      updateUploadSummary();
+      refreshState();
       resolve();
-    }};
-    xhr.onerror = () => {{
-      sub.innerHTML = `<span class="err">✗ 连接断开，请确认在同一 Wi-Fi</span>`;
+    };
+    xhr.onabort = () => {
+      task.xhr = null;
+      task.state = 'error';
+      task.fill.classList.add('fail');
+      task.sub.innerHTML = `<span class="status-err">已取消</span> · ${fmtBytes(task.file.size)}`;
+      task.actBtn.textContent = '重试';
+      updateUploadSummary();
       resolve();
-    }};
-    xhr.send(file);
-  }});
-}}
+    };
+    xhr.onerror = () => {
+      task.xhr = null;
+      task.state = 'error';
+      task.fill.classList.add('fail');
+      task.sub.innerHTML = `<span class="status-err">✗ 网络中断</span> · 请确认同一 Wi-Fi`;
+      task.actBtn.textContent = '重试';
+      updateUploadSummary();
+      resolve();
+    };
+    xhr.send(task.file);
+  });
+}
 
-async function uploadBatch(list) {{
-  for (const file of Array.from(list || [])) {{
-    await sendOne(file);
-  }}
-}}
+let uploadingQueue = false;
+async function processUploadQueue() {
+  if (uploadingQueue) return;
+  uploadingQueue = true;
+  while (true) {
+    const next = uploadTasks.find(t => t.state === 'queued');
+    if (!next) break;
+    await sendTask(next);
+  }
+  uploadingQueue = false;
+}
 
-async function refreshShared() {{
-  try {{
-    const res = await fetch(`/s/${{TOKEN}}/api/files`, {{ cache: 'no-store' }});
-    if (!res.ok) return;
+function enqueueFiles(fileList) {
+  const arr = Array.from(fileList || []);
+  if (!arr.length) return;
+  switchTab('send', true);
+  for (const file of arr) {
+    const el = document.createElement('div');
+    el.className = 'file-row';
+    const ico = fileIconVisual(file.name, file.type);
+    const localThumb = (file.type || '').startsWith('image/') ? URL.createObjectURL(file) : null;
+    el.innerHTML = `
+      <div class="thumb-box" style="background:${localThumb ? 'var(--surface-soft)' : ico.bg};color:#fff">
+        ${localThumb ? `<img src="${localThumb}" alt=""/>` : `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ico.svg}</svg>`}
+      </div>
+      <div class="fmeta">
+        <div class="fname">${esc(file.name)}</div>
+        <div class="fsub">排队中 · ${fmtBytes(file.size)}</div>
+        <div class="pbar"><div class="pfill"></div></div>
+      </div>
+      <button type="button" class="btn btn-soft btn-sm">取消</button>`;
+    els.uploadList.prepend(el);
+    const task = {
+      file,
+      el,
+      sub: el.querySelector('.fsub'),
+      fill: el.querySelector('.pfill'),
+      actBtn: el.querySelector('button'),
+      state: 'queued',
+      xhr: null,
+      thumbUrl: localThumb,
+    };
+    task.actBtn.addEventListener('click', () => {
+      if (task.state === 'uploading' && task.xhr) {
+        task.xhr.abort();
+      } else if (task.state === 'queued') {
+        task.state = 'error';
+        task.sub.innerHTML = `<span class="status-err">已取消</span>`;
+        task.actBtn.textContent = '重试';
+        updateUploadSummary();
+      } else if (task.state === 'error') {
+        task.state = 'queued';
+        task.sub.textContent = `等待重试 · ${fmtBytes(task.file.size)}`;
+        task.actBtn.textContent = '取消';
+        updateUploadSummary();
+        processUploadQueue();
+      }
+    });
+    uploadTasks.unshift(task);
+  }
+  updateUploadSummary();
+  processUploadQueue();
+}
+
+els.btnMedia.addEventListener('click', () => els.pickMedia.click());
+els.btnFiles.addEventListener('click', () => els.pickFiles.click());
+els.dropStrip.addEventListener('click', () => els.pickFiles.click());
+els.pickMedia.addEventListener('change', e => { enqueueFiles(e.target.files); e.target.value = ''; });
+els.pickFiles.addEventListener('change', e => { enqueueFiles(e.target.files); e.target.value = ''; });
+els.btnClearUploads.addEventListener('click', () => {
+  uploadTasks.forEach(t => { if (t.thumbUrl) URL.revokeObjectURL(t.thumbUrl); });
+  uploadTasks = uploadTasks.filter(t => t.state === 'uploading' || t.state === 'queued');
+  els.uploadList.innerHTML = '';
+  uploadTasks.forEach(t => els.uploadList.appendChild(t.el));
+  updateUploadSummary();
+});
+
+// Global drag & drop
+let dragDepth = 0;
+window.addEventListener('dragenter', e => {
+  e.preventDefault();
+  dragDepth++;
+  els.dragCover.classList.add('show');
+  els.dropStrip.classList.add('over');
+});
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    els.dragCover.classList.remove('show');
+    els.dropStrip.classList.remove('over');
+  }
+});
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  dragDepth = 0;
+  els.dragCover.classList.remove('show');
+  els.dropStrip.classList.remove('over');
+  if (e.dataTransfer && e.dataTransfer.files.length) enqueueFiles(e.dataTransfer.files);
+});
+
+// Send Text
+async function sendText() {
+  const val = els.textInput.value.trim();
+  if (!val) { showToast('请先输入文字内容'); return; }
+  els.btnSendText.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE}/api/text`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: val }),
+    });
+    if (res.ok) {
+      els.textInput.value = '';
+      els.charHint.textContent = '支持自动识别网址';
+      showToast('已发送到电脑');
+      refreshState();
+    } else {
+      showToast('发送失败：' + (await res.text()));
+    }
+  } catch (_) {
+    showToast('连接断开，请确认在同一 Wi-Fi');
+  } finally {
+    els.btnSendText.disabled = false;
+  }
+}
+els.btnSendText.addEventListener('click', sendText);
+els.textInput.addEventListener('input', () => {
+  const len = els.textInput.value.length;
+  els.charHint.textContent = len ? `${len} 字` : '支持自动识别网址';
+});
+els.textInput.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendText(); }
+});
+
+// Live Polling
+async function refreshState() {
+  try {
+    const res = await fetch(`${API_BASE}/api/state`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('status ' + res.status);
     const data = await res.json();
-    latestFiles = data.files || [];
-    fileCount.textContent = latestFiles.length ? `(${{latestFiles.length}})` : '';
-    btnDlAll.style.display = latestFiles.length > 1 ? 'inline-block' : 'none';
-    if (!latestFiles.length) {{
-      sharedList.innerHTML = '<div class="empty">电脑暂未添加分享文件；在电脑「扫码」页拖入文件后此处会自动出现。</div>';
-      return;
-    }}
-    sharedList.innerHTML = latestFiles.map(f => {{
-      const b = extBadge(f.name);
-      return `<div class="item">`
-        + `<div class="fbadge" style="background:${{b.bg}};color:${{b.fg}}">${{esc(b.t)}}</div>`
-        + `<div class="meta"><div class="fname">${{esc(f.name)}}</div><div class="fsub">${{esc(f.sizeLabel)}}</div></div>`
-        + `<a class="dl-btn" href="/s/${{TOKEN}}/file/${{encodeURIComponent(f.id)}}" download>下载</a>`
-        + `</div>`;
-    }}).join('');
-  }} catch (_) {{}}
-}}
+    els.connDot.classList.remove('offline');
+    els.lanChip.classList.remove('offline');
+    els.lanChip.textContent = '局域网直连';
 
-document.getElementById('btn-refresh').addEventListener('click', refreshShared);
-btnDlAll.addEventListener('click', () => {{
-  latestFiles.forEach((f, idx) => {{
-    setTimeout(() => {{
-      const a = document.createElement('a');
-      a.href = `/s/${{TOKEN}}/file/${{encodeURIComponent(f.id)}}`;
-      a.download = f.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }}, idx * 350);
-  }});
-}});
+    const files = data.files || [];
+    const texts = data.texts || [];
+    const uploads = data.recentUploads || [];
 
-refreshShared();
-setInterval(refreshShared, 3000);
+    if (!initialized) {
+      initialized = true;
+      files.forEach(f => knownFileIds.add(f.id + ':' + f.name));
+      texts.forEach(t => knownTextIds.add(t.id));
+      if (!userPickedTab && files.length === 0) {
+        switchTab('send', false);
+      }
+    } else {
+      const newFiles = files.filter(f => !knownFileIds.has(f.id + ':' + f.name));
+      if (newFiles.length > 0 && activeTab !== 'recv') {
+        showToast(`电脑新分享了 ${newFiles.length} 个文件`);
+      }
+      knownFileIds = new Set(files.map(f => f.id + ':' + f.name));
+
+      const newPcTexts = texts.filter(t => !t.fromPhone && !knownTextIds.has(t.id));
+      if (newPcTexts.length > 0 && activeTab !== 'text') {
+        showToast('收到电脑发来的新文字');
+      }
+      knownTextIds = new Set(texts.map(t => t.id));
+    }
+
+    const fSig = JSON.stringify(files.map(f => [f.id, f.name, f.size]));
+    if (fSig !== lastFilesSig) {
+      lastFilesSig = fSig;
+      renderSharedFiles(files, data.totalSizeLabel || '0 B');
+    }
+    const tSig = JSON.stringify(texts.map(t => [t.id, t.text]));
+    if (tSig !== lastTextsSig) {
+      lastTextsSig = tSig;
+      renderTexts(texts);
+    }
+    const uSig = JSON.stringify([data.uploaded, uploads.map(u => [u.name, u.createdAtMs])]);
+    if (uSig !== lastUploadsSig) {
+      lastUploadsSig = uSig;
+      renderServerUploads(uploads, data.uploaded);
+    }
+  } catch (_) {
+    els.connDot.classList.add('offline');
+    els.lanChip.classList.add('offline');
+    els.lanChip.textContent = '重连中…';
+  }
+}
+
+els.btnRefresh.addEventListener('click', () => {
+  lastFilesSig = '';
+  refreshState();
+  showToast('已刷新');
+});
+
+refreshState();
+setInterval(refreshState, 2000);
 </script>
 </body>
-</html>"#
-    )
+</html>
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct NoopCb;
+    impl WebDropCallbacks for NoopCb {
+        fn on_upload_received(&self, _: String, _: u64, _: PathBuf) {}
+        fn on_download_served(&self, _: String) {}
+    }
+
+    async fn http_get(port: u16, path: &str, extra_headers: &str) -> (u16, String, Vec<u8>) {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra_headers}Connection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http headers");
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let body = raw[split + 4..].to_vec();
+        (status, head, body)
+    }
+
+    fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let pos = data.windows(2).position(|w| w == b"\r\n").unwrap();
+            let len = usize::from_str_radix(std::str::from_utf8(&data[..pos]).unwrap().trim(), 16)
+                .unwrap();
+            data = &data[pos + 2..];
+            if len == 0 {
+                break;
+            }
+            out.extend_from_slice(&data[..len]);
+            data = &data[len + 2..];
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn webdrop_streaming_range_zip_folder_and_text_drop() {
+        let base = std::env::temp_dir().join(format!("fm-wd-test-{}", Uuid::new_v4().simple()));
+        let dir = base.join("folder");
+        let recv = base.join("recv");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&recv).unwrap();
+        let f1 = base.join("alpha.txt");
+        let f2 = dir.join("nested.txt");
+        std::fs::write(&f1, b"0123456789ABCDEF").unwrap();
+        std::fs::write(&f2, b"Hello Nested Folder!").unwrap();
+
+        let wd = start_web_drop(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "Test-PC".into(),
+            vec![f1.clone(), dir.clone()],
+            recv,
+            Arc::new(NoopCb),
+        )
+        .await
+        .expect("start webdrop");
+
+        let parsed = Url::parse(&wd.url).unwrap();
+        let port = parsed.port().unwrap();
+        let prefix = parsed.path().to_owned();
+
+        // 1. HTML loads cleanly with host alias & token interpolated
+        let (st, _, html_bytes) = http_get(port, &prefix, "").await;
+        assert_eq!(st, 200);
+        let html = String::from_utf8(html_bytes).unwrap();
+        assert!(html.contains("Test-PC"));
+        assert!(html.contains(&wd.token));
+        assert!(!html.contains("__HOST_ALIAS__"));
+
+        // 2. Folder expansion + state API returns both files
+        let (st, _, state_bytes) = http_get(port, &format!("{prefix}/api/state"), "").await;
+        assert_eq!(st, 200);
+        let state_json: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+        let files = state_json["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "alpha.txt");
+        assert_eq!(files[1]["name"], "folder/nested.txt");
+
+        // 3. Streaming range download works (206 Partial Content)
+        let (st, head, body) =
+            http_get(port, &format!("{prefix}/file/0"), "Range: bytes=4-9\r\n").await;
+        assert_eq!(st, 206);
+        assert!(head.contains("Content-Range: bytes 4-9/16"));
+        assert_eq!(body, b"456789");
+
+        // 4. Inline preview endpoint sets Content-Disposition: inline
+        let (st, head, body) = http_get(port, &format!("{prefix}/preview/1"), "").await;
+        assert_eq!(st, 200);
+        assert!(head.contains("Content-Disposition: inline"));
+        assert_eq!(body, b"Hello Nested Folder!");
+
+        // 5. Streaming Stored ZIP archive contains valid PKZIP signatures + EOCD
+        let (st, head, raw_zip) = http_get(port, &format!("{prefix}/download-all.zip"), "").await;
+        assert_eq!(st, 200);
+        assert!(head.contains("application/zip"));
+        let zip_bytes = decode_chunked(&raw_zip);
+        assert_eq!(&zip_bytes[0..4], &0x0403_4b50u32.to_le_bytes()); // local file header
+        let eocd_pos = zip_bytes
+            .windows(4)
+            .rposition(|w| w == 0x0605_4b50u32.to_le_bytes())
+            .expect("EOCD signature");
+        let entry_count =
+            u16::from_le_bytes([zip_bytes[eocd_pos + 10], zip_bytes[eocd_pos + 11]]);
+        assert_eq!(entry_count, 2);
+
+        // 6. Bidirectional text drop (PC push + Phone POST + DELETE)
+        let (pc_txt, snap) = wd.push_text("https://filesmate.dev".into(), false).unwrap();
+        assert_eq!(snap.shared_texts.len(), 1);
+        assert!(!pc_txt.from_phone);
+
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let body_json = r#"{"text":"来自手机的验证码 849201"}"#;
+        let post = format!(
+            "POST {prefix}/api/text HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+            body_json.len()
+        );
+        sock.write_all(post.as_bytes()).await.unwrap();
+        let mut post_resp = Vec::new();
+        sock.read_to_end(&mut post_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&post_resp).starts_with("HTTP/1.1 200"));
+        assert_eq!(wd.snapshot().shared_texts.len(), 2);
+        assert!(wd.snapshot().shared_texts[0].from_phone);
+
+        // 7. Live in-place replace_shared_files updates file list without changing URL/token
+        let old_url = wd.url.clone();
+        let snap2 = wd.replace_shared_files(vec![f1.clone()]).unwrap();
+        assert_eq!(snap2.url, old_url);
+        assert_eq!(snap2.shared_files.len(), 1);
+
+        drop(wd);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

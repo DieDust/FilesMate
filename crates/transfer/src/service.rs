@@ -11,7 +11,7 @@ use crate::{
     sftp,
     types::*,
     webdav,
-    webdrop::{ActiveWebDrop, WebDropCallbacks, start_web_drop},
+    webdrop::{ActiveWebDrop, WebDropCallbacks, start_web_drop, start_web_drop_with_texts},
 };
 use base64::Engine as _;
 use fm_contracts::Cancel;
@@ -1025,6 +1025,121 @@ impl TransferHandle {
             guard.snapshot.web_drop = None;
         }
         let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+    }
+
+    pub fn push_web_drop_text(&self, text: String) -> Result<WebDropSessionSnapshot, String> {
+        let snap = {
+            let mut guard = self
+                .inner
+                .state
+                .write()
+                .map_err(|_| "传输状态锁异常".to_owned())?;
+            let Some(wd) = guard.active_web_drop.as_ref() else {
+                return Err("扫码网页服务尚未启动".into());
+            };
+            let (_, snap) = wd.push_text(text, false)?;
+            guard.snapshot.web_drop = Some(snap.clone());
+            snap
+        };
+        let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+        Ok(snap)
+    }
+
+    pub fn remove_web_drop_text(&self, id: &str) -> Option<WebDropSessionSnapshot> {
+        let snap = if let Ok(mut guard) = self.inner.state.write() {
+            let next = guard.active_web_drop.as_ref().map(|wd| wd.remove_text(id));
+            if let Some(s) = next.clone() {
+                guard.snapshot.web_drop = Some(s);
+            }
+            next
+        } else {
+            None
+        };
+        let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+        snap
+    }
+
+    /// Generate a brand-new Web Drop session token / QR URL while keeping current shared files & texts.
+    pub fn rotate_web_drop_token(
+        &self,
+        shared_files: Vec<PathBuf>,
+    ) -> oneshot::Receiver<Result<WebDropSessionSnapshot, String>> {
+        let (tx, rx) = oneshot::channel();
+        let inner = self.inner.clone();
+        self.inner.runtime_handle.spawn(async move {
+            let cfg = inner.config.read().await.clone();
+            let (dir, prev_texts) = if let Ok(guard) = inner.state.read() {
+                if let Some(existing) = guard.active_web_drop.as_ref() {
+                    (existing.upload_target_dir.clone(), existing.shared_texts())
+                } else {
+                    (cfg.default_receive_dir.clone(), Vec::new())
+                }
+            } else {
+                (cfg.default_receive_dir.clone(), Vec::new())
+            };
+            let cb = Arc::new(WebDropCb {
+                state: inner.state.clone(),
+                events_tx: inner.events_tx.clone(),
+            });
+            match start_web_drop_with_texts(
+                cfg.bind_ip,
+                cfg.device_alias,
+                shared_files,
+                prev_texts,
+                dir,
+                cb,
+            )
+            .await
+            {
+                Ok(session) => {
+                    let snap = session.snapshot();
+                    if let Ok(mut guard) = inner.state.write() {
+                        if let Some(mut prev) = guard.active_web_drop.take() {
+                            prev.stop();
+                        }
+                        guard.snapshot.web_drop = Some(snap.clone());
+                        guard.active_web_drop = Some(session);
+                    }
+                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+                    let _ = tx.send(Ok(snap));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+        rx
+    }
+
+    /// Probe a WebDAV server configuration before saving (returns root entry count on success).
+    pub fn test_webdav_connection(
+        &self,
+        endpoint: WebDavEndpoint,
+    ) -> oneshot::Receiver<Result<usize, String>> {
+        let (tx, rx) = oneshot::channel();
+        let inner = self.inner.clone();
+        self.inner.runtime_handle.spawn(async move {
+            let res = webdav::list_dir(&endpoint, "", &inner.identity)
+                .await
+                .map(|entries| entries.len());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Probe an SFTP server configuration before saving (returns default-dir entry count on success).
+    pub fn test_sftp_connection(
+        &self,
+        endpoint: SftpEndpoint,
+    ) -> oneshot::Receiver<Result<usize, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.runtime_handle.spawn(async move {
+            let res = sftp::list_dir(&endpoint, "")
+                .await
+                .map(|entries| entries.len());
+            let _ = tx.send(res);
+        });
+        rx
     }
 
     // --- Unified Remote File Browser Operations (FM-Link + WebDAV + SFTP) ---
@@ -2360,6 +2475,29 @@ impl WebDropCallbacks for WebDropCb {
                 g.snapshot.web_drop = Some(wd.snapshot());
             }
             g.snapshot.status_notice = Some(format!("网页端已下载：{file_name}"));
+        }
+        let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
+    }
+
+    fn on_text_received(&self, item: WebDropTextItem) {
+        let preview: String = item.text.chars().take(36).collect();
+        if let Ok(mut g) = self.state.write() {
+            if let Some(wd) = g.active_web_drop.as_ref() {
+                g.snapshot.web_drop = Some(wd.snapshot());
+            }
+            g.snapshot.status_notice = Some(format!("收到手机文字：{preview}"));
+        }
+        let _ = self
+            .events_tx
+            .try_send(TransferEvent::Notice(format!("收到手机文字：{preview}")));
+        let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
+    }
+
+    fn on_state_changed(&self) {
+        if let Ok(mut g) = self.state.write()
+            && let Some(wd) = g.active_web_drop.as_ref()
+        {
+            g.snapshot.web_drop = Some(wd.snapshot());
         }
         let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
     }

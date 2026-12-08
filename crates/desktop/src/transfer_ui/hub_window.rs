@@ -11,8 +11,8 @@ use fm_contracts::ThemeSnapshot;
 use fm_settings::transfer::{CustomTargetSetting, SftpServerSetting, WebDavServerSetting};
 use fm_transfer::{
     PeerDevice, ProtocolKind, RemoteEntry, RemotePermission, RemoteRoot, RemoteRootKind,
-    RemoteSource, TransferDirection, TransferHandle, TransferSnapshot, TransferStatus, encode_qr,
-    format_bytes, format_speed,
+    RemoteSource, SftpEndpoint, TransferDirection, TransferHandle, TransferSnapshot,
+    TransferStatus, WebDavEndpoint, encode_qr, format_bytes, format_speed,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -37,9 +37,9 @@ unsafe extern "system" {
 const HWND_TOPMOST: isize = -1;
 const HWND_NOTOPMOST: isize = -2;
 const SWP_TOPMOST_FLAGS: u32 = 0x0013; // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-const HUB_WIDTH: f32 = 404.;
-const HUB_SEND_HEIGHT: f32 = 468.;
-const HUB_QR_HEIGHT: f32 = 366.;
+const HUB_WIDTH: f32 = 428.;
+const HUB_SEND_HEIGHT: f32 = 524.;
+const HUB_QR_HEIGHT: f32 = 556.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubTab {
@@ -261,9 +261,11 @@ pub(crate) struct TransferHubView {
     folder_picker: Option<RemoteFolderPickerState>,
     /// Staged local paths waiting for confirmation (when ask_target_on_send is true or no target online).
     staged_paths: Vec<PathBuf>,
-    /// Collapsible inline "+ 添加设备" drawer (Fixed IP / WebDAV / SFTP).
+    /// Dedicated "+ 添加 / 编辑设备" sub-view (Fixed IP / WebDAV / SFTP).
     add_panel_open: bool,
     add_kind: AddDeviceKind,
+    editing_server_id: Option<String>,
+    editing_existing_encrypted_pw: Option<String>,
     manual_ip_input: Entity<input::Input>,
     manual_busy: bool,
     manual_error: Option<String>,
@@ -276,16 +278,58 @@ pub(crate) struct TransferHubView {
     srv_allow_http: bool,
     srv_allow_self_tls: bool,
     srv_error: Option<String>,
+    srv_test_busy: bool,
+    srv_test_result: Option<(bool, String)>,
     /// Animated refresh burst epoch
     scan_epoch: u64,
     scan_anim_until: Option<Instant>,
     /// Quiet inline status notice
     notice: Option<(String, bool, Instant)>,
-    /// QR Web Drop state
+    /// QR Web Drop state (independently editable file list + bidirectional text box)
     qr_copied: bool,
     qr_starting: bool,
+    qr_rotating: bool,
     qr_shared_paths: Vec<PathBuf>,
+    qr_text_input: Entity<input::Input>,
     _subs: Vec<Subscription>,
+}
+
+fn new_hub_input(
+    placeholder: &str,
+    theme: Entity<ThemeSnapshot>,
+    cx: &mut Context<TransferHubView>,
+) -> Entity<input::Input> {
+    cx.new(|cx| input::Input::preview_find(placeholder, theme, cx))
+}
+
+fn path_visual_icon(path: &std::path::Path) -> (Glyph, u32) {
+    if path.is_dir() {
+        return (Glyph::Folder, 0xd97706);
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" => {
+            (Glyph::Picture, 0x10b981)
+        }
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "flac" | "wav" | "aac" | "m4a" => {
+            (Glyph::Media, 0x8b5cf6)
+        }
+        _ => (Glyph::Document, 0x3b82f6),
+    }
+}
+
+fn set_input_text(inp: &Entity<input::Input>, value: &str, cx: &mut App) {
+    inp.update(cx, |i, cx| {
+        i.buffer.text = value.to_owned();
+        let end = i.buffer.text.len();
+        i.buffer.selection = end..end;
+        i.buffer.anchor = end;
+        cx.notify();
+    });
 }
 
 impl TransferHubView {
@@ -301,17 +345,18 @@ impl TransferHubView {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
-        let manual_ip_input = cx.new(|cx| input::Input::new("192.168.1.x:53317", theme.clone(), cx));
-        let srv_label = cx.new(|cx| input::Input::new("我的 NAS / 服务器", theme.clone(), cx));
-        let srv_host = cx.new(|cx| input::Input::new("https://nas.example.com/dav", theme.clone(), cx));
+        let manual_ip_input = new_hub_input("例如 192.168.1.20 或 192.168.1.20:53317", theme.clone(), cx);
+        let srv_label = new_hub_input("例如 家里群晖 NAS / 办公服务器", theme.clone(), cx);
+        let srv_host = new_hub_input("https://nas.example.com:5006/dav", theme.clone(), cx);
         let srv_port = cx.new(|cx| {
-            let mut i = input::Input::new("22", theme.clone(), cx);
+            let mut i = input::Input::preview_find("22", theme.clone(), cx);
             i.buffer.text = "22".into();
             i
         });
-        let srv_user = cx.new(|cx| input::Input::new("admin", theme.clone(), cx));
-        let srv_secret = cx.new(|cx| input::Input::new("密码（Windows DPAPI 加密）", theme.clone(), cx));
-        let srv_dir = cx.new(|cx| input::Input::new("/", theme.clone(), cx));
+        let srv_user = new_hub_input("admin", theme.clone(), cx);
+        let srv_secret = new_hub_input("登录密码（本机加密存储）", theme.clone(), cx);
+        let srv_dir = new_hub_input("/ 或 /home/user", theme.clone(), cx);
+        let qr_text_input = new_hub_input("输入网址、验证码或文字发给手机…", theme.clone(), cx);
 
         let subs = vec![
             cx.observe(&theme, |_, _, cx| cx.notify()),
@@ -319,12 +364,23 @@ impl TransferHubView {
                 this.refresh_service_handle(cx);
                 cx.notify();
             }),
+            cx.subscribe(&manual_ip_input, |this, _, _: &input::Submitted, cx| {
+                this.probe_and_save_manual_ip(cx);
+            }),
+            cx.subscribe(&qr_text_input, |this, _, _: &input::Submitted, cx| {
+                this.send_qr_text(cx);
+            }),
         ];
 
         let (visual_tab, open_add, add_kind) = match initial_tab {
             HubTab::QrDrop => (HubTab::QrDrop, false, AddDeviceKind::FixedIp),
             HubTab::Servers => (HubTab::Send, true, AddDeviceKind::WebDav),
             HubTab::Send => (HubTab::Send, false, AddDeviceKind::FixedIp),
+        };
+        let (staged_paths, qr_shared_paths) = if initial_tab == HubTab::QrDrop {
+            (Vec::new(), initial_paths)
+        } else {
+            (initial_paths, Vec::new())
         };
 
         let mut view = Self {
@@ -339,9 +395,11 @@ impl TransferHubView {
             selected_target_ids: Vec::new(),
             chosen_target: None,
             folder_picker: None,
-            staged_paths: initial_paths,
+            staged_paths,
             add_panel_open: open_add,
             add_kind,
+            editing_server_id: None,
+            editing_existing_encrypted_pw: None,
             manual_ip_input,
             manual_busy: false,
             manual_error: None,
@@ -354,12 +412,16 @@ impl TransferHubView {
             srv_allow_http: false,
             srv_allow_self_tls: false,
             srv_error: None,
+            srv_test_busy: false,
+            srv_test_result: None,
             scan_epoch: 0,
             scan_anim_until: None,
             notice: None,
             qr_copied: false,
             qr_starting: false,
-            qr_shared_paths: Vec::new(),
+            qr_rotating: false,
+            qr_shared_paths,
+            qr_text_input,
             _subs: subs,
         };
         view.refresh_service_handle(cx);
@@ -379,7 +441,7 @@ impl TransferHubView {
         match intent {
             HubTab::QrDrop => {
                 self.tab = HubTab::QrDrop;
-                self.add_panel_open = false;
+                self.close_add_form(cx);
                 self.refresh_service_handle(cx);
                 self.ensure_qr_started(cx);
                 if let Some(w) = window {
@@ -389,8 +451,7 @@ impl TransferHubView {
             }
             HubTab::Servers => {
                 self.tab = HubTab::Send;
-                self.add_panel_open = true;
-                self.set_add_kind(AddDeviceKind::WebDav, cx);
+                self.open_add_device_form(AddDeviceKind::WebDav, cx);
                 self.refresh_service_handle(cx);
                 if let Some(w) = window {
                     let cur_w = w.viewport_size().width.max(px(HUB_WIDTH));
@@ -399,6 +460,7 @@ impl TransferHubView {
             }
             HubTab::Send => {
                 self.tab = HubTab::Send;
+                self.close_add_form(cx);
                 self.refresh_service_handle(cx);
                 if let Some(w) = window {
                     let cur_w = w.viewport_size().width.max(px(HUB_WIDTH));
@@ -828,7 +890,7 @@ impl TransferHubView {
         .detach();
     }
 
-    // ── QR Web Drop ──────────────────────────────────────────────────────────
+    // ── QR Web Drop (Independent Editable File List + Text Drop) ────────────
 
     fn ensure_qr_started(&mut self, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
@@ -838,13 +900,7 @@ impl TransferHubView {
         if self.snapshot.web_drop.is_some() || self.qr_starting {
             return;
         }
-        let files: Vec<PathBuf> = self
-            .staged_paths
-            .iter()
-            .filter(|p| p.is_file())
-            .cloned()
-            .collect();
-        self.qr_shared_paths = files.clone();
+        let files = self.qr_shared_paths.clone();
         self.qr_starting = true;
         self.qr_copied = false;
         cx.notify();
@@ -864,28 +920,16 @@ impl TransferHubView {
         .detach();
     }
 
-    fn add_qr_share_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn sync_qr_shared_files(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.refresh_service_handle(cx);
         let Some(svc) = self.service.clone() else {
             self.set_notice("请先启用跨设备传输服务".into(), true, cx);
             return;
         };
-        let mut all_files = self.qr_shared_paths.clone();
-        let mut added = 0usize;
-        for p in paths {
-            if p.is_file() && !all_files.contains(&p) {
-                all_files.push(p);
-                added += 1;
-            }
-        }
-        if added == 0 {
-            self.set_notice("请选择或拖入单个或多个文件供手机下载".into(), false, cx);
-            return;
-        }
-        self.qr_shared_paths = all_files.clone();
+        let all_files = self.qr_shared_paths.clone();
         self.qr_starting = true;
         cx.notify();
-        // Reuses active session in-place so the QR code / URL stays identical!
+        // Reuses active session in-place so the QR code & URL never change!
         let rx = svc.start_web_drop(all_files, None);
         cx.spawn(async move |this, cx| {
             let res = rx.await;
@@ -894,19 +938,154 @@ impl TransferHubView {
                 match res {
                     Ok(Ok(_)) => {
                         v.snapshot = svc.snapshot();
-                        v.set_notice(
-                            format!("已同步 {added} 个文件到手机网页（无需重扫二维码）"),
-                            false,
-                            cx,
-                        );
+                        if let Some(msg) = notice {
+                            v.set_notice(msg, false, cx);
+                        }
                     }
-                    Ok(Err(e)) => v.set_notice(format!("更新分享失败：{e}"), true, cx),
+                    Ok(Err(e)) => v.set_notice(format!("同步扫码清单失败：{e}"), true, cx),
                     Err(_) => {}
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn add_qr_share_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        for p in paths {
+            if (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(&p) {
+                self.qr_shared_paths.push(p);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.set_notice("这些项目已在扫码分享清单中".into(), false, cx);
+            return;
+        }
+        self.sync_qr_shared_files(
+            Some(format!("已添加 {added} 项到手机网页（无需重扫二维码）")),
+            cx,
+        );
+    }
+
+    fn remove_qr_share_path(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.qr_shared_paths.len() {
+            self.qr_shared_paths.remove(idx);
+            self.sync_qr_shared_files(Some("已移除分享项，手机网页将自动更新".into()), cx);
+        }
+    }
+
+    fn clear_qr_share_paths(&mut self, cx: &mut Context<Self>) {
+        if self.qr_shared_paths.is_empty() {
+            return;
+        }
+        self.qr_shared_paths.clear();
+        self.sync_qr_shared_files(Some("已清空发给手机的文件清单".into()), cx);
+    }
+
+    fn import_staged_into_qr(&mut self, cx: &mut Context<Self>) {
+        let to_add: Vec<PathBuf> = self
+            .staged_paths
+            .iter()
+            .filter(|p| (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(*p))
+            .cloned()
+            .collect();
+        if to_add.is_empty() {
+            return;
+        }
+        self.add_qr_share_files(to_add, cx);
+    }
+
+    fn rotate_qr_token(&mut self, cx: &mut Context<Self>) {
+        self.refresh_service_handle(cx);
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        if self.qr_rotating {
+            return;
+        }
+        self.qr_rotating = true;
+        self.qr_copied = false;
+        cx.notify();
+        let rx = svc.rotate_web_drop_token(self.qr_shared_paths.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |v, cx| {
+                v.qr_rotating = false;
+                match res {
+                    Ok(Ok(_)) => {
+                        v.snapshot = svc.snapshot();
+                        v.set_notice("已刷新二维码与访问口令，旧链接已失效".into(), false, cx);
+                    }
+                    Ok(Err(e)) => v.set_notice(format!("刷新口令失败：{e}"), true, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn send_qr_text(&mut self, cx: &mut Context<Self>) {
+        self.refresh_service_handle(cx);
+        let text = self.qr_text_input.read(cx).buffer.text.trim().to_owned();
+        if text.is_empty() {
+            self.set_notice("请先输入要发送到手机的文字或链接".into(), false, cx);
+            return;
+        }
+        let Some(svc) = self.service.clone() else {
+            self.set_notice("请先启用跨设备传输服务".into(), true, cx);
+            return;
+        };
+        match svc.push_web_drop_text(text) {
+            Ok(_) => {
+                self.snapshot = svc.snapshot();
+                set_input_text(&self.qr_text_input, "", cx);
+                self.set_notice("已推送文字到手机网页".into(), false, cx);
+            }
+            Err(e) => self.set_notice(e, true, cx),
+        }
+        cx.notify();
+    }
+
+    fn paste_and_send_qr_text(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            self.set_notice("剪贴板里没有可发送的文字".into(), false, cx);
+            return;
+        };
+        self.refresh_service_handle(cx);
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        match svc.push_web_drop_text(text) {
+            Ok(_) => {
+                self.snapshot = svc.snapshot();
+                self.set_notice("已将剪贴板文字发送到手机".into(), false, cx);
+            }
+            Err(e) => self.set_notice(e, true, cx),
+        }
+        cx.notify();
+    }
+
+    fn remove_qr_text(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(svc) = &self.service {
+            svc.remove_web_drop_text(id);
+            self.snapshot = svc.snapshot();
+            cx.notify();
+        }
+    }
+
+    fn open_qr_receive_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |b, cx| {
+            b.open_transfer_directory_tab(dir, cx);
+        });
+        self.activate_main_window(cx);
     }
 
     // ── Sending (Unified LAN + WebDAV + SFTP) ────────────────────────────────
@@ -1051,31 +1230,256 @@ impl TransferHubView {
         .detach();
     }
 
-    // ── Inline Add Device (Fixed IP / WebDAV / SFTP) ─────────────────────────
+    // ── Dedicated Add / Edit Device Form (Fixed IP / WebDAV / SFTP) ──────────
+
+    fn open_add_device_form(&mut self, kind: AddDeviceKind, cx: &mut Context<Self>) {
+        self.editing_server_id = None;
+        self.editing_existing_encrypted_pw = None;
+        self.srv_test_busy = false;
+        self.srv_test_result = None;
+        self.srv_error = None;
+        self.manual_error = None;
+        self.srv_allow_http = false;
+        self.srv_allow_self_tls = false;
+        set_input_text(&self.srv_label, "", cx);
+        set_input_text(&self.srv_host, "", cx);
+        set_input_text(&self.srv_port, "22", cx);
+        set_input_text(&self.srv_user, "", cx);
+        set_input_text(&self.srv_secret, "", cx);
+        set_input_text(&self.srv_dir, "/", cx);
+        self.add_panel_open = true;
+        self.set_add_kind(kind, cx);
+    }
+
+    fn start_edit_webdav(&mut self, srv: &WebDavServerSetting, cx: &mut Context<Self>) {
+        self.editing_server_id = Some(srv.id.clone());
+        self.editing_existing_encrypted_pw = Some(srv.encrypted_password.clone());
+        self.srv_test_busy = false;
+        self.srv_test_result = None;
+        self.srv_error = None;
+        self.srv_allow_http = srv.allow_insecure_http;
+        self.srv_allow_self_tls = srv.allow_self_signed_tls;
+        set_input_text(&self.srv_label, &srv.label, cx);
+        set_input_text(&self.srv_host, &srv.url, cx);
+        set_input_text(&self.srv_user, &srv.username, cx);
+        set_input_text(&self.srv_secret, "", cx);
+        self.add_panel_open = true;
+        self.set_add_kind(AddDeviceKind::WebDav, cx);
+        self.srv_secret.update(cx, |inp, cx| {
+            inp.set_placeholder("留空保留原密码");
+            cx.notify();
+        });
+    }
+
+    fn start_edit_sftp(&mut self, srv: &SftpServerSetting, cx: &mut Context<Self>) {
+        self.editing_server_id = Some(srv.id.clone());
+        self.editing_existing_encrypted_pw = None;
+        self.srv_test_busy = false;
+        self.srv_test_result = None;
+        self.srv_error = None;
+        set_input_text(&self.srv_label, &srv.label, cx);
+        set_input_text(&self.srv_host, &srv.host, cx);
+        set_input_text(&self.srv_port, &srv.port.to_string(), cx);
+        set_input_text(&self.srv_user, &srv.username, cx);
+        set_input_text(
+            &self.srv_secret,
+            &srv.identity_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            cx,
+        );
+        set_input_text(
+            &self.srv_dir,
+            if srv.default_remote_dir.is_empty() {
+                "/"
+            } else {
+                &srv.default_remote_dir
+            },
+            cx,
+        );
+        self.add_panel_open = true;
+        self.set_add_kind(AddDeviceKind::Sftp, cx);
+    }
+
+    fn close_add_form(&mut self, cx: &mut Context<Self>) {
+        self.add_panel_open = false;
+        self.editing_server_id = None;
+        self.editing_existing_encrypted_pw = None;
+        self.srv_error = None;
+        self.manual_error = None;
+        self.srv_test_result = None;
+        self.srv_test_busy = false;
+        cx.notify();
+    }
+
+    fn pick_sftp_key_file(&mut self, cx: &mut Context<Self>) {
+        let response = crate::file_dialog::prompt_for_paths(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(
+                    l10n("选择 SSH 私钥文件", "選擇 SSH 私鑰檔案", "Select SSH Private Key", "SSH 秘密鍵を選択").into(),
+                ),
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = response.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |v, cx| {
+                    set_input_text(&v.srv_secret, &first.to_string_lossy(), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 
     fn set_add_kind(&mut self, kind: AddDeviceKind, cx: &mut Context<Self>) {
         self.add_kind = kind;
         self.srv_error = None;
         self.manual_error = None;
+        self.srv_test_result = None;
         if kind != AddDeviceKind::FixedIp {
-            self.srv_host.update(cx, |inp, cx| {
+            self.srv_label.update(cx, |inp, cx| {
                 inp.set_placeholder(if kind == AddDeviceKind::WebDav {
-                    "https://nas.example.com/dav"
+                    "例如 家里群晖 NAS / Alist 网盘"
                 } else {
-                    "192.168.1.10 或 my-server.com"
+                    "例如 Ubuntu 服务器 / 工作室主机"
                 });
                 cx.notify();
             });
+            self.srv_host.update(cx, |inp, cx| {
+                inp.set_placeholder(if kind == AddDeviceKind::WebDav {
+                    "https://nas.example.com:5006/dav"
+                } else {
+                    "192.168.1.10 或 server.example.com"
+                });
+                cx.notify();
+            });
+            let editing = self.editing_server_id.is_some();
             self.srv_secret.update(cx, |inp, cx| {
                 inp.set_placeholder(if kind == AddDeviceKind::WebDav {
-                    "密码（Windows DPAPI 加密）"
+                    if editing {
+                        "留空保留原密码"
+                    } else {
+                        "登录密码（本机加密存储）"
+                    }
                 } else {
-                    "SSH 私钥路径（留空使用 ssh-agent）"
+                    "私钥文件路径（留空使用 ssh-agent）"
                 });
                 cx.notify();
             });
         }
         cx.notify();
+    }
+
+    fn test_inline_server(&mut self, cx: &mut Context<Self>) {
+        self.refresh_service_handle(cx);
+        let Some(svc) = self.service.clone() else {
+            self.srv_test_result = Some((false, "请先启用跨设备传输服务".into()));
+            cx.notify();
+            return;
+        };
+        let label = self.srv_label.read(cx).buffer.text.trim().to_owned();
+        let host = self.srv_host.read(cx).buffer.text.trim().to_owned();
+        let port_str = self.srv_port.read(cx).buffer.text.trim().to_owned();
+        let user = self.srv_user.read(cx).buffer.text.trim().to_owned();
+        let secret = self.srv_secret.read(cx).buffer.text.trim().to_owned();
+        let rdir = self.srv_dir.read(cx).buffer.text.trim().to_owned();
+
+        if host.is_empty() {
+            self.srv_test_result = Some((false, "请先填写服务器地址".into()));
+            cx.notify();
+            return;
+        }
+
+        self.srv_error = None;
+        self.srv_test_busy = true;
+        self.srv_test_result = None;
+        cx.notify();
+
+        match self.add_kind {
+            AddDeviceKind::WebDav => {
+                if !host.starts_with("https://")
+                    && !(self.srv_allow_http && host.starts_with("http://"))
+                {
+                    self.srv_test_busy = false;
+                    self.srv_test_result =
+                        Some((false, "请使用 https://，或打开下方「允许局域网 HTTP」".into()));
+                    cx.notify();
+                    return;
+                }
+                let encrypted_password = if !secret.is_empty() {
+                    match fm_transfer::protect_secret(&secret) {
+                        Ok(enc) => enc,
+                        Err(e) => {
+                            self.srv_test_busy = false;
+                            self.srv_test_result = Some((false, e));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    self.editing_existing_encrypted_pw.clone().unwrap_or_default()
+                };
+                let ep = WebDavEndpoint {
+                    id: "test".into(),
+                    label: if label.is_empty() { "WebDAV".into() } else { label },
+                    url: host,
+                    username: user,
+                    encrypted_password,
+                    allow_insecure_http: self.srv_allow_http,
+                    allow_self_signed_tls: self.srv_allow_self_tls,
+                };
+                let rx = svc.test_webdav_connection(ep);
+                cx.spawn(async move |this, cx| {
+                    let res = rx.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.srv_test_busy = false;
+                        v.srv_test_result = Some(match res {
+                            Ok(Ok(count)) => (true, format!("连接成功 · 根目录读取到 {count} 个项目")),
+                            Ok(Err(e)) => (false, e),
+                            Err(_) => (false, "连接测试中断".into()),
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            AddDeviceKind::Sftp => {
+                let port: u16 = port_str.parse().unwrap_or(22);
+                let ep = SftpEndpoint {
+                    id: "test".into(),
+                    label: if label.is_empty() { "SFTP".into() } else { label },
+                    host,
+                    port,
+                    username: user,
+                    identity_file: (!secret.is_empty()).then(|| PathBuf::from(secret)),
+                    default_remote_dir: if rdir.is_empty() { "/".into() } else { rdir },
+                };
+                let rx = svc.test_sftp_connection(ep);
+                cx.spawn(async move |this, cx| {
+                    let res = rx.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.srv_test_busy = false;
+                        v.srv_test_result = Some(match res {
+                            Ok(Ok(count)) => (true, format!("连接成功 · 目录读取到 {count} 个项目")),
+                            Ok(Err(e)) => (false, e),
+                            Err(_) => (false, "连接测试中断".into()),
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            AddDeviceKind::FixedIp => {
+                self.srv_test_busy = false;
+            }
+        }
     }
 
     fn probe_and_save_manual_ip(&mut self, cx: &mut Context<Self>) {
@@ -1161,19 +1565,20 @@ impl TransferHubView {
             cx.notify();
             return;
         }
-        let id = format!("srv-{}", fm_transfer::now_ms());
+        let edit_id = self.editing_server_id.clone();
+        let id = edit_id
+            .clone()
+            .unwrap_or_else(|| format!("srv-{}", fm_transfer::now_ms()));
         match self.add_kind {
             AddDeviceKind::WebDav => {
                 if !host.starts_with("https://")
                     && !(self.srv_allow_http && host.starts_with("http://"))
                 {
-                    self.srv_error = Some("请使用 https://，或勾选「允许局域网 HTTP」".into());
+                    self.srv_error = Some("请使用 https://，或打开下方「允许局域网 HTTP」".into());
                     cx.notify();
                     return;
                 }
-                let encrypted_password = if secret.is_empty() {
-                    String::new()
-                } else {
+                let encrypted_password = if !secret.is_empty() {
                     match fm_transfer::protect_secret(&secret) {
                         Ok(enc) => enc,
                         Err(e) => {
@@ -1182,8 +1587,12 @@ impl TransferHubView {
                             return;
                         }
                     }
+                } else if edit_id.is_some() {
+                    self.editing_existing_encrypted_pw.clone().unwrap_or_default()
+                } else {
+                    String::new()
                 };
-                let entry = WebDavServerSetting {
+                let entry = WebDavEndpoint {
                     id: id.clone(),
                     label: label.clone(),
                     url: host,
@@ -1192,19 +1601,50 @@ impl TransferHubView {
                     allow_insecure_http: self.srv_allow_http,
                     allow_self_signed_tls: self.srv_allow_self_tls,
                 };
+                let setting = WebDavServerSetting {
+                    id: entry.id,
+                    label: entry.label,
+                    url: entry.url,
+                    username: entry.username,
+                    encrypted_password: entry.encrypted_password,
+                    allow_insecure_http: entry.allow_insecure_http,
+                    allow_self_signed_tls: entry.allow_self_signed_tls,
+                };
+                let is_edit = edit_id.is_some();
                 let _ = self.owner.update(cx, |browser, cx| {
                     browser.preferences.update(cx, |st, cx| {
-                        st.change(|p| p.transfer.webdav_servers.push(entry), cx);
+                        st.change(
+                            |p| {
+                                if let Some(slot) = p
+                                    .transfer
+                                    .webdav_servers
+                                    .iter_mut()
+                                    .find(|s| s.id == setting.id)
+                                {
+                                    *slot = setting;
+                                } else {
+                                    p.transfer.webdav_servers.push(setting);
+                                }
+                            },
+                            cx,
+                        );
                     });
                     browser.sync_transfer_preferences(cx);
                 });
-                self.add_panel_open = false;
-                self.srv_error = None;
-                self.set_notice(format!("已添加 WebDAV 设备：{label}"), false, cx);
+                self.close_add_form(cx);
+                self.set_notice(
+                    if is_edit {
+                        format!("已更新 WebDAV 设备：{label}")
+                    } else {
+                        format!("已添加 WebDAV 设备：{label}")
+                    },
+                    false,
+                    cx,
+                );
             }
             AddDeviceKind::Sftp => {
                 let port: u16 = port_str.parse().unwrap_or(22);
-                let entry = SftpServerSetting {
+                let setting = SftpServerSetting {
                     id: id.clone(),
                     label: label.clone(),
                     host,
@@ -1213,15 +1653,37 @@ impl TransferHubView {
                     identity_file: (!secret.is_empty()).then(|| PathBuf::from(secret)),
                     default_remote_dir: if rdir.is_empty() { "/".into() } else { rdir },
                 };
+                let is_edit = edit_id.is_some();
                 let _ = self.owner.update(cx, |browser, cx| {
                     browser.preferences.update(cx, |st, cx| {
-                        st.change(|p| p.transfer.sftp_servers.push(entry), cx);
+                        st.change(
+                            |p| {
+                                if let Some(slot) = p
+                                    .transfer
+                                    .sftp_servers
+                                    .iter_mut()
+                                    .find(|s| s.id == setting.id)
+                                {
+                                    *slot = setting;
+                                } else {
+                                    p.transfer.sftp_servers.push(setting);
+                                }
+                            },
+                            cx,
+                        );
                     });
                     browser.sync_transfer_preferences(cx);
                 });
-                self.add_panel_open = false;
-                self.srv_error = None;
-                self.set_notice(format!("已添加 SFTP 设备：{label}"), false, cx);
+                self.close_add_form(cx);
+                self.set_notice(
+                    if is_edit {
+                        format!("已更新 SFTP 设备：{label}")
+                    } else {
+                        format!("已添加 SFTP 设备：{label}")
+                    },
+                    false,
+                    cx,
+                );
             }
             AddDeviceKind::FixedIp => {}
         }
@@ -1484,12 +1946,12 @@ impl Render for TransferHubView {
                         )
                         .on_click(cx.listener(|v, _, window, cx| {
                             if v.tab == HubTab::QrDrop {
-                                v.apply_open_intent(HubTab::Send, Some(window), cx);
-                                v.add_panel_open = true;
+                                v.apply_open_intent(HubTab::Servers, Some(window), cx);
+                            } else if v.add_panel_open {
+                                v.close_add_form(cx);
                             } else {
-                                v.add_panel_open = !v.add_panel_open;
+                                v.open_add_device_form(AddDeviceKind::WebDav, cx);
                             }
-                            cx.notify();
                             cx.stop_propagation();
                         })),
                     )
@@ -1610,8 +2072,7 @@ impl Render for TransferHubView {
                         v.folder_picker = None;
                         cx.notify();
                     } else if v.add_panel_open {
-                        v.add_panel_open = false;
-                        cx.notify();
+                        v.close_add_form(cx);
                     } else {
                         window.remove_window();
                     }
@@ -1686,6 +2147,11 @@ impl TransferHubView {
                         .child("立即启用"),
                 )
                 .into_any_element();
+        }
+
+        // Dedicated spacious Add / Edit Device sub-view so opening WebDAV/SFTP never clips the dropzone!
+        if self.add_panel_open {
+            return self.render_add_device_page(t, radii, divider_rgba, divider_u32, tp, cx);
         }
 
         let effective_targets = self.effective_targets(cx);
@@ -2271,6 +2737,82 @@ impl TransferHubView {
                                     }),
                             ),
                     )
+                    .when(staged_count > 0, |d| {
+                        d.child(
+                            div()
+                                .id("hub-staged-list")
+                                .w_full()
+                                .max_h(px(94.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .children(self.staged_paths.iter().enumerate().map(|(i, p)| {
+                                    let (glyph, tint) = path_visual_icon(p);
+                                    let fname = p
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                    let meta_lbl = if p.is_dir() {
+                                        "文件夹".to_owned()
+                                    } else {
+                                        std::fs::metadata(p)
+                                            .map(|m| format_bytes(m.len()))
+                                            .unwrap_or_default()
+                                    };
+                                    div()
+                                        .id(("hub-staged-item", i))
+                                        .w_full()
+                                        .h(px(24.))
+                                        .px(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(t.panel))
+                                        .border_1()
+                                        .border_color(divider_rgba)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(ui_style::glyph(glyph, 11.5, tint))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(t.text))
+                                                .child(fname),
+                                        )
+                                        .when(!meta_lbl.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(t.muted))
+                                                    .child(meta_lbl),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("hub-staged-rm", i))
+                                                .size(px(18.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    if i < v.staged_paths.len() {
+                                                        v.staged_paths.remove(i);
+                                                        cx.notify();
+                                                    }
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(ui_style::glyph(Glyph::Close, 9., t.muted)),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2468,7 +3010,9 @@ impl TransferHubView {
             let key_def = key.clone();
             let sid_browse = srv.id.clone();
             let sid_del = srv.id.clone();
+            let srv_edit = srv.clone();
             let t_tip = t.clone();
+            let t_tip_edit = t.clone();
 
             device_rows.push(
                 self.render_unified_device_row(
@@ -2507,26 +3051,55 @@ impl TransferHubView {
                     }),
                     Some(
                         div()
-                            .id(("hub-dav-browse", idx))
-                            .size(px(26.))
-                            .rounded(px(radii.control - 1.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| ui_style::Hint {
-                                    text: "在右侧远端面板中浏览 WebDAV".into(),
-                                    theme: t_tip.clone(),
-                                })
-                                .into()
-                            })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.open_webdav_in_main_drawer(sid_browse.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(ui_style::glyph(Glyph::OpenPane, 13., 0x3b82f6))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id(("hub-dav-edit", idx))
+                                    .size(px(24.))
+                                    .rounded(px(radii.control - 1.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ui_style::Hint {
+                                            text: "编辑 WebDAV 配置".into(),
+                                            theme: t_tip_edit.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.start_edit_webdav(&srv_edit, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::Rename, 11.5, t.muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(("hub-dav-browse", idx))
+                                    .size(px(24.))
+                                    .rounded(px(radii.control - 1.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ui_style::Hint {
+                                            text: "在右侧远端面板中浏览 WebDAV".into(),
+                                            theme: t_tip.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.open_webdav_in_main_drawer(sid_browse.clone(), cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::OpenPane, 12.5, 0x3b82f6)),
+                            )
                             .into_any_element(),
                     ),
                     Some(
@@ -2570,7 +3143,9 @@ impl TransferHubView {
             let key_def = key.clone();
             let sid_browse = srv.id.clone();
             let sid_del = srv.id.clone();
+            let srv_edit = srv.clone();
             let t_tip = t.clone();
+            let t_tip_edit = t.clone();
 
             device_rows.push(
                 self.render_unified_device_row(
@@ -2609,26 +3184,55 @@ impl TransferHubView {
                     }),
                     Some(
                         div()
-                            .id(("hub-sftp-browse", idx))
-                            .size(px(26.))
-                            .rounded(px(radii.control - 1.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| ui_style::Hint {
-                                    text: "在右侧远端面板中浏览 SFTP".into(),
-                                    theme: t_tip.clone(),
-                                })
-                                .into()
-                            })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.open_sftp_in_main_drawer(sid_browse.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(ui_style::glyph(Glyph::OpenPane, 13., 0x8b5cf6))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id(("hub-sftp-edit", idx))
+                                    .size(px(24.))
+                                    .rounded(px(radii.control - 1.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ui_style::Hint {
+                                            text: "编辑 SFTP 配置".into(),
+                                            theme: t_tip_edit.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.start_edit_sftp(&srv_edit, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::Rename, 11.5, t.muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(("hub-sftp-browse", idx))
+                                    .size(px(24.))
+                                    .rounded(px(radii.control - 1.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ui_style::Hint {
+                                            text: "在右侧远端面板中浏览 SFTP".into(),
+                                            theme: t_tip.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.open_sftp_in_main_drawer(sid_browse.clone(), cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::OpenPane, 12.5, 0x8b5cf6)),
+                            )
                             .into_any_element(),
                     ),
                     Some(
@@ -2727,11 +3331,6 @@ impl TransferHubView {
             );
         }
 
-        // ── Collapsible Inline "+ 添加设备" Form (Fixed IP / WebDAV / SFTP) ───────
-        let inline_add_panel = self
-            .add_panel_open
-            .then(|| self.render_inline_add_panel(t, radii, divider_rgba, divider_u32, cx));
-
         // ── Compact Active / Recent Transfer Queue ───────────────────────────────
         let task_cards = self.render_compact_tasks(t, radii, divider_rgba, cx);
 
@@ -2746,7 +3345,6 @@ impl TransferHubView {
             .flex_col()
             .gap(px(10.))
             .child(drop_card)
-            .children(inline_add_panel)
             // Unified devices section
             .child(
                 div()
@@ -2768,29 +3366,26 @@ impl TransferHubView {
                                     .text_color(rgb(t.muted))
                                     .child(format!("设备与服务器 · {}", device_rows.len())),
                             )
-                            .when(!self.add_panel_open, |d| {
-                                d.child(
-                                    div()
-                                        .id("hub-inline-add-link")
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(t.accent))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.add_panel_open = true;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(ui_style::glyph(Glyph::Add, 10., t.accent))
-                                        .child("添加 IP / 服务器"),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .id("hub-inline-add-link")
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.accent))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.open_add_device_form(AddDeviceKind::WebDav, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(ui_style::glyph(Glyph::Add, 10., t.accent))
+                                    .child("添加 IP / 服务器"),
+                            ),
                     )
                     .when(device_rows.is_empty(), |d| {
                         d.child(
@@ -3016,246 +3611,721 @@ impl TransferHubView {
             .into_any_element()
     }
 
-    fn render_inline_add_panel(
+    fn render_add_device_page(
         &self,
         t: &ThemeSnapshot,
         radii: ui_style::CornerRadii,
         divider_rgba: Rgba,
         divider_u32: u32,
+        tp: &fm_settings::transfer::TransferPreferences,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mode_pill = |id: &'static str, kind: AddDeviceKind, label: &'static str, cx: &mut Context<Self>| {
-            let active = self.add_kind == kind;
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(24.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(active, |d| {
-                    d.bg(rgb(t.raised))
-                        .shadow(vec![ui_style::elevation::control(t)])
-                })
-                .when(!active, |d| d.hover(|s| s.bg(ui_style::surface(t, t.hover))))
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.set_add_kind(kind, cx);
-                    cx.stop_propagation();
-                }))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if active { t.text } else { t.muted }))
-                        .child(label),
-                )
+        let is_edit = self.editing_server_id.is_some();
+        let page_title = if is_edit {
+            match self.add_kind {
+                AddDeviceKind::WebDav => "编辑 WebDAV 服务器",
+                AddDeviceKind::Sftp => "编辑 SFTP 服务器",
+                AddDeviceKind::FixedIp => "添加固定 IP 设备",
+            }
+        } else {
+            "添加设备或服务器"
         };
 
-        let form_body = match self.add_kind {
-            AddDeviceKind::FixedIp => div()
+        let field_box = |label: &'static str, hint: Option<&'static str>, control: AnyElement| {
+            div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     div()
                         .w_full()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(6.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(28.))
-                                .child(self.manual_ip_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("hub-add-ip-btn")
-                                .h(px(28.))
-                                .px(px(11.))
-                                .rounded(px(radii.control))
-                                .bg(rgb(t.accent))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(t.on_accent))
-                                .when(!self.manual_busy, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.opacity(0.9))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.probe_and_save_manual_ip(cx);
-                                            cx.stop_propagation();
-                                        }))
-                                })
-                                .child(if self.manual_busy { "探测中…" } else { "添加" }),
-                        ),
+                                .text_color(rgb(t.text))
+                                .child(label),
+                        )
+                        .when_some(hint, |d, h| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(t.muted))
+                                    .child(h),
+                            )
+                        }),
                 )
-                .when_some(self.manual_error.clone(), |d, err| {
-                    d.child(div().text_size(px(10.5)).text_color(rgb(0xef4444)).child(err))
-                })
-                .into_any_element(),
-            AddDeviceKind::WebDav | AddDeviceKind::Sftp => {
-                let is_dav = self.add_kind == AddDeviceKind::WebDav;
+                .child(control)
+        };
+
+        let mode_pill =
+            |id: &'static str, kind: AddDeviceKind, label: &'static str, cx: &mut Context<Self>| {
+                let active = self.add_kind == kind;
+                div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(26.))
+                    .rounded(px((radii.control - 1.5).max(5.)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |d| {
+                        d.bg(rgb(t.panel))
+                            .shadow(vec![ui_style::elevation::control(t)])
+                    })
+                    .when(!active, |d| d.hover(|s| s.bg(ui_style::surface(t, t.hover))))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.set_add_kind(kind, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active { t.text } else { t.muted }))
+                            .child(label),
+                    )
+            };
+
+        let form_body = match self.add_kind {
+            AddDeviceKind::FixedIp => {
+                let saved_ips = tp.saved_manual_peers.clone();
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .child(div().w_full().h(px(28.)).child(self.srv_label.clone()))
-                    .child(
+                    .gap(px(12.))
+                    .child(field_box(
+                        "目标设备 IP 地址",
+                        Some("默认端口 53317"),
                         div()
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_1().h(px(28.)).child(self.srv_host.clone()))
-                            .when(!is_dav, |d| {
-                                d.child(div().w(px(64.)).h(px(28.)).child(self.srv_port.clone()))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(div().flex_1().h(px(28.)).child(self.srv_user.clone()))
-                            .child(div().flex_1().h(px(28.)).child(self.srv_secret.clone())),
-                    )
-                    .when(!is_dav, |d| {
-                        d.child(div().w_full().h(px(28.)).child(self.srv_dir.clone()))
-                    })
-                    .when(is_dav, |d| {
-                        let allow_http = self.srv_allow_http;
-                        let allow_self = self.srv_allow_self_tls;
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .id("hub-srv-http")
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(if allow_http { t.accent } else { t.muted }))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.srv_allow_http = !v.srv_allow_http;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(if allow_http { "☑ 允许局域网 HTTP" } else { "☐ 允许局域网 HTTP" }),
-                                )
-                                .child(
-                                    div()
-                                        .id("hub-srv-self-tls")
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(if allow_self { t.accent } else { t.muted }))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.srv_allow_self_tls = !v.srv_allow_self_tls;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(if allow_self { "☑ 信任自签名证书" } else { "☐ 信任自签名证书" }),
-                                ),
-                        )
-                    })
-                    .when_some(self.srv_error.clone(), |d, err| {
-                        d.child(div().text_size(px(10.5)).text_color(rgb(0xef4444)).child(err))
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .id("hub-srv-cancel")
-                                    .h(px(26.))
-                                    .px(px(10.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.manual_ip_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("hub-add-ip-btn")
+                                    .h(px(28.))
+                                    .px(px(12.))
                                     .rounded(px(radii.control))
-                                    .border_1()
-                                    .border_color(rgb(divider_u32))
+                                    .bg(rgb(t.accent))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.on_accent))
+                                    .when(!self.manual_busy, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.probe_and_save_manual_ip(cx);
+                                                cx.stop_propagation();
+                                            }))
+                                    })
+                                    .child(if self.manual_busy {
+                                        "探测中…"
+                                    } else {
+                                        "探测并添加"
+                                    }),
+                            )
+                            .into_any_element(),
+                    ))
+                    .when_some(self.manual_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(radii.control))
+                                .bg(rgba((0xef4444 << 8) | 0x14))
+                                .text_size(px(11.))
+                                .text_color(rgb(0xef4444))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(10.))
+                            .rounded(px(radii.control))
+                            .bg(rgb(t.canvas))
+                            .border_1()
+                            .border_color(divider_rgba)
+                            .flex()
+                            .items_start()
+                            .gap(px(7.))
+                            .child(ui_style::glyph(Glyph::Info, 12.5, t.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.muted))
+                                    .child("适用于公司内网、跨网段或 Tailscale / ZeroTier 等拦截局域网广播的场景，保存后会自动记忆并持续探测。"),
+                            ),
+                    )
+                    .when(!saved_ips.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.muted))
+                                        .child(format!("已记忆的固定 IP · {}", saved_ips.len())),
+                                )
+                                .children(saved_ips.into_iter().enumerate().map(|(i, addr)| {
+                                    let addr_rm = addr.clone();
+                                    div()
+                                        .id(("hub-form-saved-ip", i))
+                                        .w_full()
+                                        .h(px(30.))
+                                        .px(px(9.))
+                                        .rounded(px(radii.control))
+                                        .bg(rgb(t.canvas))
+                                        .border_1()
+                                        .border_color(divider_rgba)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(ui_style::glyph(Glyph::DesktopPc, 11.5, t.muted))
+                                                .child(
+                                                    div()
+                                                        .font_family("Consolas")
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(t.text))
+                                                        .child(addr),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("hub-form-saved-ip-rm", i))
+                                                .size(px(20.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    let _ = v.owner.update(cx, |b, cx| {
+                                                        b.preferences.update(cx, |st, cx| {
+                                                            st.change(
+                                                                |p| {
+                                                                    p.transfer
+                                                                        .saved_manual_peers
+                                                                        .retain(|a| a != &addr_rm)
+                                                                },
+                                                                cx,
+                                                            );
+                                                        });
+                                                        b.sync_transfer_preferences(cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(ui_style::glyph(Glyph::Close, 9.5, t.muted)),
+                                        )
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+            AddDeviceKind::WebDav => {
+                let allow_http = self.srv_allow_http;
+                let allow_self = self.srv_allow_self_tls;
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(11.))
+                    .child(field_box(
+                        "显示名称",
+                        Some("自定义备注"),
+                        self.srv_label.clone().into_any_element(),
+                    ))
+                    .child(field_box(
+                        "WebDAV 地址",
+                        Some("群晖 / 飞牛 / Alist / Nextcloud"),
+                        self.srv_host.clone().into_any_element(),
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(field_box(
+                                "用户名",
+                                Some("选填"),
+                                self.srv_user.clone().into_any_element(),
+                            )))
+                            .child(div().flex_1().min_w_0().child(field_box(
+                                "密码",
+                                Some("DPAPI 加密"),
+                                self.srv_secret.clone().into_any_element(),
+                            ))),
+                    )
+                    // Native toggle switches for TLS / LAN HTTP options
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(radii.control))
+                            .border_1()
+                            .border_color(divider_rgba)
+                            .bg(rgb(t.canvas))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("hub-srv-http")
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(8.))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(t.muted))
+                                    .justify_between()
+                                    .gap(px(10.))
                                     .on_click(cx.listener(|v, _, _, cx| {
-                                        v.add_panel_open = false;
+                                        v.srv_allow_http = !v.srv_allow_http;
                                         cx.notify();
                                         cx.stop_propagation();
                                     }))
-                                    .child("取消"),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child("允许局域网 HTTP"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(t.muted))
+                                                    .child("适用于内网未启用 HTTPS 的 NAS / Alist"),
+                                            ),
+                                    )
+                                    .child(ui_style::toggle::track(
+                                        0x5744_0001,
+                                        allow_http,
+                                        true,
+                                        [32., 18., 12., 3.],
+                                        t,
+                                    )),
                             )
+                            .child(div().w_full().h(px(1.)).bg(divider_rgba))
                             .child(
                                 div()
-                                    .id("hub-srv-save")
-                                    .h(px(26.))
-                                    .px(px(12.))
-                                    .rounded(px(radii.control))
-                                    .bg(rgb(t.accent))
+                                    .id("hub-srv-self-tls")
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(8.))
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t.on_accent))
+                                    .justify_between()
+                                    .gap(px(10.))
                                     .on_click(cx.listener(|v, _, _, cx| {
-                                        v.save_inline_server(cx);
+                                        v.srv_allow_self_tls = !v.srv_allow_self_tls;
+                                        cx.notify();
                                         cx.stop_propagation();
                                     }))
-                                    .child("保存设备"),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child("信任自签名证书"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(t.muted))
+                                                    .child("允许自建 HTTPS 服务使用自签 TLS 证书"),
+                                            ),
+                                    )
+                                    .child(ui_style::toggle::track(
+                                        0x5744_0002,
+                                        allow_self,
+                                        true,
+                                        [32., 18., 12., 3.],
+                                        t,
+                                    )),
                             ),
                     )
                     .into_any_element()
             }
+            AddDeviceKind::Sftp => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(11.))
+                .child(field_box(
+                    "显示名称",
+                    Some("自定义备注"),
+                    self.srv_label.clone().into_any_element(),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().child(field_box(
+                            "主机地址",
+                            Some("IP 或域名"),
+                            self.srv_host.clone().into_any_element(),
+                        )))
+                        .child(div().w(px(76.)).flex_none().child(field_box(
+                            "端口",
+                            None,
+                            self.srv_port.clone().into_any_element(),
+                        ))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().child(field_box(
+                            "用户名",
+                            None,
+                            self.srv_user.clone().into_any_element(),
+                        )))
+                        .child(div().flex_1().min_w_0().child(field_box(
+                            "默认远程目录",
+                            None,
+                            self.srv_dir.clone().into_any_element(),
+                        ))),
+                )
+                .child(field_box(
+                    "SSH 私钥文件",
+                    Some("选填 · 留空使用 ssh-agent"),
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().min_w_0().child(self.srv_secret.clone()))
+                        .child(
+                            div()
+                                .id("hub-sftp-pick-key")
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(radii.control))
+                                .border_1()
+                                .border_color(divider_rgba)
+                                .bg(rgb(t.raised))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.text))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.pick_sftp_key_file(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child("浏览…"),
+                        )
+                        .into_any_element(),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(radii.control))
+                        .bg(rgb(t.canvas))
+                        .border_1()
+                        .border_color(divider_rgba)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(ui_style::glyph(Glyph::Shield, 11.5, t.accent))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.muted))
+                                .child("调用 Windows 内置 OpenSSH 客户端，免密密钥直连"),
+                        ),
+                )
+                .into_any_element(),
         };
 
+        let server_footer = (self.add_kind != AddDeviceKind::FixedIp).then(|| {
+            let testing = self.srv_test_busy;
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when_some(self.srv_test_result.clone(), |d, (ok, msg)| {
+                    let tint = if ok { 0x10b981 } else { 0xef4444 };
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(radii.control))
+                            .bg(rgba((tint << 8) | 0x16))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(ui_style::glyph(
+                                if ok { Glyph::Check } else { Glyph::Info },
+                                11.5,
+                                tint,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(tint))
+                                    .child(msg),
+                            ),
+                    )
+                })
+                .when_some(self.srv_error.clone(), |d, err| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(radii.control))
+                            .bg(rgba((0xef4444 << 8) | 0x14))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xef4444))
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(4.))
+                        .border_t_1()
+                        .border_color(divider_rgba)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("hub-srv-test")
+                                .h(px(28.))
+                                .px(px(11.))
+                                .rounded(px(radii.control))
+                                .border_1()
+                                .border_color(rgb(divider_u32))
+                                .bg(rgb(t.raised))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(if testing { t.muted } else { t.text }))
+                                .when(!testing, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.test_inline_server(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                })
+                                .child(ui_style::glyph(
+                                    Glyph::Link,
+                                    11.5,
+                                    if testing { t.muted } else { t.accent },
+                                ))
+                                .child(if testing { "测试中…" } else { "测试连接" }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("hub-srv-cancel")
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .rounded(px(radii.control))
+                                        .border_1()
+                                        .border_color(rgb(divider_u32))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.muted))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.close_add_form(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child("取消"),
+                                )
+                                .child(
+                                    div()
+                                        .id("hub-srv-save")
+                                        .h(px(28.))
+                                        .px(px(14.))
+                                        .rounded(px(radii.control))
+                                        .bg(rgb(t.accent))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.on_accent))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.save_inline_server(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(if is_edit { "保存修改" } else { "保存设备" }),
+                                ),
+                        ),
+                )
+        });
+
         div()
-            .w_full()
-            .p(px(10.))
-            .rounded(px(radii.surface))
-            .border_1()
-            .border_color(divider_rgba)
-            .bg(rgb(t.panel))
+            .id("hub-add-page-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .py(px(10.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(10.))
+            // Sub-view top navigation bar ("← 返回" + clear page title)
             .child(
                 div()
                     .w_full()
-                    .p(px(2.))
-                    .rounded(px(radii.control))
-                    .bg(rgb(t.canvas))
-                    .border_1()
-                    .border_color(divider_rgba)
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .child(mode_pill("hub-add-kind-ip", AddDeviceKind::FixedIp, "固定 IP", cx))
-                    .child(mode_pill("hub-add-kind-dav", AddDeviceKind::WebDav, "WebDAV", cx))
-                    .child(mode_pill("hub-add-kind-sftp", AddDeviceKind::Sftp, "SFTP", cx)),
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("hub-add-back")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(radii.control))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.close_add_form(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(ui_style::glyph(Glyph::Back, 11.5, t.text))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
+                                    .child("返回"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(page_title),
+                    )
+                    .child(div().w(px(48.))),
             )
-            .child(form_body)
+            // Main spacious card
+            .child(
+                div()
+                    .w_full()
+                    .p(px(14.))
+                    .rounded(px(radii.surface))
+                    .border_1()
+                    .border_color(divider_rgba)
+                    .bg(rgb(t.panel))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .when(!is_edit, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .p(px(3.))
+                                .rounded(px(radii.control))
+                                .bg(rgb(t.canvas))
+                                .border_1()
+                                .border_color(divider_rgba)
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(mode_pill(
+                                    "hub-add-kind-ip",
+                                    AddDeviceKind::FixedIp,
+                                    "固定 IP",
+                                    cx,
+                                ))
+                                .child(mode_pill(
+                                    "hub-add-kind-dav",
+                                    AddDeviceKind::WebDav,
+                                    "WebDAV",
+                                    cx,
+                                ))
+                                .child(mode_pill(
+                                    "hub-add-kind-sftp",
+                                    AddDeviceKind::Sftp,
+                                    "SFTP",
+                                    cx,
+                                )),
+                        )
+                    })
+                    .child(form_body)
+                    .children(server_footer),
+            )
             .into_any_element()
     }
 
@@ -3468,11 +4538,12 @@ impl TransferHubView {
 
         let wd = self.snapshot.web_drop.clone();
         let qr_widget = wd.as_ref().and_then(|s| encode_qr(&s.url)).map(|matrix| {
-            let cell = (160.0 / matrix.size as f32).floor().max(3.0);
+            let cell = (118.0 / matrix.size as f32).floor().max(3.0);
             let total_px = cell * matrix.size as f32;
             div()
-                .p(px(10.))
-                .rounded(px(12.))
+                .flex_none()
+                .p(px(8.))
+                .rounded(px(11.))
                 .bg(rgb(0xffffff))
                 .border_1()
                 .border_color(divider_rgba)
@@ -3490,7 +4561,7 @@ impl TransferHubView {
                                 .flex_row()
                                 .children((0..matrix.size).map(|x| {
                                     div().size(px(cell)).bg(rgb(if matrix.get(x, y) {
-                                        0x111827
+                                        0x0f172a
                                     } else {
                                         0xffffff
                                     }))
@@ -3504,25 +4575,62 @@ impl TransferHubView {
             .map(|s| s.url.clone())
             .unwrap_or_else(|| "正在生成局域网链接…".into());
         let url_copy = url_text.clone();
+        let url_tip = url_text.clone();
         let copied = self.qr_copied;
-        let stats = wd.as_ref().map(|s| {
-            format!(
-                "分享 {} · 已下载 {} · 收到上传 {}",
-                s.shared_files.len(),
-                s.downloaded_count,
-                s.uploaded_count
-            )
-        });
+        let rotating = self.qr_rotating;
+        let recv_dir = wd.as_ref().map(|s| s.upload_target_dir.clone());
+        let expanded_count = wd.as_ref().map_or(0, |s| s.shared_files.len());
+        let expanded_bytes: u64 = wd
+            .as_ref()
+            .map_or(0, |s| s.shared_files.iter().map(|f| f.size).sum());
+        let dl_count = wd.as_ref().map_or(0, |s| s.downloaded_count);
+        let ul_count = wd.as_ref().map_or(0, |s| s.uploaded_count);
+        let shared_texts = wd
+            .as_ref()
+            .map(|s| s.shared_texts.clone())
+            .unwrap_or_default();
+
+        // Count staged items from "快传" tab that aren't in QR share yet (explicit optional import!)
+        let importable_count = self
+            .staged_paths
+            .iter()
+            .filter(|p| (p.is_file() || p.is_dir()) && !self.qr_shared_paths.contains(*p))
+            .count();
+
         let accent = t.accent;
+        let t_url_tip = t.clone();
+        let t_paste_tip = t.clone();
+
+        let small_chip = |id: &'static str, label: &'static str, icon: Option<Glyph>, tint: u32| {
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(8.))
+                .rounded(px(radii.control - 1.))
+                .border_1()
+                .border_color(divider_rgba)
+                .bg(rgb(t.raised))
+                .cursor_pointer()
+                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .when_some(icon, |d, g| d.child(ui_style::glyph(g, 11., tint)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(t.text))
+                        .child(label),
+                )
+        };
 
         div()
             .id("hub-qr-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(14.))
-            .pt(px(10.))
-            .pb(px(10.))
+            .px(px(12.))
+            .py(px(10.))
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
@@ -3539,145 +4647,616 @@ impl TransferHubView {
             }))
             .flex()
             .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .child(
+            .gap(px(10.))
+            // ── Card 1: Compact Side-by-Side QR + Session Controls ───────────────
+            .child(if wd.is_some() {
                 div()
-                    .text_center()
-                    .text_size(px(11.5))
-                    .text_color(rgb(t.muted))
-                    .child("同 Wi-Fi 扫码双向收发 · 拖入文件实时同步（走浏览器下载目录）"),
-            )
-            .children(qr_widget)
-            .when(wd.is_none(), |d| {
-                d.child(
-                    div()
-                        .id("hub-qr-start-again")
-                        .px(px(14.))
-                        .py(px(7.))
-                        .rounded(px(radii.control))
-                        .bg(rgb(t.accent))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(t.on_accent))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ensure_qr_started(cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(if self.qr_starting {
-                            "正在生成二维码…"
-                        } else {
-                            "启动扫码网页"
-                        }),
-                )
+                    .w_full()
+                    .p(px(11.))
+                    .rounded(px(radii.surface))
+                    .border_1()
+                    .border_color(divider_rgba)
+                    .bg(rgb(t.panel))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .children(qr_widget)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(rgb(0x10b981)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text))
+                                                    .child("手机扫码免装互传"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("hub-qr-stop")
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .bg(rgba((0xef4444 << 8) | 0x14))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba((0xef4444 << 8) | 0x22)))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xef4444))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(svc) = &v.service {
+                                                    svc.stop_web_drop();
+                                                    v.snapshot = svc.snapshot();
+                                                }
+                                                v.qr_shared_paths.clear();
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("停止"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.muted))
+                                    .child(format!(
+                                        "同 Wi-Fi 扫码 · 已下载 {dl_count} · 收到上传 {ul_count}"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("hub-qr-url-box")
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(radii.control - 1.))
+                                    .border_1()
+                                    .border_color(divider_rgba)
+                                    .bg(rgb(t.canvas))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ui_style::Hint {
+                                            text: format!("点击复制：{url_tip}"),
+                                            theme: t_url_tip.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener({
+                                        let u = url_copy.clone();
+                                        move |v, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                u.clone(),
+                                            ));
+                                            v.qr_copied = true;
+                                            v.set_notice("已复制局域网访问链接".into(), false, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text))
+                                            .child(url_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .id("hub-qr-copy")
+                                            .h(px(24.))
+                                            .px(px(9.))
+                                            .rounded(px(radii.control - 1.))
+                                            .bg(rgb(t.accent))
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.on_accent))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_copy.clone(),
+                                                ));
+                                                v.qr_copied = true;
+                                                v.set_notice(
+                                                    "已复制局域网访问链接".into(),
+                                                    false,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(if copied { "已复制 ✓" } else { "复制链接" }),
+                                    )
+                                    .child(
+                                        small_chip(
+                                            "hub-qr-rotate",
+                                            if rotating { "刷新中…" } else { "换新码" },
+                                            Some(Glyph::Refresh),
+                                            t.muted,
+                                        )
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.rotate_qr_token(cx);
+                                            cx.stop_propagation();
+                                        })),
+                                    )
+                                    .when_some(recv_dir, |d, dir| {
+                                        d.child(
+                                            small_chip(
+                                                "hub-qr-open-recv",
+                                                "接收目录",
+                                                Some(Glyph::Folder),
+                                                0xd97706,
+                                            )
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.open_qr_receive_dir(dir.clone(), cx);
+                                                cx.stop_propagation();
+                                            })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .p(px(18.))
+                    .rounded(px(radii.surface))
+                    .border_1()
+                    .border_color(divider_rgba)
+                    .bg(rgb(t.panel))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(ui_style::glyph(Glyph::QrCode, 24., t.accent))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(t.muted))
+                            .child("扫码服务已停止，点击下方重新开启二维码共享"),
+                    )
+                    .child(
+                        div()
+                            .id("hub-qr-start-again")
+                            .h(px(28.))
+                            .px(px(14.))
+                            .rounded(px(radii.control))
+                            .bg(rgb(t.accent))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.on_accent))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ensure_qr_started(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(if self.qr_starting {
+                                "正在生成二维码…"
+                            } else {
+                                "启动扫码网页"
+                            }),
+                    )
+                    .into_any_element()
             })
+            // ── Card 2: Independently Editable Shared File List (PC -> Phone) ────
             .when(wd.is_some(), |d| {
+                let file_summary = if expanded_count > 0 {
+                    format!("{expanded_count} 个文件 · {}", format_bytes(expanded_bytes))
+                } else {
+                    "独立于快传暂存".into()
+                };
                 d.child(
                     div()
                         .w_full()
-                        .h(px(34.))
-                        .pl(px(10.))
-                        .pr(px(4.))
-                        .rounded(px(radii.control))
+                        .p(px(11.))
+                        .rounded(px(radii.surface))
                         .border_1()
                         .border_color(divider_rgba)
                         .bg(rgb(t.panel))
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap(px(8.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .text_size(px(11.5))
-                                .text_color(rgb(t.text))
-                                .child(url_text),
-                        )
-                        .child(
-                            div()
-                                .id("hub-qr-copy")
-                                .h(px(26.))
-                                .px(px(10.))
-                                .rounded(px(radii.control - 1.5))
-                                .bg(rgb(t.accent))
-                                .cursor_pointer()
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(t.on_accent))
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        url_copy.clone(),
-                                    ));
-                                    v.qr_copied = true;
-                                    v.set_notice("已复制链接".into(), false, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(if copied { "已复制" } else { "复制" }),
-                        ),
-                )
-                .when_some(stats, |d, st| {
-                    d.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(t.muted))
-                            .child(st),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .child("发给手机的文件"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(t.muted))
+                                                .child(file_summary),
+                                        ),
+                                )
+                                .when(!self.qr_shared_paths.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .id("hub-qr-clear-files")
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.muted))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.clear_qr_share_paths(cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("清空"),
+                                    )
+                                }),
+                        )
+                        // Quick add toolbar (+ 文件 | + 文件夹 | optional 导入快传暂存)
                         .child(
                             div()
-                                .id("hub-qr-add-files")
-                                .h(px(28.))
-                                .px(px(12.))
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    small_chip("hub-qr-add-files", "添加文件", Some(Glyph::Add), t.accent)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.pick_files_to_send(false, cx);
+                                            cx.stop_propagation();
+                                        })),
+                                )
+                                .child(
+                                    small_chip("hub-qr-add-folders", "添加文件夹", Some(Glyph::Folder), 0xd97706)
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.pick_files_to_send(true, cx);
+                                            cx.stop_propagation();
+                                        })),
+                                )
+                                .when(importable_count > 0, |r| {
+                                    r.child(
+                                        div()
+                                            .id("hub-qr-import-staged")
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(radii.control - 1.))
+                                            .bg(rgba((t.accent << 8) | 0x18))
+                                            .border_1()
+                                            .border_color(rgba((t.accent << 8) | 0x38))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba((t.accent << 8) | 0x26)))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent))
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                v.import_staged_into_qr(cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(format!("导入快传暂存 ({importable_count})")),
+                                    )
+                                }),
+                        )
+                        // Editable file list or clean dropzone empty well
+                        .child(if self.qr_shared_paths.is_empty() {
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(12.))
                                 .rounded(px(radii.control))
                                 .border_1()
                                 .border_color(divider_rgba)
-                                .bg(rgb(t.raised))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                .bg(rgb(t.canvas))
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.5))
-                                .text_color(rgb(t.text))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.pick_files_to_send(false, cx);
-                                    cx.stop_propagation();
+                                .justify_center()
+                                .gap(px(6.))
+                                .child(ui_style::glyph(Glyph::Upload, 13., t.muted))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.muted))
+                                        .child("拖入或添加文件 / 文件夹，手机网页自动实时出现"),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("hub-qr-file-list")
+                                .w_full()
+                                .max_h(px(128.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(self.qr_shared_paths.iter().enumerate().map(|(i, p)| {
+                                    let (glyph, tint) = path_visual_icon(p);
+                                    let fname = p
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                    let size_lbl = if p.is_dir() {
+                                        "文件夹".to_owned()
+                                    } else {
+                                        std::fs::metadata(p)
+                                            .map(|m| format_bytes(m.len()))
+                                            .unwrap_or_default()
+                                    };
+                                    div()
+                                        .id(("hub-qr-item", i))
+                                        .w_full()
+                                        .h(px(28.))
+                                        .px(px(8.))
+                                        .rounded(px(radii.control - 1.))
+                                        .bg(rgb(t.canvas))
+                                        .border_1()
+                                        .border_color(divider_rgba)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .child(ui_style::glyph(glyph, 12., tint))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.text))
+                                                .child(fname),
+                                        )
+                                        .when(!size_lbl.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.muted))
+                                                    .child(size_lbl),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("hub-qr-item-rm", i))
+                                                .size(px(20.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.remove_qr_share_path(i, cx);
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(ui_style::glyph(Glyph::Close, 9.5, t.muted)),
+                                        )
                                 }))
-                                .child("添加发给手机的文件…"),
+                                .into_any_element()
+                        }),
+                )
+                // ── Card 3: Bidirectional Text / Link Drop (PC <-> Phone) ────────
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(11.))
+                        .rounded(px(radii.surface))
+                        .border_1()
+                        .border_color(divider_rgba)
+                        .bg(rgb(t.panel))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text))
+                                        .child("文字与链接互传"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(t.muted))
+                                        .child(if shared_texts.is_empty() {
+                                            "电脑 ↔ 手机实时同步".into()
+                                        } else {
+                                            format!("{} 条消息", shared_texts.len())
+                                        }),
+                                ),
                         )
                         .child(
                             div()
-                                .id("hub-qr-stop")
-                                .h(px(28.))
-                                .px(px(11.))
-                                .rounded(px(radii.control))
-                                .bg(rgba((0xef4444 << 8) | 0x16))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgba((0xef4444 << 8) | 0x24)))
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .text_size(px(11.5))
-                                .text_color(rgb(0xef4444))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    if let Some(svc) = &v.service {
-                                        svc.stop_web_drop();
-                                        v.snapshot = svc.snapshot();
-                                    }
-                                    v.qr_shared_paths.clear();
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
-                                .child("停止共享"),
-                        ),
+                                .gap(px(6.))
+                                .child(div().flex_1().min_w_0().child(self.qr_text_input.clone()))
+                                .child(
+                                    div()
+                                        .id("hub-qr-text-paste")
+                                        .size(px(28.))
+                                        .rounded(px(radii.control))
+                                        .border_1()
+                                        .border_color(divider_rgba)
+                                        .bg(rgb(t.raised))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| ui_style::Hint {
+                                                text: "直接发送剪贴板文字到手机".into(),
+                                                theme: t_paste_tip.clone(),
+                                            })
+                                            .into()
+                                        })
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.paste_and_send_qr_text(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(ui_style::glyph(Glyph::Paste, 12., t.text)),
+                                )
+                                .child(
+                                    div()
+                                        .id("hub-qr-text-send")
+                                        .h(px(28.))
+                                        .px(px(11.))
+                                        .rounded(px(radii.control))
+                                        .bg(rgb(t.accent))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.on_accent))
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.send_qr_text(cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child("发送"),
+                                ),
+                        )
+                        .when(!shared_texts.is_empty(), |box_d| {
+                            box_d.child(
+                                div()
+                                    .id("hub-qr-text-list")
+                                    .w_full()
+                                    .max_h(px(112.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .children(shared_texts.into_iter().enumerate().map(|(i, item)| {
+                                        let copy_val = item.text.clone();
+                                        let del_id = item.id.clone();
+                                        let tag_tint = if item.from_phone { 0x10b981 } else { t.accent };
+                                        div()
+                                            .id(("hub-qr-txt", i))
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(radii.control - 1.))
+                                            .bg(rgb(t.canvas))
+                                            .border_1()
+                                            .border_color(divider_rgba)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgba((tag_tint << 8) | 0x18))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(tag_tint))
+                                                    .child(if item.from_phone { "手机" } else { "本机" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(t.text))
+                                                    .child(item.text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("hub-qr-txt-cp", i))
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.accent))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(copy_val.clone()),
+                                                        );
+                                                        v.set_notice("已复制文字到剪贴板".into(), false, cx);
+                                                        cx.stop_propagation();
+                                                    }))
+                                                    .child("复制"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("hub-qr-txt-rm", i))
+                                                    .size(px(18.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(ui_style::surface(t, t.hover)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.remove_qr_text(&del_id, cx);
+                                                        cx.stop_propagation();
+                                                    }))
+                                                    .child(ui_style::glyph(Glyph::Close, 9., t.muted)),
+                                            )
+                                    })),
+                            )
+                        }),
                 )
             })
             .into_any_element()

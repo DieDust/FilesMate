@@ -377,11 +377,30 @@ pub struct IncomingPairingPrompt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDropTextItem {
+    pub id: String,
+    pub text: String,
+    pub from_phone: bool,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDropUploadedItem {
+    pub name: String,
+    pub size: u64,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebDropSessionSnapshot {
     pub active: bool,
     pub url: String,
     pub token: String,
     pub shared_files: Vec<IncomingFilePreview>,
+    #[serde(default)]
+    pub shared_texts: Vec<WebDropTextItem>,
+    #[serde(default)]
+    pub recent_uploads: Vec<WebDropUploadedItem>,
     pub upload_target_dir: PathBuf,
     pub uploaded_count: usize,
     pub downloaded_count: usize,
