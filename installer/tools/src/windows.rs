@@ -477,7 +477,8 @@ impl Desktop<'_> {
                 let directory = root.to_string_lossy();
                 names.iter().any(|name| {
                     name == sample
-                        || name.starts_with("Search this folder and its subfolders")
+                        || (name.starts_with("Search this folder and its subfolders")
+                            || name.starts_with("长按锁定仅在此文件夹中搜索（含子文件夹）"))
                             && name
                                 .trim_end_matches([' ', '\\'])
                                 .ends_with(directory.as_ref())
