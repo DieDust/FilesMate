@@ -11,8 +11,8 @@ mod tests;
 
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_RICH_SOURCE_BYTES: usize = 512 * 1024;
-pub const MAX_NODES: usize = 16_384;
-pub const MAX_BLOCKS: usize = 2048;
+pub const MAX_NODES: usize = 131_072;
+pub const MAX_BLOCKS: usize = 32_768;
 pub const MAX_MODEL_BYTES: usize = MAX_SOURCE_BYTES + 4 * 1024 * 1024;
 pub const MAX_DESTINATION_BYTES: usize = 2048;
 
@@ -71,6 +71,19 @@ fn span_bytes(spans: &Vec<Span>) -> usize {
         SpanKind::Link { destination, .. } | SpanKind::ImageAlt { destination } => destination.len(), _ => 0,
     }).sum::<usize>()
 }
+impl Block {
+    fn heap_bytes(&self, source: &Arc<str>) -> usize {
+        span_bytes(&self.spans) + self.anchor.as_ref().map_or(0, String::capacity) + match &self.kind {
+            BlockKind::TableRow { cells, alignments, .. } => cells.capacity() * std::mem::size_of::<TableCell>()
+                + cells.iter().map(|cell| span_bytes(&cell.spans)).sum::<usize>()
+                + alignments.capacity() * std::mem::size_of::<TableAlignment>(),
+            BlockKind::Code { language, text, tokens } => language.len()
+                + if Arc::ptr_eq(source, text) { 0 } else { text.len() }
+                + tokens.capacity() * std::mem::size_of::<CodeToken>(),
+            _ => 0,
+        }
+    }
+}
 impl Document {
     pub fn source_only(&self) -> bool { self.render_truncated && self.blocks.is_empty() }
 
@@ -83,17 +96,9 @@ impl Document {
         self.blocks.iter().position(|block| block.anchor.as_deref() == Some(&fragment))
     }
     pub fn retained_bytes(&self) -> usize {
-        self.source.len() + self.blocks.capacity() * std::mem::size_of::<Block>() + self.blocks.iter().map(|block| {
-            span_bytes(&block.spans) + block.anchor.as_ref().map_or(0, String::capacity) + match &block.kind {
-                BlockKind::TableRow { cells, alignments, .. } => cells.capacity() * std::mem::size_of::<TableCell>()
-                    + cells.iter().map(|cell| span_bytes(&cell.spans)).sum::<usize>()
-                    + alignments.capacity() * std::mem::size_of::<TableAlignment>(),
-                BlockKind::Code { language, text, tokens } => language.len()
-                    + if Arc::ptr_eq(&self.source, text) { 0 } else { text.len() }
-                    + tokens.capacity() * std::mem::size_of::<CodeToken>(),
-                _ => 0,
-            }
-        }).sum::<usize>() + self.images.capacity() * std::mem::size_of::<ImageAsset>()
+        self.source.len() + self.blocks.capacity() * std::mem::size_of::<Block>()
+            + self.blocks.iter().map(|block| block.heap_bytes(&self.source)).sum::<usize>()
+            + self.images.capacity() * std::mem::size_of::<ImageAsset>()
             + self.images.iter().map(|image| image.bgra.len() * 2).sum::<usize>()
     }
 }
@@ -145,17 +150,18 @@ pub fn parse(text: &str, already_truncated: bool, cancelled: impl Fn() -> bool) 
     while !text.is_char_boundary(end) { end -= 1; }
     let source: Arc<str> = text[..end].into();
     let source_truncated = already_truncated || end < text.len();
-    // Huge or exceptionally dense documents use the virtualized reader. Keep
-    // their complete source within the read budget without building a huge view tree.
-    if source.len() > MAX_RICH_SOURCE_BYTES {
-        return Ok(source_document(source, source_truncated));
-    }
     let mut document = parser::parse(source, source_truncated, &cancelled)?;
-    if document.render_truncated {
-        return Ok(source_document(document.source, source_truncated));
-    }
     highlight::apply(&mut document, &cancelled)?;
-    if document.retained_bytes() > MAX_MODEL_BYTES { return Ok(source_document(document.source, source_truncated)); }
+    let mut remaining = MAX_MODEL_BYTES.saturating_sub(document.source.len());
+    let retained = document.blocks.iter().take_while(|block| {
+        let bytes = std::mem::size_of::<Block>() + block.heap_bytes(&document.source);
+        if bytes > remaining { return false; }
+        remaining -= bytes;
+        true
+    }).count();
+    document.render_truncated |= retained < document.blocks.len();
+    document.blocks.truncate(retained);
+    document.blocks.shrink_to_fit();
     Ok(document)
 }
 

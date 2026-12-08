@@ -20,6 +20,7 @@ const FRAME_SUBCLASS: usize = 0x464d4652;
 const CAPTION_SHADOW_ONLY: u32 = 0xffff_fffe;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_NCDESTROY: u32 = 0x0082;
+const RESIZE_EDGE_DIP: u32 = 7;
 type Subclass = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
 
 #[link(name = "user32")]
@@ -98,7 +99,7 @@ unsafe extern "system" fn frame_hit_test(hwnd: isize, message: u32, wparam: usiz
         if unsafe { ScreenToClient(hwnd, &mut point) != 0 && GetClientRect(hwnd, &mut client) != 0 } {
             if point.x >= 0 && point.y >= 0 && point.x < client.right && point.y < client.bottom {
                 let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-                let edge = (5 * dpi).div_ceil(96) as i32;
+                let edge = (RESIZE_EDGE_DIP * dpi).div_ceil(96) as i32;
                 let left = point.x < edge;
                 let right = point.x >= client.right - edge;
                 let top = point.y < edge;

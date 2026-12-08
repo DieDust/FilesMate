@@ -49,7 +49,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         let mut pdf=pdf::State::default();pdf.apply(pdf::Action::FitWidth);
-        let mut reader = reader_host::Controller::new(crate::next());
+        let mut reader = reader_host::Controller::new(crate::next()).with_lookahead();
         reader.set_mode(reader::Mode::Continuous);
         Self { office:None, office_summary:None, office_pages:Default::default(), office_navigation:Default::default(),
             worksheet:Default::default(), worksheet_focus:None,
@@ -250,7 +250,7 @@ pub(crate) fn request(s: &mut Browser, entry: Entry, cx: &mut Context<Browser>) 
     let options = fm_application::PdfPreviewOptions {
         edge: state.painting.map_or(1400, |painting| painting.render_edge),
         rotation: state.pdf.rotation().degrees(),
-        band: None,
+        tile: None,
     };
     state.request_edge = options.edge;
     record(serde_json::json!({"event":"inspector_preview_request","ticket":ticket,"page":state.pdf.page(),"edge":options.edge,"rotation":options.rotation,"file":entry.file}));
@@ -371,7 +371,7 @@ pub(crate) fn result(tab: &mut Tab, selected: &super::selected_file::Shared,
     if is_pdf {
         crate::preview_images::replace(&mut tab.image,None,cx);
         if let Some(pixels)=pixels {
-            let key=reader::Key{page,rotation:state.pdf.rotation().degrees(),edge:state.request_edge,kind:reader::Kind::Full,band:None};
+            let key=reader::Key{page,rotation:state.pdf.rotation().degrees(),edge:state.request_edge,kind:reader::Kind::Full,tile:None};
             let first = state.reader.reader.pages() == 0;
             let retention=&mut state.retention;
             let base=base.saturating_add(state.text.retention_bytes());
@@ -638,10 +638,8 @@ pub(crate) fn header_actions(s:&mut Browser,w:&mut Window,frame:&semantic::Frame
     let state = &mut s.tabs[s.active].inspector_pdf;
     let quality_changed = state.pdf.set_quality(quality);
     if quality_changed {
-        let base = state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.text.retention_bytes());
-        let retention = &mut state.retention;
-        state.reader.refresh_rasters(|bytes| retention.as_mut()
-            .is_some_and(|r| r.retain(false, base.saturating_add(bytes))), cx);
+        state.reader.refresh_rasters();
+        state.read_error = None;
         state.attempted = None;
     }
     if s.tabs[s.active].inspector_pdf.more_pending {
@@ -690,7 +688,10 @@ fn pagination_rail(s:&Browser,t:&ThemeSnapshot,frame:&semantic::Frame,cx:&mut Co
 }
 fn status(state:&State)->String {
     let mut text=fm_settings::localization::format("preview.pdf.status",&[("page",state.pdf.page_number().to_string()),("pages",state.pdf.pages().to_string()),("percent",format!("{:.0}",state.pdf.effective_percent())),("degrees",state.pdf.rotation().degrees().to_string())]);
-    if state.loading||state.reader.busy(){text.push_str(" · ");text.push_str(&fm_settings::localization::format("preview.pdf.loading_page",&[("page",state.pdf.page_number().to_string())]));}
+    if state.loading || (state.reader.busy() && !state.reader.speculative()) {
+        text.push_str(" · ");
+        text.push_str(&fm_settings::localization::format("preview.pdf.loading_page", &[("page", state.pdf.page_number().to_string())]));
+    }
     if let Some(error)=&state.read_error{text.push('\n');text.push_str(&fm_settings::localization::render(error));}
     text
 }
@@ -699,9 +700,23 @@ pub(crate) fn reader_result(tab:&mut Tab,ticket:Ticket,pixels:Option<fm_applicat
     if !tab.inspector_pdf.reader.matches(ticket){return false;}
     if tab.sleeping||tab.unavailable||tab.navigation_frame.is_some()||!tab.primary.as_ref().is_some_and(|(_,f)|tab.panes.inspector_request.entry.as_ref().is_some_and(|e|e.file==*f)&&tab.panes.inspector_entry.as_ref().is_some_and(|e|e.file==*f)) {tab.inspector_pdf.reader.cancel();return true;}
     let state=&mut tab.inspector_pdf;let base=state.base_bytes.saturating_add(state.query_bytes(cx)).saturating_add(state.text.retention_bytes());let retention=&mut state.retention;
+    let key = state.reader.pending().map(|(_, key)| key);
+    let speculative = state.reader.speculative();
     let result=state.reader.accept(ticket,pixels,pages,page,native,|bytes|retention.as_mut().is_some_and(|r|r.retain(false,base.saturating_add(bytes))),cx);
     record(serde_json::json!({"event":"inspector_pdf_cache_result","ticket":ticket,"page":page,"accepted":result.accepted,"reason":format!("{:?}",result.reason),"bytes":state.reader.surface.images.bytes(),"entries":state.reader.surface.images.len()}));
-    if !result.accepted {state.read_error=Some(UiText::message(if result.reason==Some(reader::Reason::Budget){"preview.retention_budget"}else{"preview.pdf.page_unavailable"}));}
+    if let Some(key) = key.filter(|key| !speculative && key.page == state.pdf.page()
+        && key.kind == reader::Kind::Full && key.tile.is_none())
+    {
+        if result.accepted {
+            state.read_error = None;
+        } else if state.reader.surface.images.best(&key).is_none() {
+            state.read_error = Some(UiText::message(if result.reason == Some(reader::Reason::Budget) {
+                "preview.retention_budget"
+            } else {
+                "preview.pdf.page_unavailable"
+            }));
+        }
+    }
     true
 }
 fn measure_callback(s:&Browser,kind:reader::Kind,cx:&Context<Browser>)->reader_ui::OnMeasure {
@@ -787,7 +802,7 @@ pub(crate) fn body(s:&mut Browser,width:f32,search:Option<AnyElement>,w:&mut Win
     let overview_owner=cx.weak_entity();
     let reading_revision=state.reader.layout_revision();
     let content=if let Some(plan)=&plan {
-        state.reader.surface.pages(&plan.body,&plan.bands,&t,label,|info,element|{
+        state.reader.surface.pages(&plan.body,&plan.tiles,&t,label,|info,element|{
             if overview {
                 let page=info.page;
                 let file=file.clone();

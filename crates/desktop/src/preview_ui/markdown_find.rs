@@ -10,7 +10,6 @@ pub(super) enum Unit {
     Block(usize),
     Cell(usize, usize),
     Caption(usize),
-    Tail,
 }
 
 pub(super) fn embedded_image(document: &Document, span: &Span) -> Option<usize> {
@@ -18,12 +17,6 @@ pub(super) fn embedded_image(document: &Document, span: &Span) -> Option<usize> 
         return None;
     }
     document.images.iter().position(|image| image.range == span.range)
-}
-
-pub(super) fn truncated_tail(document: &Document) -> Option<&str> {
-    if !document.render_truncated || document.source_only() { return None; }
-    let start = document.blocks.last().map_or(0, |block| block.range.end);
-    document.text(start..document.source.len())
 }
 
 pub(super) struct Projection {
@@ -48,10 +41,14 @@ impl Projection {
                 _ => builder.spans(document, Unit::Block(index), &block.spans),
             }
         }
-        if let Some(tail) = truncated_tail(document) {
-            builder.unit(Unit::Tail, [tail]);
-        }
         Self { source: builder.source.into(), ranges: builder.ranges }
+    }
+    pub fn block_at(&self, byte: usize, document: &Document) -> Option<usize> {
+        let (unit, _) = self.ranges.iter().find(|(_, range)| range.contains(&byte))?;
+        match *unit {
+            Unit::Block(index) | Unit::Cell(index, _) => Some(index),
+            Unit::Caption(source) => document.blocks.partition_point(|block| block.range.start <= source).checked_sub(1),
+        }
     }
 }
 
@@ -158,15 +155,17 @@ impl Paint<'_> {
     }
 
     pub fn scroll_to_match(self, vertical: &ScrollHandle, w: &mut Window, _cx: &mut App) {
+        self.scroll_to_match_in(super::ReadingScroll::Eager(vertical.clone()), w);
+    }
+
+    pub fn scroll_to_match_in(self, vertical: super::ReadingScroll, w: &mut Window) {
         let Some((layout, byte, horizontal)) = self.jump else { return; };
-        let vertical = vertical.clone();
-        w.on_next_frame(move |_, _| {
+        w.on_next_frame(move |window, _| {
             let Some(point_at_match) = layout.position_for_index(byte) else { return; };
             let viewport = vertical.bounds();
             if point_at_match.y < viewport.top() + px(8.) || point_at_match.y > viewport.bottom() - px(32.) {
-                let y = (vertical.offset().y + viewport.top() - point_at_match.y + px(20.))
-                    .clamp(-vertical.max_offset().height, px(0.));
-                vertical.set_offset(point(vertical.offset().x, y));
+                vertical.step(point_at_match.y - viewport.top() - px(20.));
+                window.refresh();
             }
             if let Some(horizontal) = horizontal {
                 let viewport = horizontal.bounds();

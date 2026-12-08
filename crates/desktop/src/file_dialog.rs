@@ -17,6 +17,53 @@ use std::{
     task::{Context as TaskContext, Poll, Waker},
 };
 
+#[cfg(windows)]
+pub(crate) fn use_client_caption(hwnd: isize) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                IsZoomed, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY,
+            },
+        },
+    };
+
+    const PICKER_CAPTION: usize = 0x464d5043;
+
+    unsafe extern "system" fn caption_frame(
+        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(caption_frame), id) };
+        }
+        // The picker hosts native preview windows, so its renderer retains a
+        // redirected HWND. Let GPUI handle its resize edges and let the custom
+        // caption paint the one Win11 non-client strip above the content.
+        if message == WM_NCCALCSIZE && wparam.0 != 0 && lparam.0 != 0 && !unsafe { IsZoomed(hwnd) }.as_bool() {
+            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+            let top = unsafe { (*params).rgrc[0].top };
+            let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            if result.0 == 0 {
+                unsafe { (*params).rgrc[0].top = top; }
+            }
+            return result;
+        }
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    if hwnd != 0 {
+        let hwnd = HWND(hwnd as *mut _);
+        unsafe {
+            if SetWindowSubclass(hwnd, Some(caption_frame), PICKER_CAPTION, 0).as_bool() {
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Canceled;
 

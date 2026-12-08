@@ -22,7 +22,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute},
+            Dwm::{DWMNCRP_DISABLED, DWMWA_CLOAK, DWMWA_NCRENDERING_POLICY, DwmFlush, DwmSetWindowAttribute},
             Gdi::*,
         },
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
@@ -76,6 +76,7 @@ pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
     pub(super) this: Weak<Self>,
     pub(super) content_paint_queued: Cell<bool>,
+    startup_cloaked: Cell<bool>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: RefCell<WindowsWindowState>,
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
@@ -280,6 +281,7 @@ impl WindowsWindowInner {
             hwnd,
             this: this.clone(),
             content_paint_queued: Cell::new(false),
+            startup_cloaked: Cell::new(false),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
             handle: context.handle,
@@ -996,10 +998,30 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().renderer.can_draw_frame()
     }
 
+    fn hold_initial_visibility(&self) {
+        // A cloaked HWND still participates in layout and DirectComposition.
+        // Its native maximize and restore operations stay out of view.
+        let cloaked = 1u32;
+        let result = unsafe {
+            DwmSetWindowAttribute(self.0.hwnd, DWMWA_CLOAK,
+                std::ptr::from_ref(&cloaked).cast(), std::mem::size_of_val(&cloaked) as u32)
+        };
+        self.0.startup_cloaked.set(result.is_ok());
+    }
+
     fn submit_frame(&self, scene: &Scene, scene_changed: bool) -> bool {
-        self.0.state.borrow_mut().renderer.draw_frame(scene, scene_changed)
+        let submitted = self.0.state.borrow_mut().renderer.draw_frame(scene, scene_changed)
             .log_err()
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if submitted && self.0.startup_cloaked.replace(false) {
+            let cloaked = 0u32;
+            unsafe {
+                DwmFlush().log_err();
+                DwmSetWindowAttribute(self.0.hwnd, DWMWA_CLOAK,
+                    std::ptr::from_ref(&cloaked).cast(), std::mem::size_of_val(&cloaked) as u32).log_err();
+            }
+        }
+        submitted
     }
 
     fn draw(&self, scene: &Scene) {

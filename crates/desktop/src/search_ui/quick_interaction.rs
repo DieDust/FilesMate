@@ -448,16 +448,7 @@ impl SearchPanel {
                 if !e.is_held { self.run_quick_item(&row.key, ItemAction::Open, w, cx); }
             }
             "space" => {
-                // Keep ordinary spaces while a draft is still being accepted, when inserting
-                // inside the query, and when replacing a partial selection. Shift+Space remains
-                // an explicit way to type a space in an accepted query.
-                let buffer = &self.query.read(cx).buffer;
-                let at_end = buffer.selection.end == buffer.text.len()
-                    && (buffer.selection.is_empty() || buffer.selection.start == 0);
-                if editing && (self.accepted_quick_search(cx).is_none() || !at_end) {
-                    return;
-                }
-                let Some(row) = current.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else {
+                let Some(row) = focused.and_then(|i| rows.get(i)).filter(|row| row.open.is_some()).cloned() else {
                     return;
                 };
                 if !e.is_held && !self.close_quick_side(w, cx) {

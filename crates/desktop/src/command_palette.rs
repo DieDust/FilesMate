@@ -271,9 +271,15 @@ impl PaletteState {
             i.role = input::InputRole::ChromeField;
             i
         });
-        let sub = cx.observe(&input, |browser, _, cx| {
-            browser.command_palette.selected = 0;
-            cx.notify();
+        let mut previous_query = String::new();
+        let sub = cx.observe(&input, move |browser, input, cx| {
+            let query = &input.read(cx).buffer.text;
+            if *query != previous_query {
+                previous_query.clone_from(query);
+                browser.command_palette.selected = 0;
+                browser.command_palette.scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
         });
         Self {
             open: false,
@@ -975,6 +981,7 @@ impl Browser {
         let has_query = !query.trim().is_empty();
         let mode = self.command_palette.mode;
 
+        #[derive(Clone)]
         enum RowAction {
             Command(CommandId),
             Jump(PathBuf),
@@ -1050,14 +1057,7 @@ impl Browser {
         }
         let active_idx = self.command_palette.selected;
 
-        let active_action_id: Option<CommandId> = rows.get(active_idx).and_then(|r| match &r.action {
-            RowAction::Command(id) => Some(*id),
-            RowAction::Jump(_) => None,
-        });
-        let active_jump_path: Option<PathBuf> = rows.get(active_idx).and_then(|r| match &r.action {
-            RowAction::Jump(p) => Some(p.clone()),
-            RowAction::Command(_) => None,
-        });
+        let actions: Vec<_> = rows.iter().map(|row| row.action.clone()).collect();
 
         let mut list = div()
             .id("command-palette-list")
@@ -1335,6 +1335,20 @@ impl Browser {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "enter" || host.command_palette.input.read(cx).buffer.marked.is_some() {
+                    return;
+                }
+                if !event.is_held {
+                    match actions.get(host.command_palette.selected) {
+                        Some(RowAction::Command(id)) => host.execute_palette_command(*id, window, cx),
+                        Some(RowAction::Jump(path)) => host.navigate_jump_dir(
+                            path.clone(), event.keystroke.modifiers.control, window, cx),
+                        None => {}
+                    }
+                }
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => {
@@ -1369,15 +1383,6 @@ impl Browser {
                             PaletteMode::Commands
                         };
                         host.open_command_palette(next, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "enter" => {
-                        let new_tab = event.keystroke.modifiers.control;
-                        if let Some(id) = active_action_id {
-                            host.execute_palette_command(id, window, cx);
-                        } else if let Some(path) = active_jump_path.clone() {
-                            host.navigate_jump_dir(path, new_tab, window, cx);
-                        }
                         cx.stop_propagation();
                     }
                     _ => {}

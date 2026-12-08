@@ -1,6 +1,6 @@
 //! Shared visible controls and native actions; semantic decoration comes from the host frame.
 use super::super::body_style;
-use super::{outline, outline_state, outline_a11y as a11y};
+use super::{ReadingScroll, outline, outline_state, outline_a11y as a11y};
 use fm_contracts::ThemeSnapshot;
 use fm_platform_windows::accessibility::{Action, ActionData};
 use gpui::{prelude::*, *};
@@ -46,11 +46,19 @@ impl Controller {
         }
         node
     }
-    fn action(&self, kind: a11y::Kind, scroll: &ScrollHandle, focus: FocusHandle, preference: Option<&std::path::Path>) -> a11y::Run {
+    fn action(&self, kind: a11y::Kind, scroll: &ReadingScroll, focus: FocusHandle, preference: Option<&std::path::Path>) -> a11y::Run {
         let shared = self.state.clone(); let epoch = shared.borrow().epoch(); let scroll = scroll.clone();
         let preference = preference.map(std::path::Path::to_owned);
         Rc::new(move |action, data, window, cx| {
             let Some(request) = a11y::Request::native(action, data) else { return false };
+            if let (ReadingScroll::Virtual(rows), a11y::Kind::Heading(block), a11y::Request::Click) = (&scroll, kind, request) {
+                let state = shared.borrow();
+                if !state.live(epoch) || !state.control_visible(block) { return false; }
+                rows.jump(block);
+                window.focus(&focus);
+                window.refresh();
+                return true;
+            }
             let effect = a11y::apply(&mut shared.borrow_mut(), epoch, kind, request, f32::from(scroll.max_offset().height));
             if let Some(path) = &preference
                 && matches!(effect, a11y::Effect::Changed | a11y::Effect::Unchanged)
@@ -145,7 +153,7 @@ fn button(id: ElementId, focus: FocusHandle, run: a11y::Run, theme: &ThemeSnapsh
         })
 }
 
-fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, plan: super::layout::Navigation,
+fn directory(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnapshot, plan: super::layout::Navigation,
     preference: Option<&std::path::Path>, cx: &App, decorate: &a11y::Decorate) -> Option<Div> {
     let state = controller.state.borrow();
     if state.model.entries().is_empty() { return None }
@@ -253,7 +261,7 @@ fn directory(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapsh
         .child(fm_settings::localization::tr("preview.pdf.outline.partial")))))
 }
 
-fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, cx: &App, decorate: &a11y::Decorate) -> AnyElement {
+fn rail(controller: &Controller, scroll: &ReadingScroll, theme: &ThemeSnapshot, cx: &App, decorate: &a11y::Decorate) -> AnyElement {
     let epoch = controller.state.borrow().epoch(); let focus = controller.focus(usize::MAX, false, cx);
     let run = controller.action(a11y::Kind::Scrollbar, scroll, focus.clone(), None); let press_run = run.clone(); let key_run = run.clone();
     let mouse_focus = focus.clone(); let key_focus = focus.clone();
@@ -305,7 +313,7 @@ fn rail(controller: &Controller, scroll: &ScrollHandle, theme: &ThemeSnapshot, c
     decorate(visual.into_any_element(), control, Some(controller.action(a11y::Kind::Scrollbar, scroll, focus.clone(), None)), Some(focus))
 }
 
-pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
+pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ReadingScroll,
     theme: &ThemeSnapshot, width: f32, path: &std::path::Path, cx: &App, decorate: &a11y::Decorate) -> Div {
     let preferences = super::display_preferences(path, cx);
     let preference_path = preferences.map(|_| path);
@@ -334,7 +342,24 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
         (div().bg(rgb(theme.panel)), body.w(px(card_width)).bg(rgb(theme.panel)).overflow_hidden())
     };
     let content = div().min_w_0().w_full().flex().flex_col().items_center()
+        .when(matches!(scroll, ReadingScroll::Virtual(_)), |d| d.h_full().min_h_0())
         .when(framed, |d| d.p(px(body_style::inset(theme)))).child(body);
+    let body_viewport = div().id("markdown-rendered-body-scroll").flex_1().min_w_0().h_full().min_h_0();
+    let body_viewport = match scroll {
+        ReadingScroll::Eager(scroll) => body_viewport.overflow_y_scroll().track_scroll(scroll),
+        ReadingScroll::Virtual(rows) => {
+            let rows = rows.clone();
+            let state = controller.state.clone();
+            let directory_scroll = controller.directory_scroll.clone();
+            body_viewport.relative().overflow_hidden().child(canvas(|_, _, _| (), move |_, _, window, _| {
+                let mut state = state.borrow_mut();
+                if state.follow_block(rows.top_block()) {
+                    if let Some(row) = state.active_row() { directory_scroll.scroll_to_item(row); }
+                    window.request_animation_frame();
+                }
+            }).absolute().size_full())
+        }
+    };
     let measured = controller.viewport_height.clone();
     workspace.relative().w_full().h_full().min_w_0().min_h_0().overflow_hidden().flex()
         .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size)).text_color(rgb(theme.text))
@@ -345,8 +370,7 @@ pub(crate) fn surface(body: Div, controller: &Controller, scroll: &ScrollHandle,
         .children(if plan.overlay { None } else { directory(controller, scroll, theme, plan, preference_path, cx, decorate) })
         .when(plan.overlay, |d| d.child(div().w(px(plan.reserve)).h_full().flex_shrink_0()))
         .child(div().w_full().min_w_0().flex_1().min_h_0().overflow_hidden().flex()
-            .child(div().id("markdown-rendered-body-scroll").flex_1().min_w_0().h_full().min_h_0().overflow_y_scroll().track_scroll(scroll)
-                .child(content))
+            .child(body_viewport.child(content))
             .child(rail(controller, scroll, theme, cx, decorate)))
         .children(if plan.overlay { directory(controller, scroll, theme, plan, preference_path, cx, decorate).map(|d| d.absolute().top_0().left_0()) } else { None })
 }

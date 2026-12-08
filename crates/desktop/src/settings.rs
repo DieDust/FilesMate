@@ -192,6 +192,9 @@ impl Browser {
         self.settings_query.update(cx, |input, _| { input.chrome = false; input.role = input::InputRole::SettingsQuery; input.set_placeholder("\u{641c}\u{7d22}\u{8bbe}\u{7f6e}"); });
         self.pref_depth.update(cx, |input, _| input.role = input::InputRole::SettingsControl);
         let settings_ui = self.settings_presentation(cx);
+        if settings_ui.read(cx).wallpaper_editor.is_some() {
+            return self.render_wallpaper_editor(settings_ui, window, cx);
+        }
         let guide = settings_ui.read(cx).quick_setup;
         if let Some(step) = guide {
             let guide = self.render_quick_setup(step, settings_ui, frame, window, cx);
@@ -227,6 +230,11 @@ impl Browser {
             font_columns: crate::settings_tab::layout::Layout::font_columns(measured.content, design.card_padding, t.font_size),
         };
         let navigation_category = category.navigation_destination();
+        let panel_corner = if crate::workspace_host::panel_mode(self) {
+            0.
+        } else {
+            crate::ui_style::inset_radius(crate::ui_style::Metrics::new(&t).card_radius, 1.)
+        };
         let navigation_choices = crate::ui_style::ChoiceGroup::new("settings-navigation-choice", Some(navigation_category.navigation_id()), &t).navigation_surface();
         let brand_header = div()
             .w_full()
@@ -285,6 +293,7 @@ impl Browser {
             .flex()
             .flex_col()
             .bg(crate::ui_style::surface(&t, t.sidebar))
+            .rounded_tl(px(panel_corner))
             .border_r_1()
             .border_color(rgb(crate::ui_style::blend(t.border, t.panel, 0.57)))
             .px(px(if measured.compact { 3. } else { 8. }))
@@ -461,6 +470,7 @@ impl Browser {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .rounded_tl(px(panel_corner))
             .bg(crate::ui_style::surface(&t, t.canvas))
             .child(
                 div()

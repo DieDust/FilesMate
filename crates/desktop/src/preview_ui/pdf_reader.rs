@@ -17,8 +17,7 @@ use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub(crate) const CACHE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const CACHE_ENTRIES: usize = 24;
-pub(crate) const MAX_VISIBLE_THUMBNAILS: usize = 8;
+pub(crate) const CACHE_ENTRIES: usize = 32;
 
 #[derive(Clone)]
 pub(crate) struct CachedImage {
@@ -72,6 +71,11 @@ impl Images {
     pub fn begin(&mut self, key: model::Key, estimated_bytes: usize) -> model::Begin {
         self.cache.begin(key, estimated_bytes)
     }
+    pub fn begin_with_cache_limit(
+        &mut self, key: model::Key, estimated_bytes: usize, max_cached_edge: u32,
+    ) -> model::Begin {
+        self.cache.begin_with_cache_limit(key, estimated_bytes, max_cached_edge)
+    }
     /// Reuses an equal or sharper requested raster without confusing the actual
     /// decoded edge with the request edge (native raster sizes may round down).
     pub fn get(&mut self, key: &model::Key) -> Option<(model::Key, CachedImage)> {
@@ -79,6 +83,17 @@ impl Images {
             .get_covering(key)
             .map(|(key, image)| (key.clone(), image.clone()))
     }
+    pub fn get_up_to(&mut self, key: &model::Key, max_edge: u32) -> Option<(model::Key, CachedImage)> {
+        self.cache.get_covering_up_to(key, max_edge).map(|(key, image)| (*key, image.clone()))
+    }
+    pub fn best(&mut self, key: &model::Key) -> Option<(model::Key, CachedImage)> {
+        self.cache.get_best(key).map(|(key, image)| (*key, image.clone()))
+    }
+
+    pub fn retry_failures(&mut self) {
+        self.cache.retry_failures();
+    }
+
     pub fn cancel(&mut self, ticket: model::Ticket) -> bool {
         self.cache.cancel(ticket)
     }
@@ -384,7 +399,7 @@ impl Surface {
     pub fn pages(
         &mut self,
         layout: &model::Layout,
-        bands: &[super::pdf_reader_host::BandBox],
+        tiles: &[super::pdf_reader_host::TileBox],
         theme: &ThemeSnapshot,
         label: impl Fn(u32) -> String,
         mut decorate: impl FnMut(PaintInfo, AnyElement) -> AnyElement,
@@ -396,10 +411,8 @@ impl Surface {
             .h(px(layout.content_height));
         let placeholder_ink = colors::readable(theme.muted, theme.raised, 4.5);
         for page in &layout.pages {
-            let cached = self.images.get(&page.key).or_else(|| {
-                let fallback=model::Key{edge:1,..page.key};
-                self.images.get(&fallback)
-            }).or_else(|| self.images.get(&model::Key { kind: model::Kind::Thumbnail, edge: 1, ..page.key }));
+            let cached = self.images.best(&page.key)
+                .or_else(|| self.images.best(&model::Key { kind: model::Kind::Thumbnail, ..page.key }));
             let mut info = paint_info(page, cached.as_ref());
             let background = match cached {
                 Some((_, cached)) => paper_image(cached.image, theme),
@@ -414,12 +427,12 @@ impl Surface {
                     .into_any_element(),
             };
             let mut visual = div().relative().size_full().overflow_hidden().child(background);
-            for band in bands.iter().filter(|band| band.key.page == page.page) {
-                if let Some((_, detail)) = self.images.get(&model::Key { edge: 1, ..band.key }) {
+            for tile in tiles.iter().filter(|tile| tile.key.page == page.page) {
+                if let Some((_, detail)) = self.images.best(&tile.key) {
                     let edge = detail.actual_edge();
                     info.actual_edge = Some(info.actual_edge.unwrap_or(0).max(edge));
-                    visual = visual.child(div().absolute().left(px(band.left)).top(px(band.top))
-                        .w(px(band.size.width)).h(px(band.size.height))
+                    visual = visual.child(div().absolute().left(px(tile.left)).top(px(tile.top))
+                        .w(px(tile.size.width)).h(px(tile.size.height))
                         .child(img(detail.image).size_full().object_fit(ObjectFit::Fill)));
                 }
             }
@@ -457,7 +470,7 @@ impl Surface {
         let selection = body_style::navigation_selection(theme);
         let caption = colors::readable(theme.text, navigation, 4.5);
         let active_caption = colors::readable(theme.accent, selection, 4.5);
-        for page in layout.pages.iter().take(MAX_VISIBLE_THUMBNAILS) {
+        for page in layout.pages.iter() {
             let cached = self.images.get(&page.key).or_else(|| {
                 let fallback=model::Key{edge:1,..page.key};
                 self.images.get(&fallback)

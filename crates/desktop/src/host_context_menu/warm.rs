@@ -1,4 +1,4 @@
-//! Prepare the Shell inventory for a confirmed selection or menu request.
+//! Prepare the Shell inventory before a context menu needs it.
 use super::{Binding, Browser, Duration, Instant, mpsc};
 use fm_application::native_shell_menu::{Controller, Phase};
 use fm_contracts::{Cancel, ExecutionScope, LocatedFile, item_interaction::ItemKey};
@@ -6,7 +6,7 @@ use fm_platform_windows::shell_menu::{self, Mode, Request, Target};
 use gpui::Context;
 use std::path::{Component, Prefix};
 
-const DWELL: Duration = Duration::from_millis(140);
+const HOVER_DWELL: Duration = Duration::from_millis(120);
 const BUILD_BUDGET: Duration = Duration::from_millis(2500);
 const INVENTORY_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -14,8 +14,15 @@ type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
 
 #[derive(Default)]
 pub(crate) struct WarmMenu {
+    hover: Option<HoverTarget>,
     pending: Option<Pending>,
     retained: Option<Retained>,
+}
+
+struct HoverTarget {
+    index: usize,
+    key: ItemKey,
+    due: Instant,
 }
 
 struct Pending {
@@ -23,7 +30,7 @@ struct Pending {
     files: Vec<LocatedFile>,
     owner_hwnd: i64,
     scope: ExecutionScope,
-    due: Instant,
+    build_inventory: bool,
     started: Option<Instant>,
     ready_at: Option<Instant>,
     cancel: Cancel,
@@ -63,16 +70,34 @@ impl WarmMenu {
         files: Vec<LocatedFile>,
         owner_hwnd: i64,
         scope: ExecutionScope,
+        build_inventory: bool,
     ) {
-        if self.retained.as_ref().is_some_and(|menu| menu.matches(binding) && menu.files == files)
-            || self.pending.as_ref().is_some_and(|last| {
-            last.binding.ticket == binding.ticket
+        if self.retained.as_ref().is_some_and(|menu| {
+            menu.matches(binding) && (!build_inventory || menu.files == files)
+        }) {
+            return;
+        }
+        if let Some(last) = &mut self.pending {
+            let matches = !last.exhausted
+                && last.binding.owner == binding.owner
+                && last.binding.ticket == binding.ticket
                 && last.binding.query_generation == binding.query_generation
                 && (files.len() == 1 || last.binding.selection_epoch == binding.selection_epoch)
                 && last.files == files
-                && last.scope == scope
-        }) {
-            return;
+                && last.scope == scope;
+            if matches {
+                last.build_inventory |= build_inventory;
+                return;
+            }
+            // Pointer movement must not displace a confirmed selection's inventory.
+            if !build_inventory && last.build_inventory && !last.exhausted
+                && last.binding.owner == binding.owner
+                && last.binding.selection_epoch == binding.selection_epoch
+                && last.binding.query_generation == binding.query_generation
+                && last.binding.ticket == binding.ticket
+            {
+                return;
+            }
         }
         self.clear();
         self.pending = Some(Pending {
@@ -80,7 +105,7 @@ impl WarmMenu {
             files,
             owner_hwnd,
             scope,
-            due: Instant::now() + DWELL,
+            build_inventory,
             started: None,
             ready_at: None,
             cancel: Cancel::default(),
@@ -91,6 +116,7 @@ impl WarmMenu {
     }
 
     pub(super) fn clear(&mut self) {
+        self.hover = None;
         self.retained = None;
         if let Some(mut pending) = self.pending.take() {
             pending.cancel.cancel();
@@ -104,10 +130,8 @@ impl WarmMenu {
         self.retained = Some(Retained { binding, files, expires, controller });
     }
 
-    pub(super) fn expedite(&mut self) {
-        if let Some(pending) = &mut self.pending {
-            pending.due = Instant::now();
-        }
+    pub(super) fn cancel_hover(&mut self) {
+        self.hover = None;
     }
 
     fn poll(&mut self, current: Option<Binding>, available: bool) {
@@ -157,7 +181,7 @@ impl WarmMenu {
                 pending.exhausted = true;
                 return;
             }
-        } else if now >= pending.due {
+        } else {
             let (tx, rx) = mpsc::sync_channel(1);
             let (files, scope, cancel) = (
                 pending.files.clone(),
@@ -175,7 +199,9 @@ impl WarmMenu {
                 pending.roots = Some(rx);
             }
         }
-        let roots = pending.roots.as_ref().filter(|_| !shell_menu::helper_slot_busy()).and_then(|rx| match rx.try_recv() {
+        // Passive hover stops after the filesystem check. Only a confirmed
+        // selection or right click can start third-party Shell handlers.
+        let roots = pending.roots.as_ref().filter(|_| pending.build_inventory && !shell_menu::helper_slot_busy()).and_then(|rx| match rx.try_recv() {
             Ok(roots) => Some(roots),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err("Shell root capture stopped".into())),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -252,6 +278,19 @@ impl Browser {
                     && crate::workspace_host::inspector_visible(self))
     }
 
+    pub(crate) fn hover_file_context(&mut self, index: usize, key: ItemKey, hovered: bool, cx: &Context<Self>) {
+        if !hovered {
+            self.file_context_warm.hover.take_if(|target| target.index == index && target.key == key);
+        } else if !self.file_context_requested()
+            && !self.reading_preview()
+            && !self.preferences.read(cx).prefs.context_menu.windows_native_menu
+        {
+            self.file_context_warm.hover = Some(HoverTarget {
+                index, key, due: Instant::now() + HOVER_DWELL,
+            });
+        }
+    }
+
     pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
         let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
         if view.selected == 0 {
@@ -260,7 +299,7 @@ impl Browser {
         }
         let Some(index) = view.primary_index else { return; };
         if let Some(key) = self.interaction_key(index) {
-            self.prepare_file_context_for_item(index, key, cx);
+            self.prepare_file_context_for_item(index, key, true, cx);
         }
     }
 
@@ -268,6 +307,7 @@ impl Browser {
         &mut self,
         index: usize,
         key: ItemKey,
+        build_inventory: bool,
         cx: &Context<Self>,
     ) {
         if self.file_context_requested() {
@@ -345,10 +385,18 @@ impl Browser {
             files,
             self.native_handle as i64,
             hub.runtime.system_scope(hub.roots.clone()),
+            build_inventory,
         );
     }
 
     pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
+        let hover = self.file_context_warm.hover.take_if(|target| Instant::now() >= target.due);
+        if let Some(hover) = hover
+            && !cx.has_active_drag()
+            && !self.directory_marquee.active()
+        {
+            self.prepare_file_context_for_item(hover.index, hover.key, false, cx);
+        }
         if self.file_context_warm.pending.is_none() && self.file_context_warm.retained.is_none() { return; }
         if self.reading_preview() {
             self.release_file_context_warmth();

@@ -14,6 +14,9 @@ use super::text_reader::markdown239_landmarks::LIMIT as READING_LANDMARK_LIMIT;
 #[path = "markdown_outline_ui.rs"] mod outline_ui;
 #[path = "markdown_outline_a11y.rs"] pub(crate) mod outline_a11y;
 #[path = "markdown_find.rs"] mod find;
+#[path = "markdown_virtual.rs"] mod virtual_document;
+use virtual_document::Rows;
+pub(crate) use virtual_document::Scroll as ReadingScroll;
 
 pub(crate) fn display_preferences(path: &std::path::Path, cx: &App) -> Option<MarkdownPreviewPreferences> {
     if !super::text_reader::is_markdown(path) { return None; }
@@ -58,17 +61,16 @@ pub(crate) struct Navigation {
     source: ScrollHandle,
     pub(crate) reader: super::text_reader::Shared,
     pub(crate) rendered_reader: super::text_reader::Shared,
-    find_projection: OnceCell<find::Projection>,
-    anchors: BTreeMap<usize, ScrollAnchor>,
-    horizontal_scrolls:std::cell::RefCell<BTreeMap<usize,ScrollHandle>>,
-    table_grabs:std::cell::RefCell<BTreeMap<usize,Rc<Cell<Option<f32>>>>>,
+    find_projection: OnceCell<Rc<find::Projection>>,
+    blocks: BlockNavigation,
     pub(crate) outline: outline_ui::Controller,
     pub(crate) json: super::json_reader::Reader,
 }
 impl Navigation {
     pub(crate) fn sync(&mut self, document: Option<&Arc<Document>>) {
         if document.is_some_and(|next| self.document.upgrade().is_some_and(|current| Arc::ptr_eq(&current, next))) { return; }
-        if document.is_none() && self.document.upgrade().is_none() && self.anchors.is_empty()
+        if document.is_none() && self.document.upgrade().is_none() && self.blocks.anchors.is_empty()
+            && self.blocks.rows.is_none()
             && self.outline.empty() && !self.outline.complete() { return; }
         self.document = document.map_or_else(std::sync::Weak::new, Arc::downgrade);
         self.json.clear();
@@ -77,13 +79,18 @@ impl Navigation {
         self.reader.borrow_mut().reset();
         self.rendered_reader.borrow_mut().reset();
         self.find_projection.take();
-        self.anchors.clear();self.horizontal_scrolls.get_mut().clear();self.table_grabs.get_mut().clear();self.rendered.set_offset(point(px(0.), px(0.))); self.source.set_offset(point(px(0.), px(0.)));
+        self.blocks = BlockNavigation { rendered: self.rendered.clone(), ..Default::default() };
+        self.rendered.set_offset(point(px(0.), px(0.))); self.source.set_offset(point(px(0.), px(0.)));
         if let Some(document) = document {
+            self.blocks.rows = Rows::new(document);
+            if self.blocks.rows.is_some() { return; }
+            let mut anchors = BTreeMap::new();
             for (index, block) in document.blocks.iter().enumerate() {
                 if index < READING_LANDMARK_LIMIT || block.anchor.is_some() {
-                    self.anchors.insert(index, ScrollAnchor::for_handle(self.rendered.clone()));
+                    anchors.insert(index, ScrollAnchor::for_handle(self.rendered.clone()));
                 }
             }
+            self.blocks.anchors = Rc::new(anchors);
         }
     }
     pub(crate) fn stop_find(&self) {
@@ -93,13 +100,22 @@ impl Navigation {
     fn mode_anchor(&self,document:&Document,mode:Mode,w:&mut Window,cx:&mut App)->Option<usize>{
         let previous=self.last_mode.replace(Some(mode));
         if previous==Some(Mode::Rendered)&&mode==Mode::Source{
-            let block=self.rendered_block.get().or_else(|| self.outline.active_block239());
+            let block=self.blocks.rows.as_ref().map(Rows::top_block)
+                .or_else(|| self.rendered_block.get()).or_else(|| self.outline.active_block239());
             self.forward_block.set(block);
             return block.and_then(|block|document.blocks.get(block)).map(|b|b.range.start);
         }
         if previous==Some(Mode::Source)&&mode==Mode::Rendered{
-            let block=self.reader.borrow().markdown_heading239(document.source.as_ref(),self.forward_block.get());
-            if block.is_some()&&block!=self.forward_block.get(){if let Some(anchor)=block.and_then(|block|self.anchors.get(&block)){anchor.scroll_to(w,cx);}}
+            let reader = self.reader.borrow();
+            if let Some(rows) = &self.blocks.rows {
+                if let Some(byte) = reader.top_source_byte(&document.source) {
+                    let block = document.blocks.partition_point(|block| block.range.start <= byte).saturating_sub(1);
+                    rows.jump(block);
+                }
+            } else {
+                let block=reader.markdown_heading239(document.source.as_ref(),self.forward_block.get());
+                if block.is_some()&&block!=self.forward_block.get(){if let Some(anchor)=block.and_then(|block|self.blocks.anchors.get(&block)){anchor.scroll_to(w,cx);}}
+            }
         }
         None
     }
@@ -115,6 +131,23 @@ impl Navigation {
         }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
     }
     pub(crate) fn scroll(&self, mode: Mode) -> &ScrollHandle { if mode == Mode::Rendered { &self.rendered } else { &self.source } }
+    pub(crate) fn reading_scroll(&self, mode: Mode) -> ReadingScroll {
+        if mode == Mode::Rendered { self.blocks.scroll() } else { ReadingScroll::Eager(self.source.clone()) }
+    }
+}
+
+#[derive(Clone, Default)]
+struct BlockNavigation {
+    rows: Option<Rows>,
+    rendered: ScrollHandle,
+    anchors: Rc<BTreeMap<usize, ScrollAnchor>>,
+    horizontal_scrolls: Rc<std::cell::RefCell<BTreeMap<usize, ScrollHandle>>>,
+    table_grabs: Rc<std::cell::RefCell<BTreeMap<usize, Rc<Cell<Option<f32>>>>>>,
+}
+impl BlockNavigation {
+    fn scroll(&self) -> ReadingScroll {
+        self.rows.as_ref().map_or_else(|| ReadingScroll::Eager(self.rendered.clone()), |rows| ReadingScroll::Virtual(rows.clone()))
+    }
     fn table_scroll(&self,start:usize)->(ScrollHandle,Rc<Cell<Option<f32>>>) {
         let scroll=self.horizontal_scroll(start);
         let grab=self.table_grabs.borrow_mut().entry(start).or_insert_with(||Rc::new(Cell::new(None))).clone();(scroll,grab)
@@ -154,13 +187,20 @@ impl ImageCache {
     }
 }
 
-struct LinkBinding {
-    range: Range<usize>, destination: Option<String>, anchor: Option<ScrollAnchor>,
+enum LinkAnchor {
+    Measured(ScrollAnchor),
+    Virtual(Rows, usize),
 }
-fn link_binding(document: &Document, span: &Span, range: Range<usize>, navigation: &Navigation) -> Option<LinkBinding> {
+struct LinkBinding {
+    range: Range<usize>, destination: Option<String>, anchor: Option<LinkAnchor>,
+}
+fn link_binding(document: &Document, span: &Span, range: Range<usize>, navigation: &BlockNavigation) -> Option<LinkBinding> {
     let SpanKind::Link { target, destination } = &span.kind else { return None; };
     let anchor = if *target == LinkTarget::Anchor {
-        document.anchor_index(destination).and_then(|index| navigation.anchors.get(&index).cloned())
+        document.anchor_index(destination).and_then(|index| {
+            if let Some(rows) = &navigation.rows { Some(LinkAnchor::Virtual(rows.clone(), index)) }
+            else { navigation.anchors.get(&index).cloned().map(LinkAnchor::Measured) }
+        })
     } else { None };
     (*target == LinkTarget::External || anchor.is_some()).then(|| LinkBinding {
         range, destination: (*target == LinkTarget::External).then(|| destination.to_string()), anchor,
@@ -172,13 +212,17 @@ fn activate_link(links: &[LinkBinding], index: usize, window: &mut Window, cx: &
     open_url: impl FnOnce(&str, &mut App)) -> bool {
     let Some(link) = links.get(index) else { return false; };
     if let Some(anchor) = &link.anchor {
-        anchor.scroll_to(window, cx); crate::record(serde_json::json!({"event":"markdown_anchor_requested"}));
+        match anchor {
+            LinkAnchor::Measured(anchor) => anchor.scroll_to(window, cx),
+            LinkAnchor::Virtual(rows, block) => { rows.jump(*block); window.refresh(); }
+        }
+        crate::record(serde_json::json!({"event":"markdown_anchor_requested"}));
     } else if let Some(destination) = &link.destination { open_url(destination, cx); }
     else { return false; }
     true
 }
 
-fn inline(document: &Document, spans: &[Span], id: usize, theme: &ThemeSnapshot, navigation: &Navigation, weight: FontWeight,
+fn inline(document: &Document, spans: &[Span], id: usize, theme: &ThemeSnapshot, navigation: &BlockNavigation, weight: FontWeight,
     search: &mut find::Paint<'_>, unit: find::Unit, horizontal: Option<&ScrollHandle>) -> InteractiveText {
     let mut text = String::new();
     let mut runs = Vec::new();
@@ -288,9 +332,10 @@ fn table_scrollbar(start:usize,handle:ScrollHandle,grab:Rc<Cell<Option<f32>>>,th
             press_grab.set(Some(offset));let x=geometry.scroll_at(position-offset);press_handle.set_offset(point(px(-x),press_handle.offset().y));window.refresh();cx.refresh_windows();cx.stop_propagation();
         })
 }
-fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: usize, theme: &ThemeSnapshot, navigation: &Navigation,
+fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: usize, theme: &ThemeSnapshot, navigation: &BlockNavigation,
     search: &mut find::Paint<'_>) -> Div {
     let (horizontal,grab)=navigation.table_scroll(start);let horizontal_wheel=horizontal.clone();let vertical=navigation.rendered.clone();
+    let reading_scroll = navigation.scroll();
     let probe_v=vertical.clone();let probe_h=horizontal.clone();
     let line = crate::ui_style::blend(theme.border, theme.panel, 0.60);
     let header_fill = crate::ui_style::blend(theme.accent, theme.panel, 0.11);
@@ -332,8 +377,8 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
                 match super::text_reader::policy::wheel_axis(f32::from(delta.x),f32::from(delta.y),mods.shift){
                     // Match the source reader: choose one dominant axis, including trackpad noise.
                     Some(super::text_reader::policy::WheelAxis::Vertical)=>{
-                        let y=(-f32::from(vertical.offset().y)-f32::from(delta.y)).clamp(0.,f32::from(vertical.max_offset().height).max(0.));
-                        vertical.set_offset(point(px(0.),px(-y)));wheel_probe("vertical_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                        reading_scroll.step(px(-f32::from(delta.y)));
+                        wheel_probe("vertical_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
                     }
                     Some(super::text_reader::policy::WheelAxis::Horizontal) if mods.shift&&delta.x==px(0.)=>{
                         let x=(-f32::from(horizontal_wheel.offset().x)-f32::from(delta.y)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
@@ -401,13 +446,48 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
     navigation.rendered_block.set(None);
     let binding = super::text_reader::Binding { session, file: file.clone(), frame: frame.clone(), parent };
     let projection = navigation.rendered_reader.borrow().find_is_open()
-        .then(|| navigation.find_projection.get_or_init(|| find::Projection::new(document)));
+        .then(|| navigation.find_projection.get_or_init(|| Rc::new(find::Projection::new(document))));
     let (matches, focus) = super::text_reader::bind_rendered_find(
         &navigation.rendered_reader, binding, projection.map(|text| &text.source), theme, cx,
     );
-    let mut search = find::Paint { projection, matches, jump: None };
-    let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
     let page_inset = (width * 0.036).clamp(theme.gap * 1.6, theme.gap * 3.25);
+    let decorate = native_decorator(frame, parent, session, file);
+    let scroll = navigation.reading_scroll(Mode::Rendered);
+    let path = &file.path;
+    if let Some(rows) = &navigation.blocks.rows
+        && let Some(document) = navigation.document.upgrade()
+    {
+        let layout = rows.clone();
+        let render_theme = theme.clone();
+        let handles = handles.to_vec();
+        let blocks = navigation.blocks.clone();
+        let projection = projection.cloned();
+        if let Some(block) = projection.as_ref().and_then(|p| p.block_at(matches.jump?, &document)) {
+            layout.jump(block);
+        }
+        let state = rows.list.clone();
+        let find_scroll = scroll.clone();
+        let item_count = state.item_count();
+        let body = div().size_full().min_h_0().min_w_0().child(list(state, move |index, window, _| {
+            let mut search = find::Paint { projection: projection.as_deref(), matches: matches.clone(), jump: None };
+            let row = match layout.block_range(index) {
+                Some(range) => paint_row(&document, &handles, range.start, range.end, &render_theme, &blocks, wrap, &mut search),
+                None => limit_message(source_limited, &render_theme),
+            };
+            search.scroll_to_match_in(find_scroll.clone(), window);
+            div().w_full().min_w_0().px(px(page_inset))
+                .pt(px(if index == 0 { page_inset } else { render_theme.gap * 1.35 }))
+                .when(index + 1 == item_count, |d| d.pb(px(page_inset + super::body_style::hud_clearance(&render_theme))))
+                .font(crate::ui_style::font(&render_theme)).text_size(px(render_theme.details_font_size))
+                .font_weight(FontWeight(render_theme.font_weight as f32))
+                .line_height(px((render_theme.details_font_size * 1.68).max(20.)))
+                .text_color(rgb(render_theme.text)).child(row).into_any_element()
+        }).size_full());
+        let surface = outline_ui::surface(body, &navigation.outline, &scroll, theme, width, path, cx, &decorate);
+        return reading_body(surface, navigation, focus, scroll);
+    }
+    let mut search = find::Paint { projection: projection.map(Rc::as_ref), matches, jump: None };
+    let measurement = outline_ui::Measurement::new(&navigation.outline, &navigation.rendered);
     let mut body = div().relative().flex_shrink_0().min_w_0().flex().flex_col().gap(px(theme.gap * 1.35))
         .whitespace_normal()
         .font(crate::ui_style::font(theme)).text_size(px(theme.details_font_size))
@@ -417,83 +497,25 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
         .pb(px(page_inset + super::body_style::hud_clearance(theme))).child(measurement.root());
     let mut index = 0;
     while index < document.blocks.len() {
-        let block = &document.blocks[index];
-        if matches!(block.kind, BlockKind::TableRow { .. }) {
-            let mut end = index + 1;
-            while end < document.blocks.len() && matches!(document.blocks[end].kind, BlockKind::TableRow { header: false, .. }) { end += 1; }
-            let table = table(document, handles, index, end, theme, navigation, &mut search);
-            let table = navigation.reading_landmark(div().min_w_0().child(table), index)
-                .id(("markdown-table-landmark", index)).anchor_scroll(navigation.anchors.get(&index).cloned());
-            body = body.child(table); index = end; continue;
+        let end = virtual_document::table_end(document, index, usize::MAX);
+        let mut row = paint_row(document, handles, index, end, theme, &navigation.blocks, wrap, &mut search);
+        if matches!(document.blocks[index].kind, BlockKind::Heading(_)) {
+            row = row.relative().child(measurement.heading(index));
         }
-        let unit = find::Unit::Block(index);
-        let mut row = div().min_w_0().w_full().flex_shrink_0().whitespace_normal();
-        row = match &block.kind {
-            BlockKind::Heading(level) => {
-                let scale = [1.9, 1.48, 1.25, 1.1, 1.04, 1.0][level.saturating_sub(1).min(5) as usize];
-                let weight = if *level == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
-                row.text_size(px(theme.details_font_size * scale)).line_height(relative(1.25))
-                    .font_weight(weight).pt(px(if index == 0 { 0. } else if *level <= 2 { theme.gap * 1.25 } else { theme.gap * 0.5 }))
-                    .when(*level == 1 && index == 0, |d| d.pb(px(theme.gap)).border_b_1()
-                        .border_color(rgb(crate::ui_style::blend(theme.border, theme.panel, 0.65))))
-                    .child(inline(document, &block.spans, block.range.start, theme, navigation, weight, &mut search, unit, None))
-            }
-            BlockKind::Code { language, text, tokens } => code_block(text, language, tokens, index, theme, wrap,
-                &navigation.horizontal_scroll(index), &mut search),
-            BlockKind::Rule => row.h(px(1.)).my(px(theme.gap * 1.1)).bg(super::common_header::divider_color(theme)),
-            BlockKind::Quote { .. } => {
-                let mut quote_theme = theme.clone(); quote_theme.text = theme.muted;
-                row.text_color(rgb(theme.muted)).child(inline(document, &block.spans, block.range.start, &quote_theme,
-                    navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None))
-            },
-            BlockKind::ListItem { ordered, checked, depth } => {
-                let marker = if let Some(checked) = checked {
-                    div().size(px(theme.details_font_size + 2.)).mt(px(3.)).flex_shrink_0().border_1()
-                        .border_color(rgb(if *checked { theme.accent } else { theme.muted })).rounded(px(3.))
-                        .when(*checked, |d| d.bg(rgb(theme.accent))).flex().items_center().justify_center()
-                        .text_color(rgb(colors::readable(theme.on_accent, theme.accent, 4.5))).text_size(px(theme.details_font_size - 1.)).line_height(relative(1.))
-                        .child(if *checked { "✓" } else { "" })
-                } else {
-                    div().min_w(px(theme.details_font_size * 1.4)).text_right()
-                        .child(ordered.map_or_else(|| "•".to_owned(), |number| format!("{number}.")))
-                };
-                row.pl(px(theme.gap * 2.5 * *depth as f32)).flex().items_start().gap(px(theme.gap))
-                    .child(marker).child(div().min_w_0().flex_1().child(inline(document, &block.spans, block.range.start,
-                        theme, navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None)))
-            }
-            BlockKind::Paragraph => row.pl(px(theme.gap * 2.5 * block.indent as f32))
-                .child(inline(document, &block.spans, block.range.start, theme,
-                    navigation, FontWeight(theme.font_weight as f32), &mut search, unit, None)),
-            BlockKind::TableRow { .. } => unreachable!(),
-        };
-        row = images(document, handles, &block.spans, row, theme, &mut search, None);
-        if block.quote_depth > 0 {
-            let quote_wash = crate::ui_style::blend(theme.accent, theme.panel, if colors::dark_surface(theme.panel) { 0.09 } else { 0.05 });
-            let r = crate::ui_style::CornerRadii::new(theme).row;
-            row = div().min_w_0().w_full().flex_shrink_0().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
-                .bg(rgb(quote_wash)).rounded(px(r)).overflow_hidden()
-                .flex()
-                .child(div().py(px(6.)).pl(px(6.)).flex_none().flex()
-                    .child(div().w(px(3.)).h_full().rounded_full().bg(rgb(theme.accent))))
-                .child(div().flex_1().min_w_0().pl(px(theme.gap * 1.2)).pr(px(theme.gap * 1.25)).py(px(theme.gap * 0.65)).child(row));
-        }
-        if matches!(block.kind, BlockKind::Heading(_)) { row = row.relative().child(measurement.heading(index)); }
         body = body.child(navigation.reading_landmark(row, index).id(("markdown-block", index))
-            .anchor_scroll(navigation.anchors.get(&index).cloned()));
-        index += 1;
+            .anchor_scroll(navigation.blocks.anchors.get(&index).cloned()));
+        index = end;
     }
-    if let Some(tail) = find::truncated_tail(document) {
-        let unit = find::Unit::Tail;
-        let text = StyledText::new(tail.to_owned()).with_highlights(search.highlights(unit, theme));
-        body = body.child(div().min_w_0().w_full().flex_shrink_0().whitespace_normal().child(search.track(unit, text, None)));
-    }
-    if source_limited {
-        body = body.child(div().min_w_0().w_full().flex_shrink_0().whitespace_normal().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("preview.text_limit").trim()));
+    if source_limited || document.render_truncated {
+        body = body.child(limit_message(source_limited, theme));
     }
     search.scroll_to_match(&navigation.rendered, w, cx);
-    let decorate = native_decorator(frame,parent,session,file);
+    let surface = outline_ui::surface(body, &navigation.outline, &scroll, theme, width, path, cx, &decorate);
+    reading_body(surface, navigation, focus, scroll)
+}
+
+fn reading_body(body: Div, navigation: &Navigation, focus: FocusHandle, scroll: ReadingScroll) -> Div {
     let reader = navigation.rendered_reader.clone();
-    let scroll = navigation.rendered.clone();
     div().size_full().min_h_0().min_w_0()
         .child(div().id("markdown-rendered-find-body").size_full().track_focus(&focus)
             .on_key_down(move |e, w, cx| {
@@ -501,13 +523,83 @@ pub(crate) fn render_with_options(document: &Document, mode: Mode, theme: &Theme
                 if e.keystroke.modifiers.modified() { return; }
                 match e.keystroke.key.as_str() {
                     "home" => scroll.set_offset(point(px(0.), px(0.))),
-                    "end" => scroll.scroll_to_bottom(),
+                    "end" => scroll.set_offset(point(px(0.), -scroll.max_offset().height)),
+                    "pageup" => scroll.step(-scroll.bounds().size.height * 0.85),
+                    "pagedown" => scroll.step(scroll.bounds().size.height * 0.85),
                     _ => return,
                 }
                 w.refresh();
                 cx.stop_propagation();
             })
-            .child(outline_ui::surface(body, &navigation.outline, &navigation.rendered, theme, width, &file.path, cx, &decorate)))
+            .child(body))
+}
+
+fn paint_row(
+    document: &Document, handles: &[Arc<RenderImage>], index: usize, end: usize,
+    theme: &ThemeSnapshot, navigation: &BlockNavigation, wrap: bool, search: &mut find::Paint<'_>,
+) -> Div {
+    let block = &document.blocks[index];
+    if matches!(block.kind, BlockKind::TableRow { .. }) {
+        return div().min_w_0().child(table(document, handles, index, end, theme, navigation, search));
+    }
+    let unit = find::Unit::Block(index);
+    let mut row = div().min_w_0().w_full().flex_shrink_0().whitespace_normal();
+    row = match &block.kind {
+        BlockKind::Heading(level) => {
+            let scale = [1.9, 1.48, 1.25, 1.1, 1.04, 1.0][level.saturating_sub(1).min(5) as usize];
+            let weight = if *level == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+            row.text_size(px(theme.details_font_size * scale)).line_height(relative(1.25))
+                .font_weight(weight).pt(px(if index == 0 { 0. } else if *level <= 2 { theme.gap * 1.25 } else { theme.gap * 0.5 }))
+                .when(*level == 1 && index == 0, |d| d.pb(px(theme.gap)).border_b_1()
+                    .border_color(rgb(crate::ui_style::blend(theme.border, theme.panel, 0.65))))
+                .child(inline(document, &block.spans, block.range.start, theme, navigation, weight, search, unit, None))
+        }
+        BlockKind::Code { language, text, tokens } => code_block(text, language, tokens, index, theme, wrap,
+            &navigation.horizontal_scroll(index), search),
+        BlockKind::Rule => row.h(px(1.)).my(px(theme.gap * 1.1)).bg(super::common_header::divider_color(theme)),
+        BlockKind::Quote { .. } => {
+            let mut quote_theme = theme.clone(); quote_theme.text = theme.muted;
+            row.text_color(rgb(theme.muted)).child(inline(document, &block.spans, block.range.start, &quote_theme,
+                navigation, FontWeight(theme.font_weight as f32), search, unit, None))
+        },
+        BlockKind::ListItem { ordered, checked, depth } => {
+            let marker = if let Some(checked) = checked {
+                div().size(px(theme.details_font_size + 2.)).mt(px(3.)).flex_shrink_0().border_1()
+                    .border_color(rgb(if *checked { theme.accent } else { theme.muted })).rounded(px(3.))
+                    .when(*checked, |d| d.bg(rgb(theme.accent))).flex().items_center().justify_center()
+                    .text_color(rgb(colors::readable(theme.on_accent, theme.accent, 4.5))).text_size(px(theme.details_font_size - 1.)).line_height(relative(1.))
+                    .child(if *checked { "✓" } else { "" })
+            } else {
+                div().min_w(px(theme.details_font_size * 1.4)).text_right()
+                    .child(ordered.map_or_else(|| "•".to_owned(), |number| format!("{number}.")))
+            };
+            row.pl(px(theme.gap * 2.5 * *depth as f32)).flex().items_start().gap(px(theme.gap))
+                .child(marker).child(div().min_w_0().flex_1().child(inline(document, &block.spans, block.range.start,
+                    theme, navigation, FontWeight(theme.font_weight as f32), search, unit, None)))
+        }
+        BlockKind::Paragraph => row.pl(px(theme.gap * 2.5 * block.indent as f32))
+            .child(inline(document, &block.spans, block.range.start, theme,
+                navigation, FontWeight(theme.font_weight as f32), search, unit, None)),
+        BlockKind::TableRow { .. } => unreachable!(),
+    };
+    row = images(document, handles, &block.spans, row, theme, search, None);
+    if block.quote_depth > 0 {
+        let quote_wash = crate::ui_style::blend(theme.accent, theme.panel, if colors::dark_surface(theme.panel) { 0.09 } else { 0.05 });
+        let r = crate::ui_style::CornerRadii::new(theme).row;
+        row = div().min_w_0().w_full().flex_shrink_0().ml(px(theme.gap * block.quote_depth.saturating_sub(1) as f32))
+            .bg(rgb(quote_wash)).rounded(px(r)).overflow_hidden()
+            .flex()
+            .child(div().py(px(6.)).pl(px(6.)).flex_none().flex()
+                .child(div().w(px(3.)).h_full().rounded_full().bg(rgb(theme.accent))))
+            .child(div().flex_1().min_w_0().pl(px(theme.gap * 1.2)).pr(px(theme.gap * 1.25)).py(px(theme.gap * 0.65)).child(row));
+    }
+    row
+}
+
+fn limit_message(source_limited: bool, theme: &ThemeSnapshot) -> Div {
+    let key = if source_limited { "preview.text_limit" } else { "preview.markdown_render_limit" };
+    div().min_w_0().w_full().flex_shrink_0().whitespace_normal()
+        .text_color(rgb(theme.muted)).child(fm_settings::localization::tr(key).trim())
 }
 
 fn native_decorator(frame: &crate::semantic::Frame, parent: u64, session: u64, file: &fm_contracts::LocatedFile) -> outline_a11y::Decorate {

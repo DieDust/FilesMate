@@ -531,6 +531,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         true
     }
     #[cfg(target_os = "windows")]
+    fn hold_initial_visibility(&self) {}
+    #[cfg(target_os = "windows")]
     fn submit_frame(&self, scene: &Scene, _scene_changed: bool) -> bool {
         self.draw(scene);
         true

@@ -1831,6 +1831,13 @@ impl Window {
         self.bounds_changed(cx);
     }
 
+    /// Keep a new Windows window out of view until its first frame is presented.
+    /// Call this before showing the native window.
+    #[cfg(target_os = "windows")]
+    pub fn hold_initial_visibility(&self) {
+        self.platform_window.hold_initial_visibility();
+    }
+
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()

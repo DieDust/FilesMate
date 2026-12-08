@@ -4,7 +4,7 @@ use fm_platform_windows::accessibility::{Action, ActionData, Node, Role};
 use gpui::{AnyElement, App, FocusHandle, Window};
 use std::{rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
-const STRIDE: u64 = 8192;
+const STRIDE: u64 = 4 + fm_application::preview_model::markdown::MAX_BLOCKS as u64 * 2;
 const BASE: u64 = 1 << 40;
 const ROW_BASE: u64 = 1 << 48;
 static NEXT: AtomicU64 = AtomicU64::new(BASE);

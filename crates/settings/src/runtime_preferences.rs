@@ -90,11 +90,30 @@ pub enum BackgroundImageFit {
     Contain,
 }
 
+/// Crop coordinates in ten-thousandths of the image after clockwise rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundImageCrop {
+    pub quarter_turns: u8,
+    pub region: [u16; 4],
+}
+
+impl BackgroundImageCrop {
+    pub const SCALE: u16 = 10_000;
+
+    fn valid(self) -> bool {
+        let [x, y, width, height] = self.region.map(u32::from);
+        let scale = u32::from(Self::SCALE);
+        self.quarter_turns < 4 && width > 0 && height > 0 && x + width <= scale && y + height <= scale
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowMaterialSettings {
     pub style: WindowMaterialStyle,
     pub background_image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_crop: Option<BackgroundImageCrop>,
     pub image_opacity: u8,
     pub image_brightness: i8,
     pub image_blur: u8,
@@ -106,6 +125,7 @@ impl Default for WindowMaterialSettings {
         Self {
             style: WindowMaterialStyle::Solid,
             background_image: None,
+            image_crop: None,
             image_opacity: 40,
             image_brightness: 0,
             image_blur: 18,
@@ -120,6 +140,7 @@ impl WindowMaterialSettings {
             .background_image
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
+        self.image_crop = self.image_crop.filter(|crop| self.background_image.is_some() && crop.valid());
         self.image_opacity = self.image_opacity.min(100);
         self.image_brightness = self.image_brightness.clamp(-50, 50);
         self.image_blur = self.image_blur.min(100);
@@ -362,6 +383,7 @@ mod tests {
     fn window_material_round_trips_and_clamps_values() {
         let mut prefs = crate::Preferences::default();
         assert_eq!(prefs.window_material(), WindowMaterialSettings::default());
+        let crop = BackgroundImageCrop { quarter_turns: 1, region: [100, 200, 8000, 7000] };
         prefs.set_window_material(WindowMaterialSettings {
             style: WindowMaterialStyle::FrostedGlass,
             background_image: Some("  C:\\Wallpapers\\frost.png  ".into()),
@@ -369,6 +391,7 @@ mod tests {
             image_brightness: -90,
             image_blur: 120,
             image_fit: BackgroundImageFit::Contain,
+            image_crop: Some(crop),
         });
         let restored: crate::Preferences =
             serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
@@ -379,6 +402,7 @@ mod tests {
         assert_eq!(mat.image_brightness, -50);
         assert_eq!(mat.image_blur, 100);
         assert_eq!(mat.image_fit, BackgroundImageFit::Contain);
+        assert_eq!(mat.image_crop, Some(crop));
         assert!(restored.validate().is_ok());
     }
 }

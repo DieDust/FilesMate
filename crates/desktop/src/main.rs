@@ -1185,6 +1185,7 @@ struct Browser {
     command_palette: command_palette::PaletteState,
     picker_session: Option<file_dialog::PickerSession>,
     pending_rebind_retry: Option<(Instant, u8)>,
+    blank_projection_recovery: Option<(u64, Instant, bool)>,
     pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, FileId)>,
     preferences: Entity<settings::State>,
     font_picker: font_picker::FontPickerState,
@@ -1760,6 +1761,7 @@ impl Browser {
             command_palette,
             picker_session: picker_init.map(|init| file_dialog::PickerSession::new(init, theme.clone(), cx)),
             pending_rebind_retry: None,
+            blank_projection_recovery: None,
             pending_pin_bindings: Default::default(),
             preferences: preferences.clone(),
             font_picker: Default::default(),
@@ -2927,13 +2929,17 @@ impl Browser {
         let Some(v) = t.view.as_ref() else {
             return;
         };
+        let projection_current = t.directory_projection_current();
+        if projection_current {
+            self.blank_projection_recovery = None;
+        }
         if v.rows == 0 || !t.cache.is_empty() {
             return;
         }
         let dir_path = t.session.directory.display().to_string();
         let rows = v.rows;
         let top = t.top.min(rows.saturating_sub(1));
-        if t.directory_projection_current() {
+        if projection_current {
             let timed_out = t
                 .pending_pages_since
                 .is_some_and(|since| since.elapsed() >= Duration::from_millis(1500));
@@ -2956,9 +2962,24 @@ impl Browser {
                 );
                 self.request_range(base..end, cx);
             }
-        } else if self.pending_rebind_retry.is_none() {
-            // Projection desynchronized with non-empty rows and empty cache (the classic
-            // blank-stripes zombie condition). Schedule an immediate bounded recovery rebind.
+        } else if self.is_primary
+            && t.root_file.is_some()
+            && t.options.query.is_none()
+            && t.options.search.is_none()
+            && self.pending_rebind_retry.is_none()
+        {
+            // Give the replacement directory projection time to arrive. A search's
+            // old view can also coexist with an empty cache while its query runs.
+            // Recover a stalled directory once, even if the rebind changes its ticket.
+            let session = t.session.id;
+            if self.blank_projection_recovery.is_none_or(|(owner, _, _)| owner != session) {
+                self.blank_projection_recovery = Some((session, Instant::now(), false));
+            }
+            let (_, since, attempted) = self.blank_projection_recovery.as_mut().unwrap();
+            if *attempted || since.elapsed() < Duration::from_millis(1500) {
+                return;
+            }
+            *attempted = true;
             debug_console::emit(
                 debug_console::Category::Anomaly,
                 "anomaly.desync_blank_self_heal",
@@ -2966,7 +2987,7 @@ impl Browser {
                 format!("top={top} dir_ticket={:?} view_ticket={:?}", t.directory_ticket, v.ticket),
                 Some(dir_path),
             );
-            self.pending_rebind_retry = Some((Instant::now(), 1));
+            self.rebind_roots_for(Vec::new(), Some(active), cx);
         }
     }
 
@@ -6035,7 +6056,8 @@ impl Render for Browser {
             let prefs = &self.preferences.read(cx).prefs;
             (prefs.window_material(), prefs.background_opacity, prefs.runtime.hardware_rendering)
         };
-        let wallpaper_active = self.is_primary
+        let picker = self.is_picker();
+        let wallpaper_active = self.is_primary && !picker
             && window_material.has_background_image()
             && window_material.image_opacity > 0;
         crate::window_material::sync_window_backdrop(
@@ -6044,10 +6066,10 @@ impl Render for Browser {
             &window_material,
             window_opacity,
             &t,
-            hardware_rendering,
+            hardware_rendering && !picker,
             self.is_primary,
         );
-        let directory_backdrop = if self.is_primary
+        let directory_backdrop = if self.is_primary && !picker
             && self.workspace.is_none()
             && !matches!(
                 self.tabs[self.active].kind,
@@ -6058,7 +6080,9 @@ impl Render for Browser {
         } else {
             None
         };
-        let root_canvas_bg: Hsla = if directory_backdrop.is_some() {
+        let root_canvas_bg: Hsla = if picker {
+            crate::ui_style::picker_canvas(&t)
+        } else if directory_backdrop.is_some() {
             gpui::transparent_black()
         } else {
             crate::ui_style::layered_canvas(&t, t.canvas, wallpaper_active)
@@ -7685,6 +7709,8 @@ fn open_browser(
                             // Quick stays hidden until its captured invocation has positioned it.
                             if !search {
                                 #[cfg(windows)]
+                                w.hold_initial_visibility();
+                                #[cfg(windows)]
                                 let maximized = restore_maximized
                                     && fm_platform_windows::window_placement::show_maximized(h.hwnd.get());
                                 #[cfg(windows)]
@@ -7795,6 +7821,8 @@ pub(crate) fn open_picker_browser(
                 }
             });
             let hwnd = host_search::native_window_handle(window);
+            #[cfg(windows)]
+            file_dialog::use_client_caption(hwnd);
             if let Some(h) = handoff {
                 fm_platform_windows::dialog_companion::set_active_picker_hwnd(hwnd);
                 fm_platform_windows::dialog_companion::center_topmost_over(

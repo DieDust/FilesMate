@@ -1048,6 +1048,11 @@ impl Browser {
                         && !self.operation_decision_open(cx)))
                 .child(crate::drag_visuals::record_directory_item_hit(item_hit, g, layout, &t,item_regions))
                 .child(content)
+                .when_some(expected.filter(|_| !editing_name && row.available && !e.is_link), |row, key| {
+                    row.on_hover(cx.listener(move |host, hovered: &bool, window, cx| {
+                        host.hover_file_context(index, key, *hovered && window.is_window_active(), cx);
+                    }))
+                })
                 .when_some(compare, |d, mark| {
                     use fm_application::directory_comparison::Mark;
                     let symbol = match mark { Mark::OnlyHere => "+", Mark::Different => "≠", Mark::Newer => "↑", Mark::Older => "↓" };

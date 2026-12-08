@@ -173,7 +173,11 @@ fn open_inner(
             }
             if !s.transfer_staged { app_lifecycle::register(w.window_handle(),s.native_handle,cx); }
             s.accessibility=Some(super::accessibility::Accessibility::new(s.native_handle));
-            if !s.transfer_staged { fm_platform_windows::show_without_activation(s.native_handle); }
+            if !s.transfer_staged {
+                #[cfg(windows)]
+                w.hold_initial_visibility();
+                fm_platform_windows::show_without_activation(s.native_handle);
+            }
             w.refresh();
             (cx.entity().downgrade(), s.operations.clone())
         })

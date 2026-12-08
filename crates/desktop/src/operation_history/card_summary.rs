@@ -103,6 +103,9 @@ impl<'a> ReceiptView<'a> {
     }
 
     pub(super) fn result(item: &ItemReceipt) -> String {
+        if crate::operation_feedback_model::recycle_native_refusal(item) {
+            return tr("operation.recycle.native_refusal").into();
+        }
         match &item.state {
             ItemState::Complete => tr("已完成").into(),
             ItemState::Skipped => tr("已跳过").into(),

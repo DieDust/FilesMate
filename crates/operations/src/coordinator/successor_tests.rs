@@ -100,7 +100,7 @@ fn inert_records(c:&mut Coordinator,root:&Path) {
     c.begin_history(&request(root,81,FileCommand::Recycle,vec![]),None).unwrap();
     let slot=c.reserve_recovery("recycle",&source,&path,None,None,&tree).unwrap();
     let parsing=source.path.to_str().unwrap().to_owned();
-    c.own_observation(slot,mutations::ShellObservation{completed:Some(mutations::Recycled{file:source.clone(),parsing:parsing.clone()}),observed:Some((parsing,source.path.clone())),failure:None});
+    c.own_observation(slot,mutations::ShellObservation{completed:Some(mutations::Recycled{file:source.clone(),parsing:parsing.clone()}),observed:Some((parsing,source.path.clone())),failure:None,recycle_refusal:None});
     c.log_observation(slot).unwrap();c.external_checkpoint().unwrap();
 }
 #[test]

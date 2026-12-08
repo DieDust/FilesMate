@@ -20,7 +20,7 @@ impl Quality {
 
     pub fn limits(self) -> (u32, u64, f64) {
         match self {
-            Self::Standard => (2000, 2_000_000, 1.0),
+            Self::Standard => (2400, 2_400_000, 1.0),
             Self::High => (MAX_EDGE, MAX_PIXELS, 1.4),
         }
     }

@@ -295,7 +295,7 @@ impl Browser {
             if already_selected {
                 self.retain_dismissed_inventory(cx);
             }
-            self.prepare_file_context_for_item(index, key, cx);
+            self.prepare_file_context_for_item(index, key, true, cx);
         }
         self.close_file_context(cx);
         self.close_chrome_menu();
@@ -326,7 +326,7 @@ impl Browser {
             self.file_context_warm.clear();
             self.file_context.full_menu = Some(FullMenuRequest::new());
         } else {
-            self.file_context_warm.expedite();
+            self.file_context_warm.cancel_hover();
             self.poll_file_context_warmth(cx);
         }
         if !already_selected {
@@ -1058,10 +1058,11 @@ impl Browser {
     }
 
     pub(crate) fn poll_file_context(&mut self,cx:&mut Context<Self>) {
+        let warm_inventory_was_pending = self.file_context_warm.inventory_pending();
         self.poll_file_context_warmth(cx);
         if self.poll_location_shell(cx){return;}
         let controller = &self.operations.read(cx).shell.controller;
-        if self.file_context_warm.inventory_pending()
+        if warm_inventory_was_pending || self.file_context_warm.inventory_pending()
             || (self.file_context.full_menu.is_none() && self.file_context.binding.is_some()
                 && self.file_context.binding == controller.binding() && controller.inventory_pending())
         {

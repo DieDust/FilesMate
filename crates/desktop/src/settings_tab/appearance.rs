@@ -97,6 +97,7 @@ pub(crate) struct SettingsUi {
     pub(super) search_rank_extension: Entity<input::Input>,
     pub(super) search_rank_error: Option<(String, String)>,
     pub color_picker_open: bool,
+    pub(crate) wallpaper_editor: Option<super::wallpaper_editor::WallpaperEditor>,
     pub preview_viewport: Size<Pixels>,
     pub shared_preview: super::preview::PreviewState,
     pub skin_preview: Option<super::preview::PreviewState>,
@@ -250,7 +251,13 @@ impl SettingsUi {
         cx.subscribe(&search_rank_extension, move |ui, _, _: &input::Submitted, cx| {
             ui.add_search_extension(&preferences, cx);
         }).detach();
+        cx.on_release(|ui, cx| {
+            if let Some(editor) = ui.wallpaper_editor.take() {
+                editor.release(cx);
+            }
+        }).detach();
         Self {
+            wallpaper_editor: None,
             menu_scrolls:Default::default(),menu_rail_grabs:Default::default(),menu_path:Vec::new(),menu_selected:None,menu_drag_placement:None,menu_label,menu_filter,menu_feedback:None,menu_edit:None,menu_popup:None,release_notes_open:false,diagnostic_feedback:None,diagnostic_logs_open:false,quick_setup:None,advanced_integration_open:false,
             live_write_budget,live_free_reserve,
             input: SettingsInput::Keyboard,

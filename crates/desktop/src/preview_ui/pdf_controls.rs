@@ -97,7 +97,7 @@ pub(crate) fn reading_modes(id: u64, mode: fm_application::preview_model::pdf_re
 pub(crate) fn quality(cx: &gpui::App) -> fm_application::preview_model::pdf::Quality {
     cx.try_global::<crate::shared_preferences::Shared>()
         .map(|shared| shared.0.read(cx).prefs.view.pdf_quality)
-        .unwrap_or_default()
+        .unwrap_or(fm_application::preview_model::pdf::Quality::High)
 }
 
 pub(crate) fn set_quality(value: fm_application::preview_model::pdf::Quality, cx: &mut gpui::App) {

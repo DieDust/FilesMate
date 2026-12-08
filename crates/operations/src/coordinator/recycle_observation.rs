@@ -47,12 +47,7 @@ impl Coordinator {
             }
             observation
         };
-        self.own_observation(slot, observation);
-        self.log_observation(slot)?;
-        let shell = match self.recovery_shell(slot) {
-            Ok(shell) => shell,
-            Err(e) => return Err(self.freeze_recovery(slot, e)),
-        };
+        let shell = self.settle_recycle_observation(slot, observation, file, &stamp, pinned, reader)?;
         let relocated = if let Some(pinned) = pinned {
             // Shell returned the same, still-leased NTFS object. Retain the
             // original content proof at its observed location.
@@ -76,6 +71,30 @@ impl Coordinator {
         self.log_recycled(file, &shell, &recycled_stamp, &failure)
             .map_err(|e| self.freeze_recovery(slot, e))?;
         Ok(Retired { saved:Saved {shell,stamp:recycled_stamp,original:file.path.clone(),parent}, failure })
+    }
+
+    pub(super) fn settle_recycle_observation(&mut self, slot: usize, observation: mutations::ShellObservation,
+        source: &LocatedFile, stamp: &[Stamp], pinned: Option<&PinnedFile>, reader: Reader,
+    ) -> io::Result<mutations::Recycled> {
+        let refusal = observation.recycle_refusal.filter(|_| {
+            observation.completed.is_none() && observation.observed.is_none()
+        });
+        self.own_observation(slot, observation);
+        if let Some(refusal) = refusal {
+            // The captured object and its content must still verify in place.
+            let retained = match pinned {
+                Some(pinned) => platform::verify(source).is_ok() && pinned.unchanged().unwrap_or(false),
+                None => reader.read(source, &Cancel::default(), None, true)
+                    .is_ok_and(|now| same_tree(stamp, &now, true)),
+            };
+            if retained {
+                self.recovery[slot].view.phase = "recycle refused; original identity and content verified".into();
+                self.log_observation(slot)?;
+                return Err(refusal.retained_error());
+            }
+        }
+        self.log_observation(slot)?;
+        self.recovery_shell(slot).map_err(|e| self.freeze_recovery(slot, e))
     }
     pub(super) fn restore_saved(&mut self, saved:&Saved, cancel:&Cancel) -> io::Result<(LocatedFile,Vec<Stamp>,Option<String>)> {
         if saved.shell.file.id.volume != saved.parent.id.volume {

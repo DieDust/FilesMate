@@ -134,7 +134,7 @@ impl Default for ViewPreferences {
             icon_size: IconSize::Medium,
             thumbnails: ThumbnailPreferences::default(),
             thumbnail_fit: ThumbnailFit::default(),
-            pdf_quality: Default::default(),
+            pdf_quality: fm_platform_windows::pdf_preview::Quality::High,
             list_zoom: 100,
             grouping: EntryGrouping::FoldersFirst,
             alternating_rows: false,
@@ -250,6 +250,15 @@ pub fn move_column(columns: &mut [Column], column: Column, forward: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pdf_quality_defaults_to_high_and_preserves_a_saved_choice() {
+        use fm_platform_windows::pdf_preview::Quality;
+        let default: ViewPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.pdf_quality, Quality::High);
+        let standard: ViewPreferences = serde_json::from_str(r#"{"pdf_quality":"standard"}"#).unwrap();
+        assert_eq!(standard.pdf_quality, Quality::Standard);
+    }
+
     #[test]
     fn alphabet_settings_keep_legacy_modes_and_split_preferences() {
         let legacy: ViewPreferences = serde_json::from_str(r#"{"alphabet":"Manual"}"#).unwrap();

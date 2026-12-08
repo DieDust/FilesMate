@@ -97,11 +97,24 @@ fn is_clipboard_prepared(message:&str)->bool {
 const STREAM_REFUSAL: &str =
     "alternate data streams require stream-aware copy/undo; original retained";
 
+pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
+    !item.source_removed && matches!(&item.state, fm_contracts::ItemState::Failed(error) if matches!(
+        error.as_str(), fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED
+    ))
+}
+
 pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<String> {
     use fm_contracts::ItemState;
     let mut details = Vec::new();
     let mut streams = 0usize;
     for item in &report.items {
+        if recycle_native_refusal(item) {
+            let message = fm_settings::localization::tr("operation.recycle.native_refusal").to_owned();
+            if !details.contains(&message) && details.len() < 3 {
+                details.push(message);
+            }
+            continue;
+        }
         let message = match &item.state {
             ItemState::Failed(error) if !item.source_removed && error == STREAM_REFUSAL => {
                 streams += 1;
@@ -129,9 +142,13 @@ pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<St
 /// outcomes keep their untranslated diagnostic.
 pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, notice:&str)->bool {
     use fm_contracts::{FileCommand,ItemState};
-    if !matches!(report.command, FileCommand::Recycle) || notice != STREAM_REFUSAL {
+    if !matches!(report.command, FileCommand::Recycle) {
         return false;
     }
+    if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED) {
+        return report.items.iter().any(recycle_native_refusal);
+    }
+    if notice != STREAM_REFUSAL { return false; }
     let mut has_proven_retained=false;
     for item in &report.items {
         match &item.state {

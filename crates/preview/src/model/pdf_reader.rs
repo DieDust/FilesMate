@@ -6,6 +6,7 @@ use super::pdf::{self, Painting, Size, Viewport};
 use std::collections::BTreeMap;
 
 pub const MAX_WINDOW_PAGES: usize = 6;
+pub const MAX_THUMBNAIL_PAGES: usize = 16;
 const MAX_OVERVIEW_PAGES: usize = 36;
 pub const MAX_DOCUMENT_PAGES: u32 = 100_000;
 pub const MAX_CACHE_ENTRIES: usize = 64;
@@ -31,17 +32,17 @@ pub struct Key {
     /// Physical decoder request, not DIP size or actual returned raster edge.
     pub edge: u32,
     pub kind: Kind,
-    pub band: Option<pdf::Band>,
+    pub tile: Option<pdf::Tile>,
 }
 impl Key {
     pub fn valid(self) -> bool {
         matches!(self.rotation, 0 | 90 | 180 | 270) && self.edge > 0
             && self.edge <= if self.kind == Kind::Thumbnail { 500 } else { pdf::MAX_RENDER_EDGE }
-            && self.band.is_none_or(|band| self.kind == Kind::Full && band.valid())
+            && self.tile.is_none_or(|tile| self.kind == Kind::Full && tile.valid())
     }
     pub fn covers(self, desired: Self) -> bool {
         self.valid() && desired.valid() && self.page == desired.page && self.rotation == desired.rotation
-            && self.kind == desired.kind && self.band == desired.band && self.edge >= desired.edge
+            && self.kind == desired.kind && self.tile == desired.tile && self.edge >= desired.edge
     }
 }
 
@@ -196,7 +197,7 @@ impl Reader {
         self.ensure(state, viewport, false)?;
         self.window(self.geometry.as_ref()?, scroll_y, (self.mode == Mode::Overview).then_some(160), state.quality())
     }
-    /// Same <=6-page window policy, separate geometry cache and <=500-pixel key.
+    /// Thumbnail rows have their own geometry and a smaller raster budget than document pages.
     pub fn thumbnail_layout(&mut self, state: &pdf::State, viewport: Viewport, scroll_y: f32, edge: u32) -> Option<Layout> {
         if !(1..=500).contains(&edge) { return None; }
         self.ensure(state, viewport, true)?; self.window(self.thumbnails.as_ref()?, scroll_y, Some(edge), pdf::Quality::Standard)
@@ -217,7 +218,13 @@ impl Reader {
         let focus = nearest_slot(&geometry.slots, center) / columns * columns;
         let first = (geometry.slots.partition_point(|s| s.row_bottom <= scroll).min(geometry.slots.len() - 1)) / columns * columns;
         let end = geometry.slots.partition_point(|s| s.top < scroll + f64::from(viewport.height)).max(first + 1);
-        let maximum = if geometry.signature.mode == Mode::Overview { MAX_OVERVIEW_PAGES } else { MAX_WINDOW_PAGES };
+        let maximum = if geometry.signature.mode == Mode::Overview {
+            MAX_OVERVIEW_PAGES
+        } else if thumbnail_edge.is_some() {
+            MAX_THUMBNAIL_PAGES
+        } else {
+            MAX_WINDOW_PAGES
+        };
         let limited = end - first > maximum;
         let (mut start, mut stop) = if limited {
             let start = focus.saturating_sub(maximum / 2).clamp(first, end - maximum) / columns * columns;
@@ -228,7 +235,7 @@ impl Reader {
         let mut pages = Vec::with_capacity(stop - start);
         for index in start..stop {
             let slot = geometry.slots[index];
-            let detail = if index == focus && thumbnail_edge.is_none() { quality } else { pdf::Quality::Standard };
+            let detail = if thumbnail_edge.is_none() { quality } else { pdf::Quality::Standard };
             let painting = Painting::with_quality(self.page_size(slot.page)?, geometry.paper_viewport,
                 geometry.signature.zoom, geometry.signature.rotation, detail)?;
             let row_start = index / columns * columns;
@@ -243,7 +250,7 @@ impl Reader {
             };
             pages.push(PageBox { page: slot.page, top: slot.top as f32, left: x,
                 size: slot.size, key: Key { page: slot.page, rotation: geometry.signature.rotation.degrees(),
-                    edge: thumbnail_edge.unwrap_or(painting.render_edge), kind: if thumbnail_edge.is_some() { Kind::Thumbnail } else { Kind::Full }, band: None },
+                    edge: thumbnail_edge.unwrap_or(painting.render_edge), kind: if thumbnail_edge.is_some() { Kind::Thumbnail } else { Kind::Full }, tile: None },
                 painting, estimated_size: self.native[slot.page as usize].is_none() });
         }
         let last = geometry.slots[stop - 1];
@@ -332,22 +339,47 @@ impl<T> Cache<T> {
         self.clock = self.clock.saturating_add(1); self.entries[index].touched = self.clock;
         Some(&self.entries[index].value)
     }
-    fn covering_index(&self, key: &Key) -> Option<usize> {
-        self.entries.iter().enumerate().filter(|(_, entry)| entry.key.covers(*key))
-            .min_by_key(|(_, entry)| entry.key.edge).map(|(index, _)| index)
-    }
     pub fn get_covering(&mut self, key: &Key) -> Option<(&Key, &T)> {
-        let index = self.covering_index(key)?;
-        self.clock = self.clock.saturating_add(1); self.entries[index].touched = self.clock;
-        Some((&self.entries[index].key, &self.entries[index].value))
+        self.get_covering_up_to(key, pdf::MAX_RENDER_EDGE)
+    }
+    pub fn get_covering_up_to(&mut self, key: &Key, max_edge: u32) -> Option<(&Key, &T)> {
+        let index = self.entries.iter().enumerate()
+            .filter(|(_, entry)| entry.key.covers(*key) && entry.key.edge <= max_edge)
+            .min_by_key(|(_, entry)| entry.key.edge)
+            .map(|(index, _)| index)?;
+        self.clock = self.clock.saturating_add(1);
+        let entry = &mut self.entries[index];
+        entry.touched = self.clock;
+        Some((&entry.key, &entry.value))
+    }
+    /// Use the sharpest available image while its exact request is pending.
+    pub fn get_best(&mut self, key: &Key) -> Option<(&Key, &T)> {
+        let minimum = Key { edge: 1, ..*key };
+        let index = self.entries.iter().enumerate()
+            .filter(|(_, entry)| entry.key.covers(minimum))
+            .max_by_key(|(_, entry)| entry.key.edge)
+            .map(|(index, _)| index)?;
+        self.clock = self.clock.saturating_add(1);
+        let entry = &mut self.entries[index];
+        entry.touched = self.clock;
+        Some((&entry.key, &entry.value))
+    }
+    pub fn retry_failures(&mut self) {
+        self.blocked.clear();
+        self.paused = self.generation == 0;
     }
     fn block(&mut self, key: Key, reason: Reason) {
         if self.blocked.contains_key(&key) || self.blocked.len() < MAX_BLOCKED_KEYS { self.blocked.insert(key, reason); }
         else { self.paused = true; }
     }
     pub fn begin(&mut self, key: Key, estimated_bytes: usize) -> Begin {
+        self.begin_with_cache_limit(key, estimated_bytes, pdf::MAX_RENDER_EDGE)
+    }
+    pub fn begin_with_cache_limit(&mut self, key: Key, estimated_bytes: usize, max_cached_edge: u32) -> Begin {
         if !key.valid() { return Begin::Blocked(Reason::InvalidKey); }
-        if self.covering_index(&key).is_some() { let _ = self.get_covering(&key); return Begin::Hit; }
+        if self.get_covering_up_to(&key, max_cached_edge).is_some() {
+            return Begin::Hit;
+        }
         if let Some(reason) = self.blocked.get(&key) { return Begin::Blocked(*reason); }
         if self.paused { return Begin::Blocked(Reason::Paused); }
         if self.pending.is_some() { return Begin::Pending; }
@@ -441,7 +473,7 @@ mod tests {
         assert!(layout.pages.len() <= MAX_OVERVIEW_PAGES);
         assert!(layout.pages.iter().all(|slot| slot.key.kind == Kind::Thumbnail && slot.key.edge <= 160));
     }
-    fn key(page: u32, edge: u32) -> Key { Key { page, edge, rotation: 0, kind: Kind::Full, band: None } }
+    fn key(page: u32, edge: u32) -> Key { Key { page, edge, rotation: 0, kind: Kind::Full, tile: None } }
     fn begin<T>(cache: &mut Cache<T>, key: Key, bytes: usize) -> Ticket { match cache.begin(key, bytes) { Begin::Start(ticket) => ticket, other => panic!("{other:?}") } }
     #[test]
     fn mixed_pages_spacers_jump_rotation_and_dpi_are_consistent() {
@@ -529,6 +561,48 @@ mod tests {
         let c=begin(&mut cache,key(2,1000),30);let stored=cache.complete(c,"c",50,|n|n==90);assert!(stored.accepted);assert_eq!(stored.evicted,vec!["b"]);
         assert_eq!((cache.len(),cache.bytes()),(2,90));let mut removed=cache.reset();removed.sort();assert_eq!(removed,vec!["a","c"]);assert_eq!(cache.bytes(),0);
     }
+    #[test]
+    fn a_compact_page_can_replace_an_oversized_raster_as_the_detail_backing() {
+        let mut cache = Cache::new(8, 1000);
+        let large_key = key(1, 1900);
+        let large = begin(&mut cache, large_key, 700);
+        assert!(cache.complete(large, 1900, 700, |_| true).accepted);
+
+        let compact_key = key(1, 800);
+        let Begin::Start(compact) = cache.begin_with_cache_limit(compact_key, 100, 1200) else {
+            panic!("large raster must not prevent creating the compact backing");
+        };
+        assert_eq!(cache.get_best(&large_key).map(|(_, value)| *value), Some(1900));
+        assert!(cache.complete(compact, 800, 100, |_| true).accepted);
+        assert_eq!(cache.get_covering(&key(1, 1)).map(|(_, value)| *value), Some(800));
+
+        let mut detail_key = key(1, 1000);
+        detail_key.tile = Some(pdf::Tile { column: 0, row: 0, columns: 2, rows: 2 });
+        let detail = begin(&mut cache, detail_key, 650);
+        let completed = cache.complete(detail, 1000, 650, |_| true);
+        assert!(completed.accepted);
+        assert_eq!(completed.evicted, vec![1900]);
+        assert_eq!(cache.get_best(&large_key).map(|(_, value)| *value), Some(800));
+    }
+
+    #[test]
+    fn retrying_quality_keeps_the_sharpest_existing_page_and_its_thumbnail() {
+        let mut cache = Cache::new(8, 1000);
+        let thumbnail = Key { kind: Kind::Thumbnail, ..key(1, 160) };
+        for (image, requested) in [(480, key(1, 480)), (1200, key(1, 1200)), (160, thumbnail)] {
+            let ticket = begin(&mut cache, requested, 100);
+            assert!(cache.complete(ticket, image, 100, |_| true).accepted);
+        }
+        let target = key(1, 1800);
+        let ticket = begin(&mut cache, target, 100);
+        assert!(cache.fail(ticket, Reason::Failed));
+        cache.retry_failures();
+        assert_eq!(cache.get_best(&target).map(|(_, value)| *value), Some(1200));
+        assert_eq!(cache.get(&thumbnail), Some(&160));
+        assert_eq!(cache.bytes(), 300);
+        assert!(matches!(cache.begin(target, 100), Begin::Start(_)));
+    }
+
     #[test]
     fn failed_shared_admission_is_atomic_and_does_not_retry_on_next_frame() {
         let mut cache=Cache::new(1,100);let a=begin(&mut cache,key(0,500),60);cache.complete(a,"old",60,|_|true);

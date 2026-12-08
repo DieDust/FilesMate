@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::windows::{
         ffi::OsStringExt,
@@ -126,6 +126,7 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
         .collect::<Vec<_>>();
     let until = Instant::now() + Duration::from_secs(120);
     let mut requested = BTreeSet::new();
+    let mut unacknowledged = BTreeMap::<_, u8>::new();
     while Instant::now() < until {
         let known = matching_processes(&paths)?
             .into_iter()
@@ -201,16 +202,22 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
                 )
             };
             if result.0 == 0 && window_owner(window) == entry.pid {
-                anyhow::bail!(
-                    "FilesMate did not respond to the normal close request. Exit it and retry setup"
+                // The tray may be busy flushing settings or shutting down its
+                // workers. Recheck the process identity before retrying it.
+                let attempts = unacknowledged.entry(request).or_default();
+                *attempts += 1;
+                ensure!(
+                    *attempts < 3,
+                    "FilesMate is not responding to the exit request. Setup stopped before replacing files. Exit FilesMate from the tray and retry setup."
                 );
+                continue;
             }
             requested.insert(request);
         }
         thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!(
-        "FilesMate or one of its background tasks is still running. Exit it and retry setup"
+        "FilesMate or one of its background tasks is still running. Setup stopped before replacing files. Exit FilesMate from the tray and retry setup."
     )
 }
 

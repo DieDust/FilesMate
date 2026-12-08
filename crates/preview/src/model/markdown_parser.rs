@@ -4,9 +4,9 @@ use super::*;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_EVENTS: usize = 65_536;
+const MAX_EVENTS: usize = 393_216;
 const MAX_NESTING: usize = 64;
-const MAX_DISPLAY_BYTES: usize = 1024 * 1024;
+const MAX_DISPLAY_BYTES: usize = MAX_SOURCE_BYTES;
 struct List { next: Option<u32> }
 struct Item { used: bool, depth: u8, number: Option<u32>, checked: Option<bool> }
 struct Row { range: Range<usize>, header: bool, cells: Vec<TableCell> }
@@ -26,8 +26,13 @@ impl Adapter {
     fn block(&self, range: Range<usize>, kind: BlockKind) -> Block {
         Block { range, kind, spans: Vec::new(), quote_depth: self.quote, indent: self.lists.len().min(8) as u8, anchor: None }
     }
-    fn push(&mut self, block: Block) {
+    fn push(&mut self, mut block: Block) {
         if self.blocks.len() >= MAX_BLOCKS || self.nodes >= MAX_NODES { self.truncated = true; return; }
+        block.spans.shrink_to_fit();
+        if let BlockKind::TableRow { cells, .. } = &mut block.kind {
+            for cell in &mut *cells { cell.spans.shrink_to_fit(); }
+            cells.shrink_to_fit();
+        }
         self.nodes += 1; self.blocks.push(block);
     }
     fn flush(&mut self) { if let Some(block) = self.leaf.take() { self.push(block); } }
@@ -151,7 +156,7 @@ pub(super) fn parse(source: Arc<str>, source_truncated: bool, cancelled: &impl F
             _ => {}
         }
     }
-    state.flush(); state.finish_row();
+    if !state.truncated { state.flush(); state.finish_row(); }
     let mut slugs = BTreeMap::<String, usize>::new();
     let mut used = BTreeSet::new();
     for block in &mut state.blocks {

@@ -33,6 +33,10 @@ pub(crate) const WM_GPUI_CONTENT_READY: u32 = WM_USER + 8;
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
+fn is_resize_hit(hit: u32) -> bool {
+    matches!(hit, HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT)
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -1206,6 +1210,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // A native sizing edge can overlap a client scrollbar on a custom frame.
+        // Let DefWindowProc start sizing before dispatching any client click.
+        if button == MouseButton::Left && is_resize_hit(wparam.0 as u32) {
+            return None;
+        }
         let mut lock = self.state.borrow_mut();
         if let Some(mut func) = lock.callbacks.input.take() {
             let scale_factor = lock.scale_factor;
@@ -1231,11 +1240,7 @@ impl WindowsWindowInner {
             // must not cancel the OS caption move or frame resize loop.
             // Interactive titlebar children use client hitboxes; an explicit
             // stop_propagation still suppresses native handling here.
-            let native_frame = matches!(
-                wparam.0 as u32,
-                HTCAPTION | HTLEFT | HTRIGHT | HTTOP | HTBOTTOM
-                    | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT
-            );
+            let native_frame = wparam.0 as u32 == HTCAPTION;
             let handled = !result.propagate || (result.default_prevented && !native_frame);
             self.state.borrow_mut().callbacks.input = Some(func);
 
@@ -1267,6 +1272,10 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if button == MouseButton::Left && is_resize_hit(wparam.0 as u32) {
+            self.state.borrow_mut().nc_button_pressed = None;
+            return None;
+        }
         let mut lock = self.state.borrow_mut();
         if let Some(mut func) = lock.callbacks.input.take() {
             let scale_factor = lock.scale_factor;
@@ -1346,17 +1355,7 @@ impl WindowsWindowInner {
 
     fn handle_set_cursor(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         if unsafe { !IsWindowEnabled(handle).as_bool() }
-            || matches!(
-                lparam.loword() as u32,
-                HTLEFT
-                    | HTRIGHT
-                    | HTTOP
-                    | HTTOPLEFT
-                    | HTTOPRIGHT
-                    | HTBOTTOM
-                    | HTBOTTOMLEFT
-                    | HTBOTTOMRIGHT
-            )
+            || is_resize_hit(lparam.loword() as u32)
         {
             return None;
         }

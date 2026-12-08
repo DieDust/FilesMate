@@ -113,9 +113,9 @@ pub fn read(file: &LocatedFile, cancel: &Cancel) -> io::Result<Payload> {
     read_at(file, cancel, 0, &mut |_| {})
 }
 #[derive(Clone, Copy, Debug)]
-pub struct PdfOptions { pub edge: u32, pub rotation: u16, pub band: Option<model::pdf::Band> }
+pub struct PdfOptions { pub edge: u32, pub rotation: u16, pub tile: Option<model::pdf::Tile> }
 impl Default for PdfOptions {
-    fn default() -> Self { Self { edge: 1400, rotation: 0, band: None } }
+    fn default() -> Self { Self { edge: 1400, rotation: 0, tile: None } }
 }
 pub fn read_at(
     file: &LocatedFile, cancel: &Cancel, page: u32,
@@ -141,7 +141,7 @@ fn read_at_impl(
     observe: &mut impl FnMut(decoder::Metrics), in_decoder_worker: bool,
 ) -> io::Result<Payload> {
     fm_platform_windows::pdf_preview::validate_edge(pdf.edge)?;
-    if ![0,90,180,270].contains(&pdf.rotation) || pdf.band.is_some_and(|band| !band.valid()) {
+    if ![0,90,180,270].contains(&pdf.rotation) || pdf.tile.is_some_and(|tile| !tile.valid()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid PDF rendering options"));
     }
     if cancel.is_cancelled() {
@@ -330,14 +330,15 @@ fn read_at_impl(
         limits.max_image_height = Some(pdf.edge);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
-        // The decoder enforces actual PNG pixels after WinRT's DIP-based render.
+        // Both the worker frame and this decode enforce the raster budget.
         let decoded = reader.decode().map_err(io::Error::other)?;
         if cancel.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "preview cancelled")); }
-        let decoded = if pdf.band.is_some() { decoded } else {
+        let decoded = if pdf.tile.is_some() { decoded } else {
             match pdf.rotation { 90 => decoded.rotate90(), 180 => decoded.rotate180(), 270 => decoded.rotate270(), _ => decoded }
         };
         let page_size = frame.page_size.ok_or_else(|| io::Error::other("PDF page dimensions missing"))?;
-        let mut bgra = decoded.to_rgba8().into_raw();
+        let (width, height) = (decoded.width(), decoded.height());
+        let mut bgra = decoded.into_rgba8().into_raw();
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.swap(0, 2);
         }
@@ -349,8 +350,8 @@ fn read_at_impl(
             text: UiText::format("preview.pdf", &[("page", (frame.page + 1).to_string()),
                 ("pages", frame.pages.to_string()), ("path", file.path.display().to_string())]),
             pixels: Some(Pixels {
-                width: decoded.width(),
-                height: decoded.height(),
+                width,
+                height,
                 bgra,
             }),
             pages: Some(frame.pages),

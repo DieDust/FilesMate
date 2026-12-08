@@ -682,7 +682,7 @@ impl Browser {
             .expanded(self.show_history).into_any_element();
         let diag_on = crate::debug_console::is_debug_mode();
         let diag_anomalies = crate::debug_console::anomaly_count();
-        let diag_pill = (diag_on || diag_anomalies > 0).then(|| {
+        let diag_pill = diag_on.then(|| {
             let dark = t.skin == fm_contracts::Skin::Dark;
             let is_warn = diag_anomalies > 0;
             let bg = if is_warn {

@@ -391,6 +391,13 @@ pub fn layered_canvas(t: &ThemeSnapshot, ink: u32, wallpaper_active: bool) -> Hs
     color
 }
 
+pub(crate) fn picker_canvas(t: &ThemeSnapshot) -> Hsla {
+    // The picker shares a redirected surface with its native document previews.
+    // Resolve its backing before drawing the translucent chrome and content.
+    let tint = (1. - t.background_alpha.clamp(0., 1.)) * 0.45;
+    rgb(blend(t.sidebar, t.canvas, tint)).into()
+}
+
 pub(crate) fn floating_material(t: &ThemeSnapshot) -> Background {
     let top = blend(t.sidebar, t.raised, 0.16);
     let bottom = blend(t.panel, t.raised, 0.46);

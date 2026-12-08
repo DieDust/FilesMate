@@ -309,6 +309,7 @@ pub(crate) fn require_version(installed: &str, package: &str, strictly_newer: bo
 
 fn legacy_version(label: &str) -> Option<[u32; 5]> {
     version(match label {
+        "0.1.0-startup-p0.20261028" => "0.1.0-test-beta.20261028.polish0",
         "0.1.0-test-beta.20261120.prod36-importfix01" => "0.1.0-test-beta.20261120.polish36",
         "0.1.0-test-beta.20261123.body64" => "0.1.0-test-beta.20261123.polish64",
         "0.1.0-test-beta.20261123.delete65" => "0.1.0-test-beta.20261123.polish65",

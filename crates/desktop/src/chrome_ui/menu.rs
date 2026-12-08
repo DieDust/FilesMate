@@ -1271,17 +1271,13 @@ impl Render for MenuView {
                     _ => {
                         self.stable_children.truncate(level);
                         if let Some(scroll) = self.scrolls.get(path.len()) { scroll.set_offset(point(px(0.), px(0.))); }
-                        let placeholder = self.model.at(&path).len() == 1 && self.model.at(&path)[0].kind == Kind::Heading;
-                        // Leave room to grow below the pointer while the native submenu is loading.
-                        let reserve = if placeholder { (desired.0, desired.1.max(super::metrics(&self.theme).menu_height * 6.)) }
-                            else { desired };
-                        let rect = place_submenu_inset(parent, y, reserve, viewport, 8.);
+                        let rect = place_submenu_inset(parent, y, desired, viewport, 8.);
                         let left = rect.x < parent.x;
                         self.stable_children.push((owner, rect, left));
                         (rect, left)
                     }
                 };
-                super::layout::grow_submenu_at_fixed_origin(initial, opens_left, desired, viewport, 8.)
+                super::layout::fit_open_submenu(initial, opens_left, desired, viewport, 8.)
             } else {
                 place_submenu_inset(parent, y, desired, viewport, 8.)
             };

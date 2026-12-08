@@ -3,9 +3,10 @@
 use crate::ui_style;
 use fm_contracts::ThemeSnapshot;
 use fm_settings::runtime_preferences::{
-    BackgroundImageFit, WindowMaterialSettings, WindowMaterialStyle,
+    BackgroundImageCrop, BackgroundImageFit, WindowMaterialSettings, WindowMaterialStyle,
 };
 use gpui::{prelude::*, *};
+use image::{GenericImageView, ImageDecoder};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -18,20 +19,23 @@ struct WallpaperKey {
     modified_ns: u128,
     size_bytes: u64,
     blur: u8,
+    crop: Option<BackgroundImageCrop>,
 }
 
 #[derive(Default)]
 struct WallpaperStore {
+    requested_key: Option<WallpaperKey>,
     loaded_key: Option<WallpaperKey>,
     image: Option<Arc<RenderImage>>,
-    inflight_key: Option<WallpaperKey>,
-    last_error: Option<(PathBuf, String)>,
+    decoding: bool,
+    last_error: Option<(WallpaperKey, String)>,
 }
 
 static WALLPAPER_STORE: Mutex<WallpaperStore> = Mutex::new(WallpaperStore {
+    requested_key: None,
     loaded_key: None,
     image: None,
-    inflight_key: None,
+    decoding: false,
     last_error: None,
 });
 
@@ -181,12 +185,16 @@ pub(crate) fn wallpaper_image(
     material: &WindowMaterialSettings,
     cx: &mut App,
 ) -> Option<Arc<RenderImage>> {
-    let Some(raw_path) = material.background_image.as_deref().filter(|p| !p.trim().is_empty())
-    else {
+    let source = material.background_image.as_deref().and_then(|raw_path| {
+        let path = PathBuf::from(raw_path);
+        let meta = std::fs::metadata(&path).ok()?;
+        meta.is_file().then_some((path, meta))
+    });
+    let Some((path, meta)) = source else {
         let stale = {
             let mut guard = WALLPAPER_STORE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.requested_key = None;
             guard.loaded_key = None;
-            guard.inflight_key = None;
             guard.last_error = None;
             guard.image.take()
         };
@@ -196,10 +204,6 @@ pub(crate) fn wallpaper_image(
         return None;
     };
 
-    let path = PathBuf::from(raw_path);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return None;
-    };
     let modified_ns = meta
         .modified()
         .ok()
@@ -207,20 +211,24 @@ pub(crate) fn wallpaper_image(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let key = WallpaperKey {
-        path: path.clone(),
+        path,
         modified_ns,
         size_bytes: meta.len(),
         blur: material.image_blur,
+        crop: material.image_crop,
     };
 
     let (current_image, should_spawn) = {
         let mut guard = WALLPAPER_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.requested_key = Some(key.clone());
         if guard.loaded_key.as_ref() == Some(&key) {
             return guard.image.clone();
         }
-        let spawn = guard.inflight_key.as_ref() != Some(&key);
+        // Rapid slider updates replace the pending request while a decode runs.
+        let spawn = !guard.decoding
+            && guard.last_error.as_ref().is_none_or(|(failed, _)| failed != &key);
         if spawn {
-            guard.inflight_key = Some(key.clone());
+            guard.decoding = true;
         }
         (guard.image.clone(), spawn)
     };
@@ -229,26 +237,25 @@ pub(crate) fn wallpaper_image(
         let spawn_key = key.clone();
         let bg = cx
             .background_executor()
-            .spawn(async move { decode_wallpaper(&spawn_key.path, spawn_key.blur) });
+            .spawn(async move { decode_wallpaper(&spawn_key.path, spawn_key.blur, spawn_key.crop) });
         cx.spawn(async move |cx| {
             let decoded = bg.await;
             let _ = cx.update(|cx| {
                 let mut stale = None;
                 {
                     let mut guard = WALLPAPER_STORE.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.inflight_key.as_ref() != Some(&key) {
-                        return;
-                    }
-                    guard.inflight_key = None;
-                    match decoded {
-                        Ok(pixels) => {
-                            let img = crate::preview_window::render_image(pixels);
-                            stale = guard.image.replace(img);
-                            guard.loaded_key = Some(key);
-                            guard.last_error = None;
-                        }
-                        Err(err) => {
-                            guard.last_error = Some((key.path.clone(), err));
+                    guard.decoding = false;
+                    if guard.requested_key.as_ref() == Some(&key) {
+                        match decoded {
+                            Ok(pixels) => {
+                                let img = crate::preview_window::render_image(pixels);
+                                stale = guard.image.replace(img);
+                                guard.loaded_key = Some(key);
+                                guard.last_error = None;
+                            }
+                            Err(err) => {
+                                guard.last_error = Some((key, err));
+                            }
                         }
                     }
                 }
@@ -269,7 +276,7 @@ pub(crate) fn wallpaper_error_for(path: &str) -> Option<String> {
     guard
         .last_error
         .as_ref()
-        .filter(|(p, _)| p.to_string_lossy().eq_ignore_ascii_case(path))
+        .filter(|(key, _)| key.path.to_string_lossy().eq_ignore_ascii_case(path))
         .map(|(_, msg)| msg.clone())
 }
 
@@ -369,43 +376,126 @@ pub(crate) fn render_backdrop_layers(
     Some(layer.into_any_element())
 }
 
-fn decode_wallpaper(path: &Path, blur_pct: u8) -> Result<fm_application::PreviewPixels, String> {
-    let reader = image::ImageReader::open(path)
+const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+const EDITOR_PREVIEW_EDGE: u32 = 1024;
+static IMAGE_DECODE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn decode_wallpaper_editor(path: &Path) -> Result<fm_application::PreviewPixels, String> {
+    let pixels = load_wallpaper_pixels(path, EDITOR_PREVIEW_EDGE, None)?;
+    Ok(into_bgra(pixels))
+}
+
+fn load_wallpaper_pixels(
+    path: &Path,
+    max_edge: u32,
+    crop: Option<BackgroundImageCrop>,
+) -> Result<image::RgbaImage, String> {
+    // The preview and window share this decode slot. Only the bounded output
+    // texture survives once the decoder and source bitmap have been dropped.
+    let _decode = IMAGE_DECODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reader = image::ImageReader::open(path)
         .map_err(|e| format!("无法打开图片: {e}"))?
         .with_guessed_format()
         .map_err(|e| format!("无法识别图片格式: {e}"))?;
-    let mut img = reader.decode().map_err(|e| format!("图片解码失败: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| format!("图片解码失败: {e}"))?;
+    if decoder.total_bytes() == 0 || decoder.total_bytes() > MAX_DECODE_BYTES {
+        return Err("图片尺寸超出预览限制。".into());
+    }
+    let source = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("图片解码失败: {e}"))?;
+    let (width, height) = source.dimensions();
+    let (x, y, crop_width, crop_height, turns) = source_crop(width, height, crop);
+    let longest = crop_width.max(crop_height);
+    let (out_width, out_height) = if longest > max_edge {
+        let scaled = |axis: u32| (u64::from(axis) * u64::from(max_edge) / u64::from(longest)).max(1) as u32;
+        (scaled(crop_width), scaled(crop_height))
+    } else {
+        (crop_width, crop_height)
+    };
 
-    // Downscale large wallpapers cleanly so GPU texture upload and frosted blur stay fast.
-    let max_edge: u32 = if blur_pct > 0 { 1280 } else { 1920 };
-    if img.width() > max_edge || img.height() > max_edge {
-        img = img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle);
+    let pixels = if (crop_width, crop_height) == (width, height) && (out_width, out_height) == (width, height) {
+        source.into_rgba8()
+    } else {
+        let region = source.view(x, y, crop_width, crop_height);
+        // Resample directly into the destination texture. A separable resize
+        // also allocates an intermediate row pass at the source image width.
+        let bounded = image::imageops::thumbnail(&*region, out_width, out_height);
+        drop(source);
+        bounded
+    };
+    Ok(match turns {
+        1 => image::imageops::rotate90(&pixels),
+        2 => image::imageops::rotate180(&pixels),
+        3 => image::imageops::rotate270(&pixels),
+        _ => pixels,
+    })
+}
+
+fn source_crop(width: u32, height: u32, crop: Option<BackgroundImageCrop>) -> (u32, u32, u32, u32, u8) {
+    let Some(crop) = crop else { return (0, 0, width, height, 0); };
+    let scale = u32::from(BackgroundImageCrop::SCALE);
+    let [x, y, w, h] = crop.region.map(u32::from);
+    let (source_x, source_y, source_w, source_h) = match crop.quarter_turns {
+        1 => (y, scale - x - w, h, w),
+        2 => (scale - x - w, scale - y - h, w, h),
+        3 => (scale - y - h, x, h, w),
+        _ => (x, y, w, h),
+    };
+    let to_pixels = |part: u32, full: u32| (u64::from(part) * u64::from(full) / u64::from(scale)) as u32;
+    let left = to_pixels(source_x, width).min(width - 1);
+    let top = to_pixels(source_y, height).min(height - 1);
+    let right = to_pixels(source_x + source_w, width).max(left + 1);
+    let bottom = to_pixels(source_y + source_h, height).max(top + 1);
+    (left, top, right - left, bottom - top, crop.quarter_turns)
+}
+
+#[cfg(test)]
+#[test]
+fn wallpaper_crop_tracks_the_rotated_preview() {
+    let source = image::RgbaImage::from_fn(12, 8, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let rotate = |image: &image::RgbaImage, turns| match turns {
+        1 => image::imageops::rotate90(image),
+        2 => image::imageops::rotate180(image),
+        3 => image::imageops::rotate270(image),
+        _ => image.clone(),
+    };
+    for turns in 0..4 {
+        let crop = BackgroundImageCrop { quarter_turns: turns, region: [2500, 0, 5000, 7500] };
+        let (x, y, w, h, _) = source_crop(12, 8, Some(crop));
+        let actual = rotate(&source.view(x, y, w, h).to_image(), turns);
+        let rotated = rotate(&source, turns);
+        let expected = rotated.view(rotated.width() / 4, 0, rotated.width() / 2, rotated.height() * 3 / 4).to_image();
+        assert_eq!(actual, expected);
     }
-    let rgba = img.to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-    if width == 0 || height == 0 {
-        return Err("图片尺寸无效".into());
-    }
-    let mut data = rgba.into_raw();
+}
+
+fn decode_wallpaper(
+    path: &Path,
+    blur_pct: u8,
+    crop: Option<BackgroundImageCrop>,
+) -> Result<fm_application::PreviewPixels, String> {
+    let max_edge = if blur_pct > 0 { 1280 } else { 1920 };
+    let mut rgba = load_wallpaper_pixels(path, max_edge, crop)?;
+    let (width, height) = rgba.dimensions();
 
     if blur_pct > 0 {
         let radius = ((blur_pct as f32 / 100.0) * 26.0).round() as usize;
         if radius > 0 {
-            box_blur_rgba(&mut data, width, height, radius.min(28));
+            box_blur_rgba(rgba.as_mut(), width as usize, height as usize, radius.min(28));
         }
     }
+    Ok(into_bgra(rgba))
+}
 
-    // Convert RGBA -> BGRA for GPUI RenderImage
-    for px in data.chunks_exact_mut(4) {
-        px.swap(0, 2);
+fn into_bgra(rgba: image::RgbaImage) -> fm_application::PreviewPixels {
+    let (width, height) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
-
-    Ok(fm_application::PreviewPixels {
-        width: width as u32,
-        height: height as u32,
-        bgra: data,
-    })
+    fm_application::PreviewPixels { width, height, bgra }
 }
 
 /// Fast O(W*H) 3-pass separable box blur approximating a true Gaussian kernel.

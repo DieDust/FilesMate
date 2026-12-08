@@ -38,6 +38,10 @@ impl Browser {
     }
     pub(crate) fn close_active_settings_picker(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(page) = self.active_settings_presentation() else { return false; };
+        if page.read(cx).wallpaper_editor.is_some() {
+            self.finish_wallpaper_edit(&page, false, cx);
+            return true;
+        }
         if page.read(cx).picker_open.is_none() { return false; }
         self.close_settings_picker(page, cx); true
     }

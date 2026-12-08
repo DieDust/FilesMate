@@ -151,6 +151,14 @@ impl State {
         }
         None
     }
+    pub(crate) fn follow_block(&mut self, block: usize) -> bool {
+        let entries = self.model.entries();
+        let active = entries.partition_point(|entry| entry.block <= block)
+            .checked_sub(1).map(|index| entries[index].block);
+        if self.active == active { return false; }
+        self.active = active;
+        true
+    }
     pub(crate) fn active_row(&self) -> Option<usize> {
         let active = self.active_visible()?;
         self.model.visible().position(|entry| entry.block == active)

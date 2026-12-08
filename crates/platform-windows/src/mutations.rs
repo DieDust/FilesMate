@@ -15,7 +15,7 @@ mod shell_progress;
 use shell_progress::{shell_step, with_global_progress};
 #[path = "shell_observation.rs"]
 mod shell_observation;
-pub use shell_observation::ShellObservation;
+pub use shell_observation::{RECYCLE_ABORTED, RECYCLE_UNAVAILABLE, RecycleRefusal, ShellObservation};
 
 pub fn mutation_lease(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -142,6 +142,7 @@ struct Sink {
     recycle: bool,
     progress_only: bool,
     receipt: Arc<Mutex<Option<Result<(String, PathBuf), String>>>>,
+    refusal: Arc<Mutex<Option<RecycleRefusal>>>,
 }
 fn aborted() -> windows::core::Error {
     windows::core::Error::from_hresult(HRESULT(0x80004004u32 as i32))
@@ -191,7 +192,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
         self.before()?;
         if self.progress_only { return Ok(()); }
-        if !self.recycle || flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+        if self.recycle && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            *self.refusal.lock().unwrap() = Some(RecycleRefusal::Unavailable);
+            return Err(aborted());
+        }
+        if !self.recycle {
             return Err(aborted());
         }
         Ok(())
@@ -203,6 +208,16 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         hr: HRESULT,
         new: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
+        if !self.progress_only && self.recycle && hr.is_err() {
+            let mut refusal = self.refusal.lock().unwrap();
+            if refusal.is_none() {
+                *refusal = match hr.0 as u32 {
+                    0x80004004 => Some(RecycleRefusal::Aborted),
+                    0x800704c7 => Some(RecycleRefusal::Cancelled),
+                    _ => None,
+                };
+            }
+        }
         self.after(hr, new);
         Ok(())
     }
@@ -318,17 +333,19 @@ fn shell_operation_observed(
     let _apartment = Apartment;
     verify(source)?;
     let receipt = Arc::new(Mutex::new(None));
+    let refusal = Arc::new(Mutex::new(None));
     let sink: IFileOperationProgressSink = Sink {
         source: source.clone(),
         cancel: cancel.clone(),
         recycle: destination.is_none(),
         progress_only: false,
         receipt: receipt.clone(),
+        refusal: refusal.clone(),
     }
     .into();
     let progress: IFileOperationProgressSink = Sink {
         source: source.clone(), cancel: cancel.clone(), recycle: destination.is_none(),
-        progress_only: true, receipt: receipt.clone(),
+        progress_only: true, receipt: receipt.clone(), refusal: refusal.clone(),
     }.into();
     let wide: Vec<u16> = parsing.encode_utf16().chain(Some(0)).collect();
     let result = unsafe {
@@ -341,9 +358,9 @@ fn shell_operation_observed(
                 FOF_SILENT.0
                     | FOF_NOERRORUI.0
                     | FOFX_EARLYFAILURE.0
-                    | FOFX_RECYCLEONDELETE.0
                     | FOF_NOCONFIRMMKDIR.0
-                    | if destination.is_some() { FOF_RENAMEONCOLLISION.0 } else { 0 },
+                    | if destination.is_some() { FOF_RENAMEONCOLLISION.0 }
+                      else { FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 },
             )))?;
             let item: IShellItem = shell_step("parse_source", ||
                 SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None))?;
@@ -377,7 +394,15 @@ fn shell_operation_observed(
         })()
     };
     let received = receipt.lock().unwrap().take();
-    Ok(shell_observation::resolve_observation(result, received, locate))
+    let mut observation = shell_observation::resolve_observation(result, received, locate);
+    if destination.is_none() && observation.observed.is_none() && observation.failure.is_some() {
+        observation.recycle_refusal = if cancel.is_cancelled() {
+            Some(RecycleRefusal::Cancelled)
+        } else {
+            refusal.lock().unwrap().take()
+        };
+    }
+    Ok(observation)
 }
 pub fn recycle(source: &LocatedFile, cancel: &Cancel) -> io::Result<Recycled> {
     recycle_observed(source,cancel)?.into_result()

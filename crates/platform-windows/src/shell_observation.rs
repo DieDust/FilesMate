@@ -6,7 +6,28 @@ pub struct ShellObservation {
     pub observed: Option<(String, PathBuf)>,
     pub completed: Option<Recycled>,
     pub failure: Option<String>,
+    pub recycle_refusal: Option<RecycleRefusal>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecycleRefusal {
+    Unavailable,
+    Aborted,
+    Cancelled,
+}
+
+impl RecycleRefusal {
+    pub fn retained_error(self) -> io::Error {
+        match self {
+            Self::Unavailable => io::Error::new(io::ErrorKind::Unsupported, RECYCLE_UNAVAILABLE),
+            Self::Aborted => io::Error::other(RECYCLE_ABORTED),
+            Self::Cancelled => io::ErrorKind::Interrupted.into(),
+        }
+    }
+}
+
+pub const RECYCLE_UNAVAILABLE: &str = "Windows did not offer recycling for this item; original retained";
+pub const RECYCLE_ABORTED: &str = "Windows aborted recycling this item (0x80004004); original retained";
 impl ShellObservation {
     pub fn into_result(self) -> io::Result<Recycled> {
         if let Some(message) = self.failure {
@@ -32,7 +53,7 @@ pub(super) fn resolve_observation(
         Ok(file) => Some(Recycled { parsing: parsing.clone(), file }),
         Err(error) => { messages.push(format!("Observed item could not be resolved: {error}")); None },
     });
-    ShellObservation { observed, completed, failure: (!messages.is_empty()).then(|| messages.join("; ")) }
+    ShellObservation { observed, completed, failure: (!messages.is_empty()).then(|| messages.join("; ")), recycle_refusal: None }
 }
 
 #[cfg(test)]

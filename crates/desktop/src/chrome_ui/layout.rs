@@ -193,14 +193,21 @@ pub fn grow_menu_at_fixed_origin(initial:Rect, desired:(f32,f32), viewport:(f32,
         width:positive(desired.0,initial.width).min(available_width),
         height:positive(desired.1,initial.height).min(available_height)}
 }
-/// Right-opening children retain their left edge, left-opening children their right edge.
-pub fn grow_submenu_at_fixed_origin(initial: Rect, opens_left: bool, desired: (f32, f32),
+/// Preserve the opening side, then fit the actual contents vertically as they arrive.
+pub fn fit_open_submenu(initial: Rect, opens_left: bool, desired: (f32, f32),
     viewport: (f32, f32), margin: f32) -> Rect {
-    let grown = grow_menu_at_fixed_origin(initial, desired, viewport, margin);
-    if !opens_left { return grown; }
-    let right = initial.x + initial.width;
-    let width = positive(desired.0, initial.width).min((right - margin).max(1.));
-    Rect { x: right - width, width, ..grown }
+    let margin = positive(margin, 8.).min((viewport.0.min(viewport.1) * 0.5 - 1.).max(0.));
+    let height = positive(desired.1, initial.height).min((viewport.1 - 2. * margin).max(1.));
+    let bottom = (viewport.1 - margin - height).max(margin);
+    let (x, width) = if opens_left {
+        let right = initial.x + initial.width;
+        let width = positive(desired.0, initial.width).min((right - margin).max(1.));
+        (right - width, width)
+    } else {
+        let width = positive(desired.0, initial.width).min((viewport.0 - margin - initial.x).max(1.));
+        (initial.x, width)
+    };
+    Rect { x, y: initial.y.clamp(margin, bottom), width, height }
 }
 #[cfg(test)] mod stable_context_tests {
  use super::*;
@@ -215,13 +222,25 @@ pub fn grow_submenu_at_fixed_origin(initial: Rect, opens_left: bool, desired: (f
    }
   }
  }
-  #[test] fn a_loaded_branch_keeps_its_anchor_when_more_commands_arrive() {
-   let initial = Rect { x: 140., y: 240., width: 165., height: 160. };
-   let right = grow_submenu_at_fixed_origin(initial, false, (200., 300.), (800., 440.), 8.);
-   assert_eq!((right.x, right.y, right.height), (140., 240., 192.));
-   let left = grow_submenu_at_fixed_origin(initial, true, (210., 300.), (800., 440.), 8.);
-   assert_eq!((left.x + left.width, left.y), (305., 240.));
-  }
+ #[test]
+ fn a_loaded_branch_fits_its_commands_without_reopening() {
+     let viewport = (800., 440.);
+     let desired = (180., 380.);
+     for parent_x in [100., 620.] {
+         let parent = Rect { x: parent_x, y: 174., width: 150., height: 246. };
+         let loading = place_submenu_inset(parent, 384., (166., 30.), viewport, 8.);
+         let opens_left = loading.x < parent.x;
+         let loaded = fit_open_submenu(loading, opens_left, desired, viewport, 8.);
+         let reopened = place_submenu_inset(parent, 384., desired, viewport, 8.);
+         assert_eq!(loaded, reopened);
+         assert_eq!(loaded.height, 380.);
+         let anchor = |rect: Rect| if opens_left { rect.x + rect.width } else { rect.x };
+         assert_eq!(anchor(loaded), anchor(loading));
+
+         let oversized = fit_open_submenu(loading, opens_left, (180., 700.), viewport, 8.);
+         assert_eq!((oversized.y, oversized.height), (8., 424.));
+     }
+ }
   #[test] fn growing_inventory_scrolls_instead_of_shifting_up() {
   let initial=place_menu_inset((100.,550.),(200.,300.),(800.,600.),8.);
   let old=place_menu_inset((100.,550.),(200.,350.),(800.,600.),8.);

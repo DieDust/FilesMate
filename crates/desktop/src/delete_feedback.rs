@@ -30,6 +30,8 @@ struct Notice {
     title: String,
     details: String,
     path: Option<String>,
+    explorer: Option<LocatedFile>,
+    recycled_batch: Option<(String, usize)>,
     error: bool,
     expires: Option<Instant>,
     retry: bool,
@@ -65,7 +67,7 @@ impl State {
             previous.retry = false;
             self.previous = Some(previous);
         }
-        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,error,
+        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,explorer:None,recycled_batch:None,error,
             expires:seconds.map(|n|now+Duration::from_secs(n)),retry,terminal:false});
         if !retry {self.retry=None}
     }
@@ -109,11 +111,21 @@ impl State {
         let complete=total>0 && done==total && r.items.len()==total &&
             r.items.iter().enumerate().all(|(i,item)|item.item==i && item.source.as_ref()==request.captured.sources.get(i));
         if complete {
-            let detail = if total == 1 { String::new() }
-                else { fm_settings::localization::format("{} 项", &[("0", total.to_string())]) };
+            let recycled_batch = if total > 1 {
+                request.captured.sources[0].path.file_name()
+                    .map(|name| (lines(name.to_string_lossy().into_owned()), total))
+            } else {
+                None
+            };
+            let detail = if total > 1 && recycled_batch.is_none() {
+                fm_settings::localization::format("{} 项", &[("0", total.to_string())])
+            } else {
+                String::new()
+            };
             self.put(r.operation, successful().into(), detail, false, Some(4), false);
             if let Some(card) = &mut self.card {
                 card.terminal = true;
+                card.recycled_batch = recycled_batch;
                 if total == 1 { card.path = request.captured.sources.first().map(target); }
             }
             return;
@@ -146,6 +158,8 @@ impl State {
         self.put(r.operation,title,details,true,Some(14),retry);
         if let Some(card) = &mut self.card {
             card.path = path;
+            card.explorer = bad.filter(|item| crate::operation_feedback_model::recycle_native_refusal(item))
+                .and_then(|item| item.source.clone());
             card.terminal = true;
         }
         if retry {self.retry=Some(request);}
@@ -164,8 +178,8 @@ impl Browser {
                 label("正在复制", "正在複製", "Copying files", "コピー中")
             } else { label("正在移动", "正在移動", "Moving files", "移動中") };
             Some(Notice { revision: progress.operation, id: progress.operation, title: title.into(),
-                details: String::new(), path: progress.source.as_ref().map(target), error: false,
-                expires: None, retry: false, terminal: false })
+                details: String::new(), path: progress.source.as_ref().map(target), explorer: None, error: false,
+                recycled_batch: None, expires: None, retry: false, terminal: false })
         } else { hub.delete_feedback.card.clone() };
         if previous.is_none() && current.is_none() { return div(); }
         let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
@@ -252,7 +266,17 @@ impl Browser {
                 crate::ui_elided_label::Elide::Directory).text_color(rgb(theme.muted)).overflow_hidden();
             body = body.child(semantic::element(path_text, 897626 + offset, 1, Role::Label, path, None, None, frame));
         }
-        if !n.details.is_empty() {
+        if let Some((name, count)) = n.recycled_batch {
+            let suffix = label("等 {count} 项", "等 {count} 項", "· {count} items", "など計 {count} 件")
+                .replace("{count}", &count.to_string());
+            let accessible = format!("{name} {suffix}");
+            let summary = div().w_full().min_w_0().pl(px(42.)).flex().items_center().gap(px(4.))
+                .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
+                .child(div().min_w_0().truncate().child(name))
+                .child(div().flex_shrink_0().whitespace_nowrap().child(suffix));
+            body = body.child(semantic::element(summary, 897622 + offset, 1, Role::Label,
+                accessible, None, None, frame));
+        } else if !n.details.is_empty() {
             let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
             body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(32. + 10.))
                 .max_h(px(82.)).overflow_y_scroll().child(
@@ -260,6 +284,19 @@ impl Browser {
         }
         let mut actions = div().w_full().pt(px(6.)).border_t_1().border_color(rgba((theme.border << 8) | 0x52))
             .flex().items_center().justify_end().gap(px(theme.gap));
+        let show_explorer = n.explorer.is_some();
+        if let Some(file) = n.explorer {
+            actions = actions.child(self.settings_button(897628 + offset,
+                fm_settings::localization::tr("operation.recycle.open_explorer"), true, move |host, cx| {
+                    let request = SystemRequest {
+                        schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Menu,
+                        session: host.tabs[host.active].session.id, command: SystemCommand::Explorer,
+                        files: vec![file.clone()],
+                    };
+                    let owner = host.native_handle;
+                    host.operations.update(cx, |hub, cx| hub.system(request, owner, cx));
+                }, cx));
+        }
         if n.retry{
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
             actions=actions.child(self.settings_button(897624 + offset,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
@@ -277,7 +314,7 @@ impl Browser {
                 host.request_operation_details(Some(operation),cx);
             },cx));
         }
-        if n.retry || recorded { body = body.child(actions); }
+        if n.retry || recorded || show_explorer { body = body.child(actions); }
         ui_style::appear_menu(identity, body, &theme, true).into_any_element()
     }
 }
@@ -299,5 +336,39 @@ mod tests {
         state.dismiss(first.revision);
         assert!(state.previous.is_none());
         assert_eq!(state.card.as_ref().unwrap().id, 12);
+    }
+
+    #[test]
+    fn completed_batch_keeps_a_file_name_and_total_for_the_notice() {
+        let sources: Vec<_> = ["Notes.txt", "Photo.jpg", "Draft.docx", "Archive.zip"]
+            .iter().enumerate().map(|(index, name)| LocatedFile {
+                id: fm_contracts::FileId { volume: 1, object: index as u64 + 1 },
+                path: PathBuf::from(r"C:\Fixture").join(name),
+            }).collect();
+        let mut state = State::default();
+        state.started(FileRequest {
+            schema: fm_contracts::OPERATION_SCHEMA,
+            captured: fm_contracts::OperationIntent {
+                id: 21,
+                origin: CommandOrigin::List,
+                kind: fm_contracts::OperationKind::Move,
+                sources: sources.clone(),
+                target: sources[0].clone(),
+            },
+            command: FileCommand::Recycle,
+        });
+        state.finish(&FileReport {
+            operation: 21,
+            command: FileCommand::Recycle,
+            items: sources.into_iter().enumerate().map(|(item, source)| fm_contracts::ItemReceipt {
+                item, source: Some(source), destination: None, state: ItemState::Complete,
+                source_removed: true, undoable: false,
+            }).collect(),
+            undo_depth: 0,
+            changed: Vec::new(),
+        });
+        let notice = state.card.unwrap();
+        assert_eq!(notice.recycled_batch, Some(("Notes.txt".into(), 4)));
+        assert!(notice.details.is_empty());
     }
 }

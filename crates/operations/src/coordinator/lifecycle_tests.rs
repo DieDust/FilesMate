@@ -26,6 +26,27 @@ impl Fixture {
 fn tx(id:u64)->Transaction {
     Transaction{authority:vec![],relocations:vec![],command:FileCommand::Recycle,completed:vec![],batch:false,id,inverse:vec![],retained:0,blocked:false}
 }
+
+#[test]
+fn aborted_recycle_does_not_pause_mutations_when_the_original_verifies() {
+    for original_intact in [true, false] {
+        let mut f = Fixture::new();
+        let path = f.root.join("owned-recycle-abort.txt");
+        fs::write(&path, "original").unwrap();
+        let source = platform::locate(&path).unwrap();
+        let stamp = manifest(&source, &Cancel::default()).unwrap();
+        let slot = f.c.reserve_recovery("recycle", &source, &source.path, None, None, &stamp).unwrap();
+        if !original_intact { fs::write(&path, "changed contents").unwrap(); }
+        let observation = mutations::ShellObservation {
+            completed: None, observed: None, failure: Some("Shell item outcome 0x80004004".into()),
+            recycle_refusal: Some(mutations::RecycleRefusal::Aborted),
+        };
+        let result = f.c.settle_recycle_observation(slot, observation, &source, &stamp, None, Default::default());
+        assert_eq!(result.unwrap_err().to_string() == mutations::RECYCLE_ABORTED, original_intact);
+        assert_eq!(f.c.history_snapshot().outcome_unknown, !original_intact);
+        assert_eq!(f.c.recovery[slot].view.frozen, !original_intact);
+    }
+}
 fn commit_observed_recycle(f:&mut Fixture,request:&FileRequest,tree:Vec<Stamp>,mut tx:Transaction) {
     let source=tree[0].file.clone();
     // These are the real durable producers in saved()/run()/finish_history(). Only native Shell and manifest I/O are inert.
@@ -33,7 +54,7 @@ fn commit_observed_recycle(f:&mut Fixture,request:&FileRequest,tree:Vec<Stamp>,m
     let slot=f.c.reserve_recovery("recycle",&source,&source.path,None,None,&tree).unwrap();
     let file=LocatedFile{id:source.id,path:f.root.join("$Recycle.Bin/owned-result")};
     let shell=mutations::Recycled{parsing:file.path.to_str().unwrap().into(),file:file.clone()};
-    f.c.own_observation(slot,mutations::ShellObservation{completed:Some(shell.clone()),observed:Some((shell.parsing.clone(),file.path.clone())),failure:None});
+    f.c.own_observation(slot,mutations::ShellObservation{completed:Some(shell.clone()),observed:Some((shell.parsing.clone(),file.path.clone())),failure:None,recycle_refusal:None});
     f.c.log_observation(slot).unwrap();
     let stamp=relocate_manifest(&tree,&file);
     f.c.recovery[slot].view.phase="recycle identity and tree verified".into();

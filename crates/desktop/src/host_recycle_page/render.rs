@@ -759,14 +759,6 @@ impl Browser {
                     .text_size(px(theme.details_font_size))
                     .text_color(rgb(theme.muted))
                     .child(subtitle_str),
-            )
-            .child(
-                div()
-                    .mt(px(2.))
-                    .w(px(132.))
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(rgb(accent)),
             );
 
         let animated = if animate {

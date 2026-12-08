@@ -3,6 +3,8 @@
 use fm_application::preview_model::markdown::{BlockKind, Document};
 use std::{collections::BTreeSet, ops::Range};
 
+const MAX_HEADINGS: usize = 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) block: usize,
@@ -25,9 +27,14 @@ impl Outline {
     pub(crate) fn from_document(document: &Document) -> Self {
         let mut entries: Vec<Entry> = Vec::new();
         let mut parents: Vec<usize> = Vec::new();
+        let mut complete = !document.source_truncated && !document.render_truncated;
         for (block_index, block) in document.blocks.iter().enumerate() {
             let BlockKind::Heading(level) = &block.kind else { continue };
             let Some(anchor) = &block.anchor else { continue };
+            if entries.len() == MAX_HEADINGS {
+                complete = false;
+                break;
+            }
             while parents.last().is_some_and(|parent| entries[*parent].level >= *level) {
                 parents.pop();
             }
@@ -46,7 +53,7 @@ impl Outline {
         Self {
             entries,
             collapsed: BTreeSet::new(),
-            complete: !document.source_truncated && !document.render_truncated,
+            complete,
         }
     }
 

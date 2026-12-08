@@ -132,22 +132,22 @@ impl Document {
         let page=unsafe{(self.api.load_page)(self.doc,index as i32)};
         if page.is_null(){return Err(bad("PDFium page unavailable"))} Ok(Page{doc:self,page})
     }
-    pub fn raster(&self, index: u32, edge: u32, band: Option<crate::decoder::PdfBand>) -> io::Result<Raster> {
+    pub fn raster(&self, index: u32, edge: u32, tile: Option<crate::decoder::PdfTile>) -> io::Result<Raster> {
         let page = self.page(index)?;
         let (w, h) = page.size()?;
-        let rotation = band.map_or(0, |band| i32::from(band.rotation / 90));
-        let (mut clip_width, mut clip_height) = if rotation % 2 == 0 { (w, h) } else { (h, w) };
-        if let Some(tile) = band {
-            let long_edge = if tile.band.vertical { &mut clip_height } else { &mut clip_width };
-            *long_edge /= f32::from(tile.band.count);
-        }
-        let (width, height) = fm_platform_windows::pdf_preview::fit_page(clip_width, clip_height, edge)?;
-        let (mut x, mut y, mut full_width, mut full_height) = (0, 0, width as i32, height as i32);
-        if let Some(tile) = band {
-            let (offset, length) = if tile.band.vertical { (&mut y, &mut full_height) } else { (&mut x, &mut full_width) };
-            *offset = -*length * i32::from(tile.band.index);
-            *length *= i32::from(tile.band.count);
-        }
+        let rotation = tile.map_or(0, |clip| i32::from(clip.rotation / 90));
+        let (oriented_width, oriented_height) = if rotation % 2 == 0 { (w, h) } else { (h, w) };
+        let (column, row, columns, rows) = tile.map_or((0, 0, 1, 1), |clip| {
+            let cell = clip.tile;
+            (i32::from(cell.column), i32::from(cell.row), i32::from(cell.columns), i32::from(cell.rows))
+        });
+        let (width, height) = fm_platform_windows::pdf_preview::fit_page(
+            oriented_width / columns as f32,
+            oriented_height / rows as f32,
+            edge,
+        )?;
+        let (x, y) = (-(width as i32) * column, -(height as i32) * row);
+        let (full_width, full_height) = (width as i32 * columns, height as i32 * rows);
         let mut bgra=vec![255;width as usize*height as usize*4];
         let bitmap=unsafe{(self.api.bitmap)(width as i32,height as i32,4,bgra.as_mut_ptr().cast(),width as i32*4)};
         if bitmap.is_null(){return Err(bad("PDFium bitmap unavailable"))}

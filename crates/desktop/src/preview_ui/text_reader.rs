@@ -96,6 +96,12 @@ impl State {
         self.body_focus.as_ref().is_some_and(|focus| focus.is_focused(w))
     }
     pub(crate)fn markdown_heading239(&self,source:&str,preferred:Option<usize>)->Option<usize>{let m=self.markdown239.as_ref()?.borrow();if m.source()!=source{return None}m.resolve(-f32::from(self.vertical.offset().y),f32::from(self.vertical.max_offset().height),preferred)}
+    pub(super) fn top_source_byte(&self, source: &str) -> Option<usize> {
+        if self.source.as_ref() != source { return None; }
+        let y = -f32::from(self.vertical.offset().y);
+        let row = self.height_prefix.partition_point(|offset| *offset <= y).saturating_sub(1);
+        self.lines.get(row.min(self.lines.len().saturating_sub(1))).map(|line| line.start())
+    }
     pub(crate)fn scroll_to_byte239(&self,source:&str,byte:usize,w:&mut Window,cx:&mut App)->bool{
         if self.source.as_ref()!=source||byte>source.len()||!source.is_char_boundary(byte){return false;}
         let Some(index)=self.lines.partition_point(|line| line.start() <= byte).checked_sub(1)else{return false};let target=self.height_prefix.get(index).copied().unwrap_or(0.);self.vertical.set_offset(point(px(0.),px(-target)));w.refresh();cx.refresh_windows();true
@@ -141,6 +147,7 @@ impl State {
         self.layout_width=viewport_width;self.wrap=wrap;
     }
 }
+#[derive(Clone)]
 pub(super) struct FindMatches {
     pub hits: Rc<[std::ops::Range<usize>]>,
     pub active: Option<usize>,

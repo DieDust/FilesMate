@@ -672,11 +672,8 @@ impl PreviewWindow {
         if !self.pdf.set_quality(pdf_controls::quality(cx)) || self.pdf_page_size.is_none() {
             return;
         }
-        let base = self.pdf_base_bytes(&self.text, cx);
-        let pinned = self.pinned;
-        let retention = &mut self.retention;
-        self.pdf_reader.refresh_rasters(|bytes| retention.as_mut()
-            .is_some_and(|r| r.retain(pinned, base.saturating_add(bytes))), cx);
+        self.pdf_reader.refresh_rasters();
+        self.pdf_read_error = None;
         self.pdf_attempted = None;
         self.update_pdf_geometry(false);
         self.schedule_pdf_resolution(cx);
@@ -816,23 +813,8 @@ impl PreviewWindow {
     fn update_pdf_reader(&mut self, cx: &mut Context<Self>) {
         if !self.available || self.mode != PaneMode::Preview || self.pdf_page_size.is_none() { return; }
         if self.pdf_reader.plan(&self.pdf).is_some() {
-            match self.pdf_reader.schedule(&self.runtime,&self.file) {
-                pdf_reader_host::Schedule::Failed{error,..}=>{let _=self.retain_pdf_read_error(error.into(),cx);}
-                pdf_reader_host::Schedule::AwaitQuiet=>{
-                    let generation=self.pdf_document_generation;
-                    self.pdf_resize_task=Some(cx.spawn(async move|view,cx|{
-                        Timer::after(Duration::from_millis(150)).await;
-                        let _=view.update(cx,|s,cx|{
-                            if s.mode==PaneMode::Preview&&s.available&&s.pdf_document_generation==generation
-                                &&s.pdf_reader.plan(&s.pdf).is_some() {
-                                if let pdf_reader_host::Schedule::Failed{error,..}=s.pdf_reader.schedule_inner(&s.runtime,&s.file,true){
-                                    let _=s.retain_pdf_read_error(error.into(),cx);
-                                }
-                            }
-                        });
-                    }));
-                }
-                _=>{self.pdf_resize_task=None;}
+            if let pdf_reader_host::Schedule::Failed { error, .. } = self.pdf_reader.schedule(&self.runtime, &self.file) {
+                let _ = self.retain_pdf_read_error(error.into(), cx);
             }
         }
         self.loading_hint = self.pdf_reader.busy() && !self.pdf_reader.speculative();
@@ -915,7 +897,7 @@ impl PreviewWindow {
         self.data_ticket = None; self.loading = false; self.loading_hint = false; self.loading_task = None;
         let Some(pixels) = pixels else { self.pdf_read_error = Some(UiText::message("preview.pdf.page_unavailable")); return; };
         let edge = pixels.width.max(pixels.height);
-        let key = Key { page, rotation: self.pdf.rotation().degrees(), edge: self.pdf_request_edge, kind: Kind::Full, band: None };
+        let key = Key { page, rotation: self.pdf.rotation().degrees(), edge: self.pdf_request_edge, kind: Kind::Full, tile: None };
         let pinned = self.pinned; let retention = &mut self.retention;
         let rebound = self.pdf_reader.bind(&self.file, self.pdf_document_generation,
             |cache| retention.as_mut().is_some_and(|retention| retention.retain(pinned, base.saturating_add(cache))), cx);
@@ -1587,17 +1569,23 @@ impl PreviewWindow {
                           if let Some((_, image)) = self.pdf_reader.surface.images.get(&fm_application::preview_model::pdf_reader::Key {
                             page, rotation: self.pdf.rotation().degrees(), edge: 1,
                             kind: fm_application::preview_model::pdf_reader::Kind::Full,
-                            band: None,
+                            tile: None,
                         }) {
                             self.displayed = Some((self.file.clone(), page));
                             self.pdf_decoded = Some((page, self.pdf.rotation(), image.actual_edge()));
                           }
                         }
-                    } else if !was_spare && completion.reason == Some(fm_application::preview_model::pdf_reader::Reason::Budget) {
-                        self.pdf_read_error = Some(UiText::message("preview.retention_budget"));
-                    } else if completion.reason == Some(fm_application::preview_model::pdf_reader::Reason::Failed)
-                        && background_key.is_some_and(|key| key.kind == fm_application::preview_model::pdf_reader::Kind::Full && key.page == self.pdf.page()) {
-                        let _ = self.retain_pdf_read_error(text,cx);
+                    } else if !was_spare && background_key.is_some_and(|key| {
+                        key.kind == fm_application::preview_model::pdf_reader::Kind::Full
+                            && key.tile.is_none() && key.page == self.pdf.page()
+                            && self.pdf_reader.surface.images.best(&key).is_none()
+                    }) {
+                        use fm_application::preview_model::pdf_reader::Reason;
+                        if completion.reason == Some(Reason::Budget) {
+                            self.pdf_read_error = Some(UiText::message("preview.retention_budget"));
+                        } else if completion.reason == Some(Reason::Failed) {
+                            let _ = self.retain_pdf_read_error(text, cx);
+                        }
                     }
                     self.update_pdf_reader(cx); dirty = true;
                 }
@@ -2108,7 +2096,15 @@ impl PreviewWindow {
             edge: self.pdf_painting.map_or_else(|| self.pdf_viewport.map_or(1400, |viewport|
                 (viewport.width.max(viewport.height) * viewport.scale * self.image_zoom).ceil().clamp(500., 2000.) as u32), |painting| painting.render_edge),
             rotation: self.pdf.rotation().degrees(),
-            band: None,
+            tile: None,
+        };
+        let options = if self.pdf_page_size.is_none()
+            && file.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            // Present a readable first page, then refine using measured geometry.
+            fm_application::PdfPreviewOptions { edge: options.edge.min(1200), ..options }
+        } else {
+            options
         };
         self.pdf_request_edge = options.edge;
         self.image_request_edge = options.edge;
@@ -2692,7 +2688,7 @@ impl PreviewWindow {
         let overview_owner = cx.weak_entity();
         let selected = self.pdf.page();
         let body = if let Some(plan) = &plan {
-            self.pdf_reader.surface.pages(&plan.body, &plan.bands, theme, page_label, |info, visual| {
+            self.pdf_reader.surface.pages(&plan.body, &plan.tiles, theme, page_label, |info, visual| {
                 if overview {
                     let page = info.page;
                     let focus = overview_focus[&page].clone();
@@ -4527,7 +4523,7 @@ impl Render for PreviewWindow {
         let content = if let Some(anchor) = office_anchor {
             let viewport_inset = (crate::ui_style::CornerRadii::new(&t).surface * 0.3 + 2.).max(6.);
             div().flex().flex_col().flex_1().min_h_0().min_w_0().w_full()
-                // Keep the child inside the resize band and the preview outline.
+                // Keep the child inside the resize tile and the preview outline.
                 .when(!self.shows_office_content(), |d| d.p(px(viewport_inset)))
                 .child(div().relative().flex().flex_col().flex_1().min_h_0().min_w_0()
                     .w_full().child(content).child(anchor)).into_any_element()
@@ -4850,7 +4846,7 @@ impl Render for PreviewWindow {
             Some(items)
         } else if markdown_reading && !office_showing {
             capsule_flyout = self.reader_search_flyout(&reader, w, &t, cx);
-            let md_scroll = self.markdown_navigation.scroll(document_mode).clone();
+            let md_scroll = self.markdown_navigation.reading_scroll(document_mode);
             let max_y = f32::from(md_scroll.max_offset().height).max(0.);
             let scrollable = max_y > 1.;
             let scroll_ratio = if scrollable {
@@ -4886,11 +4882,8 @@ impl Render for PreviewWindow {
                 scroll_ratio,
                 scrollable,
                 std::rc::Rc::new(move |dir, window, _| {
-                    let max = f32::from(step_scroll.max_offset().height).max(0.);
                     let vp = f32::from(step_scroll.bounds().size.height).max(160.);
-                    let cur = (-f32::from(step_scroll.offset().y)).clamp(0., max);
-                    let next = (cur + dir * (vp * 0.35)).clamp(0., max);
-                    step_scroll.set_offset(point(px(0.), px(-next)));
+                    step_scroll.step(px(dir * vp * 0.35));
                     window.refresh();
                 }),
                 std::rc::Rc::new(move |bottom, window, _| {

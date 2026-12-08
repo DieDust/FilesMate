@@ -59,19 +59,23 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderKey { pub revision: u64, pub page: u32, pub rotation: Rotation, pub edge: u32 }
 
-/// One equal-height or equal-width slice in display orientation.
+/// One rectangular grid cell in the rotated page's display orientation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub struct Band {
-    pub index: u16,
-    pub count: u16,
-    pub vertical: bool,
+pub struct Tile {
+    pub column: u16,
+    pub row: u16,
+    pub columns: u16,
+    pub rows: u16,
 }
-
-impl Band {
+impl Tile {
     pub const MAX_COUNT: u16 = 1024;
 
     pub fn valid(self) -> bool {
-        (2..=Self::MAX_COUNT).contains(&self.count) && self.index < self.count
+        (1..=Self::MAX_COUNT).contains(&self.columns)
+            && (1..=Self::MAX_COUNT).contains(&self.rows)
+            && (self.columns > 1 || self.rows > 1)
+            && self.column < self.columns
+            && self.row < self.rows
     }
 }
 
@@ -291,16 +295,17 @@ mod tests {
     }
     #[test]
     fn dpi_is_applied_once_and_physical_budgets_cover_portrait_square_and_wide_pages() {
+        let (edge_limit, pixel_limit, _) = Quality::Standard.limits();
         for scale in [1.,1.25,1.5,1.75,2.,2.5,3.] {
             let p = Painting::new(Size::new(600.,800.),Viewport::new(600.,800.,scale),Mode::Percent(100),Rotation::R0).unwrap();
             assert_eq!(p.page_size,Size::new(600.,800.));
             assert_eq!(p.requested_edge,(800_f32 * scale).ceil() as u32);
-            assert!(p.render_edge <= 2000 && u64::from(p.pixel_size.width)*u64::from(p.pixel_size.height) <= 2_000_000);
+            assert!(p.render_edge <= edge_limit && u64::from(p.pixel_size.width)*u64::from(p.pixel_size.height) <= pixel_limit);
             if scale <= 2. { assert_eq!(p.render_edge,p.requested_edge); assert!(!p.limited); }
         }
         for page in [Size::new(1000.,1000.),Size::new(100.,10000.),Size::new(10000.,100.)] {
             let p=Painting::new(page,Viewport::new(800.,600.,3.),Mode::Percent(400),Rotation::R0).unwrap();
-            assert!(p.limited && p.render_edge <= 2000);
+            assert!(p.limited && p.render_edge <= edge_limit);
             assert!(u64::from(p.pixel_size.width)*u64::from(p.pixel_size.height) <= MAX_RENDER_PIXELS);
             assert_eq!(p.page_size,Size::new(page.width*4.,page.height*4.));
         }

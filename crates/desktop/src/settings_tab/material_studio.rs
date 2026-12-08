@@ -17,7 +17,7 @@ use std::{
     rc::Rc,
 };
 
-fn l10n(zh: &'static str, tw: &'static str, en: &'static str, ja: &'static str) -> &'static str {
+pub(super) fn l10n(zh: &'static str, tw: &'static str, en: &'static str, ja: &'static str) -> &'static str {
     match current() {
         Language::ZhCn => zh,
         Language::ZhTw => tw,
@@ -84,6 +84,17 @@ fn style_description(style: WindowMaterialStyle) -> &'static str {
 
 fn preset_matches(preset: &WindowMaterialPreset, mat: &WindowMaterialSettings, opacity: u8) -> bool {
     mat.style == preset.style && opacity == preset.opacity
+}
+
+fn apply_preset(prefs: &mut fm_settings::Preferences, preset: WindowMaterialPreset, mut material: WindowMaterialSettings) {
+    prefs.background_opacity = preset.opacity;
+    material.style = preset.style;
+    if material.has_background_image() {
+        material.image_opacity = preset.image_opacity;
+        material.image_brightness = preset.image_brightness;
+        material.image_blur = preset.image_blur;
+    }
+    prefs.set_window_material(material);
 }
 
 fn ratio_to_value(bounds: Bounds<Pixels>, x: Pixels, min: i32, max: i32) -> Option<i32> {
@@ -278,15 +289,8 @@ impl Browser {
                         s.preferences.update(cx, |pref_state, cx| {
                             pref_state.change(
                                 |p| {
-                                    p.background_opacity = preset.opacity;
-                                    let mut next_mat = p.window_material();
-                                    next_mat.style = preset.style;
-                                    if next_mat.has_background_image() {
-                                        next_mat.image_opacity = preset.image_opacity;
-                                        next_mat.image_brightness = preset.image_brightness;
-                                        next_mat.image_blur = preset.image_blur;
-                                    }
-                                    p.set_window_material(next_mat);
+                                    let material = p.window_material();
+                                    apply_preset(p, preset, material);
                                 },
                                 cx,
                             );
@@ -420,6 +424,7 @@ impl Browser {
 
         let pick_btn_bg = ui_style::surface(&t, t.accent);
         let pick_btn_hover = ui_style::surface(&t, ui_style::blend(t.on_accent, t.accent, 0.12));
+        let pick_page = state.downgrade();
         let pick_btn = div()
             .id("material-pick-wallpaper")
             .h(px(d.control_height.min(30.)))
@@ -437,7 +442,8 @@ impl Browser {
             .justify_center()
             .child(l10n("选择图片…", "選擇圖片…", "Choose image…", "画像を選択…"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|s, _, _, cx| {
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let page = pick_page.clone();
                 let prompt = l10n(
                     "选择窗口背景图片 (PNG / JPG / WebP / BMP)",
                     "選擇視窗背景圖片 (PNG / JPG / WebP / BMP)",
@@ -453,42 +459,15 @@ impl Browser {
                     },
                     cx,
                 );
-                cx.spawn(async move |browser, cx| {
+                cx.spawn_in(window, async move |browser, cx| {
                     if let Ok(Ok(Some(paths))) = receiver.await
-                        && let Some(chosen) = paths.first()
+                        && let Some(chosen) = paths.into_iter().next()
+                        && let Some(page) = page.upgrade()
                     {
-                        let ext = chosen
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        let valid_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
-                        let chosen_str = chosen.to_string_lossy().into_owned();
-                        let _ = browser.update(cx, |host, cx| {
-                            host.preferences.update(cx, |pref_state, cx| {
-                                if !valid_ext {
-                                    pref_state.notice = l10n(
-                                        "请选择 PNG、JPG、WebP 或 BMP 格式的图片文件。",
-                                        "請選擇 PNG、JPG、WebP 或 BMP 格式的圖片檔案。",
-                                        "Please select a PNG, JPG, WebP, or BMP image.",
-                                        "PNG・JPG・WebP・BMP 形式の画像ファイルを選択してください。",
-                                    )
-                                    .to_owned();
-                                    cx.notify();
-                                    return;
-                                }
-                                pref_state.change(
-                                    |p| {
-                                        let mut next_mat = p.window_material();
-                                        next_mat.background_image = Some(chosen_str);
-                                        if next_mat.image_opacity == 0 {
-                                            next_mat.image_opacity = 42;
-                                        }
-                                        p.set_window_material(next_mat);
-                                    },
-                                    cx,
-                                );
-                            });
+                        let _ = browser.update_in(cx, |host, window, cx| {
+                            if host.active_settings_presentation().as_ref() == Some(&page) {
+                                host.begin_wallpaper_edit(page, chosen, None, window.viewport_size(), cx);
+                            }
                         });
                     }
                 })
@@ -496,6 +475,14 @@ impl Browser {
                 cx.stop_propagation();
             }));
 
+        let edit_btn = has_img.then(|| {
+            let page = state.clone();
+            let path = std::path::PathBuf::from(&img_path);
+            let crop = mat.image_crop;
+            let viewport = window.viewport_size();
+            self.settings_button(76310, l10n("编辑图片", "編輯圖片", "Edit image", "画像を編集"), true,
+                move |host, cx| host.begin_wallpaper_edit(page.clone(), path.clone(), crop, viewport, cx), cx)
+        });
         let clear_hover = ui_style::command_hover_surface(&t, false);
         let clear_btn = has_img.then(|| {
             div()
@@ -519,11 +506,7 @@ impl Browser {
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.preferences.update(cx, |pref_state, cx| {
                         pref_state.change(
-                            |p| {
-                                let mut next_mat = p.window_material();
-                                next_mat.background_image = None;
-                                p.set_window_material(next_mat);
-                            },
+                            |p| apply_preset(p, MATERIAL_PRESETS[0], WindowMaterialSettings::default()),
                             cx,
                         );
                     });
@@ -535,13 +518,14 @@ impl Browser {
             .w_full()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .child(preview_box)
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -574,11 +558,13 @@ impl Browser {
             )
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(pick_btn)
+                    .children(edit_btn)
                     .children(clear_btn),
             );
 

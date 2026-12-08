@@ -1410,15 +1410,18 @@ pub(crate) fn mount(
             let prefs = &s.preferences.read(cx).prefs;
             (prefs.window_material(), prefs.background_opacity)
         };
-        let wallpaper_active = s.is_primary
+        let uses_backdrop = s.is_primary && !s.is_picker();
+        let wallpaper_active = uses_backdrop
             && window_material.has_background_image()
             && window_material.image_opacity > 0;
-        let backdrop = if s.is_primary && s.workspace.is_none() {
+        let backdrop = if uses_backdrop && s.workspace.is_none() {
             crate::window_material::render_backdrop_layers(&window_material, window_opacity, &theme, cx)
         } else {
             None
         };
-        let canvas = if backdrop.is_some() {
+        let canvas = if s.is_picker() {
+            ui_style::picker_canvas(&theme)
+        } else if backdrop.is_some() {
             transparent_black()
         } else {
             ui_style::layered_canvas(&theme, theme.canvas, wallpaper_active)
