@@ -1682,8 +1682,13 @@ impl Browser {
             menu.add(62813, fm_settings::localization::tr("重命名"), Glyph::Rename.into(),
                 permission.can_write(), bound(Self::remote_drawer_begin_rename));
             menu.shortcut("F2");
-            menu.add(62814, l10n("移入对方回收站", "移入對方資源回收筒", "Move to remote Recycle Bin", "リモートのごみ箱に移動"),
-                Glyph::Recycle.into(), permission.can_recycle(), bound(Self::remote_drawer_recycle_selected));
+            let remove_label = if matches!(source, fm_transfer::RemoteSource::FmLink { .. }) {
+                l10n("移入对方回收站", "移入對方資源回收筒", "Move to remote Recycle Bin", "リモートのごみ箱に移動")
+            } else {
+                l10n("从服务器删除…", "從伺服器刪除…", "Delete from server…", "サーバーから削除…")
+            };
+            menu.add(62814, remove_label, Glyph::Recycle.into(), permission.can_recycle(),
+                bound(Self::remote_drawer_recycle_selected));
             menu.shortcut("Del");
         } else {
             menu.add(62815, fm_settings::localization::tr("新建文件夹"), Glyph::NewFolder.into(),

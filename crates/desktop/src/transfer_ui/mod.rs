@@ -1726,41 +1726,85 @@ impl Browser {
     }
 
     pub(crate) fn remote_drawer_recycle_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone() else {
+        let drawer = &self.transfer_ui.remote_drawer;
+        if !drawer.permission.can_recycle() {
             return;
-        };
-        let is_dir = self
-            .transfer_ui
-            .remote_drawer
-            .entries
-            .iter()
-            .find(|e| e.rel_path == sel)
-            .is_some_and(|e| e.is_dir);
-        let Some(svc) = self.transfer_ui.service.clone() else {
+        }
+        let Some(source) = drawer.source.clone() else { return };
+        let Some(entry) = drawer.entries.iter().find(|entry| {
+            drawer.selected_rel.as_deref() == Some(entry.rel_path.as_str())
+        }).cloned() else { return };
+        let root_id = drawer.current_root_id.clone();
+        let recycle = matches!(source, RemoteSource::FmLink { .. });
+        if recycle {
+            self.remove_remote_item(source, root_id, entry, true, cx);
             return;
-        };
-        let Some(source) = self.transfer_ui.remote_drawer.source.clone() else {
-            return;
-        };
-        let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
-        let rx = svc.remote_recycle_or_delete(source, rid, vec![(sel, is_dir)]);
-        cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| {
-                match res {
-                    Ok(Ok(())) => {
-                        s.record_transfer_notice("已发送删除信号（默认移入对方回收站）".into(), cx);
-                        s.remote_drawer_refresh(cx);
-                    }
-                    Ok(Err(e)) => {
-                        s.transfer_ui.remote_drawer.error = Some(e);
-                        cx.notify();
-                    }
-                    Err(_) => {}
+        }
+
+        let Some(owner) = self.session_window else { return };
+        let browser = cx.weak_entity();
+        let title = self.transfer_ui.remote_drawer.title.clone();
+        cx.defer(move |cx| {
+            let details = format!("{title}\n{}", entry.rel_path);
+            let Ok(response) = owner.update(cx, |_, window, cx| window.prompt(
+                PromptLevel::Warning,
+                l10n(
+                    "从服务器删除此项？", "從伺服器刪除此項目？",
+                    "Delete this item from the server?", "サーバーからこの項目を削除しますか？",
+                ),
+                Some(&details),
+                &[
+                    PromptButton::cancel(fm_settings::localization::tr("取消")),
+                    PromptButton::new(fm_settings::localization::tr("删除")),
+                ],
+                cx,
+            )) else { return };
+            cx.spawn(async move |cx| {
+                if !matches!(response.await, Ok(1)) {
+                    return;
                 }
+                let _ = browser.update(cx, |host, cx| {
+                    let drawer = &host.transfer_ui.remote_drawer;
+                    if drawer.open && drawer.permission.can_recycle()
+                        && drawer.source.as_ref() == Some(&source) && drawer.current_root_id == root_id
+                        && drawer.entries.iter().any(|item| item.rel_path == entry.rel_path && item.is_dir == entry.is_dir)
+                    {
+                        host.remove_remote_item(source, root_id, entry, false, cx);
+                    }
+                });
+            }).detach();
+        });
+    }
+
+    fn remove_remote_item(
+        &mut self,
+        source: RemoteSource,
+        root_id: String,
+        entry: RemoteEntry,
+        recycle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = &self.transfer_ui.service else { return };
+        let response = service.remote_recycle_or_delete(source, root_id, vec![(entry.rel_path, entry.is_dir)]);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            let _ = this.update(cx, |host, cx| match result {
+                Ok(Ok(())) => {
+                    let notice = if recycle {
+                        l10n("已移到对方回收站", "已移到對方資源回收筒", "Moved to the remote Recycle Bin", "リモートのごみ箱に移動しました")
+                    } else {
+                        l10n("已从服务器删除", "已從伺服器刪除", "Deleted from the server", "サーバーから削除しました")
+                    };
+                    host.record_transfer_notice(format!("{notice} · {}", entry.name), cx);
+                    host.remote_drawer_refresh(cx);
+                }
+                Ok(Err(error)) => {
+                    host.transfer_ui.remote_drawer.error = Some(error);
+                    cx.notify();
+                }
+                Err(_) => {}
             });
-        })
-        .detach();
+        }).detach();
     }
 
     pub(crate) fn remote_drawer_upload_local_paths(

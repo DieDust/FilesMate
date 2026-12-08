@@ -91,6 +91,7 @@ impl HistoryPanel {
                         .child(ui_style::glyph(Glyph::Share, 13., t.accent))
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .text_size(px(t.details_font_size))
                                 .child(message.clone()),
