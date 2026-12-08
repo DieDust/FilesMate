@@ -28,6 +28,7 @@ pub struct Input {
     pub theme: Entity<ThemeSnapshot>,
     pub chrome: bool,
     pub role: InputRole,
+    pub(crate) compact_chrome: bool,
     pdf_page_alignment: bool,
     pdf_zoom_edit: bool,
     pub(crate) inline_name_size: Option<f32>,
@@ -101,6 +102,7 @@ impl Input {
             theme,
             chrome: true,
             role: InputRole::Standard,
+            compact_chrome: false,
             pdf_page_alignment: false,
             pdf_zoom_edit: false,
             inline_name_size: None,
@@ -215,7 +217,11 @@ impl Input {
         let t = self.theme.read(cx);
         match self.role {
             InputRole::InlineName => self.inline_name_size.unwrap_or(t.font_size),
-            InputRole::ChromeField => crate::chrome_ui::ChromeRoles::NAVIGATION,
+            InputRole::ChromeField => if self.compact_chrome {
+                t.font_size
+            } else {
+                crate::chrome_ui::ChromeRoles::NAVIGATION
+            },
             InputRole::Standard | InputRole::LocalQuery => t.font_size,
             InputRole::PdfControl => if self.chrome { (t.details_font_size - 0.5).clamp(11.5, 13.) } else { 11. },
             InputRole::PreviewFind => t.details_font_size,
@@ -458,7 +464,11 @@ impl Render for Input {
             } else if self.role == InputRole::QuickQuery {
                 crate::ui_style::Metrics::new(&t).quick_query_height
             } else if self.role == InputRole::ChromeField {
-                crate::chrome_ui::metrics(&t).input_height - 2.
+                if self.compact_chrome {
+                    (crate::ui_style::Metrics::new(&t).control_height - 2.).max(22.)
+                } else {
+                    crate::chrome_ui::metrics(&t).input_height - 2.
+                }
             } else if self.role == InputRole::InlineName {
                 (self.font_size(cx) * 1.5).ceil() + 4.
             } else if self.role == InputRole::SettingsQuery { crate::ui_style::Typography::CONTROL_HEIGHT
@@ -469,7 +479,7 @@ impl Render for Input {
             } else if self.role == InputRole::SettingsControl {
                 crate::ui_style::Typography::CONTROL_HEIGHT
             } else { crate::ui_style::Metrics::new(&t).input_height }))
-            .px(px(if self.role == InputRole::PdfControl { if self.chrome { 4. } else { 1. } } else if self.role == InputRole::QuickQuery { 0. } else if self.role == InputRole::InlineName { INLINE_NAME_INSET } else if self.role == InputRole::SettingsQuery { 2. } else { 8. }))
+            .px(px(if self.role == InputRole::PdfControl { if self.chrome { 4. } else { 1. } } else if self.role == InputRole::QuickQuery { 0. } else if self.role == InputRole::InlineName { INLINE_NAME_INSET } else if self.role == InputRole::SettingsQuery { 2. } else if self.role == InputRole::ChromeField && self.compact_chrome { 4. } else { 8. }))
             .font(crate::ui_style::font(&t))
             .text_size(px(self.font_size(cx)))
             .flex()
@@ -703,7 +713,8 @@ impl Element for InputElement {
                 f32::from(bounds.size.width), f32::from(line.width)))
         };
         let quick = i.role == InputRole::QuickQuery;
-        let sel_inset = if quick { px(2.) } else { px(0.) };
+        let compact_chrome = i.role == InputRole::ChromeField && i.compact_chrome;
+        let sel_inset = if quick { px(2.) } else if compact_chrome { px(1.) } else { px(0.) };
         let s = &i.buffer.selection;
         let selection = (!s.is_empty()).then(|| {
             let mut q = fill(
@@ -719,8 +730,8 @@ impl Element for InputElement {
                 ),
                 rgb(t.selected),
             );
-            if quick {
-                q.corner_radii = Corners::all(px(4.));
+            if quick || compact_chrome {
+                q.corner_radii = Corners::all(px(if quick { 4. } else { 3. }));
             }
             q
         });

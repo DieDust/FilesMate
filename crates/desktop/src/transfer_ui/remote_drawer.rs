@@ -319,12 +319,21 @@ impl Browser {
                         .id("remote-addr-editor-slot")
                         .flex_1()
                         .min_w_0()
-                        .h(px((m.control_height - 6.).max(20.)))
+                        .h_full()
                         .flex()
                         .items_center()
                         .gap(px(4.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().flex_1().min_w_0().h_full().child(address_input.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .child(address_input.clone()),
+                        )
                         .child(
                             slim_header_icon_btn(
                                 "remote-addr-go",

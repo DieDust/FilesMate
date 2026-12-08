@@ -26,6 +26,9 @@ pub(crate) use audio_ui::{audio_default_size, is_audio_file};
 pub fn waveform_worker() -> i32 { waveform::worker() }
 pub struct MediaView {
     file: LocatedFile,
+    /// Original file that the host attached this `MediaView` for, so playlist track
+    /// switches (next/prev/click) are not wiped out when the host re-syncs its selection.
+    source_file: LocatedFile,
     theme: Entity<ThemeSnapshot>,
     runtime: Runtime,
     events: crate::preview_window::event_pump::EventPump,
@@ -120,6 +123,7 @@ impl MediaView {
         initial_playlist.seed_with(&file, is_audio_file(&file.path));
         Self {
             session: Session::new(next(), file.path.clone()),
+            source_file: file.clone(),
             file,
             theme,
             runtime,
@@ -298,8 +302,17 @@ impl MediaView {
             }
             return false;
         };
-        if slot.as_ref().is_some_and(|v| v.read(cx).file == *file) {
-            return false;
+        if let Some(existing) = slot.as_ref() {
+            let matches_current = {
+                let m = existing.read(cx);
+                m.file == *file || m.source_file == *file
+            };
+            if matches_current {
+                if existing.read(cx).source_file != *file {
+                    existing.update(cx, |m, _| m.source_file = file.clone());
+                }
+                return false;
+            }
         }
         if let Some(old) = slot.take() {
             old.update(cx, |m, cx| m.deactivate(cx));

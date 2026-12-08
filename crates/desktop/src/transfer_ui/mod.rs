@@ -329,6 +329,7 @@ impl RemoteDrawerState {
             );
             value.chrome = false;
             value.role = input::InputRole::ChromeField;
+            value.compact_chrome = true;
             value
         });
         Self {

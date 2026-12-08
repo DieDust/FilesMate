@@ -992,6 +992,7 @@ impl SearchPanel {
             let side = s.quick_side_body(side_width, extent.result_height, inspector, w, cx)
                 .map(|pane| quick_enter(if actions_open { "quick-actions-entry" } else { "quick-preview-entry" },
                     div().h(px(extent.result_height)).min_w_0().min_h_0()
+                        .flex().flex_col().overflow_hidden()
                         .when(actions_open, |d| d.w_full())
                         .when(!actions_open, |d| d.w(px(side_width)).flex_none())
                         .child(pane), &t, 2.));

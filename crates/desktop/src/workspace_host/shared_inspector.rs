@@ -713,10 +713,12 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                 let height = f32::from(b.size.height);
                                 let viewport = fm_application::preview_model::pdf::Viewport::new(
                                     f32::from(b.size.width), height, w.scale_factor());
-                                if !office_showing && (pdf_viewport != Some(viewport) || (height - preview_height_cell.get()).abs() > 0.5) {
+                                let height_changed = (height - preview_height_cell.get()).abs() > 0.5;
+                                if !office_showing && (pdf_viewport != Some(viewport) || height_changed) {
                                     preview_height_cell.set(height);
                                     cx.defer(move |cx| { let _ = preview_height_owner.update(cx, |s, cx| {
                                         super::inspector_pdf::measured(s, preview_session, viewport, cx);
+                                        if height_changed { cx.notify(); }
                                     }); });
                                 }
                             }, |_, _, _, _| {},
