@@ -902,7 +902,7 @@ impl Browser {
                 }
             }
             // 2. Otherwise first online LAN peer
-            if let Some(peer) = self.transfer_ui.snapshot.nearby_peers().next() {
+            if let Some(peer) = self.transfer_ui.snapshot.peers.iter().find(|p| p.online) {
                 self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
                 return;
             }
