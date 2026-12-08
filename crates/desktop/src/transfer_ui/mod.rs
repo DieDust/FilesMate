@@ -4,6 +4,7 @@ mod hub_window;
 mod popovers;
 mod remote_drawer;
 mod sidebar_group;
+mod sidebar_menu;
 
 pub(crate) use hub_window::HubTab;
 
@@ -186,12 +187,17 @@ pub(crate) enum RemoteInlineAction {
 #[derive(Clone, Debug)]
 pub(crate) struct RemotePreviewState {
     pub file_name: String,
-    #[allow(dead_code)]
     pub rel_path: String,
     pub size: u64,
-    pub loading: bool,
-    pub text_preview: Option<String>,
-    pub error: Option<String>,
+    pub content: RemotePreviewContent,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RemotePreviewContent {
+    Loading,
+    Text { text: String, truncated: bool },
+    Unsupported,
+    Error(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,7 +305,6 @@ pub(crate) struct RemoteDrawerState {
     pub selected_rel: Option<String>,
     pub sort_col: RemoteSortCol,
     pub sort_asc: bool,
-    pub context_menu: Option<(Point<Pixels>, Option<String>)>,
     pub focus: FocusHandle,
     pub loading: bool,
     pub error: Option<String>,
@@ -310,6 +315,7 @@ pub(crate) struct RemoteDrawerState {
     pub inline_action: Option<RemoteInlineAction>,
     pub inline_input: Entity<input::Input>,
     pub preview: Option<RemotePreviewState>,
+    preview_request_id: u64,
     pub history: Vec<(String, String)>,
     pub history_pos: usize,
 }
@@ -352,7 +358,6 @@ impl RemoteDrawerState {
             selected_rel: None,
             sort_col: RemoteSortCol::Name,
             sort_asc: true,
-            context_menu: None,
             focus: cx.focus_handle(),
             loading: false,
             error: None,
@@ -369,6 +374,7 @@ impl RemoteDrawerState {
             inline_action: None,
             inline_input: cx.new(|cx| input::Input::new("", theme.clone(), cx)),
             preview: None,
+            preview_request_id: 0,
             history: Vec::new(),
             history_pos: 0,
         }
@@ -896,7 +902,7 @@ impl Browser {
                 }
             }
             // 2. Otherwise first online LAN peer
-            if let Some(peer) = self.transfer_ui.snapshot.peers.iter().find(|p| p.online) {
+            if let Some(peer) = self.transfer_ui.snapshot.nearby_peers().next() {
                 self.send_paths_to_peer(peer.id.clone(), sources, None, cx);
                 return;
             }
@@ -990,13 +996,13 @@ impl Browser {
             return;
         }
         let rd = &mut self.transfer_ui.remote_drawer;
-        if rd.open || rd.active || rd.address_editing || rd.context_menu.is_some() || rd.root_picker_open {
+        if rd.open || rd.active || rd.address_editing || rd.root_picker_open {
             rd.open = false;
             rd.active = false;
             rd.address_editing = false;
-            rd.context_menu = None;
             rd.root_picker_open = false;
             rd.inline_action = None;
+            rd.preview = None;
             cx.notify();
         }
     }
@@ -1055,7 +1061,6 @@ impl Browser {
         if self.transfer_ui.remote_drawer.active != active {
             self.transfer_ui.remote_drawer.active = active;
             if !active {
-                self.transfer_ui.remote_drawer.context_menu = None;
                 self.transfer_ui.remote_drawer.root_picker_open = false;
                 self.transfer_ui.remote_drawer.address_editing = false;
             }
@@ -1124,7 +1129,6 @@ impl Browser {
         self.transfer_ui.remote_drawer.active = true;
         self.transfer_ui.remote_drawer.address_editing = true;
         self.transfer_ui.remote_drawer.root_picker_open = false;
-        self.transfer_ui.remote_drawer.context_menu = None;
         self.transfer_ui.remote_drawer.error = None;
         let addr_input = self.transfer_ui.remote_drawer.address_input.clone();
         addr_input.update(cx, |i, cx| {
@@ -1174,7 +1178,6 @@ impl Browser {
             || self.transfer_ui.remote_drawer.root_picker_open
             || self.transfer_ui.remote_drawer.address_editing
             || self.transfer_ui.remote_drawer.inline_action.is_some()
-            || self.transfer_ui.remote_drawer.context_menu.is_some()
             || self.transfer_ui.remote_drawer.preview.is_some();
         self.transfer_ui.quick_send_open = false;
         self.transfer_ui.queue_open = false;
@@ -1183,7 +1186,6 @@ impl Browser {
         self.transfer_ui.remote_drawer.root_picker_open = false;
         self.transfer_ui.remote_drawer.address_editing = false;
         self.transfer_ui.remote_drawer.inline_action = None;
-        self.transfer_ui.remote_drawer.context_menu = None;
         self.transfer_ui.remote_drawer.preview = None;
         if had {
             cx.notify();
@@ -1666,7 +1668,6 @@ impl Browser {
         if !self.transfer_ui.remote_drawer.permission.can_write() {
             return;
         }
-        self.transfer_ui.remote_drawer.context_menu = None;
         self.transfer_ui.remote_drawer.inline_action = Some(RemoteInlineAction::NewFolder);
         self.transfer_ui
             .remote_drawer
@@ -1684,7 +1685,6 @@ impl Browser {
         if !self.transfer_ui.remote_drawer.permission.can_write() {
             return;
         }
-        self.transfer_ui.remote_drawer.context_menu = None;
         if let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone()
             && let Some(entry) = self
                 .transfer_ui
@@ -1832,9 +1832,15 @@ impl Browser {
     }
 
     pub(crate) fn remote_drawer_download_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone() else {
+        if let Some(rel_path) = self.transfer_ui.remote_drawer.selected_rel.clone() {
+            self.remote_drawer_download(rel_path, cx);
+        }
+    }
+
+    fn remote_drawer_download(&mut self, sel: String, cx: &mut Context<Self>) {
+        if !self.transfer_ui.remote_drawer.permission.can_browse() {
             return;
-        };
+        }
         let entry = self
             .transfer_ui
             .remote_drawer
@@ -1913,40 +1919,48 @@ impl Browser {
             return;
         };
         let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
-        self.transfer_ui.remote_drawer.preview = Some(RemotePreviewState {
-            file_name: entry.name.clone(),
+        let drawer = &mut self.transfer_ui.remote_drawer;
+        drawer.preview_request_id = drawer.preview_request_id.wrapping_add(1);
+        let request_id = drawer.preview_request_id;
+        drawer.preview = Some(RemotePreviewState {
+            file_name: entry.name,
             rel_path: entry.rel_path.clone(),
             size: entry.size,
-            loading: true,
-            text_preview: None,
-            error: None,
+            content: RemotePreviewContent::Loading,
         });
         cx.notify();
-        let rx = svc.remote_read_preview(source, rid, entry.rel_path, 64 * 1024);
+        const PREVIEW_BYTES: usize = 64 * 1024;
+        const PREVIEW_CHARS: usize = 6000;
+        let rx = svc.remote_read_preview(source, rid, entry.rel_path, PREVIEW_BYTES);
         cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| {
-                if let Some(pv) = &mut s.transfer_ui.remote_drawer.preview {
-                    pv.loading = false;
-                    match res {
-                        Ok(Ok(bytes)) => {
-                            let is_binary = bytes.iter().take(512).any(|&b| b == 0);
-                            if is_binary {
-                                pv.text_preview = Some(format!(
-                                    "[二进制/媒体文件 · 已流式拉取前 {} 字节，点击下方「下载到本地」可完整查看]",
-                                    bytes.len()
-                                ));
-                            } else {
-                                let text = String::from_utf8_lossy(&bytes);
-                                let clipped: String = text.chars().take(6000).collect();
-                                pv.text_preview = Some(clipped);
-                            }
+            let content = match rx.await {
+                Ok(Ok(bytes)) => {
+                    let truncated = bytes.len() == PREVIEW_BYTES
+                        && (entry.size == 0 || entry.size > bytes.len() as u64);
+                    if let Some(text) = fm_preview::decode_text_sample(&bytes, truncated) {
+                        let mut chars = text.chars();
+                        let text = chars.by_ref().take(PREVIEW_CHARS).collect();
+                        RemotePreviewContent::Text {
+                            text,
+                            truncated: truncated || chars.next().is_some(),
                         }
-                        Ok(Err(e)) => pv.error = Some(e),
-                        Err(_) => pv.error = Some("流式预览中断".into()),
+                    } else {
+                        RemotePreviewContent::Unsupported
                     }
                 }
-                cx.notify();
+                Ok(Err(error)) => RemotePreviewContent::Error(error),
+                Err(_) => RemotePreviewContent::Error(l10n(
+                    "流式预览中断", "串流預覽中斷", "Streaming preview interrupted", "プレビューの取得が中断されました"
+                ).into()),
+            };
+            let _ = this.update(cx, |s, cx| {
+                let drawer = &mut s.transfer_ui.remote_drawer;
+                if drawer.preview_request_id == request_id
+                    && let Some(preview) = drawer.preview.as_mut()
+                {
+                    preview.content = content;
+                    cx.notify();
+                }
             });
         })
         .detach();

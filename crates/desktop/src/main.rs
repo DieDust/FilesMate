@@ -1599,6 +1599,9 @@ impl Browser {
             // Recomputing with raw theme row heights here transiently moved the
             // viewport and cancelled a newly opened inline rename before paint.
             s.last_row_height = skin.row_height;
+            if s.is_primary && let Some(service) = &s.transfer_ui.service {
+                service.set_web_drop_theme(&skin);
+            }
             record(serde_json::json!({"event":"window_theme","hwnd":s.native_handle,"snapshot":theme.read(cx)}));cx.notify();
         }).detach();
         cx.observe(&q, |_, _, cx| cx.notify()).detach();

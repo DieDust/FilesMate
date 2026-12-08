@@ -14,6 +14,7 @@ use crate::{
         format_bytes, now_ms,
     },
 };
+use fm_contracts::{Skin, ThemeSnapshot};
 use http::StatusCode;
 use std::{
     collections::HashSet,
@@ -341,17 +342,20 @@ pub async fn start_web_drop(
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
 ) -> Result<ActiveWebDrop, String> {
-    start_web_drop_with_texts(bind_ip, host_alias, files, Vec::new(), upload_target_dir, callbacks)
-        .await
+    start_web_drop_with_texts(
+        bind_ip, host_alias, files, Vec::new(), upload_target_dir, callbacks, Arc::default(),
+    )
+    .await
 }
 
-pub async fn start_web_drop_with_texts(
+pub(crate) async fn start_web_drop_with_texts(
     bind_ip: Option<IpAddr>,
     host_alias: String,
     files: Vec<PathBuf>,
     initial_texts: Vec<WebDropTextItem>,
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
+    theme: Arc<RwLock<String>>,
 ) -> Result<ActiveWebDrop, String> {
     tokio::fs::create_dir_all(&upload_target_dir)
         .await
@@ -381,6 +385,7 @@ pub async fn start_web_drop_with_texts(
 
     let state = Arc::new(WebDropState {
         host_alias,
+        theme,
         token: token.clone(),
         shared: shared.clone(),
         texts: texts.clone(),
@@ -422,6 +427,7 @@ pub async fn start_web_drop_with_texts(
 
 struct WebDropState {
     host_alias: String,
+    theme: Arc<RwLock<String>>,
     token: String,
     shared: Arc<RwLock<Vec<SharedFileItem>>>,
     texts: Arc<RwLock<Vec<WebDropTextItem>>>,
@@ -540,6 +546,7 @@ async fn handle_api_state<S: AsyncWrite + Unpin>(
 
     let payload = serde_json::json!({
         "host": state.host_alias,
+        "themeCss": state.theme.read().map(|theme| theme.clone()).unwrap_or_default(),
         "files": items,
         "texts": texts,
         "recentUploads": recent_uploads,
@@ -978,11 +985,54 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub(crate) fn theme_css(theme: &ThemeSnapshot) -> String {
+    use std::fmt::Write as _;
+
+    let scheme = if theme.skin == Skin::Light { "light" } else { "dark" };
+    let mut css = format!(":root:not([data-theme]){{color-scheme:{scheme};");
+    for (name, color) in [
+        ("bg", theme.canvas),
+        ("surface", theme.panel),
+        ("surface-solid", theme.panel),
+        ("surface-soft", theme.raised),
+        ("surface-hover", theme.hover),
+        ("text", theme.text),
+        ("text-2", theme.text),
+        ("muted", theme.muted),
+        ("accent", theme.accent),
+        ("accent-2", theme.accent),
+        ("on-accent", theme.on_accent),
+        ("border", theme.border),
+        ("seg-bg", theme.raised),
+        ("seg-active", theme.selected),
+        ("danger", theme.danger),
+    ] {
+        let _ = write!(css, "--{name}:#{:06x};", color & 0xffffff);
+    }
+    for (name, color, alpha) in [
+        ("bg-grad-a", theme.accent, 0x1a),
+        ("bg-grad-b", theme.selected, 0x10),
+        ("accent-soft", theme.accent, 0x20),
+        ("accent-ring", theme.accent, 0x38),
+        ("danger-soft", theme.danger, 0x20),
+    ] {
+        let _ = write!(css, "--{name}:#{:06x}{alpha:02x};", color & 0xffffff);
+    }
+    let _ = write!(
+        css,
+        "--radius-card:{}px;--radius-item:{}px;}}",
+        theme.radius.clamp(0.0, 24.0).round() as u8,
+        (theme.radius * 0.8).clamp(0.0, 20.0).round() as u8,
+    );
+    css
+}
+
 fn render_webdrop_html(state: &WebDropState) -> String {
-    let alias = escape_html(&state.host_alias);
+    let theme = state.theme.read().map(|theme| theme.clone()).unwrap_or_default();
     WEBDROP_HTML_TEMPLATE
-        .replace("__HOST_ALIAS__", &alias)
+        .replace("__HOST_THEME__", &theme)
         .replace("__TOKEN__", &state.token)
+        .replace("__HOST_ALIAS__", &escape_html(&state.host_alias))
 }
 
 const WEBDROP_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
@@ -1006,6 +1056,7 @@ const WEBDROP_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
   --muted:#64748b;
   --accent:#2563eb;
   --accent-2:#0ea5e9;
+  --on-accent:#ffffff;
   --accent-soft:rgba(37,99,235,.10);
   --accent-ring:rgba(37,99,235,.22);
   --ok:#10b981;
@@ -1049,7 +1100,9 @@ const WEBDROP_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
     --seg-active:#1e2b45;
   }
 }
+:root[data-theme="light"]{color-scheme:light;}
 :root[data-theme="dark"]{
+  color-scheme:dark;
   --bg:#0b1120;
   --bg-grad-a:rgba(59,130,246,.22);
   --bg-grad-b:rgba(16,185,129,.14);
@@ -1158,7 +1211,7 @@ body{
 .badge{
   min-width:19px;height:19px;padding:0 6px;border-radius:999px;
   font-size:11px;font-weight:700;display:none;align-items:center;justify-content:center;
-  background:var(--accent);color:#fff;
+  background:var(--accent);color:var(--on-accent);
 }
 .badge.show{display:inline-flex;}
 .seg-btn:not(.active) .badge{background:var(--accent-soft);color:var(--accent);}
@@ -1188,7 +1241,7 @@ body{
 .btn:active{transform:scale(.96);opacity:.9;}
 .btn-primary{
   background:linear-gradient(135deg, var(--accent), var(--accent-2));
-  color:#fff;box-shadow:0 4px 14px var(--accent-ring);
+  color:var(--on-accent);box-shadow:0 4px 14px var(--accent-ring);
 }
 .btn-soft{
   background:var(--surface-soft);color:var(--text-2);border:1px solid var(--border);
@@ -1365,6 +1418,7 @@ body{
   .lan-chip{display:none;}
 }
 </style>
+<style id="host-theme">__HOST_THEME__</style>
 </head>
 <body>
 <div class="app">
@@ -1380,7 +1434,7 @@ body{
     </div>
     <div class="hero-actions">
       <span id="lan-chip" class="lan-chip">局域网直连</span>
-      <button type="button" id="btn-theme" class="icon-btn" title="切换深浅色" aria-label="切换深浅色">
+      <button type="button" id="btn-theme" class="icon-btn" title="外观：跟随电脑" aria-label="外观：跟随电脑">
         <svg id="theme-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       </button>
     </div>
@@ -1574,20 +1628,20 @@ let knownTextIds = new Set();
 let toastTimer = null;
 let uploadTasks = [];
 
-// Theme toggle
-(function initTheme(){
-  const saved = localStorage.getItem('fm-wd-theme');
-  if (saved === 'light' || saved === 'dark') {
-    document.documentElement.setAttribute('data-theme', saved);
+const hostTheme = document.getElementById('host-theme');
+els.btnTheme.addEventListener('click', () => {
+  const root = document.documentElement;
+  const current = root.getAttribute('data-theme');
+  if (current === 'dark') {
+    root.removeAttribute('data-theme');
+  } else {
+    root.setAttribute('data-theme', current === 'light' ? 'dark' : 'light');
   }
-  els.btnTheme.addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme')
-      || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-    const next = cur === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('fm-wd-theme', next);
-  });
-})();
+  const label = root.getAttribute('data-theme') === 'light' ? '外观：浅色'
+    : root.getAttribute('data-theme') === 'dark' ? '外观：深色' : '外观：跟随电脑';
+  els.btnTheme.title = label;
+  els.btnTheme.setAttribute('aria-label', label);
+});
 
 function switchTab(tab, manual = true) {
   if (manual) userPickedTab = true;
@@ -2060,6 +2114,8 @@ async function refreshState() {
     const res = await fetch(`${API_BASE}/api/state`, { cache: 'no-store' });
     if (!res.ok) throw new Error('status ' + res.status);
     const data = await res.json();
+    const themeCss = data.themeCss || '';
+    if (hostTheme.textContent !== themeCss) hostTheme.textContent = themeCss;
     els.connDot.classList.remove('offline');
     els.lanChip.classList.remove('offline');
     els.lanChip.textContent = '局域网直连';
@@ -2191,12 +2247,17 @@ mod tests {
         std::fs::write(&f1, b"0123456789ABCDEF").unwrap();
         std::fs::write(&f2, b"Hello Nested Folder!").unwrap();
 
-        let wd = start_web_drop(
+        let mut desktop_theme = ThemeSnapshot::new(Skin::Forest, 1);
+        desktop_theme.accent = 0x6da9c4;
+        let theme = Arc::new(RwLock::new(theme_css(&desktop_theme)));
+        let wd = start_web_drop_with_texts(
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "Test-PC".into(),
             vec![f1.clone(), dir.clone()],
+            Vec::new(),
             recv,
             Arc::new(NoopCb),
+            theme.clone(),
         )
         .await
         .expect("start webdrop");
@@ -2212,11 +2273,21 @@ mod tests {
         assert!(html.contains("Test-PC"));
         assert!(html.contains(&wd.token));
         assert!(!html.contains("__HOST_ALIAS__"));
+        assert!(html.contains("color-scheme:dark;"));
+        assert!(html.contains("--accent:#6da9c4;"));
+
+        // Mutating the desktop palette updates the existing session.
+        desktop_theme.skin = Skin::Light;
+        desktop_theme.accent = 0x123456;
+        *theme.write().unwrap() = theme_css(&desktop_theme);
 
         // 2. Folder expansion + state API returns both files
         let (st, _, state_bytes) = http_get(port, &format!("{prefix}/api/state"), "").await;
         assert_eq!(st, 200);
         let state_json: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+        let css = state_json["themeCss"].as_str().unwrap();
+        assert!(css.contains("color-scheme:light;"));
+        assert!(css.contains("--accent:#123456;"));
         let files = state_json["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["name"], "alpha.txt");

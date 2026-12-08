@@ -1,10 +1,10 @@
 //! Left Sidebar "附近与远程" (Group::Devices) section with full batch drag-and-drop fast transfer
 //! (FileDrag + ExternalPaths) on LAN peers, WebDAV/SFTP servers, Quick Send, QR Drop, and group header.
 
-use super::{ServerModalKind, device_glyph, l10n};
+use super::{ServerModalKind, device_glyph, l10n, sidebar_menu::DevicesMenu};
 use crate::{Browser, FileDrag, chrome_ui as chrome, drag_destination, semantic, ui_catalog::Glyph, ui_style};
 use fm_settings::sidebar::Group;
-use fm_transfer::ProtocolKind;
+use fm_transfer::{ProtocolKind, RemoteSource};
 use gpui::{prelude::*, *};
 
 impl Browser {
@@ -44,6 +44,10 @@ impl Browser {
                     })
                     .into()
                 })
+                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.open_devices_context(DevicesMenu::Section, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.open_add_server_modal(ServerModalKind::WebDav, cx);
                     cx.stop_propagation();
@@ -64,6 +68,10 @@ impl Browser {
         );
         let heading_row = div()
             .id("sidebar-devices-heading-drop")
+            .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                s.open_devices_context(DevicesMenu::Section, event.position, window, cx);
+                cx.stop_propagation();
+            }))
             .w_full()
             .rounded(px(ui_style::CornerRadii::new(&t).control))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x1a)))
@@ -92,12 +100,13 @@ impl Browser {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         if !collapsed {
-            let peers = self.transfer_ui.snapshot.peers.clone();
+            let snapshot = &self.transfer_ui.snapshot;
             let active_remote_source = self.transfer_ui.remote_drawer.source.clone();
             let drawer_open = self.transfer_ui.remote_drawer.open;
 
-            for (idx, peer) in peers.iter().enumerate() {
+            for (idx, peer) in snapshot.nearby_peers().enumerate() {
                 let peer_id = peer.id.clone();
+                let source = RemoteSource::FmLink { peer_id: peer.id.clone() };
                 let peer_id_drop = peer.id.clone();
                 let peer_id_ext = peer.id.clone();
                 let drag_hint = format!(
@@ -110,9 +119,7 @@ impl Browser {
                         == Some(fm_transfer::RemoteSource::FmLink {
                             peer_id: peer.id.clone(),
                         });
-                let dot_color = if !peer.online {
-                    t.muted
-                } else if peer.protocol == ProtocolKind::FilesMateLan {
+                let dot_color = if peer.protocol == ProtocolKind::FilesMateLan {
                     0x10b981
                 } else {
                     0xf59e0b
@@ -199,6 +206,10 @@ impl Browser {
                                 .child(badge),
                         )
                     })
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                        s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
+                        cx.stop_propagation();
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.open_remote_peer(peer_id.clone(), cx);
                         cx.stop_propagation();
@@ -252,6 +263,13 @@ impl Browser {
                     div()
                         .id(("sidebar-webdav", idx))
                         .w_full()
+                        .on_mouse_down(MouseButton::Right, cx.listener({
+                            let source = RemoteSource::WebDav { server_id: srv.id.clone() };
+                            move |s, event: &MouseDownEvent, window, cx| {
+                                s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .h(px(chrome::sidebar_tool_height(&t)))
                         .px(px(if compact { 4. } else { 8. }))
                         .rounded(px(ui_style::CornerRadii::new(&t).control))
@@ -338,6 +356,13 @@ impl Browser {
                     div()
                         .id(("sidebar-sftp", idx))
                         .w_full()
+                        .on_mouse_down(MouseButton::Right, cx.listener({
+                            let source = RemoteSource::Sftp { server_id: srv.id.clone() };
+                            move |s, event: &MouseDownEvent, window, cx| {
+                                s.open_devices_context(DevicesMenu::Target(source.clone()), event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .h(px(chrome::sidebar_tool_height(&t)))
                         .px(px(if compact { 4. } else { 8. }))
                         .rounded(px(ui_style::CornerRadii::new(&t).control))
@@ -404,7 +429,7 @@ impl Browser {
                 );
             }
 
-            if !compact && peers.is_empty() && webdavs.is_empty() && sftps.is_empty() {
+            if !compact && snapshot.nearby_peers().next().is_none() && webdavs.is_empty() && sftps.is_empty() {
                 rows.push(
                     div()
                         .px(px(10.))
@@ -425,6 +450,10 @@ impl Browser {
             let qs_label = fm_settings::localization::tr("快传");
             let qs_btn = div()
                 .id("sidebar-devices-quick-send")
+                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.open_devices_context(DevicesMenu::QuickSend, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
                 .w_full()
                 .h(px(chrome::sidebar_tool_height(&t)))
                 .px(px(if compact { 4. } else { 8. }))
@@ -499,6 +528,10 @@ impl Browser {
             let drawer_label = l10n("远端文件抽屉", "遠端檔案抽屜", "Remote Drawer", "リモートドロワー");
             let drawer_btn = div()
                 .id("sidebar-devices-remote-drawer")
+                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.open_devices_context(DevicesMenu::RemoteDrawer, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
                 .w_full()
                 .h(px(chrome::sidebar_tool_height(&t)))
                 .px(px(if compact { 4. } else { 8. }))
@@ -550,6 +583,10 @@ impl Browser {
             let qr_label = fm_settings::localization::tr("扫码网页收发");
             let qr_btn = div()
                 .id("sidebar-devices-web-drop")
+                .on_mouse_down(MouseButton::Right, cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.open_devices_context(DevicesMenu::QrDrop, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
                 .w_full()
                 .h(px(chrome::sidebar_tool_height(&t)))
                 .px(px(if compact { 4. } else { 8. }))

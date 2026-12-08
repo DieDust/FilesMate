@@ -425,6 +425,10 @@ pub struct TransferSnapshot {
 }
 
 impl TransferSnapshot {
+    pub fn nearby_peers(&self) -> impl Iterator<Item = &PeerDevice> {
+        self.peers.iter().filter(|peer| peer.online)
+    }
+
     pub fn active_speed_bps(&self) -> u64 {
         self.tasks
             .iter()

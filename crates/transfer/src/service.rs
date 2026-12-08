@@ -11,10 +11,10 @@ use crate::{
     sftp,
     types::*,
     webdav,
-    webdrop::{ActiveWebDrop, WebDropCallbacks, start_web_drop, start_web_drop_with_texts},
+    webdrop::{ActiveWebDrop, WebDropCallbacks, start_web_drop_with_texts, theme_css},
 };
 use base64::Engine as _;
-use fm_contracts::Cancel;
+use fm_contracts::{Cancel, ThemeSnapshot};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -62,6 +62,7 @@ pub struct TransferHandle {
 struct ServiceInner {
     identity: DeviceIdentity,
     config: Arc<RwLock<TransferConfig>>,
+    web_drop_theme: Arc<StdRwLock<String>>,
     state: Arc<StdRwLock<SharedState>>,
     events_tx: async_channel::Sender<TransferEvent>,
     events_rx: async_channel::Receiver<TransferEvent>,
@@ -419,6 +420,7 @@ impl TransferHandle {
             inner: Arc::new(ServiceInner {
                 identity,
                 config: shared_config,
+                web_drop_theme: Arc::default(),
                 state,
                 events_tx,
                 events_rx,
@@ -958,6 +960,12 @@ impl TransferHandle {
         let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
 
+    pub fn set_web_drop_theme(&self, theme: &ThemeSnapshot) {
+        if let Ok(mut css) = self.inner.web_drop_theme.write() {
+            *css = theme_css(theme);
+        }
+    }
+
     pub fn start_web_drop(
         &self,
         shared_files: Vec<PathBuf>,
@@ -996,7 +1004,17 @@ impl TransferHandle {
                 state: inner.state.clone(),
                 events_tx: inner.events_tx.clone(),
             });
-            match start_web_drop(cfg.bind_ip, cfg.device_alias, shared_files, dir, cb).await {
+            match start_web_drop_with_texts(
+                cfg.bind_ip,
+                cfg.device_alias,
+                shared_files,
+                Vec::new(),
+                dir,
+                cb,
+                inner.web_drop_theme.clone(),
+            )
+            .await
+            {
                 Ok(session) => {
                     let snap = session.snapshot();
                     if let Ok(mut guard) = inner.state.write() {
@@ -1088,6 +1106,7 @@ impl TransferHandle {
                 prev_texts,
                 dir,
                 cb,
+                inner.web_drop_theme.clone(),
             )
             .await
             {

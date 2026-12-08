@@ -6,9 +6,9 @@
 //! `columns::Layout` left/right insets, and `table_parts` cells so left and right table headers and
 //! every file row align horizontally to the exact pixel.
 
-use super::{RemoteInlineAction, RemoteSortCol, l10n, permission_label};
+use super::{RemoteInlineAction, RemotePreviewContent, RemoteSortCol, l10n, permission_label};
 use crate::{
-    Browser, FileDrag, chrome_ui as chrome, columns,
+    Browser, FileDrag, chrome_context::Menu, chrome_ui as chrome, columns,
     ui_catalog::Glyph,
     ui_icons, ui_style,
     views::{
@@ -139,7 +139,6 @@ impl Browser {
         let selected_rel = rd.selected_rel.clone();
         let sort_col = rd.sort_col;
         let sort_asc = rd.sort_asc;
-        let context_menu = rd.context_menu.clone();
         let drawer_focus = rd.focus.clone();
         let loading = rd.loading;
         let error = rd.error.clone();
@@ -786,16 +785,13 @@ impl Browser {
                             window.focus(&s.transfer_ui.remote_drawer.focus);
                             s.transfer_ui.remote_drawer.root_picker_open = false;
                             s.transfer_ui.remote_drawer.selected_rel = Some(rel_ctx.clone());
-                            s.transfer_ui.remote_drawer.context_menu =
-                                Some((e.position, Some(rel_ctx.clone())));
-                            cx.notify();
+                            s.open_remote_context_menu(e.position, Some(rel_ctx.clone()), window, cx);
                             cx.stop_propagation();
                         }),
                     )
                     .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                         s.set_remote_drawer_active(true, cx);
                         window.focus(&s.transfer_ui.remote_drawer.focus);
-                        s.transfer_ui.remote_drawer.context_menu = None;
                         s.transfer_ui.remote_drawer.root_picker_open = false;
                         s.transfer_ui.remote_drawer.selected_rel = Some(rel_click.clone());
                         if e.click_count() >= 2 {
@@ -870,10 +866,7 @@ impl Browser {
                             cx.listener(|s, _, window, cx| {
                                 s.set_remote_drawer_active(true, cx);
                                 window.focus(&s.transfer_ui.remote_drawer.focus);
-                                if s.transfer_ui.remote_drawer.context_menu.is_some()
-                                    || s.transfer_ui.remote_drawer.root_picker_open
-                                {
-                                    s.transfer_ui.remote_drawer.context_menu = None;
+                                if s.transfer_ui.remote_drawer.root_picker_open {
                                     s.transfer_ui.remote_drawer.root_picker_open = false;
                                     cx.notify();
                                 }
@@ -885,8 +878,7 @@ impl Browser {
                                 s.set_remote_drawer_active(true, cx);
                                 window.focus(&s.transfer_ui.remote_drawer.focus);
                                 s.transfer_ui.remote_drawer.root_picker_open = false;
-                                s.transfer_ui.remote_drawer.context_menu = Some((e.position, None));
-                                cx.notify();
+                                s.open_remote_context_menu(e.position, None, window, cx);
                                 cx.stop_propagation();
                             }),
                         )
@@ -1102,6 +1094,28 @@ impl Browser {
 
         // ── 5. Optional Streaming Quick Preview Card (overlay inside bottom of right pane) ──
         let preview_card = preview.map(|pv| {
+            let (text, color, truncated) = match pv.content {
+                RemotePreviewContent::Loading => (
+                    l10n("正在读取预览…", "正在讀取預覽…", "Loading preview…", "プレビューを読み込み中…").to_owned(),
+                    t.muted,
+                    false,
+                ),
+                RemotePreviewContent::Text { text, truncated } if !text.is_empty() => {
+                    (text, t.text, truncated)
+                }
+                RemotePreviewContent::Text { .. } => (
+                    l10n("文件为空", "檔案為空", "Empty file", "空のファイル").to_owned(),
+                    t.muted,
+                    false,
+                ),
+                RemotePreviewContent::Unsupported => (
+                    l10n("此文件暂不支持流式预览", "此檔案暫不支援串流預覽", "Streaming preview is unavailable for this file", "このファイルのプレビューは利用できません").to_owned(),
+                    t.muted,
+                    false,
+                ),
+                RemotePreviewContent::Error(error) => (error, t.danger, false),
+            };
+            let download_label = l10n("下载到本地", "下載到本機", "Download to this PC", "このPCにダウンロード");
             div()
                 .absolute()
                 .left(px(0.))
@@ -1160,20 +1174,31 @@ impl Browser {
                         .min_h_0()
                         .overflow_y_scroll()
                         .text_size(px(11.5))
-                        .text_color(rgb(if pv.error.is_some() { 0xef4444 } else { t.muted }))
-                        .child(if pv.loading {
-                            l10n("流式拉取预览中…", "串流擷取預覽中…", "Streaming preview…", "プレビュー取得中…").to_owned()
-                        } else if let Some(err) = pv.error {
-                            err
-                        } else {
-                            pv.text_preview.unwrap_or_default()
-                        }),
+                        .text_color(rgb(color))
+                        .child(text),
                 )
-        });
-
-        // ── 6. Native Right-Click Context Menu Overlay ───────────────────────────
-        let ctx_menu_overlay = context_menu.map(|(pos, target_rel)| {
-            self.render_remote_context_menu(pos, target_rel, perm, &t, radii, cx)
+                .child(
+                    div().flex().flex_none().items_center().gap(px(8.))
+                        .child(
+                            div().flex_1().text_size(px(10.5)).text_color(rgb(t.muted))
+                                .when(truncated, |d| d.child(l10n(
+                                    "仅显示文件开头", "僅顯示檔案開頭", "Showing the start of the file", "ファイルの先頭のみを表示",
+                                ))),
+                        )
+                        .child(
+                            div().id("remote-preview-download")
+                                .flex().items_center().gap(px(5.)).px(px(8.)).py(px(4.))
+                                .rounded(px(radii.control)).cursor_pointer()
+                                .text_size(px(11.5)).text_color(rgb(t.accent))
+                                .hover(|style| style.bg(ui_style::surface(&t, t.hover)))
+                                .child(ui_style::glyph(Glyph::Download, 12., t.accent))
+                                .child(download_label)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.remote_drawer_download(pv.rel_path.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
         });
 
         let rid_key = current_root_id.clone();
@@ -1215,10 +1240,6 @@ impl Browser {
                     "escape" => {
                         if s.transfer_ui.remote_drawer.root_picker_open {
                             s.transfer_ui.remote_drawer.root_picker_open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if s.transfer_ui.remote_drawer.context_menu.is_some() {
-                            s.transfer_ui.remote_drawer.context_menu = None;
                             cx.notify();
                             cx.stop_propagation();
                         } else if s.transfer_ui.remote_drawer.preview.is_some() {
@@ -1292,8 +1313,7 @@ impl Browser {
             .child(body)
             .children(inline_overlay)
             .children(root_picker_overlay)
-            .children(preview_card)
-            .children(ctx_menu_overlay);
+            .children(preview_card);
 
         div()
             .id("remote-device-drawer-motion")
@@ -1313,11 +1333,10 @@ impl Browser {
         radii: ui_style::CornerRadii,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let peers = self.transfer_ui.snapshot.peers.clone();
         let davs = self.preferences.read(cx).prefs.transfer.webdav_servers.clone();
         let sftps = self.preferences.read(cx).prefs.transfer.sftp_servers.clone();
         let mut choices: Vec<AnyElement> = Vec::new();
-        for (idx, peer) in peers.iter().enumerate() {
+        for (idx, peer) in self.transfer_ui.snapshot.nearby_peers().enumerate() {
             if !peer.supports_fmlink() {
                 continue;
             }
@@ -1604,218 +1623,79 @@ impl Browser {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_remote_context_menu(
-        &self,
-        pos: Point<Pixels>,
-        target_rel: Option<String>,
-        perm: fm_transfer::RemotePermission,
-        t: &fm_contracts::ThemeSnapshot,
-        radii: ui_style::CornerRadii,
+    fn open_remote_context_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        selected: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let divider = rgba((t.border << 8) | 0x60);
-        let menu_item = |id: &'static str,
-                         icon: Glyph,
-                         label: &'static str,
-                         shortcut: &'static str,
-                         danger: bool,
-                         enabled: bool,
-                         run: fn(&mut Browser, &mut Context<Browser>),
-                         cx: &mut Context<Self>| {
-            let fg = if !enabled {
-                t.muted
-            } else if danger {
-                0xef4444
-            } else {
-                t.text
-            };
-            div()
-                .id(id)
-                .w_full()
-                .h(px(28.))
-                .px(px(9.))
-                .rounded(px(radii.control - 1.5))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| {
-                            s.bg(ui_style::role_surface(
-                                t,
-                                ui_style::SurfaceRole::ControlHover,
-                            ))
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.transfer_ui.remote_drawer.context_menu = None;
-                            run(s, cx);
-                            cx.stop_propagation();
-                        }))
-                })
-                .when(!enabled, |d| d.opacity(0.45))
-                .child(ui_style::glyph(
-                    icon,
-                    12.,
-                    if danger && enabled {
-                        0xef4444
-                    } else if enabled {
-                        t.accent
-                    } else {
-                        t.muted
-                    },
-                ))
-                .child(div().flex_1().text_size(px(12.)).text_color(rgb(fg)).child(label))
-                .when(!shortcut.is_empty(), |d| {
-                    d.child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(shortcut))
-                })
+    ) {
+        let drawer = &self.transfer_ui.remote_drawer;
+        let Some(source) = drawer.source.clone() else { return };
+        let root_id = drawer.current_root_id.clone();
+        let directory = drawer.current_rel_path.clone();
+        let permission = drawer.permission;
+        let entry = selected.as_deref()
+            .and_then(|path| drawer.entries.iter().find(|entry| entry.rel_path == path));
+        let selection_available = !self.selected_local_paths_for_transfer().is_empty();
+        let bound = |run: fn(&mut Self, &mut Context<Self>)| {
+            let source = source.clone();
+            let root_id = root_id.clone();
+            let directory = directory.clone();
+            let selected = selected.clone();
+            move |host: &mut Self, cx: &mut Context<Self>| {
+                let drawer = &mut host.transfer_ui.remote_drawer;
+                if !drawer.open || drawer.source.as_ref() != Some(&source)
+                    || drawer.current_root_id != root_id || drawer.current_rel_path != directory
+                {
+                    return;
+                }
+                if let Some(path) = &selected {
+                    if !drawer.entries.iter().any(|entry| entry.rel_path == *path) {
+                        return;
+                    }
+                    drawer.selected_rel = Some(path.clone());
+                }
+                run(host, cx);
+            }
         };
 
-        let is_item = target_rel.is_some();
-        let is_dir = target_rel
-            .as_deref()
-            .and_then(|rel| {
-                self.transfer_ui
-                    .remote_drawer
-                    .entries
-                    .iter()
-                    .find(|e| e.rel_path == rel)
-            })
-            .is_some_and(|e| e.is_dir);
-
-        let menu_box = div()
-            .w(px(196.))
-            .p(px(4.))
-            .rounded(px(radii.surface))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(ui_style::floating_material(t))
-            .shadow(ui_style::elevation::shadows(
-                t,
-                ui_style::elevation::Elevation::Popover,
-            ))
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .when(is_item, |d| {
-                d.child(menu_item(
-                    "remote-ctx-open",
-                    if is_dir { Glyph::Open } else { Glyph::Preview },
-                    if is_dir { "打开文件夹" } else { "流式预览" },
-                    "Enter",
-                    false,
-                    true,
-                    |s, cx| {
-                        if let Some(sel) = s.transfer_ui.remote_drawer.selected_rel.clone() {
-                            let is_d = s
-                                .transfer_ui
-                                .remote_drawer
-                                .entries
-                                .iter()
-                                .find(|e| e.rel_path == sel)
-                                .is_some_and(|e| e.is_dir);
-                            if is_d {
-                                let rid = s.transfer_ui.remote_drawer.current_root_id.clone();
-                                s.remote_drawer_navigate(rid, sel, true, cx);
-                            } else {
-                                s.remote_drawer_preview_selected(cx);
-                            }
+        let mut menu = Menu::default();
+        if let Some(entry) = entry {
+            if entry.is_dir {
+                menu.add(62810, l10n("打开文件夹", "開啟資料夾", "Open folder", "フォルダーを開く"),
+                    Glyph::Open.into(), permission.can_browse(), bound(|host, cx| {
+                        let drawer = &host.transfer_ui.remote_drawer;
+                        if let Some(path) = drawer.selected_rel.clone() {
+                            host.remote_drawer_navigate(drawer.current_root_id.clone(), path, true, cx);
                         }
-                    },
-                    cx,
-                ))
-                .when(!is_dir, |d| {
-                    d.child(menu_item(
-                        "remote-ctx-download",
-                        Glyph::Download,
-                        "复制到当前本地目录",
-                        "",
-                        false,
-                        true,
-                        |s, cx| s.remote_drawer_download_selected(cx),
-                        cx,
-                    ))
-                })
-                .child(div().my(px(2.)).h(px(1.)).bg(divider))
-                .child(menu_item(
-                    "remote-ctx-rename",
-                    Glyph::Rename,
-                    "重命名",
-                    "F2",
-                    false,
-                    perm.can_write(),
-                    |s, cx| s.remote_drawer_begin_rename(cx),
-                    cx,
-                ))
-                .child(menu_item(
-                    "remote-ctx-recycle",
-                    Glyph::Recycle,
-                    "移入对方回收站",
-                    "Del",
-                    true,
-                    perm.can_recycle(),
-                    |s, cx| s.remote_drawer_recycle_selected(cx),
-                    cx,
-                ))
-            })
-            .when(!is_item, |d| {
-                d.child(menu_item(
-                    "remote-ctx-mkdir",
-                    Glyph::NewFolder,
-                    "新建文件夹",
-                    "",
-                    false,
-                    perm.can_write(),
-                    |s, cx| s.remote_drawer_begin_new_folder(cx),
-                    cx,
-                ))
-                .child(menu_item(
-                    "remote-ctx-upload",
-                    Glyph::Upload,
-                    "上传本地选中项",
-                    "",
-                    false,
-                    perm.can_write(),
-                    |s, cx| {
-                        let paths = s.selected_local_paths_for_transfer();
-                        s.remote_drawer_upload_local_paths(paths, cx);
-                    },
-                    cx,
-                ))
-                .child(div().my(px(2.)).h(px(1.)).bg(divider))
-                .child(menu_item(
-                    "remote-ctx-refresh",
-                    Glyph::Refresh,
-                    "刷新目录",
-                    "",
-                    false,
-                    true,
-                    |s, cx| s.remote_drawer_refresh(cx),
-                    cx,
-                ))
-            });
-
-        let menu_y = f32::from(pos.y).clamp(96.0, 520.0);
-        div()
-            .id("remote-ctx-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.transfer_ui.remote_drawer.context_menu = None;
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(menu_y))
-                    .right(px(14.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu_box),
-            )
-            .into_any_element()
+                    }));
+                menu.shortcut("Enter");
+            } else {
+                menu.add(62811, l10n("流式预览", "串流預覽", "Streaming preview", "ストリーミングプレビュー"),
+                    Glyph::Preview.into(), permission.can_browse(), bound(Self::remote_drawer_preview_selected));
+                menu.shortcut("Enter");
+                menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
+                    Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
+            }
+            menu.separator();
+            menu.add(62813, fm_settings::localization::tr("重命名"), Glyph::Rename.into(),
+                permission.can_write(), bound(Self::remote_drawer_begin_rename));
+            menu.shortcut("F2");
+            menu.add(62814, l10n("移入对方回收站", "移入對方資源回收筒", "Move to remote Recycle Bin", "リモートのごみ箱に移動"),
+                Glyph::Recycle.into(), permission.can_recycle(), bound(Self::remote_drawer_recycle_selected));
+            menu.shortcut("Del");
+        } else {
+            menu.add(62815, fm_settings::localization::tr("新建文件夹"), Glyph::NewFolder.into(),
+                permission.can_write(), bound(Self::remote_drawer_begin_new_folder));
+            menu.add(62816, l10n("上传本地选中项", "上傳選取的本機項目", "Upload selected local items", "ローカルで選択した項目をアップロード"),
+                Glyph::Upload.into(), permission.can_write() && selection_available, bound(|host, cx| {
+                    host.remote_drawer_upload_local_paths(host.selected_local_paths_for_transfer(), cx);
+                }));
+            menu.separator();
+            menu.add(62817, l10n("刷新目录", "重新整理目錄", "Refresh folder", "フォルダーを更新"),
+                Glyph::Refresh.into(), true, bound(Self::remote_drawer_refresh));
+        }
+        menu.open(self, anchor, window, cx);
     }
 }

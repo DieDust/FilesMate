@@ -28,7 +28,7 @@ impl Menu {
         self.icons.insert(id, icon);
         self.commands.insert(id, Rc::new(run));
     }
-    fn shortcut(&mut self, text: &str) {
+    pub(crate) fn shortcut(&mut self, text: &str) {
         if let Some(item) = self.items.last_mut() {
             item.shortcut = Some(text.to_owned());
         }

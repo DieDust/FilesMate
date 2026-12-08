@@ -170,6 +170,28 @@ pub(crate) fn open_or_focus_hub_targeted(
     }
 }
 
+pub(super) fn edit_saved_server(source: &RemoteSource, cx: &mut App) {
+    let handle = HUB_WINDOW.get().and_then(|lock| lock.lock().ok()).and_then(|guard| *guard);
+    let Some(handle) = handle else { return };
+    let _ = handle.update(cx, |view, _, cx| match source {
+        RemoteSource::WebDav { server_id } => {
+            let server = view.preferences.read(cx).prefs.transfer.webdav_servers
+                .iter().find(|server| server.id == *server_id).cloned();
+            if let Some(server) = server {
+                view.start_edit_webdav(&server, cx);
+            }
+        }
+        RemoteSource::Sftp { server_id } => {
+            let server = view.preferences.read(cx).prefs.transfer.sftp_servers
+                .iter().find(|server| server.id == *server_id).cloned();
+            if let Some(server) = server {
+                view.start_edit_sftp(&server, cx);
+            }
+        }
+        RemoteSource::FmLink { .. } => {}
+    });
+}
+
 pub(crate) fn open_or_focus_hub(
     owner: WeakEntity<Browser>,
     preferences: Entity<crate::settings::State>,
@@ -577,12 +599,8 @@ impl TransferHubView {
 
     fn all_available_targets(&self, cx: &App) -> Vec<UnifiedTarget> {
         let tp = &self.preferences.read(cx).prefs.transfer;
-        let mut out = Vec::new();
-        for p in &self.snapshot.peers {
-            if p.online {
-                out.push(UnifiedTarget::Lan(p.clone()));
-            }
-        }
+        let mut out: Vec<_> = self.snapshot.nearby_peers()
+            .cloned().map(UnifiedTarget::Lan).collect();
         for s in &tp.webdav_servers {
             out.push(UnifiedTarget::WebDav(s.clone()));
         }
@@ -900,6 +918,7 @@ impl TransferHubView {
         if self.snapshot.web_drop.is_some() || self.qr_starting {
             return;
         }
+        svc.set_web_drop_theme(self.theme.read(cx));
         let files = self.qr_shared_paths.clone();
         self.qr_starting = true;
         self.qr_copied = false;
@@ -926,6 +945,7 @@ impl TransferHubView {
             self.set_notice("请先启用跨设备传输服务".into(), true, cx);
             return;
         };
+        svc.set_web_drop_theme(self.theme.read(cx));
         let all_files = self.qr_shared_paths.clone();
         self.qr_starting = true;
         cx.notify();
@@ -2914,7 +2934,7 @@ impl TransferHubView {
         let mut device_rows: Vec<AnyElement> = Vec::new();
 
         // 1. Discovered LAN peers
-        for (idx, peer) in self.snapshot.peers.iter().enumerate() {
+        for (idx, peer) in self.snapshot.nearby_peers().enumerate() {
             let key = peer.id.clone();
             let is_checked = self.selected_target_ids.contains(&key);
             let is_default = default_key.as_deref() == Some(key.as_str())
@@ -2922,9 +2942,7 @@ impl TransferHubView {
                     && self.selected_target_ids.is_empty()
                     && fallback_default_key.as_deref() == Some(key.as_str()));
             let is_fm = peer.protocol == ProtocolKind::FilesMateLan;
-            let tint = if !peer.online {
-                t.muted
-            } else if is_fm {
+            let tint = if is_fm {
                 0x10b981
             } else {
                 0xf59e0b
