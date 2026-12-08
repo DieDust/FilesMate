@@ -71,13 +71,6 @@ pub(crate) fn pane_width(width: f32, gap: f32) -> f32 {
     (width * 0.50).min(420.).min((width - gap - 150.).max(0.))
 }
 
-fn path_pointer(event: &MouseDownEvent) -> quick_path_click::Pointer {
-    quick_path_click::Pointer {
-        position: [f32::from(event.position.x), f32::from(event.position.y)],
-        count: event.click_count,
-    }
-}
-
 impl Interaction {
     pub fn reset(&mut self) {
         self.rows.clear();
@@ -187,20 +180,37 @@ impl SearchPanel {
     }
 
     pub(super) fn quick_path_input(&self, cx: &Context<Self>) -> AnyElement {
-        let pointer = cx.weak_entity();
-        let wheel = pointer.clone();
+        let move_ptr = cx.weak_entity();
+        let up_ptr = move_ptr.clone();
+        let wheel = move_ptr.clone();
         canvas(|_, _, _| (), move |_, (), window, _| {
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture { return; }
-                let _ = pointer.update(cx, |panel, _| {
-                    let pointer = (event.button == MouseButton::Left).then(|| path_pointer(event));
-                    panel.quick_interaction.path_clicks.press(pointer, Instant::now(),
-                        crate::item_interaction::click_timing(window.scale_factor()));
+                let _ = move_ptr.update(cx, |panel, cx| {
+                    let pos = [f32::from(event.position.x), f32::from(event.position.y)];
+                    if panel.quick_interaction.path_clicks.move_pointer(
+                        pos,
+                        crate::item_interaction::click_timing(window.scale_factor()),
+                    ) {
+                        cx.notify();
+                    }
+                });
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left { return; }
+                let _ = up_ptr.update(cx, |panel, cx| {
+                    if panel.quick_interaction.path_clicks.release_pointer() {
+                        cx.notify();
+                    }
                 });
             });
             window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture {
-                    let _ = wheel.update(cx, |panel, _| panel.cancel_quick_path());
+                    let _ = wheel.update(cx, |panel, cx| {
+                        if panel.quick_interaction.path_clicks.cancel() {
+                            cx.notify();
+                        }
+                    });
                 }
             });
         }).absolute().size_full().into_any_element()
@@ -213,33 +223,69 @@ impl SearchPanel {
         self.quick_interaction.rows.iter().find(|row| row.key == target.key)
     }
 
-    pub(super) fn quick_path_click(&mut self, target: &PathTarget, depth: usize, event: &ClickEvent,
+    pub(super) fn begin_quick_path_hold(
+        &mut self,
+        target: &PathTarget,
+        depth: usize,
+        event: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count != 1 || self.composing(cx) {
+            self.quick_interaction.path_clicks.cancel();
+            return;
+        }
+        if self.quick_path_row(target, w, cx).and_then(|row| row.narrow.as_ref()).is_none() {
+            return;
+        }
+        let origin = [f32::from(event.position.x), f32::from(event.position.y)];
+        let (token, delay) = self.quick_interaction.path_clicks.begin_hold(
+            target.clone(),
+            depth,
+            origin,
+            Instant::now(),
+        );
+        w.request_animation_frame();
+        cx.notify();
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn_in(w, async move |panel, cx| {
+            timer.await;
+            let _ = cx.update(|w, cx| {
+                let _ = panel.update(cx, |panel, cx| panel.finish_quick_path(token, w, cx));
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn quick_path_hold_progress(
+        &self,
+        target: &PathTarget,
+        depth: usize,
+    ) -> Option<f32> {
+        self.quick_interaction
+            .path_clicks
+            .hold_progress(target, depth, Instant::now())
+    }
+
+    pub(super) fn quick_path_click(&mut self, target: &PathTarget, _depth: usize, event: &ClickEvent,
         w: &mut Window, cx: &mut Context<Self>) {
         let ClickEvent::Mouse(mouse) = event else { return; };
         if !event.standard_click() || mouse.down.click_count != mouse.up.click_count { return; }
         let Some(open) = self.quick_path_row(target, w, cx).and_then(|row| row.open.clone()) else { return; };
-        let up = [f32::from(mouse.up.position.x), f32::from(mouse.up.position.y)];
-        let timing = crate::item_interaction::click_timing(w.scale_factor());
-        match self.quick_interaction.path_clicks.click(target.clone(), depth, path_pointer(&mouse.down),
-            up, Instant::now(), timing) {
-            quick_path_click::Decision::Ignore => {}
-            quick_path_click::Decision::Open => self.dispatch(Action::Host(Some(open)), cx),
-            quick_path_click::Decision::Wait { token, delay } => {
-                let timer = cx.background_executor().timer(delay);
-                cx.spawn_in(w, async move |panel, cx| {
-                    timer.await;
-                    let _ = cx.update(|w, cx| {
-                        let _ = panel.update(cx, |panel, cx| panel.finish_quick_path(token, w, cx));
-                    });
-                }).detach();
+        match self.quick_interaction.path_clicks.take_click_action(target, mouse.up.click_count) {
+            quick_path_click::ClickOutcome::ConsumedByLongPress => {}
+            quick_path_click::ClickOutcome::Open => self.dispatch(Action::Host(Some(open)), cx),
+            quick_path_click::ClickOutcome::SelectRow => {
+                self.quick_follow_clicked(&target.key, w, cx);
             }
         }
     }
 
     fn finish_quick_path(&mut self, token: u64, w: &Window, cx: &mut Context<Self>) {
-        let Some((target, depth)) = self.quick_interaction.path_clicks.finish(token) else { return; };
+        let Some((target, depth)) = self.quick_interaction.path_clicks.finish_hold(token) else { return; };
         let Some(run) = self.quick_path_row(&target, w, cx).and_then(|row| row.narrow.clone()) else { return; };
         self.dispatch(Action::Host(Some(Rc::new(move |host, cx| run(depth, host, cx)))), cx);
+        cx.notify();
     }
 
     pub(crate) fn launcher_preview_file(&self, cx: &App) -> Option<fm_contracts::LocatedFile> {

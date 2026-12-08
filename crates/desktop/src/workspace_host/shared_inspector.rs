@@ -216,6 +216,14 @@ pub(crate) fn sync(s: &mut Browser, cx: &mut Context<Browser>) {
     if !current {
         media_controls::MediaView::attach(
             &mut tab.media, (!entry.is_dir).then_some(&entry.file), &s.theme, cx);
+        if let Some(media) = &tab.media {
+            let host = cx.weak_entity();
+            media.update(cx, |m, _| {
+                m.set_on_track_changed(move |_, cx| {
+                    let _ = host.update(cx, |_, cx| cx.notify());
+                });
+            });
+        }
         super::inspector_pdf::request(s, entry, cx);
     }
 }
@@ -271,12 +279,12 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let metrics = chrome_ui::metrics(&t);
     let preview_width = launcher_width.unwrap_or_else(|| width(s, w, cx));
     let compact = launcher_width.is_some();
-    let inset = if compact { t.gap * 0.7 } else { 0. };
+    let inset = 0.;
     let preview_body_height = s.preview_body_height.get().max(metrics.control_height * 4.);
     let preview_height_cell = s.preview_body_height.clone();
     let preview_height_owner = cx.entity().downgrade();
     let (pdf_header, pdf_search) = if s.tabs[s.active].preview_mode == preview_window::PaneMode::Preview {
-        super::inspector_pdf::header_actions(s, w, frame, cx, !compact)
+        super::inspector_pdf::header_actions(s, w, frame, cx, true)
     } else { (None, None) };
     let pdf_body = super::inspector_pdf::body(s,(preview_width-2.*inset).max(0.),pdf_search,w,frame,cx);
     let image_body = super::inspector_image::body(s, frame, cx).or_else(||super::inspector_animation::body(s,(preview_width-2.*inset).max(0.),frame,cx));
@@ -449,7 +457,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let reader_route_file=tab.primary.as_ref().map(|(_,f)|f.clone());
     let markdown_reading = document.is_some() && !json && !is_code && !source_fallback && !binary_sample && !database_reading
         && document_mode == fm_application::preview_model::markdown::Mode::Rendered;
-    let find_available = !compact && !content_only && !database_reading && !unsupported_card
+    let find_available = !content_only && !database_reading && !unsupported_card
         && preview_mode == preview_window::PaneMode::Preview
         && (text_reading || markdown_reading && !office_showing);
     let find_reader = if markdown_reading { s.selected_file.borrow().markdown_navigation.rendered_reader.clone() } else { reader.clone() };
@@ -476,6 +484,36 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
             session: preview_session, file: reader_route_file.clone().unwrap(), frame: frame.clone(), parent: 63,
         }, &t, cx));
     let find_bar = if find_available { preview_window::text_reader::find_bar(&find_reader, &t) } else { None };
+    let compact_popout = (compact && pdf_header.is_none() && !folder && preview_mode == preview_window::PaneMode::Preview).then(|| {
+        let hint_text = fm_settings::localization::tr("独立预览").to_owned();
+        let hint_t = t.clone();
+        let hover_bg = ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover);
+        div()
+            .id("inspector-launcher-popout")
+            .size(px(24.))
+            .flex_none()
+            .rounded(px(ui_style::CornerRadii::new(&t).row))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |d| d.bg(hover_bg))
+            .tooltip(move |_, cx| {
+                cx.new(|_| ui_style::Hint {
+                    text: hint_text.clone(),
+                    theme: hint_t.clone(),
+                })
+                .into()
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|host, e: &ClickEvent, _, cx| {
+                if !e.is_keyboard() {
+                    host.preview_popup(cx);
+                }
+                cx.stop_propagation();
+            }))
+            .child(ui_style::glyph(ui_catalog::Glyph::Preview, 12.5, t.muted))
+    });
     let file_actions = if pdf_header.is_none() && !compact {
         reader_route_file.clone().map(|file| inspector_header::more(s, preview_session, file, preview_mode,
             text_reading.then_some(wrap), &t, frame, cx))
@@ -491,7 +529,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                 run: Rc::new(|host, cx| host.change_preview_mode(preview_window::PaneMode::Information, cx)) },
         ], s.preview_mode_focus.clone(), Browser::change_preview_mode, Some(&renderer), cx)
     });
-    let document_format_controls = !compact && !content_only && !database_reading && !binary_sample
+    let document_format_controls = !content_only && !database_reading && !binary_sample
         && preview_mode == preview_window::PaneMode::Preview
         && document.is_some() && !is_code && !source_fallback && (!json || json_available);
     let rendered_label = fm_settings::localization::tr(if json { preview_window::json_reader::TREE_LABEL } else { "渲染" });
@@ -523,7 +561,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
     let office_key_focus=office_focus.clone();
     let office_key_doc=office_actions.as_ref().map(|(_,_,doc)|doc.clone());
     let panel = inspector_panel(preview_width, &t)
-                .when(compact, |d| d.mr_0().mb_0().p(px(inset)).gap(px(t.gap * 0.6)))
+                .when(compact, |d| d.mr_0().mb_0())
                 // A real scoped action wins before Browser's global Ctrl+F.
                 // Keep the Inspector's buttons out of the TextInput context.
                 .when(find_available,|d|d.key_context("PreviewTextReader"))
@@ -564,14 +602,21 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                     }
                 }))
                 .child(div().id("inspector-filename-header").w_full().min_w_0().flex().flex_shrink_0()
-                    .items_center().min_h(px(if compact { metrics.control_height } else { 40. }))
-                    .when(!compact, |d| d.px(px((t.gap * 1.25).max(10.))).py(px(4.))
-                        .bg(ui_style::surface(&t, header_chrome)))
+                    .items_center().min_h(px(if compact { 36. } else { 40. }))
+                    .px(px(if compact { (t.gap * 1.0).max(8.) } else { (t.gap * 1.25).max(10.) }))
+                    .py(px(4.))
+                    .bg(ui_style::surface(&t, header_chrome))
                     .gap(px(t.gap * 0.65))
                     .border_b_1().border_color(preview_window::common_header::divider_color(&t))
                     .children(return_to_preview)
-                    .when(!compact && preview_mode != preview_window::PaneMode::Information, |d| {
-                        d.child(preview_window::common_header::file_badge(&t, &header_name, folder, header_glyph, 22.))
+                    .when(preview_mode != preview_window::PaneMode::Information, |d| {
+                        d.child(preview_window::common_header::file_badge(
+                            &t,
+                            &header_name,
+                            folder,
+                            header_glyph,
+                            if compact { 20. } else { 22. },
+                        ))
                     })
                     .child(semantic::element(div().id("inspector-filename").flex_1().min_w_0().overflow_hidden()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -579,6 +624,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                         .child(crate::ui_elided_label::label(header_name.clone(),t.details_font_size,crate::ui_elided_label::Elide::Middle)),
                         54029,1,fm_platform_windows::accessibility::Role::Label,header_name,None,None,&frame))
                     .children(compact_tabs)
+                    .children(compact_popout)
                     .children(pdf_header)
                     .children(search_button)
                     .children(file_actions)
@@ -803,8 +849,7 @@ fn render_inner(s: &mut Browser, launcher_width: Option<f32>, w: &mut Window,
                                         else if text_reading {
                                              let binding = preview_window::text_reader::Binding { session: preview_session,
                                                  file: reader_route_file.clone().unwrap(), frame: frame.clone(), parent: 63 };
-                                             if compact { preview_window::text_reader::render_quick(&preview, &t, &reader, w, cx, binding) }
-                                             else { preview_window::text_reader::render(&preview, &[], &t, wrap, &reader, w, cx, binding) }
+                                             preview_window::text_reader::render(&preview, &[], &t, wrap, &reader, w, cx, binding)
                                          }
                                         else { preview_window::preview_text(&preview, preview_has_visual, &t) }
                                     }),

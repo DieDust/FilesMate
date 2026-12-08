@@ -729,6 +729,100 @@ fn verify_unified_volume_bar_and_sidebar_preview_adaptations() {
                 }
                 logs.push("MEDIA_PLAYLIST_AND_MEMORY PASS | prefs persisted+synced, 6 playlist widths zero overflow".into());
 
+                // Compact-height 12-track audio playlist wheel scroll test (Quick Launcher envelope: 300x340)
+                {
+                    let twelve: Vec<LocatedFile> = (1..=12)
+                        .map(|i| synthetic_file(&format!("{i:02}_track_sample.flac")))
+                        .collect();
+                    let media = cx.new(|cx| {
+                        let mut m = MediaView::new(twelve[0].clone(), light.clone(), cx);
+                        m.set_volume(0.55, cx);
+                        m.set_playlist_entries_for_test(twelve.clone(), 0);
+                        m.set_playlist_expanded_for_test(true);
+                        m
+                    });
+                    let win = cx
+                        .open_window(
+                            WindowOptions {
+                                focus: false,
+                                show: false,
+                                kind: WindowKind::Normal,
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    point(px(20.), px(20.)),
+                                    size(px(300.), px(340.)),
+                                ))),
+                                ..Default::default()
+                            },
+                            {
+                                let media = media.clone();
+                                let light = light.clone();
+                                move |_, cx| {
+                                    let frame = semantic::frame(1, light.read(cx).clone());
+                                    cx.new(|_| MediaHarness {
+                                        media,
+                                        theme: light,
+                                        frame: RefCell::new(frame),
+                                        compact: false,
+                                        width: 300.,
+                                        height: 340.,
+                                    })
+                                }
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let _ = draw_window(win, cx)?;
+                    let scroll = media.read(cx).playlist_scroll_for_test();
+                    let pl_bounds = scroll.bounds();
+                    let max_y = f32::from(scroll.max_offset().height);
+                    let before_y = f32::from(scroll.offset().y);
+                    let vol_before = media.read(cx).volume();
+                    if max_y < 80.0 || f32::from(pl_bounds.size.height) < 60.0 {
+                        return Err(format!(
+                            "compact audio playlist not scrollable: bounds={pl_bounds:?} max_y={max_y:.1}"
+                        ));
+                    }
+                    let center = pl_bounds.center();
+                    AnyWindowHandle::from(win)
+                        .update(cx, |_, w, cx| {
+                            w.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: center,
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                }),
+                                cx,
+                            );
+                            w.dispatch_event(
+                                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                    position: center,
+                                    delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                                    modifiers: Modifiers::default(),
+                                    touch_phase: TouchPhase::Moved,
+                                }),
+                                cx,
+                            );
+                        })
+                        .map_err(|e| e.to_string())?;
+                    let _ = draw_window(win, cx)?;
+                    let after_y = f32::from(scroll.offset().y);
+                    let vol_after = media.read(cx).volume();
+                    let _ = win.update(cx, |_, w, _| w.remove_window());
+                    if after_y >= before_y - 10.0 {
+                        return Err(format!(
+                            "compact audio playlist wheel scroll failed: bounds={pl_bounds:?} max_y={max_y:.1} before_y={before_y:.1} after_y={after_y:.1}"
+                        ));
+                    }
+                    if (vol_after - vol_before).abs() > 0.001 {
+                        return Err(format!(
+                            "compact audio playlist wheel hijacked volume: before={vol_before:.2} after={vol_after:.2}"
+                        ));
+                    }
+                    logs.push(format!(
+                        "COMPACT_PLAYLIST_WHEEL PASS | bounds_h={:.1} max_y={max_y:.1} y={before_y:.1}->{after_y:.1} vol={vol_after:.2}",
+                        f32::from(pl_bounds.size.height)
+                    ));
+                }
+
                 // =============================================================
                 // 6. Long CJK DOCX/EPUB/Markdown document bottom overflow check
                 // =============================================================

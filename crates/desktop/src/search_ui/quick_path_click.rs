@@ -1,84 +1,114 @@
 use fm_contracts::item_interaction::ClickTiming;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct Pointer {
-    pub(super) position: [f32; 2],
-    pub(super) count: usize,
-}
+pub(super) const LONG_PRESS_MS: u64 = 420;
 
 fn close(a: [f32; 2], b: [f32; 2], timing: ClickTiming) -> bool {
-    (a[0] - b[0]).abs() <= timing.tolerance_x && (a[1] - b[1]).abs() <= timing.tolerance_y
+    (a[0] - b[0]).abs() <= timing.tolerance_x.max(8.)
+        && (a[1] - b[1]).abs() <= timing.tolerance_y.max(8.)
 }
 
-struct Waiting<Key> {
+struct Hold<Key> {
     key: Key,
     depth: usize,
     token: u64,
-    deadline: Instant,
-    down: Pointer,
-    up: [f32; 2],
+    started_at: Instant,
+    origin: [f32; 2],
 }
 
-struct Press<Key> {
-    pointer: Pointer,
-    at: Instant,
-    earlier: Option<Waiting<Key>>,
-}
-
-pub(super) enum Decision {
-    Ignore,
-    Wait { token: u64, delay: Duration },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClickOutcome {
+    ConsumedByLongPress,
+    SelectRow,
     Open,
 }
 
 pub(super) struct State<Key> {
-    waiting: Option<Waiting<Key>>,
-    press: Option<Press<Key>>,
+    hold: Option<Hold<Key>>,
+    consumed_key: Option<Key>,
     sequence: u64,
 }
 
 impl<Key> Default for State<Key> {
-    fn default() -> Self { Self { waiting: None, press: None, sequence: 0 } }
+    fn default() -> Self {
+        Self {
+            hold: None,
+            consumed_key: None,
+            sequence: 0,
+        }
+    }
 }
 
-impl<Key: PartialEq> State<Key> {
-    pub(super) fn cancel(&mut self) {
-        self.waiting = None;
-        self.press = None;
+impl<Key: Clone + PartialEq> State<Key> {
+    pub(super) fn cancel(&mut self) -> bool {
+        let had = self.hold.take().is_some();
+        self.consumed_key = None;
+        had
     }
 
-    pub(super) fn press(&mut self, pointer: Option<Pointer>, at: Instant, timing: ClickTiming) {
-        let waiting = self.waiting.take();
-        // Disarm the timer before a second press can be held longer than the
-        // click interval. Only a completed click on the same path row may open.
-        self.press = pointer.map(|pointer| Press {
-            pointer, at,
-            earlier: waiting.filter(|first| pointer.count == 2 && at < first.deadline
-                && close(first.down.position, pointer.position, timing)),
-        });
-    }
-
-    pub(super) fn click(&mut self, key: Key, depth: usize, down: Pointer, up: [f32; 2],
-        at: Instant, timing: ClickTiming) -> Decision {
-        let Some(press) = self.press.take().filter(|press| press.pointer == down) else {
-            return Decision::Ignore;
-        };
-        if !(1..=2).contains(&down.count) || !close(down.position, up, timing) {
-            return Decision::Ignore;
-        }
-        if let Some(first) = press.earlier.filter(|first| first.key == key) {
-            return if close(first.up, up, timing) { Decision::Open } else { Decision::Ignore };
-        }
+    pub(super) fn begin_hold(
+        &mut self,
+        key: Key,
+        depth: usize,
+        origin: [f32; 2],
+        at: Instant,
+    ) -> (u64, Duration) {
+        self.consumed_key = None;
         self.sequence = self.sequence.wrapping_add(1);
-        let deadline = press.at + Duration::from_millis(timing.interval_ms.saturating_add(1));
-        self.waiting = Some(Waiting { key, depth, token: self.sequence, deadline, down, up });
-        Decision::Wait { token: self.sequence, delay: deadline.saturating_duration_since(at) }
+        let token = self.sequence;
+        self.hold = Some(Hold {
+            key,
+            depth,
+            token,
+            started_at: at,
+            origin,
+        });
+        (token, Duration::from_millis(LONG_PRESS_MS))
     }
 
-    pub(super) fn finish(&mut self, token: u64) -> Option<(Key, usize)> {
-        if self.waiting.as_ref()?.token != token { return None; }
-        self.waiting.take().map(|waiting| (waiting.key, waiting.depth))
+    pub(super) fn move_pointer(&mut self, pos: [f32; 2], timing: ClickTiming) -> bool {
+        if let Some(hold) = &self.hold
+            && !close(hold.origin, pos, timing)
+        {
+            self.hold = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn release_pointer(&mut self) -> bool {
+        self.hold.take().is_some()
+    }
+
+    pub(super) fn finish_hold(&mut self, token: u64) -> Option<(Key, usize)> {
+        if self.hold.as_ref()?.token != token {
+            return None;
+        }
+        let hold = self.hold.take()?;
+        self.consumed_key = Some(hold.key.clone());
+        Some((hold.key, hold.depth))
+    }
+
+    pub(super) fn take_click_action(&mut self, key: &Key, click_count: usize) -> ClickOutcome {
+        if self.consumed_key.as_ref() == Some(key) {
+            self.consumed_key = None;
+            return ClickOutcome::ConsumedByLongPress;
+        }
+        if click_count >= 2 {
+            ClickOutcome::Open
+        } else {
+            ClickOutcome::SelectRow
+        }
+    }
+
+    pub(super) fn hold_progress(&self, key: &Key, depth: usize, now: Instant) -> Option<f32> {
+        let hold = self.hold.as_ref()?;
+        if hold.key == *key && hold.depth == depth {
+            let elapsed = now.saturating_duration_since(hold.started_at).as_secs_f32();
+            Some((elapsed / (LONG_PRESS_MS as f32 / 1000.)).clamp(0.0, 1.0))
+        } else {
+            None
+        }
     }
 }
 
@@ -86,80 +116,48 @@ impl<Key: PartialEq> State<Key> {
 mod tests {
     use super::*;
 
-    fn click(x: f32, count: usize) -> Pointer { Pointer { position: [x, 9.], count } }
-
-    fn scheduled(decision: Decision) -> (u64, Duration) {
-        let Decision::Wait { token, delay } = decision else { panic!("expected a deferred scope action") };
-        (token, delay)
-    }
-
     #[test]
-    fn location_single_preserves_the_clicked_level_and_uses_the_native_interval() {
+    fn short_click_selects_row_without_locking_folder_scope() {
         let mut state = State::default();
         let at = Instant::now();
-        let timing = ClickTiming { interval_ms: 740, ..Default::default() };
-        for depth in [0, 3] {
-            let down = click(20., 1);
-            state.press(Some(down), at, timing);
-            let (token, delay) = scheduled(state.click("same file", depth, down, down.position,
-                at + Duration::from_millis(75), timing));
-            assert_eq!(delay, Duration::from_millis(666));
-            assert_eq!(state.finish(token), Some(("same file", depth)));
-            assert_eq!(state.finish(token), None);
-        }
+        let (token, delay) = state.begin_hold("row-a", 0, [20., 10.], at);
+        assert_eq!(delay, Duration::from_millis(LONG_PRESS_MS));
+        assert!(state.release_pointer());
+        assert_eq!(state.finish_hold(token), None);
+        assert_eq!(state.take_click_action(&"row-a", 1), ClickOutcome::SelectRow);
     }
 
     #[test]
-    fn second_press_disarms_scope_before_double_release_even_when_held() {
+    fn double_click_on_path_opens_item() {
         let mut state = State::default();
         let at = Instant::now();
-        let timing = ClickTiming::default();
-        let first = click(20., 1);
-        let second = click(22., 2);
-        state.press(Some(first), at, timing);
-        let (token, _) = scheduled(state.click("row", 0, first, first.position, at, timing));
-        state.press(Some(second), at + Duration::from_millis(450), timing);
-        assert_eq!(state.finish(token), None);
-        assert!(matches!(state.click("row", 3, second, second.position,
-            at + Duration::from_secs(1), timing), Decision::Open));
-        let triple = click(22., 3);
-        state.press(Some(triple), at + Duration::from_secs(1), timing);
-        assert!(matches!(state.click("row", 0, triple, triple.position,
-            at + Duration::from_secs(1), timing), Decision::Ignore));
+        let _ = state.begin_hold("row-a", 0, [20., 10.], at);
+        state.release_pointer();
+        assert_eq!(state.take_click_action(&"row-a", 2), ClickOutcome::Open);
     }
 
     #[test]
-    fn a_different_result_or_outside_the_native_rectangle_never_pairs() {
+    fn holding_past_threshold_locks_clicked_level_and_consumes_release() {
+        let mut state = State::default();
         let at = Instant::now();
-        let timing = ClickTiming::default();
-        for (row, second) in [("other row", click(21., 2)), ("row", click(25., 2)), ("row", click(21., 1))] {
-            let mut state = State::default();
-            let first = click(20., 1);
-            state.press(Some(first), at, timing);
-            let (old_token, _) = scheduled(state.click("row", 0, first, first.position, at, timing));
-            let at = at + Duration::from_millis(100);
-            state.press(Some(second), at, timing);
-            let (new_token, _) = scheduled(state.click(row, 1, second, second.position, at, timing));
-            assert_eq!(state.finish(old_token), None);
-            assert_eq!(state.finish(new_token), Some((row, 1)));
-        }
+        let (token, _) = state.begin_hold("row-a", 2, [20., 10.], at);
+        let mid = state.hold_progress(&"row-a", 2, at + Duration::from_millis(210));
+        assert!(mid.is_some_and(|p| p > 0.45 && p < 0.55));
+        assert_eq!(state.finish_hold(token), Some(("row-a", 2)));
+        assert_eq!(state.finish_hold(token), None);
+        assert_eq!(
+            state.take_click_action(&"row-a", 1),
+            ClickOutcome::ConsumedByLongPress
+        );
     }
 
     #[test]
-    fn a_drag_non_path_press_or_context_change_cannot_apply_an_old_scope() {
+    fn dragging_away_cancels_long_press_before_threshold() {
         let mut state = State::default();
         let at = Instant::now();
         let timing = ClickTiming::default();
-        let first = click(20., 1);
-        state.press(Some(first), at, timing);
-        assert!(matches!(state.click("row", 0, first, [40., 9.], at, timing), Decision::Ignore));
-        state.press(Some(first), at, timing);
-        let (token, _) = scheduled(state.click("row", 0, first, first.position, at, timing));
-        state.press(None, at, timing);
-        assert_eq!(state.finish(token), None);
-        state.press(Some(first), at, timing);
-        let (token, _) = scheduled(state.click("row", 0, first, first.position, at, timing));
-        state.cancel();
-        assert_eq!(state.finish(token), None);
+        let (token, _) = state.begin_hold("row-a", 1, [20., 10.], at);
+        assert!(state.move_pointer([48., 10.], timing));
+        assert_eq!(state.finish_hold(token), None);
     }
 }

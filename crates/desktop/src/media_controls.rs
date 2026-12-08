@@ -982,6 +982,10 @@ impl MediaView {
     pub(crate) fn set_playlist_expanded_for_test(&mut self, expanded: bool) {
         self.playlist.expanded = expanded;
     }
+    #[cfg(test)]
+    pub(crate) fn playlist_scroll_for_test(&self) -> ScrollHandle {
+        self.playlist.scroll.clone()
+    }
     pub fn set_volume(&mut self, value: f64, cx: &mut Context<Self>) {
         self.apply_volume(value, true, cx);
     }
@@ -2055,12 +2059,22 @@ impl Render for MediaView {
             crate::ui_style::blend(t.text, t.canvas, 0.07)
         };
         let play_hint = fm_settings::localization::tr("播放");
+        let avail_h = self
+            .viewport_height
+            .unwrap_or_else(|| f32::from(w.viewport_size().height));
+        let stage_min_h = if self.playlist.expanded && avail_h < 460. {
+            88.
+        } else if self.compact_transport {
+            140.
+        } else {
+            150.
+        };
         let stage = crate::preview_window::body_style::panel(
             div()
                 .w_full()
                 .flex_1()
                 .min_w_0()
-                .min_h(px(if self.compact_transport { 140. } else { 150. })),
+                .min_h(px(stage_min_h)),
             &t,
             stage_bg,
         )

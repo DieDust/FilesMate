@@ -3646,17 +3646,31 @@ impl SearchPanel {
         let hover_theme=theme.clone();
         let roles=ui_style::Metrics::new(&theme);
         let verb=if clear {fm_settings::localization::tr("清除目录范围")} else {
-            fm_settings::localization::tr("仅在此文件夹中搜索（含子文件夹）")};
+            "长按锁定仅在此文件夹中搜索（含子文件夹）"};
         let accessible_name=format!("{verb}：{full_path}");
-        let tooltip = full_path.clone();
+        let tooltip = if clear {
+            full_path.clone()
+        } else {
+            format!("长按锁定此目录搜索：{full_path}")
+        };
         let focus=self.focus_handle(key,false,w,cx);
         let key_focus=focus.clone();
         let click=run.clone(); let keyboard=run.clone(); let native=run.clone();
+        let hold_progress = path
+            .as_ref()
+            .and_then(|(target, depth)| self.quick_path_hold_progress(target, *depth));
+        if hold_progress.is_some() {
+            w.request_animation_frame();
+        }
+        let down_path = path.clone();
+        let click_path = path;
+        let radius = if clear { roles.control_radius } else { roles.row_radius };
         let mut control=div().id(SharedString::from(key.to_owned()))
+            .relative().overflow_hidden()
             .min_w_0().h(px(if clear {(m.control*0.80).max(22.)} else {result_layout::parent_height(roles.quick_details_size)})).flex().items_center().gap(px(m.gap/2.))
             .px(px(if clear { m.gap / 2. } else { 2. }))
             .when(clear && label.is_none(), |d| d.justify_center())
-            .cursor_pointer().rounded(px(if clear { roles.control_radius } else { roles.row_radius }))
+            .cursor_pointer().rounded(px(radius))
             .track_focus(&focus).tab_stop(clear || selected)
             .w(px(width)).max_w(px(width))
             .flex_shrink_0()
@@ -3664,9 +3678,26 @@ impl SearchPanel {
             .hover(move|s|s.bg(ui_style::role_surface(&hover_theme,ui_style::SurfaceRole::ControlHover)))
             .focus(|s|s.bg(rgb(quick_hover_ink(&theme))))
             .active(|s|s.bg(rgb(quick_pressed_ink(&theme))))
-            .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+            .when_some(hold_progress, |d, progress| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(progress))
+                        .rounded(px(radius))
+                        .bg(rgba((theme.accent << 8) | 0x30)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                if let Some((target, depth)) = &down_path {
+                    s.begin_quick_path_hold(target, *depth, e, w, cx);
+                }
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
-                if let Some((target, depth)) = &path {
+                if let Some((target, depth)) = &click_path {
                     s.quick_path_click(target, *depth, e, w, cx);
                 } else if clear && !e.is_keyboard() && !s.composing(cx) {
                     s.dispatch(Action::Host(Some(click.clone())),cx);
@@ -3680,7 +3711,7 @@ impl SearchPanel {
                     cx.stop_propagation();
                 }
             }))
-            .when(clear && context_visibility::show_row_hint(self.host_menu_requested), |d|
+            .when(context_visibility::show_row_hint(self.host_menu_requested), |d|
                 d.tooltip(move |_, cx| cx.new(|_| ui_style::Hint { text: tooltip.clone(), theme: hint_theme.clone() }).into()));
         if let Some(label)=label {
             control=control.child(div().min_w_0().flex_1().overflow_hidden()
@@ -3719,13 +3750,17 @@ impl SearchPanel {
             let run = run.clone();
             Rc::new(move |host, cx| run(depth, host, cx))
         };
+        let down_target = target.clone();
         let clicked = target.clone();
         let separator = |text: &'static str| div().flex_none().child(text);
         let mut path = div().id(("quick-result-location", index)).w_full().min_w_0()
             .h(px(result_layout::parent_height(size))).flex().items_center().overflow_hidden()
             .text_size(px(size)).text_color(rgb(quick_detail_ink(&theme, selected)))
             .line_height(px((size * 1.25).ceil())).cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, event: &MouseDownEvent, w, cx| {
+                s.begin_quick_path_hold(&down_target, 0, event, w, cx);
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                 s.quick_path_click(&clicked, 0, event, w, cx);
                 cx.stop_propagation();

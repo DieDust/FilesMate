@@ -180,11 +180,20 @@ impl MediaView {
         let t=self.theme.read(cx).clone();let common=crate::preview_window::common_header::metrics(&t);
         let frame=self.frame.clone().unwrap_or_else(||semantic::frame(0,t.clone()));
         let available_width = self.viewport_width.unwrap_or_else(|| f32::from(w.viewport_size().width));
+        let available_height = self.viewport_height.unwrap_or_else(|| f32::from(w.viewport_size().height));
         let has_queue = self.playlist.len() > 1;
         let ultra_narrow = available_width < 360.;
         let narrow = available_width < if has_queue { 580. } else { 520. };
         let sidebar = !self.compact_transport;
-        let inset = if sidebar { (t.gap * 0.9).max(8.) } else { body_style::inset(&t) };
+        let playlist_expanded = self.playlist.expanded;
+        let compact_playlist_host = sidebar && playlist_expanded && available_height < 480.;
+        let inset = if compact_playlist_host {
+            (t.gap * 0.65).max(6.)
+        } else if sidebar {
+            (t.gap * 0.9).max(8.)
+        } else {
+            body_style::inset(&t)
+        };
         let small_font=common.mode_font;
         let duration=self.status.as_ref().filter(|s|s.duration_ms>0).map(|s|s.duration_ms)
             .or_else(||self.waveform.as_ref().map(|wave|wave.display_duration_ms())).unwrap_or(0);
@@ -311,7 +320,7 @@ impl MediaView {
                 .text_color(rgb(t.muted)).text_size(px(small_font)).child(self.waveform_message.clone()),185,1,
                 fm_platform_windows::accessibility::Role::Label,self.waveform_message.clone(),None,None,&frame).into_any_element()
         };
-        let sidebar_header = sidebar.then(|| {
+        let sidebar_header = (sidebar && !compact_playlist_host).then(|| {
             let name = self.file.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             div()
                 .w_full()
@@ -354,18 +363,22 @@ impl MediaView {
         });
         let playlist_drawer = self.render_playlist_panel(sidebar, cx);
         let playlist_open = playlist_drawer.is_some();
-        let wave_box = div()
-            .w_full()
-            .when(sidebar && playlist_open, |d| d.h(px(76.)).flex_none())
-            .when(sidebar && !playlist_open, |d| d.flex_1().min_h(px(64.)).max_h(px(196.)))
-            .when(!sidebar, |d| d.flex_1().min_h(px(44.)))
-            .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
-            .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55)))
-            .px(px(t.gap * 0.75))
-            .py(px(t.gap * 0.5))
-            .flex()
-            .flex_col()
-            .child(graph);
+        let show_wave = !(compact_playlist_host && available_height < 430.);
+        let wave_box = show_wave.then(|| {
+            div()
+                .w_full()
+                .when(compact_playlist_host, |d| d.h(px(40.)).flex_none())
+                .when(sidebar && playlist_open && !compact_playlist_host, |d| d.h(px(76.)).flex_none())
+                .when(sidebar && !playlist_open, |d| d.flex_1().min_h(px(64.)).max_h(px(196.)))
+                .when(!sidebar, |d| d.flex_1().min_h(px(44.)))
+                .rounded(px(crate::ui_style::CornerRadii::new(&t).control))
+                .bg(rgb(crate::ui_style::blend(t.canvas, t.raised, 0.55)))
+                .px(px(t.gap * 0.75))
+                .py(px(t.gap * 0.5))
+                .flex()
+                .flex_col()
+                .child(graph)
+        });
         let player = body_style::paper(div(), &t, t.raised)
             .w_full()
             .when(!sidebar, |d| d.flex_1().min_h(px(116.)))
@@ -374,12 +387,24 @@ impl MediaView {
             .min_w_0()
             .flex()
             .flex_col()
-            .p(px(if narrow { t.gap } else { t.gap * 1.25 }))
-            .gap(px(if narrow { t.gap * 0.85 } else { t.gap }))
+            .p(px(if compact_playlist_host {
+                (t.gap * 0.7).max(6.)
+            } else if narrow {
+                t.gap
+            } else {
+                t.gap * 1.25
+            }))
+            .gap(px(if compact_playlist_host {
+                (t.gap * 0.45).max(4.)
+            } else if narrow {
+                t.gap * 0.85
+            } else {
+                t.gap
+            }))
             .children(sidebar_header)
-            .child(wave_box)
+            .children(wave_box)
             .child(transport);
-        body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
+        body_style::workspace(&t).w_full().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col()
             .font(crate::ui_style::font(&t)).text_size(px(small_font)).text_color(rgb(t.text))
             .child(
                 div()
@@ -387,9 +412,10 @@ impl MediaView {
                     .min_w_0()
                     .min_h_0()
                     .flex_1()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(t.gap * 0.75))
+                    .gap(px(if compact_playlist_host { (t.gap * 0.55).max(5.) } else { t.gap * 0.75 }))
                     .p(px(inset))
                     .child(player)
                     .children(playlist_drawer),
