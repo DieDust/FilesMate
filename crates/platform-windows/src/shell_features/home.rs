@@ -3,6 +3,8 @@
 pub mod capacity;
 #[path = "home_eject.rs"]
 pub mod eject;
+#[path = "home_network.rs"]
+pub mod network;
 use std::path::{Path, PathBuf};
 use windows::Win32::{Storage::FileSystem::GetLogicalDrives, UI::Shell::FOLDERID_Desktop};
 

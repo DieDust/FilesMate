@@ -4344,6 +4344,24 @@ impl TransferHubView {
                     .child(form_body)
                     .children(server_footer),
             )
+            .when(!is_edit, |d| {
+                use crate::workspace_policy::home::network;
+                d.child(
+                    div().id("hub-map-network-drive").flex().items_center().gap(px(7.))
+                        .w_full().px(px(12.)).py(px(8.)).cursor_pointer()
+                        .rounded(px(radii.control)).border_1().border_color(divider_rgba)
+                        .text_size(px(11.5)).text_color(rgb(t.accent))
+                        .hover(|style| style.bg(ui_style::surface(t, t.hover)))
+                        .child(ui_style::glyph(Glyph::Globe, 13., t.accent))
+                        .child(network::map_label())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            network::open_map_dialog(
+                                crate::host_search::native_window_handle(window), view.owner.clone(), cx,
+                            );
+                            cx.stop_propagation();
+                        })),
+                )
+            })
             .into_any_element()
     }
 

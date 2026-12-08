@@ -12,6 +12,7 @@ const STORAGE_USAGE: u64 = CONTROL + 98;
 const REQUEST_NOTICE: u64 = CONTROL + 102;
 const NAS_ADD_BUTTON: u64 = CONTROL + 300;
 const NAS_PICK_BUTTON: u64 = CONTROL + 301;
+const NAS_MAP_BUTTON: u64 = CONTROL + 302;
 const NAS_DRIVE_BASE: u64 = CONTROL + 320;
 const NAS_POLICY_BASE: u64 = CONTROL + 400;
 
@@ -440,6 +441,14 @@ impl Browser {
             |host, cx| host.choose_native_index_folder(FolderChoice::NetworkScope, cx),
             cx,
         );
+        use crate::workspace_policy::home::network;
+        let map_btn = self.settings_button(
+            NAS_MAP_BUTTON,
+            network::map_label(),
+            true,
+            |host, cx| network::open_map_dialog(host.native_handle, cx.weak_entity(), cx),
+            cx,
+        );
         let unc_row = div()
             .w_full()
             .min_w_0()
@@ -449,7 +458,8 @@ impl Browser {
             .gap(px(d.card_gap / 2.))
             .child(div().flex_1().min_w(px(210.)).child(unc_input))
             .child(add_btn)
-            .child(pick_btn);
+            .child(pick_btn)
+            .child(map_btn);
 
         div()
             .id("settings-nas-index")

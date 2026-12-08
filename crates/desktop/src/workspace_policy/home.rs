@@ -10,12 +10,15 @@ mod interactions;
 mod recent;
 #[path = "home_receipts.rs"]
 pub(crate) mod receipts;
+#[path = "home_network.rs"]
+pub(crate) mod network;
 use crate::*;
 use fm_platform_windows::shell_commands::features::home as locations;
 use fm_settings::single_instance::activation_reply::Reply;
 
 const HOME_NODE: u64 = 62000;
 const REFRESH_NODE: u64 = 62001;
+const MAP_NETWORK_NODE: u64 = 62002;
 const DRIVE_NODE: u64 = 62010;
 
 #[derive(Default)]
@@ -475,8 +478,33 @@ impl Browser {
         let refresh = semantic::element(refresh, REFRESH_NODE, 1, fm_platform_windows::accessibility::Role::Button, label,
             Some(semantic::Route::Button { key: "sidebar-drive-refresh", run: std::rc::Rc::new(|s, cx| s.refresh_home(cx)) }),
             Some(focus), frame).into_any_element();
+        let map_label = network::map_label();
+        let map_focus = self.semantic_focus(MAP_NETWORK_NODE, cx);
+        let map_keyboard = map_focus.clone();
+        let map = crate::chrome_ui::sidebar_heading_action("sidebar-map-network-drive", ui_catalog::Glyph::Add, map_label, &t)
+            .track_focus(&map_focus).tab_stop(true)
+            .on_click(cx.listener(|_, event: &ClickEvent, window, cx| {
+                if !event.is_keyboard() {
+                    network::open_map_dialog(host_search::native_window_handle(window), cx.weak_entity(), cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                if map_keyboard.is_focused(window) && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    if !event.is_held {
+                        network::open_map_dialog(host_search::native_window_handle(window), cx.weak_entity(), cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }));
+        let map = semantic::element(map, MAP_NETWORK_NODE, 1,
+            fm_platform_windows::accessibility::Role::Button, map_label,
+            Some(semantic::Route::Button { key: "sidebar-map-network-drive", run: std::rc::Rc::new(|host, cx| {
+                network::open_map_dialog(host.native_handle, cx.weak_entity(), cx);
+            }) }), Some(map_focus), frame);
+        let actions = div().flex().items_center().gap(px(2.)).child(map).child(refresh).into_any_element();
         crate::chrome_ui::sidebar_group(self.sidebar_group_heading(fm_settings::sidebar::Group::Drives,fm_settings::localization::tr("驱动器"),crate::chrome_ui::Icon::SidebarDrive(None),
-            Some(refresh),density,frame,cx),rows,false,&t).into_any_element()
+            Some(actions),density,frame,cx),rows,false,&t).into_any_element()
     }
     pub(crate) fn home_launcher(
         &self,

@@ -35,6 +35,7 @@ const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(30);
 const RETIRED_INDEX_DIRECTORIES: [&str; 3] = ["compact-product-v1", "search-v4", "search-v4-fresh-r08"];
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
+static REFRESH_NETWORK_DRIVES: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<View> = Mutex::new(View::new());
 static COMMANDS: OnceLock<SyncSender<Command>> = OnceLock::new();
 static PREFERENCES_RELOAD: Mutex<Option<IndexPreferences>> = Mutex::new(None);
@@ -160,6 +161,10 @@ fn publish_view(view: View) {
 
 pub(super) fn changed() -> bool {
     CHANGED.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn refresh_network_drives() {
+    REFRESH_NETWORK_DRIVES.store(true, Ordering::Release);
 }
 
 pub(super) fn unavailable(error: String) {
@@ -354,6 +359,12 @@ fn run(
     let mut retired_cleanup_started = false;
     let mut measured_usage = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
+        if REFRESH_NETWORK_DRIVES.swap(false, Ordering::AcqRel)
+            && let Ok(drives) = fm_platform_windows::shell_commands::features::home::network_drives()
+        {
+            view.network_drives = drives;
+            publish_view(view.clone());
+        }
         let changed = PREFERENCES_RELOAD.lock().unwrap_or_else(|error| error.into_inner()).take();
         if let Some(changed) = changed {
             apply |= preferences.roots != changed.roots
