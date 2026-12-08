@@ -3,7 +3,7 @@
 
 use http::StatusCode;
 use std::collections::BTreeMap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 pub struct ParsedRequestHead {
     pub method: String,
@@ -270,6 +270,163 @@ pub async fn write_response<S: AsyncWrite + Unpin>(
     }
     stream.flush().await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Stream a local file over HTTP/1.1 with constant RAM overhead and optional single-range support
+/// (`Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix`) plus `HEAD` support.
+pub async fn write_stream_file_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    file: &mut tokio::fs::File,
+    total_len: u64,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    range_header: Option<&str>,
+    head_only: bool,
+) -> Result<(), String> {
+    let parsed_range = range_header.and_then(|h| parse_single_byte_range(h, total_len));
+    if range_header.is_some() && parsed_range.is_none() && total_len > 0 {
+        let cr = format!("bytes */{total_len}");
+        return write_response(
+            stream,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "text/plain; charset=utf-8",
+            &[("Content-Range", &cr)],
+            b"Requested Range Not Satisfiable",
+        )
+        .await;
+    }
+
+    let (status, start, end) = match parsed_range {
+        Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+        None => (StatusCode::OK, 0, total_len.saturating_sub(1)),
+    };
+    let send_len = if total_len == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+    let reason = status.canonical_reason().unwrap_or("OK");
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {send_len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+        status.as_u16()
+    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if head_only || send_len == 0 {
+        stream.flush().await.map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut remaining = send_len;
+    let mut buf = vec![0u8; 256 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..want])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        stream
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| e.to_string())?;
+        remaining -= n as u64;
+    }
+    stream.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Begin an HTTP/1.1 `Transfer-Encoding: chunked` streaming response.
+pub async fn write_chunked_head<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: StatusCode,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
+    let reason = status.canonical_reason().unwrap_or("OK");
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+        status.as_u16()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn write_chunk<S: AsyncWrite + Unpin>(stream: &mut S, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{:X}\r\n", data.len());
+    stream
+        .write_all(prefix.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(data).await.map_err(|e| e.to_string())?;
+    stream.write_all(b"\r\n").await.map_err(|e| e.to_string())
+}
+
+pub async fn finish_chunked<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(), String> {
+    stream
+        .write_all(b"0\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+fn parse_single_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if a.is_empty() {
+        let suffix: u64 = b.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = a.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if b.trim().is_empty() {
+        total - 1
+    } else {
+        b.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
 }
 
 fn find_crlf2(buf: &[u8]) -> Option<usize> {
