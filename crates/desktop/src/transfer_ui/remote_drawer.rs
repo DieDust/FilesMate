@@ -84,7 +84,7 @@ impl Browser {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.remote_drawer_visible(cx) {
+        if !self.remote_drawer_mounted(cx) {
             return inspector;
         }
         Some(self.render_remote_drawer_panel(w, cx))
@@ -98,22 +98,33 @@ impl Browser {
         let radii = ui_style::CornerRadii::new(&t);
         let alternating = self.preferences.read(cx).prefs.view.alternating_rows;
         let scale = self.last_scale.unwrap_or(1.);
+        let in_panel_mode = crate::workspace_host::panel_mode(self);
+        let reveal = self.remote_drawer_reveal();
 
-        // Responsive 50/50 split width that mirrors FilesMate's native dual-pane proportion.
-        let vp_w = f32::from(w.viewport_size().width).max(960.);
+        // Responsive split width that protects local pane(s) in both single-pane and multi-pane modes.
+        let vp_w = f32::from(w.viewport_size().width).max(760.);
         let density = chrome::Density::for_width(vp_w);
         let sidebar_w = self.main_sidebar_width(vp_w, density, cx);
-        let avail_w = (vp_w - sidebar_w).max(640.);
+        let avail_w = (vp_w - sidebar_w).max(520.);
 
         let rd = &self.transfer_ui.remote_drawer;
         let expanded_wide = rd.expanded_wide;
         let remote_active = rd.active;
         let root_picker_open = rd.root_picker_open;
-        let width = if expanded_wide {
-            (avail_w * 0.56).clamp(440., 700.).round()
+        let address_editing = rd.address_editing;
+        let address_input = rd.address_input.clone();
+        let width = if in_panel_mode {
+            if expanded_wide {
+                (avail_w * 0.44).clamp(360., 560.).min((avail_w - 320.).max(280.)).round()
+            } else {
+                (avail_w * 0.36).clamp(300., 460.).min((avail_w - 360.).max(260.)).round()
+            }
+        } else if expanded_wide {
+            (avail_w * 0.56).clamp(400., 700.).min((avail_w - 260.).max(280.)).round()
         } else {
-            (avail_w * 0.49).clamp(380., 560.).round()
+            (avail_w * 0.49).clamp(340., 560.).min((avail_w - 280.).max(260.)).round()
         };
+        let animated_width = (width * reveal).round().max(1.);
 
         let title = if rd.title.is_empty() {
             l10n("远端设备", "遠端裝置", "Remote Device", "リモートデバイス").to_owned()
@@ -170,6 +181,17 @@ impl Browser {
 
         // Exact vertical header insets matching the left pane (`workspace_host::remote_pane_header_insets`).
         let (header_mt, header_mb) = crate::workspace_host::remote_pane_header_insets(self, cx);
+        let animate_vertical_header = !in_panel_mode && header_mt == 0. && header_mb > 0.;
+        let anim_hdr_h = if animate_vertical_header {
+            (m.control_height * reveal).round()
+        } else {
+            m.control_height
+        };
+        let anim_hdr_mb = if animate_vertical_header {
+            (header_mb * reveal).round()
+        } else {
+            header_mb
+        };
 
         // ── 1. Slim Native Pane Header Bar (IDENTICAL height & insets to Left Pane Header!) ──
         let segments: Vec<(String, String)> = {
@@ -208,18 +230,27 @@ impl Browser {
         };
         let hover_ctrl = ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover);
 
-        let pane_header = div()
+        let blank_edit_tip = l10n(
+            "点击输入远端路径 (Ctrl+L)",
+            "點擊輸入遠端路徑 (Ctrl+L)",
+            "Click to enter remote path (Ctrl+L)",
+            "クリックしてパスを入力 (Ctrl+L)",
+        );
+        let t_edit_tip = t.clone();
+
+        let header_content = div()
             .id("remote-dual-pane-header")
             .h(px(m.control_height))
+            .w_full()
             .flex_shrink_0()
-            .mt(px(header_mt))
-            .mb(px(header_mb))
-            .mr(px(t.gap))
             .px(px((t.gap * 0.65).max(5.)))
             .rounded(px(m.control_radius))
             .border_1()
-            .border_color(header_border)
-            .bg(ui_style::surface(&t, header_surface))
+            .border_color(if address_editing { rgb(t.accent).into() } else { header_border })
+            .bg(ui_style::surface(
+                &t,
+                if address_editing { t.panel } else { header_surface },
+            ))
             .flex()
             .items_center()
             .gap(px(4.))
@@ -281,153 +312,209 @@ impl Browser {
                 )
                 .child(div().w(px(1.)).h(px(13.)).mx(px(1.)).bg(rgba((t.border << 8) | 0x55)))
             })
-            // Device identity + clickable root/subpath breadcrumbs
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("remote-addr-device")
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .px(px(4.))
-                            .py(px(1.))
-                            .rounded(px(radii.row))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| ui_style::Hint {
-                                    text: peer_tooltip.clone(),
-                                    theme: t_peer_tip.clone(),
-                                })
-                                .into()
-                            })
-                            .child(ui_style::glyph(
-                                Glyph::DesktopPc,
-                                13.,
-                                if remote_active { t.accent } else { t.muted },
-                            ))
-                            .child(
-                                div()
-                                    .max_w(px(118.))
-                                    .truncate()
-                                    .font_weight(if remote_active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
+            // Center slot: either live inline address Input OR clickable breadcrumbs + blank edit area!
+            .when(address_editing && has_source && !needs_pairing, |row| {
+                row.child(
+                    div()
+                        .id("remote-addr-editor-slot")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px((m.control_height - 6.).max(20.)))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().flex_1().min_w_0().h_full().child(address_input.clone()))
+                        .child(
+                            slim_header_icon_btn(
+                                "remote-addr-go",
+                                Glyph::Check,
+                                l10n("前往该路径 (Enter)", "前往該路徑 (Enter)", "Go (Enter)", "移動 (Enter)"),
+                                true,
+                                true,
+                                &t,
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.commit_remote_address_edit(cx);
+                                window.focus(&s.transfer_ui.remote_drawer.focus);
+                                cx.stop_propagation();
+                            })),
+                        ),
+                )
+            })
+            .when(!address_editing || !has_source || needs_pairing, |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .id("remote-addr-device")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(radii.row))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| ui_style::Hint {
+                                        text: peer_tooltip.clone(),
+                                        theme: t_peer_tip.clone(),
                                     })
-                                    .text_color(rgb(if remote_active { t.text } else { t.muted }))
-                                    .child(title),
-                            ),
-                    )
-                    .when(has_source && !needs_pairing, |bar| {
-                        let rid = root_for_crumb.clone();
-                        let has_segs = !segments.is_empty();
-                        bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
-                            .child(
-                                div()
-                                    .id("remote-crumb-root")
-                                    .flex_none()
-                                    .max_w(px(124.))
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(radii.row))
-                                    .cursor_pointer()
-                                    .when(root_picker_open, |d| d.bg(hover_ctrl))
-                                    .hover(move |s| s.bg(hover_ctrl))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .text_size(px(t.font_size))
-                                    .text_color(rgb(if !has_segs && remote_active {
-                                        t.text
-                                    } else {
-                                        t.muted
-                                    }))
-                                    .on_click(cx.listener(move |s, _, window, cx| {
-                                        s.set_remote_drawer_active(true, cx);
-                                        window.focus(&s.transfer_ui.remote_drawer.focus);
-                                        if has_multiple_roots && !has_segs {
+                                    .into()
+                                })
+                                .child(ui_style::glyph(
+                                    Glyph::DesktopPc,
+                                    13.,
+                                    if remote_active { t.accent } else { t.muted },
+                                ))
+                                .child(
+                                    div()
+                                        .max_w(px(118.))
+                                        .truncate()
+                                        .font_weight(if remote_active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if remote_active { t.text } else { t.muted }))
+                                        .child(title),
+                                ),
+                        )
+                        .when(has_source && !needs_pairing, |bar| {
+                            let rid = root_for_crumb.clone();
+                            let has_segs = !segments.is_empty();
+                            bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
+                                .child(
+                                    div()
+                                        .id("remote-crumb-root")
+                                        .flex_none()
+                                        .max_w(px(124.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(radii.row))
+                                        .cursor_pointer()
+                                        .when(root_picker_open, |d| d.bg(hover_ctrl))
+                                        .hover(move |s| s.bg(hover_ctrl))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_size(px(t.font_size))
+                                        .text_color(rgb(if !has_segs && remote_active {
+                                            t.text
+                                        } else {
+                                            t.muted
+                                        }))
+                                        .on_click(cx.listener(move |s, _, window, cx| {
+                                            s.set_remote_drawer_active(true, cx);
+                                            window.focus(&s.transfer_ui.remote_drawer.focus);
+                                            if has_multiple_roots && !has_segs {
+                                                s.transfer_ui.remote_drawer.root_picker_open =
+                                                    !s.transfer_ui.remote_drawer.root_picker_open;
+                                                cx.notify();
+                                            } else if has_segs {
+                                                s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(div().min_w_0().truncate().child(active_root_label))
+                                        .when(has_multiple_roots && !has_segs, |d| {
+                                            d.child(ui_style::glyph(Glyph::ChevronDown, 9., t.muted))
+                                        }),
+                                )
+                                .when(has_multiple_roots && has_segs, |bar| {
+                                    bar.child(
+                                        slim_header_icon_btn(
+                                            "remote-root-switch-trigger",
+                                            Glyph::ChevronDown,
+                                            l10n("切换远端共享根目录", "切換遠端共享根目錄", "Switch remote root", "ルート切替"),
+                                            true,
+                                            root_picker_open,
+                                            &t,
+                                        )
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            s.set_remote_drawer_active(true, cx);
+                                            window.focus(&s.transfer_ui.remote_drawer.focus);
                                             s.transfer_ui.remote_drawer.root_picker_open =
                                                 !s.transfer_ui.remote_drawer.root_picker_open;
                                             cx.notify();
-                                        } else if has_segs {
-                                            s.remote_drawer_navigate(rid.clone(), String::new(), true, cx);
-                                        }
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(div().min_w_0().truncate().child(active_root_label))
-                                    .when(has_multiple_roots, |d| {
-                                        d.child(ui_style::glyph(Glyph::ChevronDown, 9., t.muted))
-                                    }),
-                            )
-                            .when(has_multiple_roots && has_segs, |bar| {
-                                bar.child(
-                                    slim_header_icon_btn(
-                                        "remote-root-switch-trigger",
-                                        Glyph::ChevronDown,
-                                        l10n("切换远端共享根目录", "切換遠端共享根目錄", "Switch remote root", "ルート切替"),
-                                        true,
-                                        root_picker_open,
-                                        &t,
+                                            cx.stop_propagation();
+                                        })),
                                     )
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.set_remote_drawer_active(true, cx);
-                                        window.focus(&s.transfer_ui.remote_drawer.focus);
-                                        s.transfer_ui.remote_drawer.root_picker_open =
-                                            !s.transfer_ui.remote_drawer.root_picker_open;
-                                        cx.notify();
-                                        cx.stop_propagation();
-                                    })),
-                                )
-                            })
-                            .children(segments.iter().enumerate().map(|(idx, (name, full_rel))| {
-                                let is_last = idx + 1 == segments.len();
-                                let rid = root_for_crumb.clone();
-                                let rel_go = full_rel.clone();
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .min_w_0()
-                                    .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
-                                    .child(
-                                        div()
-                                            .id(("remote-crumb-seg", idx))
-                                            .max_w(px(100.))
-                                            .px(px(4.))
-                                            .py(px(1.))
-                                            .rounded(px(radii.row))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(hover_ctrl))
-                                            .truncate()
-                                            .text_size(px(t.font_size))
-                                            .text_color(rgb(if is_last && remote_active {
-                                                t.text
-                                            } else {
-                                                t.muted
-                                            }))
-                                            .on_click(cx.listener(move |s, _, window, cx| {
-                                                s.set_remote_drawer_active(true, cx);
-                                                window.focus(&s.transfer_ui.remote_drawer.focus);
-                                                s.remote_drawer_navigate(
-                                                    rid.clone(),
-                                                    rel_go.clone(),
-                                                    true,
-                                                    cx,
-                                                );
+                                })
+                                .children(segments.iter().enumerate().map(|(idx, (name, full_rel))| {
+                                    let is_last = idx + 1 == segments.len();
+                                    let rid = root_for_crumb.clone();
+                                    let rel_go = full_rel.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .min_w_0()
+                                        .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
+                                        .child(
+                                            div()
+                                                .id(("remote-crumb-seg", idx))
+                                                .max_w(px(100.))
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(radii.row))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_ctrl))
+                                                .truncate()
+                                                .text_size(px(t.font_size))
+                                                .text_color(rgb(if is_last && remote_active {
+                                                    t.text
+                                                } else {
+                                                    t.muted
+                                                }))
+                                                .on_click(cx.listener(move |s, _, window, cx| {
+                                                    s.set_remote_drawer_active(true, cx);
+                                                    window.focus(&s.transfer_ui.remote_drawer.focus);
+                                                    s.remote_drawer_navigate(
+                                                        rid.clone(),
+                                                        rel_go.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }))
+                                                .child(name.clone()),
+                                        )
+                                }))
+                                // Clickable blank address area -> switches in-place to editable path input!
+                                .child(
+                                    div()
+                                        .id("remote-addr-blank-edit")
+                                        .flex_1()
+                                        .min_w(px(16.))
+                                        .h_full()
+                                        .cursor_text()
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| ui_style::Hint {
+                                                text: blank_edit_tip.to_owned(),
+                                                theme: t_edit_tip.clone(),
+                                            })
+                                            .into()
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|s, _, window, cx| {
+                                                s.begin_remote_address_edit(window, cx);
                                                 cx.stop_propagation();
-                                            }))
-                                            .child(name.clone()),
-                                    )
-                            }))
-                    }),
-            )
+                                            }),
+                                        ),
+                                )
+                        }),
+                )
+            })
             // Compact width toggle + close button (22×22)
             .child(
                 slim_header_icon_btn(
@@ -463,14 +550,20 @@ impl Browser {
                     &t,
                 )
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.transfer_ui.remote_drawer.open = false;
-                    s.transfer_ui.remote_drawer.active = false;
-                    s.transfer_ui.remote_drawer.context_menu = None;
-                    s.transfer_ui.remote_drawer.root_picker_open = false;
-                    cx.notify();
+                    s.close_remote_drawer(cx);
                     cx.stop_propagation();
                 })),
             );
+
+        let pane_header = div()
+            .w_full()
+            .h(px(anim_hdr_h))
+            .mt(px(header_mt))
+            .mb(px(anim_hdr_mb))
+            .pr(px(t.gap))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(header_content);
 
         // ── 2. Main Content: Launcher OR Pairing OR Native FilesMate Details Table! ──
         // ZERO toolbar above the table so `名称 ▴` and Row 1 align at 0.0px with the Left Pane!
@@ -501,23 +594,23 @@ impl Browser {
             .into_any_element()
         } else {
             // Exact `columns::Layout` outer insets matching `columns.rs:283-284` (`gap*1.5` / `gap*2.0`)
-            let inner_w = (width - t.gap - 2.).max(320.);
+            let inner_w = (width - t.gap - 2.).max(240.);
             let left_pad = dt.gap * 1.5;
             let right_pad = dt.gap * 2.0;
             let type_w = 78.;
-            let size_w = 68.;
+            let show_size = inner_w >= 330.;
+            let size_w = if show_size { 68. } else { 0. };
             let show_modified = inner_w >= 430.;
             let mod_w = if show_modified {
                 if expanded_wide { 148. } else { 134. }
             } else {
                 0.
             };
-            let name_w = (inner_w - left_pad - right_pad - type_w - size_w - mod_w).max(140.);
-            let mut cells = vec![
-                (Column::Name, name_w),
-                (Column::Type, type_w),
-                (Column::Size, size_w),
-            ];
+            let name_w = (inner_w - left_pad - right_pad - type_w - size_w - mod_w).max(120.);
+            let mut cells = vec![(Column::Name, name_w), (Column::Type, type_w)];
+            if show_size {
+                cells.push((Column::Size, size_w));
+            }
             if show_modified {
                 cells.push((Column::Modified, mod_w));
             }
@@ -725,14 +818,16 @@ impl Browser {
                                 &details,
                             )),
                     )
-                    // Column 3: Size
-                    .child(table_parts::metadata_cell(
-                        table_parts::cell(Column::Size, size_w, &dt),
-                        Column::Size,
-                        size_text,
-                        &dt,
-                        &details,
-                    ))
+                    // Column 3: Size (responsive)
+                    .when(show_size, |row| {
+                        row.child(table_parts::metadata_cell(
+                            table_parts::cell(Column::Size, size_w, &dt),
+                            Column::Size,
+                            size_text,
+                            &dt,
+                            &details,
+                        ))
+                    })
                     // Column 4: Modified (responsive)
                     .when(show_modified, |row| {
                         row.child(table_parts::metadata_cell(
@@ -1074,7 +1169,7 @@ impl Browser {
 
         let rid_key = current_root_id.clone();
         let accent = t.accent;
-        div()
+        let inner_panel = div()
             .id("remote-device-drawer")
             .relative()
             .w(px(width))
@@ -1086,11 +1181,16 @@ impl Browser {
             .track_focus(&drawer_focus)
             .capture_any_mouse_down(cx.listener(|s, _, window, cx| {
                 s.set_remote_drawer_active(true, cx);
-                if s.transfer_ui.remote_drawer.inline_action.is_none() {
+                if s.transfer_ui.remote_drawer.inline_action.is_none()
+                    && !s.transfer_ui.remote_drawer.address_editing
+                {
                     window.focus(&s.transfer_ui.remote_drawer.focus);
                 }
             }))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
+                if s.transfer_ui.remote_drawer.address_editing {
+                    return;
+                }
                 if s.transfer_ui.remote_drawer.inline_action.is_some() {
                     if e.keystroke.key == "enter" {
                         s.remote_drawer_commit_inline(cx);
@@ -1184,7 +1284,17 @@ impl Browser {
             .children(inline_overlay)
             .children(root_picker_overlay)
             .children(preview_card)
-            .children(ctx_menu_overlay)
+            .children(ctx_menu_overlay);
+
+        div()
+            .id("remote-device-drawer-motion")
+            .w(px(animated_width))
+            .h_full()
+            .min_h_0()
+            .flex_none()
+            .overflow_hidden()
+            .opacity(reveal)
+            .child(inner_panel)
             .into_any_element()
     }
 

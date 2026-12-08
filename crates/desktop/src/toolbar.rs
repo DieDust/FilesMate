@@ -12,14 +12,14 @@ impl Browser {
         match action {
             ToolbarAction::Refresh => {
                 if self.remote_drawer_is_active(cx) {
-                    self.remote_drawer_refresh(cx);
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_refresh(cx));
                 } else {
                     self.refresh_active(cx);
                 }
             }
             ToolbarAction::Parent => {
                 if self.remote_drawer_is_active(cx) {
-                    self.remote_drawer_up(cx);
+                    self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_up(cx));
                 } else {
                     self.navigate_parent(cx);
                 }

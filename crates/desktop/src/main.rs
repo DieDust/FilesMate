@@ -1856,6 +1856,7 @@ impl Browser {
             s.submit_structured_search(saved, cx);
         }
         s.refresh_cloud_locations(cx);
+        s.bind_transfer_inputs(cx);
         debug_console::register_browser(cx.weak_entity(), cx);
         s
     }
@@ -5953,6 +5954,7 @@ impl Render for Browser {
             self.window_title.sync(title, w);
         }
         self.tick_sidebar_motion(w,cx);
+        self.tick_remote_drawer_motion(w, cx);
         if self.is_primary { workspace_host::sync_inspector(self,cx); }
         self.sync_navigation_popups(cx);
         // Changing a folder tab dismisses the old directory's popups. Keep
@@ -7336,7 +7338,7 @@ impl Render for Browser {
                 }))
                 .on_action(cx.listener(|s, _: &Refresh, _, cx| {
                     if s.remote_drawer_is_active(cx) {
-                        s.remote_drawer_refresh(cx);
+                        s.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_refresh(cx));
                     } else {
                         s.refresh_active(cx);
                     }
@@ -7413,7 +7415,7 @@ impl Render for Browser {
                 }))
                 .on_action(cx.listener(|s, _: &NewFolder, _, cx| {
                     if s.remote_drawer_is_active(cx) {
-                        s.remote_drawer_begin_new_folder(cx);
+                        s.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_begin_new_folder(cx));
                     } else {
                         s.new_item(true, cx);
                     }

@@ -283,6 +283,10 @@ impl Browser {
     }
 
     pub(super) fn focus_address(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.remote_drawer_is_active(cx) {
+            self.begin_remote_address_edit(window, cx);
+            return;
+        }
         let inline_edit = self.workspace_policy.inline_rename.is_some()
             || self.workspace_policy.inline_create.is_some();
         // On a dedicated global tab, the address slot is its own query, not path_input.

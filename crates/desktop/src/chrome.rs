@@ -46,32 +46,27 @@ impl Browser {
         if key.starts_with("index-") {
             return self.index_command_state(key, cx);
         }
-        if self.remote_drawer_is_active(cx) {
-            let rd = &self.transfer_ui.remote_drawer;
+        if let Some((perm, has_sel, can_back, can_fwd, can_up)) =
+            self.remote_drawer_active_capabilities(cx)
+        {
             match key {
                 "toolbar-new-folder" => {
-                    return ui_catalog::CommandState::enabled(rd.permission.can_write());
+                    return ui_catalog::CommandState::enabled(perm.can_write());
                 }
                 "toolbar-rename" => {
-                    return ui_catalog::CommandState::enabled(
-                        rd.selected_rel.is_some() && rd.permission.can_write(),
-                    );
+                    return ui_catalog::CommandState::enabled(has_sel && perm.can_write());
                 }
                 "toolbar-recycle" => {
-                    return ui_catalog::CommandState::enabled(
-                        rd.selected_rel.is_some() && rd.permission.can_recycle(),
-                    );
+                    return ui_catalog::CommandState::enabled(has_sel && perm.can_recycle());
                 }
                 "back" => {
-                    return ui_catalog::CommandState::enabled(rd.history_pos > 0);
+                    return ui_catalog::CommandState::enabled(can_back);
                 }
                 "forward" => {
-                    return ui_catalog::CommandState::enabled(rd.history_pos + 1 < rd.history.len());
+                    return ui_catalog::CommandState::enabled(can_fwd);
                 }
                 "parent" => {
-                    return ui_catalog::CommandState::enabled(
-                        !rd.current_rel_path.trim_matches('/').is_empty(),
-                    );
+                    return ui_catalog::CommandState::enabled(can_up);
                 }
                 "refresh" => {
                     return ui_catalog::CommandState::enabled(true);
