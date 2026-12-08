@@ -860,6 +860,68 @@ impl SearchPanel {
                 .map(|((ticket, query_generation), revision)| ResultIdentity { ticket, query_generation, revision });
             s.quick_interaction.begin_projection(interaction_query, path_result);
             if !advanced {
+                let mut visual_candidates = Vec::with_capacity(
+                    rows.len() + app_rows.len() + s.content_projection.additional.len(),
+                );
+                let host_present = s.host.is_some();
+                let mut file_peek = rows.iter();
+                for index in 0..=presented {
+                    if index == app_position && has_app_matches && let Some(apps) = apps.as_ref() {
+                        let mut app_slot = 0usize;
+                        for (app_index, mirror) in &app_rows {
+                            if let Some(row) = mirror {
+                                let focus_key = format!("quick-result-{}", row.actor_index);
+                                visual_candidates.push(quick_interaction::VisualCandidate {
+                                    key: row.key.clone(),
+                                    openable: row.open.is_some() && host_present,
+                                    host_selected: row.selected,
+                                    focused: s.controls.get(&focus_key).is_some_and(|f| f.is_focused(w)),
+                                });
+                            } else {
+                                let app = &apps.rows[*app_index];
+                                let row_key = format!(
+                                    "registered-app-{}-{}",
+                                    app.candidate.entry.file.id.volume,
+                                    app.candidate.entry.file.id.object
+                                );
+                                let focus_key = format!("quick-app-label-{app_slot}");
+                                visual_candidates.push(quick_interaction::VisualCandidate {
+                                    key: row_key,
+                                    openable: apps.open_token(*app_index).is_some(),
+                                    host_selected: false,
+                                    focused: s.controls.get(&focus_key).is_some_and(|f| f.is_focused(w)),
+                                });
+                                app_slot += 1;
+                            }
+                        }
+                    }
+                    let Some(row) = file_peek.next() else { break; };
+                    let focus_key = format!("quick-result-{}", row.actor_index);
+                    visual_candidates.push(quick_interaction::VisualCandidate {
+                        key: row.key.clone(),
+                        openable: row.open.is_some() && host_present,
+                        host_selected: row.selected,
+                        focused: s.controls.get(&focus_key).is_some_and(|f| f.is_focused(w)),
+                    });
+                }
+                if extra_count > 0 {
+                    for (i, hit_row) in s.content_projection.additional.iter().enumerate() {
+                        let key = format!(
+                            "body:{}-{}",
+                            hit_row.hit.file.id.volume, hit_row.hit.file.id.object
+                        );
+                        let focus_key = format!("quick-body-{i}");
+                        visual_candidates.push(quick_interaction::VisualCandidate {
+                            key,
+                            openable: true,
+                            host_selected: false,
+                            focused: s.controls.get(&focus_key).is_some_and(|f| f.is_focused(w)),
+                        });
+                    }
+                }
+                s.update_quick_visual_selected(&visual_candidates, w, cx);
+            }
+            if !advanced {
                 let mut files = rows.into_iter();
                 let mut app_rows = app_rows.into_iter();
                 for index in 0..=presented {
@@ -1398,7 +1460,7 @@ impl SearchPanel {
         let label = row.label.clone();
         let row_key = format!("registered-app-{}-{}", row.candidate.entry.file.id.volume, row.candidate.entry.file.id.object);
         let label_key = format!("quick-app-label-{i}");
-        let active = self.quick_result_active(&row_key, w, cx);
+        let active = self.quick_visual_selected(&row_key);
         let path = row.candidate.entry.file.path.to_string_lossy().into_owned();
         let parent = row.candidate.entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let location = self.result_location(
@@ -3978,8 +4040,6 @@ impl SearchPanel {
         let keyboard_focus = focus.clone();
         let hovered = self.hovered_result.as_ref() == Some(&row.key);
         let row_surface = div().id(SharedString::from(format!("quick-row-{}", row.key)));
-        let selected = self.quick_result_active(&row.key, w, cx)
-            || (!self.quick_list_active(w, cx) && row.selected);
         let row_height=style.row+quick_modes::excerpt_height(&t,excerpt.as_ref().map_or(0,|(_,n)|*n));
         let narrow = row.narrow.filter(|_| row.open.is_some() && self.host.is_some());
         let hint = self.register_quick_result(quick_interaction::ResultRow {
@@ -3988,7 +4048,7 @@ impl SearchPanel {
             open_with: row.open_with, properties: row.properties, narrow: narrow.clone(),
             select: row.select, context: row.context, excerpt: None,
         });
-        let primary_visual = selected || (!self.quick_list_active(w, cx) && hint == Some("↵"));
+        let primary_visual = self.quick_visual_selected(&row.key);
         let mut content = self.track_result_hover(row_surface, row.key.clone(), cx)
             .track_focus(&focus)
             .tab_stop(open.is_some() && self.host.is_some())
@@ -4095,7 +4155,7 @@ impl SearchPanel {
             )
             // Keep the full unelided path and type available to assistive technology.
             .description(Some(format!("{} · {}",row.kind,row.location)))
-            .focus_outline(false).selected(selected)
+            .focus_outline(false).selected(primary_visual)
             .disabled(row.open.is_none() || self.host.is_none())
             .into_any_element()
         } else {

@@ -41,12 +41,54 @@ pub(super) struct PathTarget {
     slot: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VisualCandidate {
+    pub key: String,
+    pub openable: bool,
+    pub host_selected: bool,
+    pub focused: bool,
+}
+
+/// Resolve the single visually selected row key for the Quick Launcher so at most
+/// one row can ever appear selected across query editing, keyboard list navigation,
+/// side preview interaction, and unfocused/toolbar states.
+pub(super) fn resolve_visual_selected(
+    candidates: &[VisualCandidate],
+    keyboard_row: Option<&str>,
+    side_key: Option<&str>,
+    editor_focused: bool,
+) -> Option<String> {
+    if let Some(row) = candidates.iter().find(|c| c.focused) {
+        return Some(row.key.clone());
+    }
+    if let Some(key) = keyboard_row
+        && candidates.iter().any(|c| c.key == key)
+    {
+        return Some(key.to_owned());
+    }
+    if !editor_focused
+        && let Some(key) = side_key
+        && candidates.iter().any(|c| c.key == key)
+    {
+        return Some(key.to_owned());
+    }
+    if editor_focused {
+        return candidates.iter().find(|c| c.openable).map(|c| c.key.clone());
+    }
+    candidates
+        .iter()
+        .find(|c| c.host_selected)
+        .or_else(|| candidates.iter().find(|c| c.openable))
+        .map(|c| c.key.clone())
+}
+
 #[derive(Default)]
 pub(super) struct Interaction {
     pub rows: Vec<ResultRow>,
     pub query: Option<SavedSearch>,
     side: Option<Side>,
     keyboard_row: Option<String>,
+    visual_selected: Option<String>,
     path_result: Option<ResultIdentity>,
     path_clicks: quick_path_click::State<PathTarget>,
 }
@@ -77,6 +119,7 @@ impl Interaction {
         self.query = None;
         self.side = None;
         self.keyboard_row = None;
+        self.visual_selected = None;
         self.path_result = None;
         self.path_clicks.cancel();
     }
@@ -91,6 +134,7 @@ impl Interaction {
         }
         self.query = query;
         self.path_result = path_result;
+        self.visual_selected = None;
         self.rows.clear();
     }
 
@@ -313,9 +357,21 @@ impl SearchPanel {
         }
     }
 
-    pub(super) fn quick_result_active(&self, key: &str, w: &Window, cx: &App) -> bool {
-        self.quick_interaction.keyboard_row.as_deref() == Some(key)
-            && self.query.read(cx).focus.is_focused(w)
+    pub(super) fn update_quick_visual_selected(
+        &mut self,
+        candidates: &[VisualCandidate],
+        w: &Window,
+        cx: &App,
+    ) {
+        let editor_focused = self.query.read(cx).focus.is_focused(w);
+        let keyboard_row = self.quick_interaction.keyboard_row.as_deref();
+        let side_key = self.quick_interaction.side.as_ref().map(|s| s.key.as_str());
+        self.quick_interaction.visual_selected =
+            resolve_visual_selected(candidates, keyboard_row, side_key, editor_focused);
+    }
+
+    pub(super) fn quick_visual_selected(&self, key: &str) -> bool {
+        self.quick_interaction.visual_selected.as_deref() == Some(key)
     }
 
     pub(super) fn quick_list_active(&self, w: &Window, cx: &App) -> bool {
@@ -660,5 +716,36 @@ mod tests {
         for text in ["0", "10", "q", " "] { assert_eq!(shortcut(ctrl, text), None); }
         assert_eq!(shortcut(Modifiers { platform: true, ..Default::default() }, "2"), None);
         assert_eq!(shortcut(Modifiers { alt: true, ..ctrl }, "2"), None);
+    }
+
+    #[test]
+    fn visual_selection_is_always_unique_across_preview_and_editing_focus() {
+        let rows = vec![
+            VisualCandidate { key: "r0".into(), openable: true, host_selected: false, focused: false },
+            VisualCandidate { key: "r1".into(), openable: true, host_selected: true, focused: false },
+            VisualCandidate { key: "r2".into(), openable: true, host_selected: false, focused: false },
+        ];
+        // Returning to query editing clears keyboard_row; only default Enter target (r0) highlights, not stale r1.
+        assert_eq!(
+            resolve_visual_selected(&rows, None, None, true).as_deref(),
+            Some("r0")
+        );
+        // Clicking inside right-side Preview pane blurs query while keyboard_row/side remain on r1: only r1 highlights!
+        assert_eq!(
+            resolve_visual_selected(&rows, Some("r1"), Some("r1"), false).as_deref(),
+            Some("r1")
+        );
+        // Unfocused with no keyboard_row keeps host_selected (r1) alone without also lighting r0.
+        assert_eq!(
+            resolve_visual_selected(&rows, None, None, false).as_deref(),
+            Some("r1")
+        );
+        // Direct focus on r2 always wins alone.
+        let mut focused_rows = rows.clone();
+        focused_rows[2].focused = true;
+        assert_eq!(
+            resolve_visual_selected(&focused_rows, Some("r1"), Some("r1"), false).as_deref(),
+            Some("r2")
+        );
     }
 }
