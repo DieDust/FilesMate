@@ -8,10 +8,27 @@ pub const MIN_WIDTH: u16 = 176;
 pub const MAX_WIDTH: u16 = 480;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Group { Pins, Drives, Tags, Cloud, Tools }
-impl Group { pub const ALL:[Self;5]=[Self::Pins,Self::Drives,Self::Tags,Self::Cloud,Self::Tools]; }
+pub enum Group { Pins, Drives, Tags, Cloud, Devices, Tools }
+impl Group { pub const ALL:[Self;6]=[Self::Pins,Self::Drives,Self::Tags,Self::Cloud,Self::Devices,Self::Tools]; }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudFolder { pub id: u64, pub label: String, pub directory: LocatedFile }
+fn deserialize_order<'de, D>(deserializer: D) -> Result<Vec<Group>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut order = Vec::<Group>::deserialize(deserializer)?;
+    // Upgrade legacy 5-group profiles by inserting newly added groups right before Tools.
+    for group in Group::ALL {
+        if !order.contains(&group) {
+            if let Some(tools_idx) = order.iter().position(|g| *g == Group::Tools) {
+                order.insert(tools_idx, group);
+            } else {
+                order.push(group);
+            }
+        }
+    }
+    Ok(order)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sidebar {
@@ -19,6 +36,7 @@ pub struct Sidebar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
     pub collapsed: BTreeSet<Group>,
+    #[serde(deserialize_with = "deserialize_order")]
     pub order: Vec<Group>,
     pub retracted: bool,
     pub cloud_folders: Vec<CloudFolder>,
@@ -126,9 +144,15 @@ mod tests {
     fn sidebar_order_moves_without_losing_groups_and_old_values_default() {
         let mut s:Sidebar=serde_json::from_str("{\"collapsed\":[\"tags\"]}").unwrap();
         s.move_to(Group::Tools,Group::Pins).unwrap();
-        assert_eq!(s.order,[Group::Tools,Group::Pins,Group::Drives,Group::Tags,Group::Cloud]);
+        assert_eq!(s.order,[Group::Tools,Group::Pins,Group::Drives,Group::Tags,Group::Cloud,Group::Devices]);
         assert!(s.collapsed.contains(&Group::Tags));assert!(!s.retracted);
         s.order[1]=Group::Tools;assert!(s.validate().is_err());
+    }
+    #[test]
+    fn sidebar_legacy_five_group_order_upgrades_to_include_devices() {
+        let s: Sidebar = serde_json::from_str(r#"{"order":["pins","drives","tags","cloud","tools"]}"#).unwrap();
+        assert_eq!(s.order, [Group::Pins, Group::Drives, Group::Tags, Group::Cloud, Group::Devices, Group::Tools]);
+        assert!(s.validate().is_ok());
     }
     #[test]
     fn sidebar_limits_reject_without_mutation() {

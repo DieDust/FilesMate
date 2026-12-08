@@ -146,7 +146,7 @@ fn borrowed_mode(owner: u32, endpoint: &QueryEndpoint, scope: &fm_index::read_sc
 pub(super) fn publish_native(
     paths: &[PathBuf], quick_limit: u32, live: Option<&fm_index::native_filename_index::LiveIndex>,
 ) -> Result<bool, String> {
-    if super::broker::enabled() || paths.len() > 26 || !(1..=1000).contains(&quick_limit) {
+    if super::broker::enabled() || paths.len() > 64 || !(1..=1000).contains(&quick_limit) {
         return Err("Invalid native index launcher or source budget".into());
     }
     let (observed, attached) = {
@@ -808,7 +808,7 @@ fn bounded_query_with_backoff(backoff:&[u64],mut request:impl FnMut()->Result<su
   let mut actual=hits.iter().map(|h|std::path::PathBuf::from(&h.path)).collect::<Vec<_>>();actual.sort();
   let mut visible=fixture["paths"].as_array().unwrap().iter().map(|p|std::path::PathBuf::from(p.as_str().unwrap())).collect::<Vec<_>>();visible.sort();assert_eq!(actual,visible);assert_eq!(actual.len(),2);
   let post=epoch();assert!(super::super::configure_after_verified_stop(c.clone(),&b).is_err());assert_eq!(epoch(),post);assert!(static_serving_for(&root,c.server_pid));
-  shutdown().unwrap();assert!(!static_serving_for(&root,c.server_pid));
+  super::super::shutdown().unwrap();assert!(!static_serving_for(&root,c.server_pid));
  }
 }
 

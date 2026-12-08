@@ -23,6 +23,11 @@ const REVEAL_ID:u64=56800; const PREVIEW_ID:u64=56801;
 const COPY_UNAVAILABLE_PATH_ID:u64=56802;
 const SEARCH_MENU_ID: u64 = 56803;
 const COMPRESS_ID: u64 = 56804;
+const SEND_TO_DEVICE_MENU_ID: u64 = 56805;
+const SEND_QUICK_PANEL_ID: u64 = 56806;
+const SEND_QR_WEB_ID: u64 = 56807;
+const SEND_PEER_BASE_ID: u64 = 56820;
+const SEND_PEER_MAX: u64 = 16;
 const WINDOWS_EXTENSIONS_ID: u64 = 73203;
 const CATALOG_ROW_UNAVAILABLE:&str="selected entry unavailable; refresh required";
 const EXTENSION_WAIT: Duration = Duration::from_secs(6);
@@ -1559,6 +1564,36 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
+        if current.selected > 0 && self.is_primary && !self.is_picker() {
+            let mut send_children = Vec::new();
+            for (idx, peer) in self.transfer_ui.snapshot.peers.iter().take(SEND_PEER_MAX as usize).enumerate() {
+                if !peer.online && !peer.trusted {
+                    continue;
+                }
+                let tag = if peer.protocol == fm_transfer::ProtocolKind::FilesMateLan {
+                    "FilesMate"
+                } else {
+                    "LocalSend"
+                };
+                send_children.push(Item::command(
+                    SEND_PEER_BASE_ID + idx as u64,
+                    format!("{} ({tag})", peer.alias),
+                ));
+            }
+            send_children.push(Item::command(
+                SEND_QR_WEB_ID,
+                fm_settings::localization::tr("扫码网页收发"),
+            ));
+            send_children.push(Item::command(
+                SEND_QUICK_PANEL_ID,
+                fm_settings::localization::tr("快传"),
+            ));
+            captured_model.items.push(Item::submenu(
+                SEND_TO_DEVICE_MENU_ID,
+                fm_settings::localization::tr("发送到设备"),
+                send_children,
+            ));
+        }
         let layout = self.file_context_layout.get(presentation);
         let mut view_model = customization::apply_layout(captured_model, layout, current.selected > 1,
             &native_keys, Some(&prefs.prefs), extensions_pending.then_some(&status));
@@ -1587,6 +1622,9 @@ impl Browser {
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
         icons.insert(COMPRESS_ID, Glyph::Files.into());
+        icons.insert(SEND_TO_DEVICE_MENU_ID, Glyph::Share.into());
+        icons.insert(SEND_QR_WEB_ID, Glyph::QrCode.into());
+        icons.insert(SEND_QUICK_PANEL_ID, Glyph::Devices.into());
         icons.insert(WINDOWS_EXTENSIONS_ID, Glyph::Folder.into());
         for (command,icon) in [
             (MenuCommand::Cut,chrome_ui::Icon::Shared(Glyph::Cut)),
@@ -1662,6 +1700,26 @@ impl Browser {
             Some(pinned::Route::Expand(_)) => return,
             None => id,
         };
+        if id == SEND_QUICK_PANEL_ID {
+            self.close_file_context(cx);
+            self.open_quick_send_for_selection(cx);
+            return;
+        }
+        if id == SEND_QR_WEB_ID {
+            self.close_file_context(cx);
+            self.start_web_drop_for_selection(cx);
+            return;
+        }
+        if (SEND_PEER_BASE_ID..SEND_PEER_BASE_ID + SEND_PEER_MAX).contains(&id) {
+            let idx = (id - SEND_PEER_BASE_ID) as usize;
+            let peer_id = self.transfer_ui.snapshot.peers.get(idx).map(|p| p.id.clone());
+            self.close_file_context(cx);
+            if let Some(pid) = peer_id {
+                let paths = self.selected_local_paths_for_transfer();
+                self.send_paths_to_peer(pid, paths, None, cx);
+            }
+            return;
+        }
         if id == COMPRESS_ID {
             let Some(current) = self.file_context(cx) else { return; };
             if !self.context_compression_ready(current, cx) { return; }
@@ -1810,7 +1868,8 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID);
+                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || (SEND_PEER_BASE_ID..SEND_PEER_BASE_ID + SEND_PEER_MAX).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup
                     // remains open. A node is issued once per command in this popup's lifetime.

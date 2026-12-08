@@ -27,11 +27,7 @@ impl Fixture {
         let root = self.path.join(name);
         fs::create_dir(&root).unwrap();
         let storage = root.join("private-database");
-        LiveRoot {
-            root,
-            storage,
-            exclude: Vec::new(),
-        }
+        LiveRoot::local(root, storage, Vec::new())
     }
 }
 
@@ -241,6 +237,8 @@ fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
                 directory,
                 excluded: Vec::new(),
                 journal_volume: None,
+                network: false,
+                last_synced_unix_ms: None,
             },
             checkpoint: None,
             revision: 8,
@@ -302,11 +300,7 @@ fn obsolete_cache_retirement_respects_read_locks_and_the_recorded_directory() {
     legacy_cache(&owner, directory, PREVIOUS_LIVE_FORMAT_VERSION);
 
     let aliased_scope = Scope::new(
-        LiveRoot {
-            root: other.root,
-            storage: owner.storage.clone(),
-            exclude: Vec::new(),
-        },
+        LiveRoot::local(other.root, owner.storage.clone(), Vec::new()),
         &HashSet::new(),
     )
     .unwrap();
@@ -1058,11 +1052,11 @@ fn writers_share_a_single_queue_for_indexes_on_the_same_storage_drive() {
         .enumerate()
         .map(|(index, path)| {
             Scope::new(
-                LiveRoot {
-                    root: PathBuf::from(path),
-                    storage: PathBuf::from(format!(r"F:\{index}")),
-                    exclude: Vec::new(),
-                },
+                LiveRoot::local(
+                    PathBuf::from(path),
+                    PathBuf::from(format!(r"F:\{index}")),
+                    Vec::new(),
+                ),
                 &HashSet::new(),
             )
             .unwrap()
@@ -1074,4 +1068,117 @@ fn writers_share_a_single_queue_for_indexes_on_the_same_storage_drive() {
     separate[1].root.storage = PathBuf::from(r"G:\index");
     separate[3].root.storage = PathBuf::from(r"H:\index");
     assert_eq!(writer_groups(&separate), [vec![0, 2, 3], vec![1]]);
+}
+
+#[test]
+fn network_nas_roots_isolate_writers_normalize_unc_and_retain_offline_snapshots() {
+    // 1. UNC normalization & path validation
+    assert_eq!(
+        key(Path::new(r"\\?\UNC\Synology\Media\")),
+        key(Path::new(r"\\synology\media"))
+    );
+    assert!(validate_source_path(Path::new(r"\\192.168.1.88\Media"), true).is_ok());
+    assert!(validate_source_path(Path::new(r"\\192.168.1.88\Media"), false).is_err());
+    assert!(validate_source_path(Path::new(r"\\192.168.1.88\"), true).is_err());
+    assert_ne!(
+        deterministic_network_root_id(Path::new(r"\\nas\media")),
+        deterministic_network_root_id(Path::new(r"\\nas\docs"))
+    );
+
+    // 2. Network writer group isolation (never shares local writer thread!)
+    let local_scope = Scope::new(
+        LiveRoot::local(r"C:\local".into(), r"F:\local-db".into(), Vec::new()),
+        &HashSet::new(),
+    )
+    .unwrap();
+    let net_scope = Scope::new(
+        LiveRoot::network(
+            r"\\192.168.1.88\Media".into(),
+            r"F:\net-db".into(),
+            Vec::new(),
+            RefreshPolicy::NetworkEvery6Hours,
+        ),
+        &HashSet::new(),
+    )
+    .unwrap();
+    assert_eq!(writer_groups(&[local_scope, net_scope]), [vec![0], vec![1]]);
+
+    // 3. End-to-end build -> delete source (simulate NAS offline) -> restart zero-wakeup reuse!
+    let fixture = Fixture::new();
+    let nas_root = fixture.path.join("simulated-nas-share");
+    let movies = nas_root.join("Movies");
+    fs::create_dir_all(&movies).unwrap();
+    fs::write(movies.join("Interstellar-4K.mkv"), b"movie").unwrap();
+    fs::write(movies.join("Inception-HDR.mkv"), b"movie").unwrap();
+    let storage = fixture.path.join("nas-cache-db");
+
+    let live = LiveIndex::start(vec![LiveRoot::network(
+        nas_root.clone(),
+        storage.clone(),
+        Vec::new(),
+        RefreshPolicy::NetworkManual,
+    )])
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ready_status = loop {
+        let s = live.status().pop().unwrap();
+        if s.ready && !s.scanning {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for initial NAS index: {s:?}");
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(ready_status.network);
+    assert!(!ready_status.offline);
+    assert!(!ready_status.watching, "NetworkManual must not hold SMB watcher open");
+    assert!(ready_status.last_synced_unix_ms.is_some());
+    assert!(ready_status.indexed_entries.unwrap_or(0) >= 3);
+    drop(live);
+
+    // Simulate NAS going completely offline / powered down!
+    fs::remove_dir_all(&nas_root).unwrap();
+
+    // Restart with NetworkManual -> MUST immediately load cached SQLite snapshot ready=true, scanning=false!
+    let offline_live = LiveIndex::start(vec![LiveRoot::network(
+        nas_root.clone(),
+        storage.clone(),
+        Vec::new(),
+        RefreshPolicy::NetworkManual,
+    )])
+    .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let reused = loop {
+        let s = offline_live.status().pop().unwrap();
+        if s.ready && s.phase == LivePhase::Ready {
+            break s;
+        }
+        assert!(Instant::now() < deadline2, "offline NAS snapshot was not immediately reused: {s:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(reused.ready);
+    assert!(!reused.scanning, "Manual zero-wakeup mode must not scan on startup when cached");
+    assert!(reused.indexed_entries.unwrap_or(0) >= 3);
+
+    // Snapshot opens & searches cleanly while source is offline!
+    let snap = Snapshot::open(&storage).unwrap();
+    assert!(snap.is_network_snapshot().unwrap());
+    assert!(snap.source_identity().unwrap().is_some());
+    let hits = snap.search("interstellar", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "Interstellar-4K.mkv");
+
+    // Trigger explicit manual sync while offline -> MUST retain ready=true & mark offline=true!
+    offline_live.retry(&nas_root).unwrap();
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    let after_offline_sync = loop {
+        let s = offline_live.status().pop().unwrap();
+        if s.offline && s.ready && s.phase == LivePhase::Ready {
+            break s;
+        }
+        assert!(Instant::now() < deadline3, "offline sync failed to retain cached snapshot: {s:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(after_offline_sync.ready && after_offline_sync.offline);
+    drop(offline_live);
 }

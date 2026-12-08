@@ -310,8 +310,8 @@ mod tests {
         let old_child = stale.join("report-replaced.txt");
         fs::write(&old_child, "").unwrap();
 
-        let scope = Scope::new(LiveRoot { root: base.clone(), storage: base.join("index"),
-            exclude: vec![ignored.clone()] }, &HashSet::new()).unwrap();
+        let scope = Scope::new(LiveRoot::local(base.clone(), base.join("index"),
+            vec![ignored.clone()]), &HashSet::new()).unwrap();
         let root = scope.inspect_root().unwrap();
         let parent = |path: &Path| fm_platform_windows::locate(path).unwrap().id.object;
         let name = |path: &Path, parent_id: u64, attributes| LayoutName { file: parent(path),

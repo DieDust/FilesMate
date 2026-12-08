@@ -102,6 +102,7 @@ mod input;
 mod lifecycle;
 mod app_lifecycle;
 mod updates;
+mod transfer_ui;
 #[cfg(feature = "m14-replay")]
 mod m14_replay;
 mod media_controls;
@@ -1156,6 +1157,7 @@ struct Browser {
     pending_tab_transfer: Option<tab_transfer::Pending>,
     batch_rename: Option<batch_rename::Form>,
     index_management: index_management::State,
+    transfer_ui: transfer_ui::State,
     is_primary: bool,
     session_io: Option<session_io::Client>,
     session_leases: Vec<(u64, Option<u64>)>,
@@ -1731,6 +1733,7 @@ impl Browser {
             pending_tab_transfer: None,
             batch_rename: None,
             index_management: index_management::State::new(),
+            transfer_ui: transfer_ui::State::new(&theme, cx),
             is_primary: primary,
             session_io: None,
             session_leases: vec![],
@@ -6007,6 +6010,15 @@ impl Render for Browser {
         let properties_popup = self.render_properties(w,cx);
         let command_palette_popup = self.render_command_palette(w, cx);
         let directory_feedback_popup = self.render_directory_feedback(w, cx);
+        if !self.is_picker() {
+            if !self.transfer_ui.init_attempted {
+                self.init_transfer_runtime(cx);
+            }
+            if self.is_primary {
+                self.sync_transfer_active_dir();
+            }
+        }
+        let transfer_overlays = self.render_transfer_overlays(w, cx);
         if self.is_primary && !self.is_picker() {
             let dirs: Vec<PathBuf> = self
                 .tabs
@@ -6511,25 +6523,28 @@ impl Render for Browser {
             let filtered = self.render_tag_file_browser(tabs, density, viewport_width, content_width, sidebar_width, &frame, w, cx);
             return div().size_full().relative().child(filtered)
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
         }
         if self.tabs[self.active].kind == TabKind::Home {
             let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
-            let page=div().size_full().flex().flex_col()
+            let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if self.tabs[self.active].kind == TabKind::Recycle {
-            let page=div().size_full().flex().flex_col()
+            let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
@@ -6549,7 +6564,7 @@ impl Render for Browser {
             }, &t, w, cx);
             let font_popup = self.render_font_picker(w, &frame, cx);
             let feedback = self.render_settings_operation_feedback(&frame,w,cx);
-            let root=main_chrome::workspace_actions(div(), cx).size_full().flex().flex_col().text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
+            let root=main_chrome::workspace_actions(div(), cx).size_full().relative().flex().flex_col().text_color(rgb(t.text)).font(ui_style::font(&t)).text_size(px(t.font_size)).track_focus(&self.focus).key_context("Browser")
                 .on_action(cx.listener(|s,_:&NewTab,_,cx|s.new_navigation_tab(cx)))
                 .on_action(cx.listener(|s,_:&NewFileWindow,_,cx|workspace_host::open_from_browser(s,false,cx)))
                 .on_action(cx.listener(|s,_:&SplitWorkspace,_,cx|workspace_host::request_split(s,cx)))
@@ -6564,9 +6579,13 @@ impl Render for Browser {
                 .on_action(cx.listener(|s,_:&NewSearch,w,cx|{s.focus_settings_search(w,cx)}))
                 .on_action(cx.listener(|s,_:&ReopenClosedTab,_,cx|s.reopen_closed_tab(cx)))
                 .on_action(cx.listener(|s,_:&SleepTab,_,cx|s.sleep_active_tab(cx)))
-                .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.dismiss_lock_owners(w,cx) && !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
+                .on_action(cx.listener(|s,_:&CancelTask,w,cx|{if !s.dismiss_transfer_popups(cx) && !s.dismiss_lock_owners(w,cx) && !s.cancel_address_edit(w,cx) && !s.dismiss_context_popup(cx) && !s.close_active_settings_picker(cx){s.close_font_picker(cx);}cx.stop_propagation();}))
                 .on_key_down(cx.listener(|s,e:&KeyDownEvent,_,cx|{if s.operation_decision_open(cx){return;}if s.font_picker_key(&e.keystroke.key,e.is_held,cx){cx.stop_propagation();return;}if matches!(e.keystroke.key.as_str(),"pagedown"|"pageup"){let (category,scroll)=s.settings_category_scroll(cx);let old=scroll.offset();let maximum=scroll.max_offset();let next=(old.y+px(if e.keystroke.key=="pagedown"{-200.}else{200.})).clamp(-maximum.height,px(0.));scroll.set_offset(point(old.x.clamp(-maximum.width,px(0.)),next));record(serde_json::json!({"event":"settings_scroll","category":category,"y":f32::from(scroll.offset().y)}));cx.notify();}}))
                 .capture_key_down(cx.listener(|s, e:&KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.operation_decision_open(cx) { return; }
                     let key = e.keystroke.key.as_str();
                     let mods = e.keystroke.modifiers;
@@ -6581,6 +6600,7 @@ impl Render for Browser {
                 }))
                 .child(shell).child(feedback).children(font_popup)
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
+                .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100)));
             let root = self.with_operation_decision(root, w, &frame, cx);
             let page = semantic::element(root, 1, 1, fm_platform_windows::accessibility::Role::Window,
@@ -7216,6 +7236,7 @@ impl Render for Browser {
                     },cx))
             });
         let inspector = workspace_host::render_inspector(self,w,&frame,cx);
+        let inspector = self.render_remote_drawer_or_inspector(inspector, w, cx);
         let status_bar = chrome_ui::status_with_content(status_content, status_actions.into_any_element(), &t)
             .when(self.preferences.read(cx).uses_explorer_light_colors(&t), |bar| {
                 bar.bg(crate::ui_style::surface(&t, t.panel))
@@ -7319,6 +7340,10 @@ impl Render for Browser {
                         cx.stop_propagation();
                         return;
                     }
+                    if s.dismiss_transfer_popups(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.properties.is_some() || s.properties_requests.pending() {s.close_properties(cx);s.properties_focus_return=false;window.focus(&s.focus);cx.notify();cx.stop_propagation();return;}
                     if s.dismiss_lock_owners(window, cx) {cx.stop_propagation();return;}
                     if s.cancel_collection_drop(cx) {cx.stop_propagation();return;}
@@ -7380,6 +7405,10 @@ impl Render for Browser {
                     }
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.operation_decision_open(cx) { return; }
                     let mods = e.keystroke.modifiers;
                     if e.keystroke.key == "p" && mods.control && mods.shift && !mods.alt && !mods.platform
@@ -7519,6 +7548,7 @@ impl Render for Browser {
                 .when_some(lock_owners_popup, |root, panel| root.child(deferred(panel).with_priority(110)))
                 .when_some(properties_popup, |root, panel| root.child(deferred(panel).with_priority(111)))
                 .when_some(command_palette_popup, |root, panel| root.child(deferred(panel).with_priority(126)))
+                .when_some(transfer_overlays, |root, panel| root.child(deferred(panel).with_priority(122)))
                 .when_some(directory_feedback_popup, |root, panel| root.child(deferred(panel).with_priority(115)))
                 .when_some(chrome_popup, |root, menu| root.child(deferred(menu).with_priority(100)))
                 .children(operation_overlay),

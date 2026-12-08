@@ -366,11 +366,7 @@ fn fixture_scope(branch: &[&Path], volume: &Volume, storage: PathBuf) -> Scope {
         .extend(["prior-index", "candidate-index"].map(|name| branch.last().unwrap().join(name)));
     let stores = HashSet::from([key(&storage)]);
     Scope::new(
-        LiveRoot {
-            root: volume.mount.clone(),
-            storage,
-            exclude: excluded,
-        },
+        LiveRoot::local(volume.mount.clone(), storage, excluded),
         &stores,
     )
     .unwrap()

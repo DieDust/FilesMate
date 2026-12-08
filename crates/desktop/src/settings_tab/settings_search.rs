@@ -117,7 +117,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("搜索快捷键", "搜索窗口 启动器 全局快捷键 热键 Alt Space launcher search hotkey", Category::SearchIndex, "settings-search-launcher", None),
     ("关闭启动器时清空搜索框", "清除输入 保留搜索文字 关闭启动器 clear search text keep query on close", Category::SearchIndex, "settings-search-launcher", Some(53649)),
     ("搜索行为", "搜索建议 搜索历史 包含可执行文件 高级查询 区分大小写 匹配完整路径 正则表达式 增强语法 search suggestions history executables case sensitive paths regex", Category::SearchIndex, "settings-query", None),
-    ("磁盘索引", "索引位置 索引范围 索引目录 索引文件夹 NTFS 内容索引 排除目录 重建 索引刷新 disk index locations indexing folders exclusions", Category::SearchIndex, "settings-index-locations", None),
+    ("磁盘索引", "索引位置 索引范围 索引目录 索引文件夹 NTFS 内容索引 排除目录 重建 索引刷新 NAS SMB UNC 网络盘 网络共享 映射盘 离线索引 零唤醒 disk index locations indexing folders exclusions nas smb network share mapped drive", Category::SearchIndex, "settings-index-locations", None),
     ("构建状态与位置管理", "索引状态 索引进度 故障恢复 重启索引服务 rebuild index status index service recovery", Category::SearchIndex, "settings-index-status", None),
     ("右键菜单", "菜单编辑 Windows扩展 更多操作 第三方 集成 显示完整 Windows 菜单 context menu edit context commands extensions", Category::Toolbar, "toolbar-context-menu", None),
 ];
@@ -132,6 +132,7 @@ fn results(query: &str) -> Vec<Item> {
             Category::Tags => "管理标签 分类 标签颜色 标签分组 新建标签 标签图标 tags labels",
             Category::History => "操作记录 记录打开历史 访问记录 最近使用 历史记录搜索范围 删除记录 history",
             Category::Shortcuts => "快捷键 键盘 快捷鍵 按鍵 ショートカット keyboard shortcuts hotkeys F1 F2 F3 F4 按键冲突 重置快捷键",
+            Category::Devices => "设备 传输 快传 局域网 LocalSend QUIC 远端 黑名单 白名单 WebDAV SFTP 二维码 共享 devices transfer share lan",
             Category::Toolbar => "工具栏自定义 显示 隐藏 顺序 toolbar customize commands",
             Category::Diagnostics => "诊断 恢复 崩溃 日志 重置 默认设置 修复 兼容 配置诊断 diagnostics recovery logs",
             _ => "",

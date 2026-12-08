@@ -16,6 +16,7 @@ pub mod global_hotkey;
 pub mod bookmarks;
 pub mod collection;
 pub mod sidebar;
+pub mod transfer;
 mod toolbar;
 pub mod toolbar_layout;
 pub mod view_preferences;
@@ -201,6 +202,8 @@ pub struct Preferences {
     pub bookmark_next_id: u64,
     pub collection: collection::Collection,
     pub sidebar: sidebar::Sidebar,
+    #[serde(default)]
+    pub transfer: transfer::TransferPreferences,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -251,6 +254,7 @@ impl Default for Preferences {
             bookmark_next_id: 1,
             collection: Default::default(),
             sidebar: Default::default(),
+            transfer: Default::default(),
         }
     }
 }
@@ -276,6 +280,7 @@ impl Preferences {
         self.new_file_types.validate()?;
         self.collection.validate()?;
         self.sidebar.validate()?;
+        self.transfer.validate()?;
         if self.bookmark_next_id == 0 || self.bookmark_next_id > 1_000_001 {
             return Err("Bookmark identity budget is invalid".into());
         }

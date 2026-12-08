@@ -30,7 +30,7 @@ use std::{
 
 pub use live::{
     LiveChangeView, LiveChanges, LiveCheck, LiveIndex, LiveJournalProgress, LiveJournalStage, LivePhase,
-    LiveRoot, LiveStatus, MemoryBaseline,
+    LiveRoot, LiveStatus, MemoryBaseline, RefreshPolicy, deterministic_network_root_id,
 };
 pub use volume::{FollowVolume, SyncReport, build_volume};
 
@@ -59,6 +59,10 @@ enum Source {
         excluded: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         journal_volume: Option<Volume>,
+        #[serde(default)]
+        network: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_synced_unix_ms: Option<u64>,
     },
 }
 
@@ -91,6 +95,7 @@ pub struct Match {
     pub path: PathBuf,
     pub name: OsString,
     pub is_dir: bool,
+    pub attributes: u32,
     pub identity: Option<FileId>,
 }
 
@@ -170,10 +175,29 @@ impl Snapshot {
         Ok(state.root)
     }
 
+    /// Returns true if this snapshot belongs to a NAS / network share root.
+    pub fn is_network_snapshot(&self) -> Result<bool> {
+        let state = state(&self.0)?;
+        Ok(matches!(state.source, Source::Live { network: true, .. }))
+    }
+
+    /// Last successful sync timestamp (Unix ms) recorded for a network snapshot.
+    pub fn last_synced_unix_ms(&self) -> Result<Option<u64>> {
+        let state = state(&self.0)?;
+        match state.source {
+            Source::Live { last_synced_unix_ms, .. } => Ok(last_synced_unix_ms),
+            _ => Ok(None),
+        }
+    }
+
     /// Live stores bind the persisted paths to the actual directory being watched.
+    /// Network snapshots stay searchable offline without pinging SMB.
     pub fn source_identity(&self) -> Result<Option<FileId>> {
         let state = state(&self.0)?;
-        if let Source::Live { directory, .. } = state.source {
+        if let Source::Live { directory, network, .. } = state.source {
+            if network {
+                return Ok(Some(directory));
+            }
             let entry = fm_platform_windows::inspect(&state.root)?;
             if !entry.is_dir || entry.is_link || entry.file.id != directory {
                 return Err("Native index source identity changed".into());
@@ -389,6 +413,7 @@ impl Snapshot {
                 path,
                 name: node.name,
                 is_dir,
+                attributes: node.attributes,
                 identity: None,
             };
             if let Source::Volume { volume, .. } = &state.source {

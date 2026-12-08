@@ -599,13 +599,21 @@ impl Browser {
                 .on_action(cx.listener(|s, _: &NewSearch, w, cx| s.focus_page_global_search(w, cx)))
                 .on_action(cx.listener(|s, _: &FocusAddress, w, cx| s.focus_address(w, cx)))
                 .on_action(cx.listener(|s, _: &CancelTask, w, cx| {
-                    if s.dismiss_lock_owners(w,cx) || s.cancel_address_edit(w, cx) { cx.stop_propagation(); }
+                    if s.dismiss_transfer_popups(cx) || s.dismiss_lock_owners(w,cx) || s.cancel_address_edit(w, cx) { cx.stop_propagation(); }
                 }))
-                .child(workspace_host::page_shell(self,crate::chrome_ui::ShellSlots {
-                    tabs: tabs.into_any_element(), navigation, sidebar,
-                    bookmarks, toolbar, collection: None,
-                    content: content.into_any_element(), preview: None, status: status.into_any_element(),
-                }, &theme, window, cx));
+                .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" && !e.is_held && s.dismiss_transfer_popups(cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child({
+                    let preview = self.render_remote_drawer_or_inspector(None, window, cx);
+                    workspace_host::page_shell(self,crate::chrome_ui::ShellSlots {
+                        tabs: tabs.into_any_element(), navigation, sidebar,
+                        bookmarks, toolbar, collection: None,
+                        content: content.into_any_element(), preview, status: status.into_any_element(),
+                    }, &theme, window, cx)
+                });
         let root = self.with_operation_decision(root, window, frame, cx);
         semantic::element(
             root,

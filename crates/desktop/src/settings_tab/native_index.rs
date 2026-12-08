@@ -1,6 +1,6 @@
 use super::*;
 use crate::{native_search_runtime as runtime, settings_tab::management::Action, ui_elided_label, ui_style};
-use fm_index::native_filename_index::{LiveCheck, LiveJournalStage, LivePhase};
+use fm_index::native_filename_index::{LiveCheck, LiveJournalStage, LivePhase, RefreshPolicy};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
 use std::path::Path;
@@ -10,11 +10,45 @@ const STORAGE_TITLE: u64 = CONTROL + 96;
 const STORAGE_PATH: u64 = CONTROL + 97;
 const STORAGE_USAGE: u64 = CONTROL + 98;
 const REQUEST_NOTICE: u64 = CONTROL + 102;
+const NAS_ADD_BUTTON: u64 = CONTROL + 300;
+const NAS_PICK_BUTTON: u64 = CONTROL + 301;
+const NAS_DRIVE_BASE: u64 = CONTROL + 320;
+const NAS_POLICY_BASE: u64 = CONTROL + 400;
 
 #[derive(Clone, Copy)]
 enum FolderChoice {
     Storage,
     Scope,
+    NetworkScope,
+}
+
+fn network_policy_label(policy: RefreshPolicy) -> &'static str {
+    match policy {
+        RefreshPolicy::NetworkManual => "仅手动 (零唤醒)",
+        RefreshPolicy::NetworkHourly => "每 1 小时",
+        RefreshPolicy::NetworkEvery6Hours => "每 6 小时 (推荐)",
+        RefreshPolicy::NetworkDaily => "每天 1 次",
+        RefreshPolicy::NetworkWatchPeriodic => "SMB 实时监听",
+        RefreshPolicy::LocalRealtime => "实时更新",
+    }
+}
+
+fn format_last_synced(ts_ms: Option<u64>) -> Option<String> {
+    let ts = ts_ms?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())?;
+    let secs = now_ms.saturating_sub(ts) / 1000;
+    if secs < 60 {
+        Some("刚刚同步".into())
+    } else if secs < 3600 {
+        Some(format!("{} 分钟前同步", secs / 60))
+    } else if secs < 86_400 {
+        Some(format!("{} 小时前同步", secs / 3600))
+    } else {
+        Some(format!("{} 天前同步", secs / 86_400))
+    }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -193,9 +227,12 @@ impl Browser {
         } else {
             tr("等待建立索引")
         };
-        let scope_total = view.drives.len().max(view.roots.len());
-        let scope_value = format!("{} / {}", view.roots.len(), scope_total);
-        let scope_sub = if watching_count > 0 {
+        let scope_total = view.drives.len().max(view.roots.len()) + view.network_roots.len();
+        let scope_active = view.roots.len() + view.network_roots.len();
+        let scope_value = format!("{scope_active} / {scope_total}");
+        let scope_sub = if !view.network_roots.is_empty() {
+            "本地实时 + NAS 缓存索引"
+        } else if watching_count > 0 {
             tr("磁盘变更实时同步")
         } else if !view.roots.is_empty() {
             tr("已选监控范围")
@@ -281,12 +318,15 @@ impl Browser {
                 scope_sub,
                 0x7c5fd4,
             ));
+        let nas_section = self.render_nas_index_section(width, &view, writable, cx);
         div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
             .child(kpi_strip)
             .child(location)
             .child(self.settings_divider(cx))
             .child(scope)
-            .when(!status.is_empty(), |body| body.child(self.settings_note(status, cx)))
+            .child(self.settings_divider(cx))
+            .child(nas_section)
+            .when(!status.is_empty() && view.network_roots.is_empty(), |body| body.child(self.settings_note(status, cx)))
             .children(view.error.as_ref().map(|error| self.settings_note(lookup(current(), error).unwrap_or(error), cx)))
             .when(!view.sources.is_empty(), |body| body.child(self.settings_divider(cx))
                 .child(self.settings_subtitle(tr("索引状态"), cx)))
@@ -294,9 +334,136 @@ impl Browser {
                 |body| body.child(semantic::element(self.settings_note(&notice, cx),
                     REQUEST_NOTICE, 1, Role::Label, notice.clone(), None, None, frame)))
             .children(view.sources.iter().enumerate().map(|(index, source)| {
-                let custom = !view.drives.iter().any(|drive| same_path(drive, &source.root));
+                let custom = source.network
+                    || !view.drives.iter().any(|drive| same_path(drive, &source.root));
                 self.render_native_index_source(index, source, custom, writable, width, frame, window, cx)
             }))
+            .into_any_element()
+    }
+
+    fn render_nas_index_section(
+        &self,
+        width: f32,
+        view: &runtime::View,
+        writable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let d = self.settings_design(cx);
+        let t = self.theme.read(cx).clone();
+        let radii = ui_style::CornerRadii::new(&t);
+        let unc_input = self.transfer_ui.nas_unc_input.clone();
+
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(22.))
+                    .flex_none()
+                    .rounded(px(radii.row))
+                    .bg(rgba(0x0ea5e922))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui_style::glyph(crate::ui_catalog::Glyph::Globe, 12.5, 0x0ea5e9)),
+            )
+            .child(self.settings_subtitle("NAS 与网络共享索引", cx))
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(99.))
+                    .bg(rgba(0x0ea5e91c))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x0ea5e9))
+                    .child("SMB / 映射盘 · 离线秒搜"),
+            );
+
+        let desc = self.settings_note(
+            "索引缓存保存在本地磁盘，搜索时零网络 I/O（<5ms）；支持离线保留快照与定时/手动刷新，避免频繁唤醒 NAS 硬盘。",
+            cx,
+        );
+
+        let mapped_row = if !view.network_drives.is_empty() {
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(d.card_gap / 2.))
+                    .child(self.settings_note("已映射网络盘：", cx).flex_none())
+                    .children(view.network_drives.iter().enumerate().map(|(idx, drive)| {
+                        let checked = view
+                            .network_roots
+                            .iter()
+                            .any(|cfg| same_path(&cfg.path, &drive.root));
+                        let path = drive.root.clone();
+                        let label = match &drive.unc {
+                            Some(unc) if !drive.connected => {
+                                format!("{} ({unc} · 离线)", display(&drive.root))
+                            }
+                            Some(unc) => format!("{} ({unc})", display(&drive.root)),
+                            None if !drive.connected => format!("{} (离线)", display(&drive.root)),
+                            None => display(&drive.root),
+                        };
+                        self.settings_available_choice(
+                            NAS_DRIVE_BASE + idx as u64,
+                            &label,
+                            checked,
+                            writable,
+                            move |host, cx| host.update_network_scope(path.clone(), !checked, cx),
+                            cx,
+                        )
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let add_btn = self.settings_button(
+            NAS_ADD_BUTTON,
+            "添加 NAS 路径",
+            writable,
+            |host, cx| host.add_nas_unc_from_input(cx),
+            cx,
+        );
+        let pick_btn = self.settings_button(
+            NAS_PICK_BUTTON,
+            "选择网络文件夹…",
+            writable,
+            |host, cx| host.choose_native_index_folder(FolderChoice::NetworkScope, cx),
+            cx,
+        );
+        let unc_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(d.card_gap / 2.))
+            .child(div().flex_1().min_w(px(210.)).child(unc_input))
+            .child(add_btn)
+            .child(pick_btn);
+
+        div()
+            .id("settings-nas-index")
+            .w(px(width))
+            .max_w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(d.card_gap * 0.55))
+            .child(header)
+            .child(desc)
+            .children(mapped_row)
+            .child(unc_row)
             .into_any_element()
     }
 
@@ -321,18 +488,44 @@ impl Browser {
         let layout_recovery = source.check == Some(LiveCheck::VolumeLayout);
         let gap_recovery = layout_recovery || source.check == Some(LiveCheck::JournalGap);
         let journal = source.journal_progress.filter(|_| scanning && incremental);
-        let retry = matches!(source.phase, LivePhase::Queued | LivePhase::Retrying);
-        let action = tr(match source.phase {
-            LivePhase::Retrying => "重试",
-            LivePhase::Queued if source.ready => "立即校对",
-            _ if !source.ready => "建立索引",
-            _ => "重新建立",
-        });
+        let retry = source.network || matches!(source.phase, LivePhase::Queued | LivePhase::Retrying);
+        let action = if source.network {
+            if scanning {
+                "同步中…"
+            } else if !source.ready {
+                "立即连接并建立"
+            } else {
+                "立即同步"
+            }
+        } else {
+            tr(match source.phase {
+                LivePhase::Retrying => "重试",
+                LivePhase::Queued if source.ready => "立即校对",
+                _ if !source.ready => "建立索引",
+                _ => "重新建立",
+            })
+        };
         let remove_label = tr("移除");
+        let policy_label = source.network.then(|| network_policy_label(source.refresh_policy));
         let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
         let action_width = button_width(action)
+            + if let Some(pl) = policy_label { button_width(pl) + d.card_gap / 2. } else { 0. }
             + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
-        let label = if source.memory_ready {
+        let label = if source.network {
+            if scanning {
+                "正在扫描 NAS 文件名…"
+            } else if source.offline && source.ready {
+                "离线 · 使用本地缓存快照"
+            } else if source.ready && source.watching {
+                "可搜索 · SMB 实时监听"
+            } else if source.ready {
+                "可搜索 · NAS 缓存已就绪"
+            } else if source.phase == LivePhase::Retrying {
+                "NAS 暂不可达 · 等待重试"
+            } else {
+                "等待首次扫描 NAS"
+            }
+        } else if source.memory_ready {
             tr("可搜索 · 正在保存索引")
         } else if let Some(progress) = journal {
             tr(match progress.stage {
@@ -364,6 +557,11 @@ impl Browser {
             })
         };
         let mut status = vec![label.to_owned()];
+        if source.network
+            && let Some(synced) = format_last_synced(source.last_synced_unix_ms)
+        {
+            status.push(synced);
+        }
         if let Some(percent) = journal.and_then(|progress| progress.percent()) {
             status.push(localized("变更日志已处理 {percent}%", &[("percent", percent.to_string())]));
         }
@@ -404,8 +602,10 @@ impl Browser {
         let theme = self.theme.read(cx).clone();
         let dot_color = if source.phase == LivePhase::Retrying {
             theme.danger
-        } else if scanning {
+        } else if scanning || (source.network && source.offline) {
             0xc88a1e
+        } else if source.network && source.ready {
+            0x0ea5e9
         } else if source.ready {
             theme.accent
         } else {
@@ -413,9 +613,35 @@ impl Browser {
         };
         let card_inner = (width - 26.).max(0.);
         let card_layout = d.content_row(card_inner, action_width);
+        let path_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(source.network, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.5))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(0x0ea5e920))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x0ea5e9))
+                        .child("NAS"),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), true, cx)),
+            );
         let progress = semantic::element(div().w(px(card_layout.label)).max_w_full().min_w_0().flex_none().flex().flex_col()
             .gap(px(4.))
-            .child(self.native_index_path(("native-index-root-path", index as u64), name.clone(), true, cx))
+            .child(path_row)
             .child(div().flex().items_center().gap(px(6.))
                 .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot_color)))
                 .child(self.settings_note(&status, cx).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.text))))
@@ -423,16 +649,34 @@ impl Browser {
             .children(error_detail.map(|error| self.settings_note(error, cx).text_color(rgb(theme.danger)))), CONTROL + 128 + index as u64,
             1, fm_platform_windows::accessibility::Role::Label, accessible_label, None, None, frame);
         let root = source.root.clone();
+        let policy_btn = policy_label.map(|label| {
+            let root = source.root.clone();
+            self.settings_management_button(
+                NAS_POLICY_BASE + index as u64,
+                label,
+                Action::Secondary,
+                writable,
+                move |host, cx| host.cycle_network_refresh_policy(root.clone(), cx),
+                cx,
+            )
+        });
         let rebuild = self.settings_management_button(CONTROL + 32 + index as u64, action, Action::Secondary,
-            writable && source.can_rebuild && (matches!(source.phase, LivePhase::Ready | LivePhase::Retrying)
+            writable && source.can_rebuild && !scanning && (matches!(source.phase, LivePhase::Ready | LivePhase::Retrying)
                 || source.phase == LivePhase::Queued && source.ready),
             move |host, cx| {
                 host.show_native_index_result(runtime::request_scan(root.clone(), retry), cx);
             }, cx);
+        let is_net = source.network;
         let remove = custom.then(|| {
             let root = source.root.clone();
             self.settings_management_button(CONTROL + 64 + index as u64, remove_label, Action::Secondary, writable,
-                move |host, cx| host.update_native_scope(root.clone(), false, cx), cx)
+                move |host, cx| {
+                    if is_net {
+                        host.update_network_scope(root.clone(), false, cx);
+                    } else {
+                        host.update_native_scope(root.clone(), false, cx);
+                    }
+                }, cx)
         });
         div().w_full().min_w_0().flex_none()
             .px(px(12.)).py(px(10.))
@@ -447,7 +691,7 @@ impl Browser {
             .child(div().w(px(card_layout.action)).min_w_0().max_w_full().flex_none()
                 .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
                 .when(!card_layout.stacked, |actions| actions.justify_end())
-                .children(remove).child(rebuild))
+                .children(policy_btn).children(remove).child(rebuild))
             .into_any_element()
     }
 
@@ -475,7 +719,11 @@ impl Browser {
         let session = self.tabs[self.active].session.id;
         let response = crate::file_dialog::prompt_for_paths(PathPromptOptions {
             files: false, directories: true, multiple: false,
-            prompt: Some(tr(match choice { FolderChoice::Storage => "选择保存索引的文件夹", FolderChoice::Scope => "选择搜索文件夹" }).into()),
+            prompt: Some(tr(match choice {
+                FolderChoice::Storage => "选择保存索引的文件夹",
+                FolderChoice::Scope => "选择搜索文件夹",
+                FolderChoice::NetworkScope => "选择 NAS 或网络共享文件夹",
+            }).into()),
         }, cx);
         self.index_management.picker = Some(cx.spawn(async move |host, cx| {
             let selected = match response.await {
@@ -489,13 +737,95 @@ impl Browser {
                     && let Some(path) = selected {
                     match choice {
                         FolderChoice::Storage => host.show_native_index_result(runtime::set_location(path), cx),
-                        FolderChoice::Scope => host.update_native_scope(path, true, cx),
+                        FolderChoice::Scope => {
+                            if fm_platform_windows::shell_commands::features::home::is_network_path(&path) {
+                                host.update_network_scope(path, true, cx);
+                            } else {
+                                host.update_native_scope(path, true, cx);
+                            }
+                        }
+                        FolderChoice::NetworkScope => host.update_network_scope(path, true, cx),
                     }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn add_nas_unc_from_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.transfer_ui.nas_unc_input.read(cx).buffer.text.clone();
+        match runtime::normalize_network_path(&raw) {
+            Ok(path) => {
+                self.transfer_ui.nas_unc_input.update(cx, |inp, cx| {
+                    inp.buffer.text.clear();
+                    inp.buffer.selection = 0..0;
+                    cx.notify();
+                });
+                self.update_network_scope(path, true, cx);
+            }
+            Err(error) => {
+                self.index_management.notice = error.into();
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_network_scope(&mut self, path: PathBuf, include: bool, cx: &mut Context<Self>) {
+        let clean = match runtime::normalize_network_path(&path.to_string_lossy()) {
+            Ok(p) => p,
+            Err(error) => {
+                self.index_management.notice = error.into();
+                cx.notify();
+                return;
+            }
+        };
+        let mut net_roots = runtime::configured_network_roots(&self.preferences.read(cx).prefs);
+        if include {
+            if net_roots.iter().any(|cfg| runtime::contains(&cfg.path, &clean)) {
+                self.index_management.notice = UiText::message("该 NAS 共享路径已在全局索引中");
+                cx.notify();
+                return;
+            }
+            net_roots.retain(|cfg| !runtime::contains(&clean, &cfg.path));
+            let local_len = runtime::configured_roots(&self.preferences.read(cx).prefs)
+                .map_or_else(|| runtime::status().roots.len(), |r| r.len());
+            if local_len + net_roots.len() >= 64 {
+                self.index_management.notice = UiText::message("最多选择 64 个索引位置");
+                cx.notify();
+                return;
+            }
+            net_roots.push(runtime::NetworkRootConfig {
+                path: clean,
+                refresh_policy: RefreshPolicy::NetworkEvery6Hours,
+            });
+            self.index_management.notice = UiText::message("已添加 NAS 索引位置（默认每 6 小时同步，支持离线秒搜）");
+        } else {
+            net_roots.retain(|cfg| !same_path(&cfg.path, &clean));
+            self.index_management.notice = UiText::default();
+        }
+        self.preferences.update(cx, |state, cx| {
+            state.change(|prefs| runtime::save_network_roots(prefs, &net_roots), cx)
+        });
+        cx.notify();
+    }
+
+    fn cycle_network_refresh_policy(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let mut net_roots = runtime::configured_network_roots(&self.preferences.read(cx).prefs);
+        if let Some(entry) = net_roots.iter_mut().find(|cfg| same_path(&cfg.path, &root)) {
+            let next = entry.refresh_policy.cycle_network();
+            entry.refresh_policy = next;
+            self.index_management.notice = format!(
+                "已将 {} 的刷新策略切换为：{}",
+                display(&root),
+                network_policy_label(next)
+            )
+            .into();
+            self.preferences.update(cx, |state, cx| {
+                state.change(|prefs| runtime::save_network_roots(prefs, &net_roots), cx)
+            });
+            cx.notify();
+        }
     }
 
     fn update_native_scope(&mut self, path: PathBuf, include: bool, cx: &mut Context<Self>) {

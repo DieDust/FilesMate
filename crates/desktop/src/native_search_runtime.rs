@@ -3,7 +3,10 @@ use fm_application::lertaro_query;
 
 #[path = "live_output_preference.rs"]
 mod output_preference;
-use fm_index::native_filename_index::{LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot};
+use fm_index::native_filename_index::{
+    LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot, RefreshPolicy,
+};
+use fm_platform_windows::shell_commands::features::home::NetworkDrive;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,6 +27,8 @@ mod storage_usage;
 
 const NAMESPACE: &str = "native-filenames-v1";
 const ROOTS_PREFERENCE: &str = "native_filename_roots_v1";
+const NETWORK_ROOTS_PREFERENCE: &str = "native_network_roots_v1";
+const MAX_TOTAL_ROOTS: usize = 64;
 const QUICK_LIMIT: u32 = crate::search_ui::QUICK_FILE_LIMIT as u32 + 1;
 const STORAGE_USAGE_INTERVAL: Duration = Duration::from_secs(3);
 const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(30);
@@ -34,14 +39,27 @@ static VIEW: Mutex<View> = Mutex::new(View::new());
 static COMMANDS: OnceLock<SyncSender<Command>> = OnceLock::new();
 static PREFERENCES_RELOAD: Mutex<Option<IndexPreferences>> = Mutex::new(None);
 
+fn default_network_policy() -> RefreshPolicy {
+    RefreshPolicy::NetworkEvery6Hours
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NetworkRootConfig {
+    pub path: PathBuf,
+    #[serde(default = "default_network_policy")]
+    pub refresh_policy: RefreshPolicy,
+}
+
 struct IndexPreferences {
     roots: Option<serde_json::Value>,
+    network_roots: Option<serde_json::Value>,
 }
 
 impl IndexPreferences {
     fn read(preferences: &fm_settings::Preferences) -> Self {
         Self {
             roots: preferences.extensions.get(ROOTS_PREFERENCE).cloned(),
+            network_roots: preferences.extensions.get(NETWORK_ROOTS_PREFERENCE).cloned(),
         }
     }
 }
@@ -59,6 +77,10 @@ pub(super) struct View {
     pub drives: Vec<PathBuf>,
     #[serde(default)]
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub network_drives: Vec<NetworkDrive>,
+    #[serde(default)]
+    pub network_roots: Vec<NetworkRootConfig>,
     pub location: Option<PathBuf>,
     #[serde(default)]
     pub storage_parent: Option<PathBuf>,
@@ -72,6 +94,8 @@ impl View {
             sources: Vec::new(),
             drives: Vec::new(),
             roots: Vec::new(),
+            network_drives: Vec::new(),
+            network_roots: Vec::new(),
             location: None,
             storage_parent: None,
             started: false,
@@ -108,6 +132,14 @@ pub(super) struct Source {
     pub storage_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_allocated_bytes: Option<u64>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub refresh_policy: RefreshPolicy,
 }
 
 pub(super) fn enable() {
@@ -152,7 +184,10 @@ pub(super) fn progress() -> crate::search_ui::QuickIndexProgress {
     }
     let view = status();
     let ready = view.sources.iter().any(|source| source.ready);
-    let scanning = !view.started || view.sources.iter().any(|source| source.scanning && source.phase != LivePhase::Retrying);
+    let scanning = !view.started
+        || view.sources.iter().any(|source| {
+            !source.network && source.scanning && source.phase != LivePhase::Retrying
+        });
     match (ready, scanning) {
         (true, false) => Ready,
         (true, true) => Updating,
@@ -240,6 +275,67 @@ pub(super) fn configured_roots(preferences: &fm_settings::Preferences) -> Option
     serde_json::from_value(preferences.extensions.get(ROOTS_PREFERENCE)?.clone()).ok()
 }
 
+pub(super) fn save_network_roots(
+    preferences: &mut fm_settings::Preferences,
+    roots: &[NetworkRootConfig],
+) {
+    if let Ok(value) = serde_json::to_value(roots) {
+        preferences
+            .extensions
+            .insert(NETWORK_ROOTS_PREFERENCE.into(), value);
+    }
+}
+
+pub(super) fn configured_network_roots(
+    preferences: &fm_settings::Preferences,
+) -> Vec<NetworkRootConfig> {
+    preferences
+        .extensions
+        .get(NETWORK_ROOTS_PREFERENCE)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Normalize and validate a user-entered NAS / SMB UNC path (`\\192.168.1.88\share`) or mapped network drive (`Z:\`).
+pub(super) fn normalize_network_path(raw: &str) -> Result<PathBuf, String> {
+    use std::path::{Component, Prefix};
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return Err("请输入 NAS 共享路径（如 \\\\192.168.1.88\\Media 或 Z:\\）".into());
+    }
+    let normalized = trimmed.replace('/', "\\");
+    let path = PathBuf::from(&normalized);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）".into());
+    }
+    let mut parts = path.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                if server.is_empty() || share.is_empty() {
+                    return Err("UNC 路径需包含主机名与共享名（如 \\\\192.168.1.88\\Media）".into());
+                }
+                let clean = normalized.trim_end_matches('\\');
+                Ok(PathBuf::from(clean))
+            }
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let tail_has_normal = parts.any(|p| matches!(p, Component::Normal(_)));
+                if tail_has_normal {
+                    Ok(PathBuf::from(normalized.trim_end_matches('\\')))
+                } else {
+                    Ok(PathBuf::from(format!("{}:\\", (letter as char).to_ascii_uppercase())))
+                }
+            }
+            _ => Err("不支持的路径前缀，请使用 \\\\主机\\共享 或映射盘符".into()),
+        },
+        _ => Err("请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）".into()),
+    }
+}
+
 fn run(
     mut preferences: IndexPreferences,
     pending: &Receiver<Command>,
@@ -260,7 +356,8 @@ fn run(
     while !stop.load(Ordering::Acquire) {
         let changed = PREFERENCES_RELOAD.lock().unwrap_or_else(|error| error.into_inner()).take();
         if let Some(changed) = changed {
-            apply |= preferences.roots != changed.roots;
+            apply |= preferences.roots != changed.roots
+                || preferences.network_roots != changed.network_roots;
             preferences = changed;
         }
         if apply {
@@ -278,12 +375,26 @@ fn run(
             publish_view(view.clone());
             let result = (|| {
                 view.drives = fm_platform_windows::shell_commands::features::home::local_fixed_drives()?;
+                view.network_drives = fm_platform_windows::shell_commands::features::home::network_drives().unwrap_or_default();
                 view.roots = match preferences.roots.clone() {
                     Some(value) => serde_json::from_value(value).map_err(|error| error.to_string())?,
                     None => view.drives.clone(),
                 };
+                view.network_roots = match preferences.network_roots.clone() {
+                    Some(value) => serde_json::from_value(value).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 output_preference::check(parent.as_deref().unwrap_or(data))?;
-                let (sources, missing) = prepare_sources(&view.roots, &view.drives, settings, data, &location)?;
+                let (mut sources, mut missing) = prepare_sources(&view.roots, &view.drives, settings, data, &location)?;
+                let (net_sources, net_missing) = prepare_network_sources(
+                    &view.network_roots,
+                    sources.len(),
+                    settings,
+                    data,
+                    &location,
+                )?;
+                sources.extend(net_sources);
+                missing.extend(net_missing);
                 unavailable = missing;
                 let index = LiveIndex::start(sources).map_err(|error| error.to_string())?;
                 live = Some(index);
@@ -330,7 +441,9 @@ fn run(
             let complete = unavailable.is_empty()
                 && !status.is_empty()
                 && published.len() == status.len()
-                && status.iter().all(|source| source.ready && source.watching && !source.scanning);
+                && status.iter().all(|source| {
+                    source.ready && !source.scanning && (source.network || source.watching)
+                });
             if coverage != complete {
                 lertaro_query::set_native_coverage_complete(complete);
                 coverage = complete;
@@ -354,6 +467,10 @@ fn run(
                     journal_progress: source.journal_progress,
                     storage_bytes: usage.logical,
                     storage_allocated_bytes: usage.allocated,
+                    network: source.network,
+                    offline: source.offline,
+                    last_synced_unix_ms: source.last_synced_unix_ms,
+                    refresh_policy: source.refresh_policy,
                 }
             }).chain(unavailable.iter().cloned()).collect();
         }
@@ -471,11 +588,53 @@ fn prepare_sources(
             entry.file.id.volume, entry.file.id.object
         ));
         check_storage(&storage)?;
-        sources.push(LiveRoot {
-            root: entry.file.path,
+        sources.push(LiveRoot::local(
+            entry.file.path,
             storage,
-            exclude: excluded.clone(),
-        });
+            excluded.clone(),
+        ));
+    }
+    Ok((sources, unavailable))
+}
+
+fn prepare_network_sources(
+    configs: &[NetworkRootConfig],
+    existing_count: usize,
+    settings: &Path,
+    data: &Path,
+    location: &Path,
+) -> Result<(Vec<LiveRoot>, Vec<Source>), String> {
+    if existing_count + configs.len() > MAX_TOTAL_ROOTS {
+        return Err(format!("最多选择 {MAX_TOTAL_ROOTS} 个索引位置"));
+    }
+    let excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
+    let mut seen_keys = BTreeSet::new();
+    let mut sources = Vec::new();
+    let mut unavailable = Vec::new();
+    for cfg in configs {
+        let Ok(clean) = normalize_network_path(&cfg.path.to_string_lossy()) else {
+            unavailable.push(unavailable_network_source(&cfg.path, cfg.refresh_policy));
+            continue;
+        };
+        let norm_key = path_key(&clean);
+        if !seen_keys.insert(norm_key.clone()) {
+            continue;
+        }
+        if configs.iter().any(|other| {
+            let other_key = path_key(&other.path);
+            other_key != norm_key && contains(&other.path, &clean)
+        }) {
+            continue;
+        }
+        let digest = format!("{:x}", Sha256::digest(norm_key.as_bytes()));
+        let storage = location.join(format!("net-{}", &digest[..24]));
+        check_storage(&storage)?;
+        let policy = if cfg.refresh_policy.is_network() {
+            cfg.refresh_policy
+        } else {
+            RefreshPolicy::NetworkEvery6Hours
+        };
+        sources.push(LiveRoot::network(clean, storage, excluded.clone(), policy));
     }
     Ok((sources, unavailable))
 }
@@ -484,11 +643,30 @@ fn unavailable_source(root: &Path) -> Source {
     Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
         detail: None, phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
         indexed_entries: None, check: None, journal_progress: None,
-        storage_bytes: None, storage_allocated_bytes: None }
+        storage_bytes: None, storage_allocated_bytes: None,
+        network: false, offline: false, last_synced_unix_ms: None,
+        refresh_policy: RefreshPolicy::LocalRealtime }
+}
+
+fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
+    Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
+        detail: Some("无效的网络共享路径".into()), phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
+        indexed_entries: None, check: None, journal_progress: None,
+        storage_bytes: None, storage_allocated_bytes: None,
+        network: true, offline: true, last_synced_unix_ms: None,
+        refresh_policy: if policy.is_network() { policy } else { RefreshPolicy::NetworkEvery6Hours } }
 }
 
 fn path_key(path: &Path) -> String {
-    let display = crate::ui_elided_label::directory_label::display(&path.to_string_lossy());
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let display = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else {
+        crate::ui_elided_label::directory_label::display(&raw)
+    };
     display.trim_end_matches('\\').to_lowercase()
 }
 

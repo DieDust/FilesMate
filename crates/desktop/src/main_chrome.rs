@@ -63,6 +63,17 @@ pub(crate) fn with_mouse_history(surface: Div, cx: &mut Context<Browser>) -> Div
 pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
     with_mouse_history(root, cx)
     .capture_key_down(cx.listener(|host, event: &KeyDownEvent, _, cx| {
+        if !event.is_held
+            && event.keystroke.modifiers.control
+            && event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.alt
+            && event.keystroke.key.eq_ignore_ascii_case("s")
+            && host.workspace_shortcuts_available(cx)
+        {
+            host.open_quick_send_for_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
         let forward = match event.keystroke.key.as_str() {
             "back" => false,
             "forward" => true,
@@ -571,6 +582,7 @@ impl Browser {
                 Group::Drives=>self.render_main_drives(density,frame,cx),
                 Group::Tags=>self.render_tag_sidebar(density,frame,cx),
                 Group::Cloud=>self.render_cloud_sidebar(density,frame,cx),
+                Group::Devices=>self.render_devices_sidebar(density,frame,cx),
                 Group::Tools=>chrome::sidebar_group(self.sidebar_group_heading(Group::Tools,fm_settings::localization::tr("系统工具"),chrome::Icon::Tools,None,density,frame,cx),
                     if self.sidebar_collapsed(Group::Tools,cx){Vec::new()}else{vec![
                         self.main_sidebar_link(935,fm_settings::localization::tr("回收站"),chrome::Icon::RecycleBin,self.tabs[self.active].kind==TabKind::Recycle,compact,true,
@@ -726,6 +738,7 @@ impl Browser {
                 div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),
                 54011,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame)))
             .children(diag_pill)
+            .child(self.render_transfer_status_capsule(cx))
             .child(recent)
             .into_any_element()
     }

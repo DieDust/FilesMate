@@ -37,6 +37,88 @@ pub fn local_fixed_drives() -> Result<Vec<PathBuf>, String> {
     }).collect())
 }
 
+/// Non-blocking snapshot of a Windows mapped network drive (`DRIVE_REMOTE`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkDrive {
+    pub root: PathBuf,
+    pub unc: Option<String>,
+    pub connected: bool,
+}
+
+/// Enumerate mapped Windows network drives (`DRIVE_REMOTE`) without touching remote shares.
+pub fn network_drives() -> Result<Vec<NetworkDrive>, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+
+    #[link(name = "mpr")]
+    unsafe extern "system" {
+        fn WNetGetConnectionW(
+            local_name: *const u16,
+            remote_name: *mut u16,
+            length: *mut u32,
+        ) -> u32;
+    }
+
+    const DRIVE_REMOTE: u32 = 4;
+    const NO_ERROR: u32 = 0;
+    const ERROR_CONNECTION_UNAVAIL: u32 = 1201;
+    const ERROR_MORE_DATA: u32 = 234;
+
+    let mut out = Vec::new();
+    for path in logical_drives()? {
+        let wide_root: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        if unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) } != DRIVE_REMOTE {
+            continue;
+        }
+        let local = path.to_string_lossy().trim_end_matches('\\').to_owned();
+        let wide_local: Vec<u16> = local.encode_utf16().chain(Some(0)).collect();
+        let mut len: u32 = 512;
+        let mut buf = vec![0u16; len as usize];
+        let mut code = unsafe { WNetGetConnectionW(wide_local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+        if code == ERROR_MORE_DATA && len > 0 && len <= 32_768 {
+            buf.resize(len as usize, 0);
+            code = unsafe { WNetGetConnectionW(wide_local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+        }
+        let (unc, connected) = match code {
+            NO_ERROR => {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let text = OsString::from_wide(&buf[..end]).to_string_lossy().into_owned();
+                ((!text.is_empty()).then_some(text), true)
+            }
+            ERROR_CONNECTION_UNAVAIL => {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let text = OsString::from_wide(&buf[..end]).to_string_lossy().into_owned();
+                ((!text.is_empty()).then_some(text), false)
+            }
+            _ => (None, false),
+        };
+        out.push(NetworkDrive { root: path, unc, connected });
+    }
+    Ok(out)
+}
+
+/// Fast local check for whether a path points to a UNC share or mapped network drive (`DRIVE_REMOTE`).
+/// Never performs network I/O.
+pub fn is_network_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+
+    const DRIVE_REMOTE: u32 = 4;
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = format!("{}:\\\0", letter as char);
+                let wide: Vec<u16> = root.encode_utf16().collect();
+                unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) == DRIVE_REMOTE }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Capture metadata/identity on explicit activation, before the normal SystemCommand::Open.
 pub fn capture_directory(path: &Path) -> Result<fm_contracts::LocatedFile, String> {
     let entry = crate::inspect(path).map_err(|error| error.to_string())?;
@@ -131,5 +213,14 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"unchanged");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         // Retain this exclusive fixture as evidence; never clean user locations.
+    }
+
+    #[test]
+    fn network_path_detection_handles_unc_and_local_drives() {
+        assert!(is_network_path(Path::new(r"\\192.168.1.88\Media")));
+        assert!(is_network_path(Path::new(r"\\?\UNC\synology\photos\2026")));
+        assert!(!is_network_path(Path::new(r"C:\Windows")));
+        assert!(!is_network_path(Path::new("relative\\path")));
+        let _ = network_drives().expect("network_drives succeeds without probing offline shares");
     }
 }
