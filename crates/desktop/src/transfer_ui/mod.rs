@@ -1923,7 +1923,7 @@ impl Browser {
         drawer.preview_request_id = drawer.preview_request_id.wrapping_add(1);
         let request_id = drawer.preview_request_id;
         drawer.preview = Some(RemotePreviewState {
-            file_name: entry.name,
+            file_name: entry.name.clone(),
             rel_path: entry.rel_path.clone(),
             size: entry.size,
             content: RemotePreviewContent::Loading,
@@ -1937,7 +1937,7 @@ impl Browser {
                 Ok(Ok(bytes)) => {
                     let truncated = bytes.len() == PREVIEW_BYTES
                         && (entry.size == 0 || entry.size > bytes.len() as u64);
-                    if let Some(text) = fm_preview::decode_text_sample(&bytes, truncated) {
+                    if let Some(text) = fm_preview::decode_text_sample(&entry.name, &bytes, truncated) {
                         let mut chars = text.chars();
                         let text = chars.by_ref().take(PREVIEW_CHARS).collect();
                         RemotePreviewContent::Text {

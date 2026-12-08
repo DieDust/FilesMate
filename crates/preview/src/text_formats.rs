@@ -41,6 +41,33 @@ pub(crate) fn readable(bytes: &[u8], limited: bool) -> Option<String> {
     (controls.saturating_mul(100) <= text.chars().count().max(1)).then_some(text)
 }
 
+pub(crate) fn readable_unmarked_utf16(bytes: &[u8], limited: bool) -> Option<String> {
+    let pairs = bytes.chunks_exact(2).take(256);
+    let count = pairs.len();
+    if count < 3 {
+        return None;
+    }
+    let printable = |byte: u8| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+    let (mut little, mut big) = (0, 0);
+    for pair in pairs {
+        if pair[1] == 0 && printable(pair[0]) {
+            little += 1;
+        }
+        if pair[0] == 0 && printable(pair[1]) {
+            big += 1;
+        }
+    }
+    // The alternating ASCII lane distinguishes unmarked UTF-16 INI files from arbitrary binary.
+    let bom = if little * 2 >= count && big == 0 {
+        [0xff, 0xfe]
+    } else if big * 2 >= count && little == 0 {
+        [0xfe, 0xff]
+    } else {
+        return None;
+    };
+    readable(&[&bom, bytes].concat(), limited)
+}
+
 pub(crate) fn document(text: &str, extension: &str, limited: bool, cancelled: impl Fn() -> bool) -> io::Result<Option<Document>> {
     match extension {
         // Batch files are readable code. Rendering keeps exact text and uses
@@ -203,6 +230,10 @@ mod tests {
         assert!(readable(&[b'a',0xe4,0xb8],false).is_none());
         assert_eq!(readable(&[0xff,0xfe,0x2d,0x4e],false).as_deref(),Some("中"));
         assert!(readable(&[0xff,0xfe,0x00,0xd8],false).is_none());
+        let config = "[Settings]\r\nAlias=预览\r\n";
+        let wide: Vec<u8> = config.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(crate::decode_text_sample("test.INI", &wide, false).as_deref(), Some(config));
+        assert!(crate::decode_text_sample("opaque.bin", &wide, false).is_none());
         let dump=hex(&[0,0xff,b'<',b's',b'>']);
         assert!(dump.starts_with("00000000  00 FF 3C 73 3E ") && dump.ends_with(" | ..<s>\n"));
         assert_eq!(hex(&vec![0;4096]).lines().count(),32);

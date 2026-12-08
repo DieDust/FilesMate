@@ -17,12 +17,19 @@ mod text_formats;
 
 /// Decode a complete plain-text sample using the same encoding rules as preview.
 pub fn decode_plain_text(bytes: &[u8]) -> Option<String> {
-    decode_text_sample(bytes, false)
+    text_formats::readable(bytes, false)
 }
 
-/// Decode a potentially truncated prefix of a text file.
-pub fn decode_text_sample(bytes: &[u8], truncated: bool) -> Option<String> {
-    text_formats::readable(bytes, truncated)
+/// Decode a potentially truncated file prefix, including unmarked UTF-16 in common text formats.
+pub fn decode_text_sample(name: &str, bytes: &[u8], truncated: bool) -> Option<String> {
+    text_formats::readable(bytes, truncated).or_else(|| {
+        let extension = std::path::Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+        if matches!(extension.as_str(), "ini" | "cfg" | "conf" | "reg" | "txt" | "log") {
+            text_formats::readable_unmarked_utf16(bytes, truncated)
+        } else {
+            None
+        }
+    })
 }
 
 mod image_decode;
