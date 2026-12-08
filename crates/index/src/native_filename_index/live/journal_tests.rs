@@ -140,7 +140,7 @@ fn periodic_empty_interval_leaves_storage_closed_and_preserves_real_changes() {
     fs::create_dir(&source).unwrap();
     let storage = fixture.0.join("missing-index");
     let scope = Scope::new(
-        LiveRoot { root: source.clone(), storage: storage.clone(), exclude: vec![] },
+        LiveRoot::local(source.clone(), storage.clone(), vec![]),
         &HashSet::new(),
     ).unwrap();
     let shared = Shared {
@@ -186,7 +186,7 @@ fn empty_journal_prefixes_skip_wal_and_restart_from_the_durable_cursor() {
     let existing = source.join("before-idle-replay.txt");
     fs::write(&existing, b"unchanged file").unwrap();
     let storage = fixture.0.join("index");
-    let scope = Scope::new(LiveRoot { root: source.clone(), storage: storage.clone(), exclude: vec![] },
+    let scope = Scope::new(LiveRoot::local(source.clone(), storage.clone(), vec![]),
         &HashSet::new()).unwrap();
     let shared = Arc::new(Shared { stop: AtomicBool::new(false), wake: Condvar::new(),
         state: Mutex::new(vec![Mailbox::new(&scope)]) });
@@ -337,7 +337,7 @@ fn ordinary_ntfs_replays_a_saved_cursor_before_the_watcher_starts() {
         child = parent;
     }
     let storage = fixture.0.join("storage");
-    let scope = Scope::new(LiveRoot { root: mount, storage: storage.clone(), exclude: excluded },
+    let scope = Scope::new(LiveRoot::local(mount, storage.clone(), excluded),
         &HashSet::new()).unwrap();
     let shared = Arc::new(Shared { stop: AtomicBool::new(false), wake: Condvar::new(),
         state: Mutex::new(vec![Mailbox::new(&scope)]) });
@@ -531,9 +531,9 @@ fn contiguous_backlog_resumes_after_both_batch_limits() {
 #[test]
 fn directory_budget_commits_prefixes_until_all_changed_folders_are_covered() {
     let volume = volume();
-    let scope = Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Y:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Y:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let end = 100 + 3 * MAX_HINTS as i64;
     let mut saved = capture(&volume, &journal(100)).unwrap();
     let mut visited = BTreeSet::new();
@@ -558,9 +558,9 @@ fn directory_budget_commits_prefixes_until_all_changed_folders_are_covered() {
 #[test]
 fn a_parent_listing_coalesces_file_hints_before_applying_the_lookup_budget() {
     let volume = volume();
-    let scope = Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Y:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Y:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let mut records: Vec<_> = (0..MAX_RECORDS - 1)
         .map(|n| record(1000 + n as u64, 2, 100 + n as i64, CREATE, 0))
         .collect();
@@ -584,9 +584,9 @@ fn a_parent_listing_coalesces_file_hints_before_applying_the_lookup_budget() {
 #[test]
 fn committed_listings_cover_only_older_file_changes_for_the_same_parent() {
     let volume = volume();
-    let scope = Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Y:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Y:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let before = capture(&volume, &journal(100)).unwrap();
     let mut position = ReplayPosition::new(before);
     position.remember_listings(vec![2], 200);
@@ -625,9 +625,9 @@ fn two_busy_journals_finish_their_saved_intervals_while_new_records_arrive() {
         volume(),
         Volume { mount: r"Y:\".into(), guid: "other-fixture".into(), serial: 43, ..volume() },
     ];
-    let scopes = volumes.each_ref().map(|volume| Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Z:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap());
+    let scopes = volumes.each_ref().map(|volume| Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Z:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap());
     let mut positions = volumes.each_ref().map(|volume| {
         ReplayPosition::new(capture(volume, &journal(100)).unwrap())
     });
@@ -683,9 +683,9 @@ fn two_busy_journals_finish_their_saved_intervals_while_new_records_arrive() {
 #[test]
 fn missing_parent_record_can_be_followed_by_its_deletion_in_the_next_batch() {
     let volume = volume();
-    let scope = Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Y:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Y:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let before_delete = repair(&scope, &volume.mount, 1, &[record(28, 20, 102, CREATE, 0)],
         |_, _| Err(io::Error::from(io::ErrorKind::NotFound)), || Ok(())).unwrap();
     assert!(before_delete.parents.is_empty());
@@ -699,9 +699,9 @@ fn metadata_repairs_check_only_a_verified_single_link_in_its_recorded_parent() {
     let volume = volume();
     let parent = volume.mount.join("parent");
     let file = parent.join("note.txt");
-    let scope = Scope::new(LiveRoot {
-        root: volume.mount.clone(), storage: r"Y:\index".into(), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        volume.mount.clone(), r"Y:\index".into(), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let records = [record(10, 2, 103, BASIC_INFO, 0), record(10, 2, 104, BASIC_INFO, 0)];
     let mut file_lookups = 0;
     let direct = repair(&scope, &volume.mount, 1, &records, |id, single_file| {
@@ -740,9 +740,9 @@ fn replay_inserts_known_files_without_listing_the_destination_directory() {
     for item in 0..256 {
         fs::write(right.join(format!("unchanged-{item:03}.txt")), []).unwrap();
     }
-    let scope = Scope::new(LiveRoot {
-        root: source.clone(), storage: fixture.0.join("index"), exclude: Vec::new(),
-    }, &HashSet::new()).unwrap();
+    let scope = Scope::new(LiveRoot::local(
+        source.clone(), fixture.0.join("index"), Vec::new(),
+    ), &HashSet::new()).unwrap();
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         wake: Condvar::new(),
@@ -812,11 +812,11 @@ fn replay_inserts_known_files_without_listing_the_destination_directory() {
 #[test]
 fn reparse_changes_never_follow_targets_and_unresolved_access_errors_remain_retryable() {
     let mount = PathBuf::from(r"X:\");
-    let root = LiveRoot {
-        root: mount.clone(),
-        storage: r"Y:\index".into(),
-        exclude: vec![r"X:\private".into()],
-    };
+    let root = LiveRoot::local(
+        mount.clone(),
+        r"Y:\index".into(),
+        vec![r"X:\private".into()],
+    );
     let scope = Scope::new(root, &HashSet::new()).unwrap();
     let repair = repair(
         &scope,
@@ -957,11 +957,11 @@ fn retired_ntfs_parent_in_an_earlier_batch_does_not_block_other_changes() {
     );
 
     let scope = Scope::new(
-        LiveRoot {
-            root: source.clone(),
-            storage: fixture.0.join("index"),
-            exclude: Vec::new(),
-        },
+        LiveRoot::local(
+            source.clone(),
+            fixture.0.join("index"),
+            Vec::new(),
+        ),
         &HashSet::new(),
     )
     .unwrap();
@@ -1025,11 +1025,11 @@ fn offline_repair_commits_names_and_cursor_with_work_proportional_to_touched_par
     }
     let storage = fixture.0.join("index");
     let scope = Scope::new(
-        LiveRoot {
-            root: source.clone(),
-            storage: storage.clone(),
-            exclude: vec![],
-        },
+        LiveRoot::local(
+            source.clone(),
+            storage.clone(),
+            vec![],
+        ),
         &HashSet::new(),
     )
     .unwrap();

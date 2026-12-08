@@ -146,7 +146,7 @@ fn borrowed_mode(owner: u32, endpoint: &QueryEndpoint, scope: &fm_index::read_sc
 pub(super) fn publish_native(
     paths: &[PathBuf], quick_limit: u32, live: Option<&fm_index::native_filename_index::LiveIndex>,
 ) -> Result<bool, String> {
-    if super::broker::enabled() || paths.len() > 26 || !(1..=1000).contains(&quick_limit) {
+    if super::broker::enabled() || paths.len() > 64 || !(1..=1000).contains(&quick_limit) {
         return Err("Invalid native index launcher or source budget".into());
     }
     let (observed, attached) = {
@@ -305,6 +305,22 @@ pub fn source_configured_for(root:&LocatedFile)->bool{state().lock().is_ok_and(|
 pub(super)fn shutdown(){if let Ok(mut s)=state().lock(){for v in &mut s.sources{v.state.replace(Mode::Unavailable)}s.changed();}}
 pub(super)fn path_admitted(path:&std::path::Path)->bool{state().lock().is_ok_and(|s|s.sources.iter().any(|v|!matches!(v.state.mode,Mode::Unavailable)&&path.starts_with(&v.config.root.path)))}
 pub(super)fn identity_admitted(file:&LocatedFile)->bool{state().lock().is_ok_and(|s|s.sources.iter().any(|v|!matches!(v.state.mode,Mode::Unavailable)&&file.path.starts_with(&v.config.root.path)&&file.id.volume==v.config.root.id.volume))}
+pub(super) fn cached_network_result(file: &LocatedFile) -> bool {
+    #[cfg(feature = "experimental-native-filename-index")]
+    {
+        return state().lock().is_ok_and(|catalog| catalog.sources.iter().any(|source| {
+            let Mode::Native(Some(reader)) = &source.state.mode else { return false; };
+            let root = &source.config.root;
+            reader.is_network() && file.path != root.path && file.path.starts_with(&root.path)
+                && file.id == super::native::cached_network_id(&file.path, root.id.volume)
+        }));
+    }
+    #[cfg(not(feature = "experimental-native-filename-index"))]
+    {
+        let _ = file;
+        false
+    }
+}
 pub(super)fn coverage_label()->String{let Ok(s)=state().lock()else{return "Source status unavailable".into()};let ready=s.sources.iter().filter(|v|!matches!(v.state.mode,Mode::Unavailable)).count();format!("可用索引磁盘 {} / {}；仅搜索当前可用的磁盘",ready,s.sources.len())}
 /// Caller still owns each helper. Query admission never starts or elevates one.
 pub fn activate_live_source(root:&LocatedFile,b:LiveBinding)->Result<(),String>{
@@ -415,10 +431,28 @@ fn parallel_reduce<T: Send, U>(
     });
     results.into_iter().map(|result| result.unwrap_or_else(|| Err("Source batch cancelled or timed out".into()))).collect()
 }
-fn status_one(v:&Selected,cancel:&Cancel)->Result<u64,String>{current(v.epoch,&v.lease)?;if fm_platform_windows::locate(&v.c.root.path).ok().as_ref()!=Some(&v.c.root){return Err("Source root identity changed or volume is offline".into())}let r=match &v.mode{Mode::Snapshot=>super::transport::status(&v.c,cancel),Mode::Live(b)=>live_status(b,&super::live_transport::Cancel::linked(cancel.clone(),v.lease.clone())),Mode::Unavailable=>Err("Source unavailable".into()),
- #[cfg(feature="experimental-native-filename-index")]
- Mode::Native(source)=>source.as_ref().ok_or("Native source is broker-owned")?.revision(),
- }?;current(v.epoch,&v.lease)?;Ok(r)}
+fn status_one(v: &Selected, cancel: &Cancel) -> Result<u64, String> {
+    current(v.epoch, &v.lease)?;
+    let needs_live_root = match &v.mode {
+        #[cfg(feature = "experimental-native-filename-index")]
+        Mode::Native(Some(source)) => !source.is_network(),
+        _ => true,
+    };
+    // The NAS catalog is keyed by its configured UNC path and snapshot version.
+    // A metadata probe would both wake the share and compare two different identities.
+    if needs_live_root && fm_platform_windows::locate(&v.c.root.path).ok().as_ref() != Some(&v.c.root) {
+        return Err("Source root identity changed or volume is offline".into());
+    }
+    let revision = match &v.mode {
+        Mode::Snapshot => super::transport::status(&v.c, cancel),
+        Mode::Live(binding) => live_status(binding, &super::live_transport::Cancel::linked(cancel.clone(), v.lease.clone())),
+        Mode::Unavailable => Err("Source unavailable".into()),
+        #[cfg(feature = "experimental-native-filename-index")]
+        Mode::Native(source) => source.as_ref().ok_or("Native source is broker-owned")?.revision(),
+    }?;
+    current(v.epoch, &v.lease)?;
+    Ok(revision)
+}
 fn statuses(cancel:&Cancel)->Result<(Vec<Selected>,Vec<super::fanout::Stamp>),String>{
  // An unhealthy source is explicitly removed from coverage once; surviving sources
  // remain queryable after the authority change, never an empty-success substitution.
@@ -808,7 +842,7 @@ fn bounded_query_with_backoff(backoff:&[u64],mut request:impl FnMut()->Result<su
   let mut actual=hits.iter().map(|h|std::path::PathBuf::from(&h.path)).collect::<Vec<_>>();actual.sort();
   let mut visible=fixture["paths"].as_array().unwrap().iter().map(|p|std::path::PathBuf::from(p.as_str().unwrap())).collect::<Vec<_>>();visible.sort();assert_eq!(actual,visible);assert_eq!(actual.len(),2);
   let post=epoch();assert!(super::super::configure_after_verified_stop(c.clone(),&b).is_err());assert_eq!(epoch(),post);assert!(static_serving_for(&root,c.server_pid));
-  shutdown().unwrap();assert!(!static_serving_for(&root,c.server_pid));
+  super::super::shutdown().unwrap();assert!(!static_serving_for(&root,c.server_pid));
  }
 }
 

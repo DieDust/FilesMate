@@ -29,7 +29,8 @@ const WATCH_RETRY: Duration = Duration::from_secs(15);
 const RESCAN_DELAY: Duration = Duration::from_secs(3);
 const DEGRADED_RESCAN_MIN: Duration = Duration::from_secs(60);
 const DEGRADED_RESCAN_MAX: Duration = Duration::from_secs(600);
-const MAX_ROOTS: usize = 26;
+const NETWORK_OFFLINE_RETRY: Duration = Duration::from_secs(600);
+const MAX_ROOTS: usize = 64;
 const MAX_WRITERS: usize = 2;
 const MAX_PENDING_PATHS: usize = 512;
 const MAX_PENDING_UNITS: usize = 64 * 1024;
@@ -45,11 +46,110 @@ fn physical_directory(attributes: u32) -> bool {
     attributes & (DIRECTORY | REPARSE_POINT) == DIRECTORY
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshPolicy {
+    #[default]
+    LocalRealtime,
+    NetworkManual,
+    NetworkHourly,
+    NetworkEvery6Hours,
+    NetworkDaily,
+    NetworkWatchPeriodic,
+}
+
+impl RefreshPolicy {
+    pub fn is_network(self) -> bool {
+        !matches!(self, Self::LocalRealtime)
+    }
+
+    pub fn uses_watcher(self) -> bool {
+        matches!(self, Self::LocalRealtime | Self::NetworkWatchPeriodic)
+    }
+
+    pub fn interval(self) -> Option<Duration> {
+        match self {
+            Self::LocalRealtime | Self::NetworkManual => None,
+            Self::NetworkHourly => Some(Duration::from_secs(3_600)),
+            Self::NetworkEvery6Hours => Some(Duration::from_secs(6 * 3_600)),
+            Self::NetworkDaily => Some(Duration::from_secs(24 * 3_600)),
+            Self::NetworkWatchPeriodic => Some(Duration::from_secs(30 * 60)),
+        }
+    }
+
+    pub fn cycle_network(self) -> Self {
+        match self {
+            Self::NetworkManual => Self::NetworkHourly,
+            Self::NetworkHourly => Self::NetworkEvery6Hours,
+            Self::NetworkEvery6Hours => Self::NetworkDaily,
+            Self::NetworkDaily => Self::NetworkWatchPeriodic,
+            Self::NetworkWatchPeriodic | Self::LocalRealtime => Self::NetworkManual,
+        }
+    }
+}
+
+pub(super) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Deterministic root identity for NAS / network shares so cached snapshots remain
+/// compatible across Samba/NAS reboots and offline startups without colliding with NTFS volumes.
+pub fn deterministic_network_root_id(path: &Path) -> FileId {
+    let k = key(path);
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in k.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b).wrapping_add(0x9e);
+        h2 = h2.wrapping_mul(0x00000100000001b3);
+    }
+    FileId {
+        volume: h1 | (1u64 << 63),
+        object: h2.max(1),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveRoot {
     pub root: PathBuf,
     pub storage: PathBuf,
     pub exclude: Vec<PathBuf>,
+    pub refresh_policy: RefreshPolicy,
+}
+
+impl LiveRoot {
+    pub fn local(root: PathBuf, storage: PathBuf, exclude: Vec<PathBuf>) -> Self {
+        Self {
+            root,
+            storage,
+            exclude,
+            refresh_policy: RefreshPolicy::LocalRealtime,
+        }
+    }
+
+    pub fn network(
+        root: PathBuf,
+        storage: PathBuf,
+        exclude: Vec<PathBuf>,
+        refresh_policy: RefreshPolicy,
+    ) -> Self {
+        let policy = if refresh_policy.is_network() {
+            refresh_policy
+        } else {
+            RefreshPolicy::NetworkEvery6Hours
+        };
+        Self {
+            root,
+            storage,
+            exclude,
+            refresh_policy: policy,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +167,10 @@ pub struct LiveStatus {
     pub indexed_entries: Option<u64>,
     pub check: Option<LiveCheck>,
     pub journal_progress: Option<LiveJournalProgress>,
+    pub network: bool,
+    pub offline: bool,
+    pub last_synced_unix_ms: Option<u64>,
+    pub refresh_policy: RefreshPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +230,7 @@ impl LiveIndex {
         let mut stores = HashSet::new();
         let mut source_keys = HashSet::new();
         for root in &roots {
-            validate_path_shape(&root.root)?;
+            validate_source_path(&root.root, root.refresh_policy.is_network())?;
             validate_path_shape(&root.storage)?;
             if !source_keys.insert(key(&root.root)) || !stores.insert(key(&root.storage)) {
                 return Err("Each native index source needs its own root and storage".into());
@@ -287,7 +391,12 @@ impl LiveChanges {
 
 fn writer_groups(scopes: &[Scope]) -> Vec<Vec<usize>> {
     let mut by_drive = BTreeMap::<u8, Vec<usize>>::new();
+    let mut network = Vec::new();
     for (index, scope) in scopes.iter().enumerate() {
+        if scope.is_network() {
+            network.push(index);
+            continue;
+        }
         // The SQLite database and WAL are written to storage. Separate indexed
         // volumes often share the same destination disk.
         let drive = match scope.root.storage.components().next() {
@@ -303,6 +412,11 @@ fn writer_groups(scopes: &[Scope]) -> Vec<Vec<usize>> {
     let mut groups = vec![Vec::new(); workers];
     for (index, indices) in by_drive.into_values().enumerate() {
         groups[index % workers].extend(indices);
+    }
+    // Keep network/NAS sources on a dedicated writer thread so slow or offline
+    // SMB shares never delay local fixed-drive indexing.
+    if !network.is_empty() {
+        groups.push(network);
     }
     groups
 }
@@ -368,7 +482,18 @@ impl Scope {
                 .is_some_and(|temp| contains(&path, temp))
     }
 
+    pub(super) fn is_network(&self) -> bool {
+        self.root.refresh_policy.is_network()
+    }
+
     fn inspect_root(&self) -> Result<FileId> {
+        if self.is_network() {
+            let entry = fm_platform_windows::inspect(&self.root.root)?;
+            if !entry.is_dir || entry.is_link {
+                return Err("Network index roots must be reachable directories".into());
+            }
+            return Ok(deterministic_network_root_id(&self.root.root));
+        }
         let resolved = fs::canonicalize(&self.root.root)?;
         if key(&resolved) != self.root_key {
             return Err("Native index roots must be physical directories".into());
@@ -387,34 +512,58 @@ impl Scope {
     }
 
     fn volume_work(&self) -> Option<io_budget::VolumeWork> {
-        io_budget::VolumeWork::enter(&self.root.root, &self.root.storage)
+        if self.is_network() {
+            io_budget::VolumeWork::enter_storage_only(&self.root.storage)
+        } else {
+            io_budget::VolumeWork::enter(&self.root.root, &self.root.storage)
+        }
     }
 }
 
-fn validate_path_shape(path: &Path) -> Result<()> {
+fn validate_source_path(path: &Path, allow_network: bool) -> Result<()> {
     let mut parts = path.components();
-    let disk = matches!(parts.next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    let prefix_ok = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) if allow_network => {
+                !server.is_empty() && !share.is_empty()
+            }
+            _ => false,
+        },
+        _ => false,
+    };
     if !path.is_absolute()
-        || !disk
+        || !prefix_ok
         || parts.any(|part| {
             !matches!(part, Component::RootDir)
                 && !matches!(part, Component::Normal(name) if validate_name(name).is_ok())
         })
     {
-        return Err("Native index sources and stores must use absolute local drive paths".into());
+        return Err(if allow_network {
+            "Network index roots must use absolute UNC (\\\\server\\share) or drive paths"
+        } else {
+            "Native index sources and stores must use absolute local drive paths"
+        }
+        .into());
     }
     Ok(())
 }
 
+fn validate_path_shape(path: &Path) -> Result<()> {
+    validate_source_path(path, false)
+}
+
 fn key(path: &Path) -> String {
     let value = path.to_string_lossy().replace('/', "\\");
-    fold(
-        value
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&value)
-            .trim_end_matches('\\'),
-    )
+    let stripped = if let Some(rest) = value
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| value.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else {
+        value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
+    };
+    fold(stripped.trim_end_matches('\\'))
 }
 
 fn contains(parent: &str, path: &str) -> bool {
@@ -462,6 +611,7 @@ struct Mailbox {
     immediate: bool,
     force_full: bool,
     requested: bool,
+    next_network_sync: Option<Instant>,
     wal: pacing::WalSchedule,
     revision: u64,
     pending: BTreeMap<PathBuf, Change>,
@@ -506,6 +656,10 @@ impl Mailbox {
                 indexed_entries: None,
                 check: None,
                 journal_progress: None,
+                network: scope.is_network(),
+                offline: false,
+                last_synced_unix_ms: None,
+                refresh_policy: scope.root.refresh_policy,
             },
             bootstrap: Bootstrap::Complete,
             watching: None,
@@ -513,6 +667,7 @@ impl Mailbox {
             immediate: true,
             force_full: false,
             requested: false,
+            next_network_sync: None,
             wal: pacing::WalSchedule::default(),
             revision: 0,
             pending: BTreeMap::new(),
@@ -526,6 +681,18 @@ impl Mailbox {
     }
 
     fn wants_reconcile(&self, continuing: bool, schedule: &ReconcileSchedule, now: Instant) -> bool {
+        if self.status.network {
+            if self.immediate || self.requested || continuing {
+                return self.watching.is_some() || self.status.ready;
+            }
+            if !self.status.ready {
+                return self.watching.is_some() && now >= schedule.next;
+            }
+            if let Some(due) = self.next_network_sync {
+                return now >= due;
+            }
+            return self.rescan && now >= schedule.next;
+        }
         (self.watching.is_some() || self.status.ready && !self.force_full)
             && (self.immediate || continuing
                 || (self.rescan || self.watching != Some(true)) && now >= schedule.next)
@@ -687,6 +854,23 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
     while !shared.stopped() {
         for (index, (watch, retry_at)) in watchers.iter_mut().enumerate() {
             let scope = &scopes[index];
+            // Network shares with scheduled or manual policies must NOT open SMB handles
+            // or run 15-second pings, so sleeping NAS drives can stay spun down.
+            if !scope.root.refresh_policy.uses_watcher() {
+                if watch.is_some() {
+                    *watch = None;
+                }
+                let initialized = shared.state.lock().unwrap_or_else(|e| e.into_inner())[index]
+                    .watching
+                    .is_some();
+                if !initialized {
+                    shared.edit(|mail| {
+                        mail[index].watching = Some(false);
+                        mail[index].status.watching = false;
+                    });
+                }
+                continue;
+            }
             if let Some(active) = watch {
                 if active.read.cancel.is_cancelled() {
                     *watch = None;
@@ -870,16 +1054,52 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
         if let Ok(Some(saved)) = store::reusable(scope) {
             let backlog = store::posting_backlog(scope).unwrap_or_default();
             let has_wal = store::has_wal(scope);
+            let synced_at = match &saved.source {
+                Source::Live { last_synced_unix_ms, .. } => *last_synced_unix_ms,
+                _ => None,
+            };
             shared.edit(|mail| {
                 let mail = &mut mail[index];
                 mail.bootstrap = Bootstrap::Complete;
                 mail.status.ready = true;
                 mail.status.indexed_entries = saved.indexed_entries;
+                mail.status.last_synced_unix_ms = synced_at;
                 let now = Instant::now();
+                if scope.is_network() {
+                    let policy = scope.root.refresh_policy;
+                    match policy.interval() {
+                        None => {
+                            // Manual zero-wakeup mode: keep cached snapshot ready without touching NAS.
+                            mail.rescan = false;
+                            mail.immediate = false;
+                            mail.status.scanning = false;
+                            mail.status.phase = LivePhase::Ready;
+                            mail.next_network_sync = None;
+                        }
+                        Some(interval) => {
+                            let elapsed_ms = synced_at
+                                .map(|ts| now_unix_ms().saturating_sub(ts))
+                                .unwrap_or(u64::MAX);
+                            let interval_ms = interval.as_millis() as u64;
+                            if elapsed_ms < interval_ms {
+                                let remaining = Duration::from_millis(interval_ms - elapsed_ms);
+                                mail.rescan = false;
+                                mail.immediate = false;
+                                mail.status.scanning = false;
+                                mail.status.phase = LivePhase::Ready;
+                                mail.next_network_sync = Some(now + remaining);
+                            } else {
+                                mail.rescan = true;
+                                mail.immediate = true;
+                                mail.next_network_sync = Some(now);
+                            }
+                        }
+                    }
+                }
                 mail.set_posting_backlog(backlog, now);
                 if has_wal { mail.wal.inherit(now); }
             });
-        } else if store::can_capture(scope) {
+        } else if !scope.is_network() && store::can_capture(scope) {
             cold.push(index);
         } else {
             shared.edit(|mail| mail[index].bootstrap = Bootstrap::Complete);
@@ -1216,6 +1436,52 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     scan_skips[index] = *skipped;
                 }
                 let failed = completed.is_err();
+                if scope.is_network() {
+                    if failed {
+                        if ready {
+                            // Keep cached NAS snapshot 100% searchable while NAS is offline or sleeping!
+                            mail.status.offline = true;
+                            mail.rescan = false;
+                            mail.status.scanning = false;
+                            mail.status.phase = LivePhase::Ready;
+                            mail.status.journal_progress = None;
+                            mail.status.detail = Some(
+                                "NAS 离线或暂不可达，继续使用已缓存快照。".into(),
+                            );
+                            mail.next_network_sync = scope
+                                .root
+                                .refresh_policy
+                                .interval()
+                                .map(|iv| Instant::now() + iv.min(NETWORK_OFFLINE_RETRY));
+                            schedules[index].next = Instant::now() + NETWORK_OFFLINE_RETRY;
+                        } else {
+                            mail.status.offline = true;
+                            mail.rescan = true;
+                            mail.status.scanning = false;
+                            mail.status.phase = LivePhase::Retrying;
+                            mail.status.journal_progress = None;
+                            mail.status.detail = completed.err().map(|e| e.to_string());
+                            mail.next_network_sync = None;
+                            schedules[index].next = Instant::now() + NETWORK_OFFLINE_RETRY;
+                        }
+                        return;
+                    }
+                    mail.status.offline = false;
+                    mail.rescan = false;
+                    mail.status.scanning = false;
+                    mail.status.journal_progress = None;
+                    mail.status.phase = LivePhase::Ready;
+                    mail.next_network_sync = scope
+                        .root
+                        .refresh_policy
+                        .interval()
+                        .map(|iv| Instant::now() + iv);
+                    if let Ok(skipped) = completed {
+                        mail.status.detail = (skipped > 0 || scan_skips[index] > 0)
+                            .then(|| "部分无权限或临时变化的目录已跳过。".into());
+                    }
+                    return;
+                }
                 if full || failed && !mail.rescan {
                     let coverage = if failed {
                         Coverage::Failed

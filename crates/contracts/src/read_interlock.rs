@@ -116,10 +116,35 @@ impl ReadInterlock {
         recursive: bool,
         parent: &Cancel,
     ) -> Result<ReadGuard, String> {
+        self.enter_impl(path, recursive, parent, false)
+    }
+    /// For explicit identity refreshes on a worker. Keep the request queued
+    /// through a file operation, while allowing newer navigation to cancel it.
+    pub fn enter_after_pause(
+        self: &Arc<Self>,
+        path: &Path,
+        recursive: bool,
+        parent: &Cancel,
+    ) -> Result<ReadGuard, String> {
+        self.enter_impl(path, recursive, parent, true)
+    }
+    fn enter_impl(
+        self: &Arc<Self>, path: &Path, recursive: bool, parent: &Cancel, wait: bool,
+    ) -> Result<ReadGuard, String> {
         let key = path_key(path);
         let mut s = self.state.lock().map_err(|e| e.to_string())?;
-        if blocked(&s, &key, recursive) {
-            return Err("related reads are paused for a captured file operation".into());
+        while blocked(&s, &key, recursive) {
+            if !wait {
+                return Err("related reads are paused for a captured file operation".into());
+            }
+            if parent.is_cancelled() {
+                return Err("read cancelled while waiting for a file operation".into());
+            }
+            s = self.changed.wait_timeout(s, Duration::from_millis(50))
+                .map_err(|e| e.to_string())?.0;
+        }
+        if wait && parent.is_cancelled() {
+            return Err("read cancelled".into());
         }
         if s.reads.len() >= 256 {
             return Err("owned read lease budget exhausted (256)".into());
@@ -237,6 +262,28 @@ impl Drop for PauseGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refresh_waits_for_mutation_and_a_superseded_refresh_can_cancel() {
+        let gate = Arc::new(ReadInterlock::default());
+        let path = PathBuf::from(r"Q:\owned\incoming");
+        let pause = gate.pause(std::slice::from_ref(&path), &Cancel::default()).unwrap();
+        let cancel = Cancel::default();
+        let cancelled = cancel.clone();
+        let queued = gate.clone();
+        let target = path.clone();
+        let stale = std::thread::spawn(move || queued.enter_after_pause(&target, false, &cancelled));
+        cancel.cancel();
+        assert!(stale.join().unwrap().is_err());
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let queued = gate.clone();
+        let refresh = std::thread::spawn(move || {
+            send.send(queued.enter_after_pause(&path, false, &Cancel::default())).unwrap();
+        });
+        assert!(receive.recv_timeout(Duration::from_millis(80)).is_err());
+        drop(pause);
+        assert!(receive.recv_timeout(Duration::from_secs(1)).unwrap().is_ok());
+        refresh.join().unwrap();
+    }
     #[test]
     fn pause_waits_for_release_and_child_cancel_keeps_session_alive() {
         let gate = Arc::new(ReadInterlock::default());

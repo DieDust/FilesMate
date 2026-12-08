@@ -637,7 +637,7 @@ impl Coordinator {
                             | Inverse::MoveBackIdentity { file, .. } | Inverse::RecycleIdentity { file, .. } => {
                             Some(file.clone())
                         }
-                            Inverse::Restore(saved) if matches!(request.command, FileCommand::Recycle) => Some(saved.shell.file.clone()),
+                            Inverse::Restore(saved) if matches!(request.command, FileCommand::Recycle | FileCommand::DeleteNetwork { .. }) => Some(saved.shell.file.clone()),
                             Inverse::RestoreDirect { record, .. } => Some(record.item.clone()),
                         _ => None,
                     });
@@ -859,7 +859,28 @@ impl Coordinator {
                 });
                 Ok((Some(file), false, ItemState::Complete))
             }
-            FileCommand::Recycle => {
+            FileCommand::DeleteNetwork { permanent } if permanent.binary_search(&item).is_ok() => {
+                let source = &intent.sources[item];
+                self.sample(source)?;
+                let parent = platform::locate(source.path.parent().ok_or_else(|| error("Cannot delete a volume root"))?)?;
+                let _lease = self.target(&parent)?;
+                check(cancel)?;
+                self.log(serde_json::json!({"event":"before_network_delete","operation":intent.id,"source":source}))?;
+                let result = mutations::delete_network(source, cancel);
+                match platform::locate(&source.path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && platform::verify(&parent).is_ok() && result.is_ok() =>
+                        Ok((None, true, ItemState::Complete)),
+                    Ok(file) if file.id == source.id => {
+                        result?;
+                        Err(error("The network item remains at its original location"))
+                    }
+                    _ => {
+                        self.uncertain = true;
+                        Err(error("Network deletion outcome could not be verified; check the share before retrying"))
+                    }
+                }
+            }
+            FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => {
                 let source = &intent.sources[item];
                 self.sample(source)?;
                 if self.user_captured

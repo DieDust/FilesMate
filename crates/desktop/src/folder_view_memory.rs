@@ -135,12 +135,12 @@ impl Memory {
 }
 
 fn header(prefs: &Preferences) -> Result<(Scope, Option<&[Value]>), String> {
-    let Some((value, scope)) = prefs.extensions.get(KEY).map(|value| (value, &value["scope"]))
-        .or_else(|| prefs.extensions.get(legacy::KEY).map(|value| (value, &value["policy"]["scope"])))
+    let Some((key, value, scope)) = prefs.extensions.get(KEY).map(|value| (KEY, value, &value["scope"]))
+        .or_else(|| prefs.extensions.get(legacy::KEY).map(|value| (legacy::KEY, value, &value["policy"]["scope"])))
     else { return Ok((Scope::ThisFolder, None)); };
-    let scope = Scope::deserialize(scope).map_err(|error| error.to_string())?;
+    let scope = Scope::deserialize(scope).map_err(|error| format!("{key}.scope · {error}"))?;
     let folders = value["folders"].as_array().filter(|folders| folders.len() <= LIMIT)
-        .ok_or_else(|| "Invalid folder view memory".to_string())?;
+        .ok_or_else(|| format!("{key}.folders"))?;
     Ok((scope, Some(folders)))
 }
 

@@ -259,6 +259,27 @@ impl Browser {
             }
             HistoryAction::UndoWorkspace(WorkspaceKey::DeletedTag(event)) => self.undo_tag_deletion(event, cx),
             HistoryAction::UndoWorkspace(WorkspaceKey::ClosedTab(id)) => self.reopen_history_tab(id, cx),
+            HistoryAction::RemoveWorkspaceRecord(WorkspaceKey::ClosedTab(id)) => {
+                let count = self.closed_tabs.len();
+                self.closed_tabs.retain(|tab| tab.id != id);
+                if self.closed_tabs.len() != count { self.persist_workspace(cx); }
+                self.sync_history_panel(cx);
+                cx.notify();
+            }
+            HistoryAction::RemoveWorkspaceRecord(WorkspaceKey::DeletedTag(_)) => cx.notify(),
+            HistoryAction::ClearRecords => {
+                if !self.closed_tabs.is_empty() {
+                    self.closed_tabs.clear();
+                    self.persist_workspace(cx);
+                }
+                self.operations.update(cx, |hub, cx| {
+                    hub.settings_activity.clear();
+                    hub.history_ui_revision = hub.history_ui_revision.wrapping_add(1);
+                    cx.notify();
+                });
+                self.sync_history_panel(cx);
+                cx.notify();
+            }
             HistoryAction::Undo => self.undo_recent(cx),
             HistoryAction::Redo => self
                 .operations

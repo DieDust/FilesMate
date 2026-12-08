@@ -2623,6 +2623,9 @@ fn promote_waiting_roots(reads: &mut Reads,#[cfg(all(windows,feature="experiment
         if reads.waiting[&session].cancel.is_cancelled() {
             continue; // Suspended logical root; only an explicit request can restart it.
         }
+        if file_reads().paused(&reads.waiting[&session].path, false) {
+            continue;
+        }
         if !reads.pool.available() {
             break;
         }

@@ -1,4 +1,4 @@
-//! Stable format identifiers. A format determines both extension and payload.
+//! Stable format identifiers, default extensions, and initial payloads.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -119,13 +119,27 @@ impl NewFileFormat {
         }
     }
 
-    /// Callers may rename the base, but cannot disguise a different payload type.
+    /// Plain text can be saved with a user-chosen extension. Format-specific
+    /// templates still require the suffix that identifies their payload.
     pub fn matches_extension(&self, name: &str) -> bool {
-        self.extension().is_none_or(|expected| {
+        matches!(self, Self::Txt) || self.extension().is_none_or(|expected| {
             std::path::Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_can_be_created_as_a_script_without_relaxing_office_templates() {
+        assert!(NewFileFormat::Txt.matches_extension("ces.py"));
+        assert!(NewFileFormat::Txt.matches_extension("notes.TXT"));
+        assert!(!NewFileFormat::Word.matches_extension("ces.py"));
+        assert!(NewFileFormat::Word.matches_extension("ces.DOCX"));
     }
 }

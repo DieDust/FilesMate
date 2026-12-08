@@ -112,7 +112,7 @@ impl Coordinator {
         let previous_limit = self.active_history_limit;
         self.active_history_limit = prefs.operations.history_limit;
         let mut roster = None;
-        let mut report = self.run_with_content(
+        let mut report = self.run_admitted(
             request,
             content,
             cancel,

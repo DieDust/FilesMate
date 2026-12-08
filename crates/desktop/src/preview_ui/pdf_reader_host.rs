@@ -29,59 +29,39 @@ pub(crate) struct TileBox {
     pub size: pdf::Size,
 }
 
-const MAX_TILE_EDGE: u32 = 2000;
+impl TileBox {
+    pub fn for_page(page: &model::PageBox, key: model::Key) -> Self {
+        let [left, top, right, bottom] = key.tile.expect("page region").bounds();
+        Self {
+            key,
+            left: left * page.size.width,
+            top: top * page.size.height,
+            size: pdf::Size::new((right - left) * page.size.width, (bottom - top) * page.size.height),
+        }
+    }
+}
+
 const LOOKAHEAD_EDGE: u32 = 640;
-const LOOKAHEAD_BYTES: usize = LOOKAHEAD_EDGE as usize * LOOKAHEAD_EDGE as usize * 4;
 const RASTER_HEADROOM: usize = 256 * 1024;
+const NEXT_PAGE_VIEW_FRACTION: f32 = 0.55;
 
-fn tile_regions(
-    page: &model::PageBox, viewport: pdf::Viewport, x: f32, y: f32, limit: usize,
-) -> Vec<TileBox> {
-    if page.estimated_size {
-        return Vec::new();
-    }
-    let pdf::Size { width, height } = page.size;
-    let x = x - page.left;
-    let y = y - page.top;
-
-    // Use the same grid while the viewport scrolls. A wide or tall page can
-    // cover many scrollports without retaining all of its raster at once.
-    let intersecting = |start: f32, extent: f32, step: f32, count: u16| {
-        let first = (start / step).floor().clamp(0., f32::from(count - 1)) as u16;
-        let end = ((start + extent) / step).ceil().clamp(f32::from(first + 1), f32::from(count)) as u16;
-        first..end
+fn tile_region(page: &model::PageBox, viewport: pdf::Viewport, x: f32, y: f32, height: f32) -> Option<TileBox> {
+    // Snap one slightly overscanned rectangle to a stable page grid. Small
+    // scroll deltas can reuse it, and the viewport receives one complete raster.
+    let axis = |length: f32, offset: f32, extent: f32, view: f32| {
+        let step = (extent / 10.).max(96. / viewport.scale);
+        let count = (length / step).ceil().clamp(1., f32::from(pdf::Tile::MAX_COUNT)) as u16;
+        let step = length / f32::from(count);
+        let margin = view * 0.06;
+        let first = ((offset - margin) / step).floor().clamp(0., f32::from(count - 1)) as u16;
+        let end = ((offset + view + margin) / step).ceil()
+            .clamp(f32::from(first + 1), f32::from(count)) as u16;
+        (first, count, end - first)
     };
-    for stride in [1., 1.5, 2.] {
-        let cells = |length: f32, view: f32| {
-            let step = (view / 3.).max(460. / viewport.scale) * stride;
-            (length / step).ceil().clamp(1., f32::from(pdf::Tile::MAX_COUNT)) as u16
-        };
-        let columns = cells(width, viewport.width);
-        let rows = cells(height, viewport.height);
-        let size = pdf::Size::new(width / f32::from(columns), height / f32::from(rows));
-        let visible_columns = intersecting(x, viewport.width, size.width, columns);
-        let visible_rows = intersecting(y, viewport.height, size.height, rows);
-        let count = visible_columns.len() * visible_rows.len();
-        if count == usize::from(columns) * usize::from(rows) {
-            return Vec::new();
-        }
-        if count > limit {
-            continue;
-        }
-        let mut tiles = Vec::with_capacity(count);
-        for row in visible_rows {
-            for column in visible_columns.clone() {
-                tiles.push(TileBox {
-                    key: model::Key { tile: Some(pdf::Tile { column, row, columns, rows }), ..page.key },
-                    left: f32::from(column) * size.width,
-                    top: f32::from(row) * size.height,
-                    size,
-                });
-            }
-        }
-        return tiles;
-    }
-    Vec::new()
+    let (column, columns, column_span) = axis(page.size.width, x - page.left, viewport.width, viewport.width);
+    let (row, rows, row_span) = axis(page.size.height, y - page.top, viewport.height, height);
+    let tile = pdf::Tile { column, row, columns, rows, column_span, row_span };
+    tile.valid().then(|| TileBox::for_page(page, model::Key { tile: Some(tile), ..page.key }))
 }
 #[derive(Debug)]
 pub(crate) enum Schedule {
@@ -203,6 +183,12 @@ impl Controller {
     }
     pub fn pending(&self) -> Option<(RuntimeTicket, model::Key)> {
         self.pending.as_ref().map(|p| (p.runtime, p.key))
+    }
+    pub fn waiting_for_page(&mut self, page: u32, rotation: u16) -> bool {
+        let key = model::Key { page, rotation, edge: 1, kind: model::Kind::Full, tile: None };
+        self.pending.as_ref().is_some_and(|p| !p.spare && p.key.covers(key))
+            && self.surface.images.best(&key).is_none()
+            && self.surface.images.best(&model::Key { kind: model::Kind::Thumbnail, ..key }).is_none()
     }
     pub fn measurement(&self, kind: model::Kind) -> Option<Measurement> {
         match kind {
@@ -502,28 +488,15 @@ impl Controller {
         }
         let ahead = (self.lookahead && matches!(self.mode(), model::Mode::Single | model::Mode::Continuous))
             .then(|| ahead_page(&body_layout, &self.reader, state, body.viewport)).flatten();
-        let (tiles, mut candidates) = requests_with_reserve(
+        let (tiles, candidates) = requests_with_ahead(
             &body_layout,
             thumbnails.as_ref().zip(self.thumb.map(|m| m.viewport.height)),
             body.viewport,
             body.offset.x,
             state.quality(),
-            ahead.is_some(),
+            ahead,
         );
         let plan = Plan { body: body_layout, thumbnails, tiles };
-        if let Some((key, size)) = ahead {
-            let slot = candidates.iter().position(|c| c.key.kind == model::Kind::Thumbnail)
-                .unwrap_or(candidates.len());
-            let mut ahead = Vec::with_capacity(2);
-            for edge in [key.edge, key.edge.min(LOOKAHEAD_EDGE)] {
-                if ahead.last().is_some_and(|c: &Candidate| c.key.edge == edge) { continue; }
-                let mut request = candidate_for(model::Key { edge, ..key }, size);
-                request.spare = true;
-                request.max_cached_edge = key.edge;
-                ahead.push(request);
-            }
-            candidates.splice(slot..slot, ahead);
-        }
         self.candidates = candidates;
         if self.lookahead {
             for c in self.candidates.iter().filter(|c| !c.spare) {
@@ -542,13 +515,23 @@ impl Controller {
             });
             self.last_focus = Some(plan.body.current_page);
         }
-        if self.pending.as_ref().is_some_and(|pending| {
-            !self.candidates.iter().any(|c| c.accepts(pending.key))
-                || (pending.key.kind == model::Kind::Thumbnail
-                    && self.candidates.iter()
-                        .take_while(|candidate| candidate.key.kind == model::Kind::Full)
-                        .any(|candidate| !self.attempted.contains(&candidate.key)))
-        }) {
+        // Finish a small prefetched page that became visible during its decode.
+        // It remains useful as a backing even when the new plan requests a sharper raster.
+        let keep_backing = self.pending.as_ref().is_some_and(|pending| {
+            let key = pending.key;
+            key.kind == model::Kind::Full && key.tile.is_none() && key.edge <= LOOKAHEAD_EDGE
+                && self.candidates.iter().any(|c| !c.spare && c.key.kind == model::Kind::Full
+                    && c.key.page == key.page && c.key.rotation == key.rotation)
+        });
+        if keep_backing {
+            self.pending.as_mut().unwrap().spare = false;
+        }
+        let pending_displaced = self.pending.as_ref().is_some_and(|pending| {
+            !keep_backing && !self.candidates.iter().any(|c| c.accepts(pending.key))
+        });
+        let thumbnail_yields = self.pending.as_ref().is_some_and(|p| p.key.kind == model::Kind::Thumbnail)
+            && self.visible_raster_needed();
+        if pending_displaced || thumbnail_yields {
             self.supersede_pending();
         }
         // Cancel speculative work even if it is still "nearby" whenever
@@ -557,14 +540,19 @@ impl Controller {
             let key=self.pending.as_ref().unwrap().key;
             if self.candidates.iter().any(|c| !c.spare && c.accepts(key)) {
                 self.pending.as_mut().unwrap().spare=false;
-            } else if self.candidates.iter().any(|c| !c.spare && c.key.kind == model::Kind::Full
-                && !self.attempted.contains(&c.key)
-                && self.surface.images.get_up_to(&c.key, c.max_cached_edge).is_none()) {
+            } else if self.visible_raster_needed() {
                 self.supersede_pending();
             }
         }
         self.latest = Some(plan.clone());
         Some(plan)
+    }
+    fn visible_raster_needed(&mut self) -> bool {
+        self.candidates.iter().any(|candidate| {
+            !candidate.spare && candidate.key.kind == model::Kind::Full
+                && !self.attempted.contains(&candidate.key)
+                && self.surface.images.get_up_to(&candidate.key, candidate.max_cached_edge).is_none()
+        })
     }
     /// Uses the last measured plan, exact bound file and one independent Session
     /// request. Runtime still owns its existing read lease/worker/Job/deadline.
@@ -885,10 +873,9 @@ impl Controller {
         true
     }
     fn protect_visible(&mut self) {
-        // Touch every visible job in reverse priority before admission. This
-        // makes stale tiles and oversized full rasters age out ahead of the
-        // visible pages and thumbnails they served as a fallback for.
-        for candidate in self.candidates.iter().rev().filter(|c| !c.spare) {
+        // Keep planned rasters ahead of stale tiles in the LRU, with the
+        // visible body last so it survives even if the next page cannot fit.
+        for candidate in self.candidates.iter().rev() {
             if self.surface.images.get_up_to(&candidate.key, candidate.max_cached_edge).is_none() {
                 let _ = self.surface.images.best(&candidate.key);
             }
@@ -999,18 +986,16 @@ fn candidate_for(key: model::Key, size: pdf::Size) -> Candidate {
     }
 }
 fn ahead_page(layout: &model::Layout, reader: &model::Reader, state: &pdf::State, viewport: pdf::Viewport)
-    -> Option<(model::Key, pdf::Size)>
+    -> Option<model::PageBox>
 {
     if layout.window_limited { return None; }
-    let page = layout.pages.iter().filter(|p| visible(p, layout.scroll_y, viewport.height))
-        .map(|p| p.page).max()?.checked_add(1)?;
-    let native = reader.page_size(page)?;
-    let painting = pdf::Painting::new(native, viewport, state.mode(), state.rotation())?;
-    let key = model::Key {
-        page, rotation: state.rotation().degrees(), edge: painting.render_edge,
-        kind: model::Kind::Full, tile: None,
-    };
-    Some((key, painting.page_size))
+    let page = layout.current_page.checked_add(1)?;
+    if reader.mode() == model::Mode::Single {
+        return reader.single_page_box(page, state, viewport);
+    }
+    layout.pages.iter().copied().find(|next| {
+        next.page == page && !visible(next, layout.scroll_y, viewport.height)
+    })
 }
 #[cfg(test)]
 fn requests(
@@ -1020,16 +1005,16 @@ fn requests(
     x: f32,
     quality: pdf::Quality,
 ) -> (Vec<TileBox>, Vec<Candidate>) {
-    requests_with_reserve(body, thumbnails, viewport, x, quality, false)
+    requests_with_ahead(body, thumbnails, viewport, x, quality, None)
 }
 
-fn requests_with_reserve(
+fn requests_with_ahead(
     body: &model::Layout,
     thumbnails: Option<(&model::Layout, f32)>,
     viewport: pdf::Viewport,
     x: f32,
     quality: pdf::Quality,
-    ahead: bool,
+    ahead: Option<model::PageBox>,
 ) -> (Vec<TileBox>, Vec<Candidate>) {
     let center = body.scroll_y + viewport.height * 0.5;
     let mut pages: Vec<_> = body.pages.iter().filter(|page| {
@@ -1044,108 +1029,151 @@ fn requests_with_reserve(
         return (Vec::new(), pages.into_iter().map(candidate).chain(rail).collect());
     }
 
+    let mut pages: Vec<_> = pages.into_iter().map(|page| (page, false)).collect();
+    pages.extend(ahead.as_ref().map(|page| (page, true)));
     let thumbnail_bytes = rail.iter().map(|item| item.estimated_bytes).sum::<usize>();
     let available = CACHE_BYTES.saturating_sub(thumbnail_bytes + RASTER_HEADROOM);
-    let full_bytes = pages.iter().map(|page| {
+    let full_bytes = pages.iter().map(|(page, _)| {
         let size = if page.estimated_size { pdf::Size::new(1., 1.) } else { page.size };
         candidate_for(page.key, size).estimated_bytes
     }).sum::<usize>();
-    let use_tiles = full_bytes > available || pages.iter().any(|page| page.painting.limited);
+    let use_tiles = full_bytes > available || pages.iter().any(|(page, _)| page.painting.limited);
     if !use_tiles {
-        // The final images already fit. Decode each visible page once.
-        let direct = pages.into_iter().map(|page| {
+        // Both the visible page and next page fit at the requested density.
+        let direct = pages.into_iter().map(|(page, spare)| {
             let mut request = candidate(page);
             request.max_cached_edge = request.key.edge;
+            request.spare = spare;
             request
         });
         return (Vec::new(), direct.chain(rail).collect());
     }
 
-    let region_limit = (CACHE_ENTRIES - pages.len() - rail.len()) / pages.len();
-    let regions: Vec<_> = pages.iter().map(|page| {
-        tile_regions(page, viewport, x, body.scroll_y, region_limit)
+    let regions: Vec<_> = pages.iter().map(|(page, spare)| {
+        let lead = viewport.height * NEXT_PAGE_VIEW_FRACTION;
+        let y = body.scroll_y.max(page.top);
+        let height = if *spare { lead } else { (body.scroll_y + viewport.height - y).max(lead) };
+        let x = x.min((page.left + page.size.width - viewport.width).max(0.));
+        tile_region(page, viewport, x, y, height)
     }).collect();
 
     let (base_edge, reuse_edge) = if pages.len() == 1 { (800, 1200) } else { (640, 800) };
-    let backings: Vec<_> = pages.iter().map(|page| {
+    let backings: Vec<_> = pages.iter().map(|(page, spare)| {
         let key = model::Key { edge: page.key.edge.min(base_edge), ..page.key };
         let mut request = candidate_for(key, page.size);
         request.max_cached_edge = page.key.edge.min(reuse_edge);
+        request.spare = *spare;
         request
     }).collect();
-    let backing_bytes = pages.iter().zip(&backings).map(|(page, request)| {
+    let backing_bytes = pages.iter().zip(&backings).map(|((page, _), request)| {
         // A page can still have its estimated shape when its first request is made.
         let size = if page.estimated_size { pdf::Size::new(1., 1.) } else { page.size };
         candidate_for(model::Key { edge: request.max_cached_edge, ..request.key }, size).estimated_bytes
     }).sum::<usize>();
     let area = |size: pdf::Size| size.width * size.height;
-    let detail_area: f32 = pages.iter().zip(&regions).map(|(page, cells)| {
-        if cells.is_empty() { area(page.size) } else { area(cells[0].size) * cells.len() as f32 }
-    }).sum();
-    let reserved = if ahead { LOOKAHEAD_BYTES } else { 0 };
-    let detail_pixels = available.saturating_sub(backing_bytes + reserved) as f32 / 4.;
+    let detail_area: f32 = pages.iter().zip(&regions)
+        .map(|((page, _), region)| area(region.map_or(page.size, |region| region.size))).sum();
+    let detail_pixels = available.saturating_sub(backing_bytes) as f32 / 4.;
     let density = (viewport.scale * quality.limits().2 as f32).min((detail_pixels / detail_area).sqrt());
 
-    // Budget all visible pages together so crossing the gap between pages
-    // doesn't leave the second page stuck at its initial backing resolution.
+    // Budget the first viewport of the next page together with the visible
+    // regions so entering the next page can reuse the prefetched detail.
     let edge_for = |size: pdf::Size, cap: u32| {
         let limit = ((size.width.max(size.height) * density).floor() as u32).min(cap);
         ((limit / 32 * 32).max(1), limit.max(1))
     };
     let mut tiles = Vec::new();
     let mut details = Vec::new();
-    for ((page, mut cells), backing) in pages.iter().zip(regions).zip(&backings) {
-        if cells.is_empty() {
-            let (edge, max_cached_edge) = edge_for(page.size, page.key.edge);
-            if edge > backing.key.edge {
-                let mut request = candidate_for(model::Key { edge, ..page.key }, page.size);
-                request.max_cached_edge = max_cached_edge;
-                details.push((page.top + page.size.height * 0.5, request));
-            }
-        } else {
-            let (edge, max_cached_edge) = edge_for(cells[0].size, MAX_TILE_EDGE);
-            let tile_width = cells[0].size.width.max(cells[0].size.height);
-            let page_width = page.size.width.max(page.size.height);
-            if edge < 160 || edge as f32 / tile_width <= backing.key.edge as f32 / page_width {
-                continue;
-            }
-            for cell in &mut cells {
-                cell.key.edge = edge;
-                let mut request = candidate_for(cell.key, cell.size);
-                request.max_cached_edge = max_cached_edge;
-                details.push((page.top + cell.top + cell.size.height * 0.5, request));
-            }
-            tiles.extend(cells);
+    for (((page, spare), region), backing) in pages.iter().zip(regions).zip(&backings) {
+        let (key, size, top, cap) = match region {
+            Some(region) => (region.key, region.size, region.top, pdf::MAX_RENDER_EDGE),
+            None => (page.key, page.size, 0., page.key.edge),
+        };
+        let (edge, max_cached_edge) = edge_for(size, cap);
+        let detail_density = edge as f32 / size.width.max(size.height);
+        let backing_density = backing.key.edge as f32 / page.size.width.max(page.size.height);
+        if edge < 160 || detail_density <= backing_density {
+            continue;
+        }
+        let key = model::Key { edge, ..key };
+        let mut request = candidate_for(key, size);
+        request.max_cached_edge = max_cached_edge;
+        request.spare = *spare;
+        details.push((page.top + top + size.height * 0.5, request));
+        if let Some(region) = region {
+            tiles.push(TileBox { key, ..region });
         }
     }
     details.sort_by(|(a, _), (b, _)| (*a - center).abs().total_cmp(&(*b - center).abs()));
-    (tiles, backings.into_iter().chain(details.into_iter().map(|(_, item)| item)).chain(rail).collect())
+    let mut queue: Vec<_> = backings.into_iter().chain(details.into_iter().map(|(_, item)| item)).collect();
+    queue.sort_by_key(|c| c.spare);
+    queue.extend(rail);
+    (tiles, queue)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn next_pages_follow_visible_end_with_new_rotation_resolution_and_document_edges(){
+    fn next_page_uses_reading_quality_rotation_and_document_edges(){
         for mode in [model::Mode::Single,model::Mode::Continuous] {
             let mut reader=model::Reader::new();reader.reset(5,pdf::Size::new(600.,800.)).unwrap();reader.set_mode(mode);
             reader.set_page_size(2,pdf::Size::new(800.,500.));
             let mut state=pdf::State::default();state.set_pages(5);
             for (page,width,dpi) in [(0,600.,1.),(1,400.,1.75),(4,190.,2.)] {
                 state.apply(pdf::Action::Jump(page+1));state.apply(pdf::Action::FitWidth);
+                state.set_quality(pdf::Quality::High);
                 state.apply(pdf::Action::RotateClockwise);
                 let view=pdf::Viewport::new(width,210.,dpi);
                 let y=reader.offset_for_page(page,&state,view).unwrap();
                 let layout=reader.layout(&state,view,y).unwrap();
-                let last=layout.pages.iter().filter(|p|visible(p,layout.scroll_y,view.height)).map(|p|p.page).max().unwrap();
+                let next = layout.current_page + 1;
+                let already_visible = layout.pages.iter()
+                    .any(|p| p.page == next && visible(p, layout.scroll_y, view.height));
                 let ahead = ahead_page(&layout, &reader, &state, view);
-                assert_eq!(ahead.as_ref().map(|(key, _)| key.page), (last + 1 < 5).then_some(last + 1));
-                if let Some((key, _)) = ahead {
-                    let painting=pdf::Painting::new(reader.page_size(key.page).unwrap(),view,state.mode(),state.rotation()).unwrap();
-                    assert_eq!((key.rotation,key.edge),(state.rotation().degrees(),painting.render_edge));
+                assert_eq!(ahead.map(|p| p.page), (next < 5 && !already_visible).then_some(next));
+                if let Some(ahead) = ahead {
+                    let expected = reader.single_page_box(next, &state, view).unwrap();
+                    assert_eq!(ahead.key, expected.key);
                 }
             }
         }
+    }
+    #[test]
+    fn portrait_prefetch_keeps_reading_detail_when_the_next_page_enters_view() {
+        let mut reader = model::Reader::new();
+        let native = pdf::Size::new(595. * 4. / 3., 842. * 4. / 3.);
+        reader.reset(51, native).unwrap();
+        reader.set_page_size(0, native);
+        reader.set_mode(model::Mode::Continuous);
+        let mut state = pdf::State::default();
+        state.set_pages(51);
+        state.set_quality(pdf::Quality::High);
+        state.apply(pdf::Action::Percent(125));
+        let viewport = pdf::Viewport::new(1280., 925., 1.);
+        let body = reader.layout(&state, viewport, 0.).unwrap();
+        let ahead = ahead_page(&body, &reader, &state, viewport).unwrap();
+        let rail = reader.thumbnail_layout(&state, pdf::Viewport::new(150., 925., 1.), 0., 160).unwrap();
+        let (tiles, queue) = requests_with_ahead(&body, Some((&rail, 925.)), viewport, 0., state.quality(), Some(ahead));
+        let prefetched = queue.iter().filter(|c| c.spare).max_by_key(|c| c.key.edge).unwrap();
+        assert_eq!(prefetched.key.page, 1);
+        assert!(prefetched.key.edge > 1000, "prefetched {:?}", prefetched.key);
+        assert_cached_raster_budget(&body, &tiles, &queue);
+        let entered = reader.layout(&state, viewport, ahead.top - viewport.height * 0.75).unwrap();
+        let (_, entering) = requests(&entered, Some((&rail, 925.)), viewport, 0., state.quality());
+        assert!(entering.iter().any(|c| c.key.page == prefetched.key.page && c.key.tile == prefetched.key.tile),
+            "{:?}", prefetched.key);
+    }
+    #[test]
+    fn deferred_next_page_does_not_preempt_the_thumbnail_decoder() {
+        let key = model::Key { page: 1, rotation: 0, edge: 1200, kind: model::Kind::Full, tile: None };
+        let mut controller = Controller::new(1);
+        let mut request = candidate_for(key, pdf::Size::new(595., 842.));
+        request.spare = true;
+        controller.candidates.push(request);
+        assert!(!controller.visible_raster_needed());
+        controller.candidates[0].spare = false;
+        assert!(controller.visible_raster_needed());
     }
     #[test]
     fn width_fit_matches_scrollport_across_drawer_window_and_dpi(){
@@ -1173,9 +1201,17 @@ mod tests {
         let viewport = pdf::Viewport::new(1360., 1070., 1.5);
         let layout = reader.layout(&state, viewport, 1450.).unwrap();
         let (tiles, queue) = requests(&layout, None, viewport, 700., pdf::Quality::High);
-        assert!(tiles.len() >= 2);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(queue.iter().filter(|candidate| candidate.key.tile.is_some()).count(), 1);
         let grid = tiles[0].key.tile.unwrap();
         assert!(grid.columns > 1 && grid.rows > 1);
+        assert!(grid.column_span > 1 && grid.row_span > 1);
+        let page = &layout.pages[0];
+        let tile = tiles[0];
+        assert!(page.left + tile.left <= 700.);
+        assert!(page.top + tile.top <= layout.scroll_y);
+        assert!(page.left + tile.left + tile.size.width >= 700. + viewport.width);
+        assert!(page.top + tile.top + tile.size.height >= layout.scroll_y + viewport.height);
         for tile in &tiles {
             assert!(tile.key.valid());
             assert!(tile.top + tile.size.height > layout.scroll_y);

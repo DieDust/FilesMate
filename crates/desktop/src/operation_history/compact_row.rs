@@ -81,7 +81,8 @@ impl HistoryPanel{
     pub(crate) fn record_count(&self) -> usize {
         self.snapshot.as_ref().map_or(0, |history| history.recent.iter()
             .filter(|entry| !self.record_hidden(entry)).take(128).count())
-            + self.settings_activity.len() + self.workspace_records.len()
+            + self.settings_activity.len()
+            + self.workspace_records.iter().filter(|entry| !self.hidden_workspace.contains(&entry.key)).count()
     }
     pub(crate) fn active_operation(&mut self, active: bool, progress: Option<FileOperationProgress>) {
         self.active_operation = active;
@@ -130,7 +131,7 @@ impl HistoryPanel{
         }
         if self.record_count() == 0 {
             if self.active_operation { return rows; }
-            let title = if self.hidden_records.is_empty() { tr("暂无操作记录") } else { tr("history.card.hidden_empty") };
+            let title = if self.has_hidden_records() { tr("history.card.hidden_empty") } else { tr("暂无操作记录") };
             return rows.child(div().w_full().min_w_0().min_h(px(116.)).py(px(18.))
                 .flex().flex_col().items_center().justify_center().text_center().gap(px(8.))
                 .child(div().size(px(40.)).flex_none().rounded_full()
@@ -143,7 +144,9 @@ impl HistoryPanel{
         let today = local_today();
         let receipts = self.snapshot.as_ref().map(|view| view.recent.as_slice()).unwrap_or(&[]);
         let mut sorted: Vec<_> = self.visible_receipts(receipts).map(|(i, entry)| Entry::File(i, entry))
-            .chain(self.workspace_records.iter().enumerate().map(|(i, entry)| Entry::Workspace(i, entry)))
+            .chain(self.workspace_records.iter().enumerate()
+                .filter(|(_, entry)| !self.hidden_workspace.contains(&entry.key))
+                .map(|(i, entry)| Entry::Workspace(i, entry)))
             .collect();
         sorted.sort_by_key(|entry| std::cmp::Reverse(entry.at()));
         for group in 0..3{
@@ -200,6 +203,8 @@ impl HistoryPanel{
             row = row.child(self.row_action(9_420_000 + index as u64, tr("history.card.undo"),
                 HistoryAction::UndoWorkspace(record.key), record.can_undo, t, cx));
         }
+        row = row.child(self.row_action(9_440_000 + index as u64, tr("history.workspace.remove_record"),
+            HistoryAction::RemoveWorkspaceRecord(record.key), true, t, cx));
         if let Some(frame) = &self.semantic_frame {
             crate::semantic::element(row, 9_430_000 + index as u64, 1, fm_platform_windows::accessibility::Role::Label,
                 &text, None, None, frame).into_any_element()

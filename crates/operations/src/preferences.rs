@@ -23,10 +23,16 @@ impl Preferences {
         {
             return Err("Invalid operation capture".into());
         }
-        if self.operations.delete != DeletePolicy::ConfirmRecycle
-            || !matches!(request.command, FileCommand::Recycle)
-        {
-            return Ok(None);
+        match &request.command {
+            FileCommand::DeleteNetwork { permanent } => {
+                if permanent.is_empty()
+                    || permanent.windows(2).any(|pair| pair[0] >= pair[1])
+                    || permanent.iter().any(|index| *index >= request.captured.sources.len()) {
+                    return Err("Invalid network deletion capture".into());
+                }
+            }
+            FileCommand::Recycle if self.operations.delete == DeletePolicy::ConfirmRecycle => {}
+            _ => return Ok(None),
         }
         if request.captured.sources.is_empty() {
             return Err("Deletion capture is empty".into());
@@ -45,7 +51,7 @@ impl Preferences {
         self.validate()?;
         if let Some(prompt) = self.deletion_prompt(request)? {
             if !approval.is_some_and(|a| a.binding == prompt.binding) {
-                return Err("Recycle confirmation is required for this exact capture and preference snapshot".into());
+                return Err("Deletion confirmation is required for this exact capture and preference snapshot".into());
             }
         }
         Ok(())

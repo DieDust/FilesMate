@@ -63,7 +63,11 @@ fn at_path(
 }
 
 pub(super) fn reusable(scope: &Scope) -> Result<Option<State>> {
-    let directory = scope.inspect_root()?;
+    let directory = if scope.is_network() {
+        deterministic_network_root_id(&scope.root.root)
+    } else {
+        scope.inspect_root()?
+    };
     let path = &scope.root.storage;
     if !path.join(DATABASE).try_exists()? {
         return Ok(None);
@@ -372,7 +376,8 @@ pub(super) fn publish(
         // child index. Later writes maintain it alongside the cursor.
         tx.query_row("SELECT count(*) FROM nodes INDEXED BY live_children", [], |row| row.get(0))?
     };
-    if changed || cursor_changed || previous_entries.is_none() {
+    let synced_at = scope.is_network().then(now_unix_ms);
+    if changed || cursor_changed || previous_entries.is_none() || scope.is_network() {
         let revision = previous
             .as_ref()
             .map_or(Some(1), |saved| {
@@ -388,6 +393,8 @@ pub(super) fn publish(
                     directory,
                     excluded: scope.excluded.clone(),
                     journal_volume: cursor.as_ref().map(|cursor| cursor.volume.clone()),
+                    network: scope.is_network(),
+                    last_synced_unix_ms: synced_at,
                 },
                 checkpoint: cursor.as_ref().map(cursor_key),
                 revision,
@@ -427,6 +434,10 @@ pub(super) fn publish(
     shared.edit(|mail| {
         let mail = &mut mail[index];
         mail.status.indexed_entries = Some(indexed_entries);
+        if let Some(ts) = synced_at {
+            mail.status.last_synced_unix_ms = Some(ts);
+            mail.status.offline = false;
+        }
         mail.set_posting_backlog(posting_backlog, Instant::now());
         if (full_check || refresh_metadata) && !changed {
             // Search reads size and timestamps from the file. Refresh active
@@ -526,8 +537,8 @@ impl ScanProgress<'_> {
 fn compatible(saved: &State, scope: &Scope, directory: FileId) -> bool {
     saved.root == scope.root.root
         && saved.root_id == ROOT_ID
-        && matches!(&saved.source, Source::Live { directory: id, excluded, .. }
-            if *id == directory && *excluded == scope.excluded)
+        && matches!(&saved.source, Source::Live { directory: id, excluded, network, .. }
+            if *id == directory && *excluded == scope.excluded && *network == scope.is_network())
 }
 
 fn persisted(db: &Connection) -> Result<Option<State>> {

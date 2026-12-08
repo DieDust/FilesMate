@@ -25,6 +25,7 @@ pub(super) struct Source {
     reader: Mutex<Reader>,
     root: LocatedFile,
     storage: PathBuf,
+    network: bool,
     changes: Option<LiveChanges>,
 }
 
@@ -64,16 +65,24 @@ impl Source {
         storage: &Path, quick_limit: u32, changes: Option<LiveChanges>,
     ) -> Result<(Config, Self), String> {
         if !(1..=1000).contains(&quick_limit) { return Err("Native launcher limit is out of bounds".into()); }
-        let (root, snapshot) = if let Some(seed) = changes.as_ref().and_then(LiveChanges::memory_baseline) {
-            let _read = volume_reads().enter(seed.root(), false, &Cancel::default())?;
-            let root = directory(seed.root())?;
-            if root.id != seed.directory() {
-                return Err("Native snapshot root identity changed".into());
+        let (root, snapshot, network) = if let Some(seed) = changes.as_ref().and_then(LiveChanges::memory_baseline) {
+            if seed.is_network() {
+                (
+                    LocatedFile { id: seed.directory(), path: seed.root().to_path_buf() },
+                    None,
+                    true,
+                )
+            } else {
+                let _read = volume_reads().enter(seed.root(), false, &Cancel::default())?;
+                let root = directory(seed.root())?;
+                if root.id != seed.directory() {
+                    return Err("Native snapshot root identity changed".into());
+                }
+                (root, None, false)
             }
-            (root, None)
         } else {
-            let (root, snapshot) = open_durable(storage)?;
-            (root, Some(snapshot))
+            let (root, snapshot, network) = open_durable(storage)?;
+            (root, Some(snapshot), network)
         };
         let config = Config {
             compound_client: false,
@@ -82,11 +91,13 @@ impl Source {
             root: root.clone(),
         };
         Ok((config, Self {
-            reader: Mutex::new(Reader { snapshot, last_query: None }), root, storage: storage.to_owned(), changes,
+            reader: Mutex::new(Reader { snapshot, last_query: None }), root, storage: storage.to_owned(), network, changes,
         }))
     }
 
     pub(super) fn storage(&self) -> &Path { &self.storage }
+
+    pub(super) fn is_network(&self) -> bool { self.network }
 
     pub(super) fn same_changes(&self, changes: Option<&LiveChanges>) -> bool {
         match (self.changes.as_ref(), changes) {
@@ -127,7 +138,7 @@ impl Source {
 
     fn durable<'a>(&self, slot: &'a mut Option<Snapshot>) -> Result<&'a Snapshot, String> {
         if slot.is_none() {
-            let (root, snapshot) = open_durable(&self.storage)?;
+            let (root, snapshot, _) = open_durable(&self.storage)?;
             if root != self.root { return Err("Native snapshot root identity changed".into()); }
             *slot = Some(snapshot);
         }
@@ -137,7 +148,11 @@ impl Source {
     pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
         -> Result<(u64, Vec<Entry>, Option<usize>), String>
     {
-        let source_read = volume_reads().enter(&self.root.path, true, cancel)?;
+        let source_read = if self.network {
+            None
+        } else {
+            Some(volume_reads().enter(&self.root.path, true, cancel)?)
+        };
         let storage_read = volume_reads().enter(&self.storage, false, cancel)?;
         let _timing = fm_contracts::directory_timing::Span::new("native_filename_query", &self.root.path);
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
@@ -210,7 +225,7 @@ impl Source {
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
         let mut candidates = Vec::with_capacity(INSPECTION_BATCH);
         let mut inline_remaining = EARLY_INSPECTIONS;
-        let cancelled = || source_read.cancel.is_cancelled()
+        let cancelled = || source_read.as_ref().is_some_and(|r| r.cancel.is_cancelled())
             || storage_read.cancel.is_cancelled() || lease.is_cancelled();
         let within_budget = || !cancelled() && Instant::now() < deadline;
         let in_scope = |path: &Path| path.is_absolute() && path.to_str().is_some()
@@ -230,13 +245,26 @@ impl Source {
         };
         let inspect = |pending: &PendingCandidate| {
             let candidate = &pending.candidate;
-            let entry = fm_platform_windows::inspect(&candidate.path).ok()?;
-            if candidate.identity.is_some_and(|id| id != entry.file.id)
+            if self.network && !pending.needs_metadata {
+                let entry = cached_network_entry(candidate, self.root.id.volume);
+                if !visible(&entry) {
+                    return None;
+                }
+                return Some(entry);
+            }
+            let mut entry = fm_platform_windows::inspect(&candidate.path).ok()?;
+            if (!self.network && candidate.identity.is_some_and(|id| id != entry.file.id))
                 || candidate.is_dir != entry.is_dir
-                || !visible(&entry)
+                || (!self.network && !visible(&entry))
+                || (self.network && (!options.show_hidden && entry.details.attributes.is_some_and(|a| a & 2 != 0)))
                 || (pending.needs_metadata && !predicate.matches(&entry))
             {
                 return None;
+            }
+            if self.network {
+                entry.file.id = cached_network_id(&entry.file.path, self.root.id.volume);
+                entry.details.verification = fm_contracts::EntryVerification::DirectorySnapshot;
+                if !visible(&entry) { return None; }
             }
             Some(entry)
         };
@@ -249,7 +277,7 @@ impl Source {
                 *hits.peek_mut().expect("full result window") = ranked;
             }
         };
-        let source_stop = source_read.cancel.clone();
+        let source_stop = source_read.as_ref().map(|r| r.cancel.clone());
         let storage_stop = storage_read.cancel.clone();
         let retired = lease.clone();
         let mut inspected_all = true;
@@ -339,7 +367,7 @@ impl Source {
                 }
                 inspected_all
             },
-            move || source_stop.is_cancelled() || storage_stop.is_cancelled() || retired.is_cancelled(),
+            move || source_stop.as_ref().is_some_and(Cancel::is_cancelled) || storage_stop.is_cancelled() || retired.is_cancelled(),
         )?;
         if inspected_all && !candidates.is_empty() {
             inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
@@ -353,16 +381,47 @@ impl Source {
     }
 }
 
-fn open_durable(storage: &Path) -> Result<(LocatedFile, Snapshot), String> {
+fn open_durable(storage: &Path) -> Result<(LocatedFile, Snapshot, bool), String> {
     let snapshot = Snapshot::open(storage).map_err(|error| error.to_string())?;
     let root = snapshot.source_root().map_err(|error| error.to_string())?;
+    let network = snapshot.is_network_snapshot().map_err(|error| error.to_string())?;
+    if network {
+        let id = fm_index::native_filename_index::deterministic_network_root_id(&root);
+        snapshot.revision().map_err(|error| error.to_string())?;
+        return Ok((LocatedFile { id, path: root }, snapshot, true));
+    }
     let _read = volume_reads().enter(&root, false, &Cancel::default())?;
     let root = directory(&root)?;
     if snapshot.source_identity().map_err(|error| error.to_string())?.is_some_and(|id| id != root.id) {
         return Err("Native snapshot root identity changed".into());
     }
     snapshot.revision().map_err(|error| error.to_string())?;
-    Ok((root, snapshot))
+    Ok((root, snapshot, false))
+}
+
+pub(super) fn cached_network_id(path: &Path, volume: u64) -> fm_contracts::FileId {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    fm_contracts::FileId { volume, object: h.max(1) }
+}
+
+fn cached_network_entry(candidate: &Match, volume: u64) -> Entry {
+    Entry {
+        file: LocatedFile { id: cached_network_id(&candidate.path, volume), path: candidate.path.clone() },
+        name: candidate.name.to_string_lossy().into_owned(),
+        is_dir: candidate.is_dir,
+        is_link: false,
+        size: 0,
+        modified_ms: 0,
+        details: fm_contracts::EntryDetails {
+            verification: fm_contracts::EntryVerification::DirectorySnapshot,
+            attributes: Some(candidate.attributes),
+            ..Default::default()
+        },
+    }
 }
 
 fn readable_parent(parent: &Path, root: &Path) -> bool {
@@ -708,4 +767,62 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     let remaining = view(&search(3, "native-match", "name", false));
     assert_eq!(remaining.cached_rows[0].1.entry.name, "native-match-medium.txt");
     shutdown().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn network_snapshot_answers_queries_offline_without_touching_source() {
+    use fm_contracts::{SearchSnapshot, ViewOptions};
+    use fm_index::native_filename_index::{LiveIndex, LiveRoot, RefreshPolicy};
+    use std::{fs, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+    let fixture = std::env::temp_dir().join(format!(
+        "fm-native-nas-offline-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let nas = fixture.join("nas-share");
+    let media = nas.join("4K");
+    fs::create_dir_all(&media).unwrap();
+    fs::write(media.join("Interstellar-NAS.mkv"), b"data").unwrap();
+    fs::write(media.join("Dune-NAS.mkv"), b"data").unwrap();
+    let storage = fixture.join("store");
+
+    let live = LiveIndex::start(vec![LiveRoot::network(
+        nas.clone(),
+        storage.clone(),
+        Vec::new(),
+        RefreshPolicy::NetworkEvery6Hours,
+    )])
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = live.status().pop().unwrap();
+        if s.ready && !s.scanning {
+            break;
+        }
+        assert!(Instant::now() < deadline, "NAS index did not finish: {s:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(live);
+
+    // Delete source completely to simulate powered-off / disconnected NAS!
+    fs::remove_dir_all(&nas).unwrap();
+
+    // Opening & querying must succeed with ZERO SMB/source I/O!
+    let (_config, source) = Source::open(&storage, 51, None).unwrap();
+    let active = Cancel::default();
+    let mut query = wire::Query::filename("interstellar".into(), 20, None);
+    query.native_options = Some(ViewOptions {
+        search: Some(SearchSnapshot::default()),
+        ..ViewOptions::default()
+    });
+    let started = Instant::now();
+    let (_rev, hits, matched) = source.query(&query, &active, &active).unwrap();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(matched, Some(1));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "Interstellar-NAS.mkv");
+    assert_eq!(hits[0].file.path, media.join("Interstellar-NAS.mkv"));
+    let _ = fs::remove_dir_all(&fixture);
 }

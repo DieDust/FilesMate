@@ -137,17 +137,21 @@ impl Document {
         let (w, h) = page.size()?;
         let rotation = tile.map_or(0, |clip| i32::from(clip.rotation / 90));
         let (oriented_width, oriented_height) = if rotation % 2 == 0 { (w, h) } else { (h, w) };
-        let (column, row, columns, rows) = tile.map_or((0, 0, 1, 1), |clip| {
-            let cell = clip.tile;
-            (i32::from(cell.column), i32::from(cell.row), i32::from(cell.columns), i32::from(cell.rows))
+        let (column, row, columns, rows, column_span, row_span) = tile.map_or((0, 0, 1, 1, 1, 1), |clip| {
+            let region = clip.tile;
+            (i32::from(region.column), i32::from(region.row), i32::from(region.columns),
+                i32::from(region.rows), i32::from(region.column_span), i32::from(region.row_span))
         });
         let (width, height) = fm_platform_windows::pdf_preview::fit_page(
-            oriented_width / columns as f32,
-            oriented_height / rows as f32,
+            oriented_width * column_span as f32 / columns as f32,
+            oriented_height * row_span as f32 / rows as f32,
             edge,
         )?;
-        let (x, y) = (-(width as i32) * column, -(height as i32) * row);
-        let (full_width, full_height) = (width as i32 * columns, height as i32 * rows);
+        let project = |pixels: u32, cells: i32, span: i32| (pixels as i32 * cells + span / 2) / span;
+        let x = -project(width, column, column_span);
+        let y = -project(height, row, row_span);
+        let full_width = project(width, columns, column_span);
+        let full_height = project(height, rows, row_span);
         let mut bgra=vec![255;width as usize*height as usize*4];
         let bitmap=unsafe{(self.api.bitmap)(width as i32,height as i32,4,bgra.as_mut_ptr().cast(),width as i32*4)};
         if bitmap.is_null(){return Err(bad("PDFium bitmap unavailable"))}

@@ -143,6 +143,7 @@ struct Sink {
     progress_only: bool,
     receipt: Arc<Mutex<Option<Result<(String, PathBuf), String>>>>,
     refusal: Arc<Mutex<Option<RecycleRefusal>>>,
+    delete_result: Option<Arc<Mutex<Option<HRESULT>>>>,
 }
 fn aborted() -> windows::core::Error {
     windows::core::Error::from_hresult(HRESULT(0x80004004u32 as i32))
@@ -196,7 +197,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             *self.refusal.lock().unwrap() = Some(RecycleRefusal::Unavailable);
             return Err(aborted());
         }
-        if !self.recycle {
+        if !self.recycle && self.delete_result.is_none() {
             return Err(aborted());
         }
         Ok(())
@@ -208,6 +209,10 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         hr: HRESULT,
         new: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
+        if let Some(result) = &self.delete_result {
+            *result.lock().unwrap() = Some(hr);
+            return Ok(());
+        }
         if !self.progress_only && self.recycle && hr.is_err() {
             let mut refusal = self.refusal.lock().unwrap();
             if refusal.is_none() {
@@ -341,11 +346,13 @@ fn shell_operation_observed(
         progress_only: false,
         receipt: receipt.clone(),
         refusal: refusal.clone(),
+        delete_result: None,
     }
     .into();
     let progress: IFileOperationProgressSink = Sink {
         source: source.clone(), cancel: cancel.clone(), recycle: destination.is_none(),
         progress_only: true, receipt: receipt.clone(), refusal: refusal.clone(),
+        delete_result: None,
     }.into();
     let wide: Vec<u16> = parsing.encode_utf16().chain(Some(0)).collect();
     let result = unsafe {
@@ -424,6 +431,62 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
         ));
     }
     shell_operation_observed(source, &path, None, cancel)
+}
+
+/// Called after the explicit confirmation for a captured network item.
+/// Local delete requests must continue through the recycle-only Shell sink.
+pub fn delete_network(source: &LocatedFile, cancel: &Cancel) -> io::Result<()> {
+    if source.path.file_name().is_none()
+        || !crate::shell_commands::features::home::is_network_path(&source.path)
+    {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "The captured item is no longer on a network share"));
+    }
+    let path = shell_file_path(&source.path)?;
+    if locate(Path::new(&path))?.id != source.id {
+        return Err(io::Error::other("Shell source identity changed"));
+    }
+    let wide: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
+    let result = Arc::new(Mutex::new(None));
+    let sink: IFileOperationProgressSink = Sink {
+        source: source.clone(),
+        cancel: cancel.clone(),
+        recycle: false,
+        progress_only: false,
+        receipt: Default::default(),
+        refusal: Default::default(),
+        delete_result: Some(result.clone()),
+    }.into();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(io::Error::other)?;
+    }
+    let _apartment = Apartment;
+    let outcome = unsafe {
+        (|| -> windows::core::Result<()> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(
+                FOF_SILENT.0 | FOF_NOERRORUI.0 | FOFX_EARLYFAILURE.0 | FOF_NOCONFIRMATION.0,
+            ))?;
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
+            op.DeleteItem(&item, &sink)?;
+            op.PerformOperations()?;
+            if let Some(hr) = *result.lock().unwrap() {
+                hr.ok()?;
+            } else {
+                return Err(aborted());
+            }
+            if op.GetAnyOperationsAborted()?.as_bool() {
+                return Err(aborted());
+            }
+            Ok(())
+        })()
+    };
+    outcome.map_err(|error| {
+        if cancel.is_cancelled() {
+            io::Error::from(io::ErrorKind::Interrupted)
+        } else {
+            io::Error::other(error)
+        }
+    })
 }
 fn shell_file_path(path: &Path) -> io::Result<String> {
     let text = path

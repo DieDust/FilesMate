@@ -555,8 +555,8 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
        }
    },
    D::Select{revision,selection,primary,..}if revision==p.revision&&!p.failed&&!p.stale=>{match selection{SelectionCommand::One{row,toggle}=>{if p.rows.iter().any(|r|r.id==row){if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Index{index,toggle}=>{if let Some(r)=p.rows.get(index){let row=r.id;if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Clear=>p.selected.clear(),_=>{p.emit(DirectoryUpdate::Error{ticket:t,message:"有限查询暂不支持全量/范围选择；未假设完整结果".into()});return}}p.primary=primary.filter(|id|p.selected.contains(id));p.selection_revision+=1;p.publish();},
-   D::SelectVisibleRow{query_generation,row,expected,provisional_epoch,reply,..}=>{let result=if p.failed||p.stale||query_generation!=p.qg||provisional_epoch.is_some()||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){Err("查询行已失效".into())}else if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_err()||scope.inspect(&expected.path).ok().map(|e|e.file)!=Some(expected){p.fail("查询或文件已变化");Err("查询或文件已变化".into())}else if p.authority_epoch!=backend::epoch(){p.fail("来源已切换");Err("来源已切换".into())}else{p.selected.clear();p.selected.insert(row);p.primary=Some(row);p.selection_revision+=1;p.publish();Ok(Some((p.revision,row)))};let _=reply.try_send(result);},
-   D::ToggleVisibleRow{revision,query_generation,row,expected,..}=>{if p.failed||p.stale||revision!=p.revision||query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){return}if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_ok()&&scope.inspect(&expected.path).ok().map(|e|e.file)==Some(expected)&&p.authority_epoch==backend::epoch(){if !p.selected.insert(row){p.selected.remove(&row);}p.primary=p.selected.contains(&row).then_some(row);p.selection_revision+=1;p.publish();}else{p.fail("查询行或文件已变化");}},
+   D::SelectVisibleRow{query_generation,row,expected,provisional_epoch,reply,..}=>{let result=if p.failed||p.stale||query_generation!=p.qg||provisional_epoch.is_some()||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){Err("查询行已失效".into())}else if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_err()||!selection_identity_current(scope, &expected){p.fail("查询或文件已变化");Err("查询或文件已变化".into())}else if p.authority_epoch!=backend::epoch(){p.fail("来源已切换");Err("来源已切换".into())}else{p.selected.clear();p.selected.insert(row);p.primary=Some(row);p.selection_revision+=1;p.publish();Ok(Some((p.revision,row)))};let _=reply.try_send(result);},
+   D::ToggleVisibleRow{revision,query_generation,row,expected,..}=>{if p.failed||p.stale||revision!=p.revision||query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){return}if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_ok()&&selection_identity_current(scope, &expected)&&p.authority_epoch==backend::epoch(){if !p.selected.insert(row){p.selected.remove(&row);}p.primary=p.selected.contains(&row).then_some(row);p.selection_revision+=1;p.publish();}else{p.fail("查询行或文件已变化");}},
    D::CaptureOpenDirectory{revision,query_generation,request,row,expected,reply,..}=>{if query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected.file&&r.entry.is_dir){let _=reply.try_send(DirectoryUpdate::Captured{ticket:t,request,result:Err("目录结果已失效".into())});}else{capture(c,scope,p,revision,None,request,Some(row),reply)}},
    D::Capture{revision,request,one,reply,..}=>capture(c,scope,p,revision,None,request,one,reply),
    D::CaptureSelection{revision,expected_selection_revision,request,one,reply,..}=>capture(c,scope,p,revision,Some(expected_selection_revision),request,one,reply),
@@ -584,7 +584,16 @@ fn verify_action_scope(c:&Config, scope:&fm_index::read_scope::ReadScope, p:&Pan
     if !same { return Err("索引目录已变化，请重新选择范围".into()); }
     Ok(())
 }
-fn capture(c:&Config,scope:&fm_index::read_scope::ReadScope,p:&mut Panel,revision:u64,selection:Option<u64>,request:u64,one:Option<RowId>,reply:SyncSender<DirectoryUpdate>){if p.authority_epoch!=backend::epoch()||p.stale||p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision)||!p.rows.iter().any(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)){let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result:Err("请求已过期或结果正在更新；当前结果保持不变".into())});return}let result=(||{if p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision){return Err("旧查询或选择已失效".into())}verify_action_scope(c,scope,p)?;let rows:Vec<_>=p.rows.iter().filter(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)).collect();if rows.is_empty(){return Err("没有当前选中文件".into())}let mut files=vec![];for row in rows{let entry=scope.inspect(&row.entry.file.path).map_err(|e|e.to_string())?;if entry.file!=row.entry.file||entry.is_dir!=row.entry.is_dir{return Err("文件已移动或替换，操作已拒绝".into())}files.push(entry.file);}verify_action_scope(c,scope,p)?;if p.authority_epoch!=backend::epoch(){return Err("来源已切换，捕获已拒绝".into())}Ok(files)})();if result.is_err(){p.fail("文件或索引已变化，请重新搜索");}let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result});}
+/// Indicates that a search result needs an on-demand identity capture before opening.
+pub fn is_cached_network_result(file: &LocatedFile) -> bool {
+    backend::cached_network_result(file)
+}
+
+fn selection_identity_current(scope: &fm_index::read_scope::ReadScope, file: &LocatedFile) -> bool {
+    backend::cached_network_result(file) || scope.inspect(&file.path).ok().is_some_and(|entry| entry.file == *file)
+}
+
+fn capture(c:&Config,scope:&fm_index::read_scope::ReadScope,p:&mut Panel,revision:u64,selection:Option<u64>,request:u64,one:Option<RowId>,reply:SyncSender<DirectoryUpdate>){if p.authority_epoch!=backend::epoch()||p.stale||p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision)||!p.rows.iter().any(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)){let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result:Err("请求已过期或结果正在更新；当前结果保持不变".into())});return}let result=(||{if p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision){return Err("旧查询或选择已失效".into())}verify_action_scope(c,scope,p)?;let rows:Vec<_>=p.rows.iter().filter(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)).collect();if rows.is_empty(){return Err("没有当前选中文件".into())}let mut files=vec![];for row in rows{let entry=scope.inspect(&row.entry.file.path).map_err(|e|e.to_string())?;let indexed_path=backend::cached_network_result(&row.entry.file)&&entry.file.path==row.entry.file.path;if (!indexed_path&&entry.file!=row.entry.file)||entry.is_dir!=row.entry.is_dir{return Err("文件已移动或替换，操作已拒绝".into())}files.push(entry.file);}verify_action_scope(c,scope,p)?;if p.authority_epoch!=backend::epoch(){return Err("来源已切换，捕获已拒绝".into())}Ok(files)})();if result.is_err(){p.fail("文件或索引已变化，请重新搜索");}let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result});}
 
 #[cfg(test)]mod tests{
  use super::*;
@@ -717,10 +726,10 @@ fn query_rows(
         let verified = None;
         #[cfg(feature = "experimental-native-filename-index")]
         let verified = if q.native_options.is_some() {
-            // The native owner has already read the current metadata. The
-            // normal select/capture routes still recheck identity when invoked.
-            let entry = hit.native_entry.ok_or("Native results must carry handle-verified metadata")?;
-            if entry.file.path != path || entry.details.verification != EntryVerification::HandleVerified {
+            let entry = hit.native_entry.ok_or("Native results must carry source metadata")?;
+            let cached = entry.details.verification == EntryVerification::DirectorySnapshot
+                && expected.is_none() && backend::cached_network_result(&entry.file);
+            if entry.file.path != path || (!cached && entry.details.verification != EntryVerification::HandleVerified) {
                 return Err("Native result metadata identity differs".into());
             }
             Some(entry)
@@ -819,8 +828,12 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
   if p.authority_epoch!=backend::epoch(){p.fail("搜索来源已切换");return}if !p.refresh.as_mut().unwrap().finish_revision(token,rev,now){return}
   let counts_changed = p.matched != matched;
   let same=p.rows.len()==rows.len()&&p.rows.iter().zip(&rows).all(|(a,b)|a.entry==b.entry);
+  // A time-limited requery can omit files that are still present. Keep the
+  // displayed results and their selection until a complete scan can replace
+  // them. Explicit searches and actual source revocation take their own paths.
+  let incomplete_replacement = backend::native_limit().is_some() && matched.is_none() && !p.rows.is_empty();
   p.host_revision=rev;p.matched=matched;p.stale=false;
-   if same {
+   if same || incomplete_replacement {
     // The accepted rows did not change. Only the backend revision advances.
     // Leave the displayed row cache and its scroll position intact.
     if counts_changed || p.rows.iter().any(|row| !row.available) {

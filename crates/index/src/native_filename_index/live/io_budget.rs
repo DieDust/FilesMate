@@ -25,7 +25,7 @@ thread_local! {
 
 pub(super) struct VolumeWork {
     _scope: VolumeScope,
-    _leases: [ReadGuard; 2],
+    _leases: Vec<ReadGuard>,
 }
 
 impl VolumeWork {
@@ -35,7 +35,17 @@ impl VolumeWork {
         let output = volume_reads().enter(storage, true, &session).ok()?;
         Some(Self {
             _scope: with_volume_cancel(Some([source.cancel.clone(), output.cancel.clone()])),
-            _leases: [source, output],
+            _leases: vec![source, output],
+        })
+    }
+
+    pub(super) fn enter_storage_only(storage: &Path) -> Option<Self> {
+        let session = Cancel::default();
+        let output = volume_reads().enter(storage, true, &session).ok()?;
+        let cancel = output.cancel.clone();
+        Some(Self {
+            _scope: with_volume_cancel(Some([cancel.clone(), cancel])),
+            _leases: vec![output],
         })
     }
 }

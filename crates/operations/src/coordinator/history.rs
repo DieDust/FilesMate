@@ -150,7 +150,7 @@ pub(super) mod recycled_receipt {
     }
 }
 fn valid_direct_recycle_receipt(user_captured: bool, tx: &Transaction, original: &LocatedFile, parent: &LocatedFile) -> bool {
-    user_captured && !tx.batch && matches!(tx.command, FileCommand::Recycle)
+    user_captured && !tx.batch && matches!(tx.command, FileCommand::Recycle | FileCommand::DeleteNetwork { .. })
         && original.path.is_absolute() && original.id.volume == parent.id.volume
         && original.path.parent() == Some(parent.path.as_path())
         && tx.authority.iter().any(|captured| captured == parent)
@@ -806,6 +806,20 @@ impl Coordinator {
     }
 
     pub(super) fn run_with_content(
+        &mut self,
+        request: &FileRequest,
+        content: Option<&[u8]>,
+        cancel: &Cancel,
+        progress: impl FnMut(OperationProgress),
+        conflict: impl FnMut(FileConflict) -> ConflictChoice,
+    ) -> FileReport {
+        if matches!(request.command, FileCommand::DeleteNetwork { .. }) {
+            return self.admission_failure(request, error("Network deletion requires explicit confirmation"));
+        }
+        self.run_admitted(request, content, cancel, progress, conflict)
+    }
+
+    pub(super) fn run_admitted(
         &mut self,
         request: &FileRequest,
         content: Option<&[u8]>,

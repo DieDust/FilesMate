@@ -174,7 +174,11 @@ impl Browser {
             show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation)).cloned();
         let previous = hub.delete_feedback.previous.clone();
         let current = if let Some(progress) = transfer.as_ref() {
-            let title = if progress.kind == FileOperationKind::Copy {
+            let finishing = progress.phase == "copy-pause-window-ended"
+                || progress.current_bytes.is_some_and(|bytes| bytes.total.is_some_and(|total| bytes.completed == total));
+            let title = if finishing {
+                label("正在校验并保存…", "正在驗證並儲存…", "Verifying and saving…", "検証して保存中…")
+            } else if progress.kind == FileOperationKind::Copy {
                 label("正在复制", "正在複製", "Copying files", "コピー中")
             } else { label("正在移动", "正在移動", "Moving files", "移動中") };
             Some(Notice { revision: progress.operation, id: progress.operation, title: title.into(),
@@ -214,7 +218,7 @@ impl Browser {
                     .map_or(item_ratio, |current| (done as f32 + current) / total as f32)
             });
             let items = live.filter(|p| p.counters_reliable && total > 1).map(|p| p.items);
-            (done, total, item_ratio.max(fraction).clamp(0., 1.), items)
+            (done, total, item_ratio.max(fraction).clamp(0., if transfer.is_some() { 0.99 } else { 1. }), items)
         });
         let path = running.and_then(|request| live.and_then(|progress| progress.source.as_ref())
             .or_else(|| request.captured.sources.first())).map(target).or(n.path);

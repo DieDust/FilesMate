@@ -680,52 +680,10 @@ impl Browser {
             })),node,1,fm_platform_windows::accessibility::Role::Button,
             fm_settings::localization::tr("操作记录").to_owned(),Some(semantic::Route::Button{key:"operation-history",run}),Some(focus),frame)
             .expanded(self.show_history).into_any_element();
-        let diag_on = crate::debug_console::is_debug_mode();
-        let diag_anomalies = crate::debug_console::anomaly_count();
-        let diag_pill = diag_on.then(|| {
-            let dark = t.skin == fm_contracts::Skin::Dark;
-            let is_warn = diag_anomalies > 0;
-            let bg = if is_warn {
-                rgba((0xef4444 << 8) | if dark { 0x2a } else { 0x18 })
-            } else {
-                rgba((0x10b981 << 8) | if dark { 0x2a } else { 0x18 })
-            };
-            let fg = if is_warn {
-                if dark { 0xfca5a5 } else { 0xb91c1c }
-            } else if dark {
-                0x6ee7b7
-            } else {
-                0x047857
-            };
-            let label = if is_warn {
-                format!("调试 · 异常 {diag_anomalies}")
-            } else {
-                "调试记录中".to_owned()
-            };
-            div()
-                .id("main-diagnostics-pill")
-                .h(px(22.))
-                .px(px(8.))
-                .rounded(px(ui_style::CornerRadii::new(t).control))
-                .bg(bg)
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg))
-                .cursor_pointer()
-                .hover(|d| d.opacity(0.88))
-                .flex()
-                .items_center()
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.open_diagnostics_console(cx);
-                    cx.stop_propagation();
-                }))
-                .child(label)
-        });
         div().min_w_0().flex().items_center().gap(px(t.gap * 0.5))
             .when_some(visible_feedback,|d,label|d.child(semantic::element(
                 div().min_w_0().max_w(px(360.)).truncate().text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(label.clone()),
                 54011,1,fm_platform_windows::accessibility::Role::Label,label,None,None,frame)))
-            .children(diag_pill)
             .child(recent)
             .into_any_element()
     }

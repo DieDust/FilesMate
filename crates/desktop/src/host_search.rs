@@ -116,7 +116,7 @@ impl Browser {
         };
         self.quick_folder.open_request = Some((id, ticket, tab.query_generation));
         let usage = self.search_open_context(cx);
-        if file.id.volume == 0 || file.id.object == 0 {
+        if file.id.volume == 0 || file.id.object == 0 || fm_application::lertaro_query::is_cached_network_result(&file) {
             self.capture_action(CapturedAction::System(request, Some(row), usage), cx);
             if !self.pending_operations.contains_key(&id) {
                 let error = self.operations.read(cx).message.clone();

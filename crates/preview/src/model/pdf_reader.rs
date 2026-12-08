@@ -125,6 +125,23 @@ impl Reader {
     pub fn page_size(&self, page: u32) -> Option<Size> {
         self.native.get(page as usize).map(|size| size.unwrap_or(self.fallback))
     }
+    pub fn single_page_box(&self, page: u32, state: &pdf::State, viewport: Viewport) -> Option<PageBox> {
+        let native = *self.native.get(page as usize)?;
+        let painting = Painting::with_quality(native.unwrap_or(self.fallback), viewport,
+            state.mode(), state.rotation(), state.quality())?;
+        Some(PageBox {
+            page,
+            top: painting.offset.y,
+            left: painting.offset.x,
+            size: painting.page_size,
+            key: Key {
+                page, rotation: state.rotation().degrees(), edge: painting.render_edge,
+                kind: Kind::Full, tile: None,
+            },
+            painting,
+            estimated_size: native.is_none(),
+        })
+    }
     pub fn set_gap(&mut self, gap: f32) -> bool {
         if !gap.is_finite() || !(0.0..=256.0).contains(&gap) || gap == self.gap { return false; }
         self.gap = gap; self.changed(); true
@@ -364,6 +381,25 @@ impl<T> Cache<T> {
         entry.touched = self.clock;
         Some((&entry.key, &entry.value))
     }
+    /// Repaint the overlapping part of the last detailed region while a scroll
+    /// position's new region is pending. A different page or rotation is never used.
+    pub fn get_overlapping_region(&mut self, key: &Key) -> Option<(&Key, &T)> {
+        let [left, top, right, bottom] = key.tile?.bounds();
+        let index = self.entries.iter().enumerate().filter_map(|(index, entry)| {
+            if entry.key.page != key.page || entry.key.kind != key.kind || entry.key.rotation != key.rotation {
+                return None;
+            }
+            let [x0, y0, x1, y1] = entry.key.tile?.bounds();
+            let width = (right.min(x1) - left.max(x0)).max(0.);
+            let height = (bottom.min(y1) - top.max(y0)).max(0.);
+            (width > 0. && height > 0.).then_some((index, width * height, entry.key.edge))
+        }).max_by(|a, b| a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)))?.0;
+        self.clock = self.clock.saturating_add(1);
+        let entry = &mut self.entries[index];
+        entry.touched = self.clock;
+        Some((&entry.key, &entry.value))
+    }
+
     pub fn retry_failures(&mut self) {
         self.blocked.clear();
         self.paused = self.generation == 0;
@@ -577,7 +613,7 @@ mod tests {
         assert_eq!(cache.get_covering(&key(1, 1)).map(|(_, value)| *value), Some(800));
 
         let mut detail_key = key(1, 1000);
-        detail_key.tile = Some(pdf::Tile { column: 0, row: 0, columns: 2, rows: 2 });
+        detail_key.tile = Some(pdf::Tile { column: 0, row: 0, columns: 2, rows: 2, column_span: 1, row_span: 1 });
         let detail = begin(&mut cache, detail_key, 650);
         let completed = cache.complete(detail, 1000, 650, |_| true);
         assert!(completed.accepted);

@@ -64,6 +64,7 @@ pub enum Glyph {
     Hidden,
     OpenPane,
     ClosePane,
+    Globe,
 }
 impl Glyph {
     pub fn text(self) -> &'static str {
@@ -130,6 +131,7 @@ impl Glyph {
             Self::PreviewClose => Self::Close.text(),
             Self::OpenPane => "\u{e8a0}",
             Self::ClosePane => "\u{e89f}",
+            Self::Globe => "\u{e774}",
         }
     }
 }

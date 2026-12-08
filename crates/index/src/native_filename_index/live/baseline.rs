@@ -33,6 +33,7 @@ struct Name {
 pub struct MemoryBaseline {
     root: PathBuf,
     directory: FileId,
+    network: bool,
     names: Vec<Name>,
     folded: Vec<u8>,
     original: Vec<u8>,
@@ -45,6 +46,7 @@ pub struct MemoryBaseline {
 impl MemoryBaseline {
     pub fn root(&self) -> &Path { &self.root }
     pub fn directory(&self) -> FileId { self.directory }
+    pub fn is_network(&self) -> bool { self.network }
     pub fn len(&self) -> u64 { self.names.len() as u64 }
     pub fn is_empty(&self) -> bool { self.names.is_empty() }
     pub fn uses_volume_layout(&self) -> bool { self.volume_layout }
@@ -128,17 +130,21 @@ impl MemoryBaseline {
         let query = text.trim();
         if query.len() > 1024 { return Err("Filename search accepts up to 1024 query bytes".into()); }
         if query.contains('\0') { return Ok((0, true)); }
-        // A captured root can be replaced, including while a long save runs.
-        let current = fm_platform_windows::inspect(&self.root)?;
-        if !current.is_dir || current.is_link || current.file.id != self.directory {
-            return Err("Native index source identity changed".into());
+        // A captured local root can be replaced while a long save runs.
+        // Network snapshots stay searchable without touching SMB.
+        if !self.network {
+            let current = fm_platform_windows::inspect(&self.root)?;
+            if !current.is_dir || current.is_link || current.file.id != self.directory {
+                return Err("Native index source identity changed".into());
+            }
         }
         let mut offer = |index: usize| {
             let name = self.name(index);
-            let is_dir = self.names[index].attributes & DIRECTORY != 0;
+            let attributes = self.names[index].attributes;
+            let is_dir = attributes & DIRECTORY != 0;
             let Some(selected) = select(name, is_dir) else { return true; };
             let Some(path) = self.path(index) else { return true; };
-            visit(Match { path, name: name.to_owned(), is_dir, identity: None }, selected)
+            visit(Match { path, name: name.to_owned(), is_dir, attributes, identity: None }, selected)
         };
         let mut within_budget = || !cancelled() && Instant::now() < deadline;
         if query.is_empty() {
@@ -236,7 +242,7 @@ pub(super) fn collect(
 ) -> Result<MemoryBaseline> {
     let directory = scope.inspect_root()?;
     let mut snapshot = MemoryBaseline {
-        root: scope.root.root.clone(), directory, names: Vec::new(), folded: Vec::new(),
+        root: scope.root.root.clone(), directory, network: scope.is_network(), names: Vec::new(), folded: Vec::new(),
         original: Vec::new(), volume_layout: false, skipped: 0, incomplete: false,
         checkpoint: super::journal::initial_cursor(scope),
     };
@@ -272,7 +278,8 @@ pub(super) fn collect(
         active: 0, error: None, report, last_report: Instant::now(),
     });
     let wake = Condvar::new();
-    let workers = thread::available_parallelism().map_or(1, |workers| workers.get().min(DIRECTORY_WORKERS));
+    let max_workers = if scope.is_network() { 2 } else { DIRECTORY_WORKERS };
+    let workers = thread::available_parallelism().map_or(1, |workers| workers.get().min(max_workers));
     thread::scope(|tasks| {
         for _ in 0..workers {
             let cancel = super::io_budget::volume_cancel();

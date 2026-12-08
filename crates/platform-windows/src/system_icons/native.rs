@@ -1,5 +1,5 @@
 //! Private helper-only Win32 extraction. No actual user path is accepted.
-use super::model::{IconKey, Pixels, recover_alpha};
+use super::model::{IconKey, MAX_EDGE, Pixels, recover_alpha, resample_bgra};
 use std::{ffi::c_void, io, mem::size_of, ptr};
 type Handle = *mut c_void;
 
@@ -30,6 +30,52 @@ struct BitmapInfo {
     header: BitmapHeader,
     colors: [u32; 1],
 }
+impl BitmapInfo {
+    fn bgra(edge: u16) -> Self {
+        Self {
+            header: BitmapHeader {
+                size: size_of::<BitmapHeader>() as u32,
+                width: edge as i32,
+                height: -(edge as i32),
+                planes: 1,
+                bits: 32,
+                compression: 0,
+                image_size: 0,
+                x_pixels: 0,
+                y_pixels: 0,
+                used: 0,
+                important: 0,
+            },
+            colors: [0],
+        }
+    }
+}
+
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    x: u32,
+    y: u32,
+    mask: Handle,
+    color: Handle,
+}
+impl Drop for IconInfo {
+    fn drop(&mut self) {
+        for bitmap in [self.mask, self.color] {
+            if !bitmap.is_null() { unsafe { DeleteObject(bitmap) }; }
+        }
+    }
+}
+#[repr(C)]
+struct Bitmap {
+    kind: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    planes: u16,
+    bits: u16,
+    pixels: Handle,
+}
 
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -50,6 +96,7 @@ unsafe extern "system" {
         flags: u32,
     ) -> i32;
     fn DestroyIcon(icon: Handle) -> i32;
+    fn GetIconInfo(icon: Handle, info: *mut IconInfo) -> i32;
 }
 #[link(name = "gdi32")]
 unsafe extern "system" {
@@ -66,6 +113,9 @@ unsafe extern "system" {
     fn DeleteObject(object: Handle) -> i32;
     fn DeleteDC(dc: Handle) -> i32;
     fn GdiFlush() -> i32;
+    fn GetObjectW(object: Handle, size: i32, output: *mut Bitmap) -> i32;
+    fn GetDIBits(dc: Handle, bitmap: Handle, start: u32, rows: u32, pixels: *mut u8,
+        info: *mut BitmapInfo, usage: u32) -> i32;
 }
 #[link(name = "ole32")]
 unsafe extern "system" {
@@ -151,22 +201,7 @@ impl Surface {
         if dc.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let info = BitmapInfo {
-            header: BitmapHeader {
-                size: size_of::<BitmapHeader>() as u32,
-                width: edge as i32,
-                height: -(edge as i32),
-                planes: 1,
-                bits: 32,
-                compression: 0,
-                image_size: 0,
-                x_pixels: 0,
-                y_pixels: 0,
-                used: 0,
-                important: 0,
-            },
-            colors: [0],
-        };
+        let info = BitmapInfo::bgra(edge);
         let mut bits = ptr::null_mut();
         let bitmap = unsafe { CreateDIBSection(dc, &info, 0, &mut bits, ptr::null_mut(), 0) };
         if bitmap.is_null() || bits.is_null() {
@@ -206,6 +241,34 @@ impl Surface {
             return Err(io::Error::last_os_error());
         }
         Ok(unsafe { std::slice::from_raw_parts(self.bits as *const u8, length) }.to_vec())
+    }
+
+    fn color_bitmap(&self, icon: &Icon, edge: u16) -> Option<Vec<u8>> {
+        let mut info: IconInfo = unsafe { std::mem::zeroed() };
+        if unsafe { GetIconInfo(icon.0, &mut info) } == 0 || info.color.is_null() {
+            return None;
+        }
+        let mut bitmap: Bitmap = unsafe { std::mem::zeroed() };
+        if unsafe { GetObjectW(info.color, size_of::<Bitmap>() as i32, &mut bitmap) } == 0
+            || bitmap.bits != 32 || bitmap.width != bitmap.height
+            || !(i32::from(edge)..=i32::from(MAX_EDGE)).contains(&bitmap.width)
+        {
+            return None;
+        }
+        let width = bitmap.width as usize;
+        let mut data = vec![0; width * width * 4];
+        let mut layout = BitmapInfo::bgra(width as u16);
+        if unsafe { GetDIBits(self.dc, info.color, 0, width as u32, data.as_mut_ptr(), &mut layout, 0) }
+            != width as i32 || data.chunks_exact(4).all(|pixel| pixel[3] == 0)
+        {
+            // Older masked HICONs have no authored alpha plane.
+            return None;
+        }
+        let (_, _, mut pixels) = resample_bgra(&data, width, width, edge as usize)?;
+        for pixel in pixels.chunks_exact_mut(4).filter(|pixel| pixel[3] == 0) {
+            pixel[..3].fill(0);
+        }
+        Some(pixels)
     }
 }
 
@@ -257,11 +320,19 @@ fn extract_frame(key: &IconKey) -> io::Result<(Pixels, u16)> {
         system_list_icon(info.index, key.pixels).unwrap_or((fallback, 32))
     } else { (fallback, if key.pixels <= 20 { 16 } else { 32 }) };
     let mut surface = Surface::new(key.pixels)?;
-    let black = surface.draw(&icon, key.pixels, 0)?;
-    let white = surface.draw(&icon, key.pixels, 255)?;
+    // Preserve the Shell color bitmap's alpha and single-pixel outlines.
+    // GDI's double-matte draw drops parts of the generic file icon on Windows 11.
+    let bgra = match surface.color_bitmap(&icon, key.pixels) {
+        Some(pixels) => pixels,
+        None => {
+            let black = surface.draw(&icon, key.pixels, 0)?;
+            let white = surface.draw(&icon, key.pixels, 255)?;
+            recover_alpha(&black, &white)?
+        }
+    };
     Ok((Pixels {
         edge: key.pixels,
-        bgra: recover_alpha(&black, &white)?,
+        bgra,
     }, native_edge))
 }
 

@@ -376,6 +376,18 @@ impl Recovery {
             self.schedule_replay(caught_up);
             return if caught_up { Outcome::Idle } else { Outcome::Pending };
         }
+        if scope.is_network() {
+            self.position = None;
+            if periodic {
+                return Outcome::Idle;
+            }
+            if !watcher_initialized {
+                return Outcome::WaitForWatcher;
+            }
+            mark_check(shared, index, LiveCheck::Full);
+            let result = store::publish(scope, Job::Full, index, shared.clone(), None, true);
+            return Outcome::Complete(result.map(|publication| publication.skipped));
+        }
         let mut required = self.required.take();
         let mut replay_reader = required.as_mut().and_then(|target| target.checkpoint_reader.take());
         if !periodic && required.is_some() {
@@ -651,6 +663,9 @@ pub(super) fn replay_baseline(scope: &Scope, shared: &Shared, start: Cursor,
 }
 
 pub(super) fn initial_cursor(scope: &Scope) -> Option<Cursor> {
+    if scope.is_network() {
+        return None;
+    }
     let reader = open(scope).ok()?;
     capture(&reader.volume, &reader.journal().ok()?)
 }

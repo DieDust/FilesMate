@@ -817,7 +817,7 @@ impl PreviewWindow {
                 let _ = self.retain_pdf_read_error(error.into(), cx);
             }
         }
-        self.loading_hint = self.pdf_reader.busy() && !self.pdf_reader.speculative();
+        self.loading_hint = self.pdf_reader.waiting_for_page(self.page, self.pdf.rotation().degrees());
         cx.notify();
     }
     fn set_pdf_reader_mode(&mut self, mode: fm_application::preview_model::pdf_reader::Mode, cx: &mut Context<Self>) {
@@ -1048,13 +1048,13 @@ impl PreviewWindow {
                     cx.notify();
                     return;
                 }
-                let (ticket, _) = s.session.begin(Lane::Directory);
+                let (ticket, cancel) = s.session.begin(Lane::Directory);
                 s.cancel_preview();
                 s.reset_pdf(cx); s.pdf_binding = None;
                 s.clear_media(cx);
                 s.available = false;
                 s.begin_loading(false, cx);
-                if let Err(e) = s.runtime.rebind(vec![(ticket, s.file.clone())], changes) {
+                if let Err(e) = s.runtime.rebind(vec![(ticket, s.file.clone(), cancel)], changes) {
                     s.invalidate(e, cx);
                 }
                 cx.notify();
@@ -1940,10 +1940,10 @@ impl PreviewWindow {
                 .is_some_and(|(file, page)| *file == self.file && *page == self.page),
             cx,
         );
-        let (ticket, _) = self.session.begin(Lane::Directory);
+        let (ticket, cancel) = self.session.begin(Lane::Directory);
         if let Err(e) = self
             .runtime
-            .rebind(vec![(ticket, self.file.clone())], vec![])
+            .rebind(vec![(ticket, self.file.clone(), cancel)], vec![])
         {
             self.invalidate(e, cx);
         }
@@ -4532,7 +4532,7 @@ impl Render for PreviewWindow {
         let pdf_page_mismatch = self.displayed.as_ref().is_none_or(|(_, shown)| *shown != self.page);
         let notice = if let Some(error) = error { Some((112, error, true)) }
             else if self.mode == PaneMode::Preview && self.pdf_page_size.is_some()
-                && self.pdf_reader.busy() && !self.pdf_reader.speculative() && pdf_page_mismatch
+                && self.loading_hint && pdf_page_mismatch
             {
                 Some((79, pdf_loading_label.clone(), false))
             } else { None };

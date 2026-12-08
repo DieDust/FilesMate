@@ -317,6 +317,7 @@ impl Browser {
         host_recycle_page::track_browser(cx);
         let seen_revision = operations.read(cx).revision;
         let command_palette = command_palette::PaletteState::new(theme.clone(), cx);
+        let nas_index_path = cx.new(|cx| input::Input::new(r"\\NAS\Share", theme.clone(), cx));
         let mut s = Self {
             window_title: Default::default(),
             workspace,
@@ -373,6 +374,7 @@ impl Browser {
             properties_focus_return: false,
             properties_requests: Default::default(),
             command_palette,
+            nas_index_path,
             picker_session: None,
             pending_rebind_retry: None,
             pending_pin_bindings: Default::default(),

@@ -1183,6 +1183,7 @@ struct Browser {
     properties_focus_return: bool,
     properties_requests: host_properties::RequestGate,
     command_palette: command_palette::PaletteState,
+    nas_index_path: Entity<input::Input>,
     picker_session: Option<file_dialog::PickerSession>,
     pending_rebind_retry: Option<(Instant, u8)>,
     blank_projection_recovery: Option<(u64, Instant, bool)>,
@@ -1703,6 +1704,7 @@ impl Browser {
         initial_quick_folder.content.mode = preferences.read(cx).prefs.search.global_mode;
         let seen_revision = operations.read(cx).revision;
         let command_palette = command_palette::PaletteState::new(theme.clone(), cx);
+        let nas_index_path = cx.new(|cx| input::Input::new(r"\\NAS\Share", theme.clone(), cx));
         let mut s = Self {
             window_title: Default::default(),
             workspace,
@@ -1759,6 +1761,7 @@ impl Browser {
             properties_focus_return: false,
             properties_requests: Default::default(),
             command_palette,
+            nas_index_path,
             picker_session: picker_init.map(|init| file_dialog::PickerSession::new(init, theme.clone(), cx)),
             pending_rebind_retry: None,
             blank_projection_recovery: None,
@@ -2439,6 +2442,7 @@ impl Browser {
                         generation: 1,
                     },
                     pin.directory.clone(),
+                    Cancel::default(),
                 ));
             }
         }
@@ -2446,7 +2450,7 @@ impl Browser {
             let _=index;
             if !affected_tab(t) { continue; }
             if let Some(file) = t.root_file.clone() {
-                let (ticket, _) = t.session.begin(Lane::Directory);
+                let (ticket, cancel) = t.session.begin(Lane::Directory);
                 self.functionality.size_refresh_display.remove(&t.session.id);
                 if let Some(binding)=size_refresh_before.get(&t.session.id) {
                     if t.view.as_ref().and_then(|v|v.root_file.as_ref())==Some(&file)
@@ -2470,10 +2474,10 @@ impl Browser {
                 // Clearing its extent lets UniformList discard the stored scroll offset.
                 t.relocating = true;
                 t.session.state = LoadState::Loading;
-                requests.push((ticket, file));
+                requests.push((ticket, file, cancel));
             }
         }
-        let requested=requests.iter().map(|(ticket,_)|ticket.session).collect::<std::collections::HashSet<_>>();
+        let requested=requests.iter().map(|(ticket,_,_)|ticket.session).collect::<std::collections::HashSet<_>>();
         if !requests.is_empty() {
             debug_console::emit(
                 debug_console::Category::Directory,
@@ -2882,10 +2886,12 @@ impl Browser {
     }
 
     fn poll_rebind_retry_and_cache_health(&mut self, cx: &mut Context<Self>) {
-        debug_console::publish_window_snapshot(
-            cx.entity_id().as_u64(),
-            self.diagnostic_window_snapshot(),
-        );
+        if debug_console::is_debug_mode() {
+            debug_console::publish_window_snapshot(
+                cx.entity_id().as_u64(),
+                self.diagnostic_window_snapshot(),
+            );
+        }
         // 1. Bounded automatic retry if a previous rebind burst returned transient busy.
         if let Some((due, attempt)) = self.pending_rebind_retry {
             if Instant::now() >= due {
@@ -2950,7 +2956,7 @@ impl Browser {
                 let base = (top / DIRECTORY_PAGE) * DIRECTORY_PAGE;
                 let end = (base + DIRECTORY_PAGE).min(rows);
                 debug_console::emit(
-                    debug_console::Category::Anomaly,
+                    debug_console::Category::Directory,
                     if was_pending {
                         "anomaly.page_timeout_self_heal"
                     } else {
@@ -2981,10 +2987,11 @@ impl Browser {
             }
             *attempted = true;
             debug_console::emit(
-                debug_console::Category::Anomaly,
+                debug_console::Category::Directory,
                 "anomaly.desync_blank_self_heal",
                 format!("检测到目录投影与行缓存失步（{rows} 项为空白行），自动触发恢复同步"),
-                format!("top={top} dir_ticket={:?} view_ticket={:?}", t.directory_ticket, v.ticket),
+                format!("top={top} dir_ticket={:?} view_ticket={:?} query_generation={} view_query_generation={} cache_epoch={}",
+                    t.directory_ticket, v.ticket, t.query_generation, v.query_generation, v.cache_epoch),
                 Some(dir_path),
             );
             self.rebind_roots_for(Vec::new(), Some(active), cx);

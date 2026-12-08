@@ -322,25 +322,20 @@ fn read_at_impl(
     if head[..length].starts_with(b"%PDF-") {
         drop(source);
         let frame = decoder::render_pdf(file, page, pdf, cancel, observe)?;
-        fm_platform_windows::pdf_preview::validate_png(&frame.png, pdf.edge)?;
-        let mut reader =
-            image::ImageReader::with_format(Cursor::new(&frame.png), image::ImageFormat::Png);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(pdf.edge);
-        limits.max_image_height = Some(pdf.edge);
-        limits.max_alloc = Some(32 * 1024 * 1024);
-        reader.limits(limits);
-        // Both the worker frame and this decode enforce the raster budget.
-        let decoded = reader.decode().map_err(io::Error::other)?;
         if cancel.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted, "preview cancelled")); }
-        let decoded = if pdf.tile.is_some() { decoded } else {
-            match pdf.rotation { 90 => decoded.rotate90(), 180 => decoded.rotate180(), 270 => decoded.rotate270(), _ => decoded }
-        };
         let page_size = frame.page_size.ok_or_else(|| io::Error::other("PDF page dimensions missing"))?;
-        let (width, height) = (decoded.width(), decoded.height());
-        let mut bgra = decoded.into_rgba8().into_raw();
-        for pixel in bgra.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
+        let mut pixels = frame.pdf_pixels.ok_or_else(|| io::Error::other("PDF raster missing"))?;
+        if pdf.tile.is_none() && pdf.rotation != 0 {
+            let raster = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)
+                .ok_or_else(|| io::Error::other("invalid PDF raster"))?;
+            // The same four bytes move together during rotation, preserving BGRA order.
+            let rotated = match pdf.rotation {
+                90 => image::imageops::rotate90(&raster),
+                180 => image::imageops::rotate180(&raster),
+                270 => image::imageops::rotate270(&raster),
+                _ => raster,
+            };
+            pixels = Pixels { width: rotated.width(), height: rotated.height(), bgra: rotated.into_raw() };
         }
         return Ok(Payload { image_source: None,
             catalog: None,
@@ -349,11 +344,7 @@ fn read_at_impl(
             document: None,
             text: UiText::format("preview.pdf", &[("page", (frame.page + 1).to_string()),
                 ("pages", frame.pages.to_string()), ("path", file.path.display().to_string())]),
-            pixels: Some(Pixels {
-                width,
-                height,
-                bgra,
-            }),
+            pixels: Some(pixels),
             pages: Some(frame.pages),
             page: frame.page,
         });

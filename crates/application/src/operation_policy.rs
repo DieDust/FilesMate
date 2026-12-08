@@ -7,6 +7,7 @@ pub use fm_operations::preferences::{
 pub struct PendingDelete {
     pub operation: u64,
     pub files: Vec<LocatedFile>,
+    pub network_count: usize,
 }
 pub struct Admitted {
     pub request: FileRequest,
@@ -36,9 +37,19 @@ impl Gate {
         &self.preferences
     }
     /// All directory, collection, keyboard, menu, paste and history requests use this entry.
-    pub fn prepare(&mut self, request: FileRequest) -> Result<Option<Admitted>, String> {
+    pub fn prepare(&mut self, mut request: FileRequest) -> Result<Option<Admitted>, String> {
         if self.pending.is_some() {
             return Err("Resolve or cancel the pending recycle confirmation first".into());
+        }
+        #[cfg(windows)]
+        if matches!(request.command, FileCommand::Recycle) {
+            use fm_platform_windows::shell_commands::features::home::is_network_path;
+            let permanent: Vec<_> = request.captured.sources.iter().enumerate()
+                .filter_map(|(index, file)| is_network_path(&file.path).then_some(index))
+                .collect();
+            if !permanent.is_empty() {
+                request.command = FileCommand::DeleteNetwork { permanent };
+            }
         }
         if let Some(prompt) = self.preferences.deletion_prompt(&request)? {
             self.pending = Some(Pending {
@@ -58,6 +69,10 @@ impl Gate {
         self.pending.as_ref().map(|p| PendingDelete {
             operation: p.request.captured.id,
             files: p.request.captured.sources.clone(),
+            network_count: match &p.request.command {
+                FileCommand::DeleteNetwork { permanent } => permanent.len(),
+                _ => 0,
+            },
         })
     }
     pub fn pending_delete_operation(&self) -> Option<u64> {
@@ -92,6 +107,23 @@ impl Gate {
 mod tests {
     use super::*;
     use fm_operations::preferences::DeletePolicy;
+    #[cfg(windows)]
+    #[test]
+    fn network_delete_always_confirms_and_only_marks_network_items_as_permanent() {
+        let mut selection = request(41);
+        let mut network = selection.captured.sources[0].clone();
+        network.path = r"\\server\share\sample.txt".into();
+        network.id.object += 1;
+        selection.captured.sources.push(network);
+        let mut gate = Gate::default();
+        assert!(gate.prepare(selection).unwrap().is_none());
+        let pending = gate.pending_delete().unwrap();
+        assert_eq!((pending.files.len(), pending.network_count), (2, 1));
+        let admitted = gate.confirm_delete(41).unwrap();
+        assert!(matches!(&admitted.request.command, FileCommand::DeleteNetwork { permanent } if permanent == &[1]));
+        assert!(admitted.preferences.admit(&admitted.request, None).is_err());
+        assert!(admitted.preferences.admit(&admitted.request, admitted.approval.as_ref()).is_ok());
+    }
     fn request(id: u64) -> FileRequest {
         FileRequest {
             schema: OPERATION_SCHEMA,

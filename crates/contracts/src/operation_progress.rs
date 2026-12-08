@@ -45,6 +45,7 @@ pub enum FileOperationKind {
     Copy,
     Move,
     Recycle,
+    Delete,
     Rename,
     BatchRename,
     CreateFile,
@@ -58,6 +59,7 @@ impl FileOperationKind {
             FileCommand::Transfer(OperationKind::Copy) => Self::Copy,
             FileCommand::Transfer(OperationKind::Move) => Self::Move,
             FileCommand::Recycle | FileCommand::RestoreRecycleBin | FileCommand::EmptyRecycleBin => Self::Recycle,
+            FileCommand::DeleteNetwork { .. } => Self::Delete,
             FileCommand::Rename { .. } => Self::Rename,
             FileCommand::BatchRename { .. } => Self::BatchRename,
             FileCommand::Create {

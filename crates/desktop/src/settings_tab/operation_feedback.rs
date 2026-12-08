@@ -100,8 +100,10 @@ impl Browser {
     pub(crate) fn cancel_settings_delete(&self, cx: &mut App) {
         self.operations.update(cx, |hub, cx| {
             if hub.operation_policy.pending_delete().is_some() {
+                let deletes_network = hub.operation_policy.pending_delete().is_some_and(|pending| pending.network_count > 0);
                 hub.operation_policy.cancel_delete();
-                hub.message = fm_settings::localization::tr("已取消待确认的回收操作。").into();
+                hub.message = fm_settings::localization::tr(if deletes_network { "operation.network_delete_cancelled" }
+                    else { "已取消待确认的回收操作。" }).into();
                 cx.notify();
             }
         });
@@ -124,8 +126,10 @@ impl Browser {
         let pending = hub.operation_policy.pending_delete().filter(|p| p.operation == operation)?;
         let allowed = hub.settings_delete_available();
         let count = pending.files.len();
+        let network = pending.network_count;
         let t = self.theme.read(cx).clone();
-        let heading = format("将这 {} 个项目移入回收站？", &[("0", count.to_string())]);
+        let heading = format(if network > 0 { "operation.network_delete_confirm" }
+            else { "将这 {} 个项目移入回收站？" }, &[("0", count.to_string())]);
         let header = dialog::heading(heading, crate::ui_catalog::Glyph::Recycle, &t);
         let row_height = (t.details_font_size * 1.25 + 9.).ceil().max(26.);
         let row_frame = frame.clone();
@@ -140,14 +144,23 @@ impl Browser {
                 semantic::element(row, 80000 + i as u64, 1, Role::Label, label, None, None, &row_frame)
             }).collect::<Vec<_>>()
         }).w_full().h(px(count.min(6) as f32 * row_height));
+        let explanation = if network == 0 {
+            tr("operation.recycle_restore").to_owned()
+        } else if network == count {
+            tr("operation.network_delete_no_bin").to_owned()
+        } else {
+            format("operation.network_delete_mixed", &[("network", network.to_string()), ("local", (count - network).to_string())])
+        };
         let body = div().flex().flex_col().gap(px(8.))
-            .child(dialog::subtitle(tr("operation.recycle_restore"), &t))
+            .child(dialog::subtitle(explanation, &t))
             .child(div().w_full().min_w_0().overflow_hidden()
                 .border_1().border_color(rgb(t.border)).rounded(px(ui_style::Metrics::new(&t).control_radius))
                 .child(files));
         let cancel = dialog::button(self, dialog::CANCEL_RECYCLE, tr("取消"), Tone::Quiet, true,
             move |host, cx| host.cancel_recycle_decision(operation, cx), frame, cx);
-        let confirm = dialog::button(self, dialog::RECYCLE, tr("确认移入回收站"), Tone::Primary, allowed,
+        let confirm = dialog::button(self, dialog::RECYCLE,
+            tr(if network > 0 { "operation.network_delete_button" } else { "确认移入回收站" }),
+            if network > 0 { Tone::Danger } else { Tone::Primary }, allowed,
             move |host, cx| {
                 let submitted = host.operations.update(cx, |hub, cx| {
                     if hub.operation_policy.pending_delete_operation() != Some(operation) { return false; }
@@ -207,6 +220,30 @@ impl Browser {
             .on_click(cx.listener(move|s,e:&ClickEvent,_,cx|{if !e.is_keyboard(){mouse(s,cx);}cx.stop_propagation();}))
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx|{if keyboard_focus.is_focused(w)&&matches!(e.keystroke.key.as_str(),"enter"|"space"){if !e.is_held{keyboard(s,cx);}cx.stop_propagation();}}));
         let close=semantic::element(close,91201,1,Role::Button,fm_settings::localization::tr("关闭"),Some(semantic::Route::Button{key:"operation-history-close",run}),Some(focus),frame);
+        let label = fm_settings::localization::tr("history.card.clear_records");
+        let clear_focus = self.semantic_focus(91202, cx);
+        let clear_run: semantic::Command = std::rc::Rc::new(|s, cx| {
+            s.history_panel.update(cx, |panel, cx| panel.clear_records(cx));
+        });
+        let mouse_clear = clear_run.clone();
+        let keyboard_clear = clear_run.clone();
+        let clear_key_focus = clear_focus.clone();
+        let clear = crate::chrome_ui::action_face("history-card-clear", label, None, true, count > 0, false, false, false, true, &t)
+            .track_focus(&clear_focus).tab_stop(count > 0)
+            .when(count > 0, |clear| clear
+                .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                    if !event.is_keyboard() { mouse_clear(s, cx); }
+                    cx.stop_propagation();
+                }))
+                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                    if clear_key_focus.is_focused(window) && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        if !event.is_held { keyboard_clear(s, cx); }
+                        cx.stop_propagation();
+                    }
+                })));
+        let clear = semantic::element(clear, 91202, 1, Role::Button, label,
+            Some(semantic::Route::Button { key: "operation-history-clear", run: clear_run }),
+            Some(clear_focus), frame).disabled(count == 0);
         let key_scroll=scroll.clone();
         let card=crate::notification_card::surface(&t,"operation-history-popup",geometry.width)
             .max_h(px(geometry.max_height)).p(px(padding)).gap(px(design.gap)).track_focus(&panel_focus)
@@ -231,7 +268,7 @@ impl Browser {
                     .font_family("Consolas").text_size(px(t.details_font_size))
                     .font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.accent))
                     .child(count.to_string()))
-                .child(div().flex_1()).child(close))
+                .child(div().flex_1()).child(clear).child(close))
             .child(div().relative().w_full().min_w_0().flex_none()
               .child(div().id("operation-history-scroll").w_full().pr(px(12.)).flex_none().min_h_0().max_h(px(geometry.body_max_height))
                 .overflow_y_scroll().track_scroll(&scroll)

@@ -20,6 +20,13 @@ impl Browser {
         let state = self.preferences.read(cx);
         let scope = memory::scope(&state.prefs);
         let enabled = state.sidebar_writable() && scope.is_ok();
+        let detail = if !state.sidebar_writable() {
+            state.read_only_reason.clone().unwrap_or_else(|| tr("当前配置只读").into())
+        } else if let Err(error) = &scope {
+            fm_settings::localization::format("settings.folder_view_memory_unreadable", &[("error", error.clone())])
+        } else {
+            tr("排序、列宽、视图模式").into()
+        };
         let selected = scope.unwrap_or(Scope::ThisFolder);
         let design = self.settings_design(cx);
         let t = self.theme.read(cx).clone();
@@ -39,7 +46,7 @@ impl Browser {
             div().w_full().flex().justify_end().child(group.finish(buttons)),
             cx,
         );
-        self.settings_content_row(tr("文件夹视图记忆"), tr("排序、列宽、视图模式"),
+        self.settings_content_row(tr("文件夹视图记忆"), &detail,
             width, width.min(360. * design.text_scale), actions.into_any_element(), cx)
     }
 }

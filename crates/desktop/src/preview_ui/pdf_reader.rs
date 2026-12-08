@@ -90,6 +90,10 @@ impl Images {
         self.cache.get_best(key).map(|(key, image)| (*key, image.clone()))
     }
 
+    fn overlapping_region(&mut self, key: &model::Key) -> Option<(model::Key, CachedImage)> {
+        self.cache.get_overlapping_region(key).map(|(key, image)| (*key, image.clone()))
+    }
+
     pub fn retry_failures(&mut self) {
         self.cache.retry_failures();
     }
@@ -428,11 +432,14 @@ impl Surface {
             };
             let mut visual = div().relative().size_full().overflow_hidden().child(background);
             for tile in tiles.iter().filter(|tile| tile.key.page == page.page) {
-                if let Some((_, detail)) = self.images.best(&tile.key) {
+                if let Some((key, detail)) = self.images.best(&tile.key)
+                    .or_else(|| self.images.overlapping_region(&tile.key))
+                {
+                    let region = super::pdf_reader_host::TileBox::for_page(page, key);
                     let edge = detail.actual_edge();
                     info.actual_edge = Some(info.actual_edge.unwrap_or(0).max(edge));
-                    visual = visual.child(div().absolute().left(px(tile.left)).top(px(tile.top))
-                        .w(px(tile.size.width)).h(px(tile.size.height))
+                    visual = visual.child(div().absolute().left(px(region.left)).top(px(region.top))
+                        .w(px(region.size.width)).h(px(region.size.height))
                         .child(img(detail.image).size_full().object_fit(ObjectFit::Fill)));
                 }
             }
@@ -448,8 +455,8 @@ impl Surface {
         content.into_any_element()
     }
 
-    /// Thumbnail entries use real separately decoded page images. Missing entries
-    /// have plain page labels; no synthetic preview bitmap is fabricated. Hosts
+    /// Use dedicated thumbnails first, then an already available whole page.
+    /// Hosts
     /// decorate the clickable entries with Button/selected/Invoke semantics and
     /// attach their keyboard focus policy; physical clicks call the same action.
     pub fn thumbnails(
@@ -471,10 +478,8 @@ impl Surface {
         let caption = colors::readable(theme.text, navigation, 4.5);
         let active_caption = colors::readable(theme.accent, selection, 4.5);
         for page in layout.pages.iter() {
-            let cached = self.images.get(&page.key).or_else(|| {
-                let fallback=model::Key{edge:1,..page.key};
-                self.images.get(&fallback)
-            });
+            let cached = self.images.best(&page.key)
+                .or_else(|| self.images.best(&model::Key { kind: model::Kind::Full, ..page.key }));
             let info = paint_info(page, cached.as_ref());
             let selected = page.page == selected_page;
             let number = page.page;

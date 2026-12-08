@@ -12,13 +12,29 @@ pub enum Group { Pins, Drives, Tags, Cloud, Tools }
 impl Group { pub const ALL:[Self;5]=[Self::Pins,Self::Drives,Self::Tags,Self::Cloud,Self::Tools]; }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudFolder { pub id: u64, pub label: String, pub directory: LocatedFile }
+
+fn deserialize_groups<'de, D, C>(deserializer: D) -> Result<C, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    C: FromIterator<Group>,
+{
+    let groups = Vec::<String>::deserialize(deserializer)?;
+    // Polish345 could save the experimental transfer group in both sidebar lists.
+    groups.into_iter()
+        .filter(|name| name != "devices")
+        .map(|name| Group::deserialize(serde::de::value::StringDeserializer::new(name)))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sidebar {
     /// Preferred expanded width in logical pixels. Narrow-window clipping is never saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
+    #[serde(deserialize_with = "deserialize_groups")]
     pub collapsed: BTreeSet<Group>,
+    #[serde(deserialize_with = "deserialize_groups")]
     pub order: Vec<Group>,
     pub retracted: bool,
     pub cloud_folders: Vec<CloudFolder>,
@@ -139,5 +155,22 @@ mod tests {
         assert_eq!(s, before);
         s.cloud_folders[0].directory.path = "relative".into();
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn polish345_sidebar_hides_transfer_without_discarding_other_settings() {
+        let prefs: crate::Preferences = serde_json::from_str(r#"{
+            "sidebar": {
+                "order": ["tools", "pins", "drives", "devices", "tags", "cloud"],
+                "collapsed": ["devices", "tags"]
+            },
+            "transfer": {"enabled": true}
+        }"#).unwrap();
+        prefs.validate().unwrap();
+        assert_eq!(prefs.sidebar.order, [Group::Tools, Group::Pins, Group::Drives, Group::Tags, Group::Cloud]);
+        assert_eq!(prefs.sidebar.collapsed, BTreeSet::from([Group::Tags]));
+        let saved = serde_json::to_value(prefs).unwrap();
+        assert_eq!(saved["transfer"]["enabled"], true);
+        assert!(serde_json::from_str::<Sidebar>(r#"{"collapsed":["unknown"]}"#).is_err());
     }
 }

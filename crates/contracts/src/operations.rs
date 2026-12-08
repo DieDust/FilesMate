@@ -25,6 +25,8 @@ pub enum FileCommand {
         format: NewFileFormat,
     },
     Recycle,
+    /// Only these source indices bypass the Windows Recycle Bin. Other items recycle normally.
+    DeleteNetwork { permanent: Vec<usize> },
     /// Recorded results from the Recycle Bin service. These commands cannot run as FileRequests.
     RestoreRecycleBin,
     EmptyRecycleBin,

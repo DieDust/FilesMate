@@ -1,5 +1,6 @@
 //! Type association icons. Native lookup is confined to a killable helper process.
 mod model;
+pub use model::resample_bgra;
 mod native;
 mod process;
 pub use model::{IconKey, MAX_EDGE, Pixels};

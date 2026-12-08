@@ -11,7 +11,8 @@ use std::{
 const REQUEST_BYTES: u64 = 128 * 1024;
 const FRAME_BYTES: u64 = 1_004_104;
 const PDF_HEADER_BYTES: usize = 4096;
-const PDF_FRAME_BYTES: u64 = (fm_platform_windows::pdf_preview::MAX_PNG_BYTES + 2 * PDF_HEADER_BYTES) as u64;
+const PDF_RASTER_BYTES: usize = fm_platform_windows::pdf_preview::MAX_PIXELS as usize * 4;
+const PDF_FRAME_BYTES: u64 = (PDF_RASTER_BYTES + PDF_HEADER_BYTES + 12) as u64;
 const MAGIC: &[u8; 8] = b"FMPRV001";
 static CHILDREN: AtomicUsize = AtomicUsize::new(0);
 static THUMBNAIL_CHILDREN: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +94,8 @@ struct Header {
     #[serde(default)]
     page_size: Option<(f32, f32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    raster_size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pdf_tile: Option<PdfTile>,
 }
 #[derive(Clone, Copy)]
@@ -100,7 +103,7 @@ enum DecodeKind { Pdf(u32), Poster, Office, Thumbnail }
 impl DecodeKind {
     fn limits(self) -> (u64, usize, usize) {
         match self {
-            Self::Pdf(_) => (PDF_FRAME_BYTES, PDF_HEADER_BYTES, fm_platform_windows::pdf_preview::MAX_PNG_BYTES),
+            Self::Pdf(_) => (PDF_FRAME_BYTES, PDF_HEADER_BYTES, PDF_RASTER_BYTES),
             _ => (FRAME_BYTES, 450_000, 1_000_000),
         }
     }
@@ -154,6 +157,7 @@ impl Metrics {
 #[derive(Debug)]
 pub struct Frame {
     pub png: Vec<u8>,
+    pub pdf_pixels: Option<crate::Pixels>,
     pub pages: u32,
     pub page: u32,
     pub text: Option<String>,
@@ -177,7 +181,18 @@ pub fn render_sized(
     observe: &mut impl FnMut(Metrics),
 ) -> io::Result<Frame> {
     fm_platform_windows::pdf_preview::validate_edge(edge)?;
-    render_pdf(file, page, crate::PdfOptions { edge, ..Default::default() }, cancel, observe)
+    let mut frame = render_pdf(file, page, crate::PdfOptions { edge, ..Default::default() }, cancel, observe)?;
+    // Keep the PNG response for callers of this public adapter. The preview reader uses the raw raster.
+    if let Some(mut pixels) = frame.pdf_pixels.take() {
+        use image::{ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}};
+        for pixel in pixels.bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        PngEncoder::new_with_quality(&mut frame.png, CompressionType::Fast, FilterType::Sub)
+            .write_image(&pixels.bgra, pixels.width, pixels.height, image::ExtendedColorType::Rgba8)
+            .map_err(io::Error::other)?;
+    }
+    Ok(frame)
 }
 pub(crate) fn render_pdf(file: &LocatedFile, page: u32, options: crate::PdfOptions,
     cancel: &Cancel, observe: &mut impl FnMut(Metrics)) -> io::Result<Frame> {
@@ -249,7 +264,7 @@ fn render_kind(
     let (bytes, successful_exit) = exchange(request_bytes, frame_limit, thumbnail_edge.is_some(),
         if thumbnail_edge.is_some() { "View thumbnail" } else if office { "Office bounded content" }
         else if poster { "Windows thumbnail" } else { "PDFium 157.0.8100.0" }, cancel, observe)?;
-    decode_response(&bytes, &request, successful_exit)
+    decode_response(bytes, &request, successful_exit)
 }
 /// Shared child boundary for image schema 1 and bounded PDF metadata schema 2.
 pub(crate) fn exchange(request_bytes: Vec<u8>, frame_limit: u64, thumbnail: bool,
@@ -338,13 +353,13 @@ pub(crate) fn exchange(request_bytes: Vec<u8>, frame_limit: u64, thumbnail: bool
     let bytes = outcome.resolve(read)?;
     Ok((bytes, true))
 }
-fn decode_response(bytes: &[u8], request: &Request, successful_exit: bool) -> io::Result<Frame> {
+fn decode_response(mut bytes: Vec<u8>, request: &Request, successful_exit: bool) -> io::Result<Frame> {
     if !successful_exit { return Err(crate::decoder_failure::process_exit(None, None)); }
     let kind = request_kind(request)?;
-    let (frame_limit, header_limit, png_limit) = kind.limits();
+    let (frame_limit, header_limit, body_limit) = kind.limits();
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
     if bytes.len() as u64 > frame_limit { return Err(invalid("decoder frame exceeds message budget")); }
-    let mut input = Cursor::new(bytes);
+    let mut input = Cursor::new(bytes.as_slice());
     let mut magic = [0; 8];
     crate::decoder_failure::read_exact(&mut input, &mut magic, "消息标识")?;
     if &magic != MAGIC { return Err(invalid("invalid decoder frame version")); }
@@ -362,29 +377,44 @@ fn decode_response(bytes: &[u8], request: &Request, successful_exit: bool) -> io
         || (request.office && (h.length != 0 || h.text.is_none()) && h.error.is_none()) {
         return Err(invalid("obsolete or incompatible decoder response"));
     }
-    if h.length > png_limit { return Err(invalid("decoder image exceeds budget")); }
+    if h.length > body_limit { return Err(invalid("decoder image exceeds budget")); }
     if h.error.is_some() {
-        if h.length != 0 || h.pages != 0 || h.text.is_some() || h.page_size.is_some()
+        if h.length != 0 || h.pages != 0 || h.text.is_some() || h.page_size.is_some() || h.raster_size.is_some()
             || input.position() != bytes.len() as u64 {
             return Err(invalid("invalid decoder error response"));
         }
         return Err(io::Error::other(h.error.unwrap()));
     }
-    match kind {
-        DecodeKind::Pdf(_) => {
+    let body_start = input.position() as usize;
+    if bytes.len().checked_sub(body_start) != Some(h.length) {
+        return Err(invalid("invalid decoder frame length"));
+    }
+    let raster_size = match kind {
+        DecodeKind::Pdf(edge) => {
             let (width, height) = h.page_size.ok_or_else(|| invalid("PDF page dimensions are missing"))?;
             fm_platform_windows::pdf_preview::validate_page_size(width, height)?;
             if h.pages == 0 || h.page >= h.pages { return Err(invalid("PDF response page is out of range")); }
+            let (width, height) = h.raster_size.ok_or_else(|| invalid("PDF raster dimensions are missing"))?;
+            fm_platform_windows::pdf_preview::validate_raster(width, height, edge)?;
+            if (u64::from(width) * u64::from(height) * 4) != h.length as u64 {
+                return Err(invalid("invalid PDF raster length"));
+            }
+            Some((width, height))
         }
-        _ if h.page_size.is_some() || h.pages != 0 => return Err(invalid("non-PDF response contains PDF metadata")),
-        _ => {}
-    }
-    let mut png = vec![0; h.length];
-    crate::decoder_failure::read_exact(&mut input, &mut png, "图像内容")?;
-    if input.position() != bytes.len() as u64 { return Err(invalid("invalid decoder frame tail")); }
-    if let DecodeKind::Pdf(edge) = kind { fm_platform_windows::pdf_preview::validate_png(&png, edge)?; }
-    Ok(Frame { png, pages: h.pages, page: h.page, text: h.text, page_size: h.page_size })
-
+        _ if h.page_size.is_some() || h.raster_size.is_some() || h.pages != 0 => {
+            return Err(invalid("non-PDF response contains PDF metadata"));
+        }
+        _ => None,
+    };
+    // Strip the wire header from the same allocation and charge only the final raster.
+    drop(bytes.drain(..body_start));
+    bytes.shrink_to_fit();
+    let (png, pdf_pixels) = if let Some((width, height)) = raster_size {
+        (Vec::new(), Some(crate::Pixels { width, height, bgra: bytes }))
+    } else {
+        (bytes, None)
+    };
+    Ok(Frame { png, pdf_pixels, pages: h.pages, page: h.page, text: h.text, page_size: h.page_size })
 }
 fn windows_handle(
     raw: std::os::windows::io::RawHandle,
@@ -410,6 +440,7 @@ pub fn worker() -> i32 {
     if request.schema != 1 { return 2; }
     let kind = match request_kind(&request) { Ok(kind) => kind, Err(_) => return 2 };
     let mut pdf_source_io=None;
+    let mut raster_size = None;
     let result: io::Result<(Vec<u8>, u32, Option<String>, Option<(f32, f32)>)> = match kind {
         DecodeKind::Thumbnail => crate::thumbnails::worker_png(&request.file, request.thumbnail_edge.unwrap())
             .map(|bytes| (bytes, 0, None, None)),
@@ -430,38 +461,33 @@ pub fn worker() -> i32 {
         DecodeKind::Poster => fm_platform_windows::thumbnail_preview::render(&request.file)
             .map(|bytes| (bytes, 0, None, None)),
         DecodeKind::Pdf(edge) => (|| {
-            use image::ImageEncoder;
-            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
             let doc=crate::pdf_engine::Document::open(&request.file)?;
-            let mut frame=doc.raster(request.page,edge,request.pdf_tile)?;
+            let frame=doc.raster(request.page,edge,request.pdf_tile)?;
+            fm_platform_windows::pdf_preview::validate_raster(frame.width, frame.height, edge)?;
             let stats=doc.io_stats();pdf_source_io=Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
-            for pixel in frame.bgra.chunks_exact_mut(4) {pixel.swap(0,2);}
-            let mut png=Vec::new();
-            PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
-                .write_image(&frame.bgra, frame.width, frame.height, image::ExtendedColorType::Rgba8)
-                .map_err(io::Error::other)?;
-            Ok((png,frame.pages,None,Some((frame.width_dip,frame.height_dip))))
+            raster_size = Some((frame.width, frame.height));
+            Ok((frame.bgra, frame.pages, None, Some((frame.width_dip, frame.height_dip))))
         })(),
     };
-    let (png, pages, text, page_size, error) = match result {
-        Ok((png, pages, text, page_size)) => (png, pages, text, page_size, None),
+    let (body, pages, text, page_size, error) = match result {
+        Ok((body, pages, text, page_size)) => (body, pages, text, page_size, None),
         Err(error) => (vec![], 0, None, None, Some(error.to_string().chars().take(512).collect::<String>())),
     };
     let header = Header {
-        schema: 1, nonce: request.nonce, page: request.page, pages, length: png.len(), error, text,
-        pdf_edge: request.pdf_edge, page_size, pdf_tile: request.pdf_tile,
+        schema: 1, nonce: request.nonce, page: request.page, pages, length: body.len(), error, text,
+        pdf_edge: request.pdf_edge, page_size, raster_size, pdf_tile: request.pdf_tile,
     };
     let mut wire=match serde_json::to_value(&header){Ok(value)=>value,Err(_)=>return 3};
     if let Some(stats)=pdf_source_io{wire.as_object_mut().unwrap().insert("pdf_source_io".into(),stats);}
     let bytes = match serde_json::to_vec(&wire) { Ok(bytes) => bytes, Err(_) => return 3 };
-    let (frame_limit, header_limit, png_limit) = kind.limits();
-    if bytes.len() > header_limit || png.len() > png_limit
-        || (MAGIC.len() + 4 + bytes.len() + png.len()) as u64 > frame_limit { return 3; }
+    let (frame_limit, header_limit, body_limit) = kind.limits();
+    if bytes.len() > header_limit || body.len() > body_limit
+        || (MAGIC.len() + 4 + bytes.len() + body.len()) as u64 > frame_limit { return 3; }
     let mut output = std::io::stdout();
     if output.write_all(MAGIC)
         .and_then(|_| output.write_all(&(bytes.len() as u32).to_le_bytes()))
         .and_then(|_| output.write_all(&bytes))
-        .and_then(|_| output.write_all(&png))
+        .and_then(|_| output.write_all(&body))
         .and_then(|_| output.flush()).is_err() { return 4; }
     0
 }

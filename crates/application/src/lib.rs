@@ -753,7 +753,7 @@ pub fn location_changes(report: &FileReport) -> Vec<LocationChange> {
                     source,
                     destination: i.destination.clone(),
                 }),
-                FileCommand::Recycle => Some(LocationChange {
+                FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => Some(LocationChange {
                     source,
                     destination: None,
                 }),
@@ -1195,7 +1195,7 @@ impl Runtime {
     }
     pub fn rebind(
         &self,
-        requests: Vec<(Ticket, LocatedFile)>,
+        mut requests: Vec<(Ticket, LocatedFile, Cancel)>,
         changes: Vec<LocationChange>,
     ) -> Result<(), String> {
         let permit = self.rebind_permit().ok_or("目录身份验证后台暂忙")?;
@@ -1204,20 +1204,29 @@ impl Runtime {
             .name("fm-root-bindings".into())
             .spawn(move || {
                 let _permit = permit;
-                for (ticket, file) in requests {
+                requests.sort_by_key(|(_, file, _)| file_reads().paused(&file.path, false));
+                for (ticket, file, cancel) in requests {
+                    if cancel.is_cancelled() { continue; }
                     let trace=root_binding_diagnostics::Trace::new(ticket,&file);
                     trace.start();
-                    let result = (|| {
-                        let _read = file_reads().enter(&file.path, false, &Cancel::default())
-                            .map_err(|message| {trace.event("binding.read_admission",&file.path,
-                                serde_json::json!({"origin":"product","raw_os_error":null,"message":message}));message})?;
-                        resolve_root_observed(file, &changes,Some(&trace))
-                    })();
+                    let result = loop {
+                        let read = match file_reads().enter_after_pause(&file.path, false, &cancel) {
+                            Ok(read) => read,
+                            Err(message) => {
+                                trace.event("binding.read_admission",&file.path,
+                                    serde_json::json!({"origin":"product","raw_os_error":null,"message":message}));
+                                break Err(message);
+                            }
+                        };
+                        let result = resolve_root_observed(file.clone(), &changes, Some(&trace));
+                        if !read.cancel.is_cancelled() || cancel.is_cancelled() { break result; }
+                    };
+                    if cancel.is_cancelled() { continue; }
                     trace.finish(&result);
                     let delivered = send(
                         &tx,
                         Event::RootBinding { ticket, result },
-                        &Cancel::default(),
+                        &cancel,
                     );
                     trace.event("binding_reply_sent",&trace.captured_path(),serde_json::json!({"delivered":delivered}));
                 }

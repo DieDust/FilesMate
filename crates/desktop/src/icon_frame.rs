@@ -3,36 +3,7 @@
 //! RGB in zero-alpha guard pixels is not visible; it prevents a black bilinear fringe.
 
 pub(super) fn prepare(bytes: &[u8], width: usize, height: usize, edge: usize) -> Option<(usize, usize, Vec<u8>)> {
-    if width == 0 || height == 0 || width > 1024 || height > 1024
-        || !(1..=256).contains(&edge) || bytes.len() != width * height * 4 { return None; }
-    // Existing SVGs are rendered above their target size. Never enlarge raster art.
-    let scale = (edge as f64 / width.max(height) as f64).min(1.);
-    let w = (width as f64 * scale).round().max(1.) as usize;
-    let h = (height as f64 * scale).round().max(1.) as usize;
-    let mut out = if (w, h) == (width, height) { bytes.to_vec() } else {
-        let mut out = vec![0; w * h * 4];
-        let sx = width as f64 / w as f64;
-        let sy = height as f64 / h as f64;
-        for y in 0..h { for x in 0..w {
-            let (left, right, top, bottom) = (x as f64*sx, (x+1) as f64*sx, y as f64*sy, (y+1) as f64*sy);
-            let mut color = [0.; 3];
-            let mut alpha = 0.;
-            for iy in top.floor() as usize..(bottom.ceil() as usize).min(height) {
-                for ix in left.floor() as usize..(right.ceil() as usize).min(width) {
-                    let weight = (right.min((ix+1) as f64)-left.max(ix as f64))
-                        * (bottom.min((iy+1) as f64)-top.max(iy as f64));
-                    let p = &bytes[(iy*width+ix)*4..][..4];
-                    let covered = weight * p[3] as f64;
-                    alpha += covered;
-                    for c in 0..3 { color[c] += p[c] as f64 * covered; }
-                }
-            }
-            let p = &mut out[(y*w+x)*4..][..4];
-            p[3] = (alpha/(sx*sy)).round().clamp(0.,255.) as u8;
-            if alpha > 0. { for c in 0..3 { p[c] = (color[c]/alpha).round().clamp(0.,255.) as u8; } }
-        }}
-        out
-    };
+    let (w, h, mut out) = fm_platform_windows::system_icons::resample_bgra(bytes, width, height, edge)?;
     // Only immediately adjacent transparent texels receive RGB. Nonzero-alpha
     // pixels, including genuine Shell shadows, are unchanged by this step.
     let source = out.clone();

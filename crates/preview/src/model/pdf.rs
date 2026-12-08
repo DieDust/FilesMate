@@ -59,23 +59,41 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderKey { pub revision: u64, pub page: u32, pub rotation: Rotation, pub edge: u32 }
 
-/// One rectangular grid cell in the rotated page's display orientation.
+/// A rectangular region on a grid in the rotated page's display orientation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Tile {
     pub column: u16,
     pub row: u16,
     pub columns: u16,
     pub rows: u16,
+    #[serde(default = "one_cell")]
+    pub column_span: u16,
+    #[serde(default = "one_cell")]
+    pub row_span: u16,
 }
+const fn one_cell() -> u16 { 1 }
+
 impl Tile {
     pub const MAX_COUNT: u16 = 1024;
 
     pub fn valid(self) -> bool {
         (1..=Self::MAX_COUNT).contains(&self.columns)
             && (1..=Self::MAX_COUNT).contains(&self.rows)
-            && (self.columns > 1 || self.rows > 1)
-            && self.column < self.columns
-            && self.row < self.rows
+            && self.column_span > 0 && self.row_span > 0
+            && u32::from(self.column) + u32::from(self.column_span) <= u32::from(self.columns)
+            && u32::from(self.row) + u32::from(self.row_span) <= u32::from(self.rows)
+            && (self.column_span < self.columns || self.row_span < self.rows)
+    }
+
+    pub fn bounds(self) -> [f32; 4] {
+        let columns = f32::from(self.columns);
+        let rows = f32::from(self.rows);
+        [
+            f32::from(self.column) / columns,
+            f32::from(self.row) / rows,
+            (f32::from(self.column) + f32::from(self.column_span)) / columns,
+            (f32::from(self.row) + f32::from(self.row_span)) / rows,
+        ]
     }
 }
 

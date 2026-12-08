@@ -32,6 +32,8 @@ pub enum HistoryAction {
     RedoOperation(u64),
     RedoSettings(u64),
     UndoWorkspace(WorkspaceKey),
+    RemoveWorkspaceRecord(WorkspaceKey),
+    ClearRecords,
     Cancel,
     Open(LocatedFile),
     Locate(LocatedFile),
@@ -55,7 +57,7 @@ pub struct JournalReview {
     pub review: RecoveryReview,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkspaceKey {
     DeletedTag(i64),
     ClosedTab(u64),
@@ -102,6 +104,8 @@ pub struct HistoryPanel {
     scroll_grab:std::rc::Rc<std::cell::Cell<Option<f32>>>,
     selected: Option<u64>,
     hidden_records: std::collections::BTreeMap<selection::Pick, Vec<u8>>,
+    cleared_receipts: std::collections::BTreeSet<(selection::Key, Option<u64>)>,
+    hidden_workspace: std::collections::BTreeSet<WorkspaceKey>,
     pending_hide: Option<(selection::Key,u64)>,
     receipt_selection:selection::Selection,
     pending_reveal: Option<(selection::Key, ScrollAnchor)>,
@@ -143,6 +147,8 @@ impl HistoryPanel {
             scroll_grab:Default::default(),
             selected: None,
             hidden_records: Default::default(),
+            cleared_receipts: Default::default(),
+            hidden_workspace: Default::default(),
             pending_hide: None,
             receipt_selection:Default::default(),
             pending_reveal: None,
@@ -212,6 +218,9 @@ impl HistoryPanel {
             records.retain(|pick, content| selection::picked_content(&snapshot.recent, *pick)
                 .as_deref() == Some(content.as_slice()));
         }
+        self.cleared_receipts.retain(|identity| snapshot.recent.iter()
+            .any(|entry| (selection::key(entry), entry.recorded_at_ms) == *identity));
+        self.hidden_workspace.retain(|key| self.workspace_records.iter().any(|entry| entry.key == *key));
         if before!=self.receipt_selection.key {self.pending_hide=None;}
         self.selected=self.receipt_selection.key.map(|k|k.0);
         if before!=self.receipt_selection.key{self.file_page=0;}
@@ -235,7 +244,19 @@ impl HistoryPanel {
                 return;
             }
             HistoryAction::CancelHide => { self.pending_hide = None; cx.notify(); return; }
-            HistoryAction::RestoreHidden => { self.hidden_records.clear(); cx.notify(); return; }
+            HistoryAction::RestoreHidden => {
+                self.hidden_records.clear();
+                self.cleared_receipts.clear();
+                self.hidden_workspace.clear();
+                cx.notify();
+                return;
+            }
+            HistoryAction::RemoveWorkspaceRecord(key @ WorkspaceKey::DeletedTag(_)) => {
+                self.hidden_workspace.insert(key);
+                cx.emit(action);
+                cx.notify();
+                return;
+            }
             HistoryAction::ToggleRecoveryTools => { self.recovery_tools = !self.recovery_tools; cx.notify(); return; }
             HistoryAction::SelectReceipt(key, revision) => {
                 if !self.snapshot.as_ref().is_some_and(|s| self.receipt_selection.toggle_at(&s.recent, key, revision)) {
@@ -379,9 +400,32 @@ impl HistoryPanel {
             self.selected = None;
         }
     }
+    pub(crate) fn clear_records(&mut self, cx: &mut Context<Self>) {
+        if self.record_count() == 0 { return; }
+        if let Some(snapshot) = &self.snapshot {
+            self.cleared_receipts.extend(snapshot.recent.iter()
+                .map(|entry| (selection::key(entry), entry.recorded_at_ms)));
+        }
+        self.hidden_workspace.extend(self.workspace_records.iter()
+            .filter_map(|entry| matches!(entry.key, WorkspaceKey::DeletedTag(_)).then_some(entry.key)));
+        self.hidden_records.clear();
+        self.picked_records.clear();
+        self.pending_hide = None;
+        self.pending_reveal = None;
+        self.receipt_selection.clear();
+        self.selected = None;
+        self.file_page = 0;
+        self.feedback = None;
+        self.scroll.set_offset(Point::default());
+        cx.emit(HistoryAction::ClearRecords);
+        cx.notify();
+    }
+    fn has_hidden_records(&self) -> bool {
+        !self.hidden_records.is_empty() || !self.cleared_receipts.is_empty() || !self.hidden_workspace.is_empty()
+    }
     fn record_hidden(&self, entry: &HistoryEntry) -> bool {
         let key = selection::key(entry);
-        self.hidden_records.contains_key(&(key, None))
+        self.cleared_receipts.contains(&(key, entry.recorded_at_ms)) || self.hidden_records.contains_key(&(key, None))
             || !entry.report.items.is_empty() && (0..entry.report.items.len())
                 .all(|index| self.hidden_records.contains_key(&(key, Some(index))))
     }
@@ -473,7 +517,7 @@ pub(crate) fn operation_glyph(kind: FileOperationKind) -> crate::ui_catalog::Gly
     match kind {
         FileOperationKind::Copy => Glyph::Copy,
         FileOperationKind::Move | FileOperationKind::CreateFolder => Glyph::Folder,
-        FileOperationKind::Recycle => Glyph::Recycle,
+        FileOperationKind::Recycle | FileOperationKind::Delete => Glyph::Recycle,
         FileOperationKind::Undo | FileOperationKind::Redo => Glyph::History,
         FileOperationKind::Rename | FileOperationKind::BatchRename | FileOperationKind::CreateFile => Glyph::Document,
     }
@@ -501,6 +545,7 @@ fn command_label(command: &FileCommand) -> &'static str {
         FileCommand::Create { .. } => fm_settings::localization::tr("新建文件"),
         FileCommand::CreateFromTemplate { format, .. } => fm_settings::localization::tr(format.label()),
         FileCommand::Recycle => fm_settings::localization::tr("移到回收站"),
+        FileCommand::DeleteNetwork { .. } => fm_settings::localization::tr("operation.network_delete"),
         FileCommand::RestoreRecycleBin => fm_settings::localization::tr("恢复所选"),
         FileCommand::EmptyRecycleBin => fm_settings::localization::tr("清空回收站"),
         FileCommand::Undo => fm_settings::localization::tr("撤销"),
@@ -594,7 +639,7 @@ impl HistoryPanel {
                 .child(self.row_action(9_720_011, tr("history.card.clear_selection"), HistoryAction::ClearPickedRecords, true, t, cx))
                 .child(self.row_action(9_720_012, tr("history.card.hide_selected"), HistoryAction::HidePickedRecords, true, t, cx))))
             .child(rows);
-        if !self.hidden_records.is_empty(){root=root.child(self.row_action(9_720_010,tr("history.card.show_hidden"),HistoryAction::RestoreHidden,true,t,cx));}
+        if self.has_hidden_records(){root=root.child(self.row_action(9_720_010,tr("history.card.show_hidden"),HistoryAction::RestoreHidden,true,t,cx));}
         let interrupted = self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown)
             || self.journals.iter().any(|j| j.review.snapshot.as_ref()
                 .is_some_and(|s| s.outcome_unknown || !s.shell_recovery.is_empty()));

@@ -1,11 +1,7 @@
-//! Always-on lightweight Diagnostic Flight Recorder & Interactive Debug Console.
+//! Interactive diagnostics with per-session opt-in recording.
 //!
-//! Architecture inspired by VS Code Developer Logs / JetBrains Diagnostic Bundles:
-//! - Always-on bounded in-memory ring buffer (1,500 structured events, ~300 KiB RAM,
-//!   zero disk I/O when Detailed Debug Mode is off) so non-reproducible bugs can STILL
-//!   be captured immediately after they happen.
-//! - Toggleable "详细调试模式 (持久化落盘)" that streams every event as rolling JSONL
-//!   under `%LOCALAPPDATA%\FilesMate\diagnostics\` (max 5 files x 4 MiB, auto-pruned).
+//! Enabling Detailed Debug Mode records up to 1,500 recent events in memory and
+//! writes rolling JSONL under `%LOCALAPPDATA%\FilesMate\diagnostics\`.
 //! - Live state snapshot collector across all open FilesMate windows/panes/tabs
 //!   (directory path, rows, cache_len, pending_pages, relocating, ticket, revision, state).
 //! - One-click export of a self-contained report folder (`SUMMARY.md` + `events.jsonl`
@@ -133,7 +129,7 @@ struct Recorder {
 impl Recorder {
     fn new() -> Self {
         Self {
-            started: Instant::now(),
+            started: APP_STARTED.get().copied().unwrap_or_else(Instant::now),
             next_seq: 1,
             events: VecDeque::with_capacity(512),
             snapshots: BTreeMap::new(),
@@ -144,10 +140,9 @@ impl Recorder {
 }
 
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
+static APP_STARTED: OnceLock<Instant> = OnceLock::new();
 static DEBUG_MODE: AtomicBool = AtomicBool::new(false);
-static DEBUG_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(1);
-static ANOMALY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct BrowserRegistry {
@@ -167,37 +162,8 @@ pub(crate) fn diagnostics_dir() -> PathBuf {
     base.join("FilesMate").join("diagnostics")
 }
 
-fn flag_path() -> PathBuf {
-    diagnostics_dir().join("debug-mode.flag")
-}
-
-/// Initialize persisted debug-mode preference once at startup.
 pub(crate) fn init() {
-    if DEBUG_INITIALIZED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let enabled = flag_path().is_file();
-    DEBUG_MODE.store(enabled, Ordering::Release);
-    if enabled {
-        let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
-        open_fresh_log_locked(&mut rec);
-    }
-    emit(
-        Category::Window,
-        "app.startup",
-        format!(
-            "FilesMate 启动完成（版本 {}，详细调试{}）",
-            crate::diagnostics::VERSION,
-            if enabled { "已开启" } else { "关闭" }
-        ),
-        format!(
-            "pid={} debug_mode={} elevated={}",
-            std::process::id(),
-            enabled,
-            is_elevated_safe()
-        ),
-        None,
-    );
+    let _ = APP_STARTED.set(Instant::now());
 }
 
 fn is_elevated_safe() -> bool {
@@ -221,49 +187,26 @@ pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
 }
 
-#[inline]
-pub(crate) fn anomaly_count() -> u64 {
-    ANOMALY_COUNT.load(Ordering::Relaxed)
-}
-
 pub(crate) fn set_debug_mode(enabled: bool) {
-    DEBUG_INITIALIZED.store(true, Ordering::Release);
+    let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
     let prev = DEBUG_MODE.swap(enabled, Ordering::AcqRel);
-    let dir = diagnostics_dir();
-    let _ = fs::create_dir_all(&dir);
-    let flag = flag_path();
     if enabled {
-        let _ = fs::write(&flag, b"enabled\n");
-        let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
         if rec.log_path.is_none() {
             open_fresh_log_locked(&mut rec);
         }
-        drop(rec);
-        if !prev {
-            emit(
-                Category::Action,
-                "diagnostics.debug_mode",
-                "已开启详细调试模式（实时落盘 JSONL 日志）",
-                format!("dir={}", dir.display()),
-                None,
-            );
-        }
     } else {
-        let _ = fs::remove_file(&flag);
-        {
-            let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
-            rec.log_path = None;
-            rec.log_bytes = 0;
-        }
-        if prev {
-            emit(
-                Category::Action,
-                "diagnostics.debug_mode",
-                "已关闭详细调试模式（仅保留内存黑匣子记录）",
-                String::new(),
-                None,
-            );
-        }
+        rec.log_path = None;
+        rec.log_bytes = 0;
+    }
+    drop(rec);
+    if enabled && !prev {
+        emit(
+            Category::Action,
+            "diagnostics.debug_mode",
+            "已开启详细调试模式（实时落盘 JSONL 日志）",
+            format!("dir={}", diagnostics_dir().display()),
+            None,
+        );
     }
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
@@ -434,8 +377,7 @@ fn open_fresh_log_locked(rec: &mut Recorder) {
     rec.log_bytes = 0;
 }
 
-/// Record a structured diagnostic event into the always-on ring buffer
-/// (and immediately persist to rolling JSONL if Detailed Debug Mode is ON).
+/// Record a structured diagnostic event while Detailed Debug Mode is enabled.
 pub(crate) fn emit(
     category: Category,
     event: impl Into<String>,
@@ -443,8 +385,14 @@ pub(crate) fn emit(
     detail: impl Into<String>,
     path: Option<String>,
 ) {
-    let (ts_ms, time_label) = format_local_hms_ms();
+    if !is_debug_mode() {
+        return;
+    }
     let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
+    if !is_debug_mode() {
+        return;
+    }
+    let (ts_ms, time_label) = format_local_hms_ms();
     let seq = rec.next_seq;
     rec.next_seq = rec.next_seq.wrapping_add(1);
     let uptime_ms = rec.started.elapsed().as_millis() as u64;
@@ -459,20 +407,15 @@ pub(crate) fn emit(
         detail: detail.into(),
         path,
     };
-    if category == Category::Anomaly {
-        ANOMALY_COUNT.fetch_add(1, Ordering::Relaxed);
+    if rec.log_path.is_none() || rec.log_bytes >= MAX_LOG_FILE_BYTES {
+        open_fresh_log_locked(&mut rec);
     }
-    if is_debug_mode() {
-        if rec.log_path.is_none() || rec.log_bytes >= MAX_LOG_FILE_BYTES {
-            open_fresh_log_locked(&mut rec);
-        }
-        if let Some(log_path) = rec.log_path.clone() {
-            if let Ok(mut bytes) = serde_json::to_vec(&entry) {
-                bytes.push(b'\n');
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                    if f.write_all(&bytes).is_ok() {
-                        rec.log_bytes = rec.log_bytes.saturating_add(bytes.len() as u64);
-                    }
+    if let Some(log_path) = rec.log_path.clone() {
+        if let Ok(mut bytes) = serde_json::to_vec(&entry) {
+            bytes.push(b'\n');
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                if f.write_all(&bytes).is_ok() {
+                    rec.log_bytes = rec.log_bytes.saturating_add(bytes.len() as u64);
                 }
             }
         }
@@ -534,7 +477,6 @@ pub(crate) fn snapshot_events() -> Vec<DiagEvent> {
 pub(crate) fn clear_events() {
     let mut rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
     rec.events.clear();
-    ANOMALY_COUNT.store(0, Ordering::Relaxed);
     REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -690,7 +632,7 @@ pub(crate) fn export_report_to(
     ));
     md.push_str(&format!(
         "- **详细调试落盘**：{}\n",
-        if is_debug_mode() { "已开启" } else { "未开启（内存黑匣子）" }
+        if is_debug_mode() { "已开启" } else { "已关闭" }
     ));
     md.push_str(&format!(
         "- **路径隐私脱敏**：{}\n",
@@ -901,6 +843,9 @@ impl DiagnosticsView {
     }
 
     fn trigger_mark_issue(&mut self, cx: &mut Context<Self>) {
+        if !is_debug_mode() {
+            return;
+        }
         let snap = collect_workspace_snapshot(cx);
         let tab_count: usize = snap.iter().map(|w| w.tabs.len()).sum();
         let blank_tabs: usize = snap
@@ -1212,7 +1157,7 @@ impl Render for DiagnosticsView {
                                                     .child(if debug_on {
                                                         "详细落盘记录中"
                                                     } else {
-                                                        "黑匣子常驻（内存）"
+                                                        "详细调试已关闭"
                                                     }),
                                             ),
                                     )
@@ -1472,7 +1417,7 @@ impl Render for DiagnosticsView {
                                         .child(format!("检测到 {live_blank_count} 个空白缓存标签")),
                                 )
                             })
-                            .child(
+                            .when(debug_on, |row| row.child(
                                 div()
                                     .id("diag-mark-issue")
                                     .h(px(26.))
@@ -1491,7 +1436,7 @@ impl Render for DiagnosticsView {
                                         view.trigger_mark_issue(cx);
                                     }))
                                     .child("★ 标记问题时刻"),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("diag-open-log-dir")
@@ -1603,7 +1548,11 @@ impl Render for DiagnosticsView {
                                 .items_center()
                                 .justify_center()
                                 .text_color(rgb(t.muted))
-                                .child("暂无匹配的诊断事件"),
+                                .child(if !debug_on && total_events == 0 {
+                                    "开启详细调试后，这里会显示新记录"
+                                } else {
+                                    "暂无匹配的诊断事件"
+                                }),
                         )
                     })
                     .children(display_rows.into_iter().map(|ev| {
@@ -1719,7 +1668,7 @@ impl Render for DiagnosticsView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child("提示：遇到偶发问题可直接点击「★ 标记问题时刻」并「一键导出诊断报告」发给开发者；点击任意日志行可复制完整 JSON。"),
+                            .child("开启详细调试后，复现问题并标记发生时刻，再导出诊断报告。"),
                     )
                     .child(
                         div()
