@@ -961,13 +961,24 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
             }
             // Whole NTFS drives exclusively use the fast MFT + USN watcher (`ntfs_usn.rs`),
             // never legacy `ReadDirectoryChangesW` handles — avoid polling the Named Pipe every 80ms!
-            let (ntfs_usn_active, ntfs_volume) = {
+            // Still initialize `watching = Some(false)` once so fresh whole-drive MFT builds do not
+            // wait forever on `watcher_initialized` before `ntfs_usn` activates after baseline ready.
+            let (ntfs_usn_active, ntfs_volume, watching_initialized) = {
                 let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                (guard[index].overlay.active, guard[index].status.ntfs_volume)
+                let mail = &guard[index];
+                (mail.overlay.active, mail.status.ntfs_volume, mail.watching.is_some())
             };
             if ntfs_usn_active || (scope.is_whole_drive() && ntfs_volume) {
                 if watch.is_some() {
                     *watch = None;
+                }
+                if !ntfs_usn_active && !watching_initialized {
+                    shared.edit(|mail| {
+                        if mail[index].watching.is_none() {
+                            mail[index].watching = Some(false);
+                            mail[index].status.watching = false;
+                        }
+                    });
                 }
                 continue;
             }

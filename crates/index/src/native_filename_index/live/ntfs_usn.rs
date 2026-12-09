@@ -350,6 +350,11 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             mail.status.ntfs_mode = mode;
             mail.watching = Some(true);
             mail.status.watching = true;
+            if mail.status.detail.as_deref()
+                == Some("Change notifications are unavailable. The source is checked periodically.")
+            {
+                mail.status.detail = None;
+            }
             let usn = mail
                 .overlay
                 .memory_cursor
@@ -1031,5 +1036,21 @@ mod tests {
         let legacy_json = r#"{"root":"C:\\","root_id":1,"source":{"Live":{"directory":{"volume":1,"object":5},"excluded":[],"journal_volume":null,"network":false}},"checkpoint":null,"revision":1,"indexed_entries":10}"#;
         let legacy: State = serde_json::from_str(legacy_json).unwrap();
         assert!(store::saved_pending_rescan_dirs(&legacy).is_empty());
+    }
+
+    #[test]
+    fn fresh_whole_drive_ntfs_watch_skip_initializes_watching_so_first_build_cannot_deadlock() {
+        let scope = test_scope();
+        let mut mail = Mailbox::new(&scope);
+        let sched = super::super::ReconcileSchedule::new();
+        let now = Instant::now();
+        assert!(scope.is_whole_drive());
+        assert!(!mail.status.ready);
+        // Before `watch_roots` marks watching initialized, `wants_reconcile` waits for watcher init.
+        assert!(!mail.wants_reconcile(false, &sched, now));
+        // Once `watch_roots` skips ReadDirectoryChangesW for whole NTFS drives, it sets
+        // `watching = Some(false)`, unblocking the initial MFT baseline build immediately.
+        mail.watching = Some(false);
+        assert!(mail.wants_reconcile(false, &sched, now));
     }
 }
