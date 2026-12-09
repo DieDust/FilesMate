@@ -164,21 +164,13 @@ impl Browser {
   }
   self.directory_marquee.pending.as_ref().and_then(|p|self.interaction_key(index).and_then(|key|p.selected(index,&key))).unwrap_or(selected)
  }
- pub(crate) fn directory_marquee_begin_blank(&mut self,e:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>)->bool{
-  // The search row already checked painted name, icon and control bounds.
-  let search_padding = self.tabs[self.active].kind == TabKind::Search;
-  self.marquee_begin(e,w,search_padding,cx)
- }
  pub(crate) fn directory_marquee_begin(&mut self,e:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>)->bool{
-  self.marquee_begin(e,w,false,cx)
- }
- fn marquee_begin(&mut self,e:&MouseDownEvent,w:&mut Window,search_padding:bool,cx:&mut Context<Self>)->bool{
   if !self.directory_marquee.pointer.can_begin_blank(){return false;}
   self.directory_marquee_cancel(cx);let Some(binding)=self.marquee_binding(w,cx)else{return false;};
   if cx.has_active_drag(){return false;}
   let Some(cells)=self.marquee_cells(binding,cx)else{return false;};let point=(f32::from(e.position.x),f32::from(e.position.y));
   if !binding.viewport.contains(&e.position)
-      || cells.iter().any(|c|(!search_padding || !c.available) && c.rect.contains(point.0,point.1))
+      || cells.iter().any(|c|c.rect.contains(point.0,point.1))
   {return false;}
   self.item_interaction.cancel_context();self.cancel_inline_rename("marquee",false,cx);
   if !self.directory_marquee.pointer.blank(){return false;}

@@ -82,8 +82,15 @@ impl Browser {
         display
     }
     fn view_details_metrics(&self, t: &ThemeSnapshot, cx: &App) -> presentation::DetailsMetrics {
-        if self.uses_main_details(cx) {presentation::DetailsMetrics::main(t)}
-        else {presentation::DetailsMetrics::new(t)}
+        let mut details = if self.uses_main_details(cx) {
+            presentation::DetailsMetrics::main(t)
+        } else {
+            presentation::DetailsMetrics::new(t)
+        };
+        if self.is_picker() && !self.recursive_view() {
+            details.compact_picker_names(t);
+        }
+        details
     }
     fn view_inline_rename(&self, parent: u64, frame: &semantic::Frame, cx: &App) -> AnyElement {
         self.render_inline_name_editor(parent,frame,cx)
@@ -668,8 +675,7 @@ impl Browser {
                         .text_color(if column == fm_settings::Column::Name { name_ink } else { text_ink(t.muted) });
                     let cell = if column == fm_settings::Column::Name {
                         let first = layout.cells.first().is_some_and(|(c, _)| *c == column);
-                        let (arrow_slot, content_slot) = presentation::row_layout::name_slots(
-                            first,layout.left,details.name_inset,m.command_icon_size,t.gap);
+                        let (arrow_slot, content_slot) = details.name_slots(first, layout.left, &t);
                         let disclosure = |depth: f32| presentation::row_layout::disclosure_span(
                             depth + arrow_slot, if first { -layout.left } else { 0. }, (depth + content_slot).min(width));
                         let arrow = disclosure(indent);
@@ -805,7 +811,9 @@ impl Browser {
                 )
         } else {
             let card = g.kind == LayoutKind::TypeCards;
-            let icon_left = presentation::list_icon_leading(g, &t);
+            let compact_names = !read_only && self.is_picker() && !recursive;
+            let icon_left = presentation::list_icon_leading(g, &t, compact_names);
+            let name_gap = if compact_names { (t.gap * 0.5).clamp(4., 8.) } else { m.name_cell_padding };
             let disclosure = |depth: f32| presentation::row_layout::disclosure_span(depth, 0., depth + icon_left);
             let arrow = disclosure(indent);
             div()
@@ -817,7 +825,7 @@ impl Browser {
                 .items_center()
                 .gap(px(0.))
                 .pr(px(t.gap * 2.))
-                .pl(px(t.gap * 1.5 + 3. + indent))
+                .pl(px(icon_left + indent))
                 .when(show_guides, |d| {
                     d.children(presentation::branch_guides(row, disclosure, indent + icon_left,
                         can_expand.then_some(expanded), &t))
@@ -830,16 +838,8 @@ impl Browser {
                             .child(expander(arrow.1, cx)),
                     )
                 })
-                .child(
-                    div()
-                        .w(px(m.glyph_slot.max(g.icon_size + m.name_cell_padding)))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(file_icon(g.icon_size, cx)),
-                )
-                .child(div().w(px(m.name_cell_padding)).flex_shrink_0())
+                .child(file_icon(g.icon_size, cx))
+                .child(div().w(px(name_gap)).flex_shrink_0())
                 .child(
                     div()
                         .flex_1()
@@ -969,24 +969,18 @@ impl Browser {
         let editing_name=self.inline_rename_matches(&e);
         let item_hit = crate::item_interaction::NameHit::default();
         let control_hit = crate::item_interaction::NameHit::default();
-        let search_icon: crate::item_interaction::NameHit = if self.tabs[self.active].kind == crate::TabKind::Search {
-            Default::default()
-        } else {
-            item_hit.clone()
-        };
         let item_regions=presentation::item_regions(g,layout,&t,&self.view_details_metrics(&t,cx),row.depth);
-        let press_name = name_hit.clone(); let press_item = search_icon.clone();
+        let press_name = name_hit.clone(); let press_item = item_hit.clone();
         let press_control = control_hit.clone();
         let middle_name = name_hit.clone();
-        let middle_item = search_icon.clone();
+        let middle_item = item_hit.clone();
         let middle_control = control_hit.clone();
         let context_name = name_hit.clone(); let context_item = item_hit.clone();
         let context_control = control_hit.clone();
         let context_file = e.file.clone();
         self.register_directory_item_hits(index,expected,name_hit.clone(),item_hit.clone());
-        // On search rows, a painted name or icon can originate a file drag.
         // The row ends at the last Details column. The viewport owns any space after it.
-        let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), search_icon, control_hit, false, None, None, false, cx);
+        let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), item_hit.clone(), control_hit, false, None, None, false, cx);
         let display_selected = self.directory_marquee_selected(index, selected);
         let icon_view = g.kind == LayoutKind::Icons;
         let inset_left = if icon_view { 2. } else { layout.left };
@@ -1112,7 +1106,7 @@ impl Browser {
                       }
                       control_policy::PressTarget::Blank => {}
                     }
-                    if s.directory_marquee_begin_blank(e,w,cx) {cx.stop_propagation();}
+                    if s.directory_marquee_begin(e,w,cx) {cx.stop_propagation();}
                     else if s.directory_pointer_scoped() {
                         // Missing/clipped hit data is Unknown, not permission to
                         // arm GPUI's row drag from an outer gutter or gap.

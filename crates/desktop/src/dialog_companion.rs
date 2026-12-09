@@ -231,7 +231,7 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
                 return;
             }
             if auto_handoff && !already_handled && !in_system_mode {
-                launch_filesmate_handoff(dialog, true, cx);
+                launch_filesmate_handoff(dialog, cx);
             } else {
                 win_companion::uncloak_dialog(dialog.hwnd);
                 show_or_update_bar(dialog, cx);
@@ -296,7 +296,10 @@ fn handle_event(event: CompanionEvent, cx: &mut App) {
     }
 }
 
-fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: bool, cx: &mut App) {
+fn launch_filesmate_handoff(dialog: ExternalDialog, cx: &mut App) {
+    if !win_companion::is_dialog_from_process(dialog.hwnd, dialog.pid) {
+        return;
+    }
     {
         let rt = cx.global_mut::<CompanionRuntime>();
         if rt.active_handoff_hwnd != 0 {
@@ -365,67 +368,71 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cancel_native_on_cancel: boo
     };
     cx.global_mut::<CompanionRuntime>().active_picker = picker_handle;
 
-    let fallback_dialog = dialog;
+    let target_pid = dialog.pid;
+    let picker_opened = picker_handle.is_some();
+    let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let result = reply.await;
-        let outcome = match result {
+        let outcome = match reply.await {
             Ok(Ok(Some(out))) => out,
             _ => HandoffOutcome::Canceled,
         };
-        let _ = cx.update(|cx| {
+        let owns_dialog = cx.update(|cx| {
+            let rt = cx.global_mut::<CompanionRuntime>();
+            if rt.active_handoff_hwnd != target_hwnd {
+                return false;
+            }
+            rt.active_picker = None;
+            // A foreground notification from the original dialog can arrive as the picker closes.
+            rt.system_mode_hwnds.insert(target_hwnd);
+            win_companion::mark_system_mode(target_hwnd);
             win_companion::set_active_picker_hwnd(0);
-            if cx.has_global::<CompanionRuntime>() {
-                let rt = cx.global_mut::<CompanionRuntime>();
-                if rt.active_handoff_hwnd == target_hwnd {
-                    rt.active_handoff_hwnd = 0;
-                    rt.active_picker = None;
-                }
+            if picker_opened && matches!(outcome, HandoffOutcome::Canceled) {
+                rt.dismissed_hwnds.insert(target_hwnd);
+            }
+            true
+        }).unwrap_or(false);
+        if !owns_dialog {
+            return;
+        }
+        let show_system = executor.spawn(async move {
+            if !win_companion::is_dialog_from_process(target_hwnd, target_pid) {
+                return false;
+            }
+            if !picker_opened {
+                return true;
             }
             match outcome {
-                HandoffOutcome::Selected(paths) => {
-                    // Submit while still cloaked so the native dialog never flashes!
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = win_companion::submit_paths_to_dialog(target_hwnd, &paths);
-                        })
-                        .detach();
+                HandoffOutcome::Selected { paths, native_index } => {
+                    win_companion::restore_dialog_fields(target_hwnd, native_index, None)
+                        .and_then(|()| win_companion::submit_paths_to_dialog(target_hwnd, &paths))
+                        .is_err()
                 }
-                HandoffOutcome::SwitchToSystem => {
-                    // Lock this HWND into system mode BEFORE uncloaking so the WinEvent hook
-                    // NEVER re-cloaks or bounces back to FilesMate!
-                    win_companion::mark_system_mode(target_hwnd);
-                    if cx.has_global::<CompanionRuntime>() {
-                        let rt = cx.global_mut::<CompanionRuntime>();
-                        rt.handled_hwnds.insert(target_hwnd);
-                        rt.system_mode_hwnds.insert(target_hwnd);
-                    }
-                    win_companion::uncloak_dialog(target_hwnd);
-                    win_companion::focus_dialog(target_hwnd);
-                    if win_companion::is_dialog_alive(target_hwnd) {
-                        let latest = win_companion::classify_dialog(target_hwnd)
-                            .unwrap_or_else(|| fallback_dialog.clone());
-                        show_or_update_bar(latest, cx);
-                    }
+                HandoffOutcome::Save { path, file_type } => {
+                    win_companion::submit_save_path_to_dialog(
+                        target_hwnd, &path, file_type.native_index, file_type.quote_filename,
+                    ).is_err()
+                }
+                HandoffOutcome::SwitchToSystem { native_index, filename } => {
+                    let _ = win_companion::restore_dialog_fields(
+                        target_hwnd, native_index, filename.as_deref(),
+                    );
+                    true
                 }
                 HandoffOutcome::Canceled => {
-                    if cancel_native_on_cancel && win_companion::is_dialog_alive(target_hwnd) {
-                        win_companion::cancel_dialog(target_hwnd);
-                    } else if win_companion::is_dialog_alive(target_hwnd) {
-                        win_companion::mark_system_mode(target_hwnd);
-                        if cx.has_global::<CompanionRuntime>() {
-                            cx.global_mut::<CompanionRuntime>()
-                                .system_mode_hwnds
-                                .insert(target_hwnd);
-                        }
-                        win_companion::uncloak_dialog(target_hwnd);
-                        win_companion::focus_dialog(target_hwnd);
-                        let latest = win_companion::classify_dialog(target_hwnd)
-                            .unwrap_or_else(|| fallback_dialog.clone());
-                        show_or_update_bar(latest, cx);
-                    } else {
-                        win_companion::uncloak_dialog(target_hwnd);
-                    }
+                    win_companion::cancel_dialog(target_hwnd);
+                    false
                 }
+            }
+        }).await;
+        let _ = cx.update(|cx| {
+            let rt = cx.global_mut::<CompanionRuntime>();
+            if rt.active_handoff_hwnd != target_hwnd {
+                return;
+            }
+            rt.active_handoff_hwnd = 0;
+            if show_system && win_companion::is_dialog_from_process(target_hwnd, target_pid) {
+                win_companion::focus_dialog(target_hwnd);
+                show_or_update_bar(dialog, cx);
             }
         });
     })
@@ -593,11 +600,19 @@ impl CompanionBarView {
     }
 
     fn pick_with_filesmate(&mut self, cx: &mut Context<Self>) {
-        let dialog = win_companion::classify_dialog(self.dialog.hwnd)
-            .unwrap_or_else(|| self.dialog.clone());
-        cx.defer(move |cx| {
-            launch_filesmate_handoff(dialog, false, cx);
+        let hwnd = self.dialog.hwnd;
+        let pid = self.dialog.pid;
+        let fresh = cx.background_executor().spawn(async move {
+            win_companion::classify_dialog(hwnd).filter(|dialog| dialog.pid == pid)
         });
+        cx.spawn(async move |bar, cx| {
+            let Some(dialog) = fresh.await else { return; };
+            let _ = bar.update(cx, |bar, cx| {
+                if bar.dialog.hwnd == hwnd {
+                    cx.defer(move |cx| launch_filesmate_handoff(dialog, cx));
+                }
+            });
+        }).detach();
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {

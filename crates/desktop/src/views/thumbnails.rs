@@ -493,6 +493,9 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_picker() && fm_platform_windows::dialog_companion::picker_move_size_active(self.native_handle) {
+            return;
+        }
         self.flush_view_thumbnail_atlas(window, cx);
         let tab = &self.tabs[self.active];
         let g = tab.geometry;

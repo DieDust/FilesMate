@@ -315,6 +315,8 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
                  Ok(Work::NativeChanged) => {
                      let epoch = backend::epoch();
                      for panel in panels.values_mut().filter(|panel| panel.authority_epoch == epoch && !panel.cancel.is_cancelled()) {
+                         #[cfg(feature="experimental-native-filename-index")]
+                         if panel.full.reordering() { continue; }
                          panel.emit(DirectoryUpdate::View(panel.view()));
                      }
                  }
@@ -327,6 +329,8 @@ fn spawn_query_actor(c: Config, scope: fm_index::read_scope::ReadScope, expected
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             for panel in panels.values_mut() {
+                #[cfg(feature="experimental-native-filename-index")]
+                if panel.options.full_filename_results { full_search::poll(panel); }
                 if panel.failed || panel.authority_epoch == backend::epoch() { panel.flush(); }
             }
              if source_changed || last.elapsed() >= Duration::from_millis(500) {
@@ -381,9 +385,12 @@ fn ancestor_for(
     backend::bind_directory(panel.authority_epoch, panel.host_revision, directory.file, &panel.cancel)
 }
 pub fn configured()->bool{CLIENT.get().is_some()}
+pub fn can_reorder_full_filename_results() -> bool {
+    backend::native_limit().is_some() && !broker::enabled()
+}
 pub(crate) fn route(command:Command)->Result<Option<Command>,String>{let Some(c)=CLIENT.get()else{return Ok(Some(command))};let mut sessions=c.sessions.lock().map_err(|e|e.to_string())?;let (dispatch,add,remove)=match &command{Command::Search{ticket,..}=>(true,Some(ticket.session),None),Command::Directory(D::Close(id))=>(sessions.contains(id),None,Some(*id)),Command::Directory(d)=>(ticket(d).is_some_and(|t|sessions.contains(&t.session)),None,None),_=>(false,None,None)};if dispatch{c.tx.try_send(Work::Command(command)).map_err(|e|format!("搜索后台忙：{e}"))?;if let Some(id)=add{sessions.insert(id);}if let Some(id)=remove{sessions.remove(&id);}Ok(None)}else{Ok(Some(command))}}
 
-fn ticket(d:&D)->Option<Ticket>{match d{D::SelectVisibleRow{ticket,..}|D::ToggleVisibleRow{ticket,..}|D::Page{ticket,..}|D::Select{ticket,..}|D::Anchor{ticket,..}|D::Capture{ticket,..}|D::CaptureSelection{ticket,..}|D::Details{ticket,..}|D::Options{ticket,..}|D::Refresh{ticket,..}|D::CaptureMemory{ticket,..}|D::RestoreMemory{ticket,..}|D::RestoreSelectionMemory{ticket,..}|D::CaptureOpenDirectory{ticket,..}=>Some(*ticket),_=>None}}
+fn ticket(d:&D)->Option<Ticket>{match d{D::AlphabetJump{ticket,..}|D::SelectVisibleRow{ticket,..}|D::ToggleVisibleRow{ticket,..}|D::Page{ticket,..}|D::Select{ticket,..}|D::Anchor{ticket,..}|D::Capture{ticket,..}|D::CaptureSelection{ticket,..}|D::Details{ticket,..}|D::Options{ticket,..}|D::Refresh{ticket,..}|D::CaptureMemory{ticket,..}|D::RestoreMemory{ticket,..}|D::RestoreSelectionMemory{ticket,..}|D::CaptureOpenDirectory{ticket,..}=>Some(*ticket),_=>None}}
 struct Panel{authority_epoch:u64,ticket:Ticket,qg:u64,revision:u64,host_revision:u64,matched:Option<usize>,cancel:Cancel,reply:SyncSender<DirectoryUpdate>,rows:Rows,selected:HashSet<RowId>,primary:Option<RowId>,selection_revision:u64,failed:bool,options:ViewOptions,offset:usize,viewport_top:Option<usize>,pending:VecDeque<DirectoryUpdate>,stale:bool,refresh:Option<refresh_policy::Refresh>,source_transition:Option<fanout::Reissue>,
  #[cfg(feature = "experimental-native-filename-index")]
  full: full_search::State,
@@ -479,13 +486,13 @@ impl Panel{
  fn emit(&mut self,v:DirectoryUpdate){let before_failed=self.failed;let before_revision=self.revision;self.flush();if (!before_failed&&self.failed)||before_revision!=self.revision{return}if self.pending.len()<64{self.pending.push_back(v);self.flush();}else{self.fail("搜索界面消息拥堵，请重新搜索");}}
  // Reuse a row identity only for the same verified file at the same path.
  // A same-source refresh may change its position without changing the selection.
- fn replace_refreshed_rows(&mut self, mut rows: Vec<DirectoryRow>) {
+ fn replace_refreshed_rows(&mut self, mut rows: Rows) {
      let old_ids: HashMap<_, _> = self.rows.inline.iter()
          .map(|row| ((row.entry.file.id, row.entry.file.path.as_path()), row.id))
          .collect();
      let mut last_id = self.rows.inline.iter().map(|row| row.id.0).max().unwrap_or(0);
      let mut selected = HashSet::new();
-     for row in &mut rows {
+     for row in &mut rows.inline {
          let file = &row.entry.file;
          row.id = if let Some(&id) = old_ids.get(&(file.id, file.path.as_path())) {
              if self.selected.contains(&id) { selected.insert(id); }
@@ -500,7 +507,7 @@ impl Panel{
          self.selected = selected;
          self.selection_revision += 1;
      }
-     self.rows = rows.into();
+     self.rows = rows;
      self.offset = self.offset.min(self.rows.len().saturating_sub(1) / MAX_PAGE * MAX_PAGE);
  }
  fn publish(&mut self){if !self.failed&&self.authority_epoch!=backend::epoch(){self.fail("来源已切换");return}self.emit(DirectoryUpdate::View(self.view()));self.page(self.cache_start());}
@@ -589,7 +596,17 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
   if cancel.is_cancelled(){return}match result{Ok((host_revision,rows,matched))=>{let mut p=Panel{authority_epoch,ticket,qg:query_generation,revision:REVISIONS.fetch_add(1,Ordering::Relaxed),host_revision,matched,cancel,reply,rows:rows.into(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:options.clone(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
  #[cfg(feature = "experimental-native-filename-index")]
  full: Default::default(),
- };p.publish();panels.insert(ticket.session,p);},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}
+ };
+ #[cfg(feature = "experimental-native-filename-index")]
+ if complete_filename_query && let Some(previous) = previous {
+     full_search::reuse_for_sort(&mut p, previous);
+ }
+ #[cfg(feature = "experimental-native-filename-index")]
+ let reordering = p.full.reordering();
+ #[cfg(not(feature = "experimental-native-filename-index"))]
+ let reordering = false;
+ if !reordering { p.publish(); }
+ panels.insert(ticket.session,p);},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}
  },Command::Directory(D::Close(id))=>{if let Some(p)=panels.remove(&id){p.cancel.cancel();}},Command::Directory(d)=>{
   let Some(t)=ticket(&d)else{return};let Some(p)=panels.get_mut(&t.session).filter(|p|p.ticket==t)else{reject_old_action(d,t);return};if p.cancel.is_cancelled(){reject_old_action(d,t);return}
   if p.authority_epoch!=backend::epoch(){
@@ -601,6 +618,13 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
    reject_old_action(d,t);return
   }
   match d{
+   D::AlphabetJump { revision, query_generation, reply, .. } => {
+       let reading_current = p.revision == revision && p.qg == query_generation && !p.failed && !p.stale
+           && p.offset == 0 && p.options.search.as_ref().is_some_and(|sort| sort.sort == "name");
+       let result = if reading_current { Ok(p.rows.alphabet_sections()) }
+           else { Err("搜索结果已变化，请重新选择字母".into()) };
+       let _ = reply.try_send(result);
+   }
    D::Page{revision,start,..}if revision==p.revision&&!p.failed&&!p.stale=>p.page(start),
    D::Select {
        revision, selection: SelectionCommand::Indices { indices, mode, expected_selection_revision },
@@ -948,7 +972,7 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
     }
    } else {
     p.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
-    p.replace_refreshed_rows(rows);
+    p.replace_refreshed_rows(rows.into());
     p.publish();
   }
  },Err(_)=>{p.refresh.as_mut().unwrap().finish(token,false,now);p.emit(DirectoryUpdate::Details{ticket:p.ticket,text:"搜索更新暂未完成，正在有界重试；可取消搜索".into()});}
@@ -956,6 +980,7 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
 }
 
 fn reject_old_action(d:D,t:Ticket){match d{
+ D::AlphabetJump{reply,..}=>{let _=reply.try_send(Err("搜索结果已变化，请重新选择字母".into()));},
  D::SelectVisibleRow{reply,..}=>{let _=reply.try_send(Err("搜索来源已切换".into()));},
  D::Capture{request,reply,..}|D::CaptureSelection{request,reply,..}|D::CaptureOpenDirectory{request,reply,..}=>{let _=reply.try_send(DirectoryUpdate::Captured{ticket:t,request,result:Err("搜索来源已切换".into())});},_=>{}}}
 

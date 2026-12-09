@@ -62,6 +62,7 @@ impl Browser {
                 continue;
             }
             let Some(snapshot) = tab.options.search.as_mut() else { continue; };
+            let previous = snapshot.clone();
             snapshot.ranking = crate::host_search_page::result_ranking(prefs, tab.search_scope == SearchScope::Global, snapshot.category.id == "All");
             snapshot.usage = prefs.usage_scores(&query);
             if primary_changed {
@@ -69,6 +70,7 @@ impl Browser {
                 snapshot.descending = prefs.descending;
                 if let Some(saved) = tab.search_draft.as_mut() { saved.sort = prefs.sort_value().unwrap_or_default(); }
             }
+            if *snapshot == previous { continue; }
             if let Some(ticket) = tab.directory_ticket {
                 if external && tab.search_scope == SearchScope::Global {
                     reopen.push(index);
@@ -81,7 +83,7 @@ impl Browser {
         }
         for index in reopen {
             if self.tabs[index].kind == TabKind::Search {
-                self.restart_search_page_at(index, 0, cx);
+                self.restart_search_page_order(index, cx);
             } else {
                 self.reload(index, cx);
             }

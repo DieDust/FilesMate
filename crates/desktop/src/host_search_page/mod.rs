@@ -15,6 +15,7 @@ pub(crate) struct SearchBinding {
     pub editor: Entity<SearchPage>,
     subscription: Option<Subscription>,
     recorded_generation: Option<u64>,
+    pub(super) retaining_order: bool,
 }
 /// Portable UI state. Workspace transfers Session/options/cache/selection/scroll separately.
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl SearchBinding {
             editor,
             subscription: Some(subscription),
             recorded_generation: None,
+            retaining_order: false,
         })
     }
     pub fn prepare_rehost(&self, cx: &App) -> Result<RehostSnapshot, String> {
@@ -442,6 +444,16 @@ impl Browser {
         self.restart_search_page_at(index, 0, cx);
     }
     pub(super) fn restart_search_page_at(&mut self, index: usize, offset: usize, cx: &mut Context<Self>) {
+        self.restart_search_page(index, offset, false, cx);
+    }
+
+    pub(super) fn restart_search_page_order(&mut self, index: usize, cx: &mut Context<Self>) {
+        let keep_rows = self.tabs[index].search_scope == SearchScope::Global
+            && fm_application::lertaro_query::can_reorder_full_filename_results();
+        self.restart_search_page(index, 0, keep_rows, cx);
+    }
+
+    fn restart_search_page(&mut self, index: usize, offset: usize, keep_rows: bool, cx: &mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) {
             self.experimental_restart_search_page(index, offset, cx); return;
@@ -449,27 +461,29 @@ impl Browser {
         let tab = &mut self.tabs[index];
         let idle = tab.search_draft.as_ref().is_some_and(|saved| search_ui::quick_scope::idle(true, saved));
         let had_query = tab.directory_ticket.is_some();
+        let keep_rows = keep_rows && !idle && had_query && tab.offset == 0
+            && tab.view.as_ref().is_some_and(|view| view.rows > 0
+                && matches!(view.state, LoadState::Complete | LoadState::Partial(_)));
+        if let Some(binding) = &mut tab.search_page { binding.retaining_order = keep_rows; }
         let media = tab.media.take();
         tab.task.cancel();
         tab.session.begin(Lane::Preview);
         let (query, _) = tab.session.begin(Lane::Query);
         tab.query_generation = query.generation;
         tab.options.query_offset = offset;
-        tab.view = None;
-        tab.total = 0;
-        tab.cache.clear();
+        if !keep_rows {
+            tab.view = None;
+            tab.total = 0;
+            tab.cache.clear();
+            tab.top = 0;
+            tab.top_row = None;
+            tab.fractional_offset = 0.;
+            tab.scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+        }
         tab.pending_pages.clear();
         tab.primary = None;
         tab.anchor = None;
         tab.keep_anchor = false;
-        tab.top = 0;
-        tab.top_row = None;
-        tab.fractional_offset = 0.;
-        tab.scroll
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.), px(0.)));
         tab.preview.clear();
         crate::preview_images::replace(&mut tab.image, None, cx);
         tab.directory_ticket = None;
@@ -614,7 +628,13 @@ impl Browser {
         };
         let owner=cx.weak_entity();binding.editor.update(cx,|p,_|p.body_host=Some(owner));
         let empty_header=self.render_search_empty_header(cx);
-        SearchPage::render_in_frame(&binding.editor, frame, body, empty_header, status(tab), window, cx)
+        let mut presentation = status(tab);
+        if binding.retaining_order && let Some(view) = tab.view.as_ref() {
+            presentation.ticket = Some(view.ticket);
+            presentation.query_generation = view.query_generation;
+            presentation.state = &view.state;
+        }
+        SearchPage::render_in_frame(&binding.editor, frame, body, empty_header, presentation, window, cx)
             .into_any_element()
     }
     /// Apply only ordering to the live actor options. The shared query Input is also the
@@ -628,6 +648,9 @@ impl Browser {
         let Some(mut accepted) = panel.read(cx).committed_search() else { return; };
         accepted.sort = saved.sort;
         if accepted != saved { return; }
+        if tab.options.search.as_ref().is_some_and(|search| {
+            search.sort == saved.sort.column.id() && search.descending == saved.sort.descending
+        }) { return; }
         #[cfg(feature="experimental-compact-index")]
         if self.experimental_active(cx) && self.tabs[index].kind == TabKind::Search {
             let mut options=self.tabs[index].options.clone();
@@ -642,7 +665,7 @@ impl Browser {
         search.descending = saved.sort.descending;
         self.tabs[index].search_draft = Some(saved.clone());
         if self.tabs[index].kind == TabKind::Search {
-            self.restart_search_page_at(index, 0, cx);
+            self.restart_search_page_order(index, cx);
         } else {
             panel.update(cx, |panel, cx| panel.accepted(saved, cx));
             self.apply_options(cx);

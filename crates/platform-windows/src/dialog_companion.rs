@@ -1,14 +1,14 @@
 //! Safe, zero-DLL-injection Windows Common File Dialog companion & handoff helper.
-//! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) + lightweight 140ms top-level `#32770` fallback scan
+//! Uses SetWinEventHook (WINEVENT_OUTOFCONTEXT) and a top-level `#32770` fallback scan
 //! so modern Windows 11 asynchronous COM dialogs (Chrome, Edge, Office, Notepad, WinForms, Electron)
 //! are detected reliably, and uses standard Win32 control messages (WM_SETTEXT + IDOK) to jump or hand off paths.
 use std::{
     collections::{HashMap, HashSet},
-    ffi::c_void,
+    ffi::{OsString, c_void},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -52,6 +52,7 @@ const IDC_EDIT_FILENAME: i32 = 1152;
 const IDC_COMBO_FILENAME_MODERN: i32 = 41477;
 const BN_CLICKED: u32 = 0;
 const CBN_SELCHANGE: u32 = 1;
+const CBN_SELENDOK: u32 = 9;
 const CB_GETCOUNT: u32 = 0x0146;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_GETLBTEXT: u32 = 0x0148;
@@ -155,6 +156,66 @@ pub struct DialogFileFilter {
     pub patterns: Vec<String>,
     /// Index in the native `#32770` filter ComboBox, if backed by a real native entry.
     pub native_index: Option<usize>,
+}
+
+impl DialogFileFilter {
+    pub fn preferred_extension(&self) -> Option<&str> {
+        self.patterns.iter().filter_map(|pattern| literal_extension(pattern)).next()
+    }
+}
+
+fn literal_extension(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix("*.").filter(|ext| !ext.is_empty() && !ext.contains(['*', '?']))
+}
+
+/// Update the editable name after the user explicitly selects a Save type.
+pub fn filename_for_save_type(
+    name: &str,
+    old_type: Option<&DialogFileFilter>,
+    new_type: &DialogFileFilter,
+) -> Option<String> {
+    if name.is_empty() || fm_contracts::matches_allowed_file_patterns(false, name, &new_type.patterns) {
+        return None;
+    }
+    let extension = new_type.preferred_extension()?;
+    let lower = name.to_lowercase();
+    let old_stem = old_type
+        .into_iter()
+        .flat_map(|filter| filter.patterns.iter())
+        .filter_map(|pattern| literal_extension(pattern))
+        .filter_map(|ext| {
+            let suffix = format!(".{ext}");
+            let split = name.len().checked_sub(suffix.len())?;
+            lower.ends_with(&suffix).then(|| name.get(..split)).flatten()
+        })
+        .min_by_key(|stem| stem.len());
+    let stem = old_stem.or_else(|| Path::new(name).file_stem().and_then(|s| s.to_str()))?;
+    Some(format!("{stem}.{extension}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveDialogType {
+    pub native_index: Option<usize>,
+    pub quote_filename: bool,
+}
+
+/// A typed extension may identify a different format supplied by the caller.
+pub fn save_dialog_type(filters: &[DialogFileFilter], active: usize, name: &str) -> SaveDialogType {
+    let selected = filters.get(active).and_then(|filter| filter.native_index);
+    if !name.contains('.') {
+        return SaveDialogType { native_index: selected, quote_filename: false };
+    }
+    let matching = |filter: &DialogFileFilter| {
+        !filter.patterns.is_empty() && fm_contracts::matches_allowed_file_patterns(false, name, &filter.patterns)
+    };
+    if let Some(native_index) = filters.get(active).filter(|filter| matching(filter))
+        .and_then(|filter| filter.native_index)
+        .or_else(|| filters.iter().filter(|filter| matching(filter)).find_map(|filter| filter.native_index))
+    {
+        return SaveDialogType { native_index: Some(native_index), quote_filename: false };
+    }
+    // Keep the caller's selected format if it supplied no identifiable alternative.
+    SaveDialogType { native_index: selected, quote_filename: true }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -439,6 +500,15 @@ unsafe extern "system" fn probe_children(child: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+pub fn is_dialog_from_process(raw_hwnd: isize, expected_pid: u32) -> bool {
+    if expected_pid == 0 || !is_dialog_alive(raw_hwnd) {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(raw_hwnd as *mut _), Some(&mut pid)) };
+    pid == expected_pid
+}
+
 pub fn is_dialog_alive(raw_hwnd: isize) -> bool {
     if raw_hwnd == 0 {
         return false;
@@ -505,7 +575,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     let (filters, active_filter_index) = if kind == ExternalDialogKind::SelectFolder {
         (Vec::new(), 0)
     } else {
-        read_dialog_filters(hwnd)
+        read_dialog_filters(hwnd, kind)
     };
     Some(ExternalDialog {
         hwnd: raw_hwnd,
@@ -622,7 +692,7 @@ fn combo_count(combo: HWND) -> usize {
     }
 }
 
-fn combo_cursel(combo: HWND) -> usize {
+fn combo_cursel(combo: HWND) -> Option<usize> {
     let mut res: usize = 0;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -635,11 +705,7 @@ fn combo_cursel(combo: HWND) -> usize {
             Some(&mut res),
         )
     };
-    if ok.0 == 0 || (res as isize) < 0 {
-        0
-    } else {
-        res
-    }
+    (ok.0 != 0 && (res as isize) >= 0).then_some(res)
 }
 
 fn combo_item_text(combo: HWND, index: usize) -> Option<String> {
@@ -733,7 +799,7 @@ fn find_filter_combobox(dialog: HWND) -> Option<HWND> {
     finder.found
 }
 
-fn read_dialog_filters(dialog: HWND) -> (Vec<DialogFileFilter>, usize) {
+fn read_dialog_filters(dialog: HWND, kind: ExternalDialogKind) -> (Vec<DialogFileFilter>, usize) {
     let Some(combo) = find_filter_combobox(dialog) else {
         return (Vec::new(), 0);
     };
@@ -746,13 +812,16 @@ fn read_dialog_filters(dialog: HWND) -> (Vec<DialogFileFilter>, usize) {
     let mut active_idx = 0usize;
     for i in 0..count {
         if let Some(label) = combo_item_text(combo, i) {
-            if i == cur {
+            if Some(i) == cur {
                 active_idx = filters.len();
             }
             filters.push(parse_dialog_filter_label(&label, Some(i)));
         }
     }
-    if !filters.is_empty() && !filters.iter().any(|f| f.patterns.is_empty()) {
+    if kind == ExternalDialogKind::Open
+        && !filters.is_empty()
+        && !filters.iter().any(|f| f.patterns.is_empty())
+    {
         filters.push(DialogFileFilter {
             label: "所有文件 (*.*)".to_owned(),
             patterns: Vec::new(),
@@ -763,34 +832,49 @@ fn read_dialog_filters(dialog: HWND) -> (Vec<DialogFileFilter>, usize) {
     (filters, clamped)
 }
 
-/// Sync a user-chosen filter index back into the cloaked native `#32770` ComboBox.
-pub fn set_dialog_filter_index(raw_hwnd: isize, native_index: usize) {
-    if raw_hwnd == 0 {
-        return;
+/// Sync the combo and let Windows process the type change before writing the filename.
+fn set_dialog_filter_index(dialog: HWND, native_index: usize) -> Result<(), String> {
+    let combo = find_filter_combobox(dialog).ok_or("未找到系统对话框的文件类型")?;
+    if combo_cursel(combo) == Some(native_index) {
+        return Ok(());
     }
-    let dialog = HWND(raw_hwnd as *mut _);
-    if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
-        return;
-    }
-    let Some(combo) = find_filter_combobox(dialog) else {
-        return;
-    };
     let mut res = 0usize;
-    let _ = unsafe {
+    let updated = unsafe {
         SendMessageTimeoutW(
             combo,
             CB_SETCURSEL,
             WPARAM(native_index),
             LPARAM(0),
-            SMTO_ABORTIFHUNG,
-            120,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            300,
             Some(&mut res),
         )
     };
+    if updated.0 == 0 || res != native_index {
+        return Err("系统对话框无法切换文件类型".into());
+    }
     let ctrl_id = unsafe { GetDlgCtrlID(combo) } as u32;
     let notify_target = unsafe { GetParent(combo) }.unwrap_or(dialog);
-    let wparam = WPARAM(((CBN_SELCHANGE << 16) | (ctrl_id & 0xFFFF)) as usize);
-    let _ = unsafe { PostMessageW(Some(notify_target), WM_COMMAND, wparam, LPARAM(combo.0 as isize)) };
+    // Common Item Dialog commits the selection on SELENDOK. SELCHANGE alone
+    // can leave the caller's GetFileTypeIndex on the old encoder.
+    for notification in [CBN_SELENDOK, CBN_SELCHANGE] {
+        let wparam = WPARAM(((notification << 16) | (ctrl_id & 0xFFFF)) as usize);
+        let notified = unsafe {
+            SendMessageTimeoutW(
+                notify_target,
+                WM_COMMAND,
+                wparam,
+                LPARAM(combo.0 as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                450,
+                None,
+            )
+        };
+        if notified.0 == 0 {
+            return Err("系统对话框未确认文件类型".into());
+        }
+    }
+    Ok(())
 }
 
 struct EditFinder {
@@ -1066,6 +1150,26 @@ pub fn cancel_dialog(raw_hwnd: isize) {
     });
 }
 
+/// Apply the picker fields when the user switches back to the original dialog.
+pub fn restore_dialog_fields(
+    raw_hwnd: isize,
+    native_index: Option<usize>,
+    filename: Option<&str>,
+) -> Result<(), String> {
+    if !is_dialog_alive(raw_hwnd) {
+        return Err("目标系统对话框已关闭".into());
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if let Some(index) = native_index {
+        set_dialog_filter_index(dialog, index)?;
+    }
+    if let Some(name) = filename {
+        let edit = find_filename_edit(dialog).ok_or("未找到目标对话框的文件名输入框")?;
+        send_str_to_edit(edit, name)?;
+    }
+    Ok(())
+}
+
 /// Navigate an open third-party Windows Common File Dialog to `folder` without closing it.
 /// In Save dialogs, preserves the user's current filename text after jumping folders.
 pub fn navigate_dialog(raw_hwnd: isize, folder: &Path, preserve_filename: bool) -> Result<(), String> {
@@ -1182,6 +1286,35 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
             let _ = trigger_dialog_ok(dialog);
         }
     }
+    schedule_uncloak_if_still_open(raw_hwnd);
+    Ok(())
+}
+
+/// Commit a Save selection through the original dialog, which owns the encoder and confirmation.
+pub fn submit_save_path_to_dialog(
+    raw_hwnd: isize,
+    path: &Path,
+    native_index: Option<usize>,
+    explicit_filename: bool,
+) -> Result<(), String> {
+    if !is_dialog_alive(raw_hwnd) {
+        return Err("目标系统对话框已关闭".into());
+    }
+    let dialog = HWND(raw_hwnd as *mut _);
+    if let Some(index) = native_index {
+        set_dialog_filter_index(dialog, index)?;
+    }
+    let edit = find_filename_edit(dialog).ok_or("未找到目标对话框的文件名输入框")?;
+    if explicit_filename {
+        // Quoting an exact name is the common dialog's way to request no appended suffix.
+        let mut quoted = OsString::from("\"");
+        quoted.push(path);
+        quoted.push("\"");
+        send_text_to_edit(edit, Path::new(&quoted))?;
+    } else {
+        send_text_to_edit(edit, path)?;
+    }
+    trigger_dialog_ok(dialog)?;
     schedule_uncloak_if_still_open(raw_hwnd);
     Ok(())
 }
@@ -1390,6 +1523,13 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
     let cy = target.top + target.height() / 2;
     let left = (cx - width / 2).clamp(w_left + 12, (w_right - width - 12).max(w_left));
     let top = (cy - height / 2).clamp(w_top + 12, (w_bottom - height - 12).max(w_top));
+    let mut actual = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut actual) }.is_ok()
+        && actual.left == left && actual.top == top
+        && actual.right - actual.left == width && actual.bottom - actual.top == height
+        && unsafe { GetForegroundWindow() } == hwnd
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+    { return; }
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -1435,9 +1575,36 @@ pub fn make_no_activate_topmost(companion_hwnd: isize) {
 
 struct TrackedMeta {
     rect: DialogRect,
+    kind: ExternalDialogKind,
     current_dir: Option<PathBuf>,
     filters: Vec<DialogFileFilter>,
     active_filter_index: usize,
+}
+
+impl TrackedMeta {
+    fn needs_handoff_metadata(&self) -> bool {
+        self.current_dir.is_none()
+            || self.kind != ExternalDialogKind::SelectFolder && self.filters.is_empty()
+    }
+}
+
+struct HandoffProbe {
+    target: isize,
+    next: Instant,
+    interval: Duration,
+}
+
+impl HandoffProbe {
+    fn take_if_due(probe: &mut Option<Self>, target: isize, now: Instant) -> bool {
+        if probe.as_ref().is_none_or(|old| old.target != target) {
+            *probe = Some(Self { target, next: now, interval: Duration::from_millis(150) });
+        }
+        let probe = probe.as_mut().unwrap();
+        if now < probe.next { return false; }
+        probe.next = now + probe.interval;
+        probe.interval = (probe.interval * 2).min(Duration::from_secs(2));
+        true
+    }
 }
 
 struct HookState {
@@ -1445,15 +1612,17 @@ struct HookState {
     tracked_hwnd: AtomicIsize,
     tracked_pid: AtomicU32,
     tracked_meta: Mutex<Option<TrackedMeta>>,
+    handoff_probe: Mutex<Option<HandoffProbe>>,
     own_companion_hwnd: AtomicIsize,
     provisional_cloaks: Mutex<HashMap<isize, Instant>>,
 }
 
-static HOOK_STATE: OnceLock<Mutex<Option<HookState>>> = OnceLock::new();
+static HOOK_STATE: OnceLock<Mutex<Option<Arc<HookState>>>> = OnceLock::new();
 static WATCHER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
 static AUTO_HANDOFF_ENABLED: AtomicBool = AtomicBool::new(true);
 static ACTIVE_PICKER_HWND: AtomicIsize = AtomicIsize::new(0);
+static MOVING_PICKER_HWND: AtomicIsize = AtomicIsize::new(0);
 static SYSTEM_MODE_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
 
 fn system_mode_set() -> &'static Mutex<HashSet<isize>> {
@@ -1499,8 +1668,21 @@ pub fn set_active_picker_hwnd(hwnd: isize) {
     ACTIVE_PICKER_HWND.store(hwnd, Ordering::Release);
 }
 
-fn hook_state_slot() -> &'static Mutex<Option<HookState>> {
+pub fn set_picker_move_size(hwnd: isize, moving: bool) {
+    if moving { MOVING_PICKER_HWND.store(hwnd, Ordering::Release); }
+    else { let _ = MOVING_PICKER_HWND.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire); }
+}
+
+pub fn picker_move_size_active(hwnd: isize) -> bool {
+    hwnd != 0 && MOVING_PICKER_HWND.load(Ordering::Acquire) == hwnd
+}
+
+fn hook_state_slot() -> &'static Mutex<Option<Arc<HookState>>> {
     HOOK_STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn hook_state() -> Option<Arc<HookState>> {
+    hook_state_slot().lock().ok()?.clone()
 }
 
 pub fn set_own_companion_hwnd(hwnd: isize) {
@@ -1584,13 +1766,14 @@ fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
     }
     let new_meta = TrackedMeta {
         rect: dialog.rect,
+        kind: dialog.kind,
         current_dir: dialog.current_dir.clone(),
         filters: dialog.filters.clone(),
         active_filter_index: dialog.active_filter_index,
     };
     let mut meta_guard = state.tracked_meta.lock().ok();
     let changed = meta_guard.as_deref().and_then(|opt| opt.as_ref()).is_none_or(|old| {
-        old.rect != new_meta.rect
+        ACTIVE_PICKER_HWND.load(Ordering::Acquire) == 0 && old.rect != new_meta.rect
             || old.current_dir != new_meta.current_dir
             || old.filters != new_meta.filters
             || old.active_filter_index != new_meta.active_filter_index
@@ -1614,6 +1797,7 @@ fn emit_detached(state: &HookState, hwnd: isize) {
     if let Ok(mut slot) = state.tracked_meta.lock() {
         *slot = None;
     }
+    if let Ok(mut probe) = state.handoff_probe.lock() { *probe = None; }
     if !is_dialog_alive(hwnd) {
         clear_system_mode(hwnd);
     }
@@ -1633,28 +1817,41 @@ unsafe extern "system" fn scan_top_dialog_proc(hwnd: HWND, lparam: LPARAM) -> BO
     BOOL(1)
 }
 
-/// Lightweight periodic scan (~0.05ms) to catch Windows 11 dialogs that initialize controls after EVENT_SYSTEM_FOREGROUND
-/// and to keep rect/dir/filter/alive status synchronized reliably.
+fn scan_handed_off_dialog(state: &HookState, tracked: isize, picker: isize) {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(tracked as *mut _), Some(&mut pid)); }
+    if !is_dialog_alive(tracked) || pid == 0 || state.tracked_pid.load(Ordering::Acquire) != pid {
+        emit_detached(state, tracked);
+        return;
+    }
+    if picker_move_size_active(picker) { return; }
+
+    // The hidden dialog no longer needs geometry updates or a full child-window walk.
+    // Only retry metadata that Windows had not provided when the picker took over.
+    let needs_metadata = state.tracked_meta.lock().ok().is_none_or(|meta| {
+        meta.as_ref().is_none_or(TrackedMeta::needs_handoff_metadata)
+    });
+    if needs_metadata && state.handoff_probe.lock().ok().is_some_and(|mut probe|
+        HandoffProbe::take_if_due(&mut probe, tracked, Instant::now()))
+        && let Some(dialog) = classify_dialog(tracked)
+    {
+        emit_attached_or_updated(state, dialog);
+    }
+}
+
+/// Detect dialogs whose controls mount after their initial WinEvent notification.
 fn scan_active_dialog() {
-    let Ok(guard) = hook_state_slot().lock() else { return };
-    let Some(state) = guard.as_ref() else { return };
+    let Some(shared) = hook_state() else { return };
+    let state = shared.as_ref();
     expire_unclaimed_provisional_cloaks(state);
 
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
     let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
-    let fg = unsafe { GetForegroundWindow() };
-    let fg_root = root_hwnd(fg);
-
-    // 1. If a FilesMate handoff picker is actively open for the tracked dialog, keep it tracked
-    //    as long as the native dialog is still alive (never detach on transient focus bounce).
-    if tracked != 0 && active_picker != 0 {
-        if let Some(dialog) = classify_dialog(tracked) {
-            emit_attached_or_updated(state, dialog);
-        } else if !is_dialog_alive(tracked) {
-            emit_detached(state, tracked);
-        }
+    if active_picker != 0 {
+        if tracked != 0 { scan_handed_off_dialog(state, tracked, active_picker); }
         return;
     }
+    let fg_root = root_hwnd(unsafe { GetForegroundWindow() });
 
     // 2. If foreground window is a third-party file dialog, attach/update immediately.
     if !fg_root.0.is_null() {
@@ -1727,30 +1924,27 @@ fn scan_active_dialog() {
 fn handle_win_event(event: u32, hwnd: HWND) {
     let root = root_hwnd(hwnd);
     let raw = root.0 as isize;
-    let Ok(guard) = hook_state_slot().lock() else { return };
-    let Some(state) = guard.as_ref() else { return };
+    let Some(shared) = hook_state() else { return };
+    let state = shared.as_ref();
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
     let companion = state.own_companion_hwnd.load(Ordering::Acquire);
     let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
+    if active_picker != 0 {
+        if tracked != 0 && event == EVENT_SYSTEM_FOREGROUND && raw == tracked && !picker_move_size_active(active_picker) {
+            focus_topmost_picker(active_picker);
+        } else if tracked != 0 && hwnd.0 as isize == tracked && matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY) {
+            emit_detached(state, tracked);
+        }
+        return;
+    }
     match event {
         EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DIALOGSTART => {
             if raw == companion && companion != 0 {
                 return;
             }
-            // Modal focus bounce: if the user clicked the disabled caller app (e.g. Chrome),
-            // Windows activates the cloaked `#32770` modal dialog — immediately bounce focus
-            // right back to our topmost FilesMate picker!
-            if event == EVENT_SYSTEM_FOREGROUND
-                && active_picker != 0
-                && raw != 0
-                && raw == tracked
-            {
-                focus_topmost_picker(active_picker);
-                return;
-            }
             if let Some(dialog) = classify_dialog(raw) {
                 emit_attached_or_updated(state, dialog);
-            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 && active_picker == 0 {
+            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 {
                 let mut pid = 0u32;
                 unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
                 let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
@@ -1841,14 +2035,15 @@ impl Watcher {
         let (tx, rx) = mpsc::sync_channel(64);
         {
             let mut slot = hook_state_slot().lock().map_err(|e| e.to_string())?;
-            *slot = Some(HookState {
+            *slot = Some(Arc::new(HookState {
                 tx,
                 tracked_hwnd: AtomicIsize::new(0),
                 tracked_pid: AtomicU32::new(0),
                 tracked_meta: Mutex::new(None),
+                handoff_probe: Mutex::new(None),
                 own_companion_hwnd: AtomicIsize::new(0),
                 provisional_cloaks: Mutex::new(HashMap::new()),
-            });
+            }));
         }
         let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
         let handle = thread::Builder::new()
@@ -1946,6 +2141,56 @@ impl Drop for Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_save_extension_selects_the_callers_format() {
+        let filters = [
+            parse_dialog_filter_label("PNG (*.png)", Some(0)),
+            parse_dialog_filter_label("JPEG (*.jpg;*.jpeg;*.jpe;*.jfif)", Some(1)),
+        ];
+        for name in ["19150903_07.jpg", "19150903_07.jpeg", "显像.JPEG"] {
+            assert_eq!(
+                save_dialog_type(&filters, 0, name),
+                SaveDialogType { native_index: Some(1), quote_filename: false },
+            );
+        }
+        assert_eq!(
+            save_dialog_type(&filters, 1, "19150903_07"),
+            SaveDialogType { native_index: Some(1), quote_filename: false },
+        );
+        assert_eq!(
+            save_dialog_type(&filters, 0, "19150903_07.custom"),
+            SaveDialogType { native_index: Some(0), quote_filename: true },
+        );
+    }
+
+    #[test]
+    fn choosing_save_type_updates_the_suffix_without_losing_the_stem() {
+        let png = parse_dialog_filter_label("PNG (*.png)", Some(0));
+        let jpeg = parse_dialog_filter_label("JPEG (*.jpg;*.jpeg)", Some(1));
+        let archive = parse_dialog_filter_label("Archive (*.tar.gz)", Some(2));
+        assert_eq!(
+            filename_for_save_type("名.称.png", Some(&png), &jpeg).as_deref(),
+            Some("名.称.jpg"),
+        );
+        assert_eq!(filename_for_save_type("名.jpeg", Some(&png), &jpeg), None);
+        assert_eq!(
+            filename_for_save_type("名.tar.gz", Some(&archive), &png).as_deref(),
+            Some("名.png"),
+        );
+    }
+
+    #[test]
+    fn handoff_metadata_retries_back_off_and_reset_for_a_new_dialog() {
+        let start = Instant::now();
+        let mut probe = None;
+        assert!(HandoffProbe::take_if_due(&mut probe, 10, start));
+        assert!(!HandoffProbe::take_if_due(&mut probe, 10, start + Duration::from_millis(35)));
+        assert!(HandoffProbe::take_if_due(&mut probe, 10, start + Duration::from_millis(150)));
+        assert!(!HandoffProbe::take_if_due(&mut probe, 10, start + Duration::from_millis(300)));
+        assert!(HandoffProbe::take_if_due(&mut probe, 11, start + Duration::from_millis(300)));
+        assert!(!HandoffProbe::take_if_due(&mut probe, 11, start + Duration::from_millis(335)));
+    }
 
     #[test]
     fn infers_open_save_and_folder_dialog_kinds_accurately() {

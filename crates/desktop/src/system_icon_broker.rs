@@ -7,7 +7,7 @@ use std::{collections::{HashMap,HashSet,VecDeque},future::poll_fn,
 const QUEUE:usize=32;
 const ENTRIES:usize=192;
 const BYTES:usize=6*1024*1024;
-const SUCCESS_TTL:Duration=Duration::from_secs(180);
+const SUCCESS_TTL:Duration=super::cache::FRESH;
 const FAILURE_TTL:Duration=Duration::from_secs(30);
 pub(super) enum Lookup{Ready(Arc<RenderImage>),Pending,Fallback}
 struct Cached{image:Option<Arc<RenderImage>>,bytes:usize,touched:u64,expires:Instant}
@@ -16,7 +16,7 @@ struct State{
     generation:u64,revision:u64,clock:u64,bytes:usize,entries:HashMap<IconKey,Cached>,
     retired:Vec<Arc<RenderImage>>,
     pending:HashSet<(u64,IconKey)>,queue:VecDeque<(u64,IconKey,Cancel)>,wake:Option<Waker>,
-    cancel:Cancel,closed:bool,stopped:bool,active:usize,completed:u64,failed:u64,discarded:u64,
+    cancel:Cancel,closed:bool,stopped:bool,active:usize,completed:u64,restored:u64,failed:u64,discarded:u64,
 }
 impl State{
     fn remove(&mut self, key: &IconKey) {
@@ -26,6 +26,10 @@ impl State{
         }
     }
     fn put(&mut self,key:IconKey,image:Option<Arc<RenderImage>>){
+        let life = if image.is_some() { SUCCESS_TTL } else { FAILURE_TTL };
+        self.put_for(key, image, life);
+    }
+    fn put_for(&mut self, key: IconKey, image: Option<Arc<RenderImage>>, life: Duration) {
         self.remove(&key);
         let bytes=if image.is_some(){key.pixels as usize*key.pixels as usize*4}else{0};
         while self.entries.len()>=ENTRIES||self.bytes+bytes>BYTES{
@@ -33,7 +37,7 @@ impl State{
             self.remove(&oldest);
         }
         self.clock=self.clock.wrapping_add(1);self.bytes+=bytes;
-        let expires=Instant::now()+if image.is_some(){SUCCESS_TTL}else{FAILURE_TTL};
+        let expires=Instant::now()+life;
         self.entries.insert(key,Cached{image,bytes,touched:self.clock,expires});
     }
     fn clear_generation(&mut self){
@@ -45,23 +49,26 @@ impl State{
     }
 }
 type Extractor=Arc<dyn Fn(&[IconKey],&Cancel)->Option<Vec<Option<Arc<RenderImage>>>>+Send+Sync>;
+type Restore=Arc<dyn Fn(&IconKey)->Option<(Arc<RenderImage>, Duration)>+Send+Sync>;
 pub(super) struct Broker{state:Arc<Mutex<State>>,work:Arc<Condvar>,workers:Arc<AtomicUsize>}
 impl Broker{
-    pub(super) fn new(extract:Extractor)->Arc<Self>{
+    pub(super) fn new(extract:Extractor, restore: Restore)->Arc<Self>{
         let broker=Arc::new(Self{state:Arc::new(Mutex::new(State::default())),work:Arc::new(Condvar::new()),workers:Arc::new(AtomicUsize::new(0))});
         for index in 0..2{
             let state=broker.state.clone();let work=broker.work.clone();let workers=broker.workers.clone();let extract=extract.clone();
+            let restore = restore.clone();
             workers.fetch_add(1,Ordering::AcqRel);
             let started=std::thread::Builder::new().name(format!("fm-type-icon-{index}")).spawn(move||{
                 struct Worker(Arc<AtomicUsize>);impl Drop for Worker{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
                 let _worker=Worker(workers);
                 let mut batch_after = Instant::now();
                 loop{
-                    let (generation,keys,cancel)={
+                    let (generation,keys,cancel,read_cache)={
                         let mut s=state.lock().unwrap();
                         while s.queue.is_empty()&&!s.stopped{s=work.wait(s).unwrap();}
                         if s.stopped{break;}
                         let (generation, first, cancel) = s.queue.pop_front().unwrap();
+                        let read_cache = !first.is_resource() && !s.entries.contains_key(&first);
                         let batch = first.is_resource() && Instant::now() >= batch_after;
                         let mut keys = vec![first];
                         while batch && keys.len() < MAX_RESOURCE_BATCH
@@ -70,8 +77,26 @@ impl Broker{
                             keys.push(s.queue.pop_front().unwrap().1);
                         }
                         s.active += keys.len();
-                        (generation, keys, cancel)
+                        (generation, keys, cancel, read_cache)
                     };
+                    if read_cache && !cancel.is_cancelled() && let Some((image, fresh_for)) = restore(&keys[0]) {
+                        let ready = !fresh_for.is_zero();
+                        let wake = {
+                            let mut s = state.lock().unwrap();
+                            if generation == s.generation && !s.closed && !s.stopped && !cancel.is_cancelled() {
+                                s.put_for(keys[0].clone(), Some(image), fresh_for);
+                                s.restored += 1;
+                                if ready { s.pending.remove(&(generation, keys[0].clone())); }
+                                s.revision = s.revision.wrapping_add(1);
+                                s.wake.take()
+                            } else { None }
+                        };
+                        if let Some(wake) = wake { wake.wake(); }
+                        if ready {
+                            state.lock().unwrap().active -= 1;
+                            continue;
+                        }
+                    }
                     // Extraction and frame construction never hold the UI-visible lock.
                     let images=if cancel.is_cancelled(){None}else{
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(||extract(&keys,&cancel))).unwrap_or(None)
@@ -109,15 +134,18 @@ impl Broker{
         if self.workers.load(Ordering::Acquire)==0{return Lookup::Fallback;}
         let mut s=self.state.lock().unwrap();if s.closed||s.stopped{return Lookup::Fallback;}
         s.clock=s.clock.wrapping_add(1);let clock=s.clock;
+        let mut current = None;
         if let Some(entry)=s.entries.get_mut(&key){
             if entry.expires>Instant::now(){entry.touched=clock;return entry.image.clone().map(Lookup::Ready).unwrap_or(Lookup::Fallback);}
-            s.remove(&key);
+            if !key.is_resource() { current = entry.image.clone(); }
+            if current.is_some() { entry.touched = clock; } else { s.remove(&key); }
         }
         let generation=s.generation;
-        if s.pending.contains(&(generation,key.clone())){return Lookup::Pending;}
-        if s.pending.len()>=QUEUE{return Lookup::Fallback;}
+        if s.pending.contains(&(generation,key.clone())) || s.pending.len()>=QUEUE {
+            return current.map_or(Lookup::Pending, Lookup::Ready);
+        }
         let cancel=s.cancel.clone();s.queue.push_back((generation,key.clone(),cancel));s.pending.insert((generation,key));
-        self.work.notify_one();Lookup::Pending
+        self.work.notify_one();current.map_or(Lookup::Pending, Lookup::Ready)
     }
     /// Replace queued file work with the current paint demand. Running batches
     /// can finish into the bounded cache, and type-association icons keep their queue.
@@ -167,7 +195,7 @@ impl Broker{
         let keys:Vec<_>=s.entries.iter().filter(|(_,v)|v.image.is_some()).map(|(k,_)|serde_json::json!({"directory":k.directory,"extension":k.extension,"pixels":k.pixels})).collect();
         serde_json::json!({"generation":s.generation,"revision":s.revision,"entries":s.entries.len(),"bytes":s.bytes,
             "pending":s.pending.len(),"queued":s.queue.len(),"active":s.active,"workers":self.workers.load(Ordering::Acquire),
-            "closed":s.closed,"stopped":s.stopped,"completed":s.completed,"failed":s.failed,"discarded":s.discarded,"ready_keys":keys})
+            "closed":s.closed,"stopped":s.stopped,"completed":s.completed,"restored":s.restored,"failed":s.failed,"discarded":s.discarded,"ready_keys":keys})
     }
     pub(super) async fn changed(&self,revision:u64)->u64{
         poll_fn(|cx|{let mut s=self.state.lock().unwrap();if s.revision!=revision{Poll::Ready(s.revision)}else{s.wake=Some(cx.waker().clone());Poll::Pending}}).await
@@ -185,7 +213,7 @@ mod tests {
         Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
     }
     fn test_broker(extract: impl Fn(&IconKey, &Cancel) -> Option<Arc<RenderImage>> + Send + Sync + 'static) -> Arc<Broker> {
-        Broker::new(Arc::new(move |keys, cancel| Some(keys.iter().map(|key| extract(key, cancel)).collect())))
+        Broker::new(Arc::new(move |keys, cancel| Some(keys.iter().map(|key| extract(key, cancel)).collect())), Arc::new(|_| None))
     }
     #[test]
     fn fixture_cache_enforces_byte_and_entry_budgets() {

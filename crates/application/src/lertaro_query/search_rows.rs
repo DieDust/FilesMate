@@ -2,13 +2,19 @@ use fm_contracts::{DirectoryRow, Entry, LoadState, LocatedFile, RowId};
 #[cfg(feature = "experimental-native-filename-index")]
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 #[cfg(feature = "experimental-native-filename-index")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "experimental-native-filename-index")]
+mod name_order;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Rows {
     pub(super) inline: Vec<DirectoryRow>,
     #[cfg(feature = "experimental-native-filename-index")]
-    spill: Option<Spill>,
+    spill: Option<Arc<Spill>>,
+    #[cfg(feature = "experimental-native-filename-index")]
+    names: Option<Arc<name_order::NameOrder>>,
+    #[cfg(feature = "experimental-native-filename-index")]
+    descending: bool,
 }
 
 pub(super) fn result_row(index: usize, entry: Entry) -> DirectoryRow {
@@ -38,6 +44,7 @@ impl Rows {
 
     #[cfg(feature = "experimental-native-filename-index")]
     pub fn same_contents(&self, new: &Self) -> bool {
+        if self.descending != new.descending { return false; }
         match (&self.spill, &new.spill) {
             (Some(old), Some(new)) => old.len == new.len && old.digest == new.digest,
             (None, None) => self.inline.len() == new.inline.len()
@@ -56,7 +63,32 @@ impl Rows {
 
     pub fn clear(&mut self) { *self = Self::default(); }
 
+    #[cfg(feature = "experimental-native-filename-index")]
+    pub fn set_name_direction(&mut self, descending: bool) -> bool {
+        if self.names.is_none() { return false; }
+        self.descending = descending;
+        true
+    }
+
+    pub fn alphabet_sections(&self) -> fm_directory::alphabet_jump::Sections {
+        #[cfg(feature = "experimental-native-filename-index")]
+        if let Some(names) = &self.names { return names.sections(self.descending); }
+        let mut sections = fm_directory::alphabet_jump::Sections::default();
+        for (index, row) in self.inline.iter().enumerate() {
+            if row.available { sections.add(&row.entry.name, index, row.entry.is_dir); }
+        }
+        sections
+    }
+
     pub fn page(&self, start: usize, count: usize) -> Result<Vec<DirectoryRow>, String> {
+        #[cfg(feature = "experimental-native-filename-index")]
+        if let Some(names) = self.names.as_ref().filter(|_| self.descending) {
+            let end = self.len().min(start.saturating_add(count));
+            if let Some(spill) = &self.spill {
+                return spill.read_descending(start..end, names).map_err(|error| error.to_string());
+            }
+            return Ok((start..end).map(|index| self.inline[names.physical_index(index)].clone()).collect());
+        }
         #[cfg(feature = "experimental-native-filename-index")]
         if let Some(spill) = &self.spill {
             return spill.read(start, count).map_err(|error| error.to_string());
@@ -65,8 +97,9 @@ impl Rows {
     }
 
     pub fn at(&self, index: usize) -> Option<DirectoryRow> {
+        if index >= self.len() { return None; }
         #[cfg(feature = "experimental-native-filename-index")]
-        if self.spill.is_some() {
+        if self.spill.is_some() || self.descending {
             return self.page(index, 1).ok()?.pop();
         }
         self.inline.get(index).cloned()
@@ -75,11 +108,21 @@ impl Rows {
     pub fn find(&self, id: RowId) -> Option<(usize, DirectoryRow)> {
         #[cfg(feature = "experimental-native-filename-index")]
         if self.spill.is_some() {
-            let index = usize::try_from(id.0.checked_sub(1)?).ok()?;
+            let physical = usize::try_from(id.0.checked_sub(1)?).ok()?;
+            if physical >= self.len() { return None; }
+            let index = self.displayed_index(physical);
             return Some((index, self.at(index)?));
         }
         self.inline.iter().enumerate().find(|(_, row)| row.id == id)
-            .map(|(index, row)| (index, row.clone()))
+            .map(|(index, row)| (self.displayed_index(index), row.clone()))
+    }
+
+    fn displayed_index(&self, index: usize) -> usize {
+        #[cfg(feature = "experimental-native-filename-index")]
+        if let Some(names) = self.names.as_ref().filter(|_| self.descending) {
+            return names.displayed_index(index);
+        }
+        index
     }
 
     pub fn file_kind(&self, file: &LocatedFile, viewport_start: usize) -> Option<bool> {
@@ -111,6 +154,20 @@ struct Spill {
 
 #[cfg(feature = "experimental-native-filename-index")]
 impl Spill {
+    fn read_descending(&self, range: std::ops::Range<usize>, names: &name_order::NameOrder) -> io::Result<Vec<DirectoryRow>> {
+        let mut requested: Vec<_> = range.enumerate()
+            .map(|(display, index)| (names.physical_index(index), display)).collect();
+        requested.sort_unstable();
+        let mut output = vec![None; requested.len()];
+        // An inverse page normally occupies a contiguous interval on disk.
+        for span in requested.chunk_by(|a, b| a.0 + 1 == b.0) {
+            for ((_, display), row) in span.iter().zip(self.read(span[0].0, span.len())?) {
+                output[*display] = Some(row);
+            }
+        }
+        output.into_iter().map(|row| row.ok_or_else(|| io::Error::other("Search result cache ended early"))).collect()
+    }
+
     fn read(&self, start: usize, count: usize) -> io::Result<Vec<DirectoryRow>> {
         if start >= self.len || count == 0 {
             return Ok(Vec::new());
@@ -138,22 +195,21 @@ impl Spill {
 mod sorting {
     use super::*;
     use fm_contracts::Cancel;
+    use fm_index::NativeEntryOrder;
     use sha2::{Digest, Sha256};
     use std::{cmp::Ordering, collections::BinaryHeap, io::{BufWriter, Write}};
     use tempfile::TempPath;
 
     const RUN_ENTRIES: usize = 4096;
     const MERGE_FAN_IN: usize = 32;
-    type Order<'a> = dyn Fn(&Entry, &Entry) -> Ordering + 'a;
-
     pub(in super::super) struct Sorter<'a> {
-        order: &'a Order<'a>,
+        order: &'a NativeEntryOrder,
         entries: Vec<Entry>,
         runs: Vec<TempPath>,
     }
 
     impl<'a> Sorter<'a> {
-        pub fn new(order: &'a Order<'a>) -> Self {
+        pub fn new(order: &'a NativeEntryOrder) -> Self {
             Self { order, entries: Vec::new(), runs: Vec::new() }
         }
 
@@ -166,7 +222,7 @@ mod sorting {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.entries.sort_unstable_by(self.order);
+            self.entries.sort_unstable_by(|a, b| self.order.compare_for_storage(a, b));
             let mut file = tempfile::NamedTempFile::new()?;
             {
                 let mut writer = BufWriter::new(file.as_file_mut());
@@ -181,10 +237,20 @@ mod sorting {
         }
 
         pub fn finish(mut self, cancel: &Cancel) -> io::Result<Rows> {
+            let descending = self.order.name_direction();
             if self.runs.is_empty() {
-                self.entries.sort_unstable_by(self.order);
+                self.entries.sort_unstable_by(|a, b| self.order.compare_for_storage(a, b));
+                let names = descending.map(|_| {
+                    let mut builder = name_order::Builder::default();
+                    let mut previous = None;
+                    for entry in &self.entries {
+                        builder.push(entry, previous, self.order);
+                        previous = Some(entry);
+                    }
+                    Arc::new(builder.finish())
+                });
                 let inline = self.entries.into_iter().enumerate().map(|(index, entry)| result_row(index, entry)).collect::<Vec<_>>();
-                return Ok(Rows::from(inline));
+                return Ok(Rows { inline, names, descending: descending.unwrap_or(false), ..Rows::default() });
             }
             self.flush()?;
             while self.runs.len() > MERGE_FAN_IN {
@@ -198,10 +264,11 @@ mod sorting {
                 self.runs = merged;
             }
             let mut file = tempfile::tempfile()?;
-            let (len, offsets, digest) = merge(&self.runs, &mut file, self.order, cancel, true)?;
-            Ok(Rows { inline: Vec::new(), spill: Some(Spill {
-                reader: Mutex::new(BufReader::new(file)), offsets, len, digest,
-            }) })
+            let merged = merge(&self.runs, &mut file, self.order, cancel, true)?;
+            Ok(Rows { inline: Vec::new(), spill: Some(Arc::new(Spill {
+                reader: Mutex::new(BufReader::new(file)), offsets: merged.offsets,
+                len: merged.len, digest: merged.digest,
+            })), names: merged.names.map(Arc::new), descending: descending.unwrap_or(false) })
         }
     }
 
@@ -220,10 +287,10 @@ mod sorting {
     struct Head<'a> {
         cursor: usize,
         entry: Entry,
-        order: &'a Order<'a>,
+        order: &'a NativeEntryOrder,
     }
     impl Ord for Head<'_> {
-        fn cmp(&self, other: &Self) -> Ordering { (self.order)(&other.entry, &self.entry) }
+        fn cmp(&self, other: &Self) -> Ordering { self.order.compare_for_storage(&other.entry, &self.entry) }
     }
     impl PartialOrd for Head<'_> {
         fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
@@ -233,13 +300,20 @@ mod sorting {
     }
     impl Eq for Head<'_> {}
 
+    struct Merged {
+        len: usize,
+        offsets: Vec<u64>,
+        digest: [u8; 32],
+        names: Option<name_order::NameOrder>,
+    }
+
     fn merge(
         runs: &[TempPath],
         output: &mut std::fs::File,
-        order: &Order<'_>,
+        order: &NativeEntryOrder,
         cancel: &Cancel,
         checkpoints: bool,
-    ) -> io::Result<(usize, Vec<u64>, [u8; 32])> {
+    ) -> io::Result<Merged> {
         let mut cursors = Vec::with_capacity(runs.len());
         let mut heads = BinaryHeap::with_capacity(runs.len());
         for (cursor, path) in runs.iter().enumerate() {
@@ -255,6 +329,8 @@ mod sorting {
         let mut position = 0;
         let mut buffer = Vec::new();
         let mut digest = Sha256::new();
+        let mut names = (checkpoints && order.name_direction().is_some()).then(name_order::Builder::default);
+        let mut previous = None;
         while let Some(head) = heads.pop() {
             if cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Search cancelled"));
@@ -267,14 +343,65 @@ mod sorting {
             if checkpoints { digest.update(&buffer); }
             position += buffer.len() as u64;
             len += 1;
+            if let Some(names) = &mut names {
+                names.push(&head.entry, previous.as_ref(), order);
+                previous = Some(head.entry);
+            }
             if let Some(entry) = cursors[head.cursor].next()? {
-                heads.push(Head { entry, ..head });
+                heads.push(Head { cursor: head.cursor, order, entry });
             }
         }
         writer.flush()?;
-        Ok((len, offsets, digest.finalize().into()))
+        Ok(Merged { len, offsets, digest: digest.finalize().into(), names: names.map(name_order::Builder::finish) })
     }
 }
 
 #[cfg(feature = "experimental-native-filename-index")]
 pub(super) use sorting::Sorter;
+
+#[cfg(all(test, feature = "experimental-native-filename-index"))]
+mod tests {
+    use super::*;
+    use fm_contracts::{Cancel, EntryGrouping, FileId, SearchSnapshot, ViewOptions};
+    use fm_directory::alphabet_jump::Scope;
+    use fm_query::conditions::SearchQuery;
+
+    #[test]
+    fn descending_name_keeps_folder_order_and_equal_name_ties() {
+        let entries: Vec<Entry> = [
+            ("Alpha.txt", "a", false, 1), ("alpha.txt", "b", false, 5),
+            ("Zulu.txt", "c", false, 3), ("照片313.txt", "d", false, 4),
+            ("Alpha", "e", true, 0), ("Zulu", "f", true, 0),
+        ].into_iter().enumerate().map(|(index, (name, dir, is_dir, size))| Entry {
+            file: LocatedFile { path: format!(r"C:\qa\{dir}\{name}").into(),
+                id: FileId { volume: 1, object: index as u64 } },
+            name: name.into(), is_dir, is_link: false, size, modified_ms: 0, details: Default::default(),
+        }).collect();
+        let mut search = SearchSnapshot::default();
+        search.ranking.secondary_sort = Some("size".into());
+        search.ranking.secondary_descending = true;
+        let mut options = ViewOptions { search: Some(search), grouping: EntryGrouping::FoldersFirst, ..Default::default() };
+        let query = SearchQuery::default();
+        let asc = fm_index::native_entry_order(&options, &query).unwrap();
+        let mut sorter = Sorter::new(&asc);
+        for entry in &entries { sorter.push(entry.clone()).unwrap(); }
+        let mut rows = sorter.finish(&Cancel::default()).unwrap();
+        let ascending = rows.page(0, entries.len()).unwrap();
+        options.search.as_mut().unwrap().descending = true;
+        let desc = fm_index::native_entry_order(&options, &query).unwrap();
+        let mut expected = entries.clone();
+        expected.sort_by(|a, b| desc.compare(a, b));
+
+        assert!(rows.set_name_direction(true));
+        let descending = rows.page(0, entries.len()).unwrap();
+        assert_eq!(descending.iter().map(|row| row.entry.clone()).collect::<Vec<_>>(), expected);
+        for row in ascending {
+            let (index, found) = rows.find(row.id).unwrap();
+            assert_eq!(found.entry.file, row.entry.file);
+            assert_eq!(descending[index].entry.file, row.entry.file);
+        }
+        assert_eq!(rows.alphabet_sections().positions(Scope::Folders)[25], Some(0));
+        assert_eq!(rows.alphabet_sections().positions(Scope::Files)[25],
+            expected.iter().position(|entry| !entry.is_dir && fm_directory::alphabet_jump::group(&entry.name) == 25));
+    }
+}

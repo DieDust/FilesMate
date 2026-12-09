@@ -16,12 +16,55 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
 pub(super) struct State {
     job: Option<Job>,
+    reorder: Option<Cached>,
     searched_revision: u64,
     retry_after: Option<Instant>,
 }
 
+#[derive(Clone)]
+struct Cached {
+    rows: Rows,
+    revision: u64,
+    matched: Option<usize>,
+}
+
+impl State {
+    pub(super) fn reordering(&self) -> bool {
+        self.reorder.is_some() || self.job.as_ref().is_some_and(|job| job.reordering)
+    }
+}
+
+pub(super) fn reuse_for_sort(panel: &mut Panel, mut previous: Panel) {
+    if previous.authority_epoch != panel.authority_epoch || previous.host_revision == 0
+        || previous.failed || previous.stale || previous.offset != 0
+    { return; }
+    let (Some(old), Some(new)) = (previous.options.search.as_mut(), panel.options.search.as_ref()) else { return; };
+    let same_column = old.sort == new.sort;
+    let same_ranking = old.ranking == new.ranking && old.usage == new.usage;
+    if same_column && old.descending == new.descending && same_ranking { return; }
+    old.sort.clone_from(&new.sort);
+    old.descending = new.descending;
+    old.ranking.clone_from(&new.ranking);
+    old.usage.clone_from(&new.usage);
+    if previous.options != panel.options { return; }
+
+    panel.full.searched_revision = previous.full.searched_revision;
+    panel.full.retry_after = previous.full.retry_after;
+    if same_column && same_ranking && new.sort == "name" && previous.rows.set_name_direction(new.descending) {
+        panel.host_revision = previous.host_revision;
+        panel.rows = previous.rows;
+        panel.matched = previous.matched;
+        panel.selected = previous.selected;
+        panel.primary = previous.primary;
+        panel.selection_revision = previous.selection_revision;
+    } else {
+        panel.full.reorder = Some(Cached { rows: previous.rows, revision: previous.host_revision, matched: previous.matched });
+    }
+}
+
 struct Job {
     requested: u64,
+    reordering: bool,
     cancel: Cancel,
     messages: Receiver<Batch>,
 }
@@ -41,17 +84,36 @@ impl Drop for WorkerSlot {
     fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::AcqRel); }
 }
 
-fn start(query: wire::Query, revision: u64, parent: &Cancel) -> Result<Option<Job>, String> {
+fn start(query: wire::Query, revision: u64, parent: &Cancel, cached: Option<&Cached>) -> Result<Option<Job>, String> {
     let Some(slot) = WorkerSlot::acquire() else { return Ok(None); };
+    let cached = cached.cloned();
+    let reordering = cached.is_some();
     let cancel = parent.child();
     let worker = cancel.clone();
     let (done, messages) = mpsc::sync_channel(1);
     thread::Builder::new().name("fm-full-filename-query".into()).spawn(move || {
         let _slot = slot;
-        let result = backend::collect_full_query(&query, &worker);
+        let result = match cached {
+            Some(cached) => reorder(&query, &worker, cached),
+            None => backend::collect_full_query(&query, &worker),
+        };
         if !worker.is_cancelled() { let _ = done.send(result); }
     }).map_err(|error| error.to_string())?;
-    Ok(Some(Job { requested: revision, cancel, messages }))
+    Ok(Some(Job { requested: revision, reordering, cancel, messages }))
+}
+
+fn reorder(query: &wire::Query, cancel: &Cancel, cached: Cached) -> Batch {
+    let order = super::native::entry_order(query)?;
+    let mut sorter = super::search_rows::Sorter::new(&order);
+    const BATCH: usize = 1024;
+    for start in (0..cached.rows.len()).step_by(BATCH) {
+        if cancel.is_cancelled() { return Err("Search cancelled".into()); }
+        for row in cached.rows.page(start, BATCH)? {
+            sorter.push(row.entry).map_err(|error| error.to_string())?;
+        }
+    }
+    let rows = sorter.finish(cancel).map_err(|error| error.to_string())?;
+    Ok((cached.revision, rows, cached.matched))
 }
 
 fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
@@ -80,7 +142,7 @@ fn settle(panel: &mut Panel, outcome: Batch, requested: u64, now: Instant) {
     }
     panel.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
     if rows.is_inline() && panel.rows.is_inline() {
-        panel.replace_refreshed_rows(rows.inline);
+        panel.replace_refreshed_rows(rows);
     } else {
         // Result ids in the temporary file are positions. Retain a selection
         // only when the document at that position has the same identity.
@@ -128,7 +190,18 @@ pub(super) fn refresh(panel: &mut Panel, status: &Result<u64, String>) {
         }
         return;
     };
-    let now = Instant::now();
+    if panel.full.job.is_some() || panel.full.reorder.is_some() || panel.full.searched_revision >= *revision
+        || panel.full.retry_after.is_some_and(|time| time > Instant::now()) { return; }
+    let outcome = validate(fm_index::Scope::Global, &panel.options)
+        .and_then(|query| start(query, *revision, &panel.cancel, None));
+    match outcome {
+        Ok(job) => panel.full.job = job,
+        Err(error) => panel.fail(&error),
+    }
+}
+
+pub(super) fn poll(panel: &mut Panel) {
+    if panel.failed || panel.cancel.is_cancelled() || panel.authority_epoch != backend::epoch() { return; }
     if let Some(job) = &panel.full.job {
         let outcome = match job.messages.try_recv() {
             Ok(outcome) => outcome,
@@ -137,16 +210,18 @@ pub(super) fn refresh(panel: &mut Panel, status: &Result<u64, String>) {
         };
         let requested = job.requested;
         panel.full.job = None;
-        if panel.authority_epoch == backend::epoch() && !panel.cancel.is_cancelled() {
-            settle(panel, outcome, requested, now);
-        }
+        settle(panel, outcome, requested, Instant::now());
         return;
     }
-    if panel.full.searched_revision >= *revision || panel.full.retry_after.is_some_and(|time| time > now) { return; }
+    let Some(cached) = panel.full.reorder.as_ref() else { return; };
     let outcome = validate(fm_index::Scope::Global, &panel.options)
-        .and_then(|query| start(query, *revision, &panel.cancel));
+        .and_then(|query| start(query, panel.full.searched_revision, &panel.cancel, Some(cached)));
     match outcome {
-        Ok(job) => panel.full.job = job,
+        Ok(Some(job)) => {
+            panel.full.job = Some(job);
+            panel.full.reorder = None;
+        }
+        Ok(None) => {}
         Err(error) => panel.fail(&error),
     }
 }

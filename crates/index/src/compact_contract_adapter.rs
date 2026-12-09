@@ -184,13 +184,58 @@ pub fn native_entry_plan_terms(
     Ok((terms, NativeEntryPredicate(predicate)))
 }
 
-/// The native filename reader orders its bounded result window using the same
-/// per-column and literal ranking rules as the rest of FilesMate's index.
 #[cfg(feature = "experimental-native-filename-index")]
-pub fn native_entry_order(
-    options: &ViewOptions,
-    query: &SearchQuery,
-) -> Result<impl Fn(&Entry, &Entry) -> std::cmp::Ordering + use<>, String> {
+pub struct NativeEntryOrder {
+    primary: SearchSort,
+    secondary: Option<SearchSort>,
+    rank: Option<SmartRank>,
+    grouping: EntryGrouping,
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+impl NativeEntryOrder {
+    pub fn name_direction(&self) -> Option<bool> {
+        (self.primary.column == SortColumn::Name).then_some(self.primary.descending)
+    }
+
+    pub fn fixed_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let grouped = match self.grouping {
+            EntryGrouping::FoldersFirst => b.is_dir.cmp(&a.is_dir),
+            EntryGrouping::FilesFirst => a.is_dir.cmp(&b.is_dir),
+            EntryGrouping::Mixed => Ordering::Equal,
+        };
+        self.rank.as_ref().map_or(Ordering::Equal, |rank| rank.compare(a, b)).then(grouped)
+    }
+
+    pub fn primary_order(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        compare_primary(a, b, self.primary)
+    }
+
+    pub fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        self.compare_with_primary(a, b, self.primary)
+    }
+
+    pub fn compare_for_storage(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        let mut primary = self.primary;
+        if primary.column == SortColumn::Name { primary.descending = false; }
+        self.compare_with_primary(a, b, primary)
+    }
+
+    fn compare_with_primary(&self, a: &Entry, b: &Entry, primary: SearchSort) -> std::cmp::Ordering {
+        self.fixed_order(a, b)
+            .then_with(|| compare_primary(a, b, primary))
+            .then_with(|| self.secondary.map_or(std::cmp::Ordering::Equal, |sort| compare_primary(a, b, sort)))
+            .then_with(|| fm_directory::catalog::natural(&a.name.to_lowercase(), &b.name.to_lowercase()))
+            .then_with(|| key(&a.file.path).cmp(&key(&b.file.path)))
+            .then_with(|| a.file.id.volume.cmp(&b.file.id.volume))
+            .then_with(|| a.file.id.object.cmp(&b.file.id.object))
+    }
+}
+
+/// Use the same column, grouping and relevance rules for bounded and complete results.
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_entry_order(options: &ViewOptions, query: &SearchQuery) -> Result<NativeEntryOrder, String> {
     let search = options.search.as_ref().ok_or("Native search options are absent")?;
     let parse = |name: &str, descending| -> Result<SearchSort, String> {
         let column = SortColumn::from_id(name).ok_or("Unknown search sort")?;
@@ -199,26 +244,12 @@ pub fn native_entry_order(
         }
         Ok(SearchSort { column, descending })
     };
-    let primary = parse(&search.sort, search.descending)?;
-    let secondary = search.ranking.secondary_sort.as_deref()
-        .map(|name| parse(name, search.ranking.secondary_descending)).transpose()?;
-    let rank = SmartRank::new(query, search);
-    let group = options.grouping;
-    Ok(move |a: &Entry, b: &Entry| {
-        use std::cmp::Ordering;
-        let grouped = match group {
-            EntryGrouping::FoldersFirst => b.is_dir.cmp(&a.is_dir),
-            EntryGrouping::FilesFirst => a.is_dir.cmp(&b.is_dir),
-            EntryGrouping::Mixed => Ordering::Equal,
-        };
-        rank.as_ref().map_or(Ordering::Equal, |rank| rank.compare(a, b))
-            .then(grouped)
-            .then_with(|| compare_primary(a, b, primary))
-            .then_with(|| secondary.map_or(Ordering::Equal, |sort| compare_primary(a, b, sort)))
-            .then_with(|| fm_directory::catalog::natural(&a.name.to_lowercase(), &b.name.to_lowercase()))
-            .then_with(|| key(&a.file.path).cmp(&key(&b.file.path)))
-            .then_with(|| a.file.id.volume.cmp(&b.file.id.volume))
-            .then_with(|| a.file.id.object.cmp(&b.file.id.object))
+    Ok(NativeEntryOrder {
+        primary: parse(&search.sort, search.descending)?,
+        secondary: search.ranking.secondary_sort.as_deref()
+            .map(|name| parse(name, search.ranking.secondary_descending)).transpose()?,
+        rank: SmartRank::new(query, search),
+        grouping: options.grouping,
     })
 }
 #[cfg(test)]

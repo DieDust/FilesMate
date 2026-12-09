@@ -175,12 +175,13 @@ impl Source {
             return Err("Unsupported native search query budget".into());
         }
         let order = entry_order(query)?;
+        let compare = |a: &Entry, b: &Entry| order.compare(a, b);
         let limit = query.limit as usize;
         let mut hits = BinaryHeap::with_capacity(limit);
         let budget = if limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
         let mut matched = 0usize;
         let (revision, complete) = self.scan(query, cancel, lease, Some(budget), |entry| {
-            let ranked = Ranked { entry, order: &order };
+            let ranked = Ranked { entry, order: &compare };
             matched += 1;
             if hits.len() < limit {
                 hits.push(ranked);
@@ -552,7 +553,7 @@ fn inspect_batch(
     })
 }
 
-pub(super) fn entry_order(query: &wire::Query) -> Result<impl Fn(&Entry, &Entry) -> Ordering + use<>, String> {
+pub(super) fn entry_order(query: &wire::Query) -> Result<fm_index::NativeEntryOrder, String> {
     let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
     native_entry_order(options, &search_query(query, options)?)
 }
@@ -600,7 +601,7 @@ impl TopHits {
     pub(super) fn new(query: &wire::Query) -> Result<Self, String> {
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
         let order = native_entry_order(options, &search_query(query, options)?)?;
-        Ok(Self { limit: query.limit as usize, order: Box::new(order), entries: Vec::new() })
+        Ok(Self { limit: query.limit as usize, order: Box::new(move |a, b| order.compare(a, b)), entries: Vec::new() })
     }
 
     pub(super) fn add(&mut self, hits: Vec<Entry>) {
@@ -846,8 +847,35 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     assert_eq!(late[2].entry.file.path.canonicalize().unwrap(), target.canonicalize().unwrap());
     assert_eq!(late[2].entry.file.id, fm_platform_windows::locate(&target).unwrap().id);
     assert_eq!(late[2].id.0, MANY as i64 + 1);
+
+    let section = |view: &ViewSummary, group| {
+        use fm_directory::alphabet_jump::Scope;
+        let (reply, positions) = mpsc::sync_channel(1);
+        assert!(route(Command::Directory(D::AlphabetJump {
+            ticket: view.ticket, revision: view.revision, query_generation: view.query_generation, reply,
+        })).unwrap().is_none());
+        positions.recv_timeout(Duration::from_secs(1)).unwrap().unwrap().positions(Scope::Files)[group]
+    };
+    assert_eq!(section(&all, 25), Some(MANY));
+    let descending = search(5, "历史", "name", true, true);
+    let flipped = view(&descending);
+    assert_eq!(flipped.state, LoadState::Complete);
+    assert_eq!(flipped.total, all.total);
+    assert_eq!(flipped.cached_rows[0].1.entry.file.id, late[2].entry.file.id);
+    assert_eq!(section(&flipped, 25), Some(0));
+    assert_eq!(section(&flipped, 26), Some(1));
+    let by_size = search(6, "历史", "size", false, true);
+    let reordered = view(&by_size);
+    assert_eq!(reordered.state, LoadState::Complete);
+    assert_eq!(reordered.total, all.total);
+    assert_eq!(reordered.cached_rows[0].1.entry.size, 6);
+    let by_name = search(7, "历史", "name", false, true);
+    let ordered = view(&by_name);
+    assert_eq!(ordered.state, LoadState::Complete);
+    assert_eq!(ordered.total, all.total);
+    assert_eq!(section(&ordered, 25), Some(MANY));
     publish_native_snapshots(&stores[1..], 2).unwrap();
-    let remaining = view(&search(5, "native-match", "name", false, false));
+    let remaining = view(&search(8, "native-match", "name", false, false));
     assert_eq!(remaining.cached_rows[0].1.entry.name, "native-match-medium.txt");
     shutdown().unwrap();
 }

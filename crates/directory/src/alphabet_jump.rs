@@ -34,9 +34,12 @@ pub struct Sections {
 }
 impl Sections {
     pub fn add(&mut self, name: &str, position: usize, directory: bool) {
-        let section = usize::from(group(name));
+        self.add_group(group(name), position, directory);
+    }
+
+    pub fn add_group(&mut self, group: u8, position: usize, directory: bool) {
         let matching = if directory { &mut self.folders } else { &mut self.files };
-        matching[section].get_or_insert(position);
+        matching[usize::from(group)].get_or_insert(position);
     }
 
     pub fn positions(self, scope: Scope) -> Positions {

@@ -1,8 +1,10 @@
 //! Shared file-icon presenter. One completion pump refreshes every open view.
 #[path = "system_icon_broker.rs"]
 mod broker;
+#[path = "system_icon_cache.rs"]
+mod cache;
 use broker::{Broker, Lookup};
-use fm_platform_windows::system_icons::{IconKey, extract_isolated_cancellable, extract_resource_batch};
+use fm_platform_windows::system_icons::{IconKey, Pixels, extract_isolated_cancellable, extract_resource_batch};
 use gpui::{prelude::*, *};
 use std::sync::{
     Arc, OnceLock,
@@ -19,6 +21,15 @@ fn refresh_windows(cx: &mut App) {
         let _ = handle.update(cx, |_, window, _| window.refresh());
     }
 }
+
+fn render_pixels(pixels: Pixels) -> Option<Arc<RenderImage>> {
+    // Add sampling guard colors only to the renderer frame.
+    let edge = pixels.edge as usize;
+    let (width, height, bgra) = super::frame::prepare(&pixels.bgra, edge, edge, edge)?;
+    let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
 fn install(cx: &mut App) {
     if cx.has_global::<Installed>() {
         return;
@@ -26,20 +37,22 @@ fn install(cx: &mut App) {
     cx.set_global(Installed);
     let service = BROKER
         .get_or_init(|| {
-            Broker::new(Arc::new(|keys, cancel| {
+            let profile = fm_application::data_directory();
+            let output = profile.clone();
+            Broker::new(Arc::new(move |keys, cancel| {
                 let pixels = if keys.len() == 1 {
                     vec![extract_isolated_cancellable(&keys[0], cancel).ok()]
                 } else {
                     extract_resource_batch(keys, cancel).ok()?
                 };
-                Some(pixels.into_iter().map(|pixels| {
+                Some(keys.iter().zip(pixels).map(|(key, pixels)| {
                     let pixels = pixels?;
-                    // Add sampling guard colors only to this local renderer frame.
-                    let edge = pixels.edge as usize;
-                    let (width, height, bgra) = super::frame::prepare(&pixels.bgra, edge, edge, edge)?;
-                    let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
-                    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+                    if !cancel.is_cancelled() { cache::save(&output, key, &pixels); }
+                    render_pixels(pixels)
                 }).collect())
+            }), Arc::new(move |key| {
+                let (pixels, fresh_for) = cache::load(&profile, key)?;
+                Some((render_pixels(pixels)?, fresh_for))
             }))
         })
         .clone();
@@ -91,18 +104,18 @@ pub(crate) fn finish_background(){
 /// Shell, child supervision and BGRA frame construction stay in the broker.
 pub(crate) fn icon(name: &str, directory: bool, side: f32, fallback: SharedString) -> Img {
     let name = name.to_owned();
-    icon_source(side,fallback,move |w|Some(IconKey::for_name(&name,directory,side,w.scale_factor())))
+    icon_source(side, fallback, false, move |w|Some(IconKey::for_name(&name,directory,side,w.scale_factor())))
 }
 pub(crate) fn executable(file:fm_contracts::LocatedFile,stamp:Option<(u64,u64)>,side:f32,
     fallback:SharedString)->Img {
-    icon_source(side,fallback,move |w|IconKey::for_executable(file.path.clone(),file.id,stamp,side,w.scale_factor()))
+    icon_source(side, fallback, true, move |w|IconKey::for_executable(file.path.clone(),file.id,stamp,side,w.scale_factor()))
 }
 
 pub(crate) fn application_shortcut(entry: &fm_contracts::Entry, side: f32) -> Img {
     let file = entry.file.clone();
     let stamp = (entry.size, entry.modified_ms);
     let name = entry.name.clone();
-    icon_source_with_fallback(side, move || super::file_icon(&name, false, side).into_any_element(),
+    icon_source_with_fallback(side, move || super::file_icon(&name, false, side).into_any_element(), true,
         move |w| IconKey::for_application_shortcut(file.path.clone(), file.id, stamp, side, w.scale_factor()))
 }
 
@@ -142,24 +155,21 @@ pub(crate) fn visible_icon(icon: Img, side: f32) -> impl IntoElement {
     ).size(px(side)).flex_shrink_0()
 }
 
-fn icon_source(side:f32,fallback:SharedString,key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
-    icon_source_with_fallback(side, move || super::bundled::icon(fallback.clone(), side).into_any_element(), key)
+fn icon_source(side:f32,fallback:SharedString, pending_fallback: bool, key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
+    icon_source_with_fallback(side, move || super::bundled::icon(fallback.clone(), side).into_any_element(), pending_fallback, key)
 }
 
-fn icon_source_with_fallback(side:f32,fallback:impl Fn()->AnyElement+Clone+'static,
+fn icon_source_with_fallback(side:f32,fallback:impl Fn()->AnyElement+'static, pending_fallback: bool,
     key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
     img(move |window: &mut Window, _: &mut App| {
         match key(window).and_then(|key|BROKER.get().map(|service|service.lookup(key))) {
             Some(Lookup::Ready(image)) => Some(Ok(image)),
-            // Custom sources are evaluated again on completion refresh. Return
-            // the fallback immediately: anonymous Img nodes have no loading state.
-            Some(Lookup::Pending) => Some(Err(ImageCacheError::Asset("system-icon-loading".into()))),
+            Some(Lookup::Pending) if !pending_fallback => None,
             _ => Some(Err(ImageCacheError::Asset("system-icon-unavailable".into()))),
         }
     })
     .size(px(side))
     .flex_shrink_0()
     .object_fit(ObjectFit::Contain)
-    .with_loading(fallback.clone())
     .with_fallback(fallback)
 }

@@ -598,7 +598,7 @@ impl OperationHub {
                                 _ => {}
                             }
                             s.message=match report.outcome {
-                                SystemOutcome::Submitted=>if open { fm_settings::localization::tr("已提交打开请求，请查看关联应用").into() } else {String::new()},
+                                SystemOutcome::Submitted=>String::new(),
                                 SystemOutcome::ClipboardWritten{..}=>{s.clipboard=None;String::new()},
                                 SystemOutcome::Navigate(file)=>{s.system_navigations.push_back((report.request.id,report.request.session,file,matches!(report.request.origin,CommandOrigin::Sidebar)));while s.system_navigations.len()>8{s.system_navigations.pop_front();}String::new()},
                                 SystemOutcome::Cancelled=>String::new(),
@@ -1006,6 +1006,7 @@ impl Tab {
     }
     /// Stale sort rows are paint only and belong to this exact directory ticket.
     fn retained_sort_frame(&self) -> bool {
+        if self.search_page.as_ref().is_some_and(|page| page.retaining_order) { return true; }
         if self.kind!=TabKind::Directory || self.options.query.is_some() || self.options.search.is_some()
             || self.navigation_frame.is_some() || self.sleeping || self.unavailable || self.relocating {return false;}
         let (Some(v),Some(intent))=(&self.view,&self.sort_viewport) else{return false;};
@@ -2304,7 +2305,9 @@ impl Browser {
         let cancel = Cancel::default();
         t.task = cancel.clone();
         t.directory_ticket = Some(ticket);
-        t.session.state = LoadState::Loading;
+        if !t.search_page.as_ref().is_some_and(|page| page.retaining_order) {
+            t.session.state = LoadState::Loading;
+        }
         t.pending_pages.clear();
         if t.options.query.is_some() {
             // Global has no query-root guard, but a legacy Directory still owns
@@ -3662,6 +3665,12 @@ impl Browser {
                     if fm_contracts::directory_timing::enabled(){fm_contracts::directory_timing::emit("ui_view_received",&t.session.directory,serde_json::json!({"ticket":ticket,"revision":v.revision,"state":v.state,"total":v.total,"cached_rows":v.cached_rows.len()}));}
                     ui_perf.apply();
                     t.tree_disclosure.observe(v.ticket,v.revision);
+                    if t.search_page.as_mut().is_some_and(|page| std::mem::take(&mut page.retaining_order)) {
+                        t.top = 0;
+                        t.top_row = None;
+                        t.fractional_offset = 0.;
+                        t.scroll.0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+                    }
                     t.session.state = v.state.clone();
                     t.total = v.total;
                     t.offset = t.options.query_offset;
@@ -3890,6 +3899,7 @@ impl Browser {
                     dirty = true;
                 }
                 DirectoryUpdate::Error { message, .. } => {
+                    if let Some(page) = &mut t.search_page { page.retaining_order = false; }
                     if let Some(pending)=t.pending_tab_admission.as_mut().filter(|pending|pending.ticket==ticket) {pending.failure=Some(message.clone());}
                     record(
                         serde_json::json!({"event":"directory_error","message":message,"query":t.options.query,"ticket":ticket,
@@ -7948,7 +7958,14 @@ pub(crate) fn open_picker_browser(
             });
             let hwnd = host_search::native_window_handle(window);
             #[cfg(windows)]
-            file_dialog::use_client_caption(hwnd);
+            if let Some(finished) = file_dialog::use_client_caption(hwnd) {
+                let picker = entity.downgrade();
+                cx.spawn(async move |cx| {
+                    while finished.recv().await.is_ok() {
+                        if picker.update(cx, |_, cx| cx.notify()).is_err() { break; }
+                    }
+                }).detach();
+            }
             if let Some(h) = handoff {
                 fm_platform_windows::dialog_companion::set_active_picker_hwnd(hwnd);
                 fm_platform_windows::dialog_companion::center_topmost_over(

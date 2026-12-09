@@ -15,17 +15,18 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll, Waker},
+    time::Duration,
 };
 
 #[cfg(windows)]
-pub(crate) fn use_client_caption(hwnd: isize) {
+pub(crate) fn use_client_caption(hwnd: isize) -> Option<async_channel::Receiver<()>> {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 IsZoomed, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCDESTROY,
             },
         },
     };
@@ -33,10 +34,22 @@ pub(crate) fn use_client_caption(hwnd: isize) {
     const PICKER_CAPTION: usize = 0x464d5043;
 
     unsafe extern "system" fn caption_frame(
-        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, data: usize,
     ) -> LRESULT {
-        if message == WM_NCDESTROY {
-            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(caption_frame), id) };
+        let raw = hwnd.0 as isize;
+        let finished = data as *mut async_channel::Sender<()>;
+        match message {
+            WM_ENTERSIZEMOVE => win_companion::set_picker_move_size(raw, true),
+            WM_EXITSIZEMOVE => {
+                win_companion::set_picker_move_size(raw, false);
+                let _ = unsafe { (*finished).try_send(()) };
+            }
+            WM_NCDESTROY => {
+                win_companion::set_picker_move_size(raw, false);
+                let _ = unsafe { RemoveWindowSubclass(hwnd, Some(caption_frame), id) };
+                drop(unsafe { Box::from_raw(finished) });
+            }
+            _ => {}
         }
         // The picker hosts native preview windows, so its renderer retains a
         // redirected HWND. Let GPUI handle its resize edges and let the custom
@@ -53,15 +66,20 @@ pub(crate) fn use_client_caption(hwnd: isize) {
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
-    if hwnd != 0 {
-        let hwnd = HWND(hwnd as *mut _);
-        unsafe {
-            if SetWindowSubclass(hwnd, Some(caption_frame), PICKER_CAPTION, 0).as_bool() {
-                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
-                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-            }
+    if hwnd == 0 { return None; }
+    let hwnd = HWND(hwnd as *mut _);
+    let (send, receive) = async_channel::bounded(1);
+    let finished = Box::into_raw(Box::new(send));
+    // The subclass owns the sender until WM_NCDESTROY.
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(caption_frame), PICKER_CAPTION, finished as usize).as_bool() {
+            drop(Box::from_raw(finished));
+            return None;
         }
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
     }
+    Some(receive)
 }
 
 #[derive(Clone, Debug)]
@@ -178,8 +196,9 @@ pub(crate) enum DialogMode {
 
 #[derive(Clone, Debug)]
 pub(crate) enum HandoffOutcome {
-    Selected(Vec<PathBuf>),
-    SwitchToSystem,
+    Selected { paths: Vec<PathBuf>, native_index: Option<usize> },
+    Save { path: PathBuf, file_type: win_companion::SaveDialogType },
+    SwitchToSystem { native_index: Option<usize>, filename: Option<String> },
     Canceled,
 }
 
@@ -197,7 +216,7 @@ pub(crate) enum ReplySlot {
 }
 
 impl ReplySlot {
-    pub(crate) fn resolve_paths(&mut self, paths: Option<Vec<PathBuf>>) {
+    fn resolve_paths(&mut self, paths: Option<Vec<PathBuf>>, native_index: Option<usize>) {
         match self {
             Self::Paths(slot) => {
                 if let Some(tx) = slot.take() {
@@ -213,7 +232,7 @@ impl ReplySlot {
             Self::Handoff(slot) => {
                 if let Some(tx) = slot.take() {
                     let outcome = match paths {
-                        Some(v) if !v.is_empty() => HandoffOutcome::Selected(v),
+                        Some(paths) if !paths.is_empty() => HandoffOutcome::Selected { paths, native_index },
                         _ => HandoffOutcome::Canceled,
                     };
                     tx.send(Ok(Some(outcome)));
@@ -222,16 +241,27 @@ impl ReplySlot {
         }
     }
 
-    pub(crate) fn switch_to_system(&mut self) {
-        if let Self::Handoff(slot) = self {
-            if let Some(tx) = slot.take() {
-                tx.send(Ok(Some(HandoffOutcome::SwitchToSystem)));
+    fn resolve_save(&mut self, path: PathBuf, file_type: win_companion::SaveDialogType) {
+        match self {
+            Self::Handoff(slot) => {
+                if let Some(tx) = slot.take() {
+                    tx.send(Ok(Some(HandoffOutcome::Save { path, file_type })));
+                }
             }
+            _ => self.resolve_paths(Some(vec![path]), None),
+        }
+    }
+
+    fn switch_to_system(&mut self, native_index: Option<usize>, filename: Option<String>) {
+        if let Self::Handoff(slot) = self
+            && let Some(tx) = slot.take()
+        {
+            tx.send(Ok(Some(HandoffOutcome::SwitchToSystem { native_index, filename })));
         }
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.resolve_paths(None);
+        self.resolve_paths(None, None);
     }
 }
 
@@ -253,12 +283,15 @@ pub(crate) struct PickerSession {
     pub filter_menu_open: bool,
     pub filter_user_changed: bool,
     pub user_navigated: bool,
+    late_directory: Option<PathBuf>,
     pub tabs_scroll: ScrollHandle,
     pub save_input: Entity<input::Input>,
     pub reply: ReplySlot,
     pub notice: Option<String>,
     pub last_synced_primary: Option<PathBuf>,
     pub pending_save_focus: bool,
+    checked_overwrite: Option<(PathBuf, u64, bool)>,
+    overwrite_task: Option<Task<()>>,
     _save_sub: Subscription,
     _save_observe: Subscription,
 }
@@ -287,7 +320,7 @@ impl PickerSession {
             inp
         });
         let save_sub = cx.subscribe(&save_input, |browser, _, _: &input::Submitted, cx| {
-            browser.picker_submit_save_deferred(cx);
+            browser.picker_submit_save(None, cx);
         });
         let save_observe = cx.observe(&save_input, |browser, _, cx| {
             if let Some(session) = browser.picker_session.as_mut() {
@@ -309,12 +342,15 @@ impl PickerSession {
             filter_menu_open: false,
             filter_user_changed: false,
             user_navigated: false,
+            late_directory: None,
             tabs_scroll: ScrollHandle::new(),
             save_input,
             reply: init.reply,
             notice: None,
             last_synced_primary: None,
             pending_save_focus: is_save,
+            checked_overwrite: None,
+            overwrite_task: None,
             _save_sub: save_sub,
             _save_observe: save_observe,
         }
@@ -326,12 +362,55 @@ impl PickerSession {
             .map(|f| f.patterns.clone())
             .unwrap_or_default()
     }
+
+    fn resolve_paths(&mut self, paths: Vec<PathBuf>) {
+        let native_index = self.changed_native_filter();
+        self.reply.resolve_paths(Some(paths), native_index);
+    }
+
+    fn changed_native_filter(&self) -> Option<usize> {
+        self.filters.get(self.active_filter)
+            .filter(|_| self.filter_user_changed)
+            .and_then(|filter| filter.native_index)
+    }
+
+    fn overwrite_exists(
+        &mut self,
+        target: PathBuf,
+        revision: u64,
+        moving: bool,
+        cx: &mut Context<Browser>,
+    ) -> bool {
+        if let Some((path, checked_revision, exists)) = &self.checked_overwrite
+            && path == &target
+            && *checked_revision == revision
+        {
+            return *exists;
+        }
+        if !moving && self.overwrite_task.is_none() {
+            let executor = cx.background_executor().clone();
+            let timer = executor.timer(Duration::from_millis(125));
+            let result = executor.spawn(async move {
+                timer.await;
+                let exists = target.is_file();
+                (target, revision, exists)
+            });
+            self.overwrite_task = Some(cx.spawn(async move |browser, cx| {
+                let result = result.await;
+                let _ = browser.update(cx, |browser, cx| {
+                    if let Some(session) = browser.picker_session.as_mut() {
+                        session.checked_overwrite = Some(result);
+                        session.overwrite_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        false
+    }
 }
 
-fn default_start_directory(initial: Option<PathBuf>, cx: &App) -> PathBuf {
-    if let Some(dir) = initial.filter(|p| p.is_dir()) {
-        return dir;
-    }
+fn default_start_directory(cx: &App) -> PathBuf {
     if let Some(tab_dir) = open_tab_directories(cx).into_iter().find(|p| p.is_dir()) {
         return tab_dir;
     }
@@ -351,6 +430,11 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn save_filename(raw: &str) -> String {
+    let name = sanitize_filename(raw);
+    if matches!(name.as_str(), "." | "..") { String::new() } else { name }
 }
 
 pub(crate) fn prompt_for_paths(options: PathPromptOptions, cx: &mut App) -> DialogReply<Vec<PathBuf>> {
@@ -481,7 +565,9 @@ fn open_dialog_window(
     handoff: Option<ExternalHandoff>,
     cx: &mut App,
 ) -> Option<WindowHandle<Browser>> {
-    let start_dir = default_start_directory(initial_dir, cx);
+    let start_dir = initial_dir
+        .filter(|dir| handoff.is_some() && dir.is_absolute() || handoff.is_none() && dir.is_dir())
+        .unwrap_or_else(|| default_start_directory(cx));
     let init = PickerInit {
         title,
         mode,
@@ -539,32 +625,39 @@ impl Browser {
     }
 
     pub(crate) fn picker_select_filter(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (patterns, sync_native) = {
+        let patterns = {
             let Some(session) = self.picker_session.as_mut() else {
                 return;
             };
             if index >= session.filters.len() {
                 return;
             }
-            session.active_filter = index;
             session.filter_menu_open = false;
+            if session.active_filter == index {
+                cx.notify();
+                return;
+            }
+            if matches!(session.mode, DialogMode::SaveFile { .. }) {
+                let input = session.save_input.clone();
+                let name = save_filename(&input.read(cx).buffer.text);
+                if let Some(name) = win_companion::filename_for_save_type(
+                    &name, session.filters.get(session.active_filter), &session.filters[index],
+                ) {
+                    input.update(cx, |input, cx| {
+                        let end = name.len();
+                        input.buffer.text = name;
+                        input.buffer.selection = end..end;
+                        input.buffer.anchor = end;
+                        cx.notify();
+                    });
+                }
+            }
+            session.active_filter = index;
             session.filter_user_changed = true;
             session.notice = None;
-            let pats = session.active_patterns();
-            let native = session
-                .handoff
-                .map(|h| h.target_hwnd)
-                .zip(session.filters[index].native_index);
-            (pats, native)
+            session.active_patterns()
         };
         self.picker_push_options_to_active_tab(patterns, cx);
-        if let Some((hwnd, native_idx)) = sync_native {
-            cx.background_executor()
-                .spawn(async move {
-                    win_companion::set_dialog_filter_index(hwnd, native_idx);
-                })
-                .detach();
-        }
         cx.notify();
     }
 
@@ -586,12 +679,14 @@ impl Browser {
                 new_patterns = Some(session.active_patterns());
             }
             if !session.user_navigated
-                && let Some(dir) = current_dir.filter(|p| p.is_dir())
+                && let Some(dir) = current_dir.filter(|path| path.is_absolute())
             {
                 let cur = self.tabs.get(self.active).map(|t| &t.session.directory);
-                if cur.is_some_and(|c| !c.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy())) {
+                if session.late_directory.as_ref() != Some(&dir)
+                    && cur.is_some_and(|c| !c.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+                {
+                    session.late_directory = Some(dir.clone());
                     late_dir = Some(dir);
-                    session.user_navigated = true;
                 }
             }
         }
@@ -600,7 +695,17 @@ impl Browser {
             cx.notify();
         }
         if let Some(dir) = late_dir {
-            self.navigate(dir, cx);
+            let readable = cx.background_executor().spawn(async move { dir.is_dir().then_some(dir) });
+            cx.spawn(async move |browser, cx| {
+                let Some(dir) = readable.await else { return; };
+                let _ = browser.update(cx, |browser, cx| {
+                    if browser.picker_session.as_ref().is_some_and(|session|
+                        !session.user_navigated && session.late_directory.as_ref() == Some(&dir))
+                    {
+                        browser.navigate(dir, cx);
+                    }
+                });
+            }).detach();
         }
     }
 
@@ -627,6 +732,7 @@ impl Browser {
     fn picker_close_self(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.picker_close_preview(cx);
         if let Some(handoff) = self.picker_session.as_ref().and_then(|session| session.handoff) {
+            win_companion::mark_system_mode(handoff.target_hwnd);
             win_companion::return_picker_focus(
                 self.native_handle,
                 handoff.target_hwnd,
@@ -651,7 +757,12 @@ impl Browser {
 
     pub(crate) fn picker_switch_to_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = self.picker_session.as_mut() {
-            session.reply.switch_to_system();
+            let filename = matches!(session.mode, DialogMode::SaveFile { .. })
+                .then(|| save_filename(&session.save_input.read(cx).buffer.text));
+            let native_index = filename.as_ref()
+                .and_then(|name| win_companion::save_dialog_type(&session.filters, session.active_filter, name).native_index)
+                .or_else(|| session.changed_native_filter());
+            session.reply.switch_to_system(native_index, filename);
         }
         self.picker_close_self(Some(window), cx);
     }
@@ -690,7 +801,7 @@ impl Browser {
                     picked.truncate(1);
                 }
                 if let Some(session) = self.picker_session.as_mut() {
-                    session.reply.resolve_paths(Some(picked));
+                    session.resolve_paths(picked);
                 }
                 self.picker_close_self(None, cx);
             }
@@ -729,7 +840,7 @@ impl Browser {
                     self.picker_current_dir()
                 };
                 if let Some(session) = self.picker_session.as_mut() {
-                    session.reply.resolve_paths(Some(vec![chosen]));
+                    session.resolve_paths(vec![chosen]);
                 }
                 self.picker_close_self(None, cx);
             }
@@ -758,34 +869,33 @@ impl Browser {
                     picked.truncate(1);
                 }
                 if let Some(session) = self.picker_session.as_mut() {
-                    session.reply.resolve_paths(Some(picked));
+                    session.resolve_paths(picked);
                 }
                 self.picker_close_self(None, cx);
             }
             DialogMode::SaveFile { .. } => {
-                self.picker_submit_save_deferred(cx);
+                self.picker_submit_save(None, cx);
             }
         }
     }
 
-    fn picker_submit_save_deferred(&mut self, cx: &mut Context<Self>) {
+    fn picker_submit_save(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let dir = self.picker_current_dir();
-        let Some(inp) = self.picker_session.as_ref().map(|s| s.save_input.clone()) else {
+        let Some(session) = self.picker_session.as_mut() else {
             return;
         };
-        let clean = sanitize_filename(&inp.read(cx).buffer.text);
-        if clean.is_empty() {
-            if let Some(session) = self.picker_session.as_mut() {
-                session.notice = Some("请输入有效的文件名".into());
+        let name = save_filename(&session.save_input.read(cx).buffer.text);
+        if name.is_empty() {
+            session.notice = Some("请输入有效的文件名".into());
+            if let Some(window) = window {
+                window.focus(&session.save_input.read(cx).focus);
             }
             cx.notify();
             return;
         }
-        let target = dir.join(clean);
-        if let Some(session) = self.picker_session.as_mut() {
-            session.reply.resolve_paths(Some(vec![target]));
-        }
-        self.picker_close_self(None, cx);
+        let file_type = win_companion::save_dialog_type(&session.filters, session.active_filter, &name);
+        session.reply.resolve_save(dir.join(name), file_type);
+        self.picker_close_self(window, cx);
     }
 
     pub(crate) fn picker_trigger_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,22 +907,7 @@ impl Browser {
         }
         match mode {
             DialogMode::SaveFile { .. } => {
-                let dir = self.picker_current_dir();
-                let inp = self.picker_session.as_ref().unwrap().save_input.clone();
-                let clean = sanitize_filename(&inp.read(cx).buffer.text);
-                if clean.is_empty() {
-                    if let Some(session) = self.picker_session.as_mut() {
-                        session.notice = Some("请输入有效的文件名".into());
-                    }
-                    window.focus(&inp.read(cx).focus);
-                    cx.notify();
-                    return;
-                }
-                let target = dir.join(clean);
-                if let Some(session) = self.picker_session.as_mut() {
-                    session.reply.resolve_paths(Some(vec![target]));
-                }
-                self.picker_close_self(Some(window), cx);
+                self.picker_submit_save(Some(window), cx);
             }
             DialogMode::PickFolder => {
                 let selected_count = self
@@ -826,7 +921,7 @@ impl Browser {
                 } else {
                     let dir = self.picker_current_dir();
                     if let Some(session) = self.picker_session.as_mut() {
-                        session.reply.resolve_paths(Some(vec![dir]));
+                        session.resolve_paths(vec![dir]);
                     }
                     self.picker_close_self(Some(window), cx);
                 }
@@ -864,13 +959,11 @@ impl Browser {
             .get(self.active)
             .and_then(|t| t.view.as_ref())
             .and_then(|v| v.primary.as_ref())
+            .filter(|(_, entry)| !entry.is_dir)
             .map(|(_, entry)| entry.file.path.clone());
         let Some(path) = primary_path else {
             return;
         };
-        if path.is_dir() {
-            return;
-        }
         let changed = self
             .picker_session
             .as_ref()
@@ -1122,6 +1215,7 @@ impl Browser {
         filters: &[DialogFileFilter],
         active_filter: usize,
         menu_open: bool,
+        is_save: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if filters.is_empty() {
@@ -1136,6 +1230,7 @@ impl Browser {
             .unwrap_or_else(|| "所有文件 (*.*)".to_owned());
         let tip_label = active_label.clone();
         let tip_theme = t.clone();
+        let control_label = fm_settings::localization::tr(if is_save { "保存类型" } else { "文件筛选" });
 
         let trigger = div()
             .id("picker-filter-trigger")
@@ -1158,7 +1253,7 @@ impl Browser {
             .hover(move |s| s.bg(rgb(hover_bg)))
             .tooltip(move |_, cx| {
                 cx.new(|_| ui_style::Hint {
-                    text: format!("筛选文件格式：{tip_label}"),
+                    text: format!("{control_label} · {tip_label}"),
                     theme: tip_theme.clone(),
                 })
                 .into()
@@ -1170,7 +1265,15 @@ impl Browser {
                 }
                 cx.stop_propagation();
             }))
-            .child(div().min_w_0().truncate().child(active_label))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(div().flex_none().text_color(rgb(t.muted)).child(control_label))
+                    .child(div().min_w_0().truncate().child(active_label)),
+            )
             .child(ui_style::glyph(
                 if menu_open {
                     Glyph::Up
@@ -1275,29 +1378,23 @@ impl Browser {
         let notice = session.notice.clone();
         let filters = session.filters.clone();
         let active_filter = session.active_filter;
+        let is_save = matches!(mode, DialogMode::SaveFile { .. });
         let filter_menu_open = session.filter_menu_open;
         let tabs_scroll = session.tabs_scroll.clone();
         let open_tabs = open_tab_directories(cx);
         let current_dir = self.picker_current_dir();
         let current_key = current_dir.to_string_lossy().to_ascii_lowercase();
-        let selected_count = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| tab.view.as_ref())
-            .map(|v| v.selected)
-            .unwrap_or(0);
-        let primary_name = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| tab.view.as_ref())
-            .and_then(|v| v.primary.as_ref())
+        let view = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref());
+        let view_revision = view.map_or(0, |view| view.revision);
+        let selected_count = view.map_or(0, |view| view.selected);
+        let primary_name = view.and_then(|view| view.primary.as_ref())
             .map(|(_, entry)| entry.name.clone());
 
         let radii = ui_style::CornerRadii::new(t);
         let hover_bg = ui_style::blend(t.accent, t.panel, 0.12);
         let border = rgb(t.border);
         let filter_control =
-            self.render_picker_filter_control(t, &filters, active_filter, filter_menu_open, cx);
+            self.render_picker_filter_control(t, &filters, active_filter, filter_menu_open, is_save, cx);
 
         let action_buttons = |confirm_label: String, confirm_enabled: bool, cx: &mut Context<Self>| {
             div()
@@ -1355,9 +1452,18 @@ impl Browser {
 
         match mode {
             DialogMode::SaveFile { .. } => {
-                let raw_name = save_input.read(cx).buffer.text.clone();
-                let clean = sanitize_filename(&raw_name);
-                let exists = !clean.is_empty() && current_dir.join(&clean).exists();
+                let clean = save_filename(&save_input.read(cx).buffer.text);
+                let preview_name = if !clean.contains('.') {
+                    filters.get(active_filter).and_then(DialogFileFilter::preferred_extension)
+                        .map(|extension| format!("{clean}.{extension}"))
+                } else {
+                    None
+                };
+                let moving = win_companion::picker_move_size_active(self.native_handle);
+                let exists = !clean.is_empty() && self.picker_session.as_mut().is_some_and(|session| {
+                    let target = current_dir.join(preview_name.as_deref().unwrap_or(&clean));
+                    session.overwrite_exists(target, view_revision, moving, cx)
+                });
                 let has_tabs = !open_tabs.is_empty();
                 let tab_strip = has_tabs.then(|| {
                     self.render_picker_tab_strip(t, tabs_scroll, open_tabs, &current_key, cx)
@@ -1584,11 +1690,13 @@ mod tests {
     fn reply_slot_resolves_and_switches_cleanly() {
         let (tx, rx) = reply_pair::<HandoffOutcome>();
         let mut slot = ReplySlot::Handoff(Some(tx));
-        slot.switch_to_system();
+        slot.switch_to_system(Some(1), Some("test.jpg".into()));
+        slot.cancel();
         let guard = rx.state.lock().unwrap();
         assert!(matches!(
-            guard.value,
-            Some(Ok(Some(HandoffOutcome::SwitchToSystem)))
+            &guard.value,
+            Some(Ok(Some(HandoffOutcome::SwitchToSystem { native_index: Some(1), filename })))
+                if filename.as_deref() == Some("test.jpg")
         ));
     }
 }

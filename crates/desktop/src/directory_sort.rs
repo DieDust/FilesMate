@@ -169,6 +169,13 @@ impl crate::Browser {
         self.set_directory_sort(sort, descending, cx);
     }
     pub(crate) fn set_directory_sort(&mut self, sort: SortKey, descending: bool, cx: &mut gpui::Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if tab.kind == crate::TabKind::Search {
+            if let (Some(view), Some(column)) = (&tab.view, SortColumn::from_id(sort.id())) {
+                self.sort_search_header(tab.session.id, crate::search_ui::ResultIdentity::from_view(view), column, descending, cx);
+            }
+            return;
+        }
         let tab = &mut self.tabs[self.active];
         tab.capture_sort_viewport();
         tab.options.sort = sort;
