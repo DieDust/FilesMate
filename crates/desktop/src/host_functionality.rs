@@ -225,19 +225,26 @@ impl Browser {
         commands: impl IntoIterator<Item = (bookmarks::Surface, bookmarks::Command)>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.try_apply_reference_commands(commands, cx).unwrap_or_else(|error| {
+            self.operation_error(error, cx);
+            false
+        })
+    }
+
+    pub(crate) fn try_apply_reference_commands(
+        &mut self,
+        commands: impl IntoIterator<Item = (bookmarks::Surface, bookmarks::Command)>,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
         if !self.preferences.read(cx).sidebar_writable() {
-            self.operation_error("当前配置为只读，书签未修改".into(), cx);
-            return false;
+            return Err("当前配置为只读，书签未修改".into());
         }
         let mut preferences = self.preferences.read(cx).prefs.clone();
         let mut applied = None;
         for (surface, command) in commands {
-            match preferences.reference_command(surface, command) {
-                Ok(changed) => applied = Some((surface, changed)),
-                Err(error) => { self.operation_error(error, cx); return false; }
-            }
+            applied = Some((surface, preferences.reference_command(surface, command)?));
         }
-        let Some((surface, changed)) = applied else { return false; };
+        let Some((surface, changed)) = applied else { return Ok(false); };
         let expected_navigation = preferences.navigation.clone();
         let expected_visibility = preferences.bookmark_bar_visible;
         self.preferences.update(cx, |state, cx| {
@@ -249,8 +256,7 @@ impl Browser {
         });
         let persisted = self.preferences.read(cx);
         if persisted.prefs.navigation != expected_navigation || persisted.prefs.bookmark_bar_visible != expected_visibility {
-            self.operation_error("设置正在处理其他保存事务，请稍后重试".into(), cx);
-            return false;
+            return Err("设置正在处理其他保存事务，请稍后重试".into());
         }
         self.functionality.bookmark_save_revision = Some(persisted.revision);
         if let (bookmarks::Surface::Sidebar, bookmarks::Changed::Selected(id)) = (surface, changed) {
@@ -262,7 +268,7 @@ impl Browser {
         }
         self.accessibility_epoch += 1;
         cx.notify();
-        true
+        Ok(true)
     }
 
     pub(super) fn bookmark_current(&mut self, cx: &mut Context<Self>) {

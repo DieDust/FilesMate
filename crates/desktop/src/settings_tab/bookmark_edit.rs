@@ -1,20 +1,40 @@
-use super::{Action, Folders, Group, SettingsUi};
-use crate::{Browser, TabKind, input, semantic};
+use super::{Group, SettingsUi};
+use crate::{Browser, input, operation_dialog as dialog, semantic, ui_catalog::Glyph};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::{BookmarkTarget, Pin, bookmarks::{Command, Surface, valid_website}, localization::tr};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
+const EDITOR: u64 = 74239;
+
 #[derive(Clone)]
+enum Mode {
+    Edit(Pin),
+    Add(Option<(Entity<SettingsUi>, Group)>),
+}
+
 pub(crate) struct Edit {
-    initial: Option<Pin>,
-    group: Group,
-    return_to: Option<u64>,
-    pub(super) input: Entity<input::Input>,
+    mode: Mode,
+    name: Entity<input::Input>,
     address: Entity<input::Input>,
-    pub(super) focus_once: bool,
     busy: bool,
     error: Option<String>,
+}
+
+impl Edit {
+    pub(crate) fn fields(&self) -> [&Entity<input::Input>; 2] {
+        [&self.name, &self.address]
+    }
+
+    pub(crate) fn can_submit(&self, host: &Browser, cx: &App) -> bool {
+        !self.busy && host.preferences.read(cx).sidebar_writable()
+    }
+
+    fn values(&self, cx: &App) -> Option<(String, String)> {
+        let [name, address] = self.fields().map(|field| &field.read(cx).buffer);
+        (name.marked.is_none() && address.marked.is_none())
+            .then(|| (name.text.trim().to_owned(), address.text.trim().to_owned()))
+    }
 }
 
 fn bookmark_target(value: &str) -> Result<(BookmarkTarget, String), String> {
@@ -38,228 +58,212 @@ fn bookmark_target(value: &str) -> Result<(BookmarkTarget, String), String> {
 
 impl Browser {
     pub(crate) fn open_bookmark_editor(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
-        if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
-            owner.open_bookmark_editor(id, cx);
-        }) { return; }
-        if !self.is_primary {
-            if let Some(window) = crate::app_lifecycle::primary_window(cx) {
-                let _ = window.update(cx, |host, window, cx| {
-                    host.open_bookmark_editor(id, cx);
-                    window.activate_window();
-                });
-            }
+        if crate::workspace_host::route_outer_page(self, cx, move |host, cx| {
+            host.open_bookmark_editor(id, cx);
+        }) {
             return;
         }
-        let return_to = self.tabs.get(self.active).filter(|tab| tab.kind != TabKind::Settings)
-            .map(|tab| tab.session.id);
-        self.open_bookmark_management(cx);
-        if self.tabs[self.active].kind != TabKind::Settings { return; }
-        let page = self.settings_presentation(cx);
-        let group = id.and_then(|id| Folders::read(&self.preferences.read(cx).prefs).location(id))
-            .map_or(Group::Bar, Group::Folder);
-        self.select_bookmark_group(&page, group, cx);
-        self.begin_bookmark_edit(&page, group, id, cx);
-        page.update(cx, |ui, _| {
-            if let Some(edit) = ui.bookmark_edit.as_mut() { edit.return_to = return_to; }
-        });
+        let mode = match id {
+            Some(id) => {
+                let bar = self.preferences.read(cx).prefs.navigation.references(Surface::Bar);
+                let Some(pin) = bar.iter().find(|pin| pin.id == id) else { return; };
+                Mode::Edit(pin.clone())
+            }
+            None => Mode::Add(None),
+        };
+        self.begin_bookmark_edit(mode, cx);
     }
 
-    pub(super) fn begin_bookmark_edit(&mut self, page: &Entity<SettingsUi>, group: Group,
-        id: Option<u64>, cx: &mut Context<Self>) {
-        if !self.preferences.read(cx).sidebar_writable() { return; }
-        let initial = id.and_then(|id| self.preferences.read(cx).prefs.navigation.references(Surface::Bar)
-            .iter().find(|pin| pin.id == id).cloned());
-        if id.is_some() && initial.is_none() { return; }
-        let label = initial.as_ref().map_or_else(String::new,
-            |pin| crate::known_folder_labels::pin_caption(pin).to_owned());
-        let address = initial.as_ref().map_or_else(String::new, |pin| pin.address().into_owned());
-        let build_field = |placeholder: &str, text: String, cx: &mut Context<Self>| {
+    pub(super) fn add_bookmark_in_group(&mut self, page: Entity<SettingsUi>, group: Group, cx: &mut Context<Self>) {
+        self.begin_bookmark_edit(Mode::Add(Some((page, group))), cx);
+    }
+
+    fn begin_bookmark_edit(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if !self.is_primary || self.is_picker() || self.operation_decision_open(cx)
+            || !self.preferences.read(cx).sidebar_writable()
+        {
+            return;
+        }
+
+        let (name, address) = match &mode {
+            Mode::Edit(pin) => (crate::known_folder_labels::pin_caption(pin).to_owned(), pin.address().into_owned()),
+            Mode::Add(_) => (String::new(), String::new()),
+        };
+        let make_field = |placeholder, value, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut field = input::Input::new(placeholder, self.theme.clone(), cx);
-                field.role = input::InputRole::SettingsControl;
-                field.buffer.selection = 0..text.len();
-                field.buffer.text = text;
+                field.buffer.text = value;
+                field.select_all();
                 field
             })
         };
-        let input = build_field("书签名称", label, cx);
-        let address = build_field("文件路径或网页地址", address, cx);
-        page.update(cx, |ui, cx| {
-            ui.bookmark_folder_edit = None;
-            ui.bookmark_edit = Some(Edit { initial, group, return_to: None, input, address, focus_once: true, busy: false, error: None });
-            cx.notify();
-        });
+        let name = make_field(tr("书签名称"), name, cx);
+        let address = make_field(tr("文件路径或网页地址"), address, cx);
+        for field in [&name, &address] {
+            cx.subscribe(field, |host, input, _: &input::Submitted, cx| {
+                if host.bookmark_editor.as_ref().is_some_and(|edit| edit.fields().contains(&&input)) {
+                    host.save_bookmark_editor(cx);
+                }
+            }).detach();
+        }
+        self.bookmark_editor = Some(Edit { mode, name, address, busy: false, error: None });
+        self.accessibility_epoch += 1;
         cx.notify();
     }
 
-    fn choose_bookmark_target(&mut self, page: &Entity<SettingsUi>, cx: &mut Context<Self>) {
-        let Some(edit) = page.read(cx).bookmark_edit.clone() else { return; };
-        if edit.busy { return; }
-        page.update(cx, |ui, cx| {
-            if let Some(edit) = ui.bookmark_edit.as_mut() { edit.busy = true; }
+    pub(crate) fn close_bookmark_editor(&mut self, cx: &mut Context<Self>) {
+        if self.bookmark_editor.take().is_some() {
+            self.accessibility_epoch += 1;
             cx.notify();
-        });
+        }
+    }
+
+    fn choose_bookmark_target(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.bookmark_editor.as_mut().filter(|edit| !edit.busy) else { return; };
+        edit.busy = true;
+        let address = edit.address.clone();
         let prompt = crate::file_dialog::prompt_for_paths(PathPromptOptions {
-            files: true, directories: true, multiple: false, prompt: Some(tr("选择书签目标").into()),
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("选择书签目标").into()),
         }, cx);
-        let page = page.clone();
         cx.spawn(async move |host, cx| {
             let selected = match prompt.await {
                 Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop(),
                 _ => None,
             };
-            let _ = host.update(cx, |_, cx| {
-                page.update(cx, |ui, cx| {
-                    let Some(current) = ui.bookmark_edit.as_mut().filter(|current| current.input == edit.input) else { return; };
-                    current.busy = false;
-                    if let Some(path) = selected {
-                        current.address.update(cx, |field, cx| {
-                            let path = path.to_string_lossy().into_owned();
-                            field.buffer.selection = path.len()..path.len();
-                            field.buffer.anchor = path.len();
-                            field.buffer.marked = None;
-                            field.buffer.text = path;
-                            cx.notify();
-                        });
-                        current.error = None;
-                    }
-                    cx.notify();
-                });
+            let _ = host.update(cx, |host, cx| {
+                let Some(edit) = host.bookmark_editor.as_mut().filter(|edit| edit.address == address) else { return; };
+                edit.busy = false;
+                if let Some(path) = selected {
+                    address.update(cx, |field, cx| {
+                        let path = path.to_string_lossy().into_owned();
+                        let end = path.len();
+                        field.buffer.selection = end..end;
+                        field.buffer.anchor = end;
+                        field.buffer.marked = None;
+                        field.buffer.text = path;
+                        cx.notify();
+                    });
+                    edit.error = None;
+                }
                 cx.notify();
             });
         }).detach();
+        cx.notify();
     }
 
-    fn finish_bookmark_edit(&mut self, page: &Entity<SettingsUi>, save: bool, cx: &mut Context<Self>) {
-        if !save {
-            let return_to = page.update(cx, |ui, cx| {
-                let return_to = ui.bookmark_edit.take().and_then(|edit| edit.return_to);
-                cx.notify();
-                return_to
-            });
-            if let Some(session) = return_to { self.activate_page_host(session, cx); }
-            cx.notify();
-            return;
-        }
-        let Some(edit) = page.read(cx).bookmark_edit.clone() else { return; };
-        if edit.busy || !self.preferences.read(cx).sidebar_writable() { return; }
-        let title = edit.input.read(cx);
-        let address = edit.address.read(cx);
-        if title.buffer.marked.is_some() || address.buffer.marked.is_some() { return; }
-        let label = title.buffer.text.trim().to_owned();
-        let address = address.buffer.text.trim().to_owned();
-        let owner = self.tabs[self.active].session.id;
-        page.update(cx, |ui, cx| {
-            if let Some(edit) = ui.bookmark_edit.as_mut() {
-                edit.busy = true;
-                edit.error = None;
-            }
-            cx.notify();
-        });
-        let unchanged = edit.initial.as_ref().filter(|pin| pin.address() == address)
-            .map(|pin| (pin.target.clone(), pin.display_label().to_owned()));
-        let result = cx.background_executor().spawn(async move {
-            unchanged.map(Ok).unwrap_or_else(|| bookmark_target(&address))
-        });
-        let page = page.clone();
-        cx.spawn(async move |host, cx| {
-            let result = result.await;
-            let _ = host.update(cx, |host, cx| {
-                let is_current = page.read(cx).bookmark_edit.as_ref().is_some_and(|e| e.input == edit.input);
-                if !is_current { return; }
-                page.update(cx, |ui, cx| {
-                    if let Some(edit) = ui.bookmark_edit.as_mut() { edit.busy = false; }
-                    cx.notify();
-                });
-                let same_page = host.tabs[host.active].session.id == owner && host.tabs[host.active].kind == TabKind::Settings
-                    && host.settings_category(cx) == super::Category::Bookmarks.index();
-                if !same_page { return; }
-                let (target, default_label) = match result {
-                    Ok(value) => value,
-                    Err(error) => {
-                        page.update(cx, |ui, cx| {
-                            if let Some(edit) = ui.bookmark_edit.as_mut() { edit.error = Some(error); }
-                            cx.notify();
-                        });
-                        cx.notify();
-                        return;
-                    }
-                };
-                // Do not overwrite a newer edit from a different window.
-                let refs = host.preferences.read(cx).prefs.navigation.references(Surface::Bar);
-                if edit.initial.as_ref().is_some_and(|initial| !refs.contains(initial)) {
-                    host.operation_error(tr("书签已变化，请重新打开编辑").into(), cx);
+    fn save_bookmark_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.bookmark_editor.as_ref().filter(|edit| edit.can_submit(self, cx)) else { return; };
+        let Some(values) = edit.values(cx) else { return; };
+        let (label, address) = &values;
+        let existing = match &edit.mode {
+            Mode::Edit(pin) if pin.address() == address.as_str() => {
+                if crate::known_folder_labels::pin_caption(pin) == label {
+                    self.close_bookmark_editor(cx);
                     return;
                 }
-                let label = if label.is_empty() { default_label } else { label };
-                if let Some(initial) = edit.initial {
-                    if host.apply_reference(Surface::Bar, Command::Edit { id: initial.id, target, label }, cx) {
-                        host.finish_bookmark_edit(&page, false, cx);
-                    }
-                } else {
-                    let command = match target {
-                        BookmarkTarget::Local { directory } => Command::Add { directory, label },
-                        BookmarkTarget::Website { url } => Command::AddWebsite { url, label },
-                    };
-                    host.add_managed_bookmark(&page, edit.group, command, cx);
-                    if page.read(cx).bookmark_edit.is_none() && let Some(session) = edit.return_to {
-                        host.activate_page_host(session, cx);
+                Some((pin.target.clone(), pin.display_label().to_owned()))
+            }
+            _ => None,
+        };
+        let input = edit.name.clone();
+        let address = address.clone();
+        let editor = self.bookmark_editor.as_mut().unwrap();
+        editor.busy = true;
+        editor.error = None;
+        cx.notify();
+
+        let target = cx.background_executor().spawn(async move {
+            existing.map_or_else(|| bookmark_target(&address), Ok)
+        });
+        cx.spawn(async move |host, cx| {
+            let target = target.await;
+            let _ = host.update(cx, |host, cx| {
+                let Some(edit) = host.bookmark_editor.as_mut().filter(|edit| edit.name == input) else { return; };
+                edit.busy = false;
+                if edit.values(cx).as_ref() != Some(&values) {
+                    cx.notify();
+                    return;
+                }
+                let mode = edit.mode.clone();
+                let result = target.and_then(|(target, default_label)| {
+                    let label = if values.0.is_empty() { default_label } else { values.0 };
+                    host.apply_bookmark_editor(mode, target, label, cx)
+                });
+                match result {
+                    Ok(()) => host.close_bookmark_editor(cx),
+                    Err(error) => {
+                        if let Some(edit) = host.bookmark_editor.as_mut() {
+                            edit.error = Some(error);
+                        }
+                        cx.notify();
                     }
                 }
             });
         }).detach();
     }
 
-    pub(super) fn render_bookmark_edit(&self, page: &Entity<SettingsUi>, width: f32,
-        frame: &semantic::Frame, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let edit = page.read(cx).bookmark_edit.clone()?;
-        let theme = self.theme.read(cx).clone();
-        let design = self.settings_design(cx);
-        let writable = self.preferences.read(cx).sidebar_writable();
-        let field = |input: &Entity<input::Input>, id, label: &'static str, cx: &mut Context<Self>| {
-            let field = semantic::element(input.clone(), id, 1, Role::TextInput, tr(label),
-                Some(semantic::Route::InputEntity(input.clone())), Some(input.read(cx).focus.clone()), frame)
-                .value(input.read(cx).buffer.text.clone());
-            div().w_full().min_w_0().flex().flex_col().gap(px(4.))
-                .child(div().text_size(px(design.description)).text_color(rgb(theme.muted)).child(tr(label)))
-                .child(field)
-        };
-        let browse = page.clone();
-        let save = page.clone();
-        let cancel = page.clone();
-        let keyboard = page.clone();
-        let control_width = (width - design.card_padding * 2.).max(1.);
-        let actions = self.settings_management_flow(control_width, [
-            (self.settings_management_button_width(tr("浏览…"), Action::Secondary, w, cx),
-                self.settings_management_button(74242, tr("浏览…"), Action::Secondary, writable && !edit.busy,
-                    move |host, cx| host.choose_bookmark_target(&browse, cx), cx)),
-            (self.settings_management_button_width(tr("保存"), Action::Primary, w, cx),
-                self.settings_management_button(74243, tr("保存"), Action::Primary, writable && !edit.busy,
-                    move |host, cx| host.finish_bookmark_edit(&save, true, cx), cx)),
-            (self.settings_management_button_width(tr("取消"), Action::Secondary, w, cx),
-                self.settings_management_button(74244, tr("取消"), Action::Secondary, true,
-                    move |host, cx| host.finish_bookmark_edit(&cancel, false, cx), cx)),
-        ], cx);
-        Some(self.settings_management_card(cx).id("bookmark-edit")
-            .child(self.settings_management_title(tr(if edit.initial.is_some() { "编辑书签" } else { "添加书签" }), cx))
-            .child(field(&edit.input, 74240, "书签名称", cx))
-            .child(field(&edit.address, 74241, "文件路径或网页地址", cx))
-            .children(edit.error.map(|error| div().text_color(rgb(theme.danger)).child(error)))
-            .child(actions)
-            .capture_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
-                let Some(edit) = keyboard.read(cx).bookmark_edit.as_ref() else { return; };
-                if event.is_held || event.keystroke.modifiers.modified()
-                    || ![&edit.input, &edit.address].into_iter().any(|field| {
-                        let field = field.read(cx);
-                        field.focus.is_focused(window) && field.buffer.marked.is_none()
-                    })
-                { return; }
-                match event.keystroke.key.as_str() {
-                    "enter" => host.finish_bookmark_edit(&keyboard, true, cx),
-                    "escape" => host.finish_bookmark_edit(&keyboard, false, cx),
-                    _ => return,
+    fn apply_bookmark_editor(&mut self, mode: Mode, target: BookmarkTarget, label: String,
+        cx: &mut Context<Self>) -> Result<(), String> {
+        let command = match mode {
+            Mode::Edit(pin) => {
+                let refs = self.preferences.read(cx).prefs.navigation.references(Surface::Bar);
+                if !refs.contains(&pin) {
+                    return Err(tr("书签已变化，请重新打开编辑").into());
                 }
-                cx.stop_propagation();
-            })).into_any_element())
+                Command::Edit { id: pin.id, target, label }
+            }
+            Mode::Add(destination) => {
+                let command = match target {
+                    BookmarkTarget::Local { directory } => Command::Add { directory, label },
+                    BookmarkTarget::Website { url } => Command::AddWebsite { url, label },
+                };
+                if let Some((page, group)) = destination {
+                    return self.add_managed_bookmark(&page, group, command, cx);
+                }
+                command
+            }
+        };
+        self.try_apply_reference_commands([(Surface::Bar, command)], cx).map(|_| ())
+    }
+
+    pub(crate) fn render_bookmark_editor(&self, window: &Window, frame: &semantic::Frame,
+        cx: &mut Context<Self>) -> Option<AnyElement> {
+        let edit = self.bookmark_editor.as_ref()?;
+        let theme = self.theme.read(cx).clone();
+        let editable = edit.can_submit(self, cx);
+        let title = tr(match edit.mode {
+            Mode::Edit(_) => "编辑书签",
+            Mode::Add(_) => "添加书签",
+        });
+        let field = |control: &Entity<input::Input>, id, label: &'static str, cx: &mut Context<Self>| {
+            let input = control.read(cx);
+            let element = semantic::element(control.clone(), id, EDITOR, Role::TextInput, label,
+                Some(semantic::Route::InputEntity(control.clone())), Some(input.focus.clone()), frame)
+                .value(input.buffer.text.clone());
+            div().w_full().min_w_0().flex().flex_col().gap(px(5.))
+                .child(div().text_size(px(theme.details_font_size)).text_color(rgb(theme.muted)).child(label))
+                .child(element)
+        };
+        let header = dialog::heading(title, Glyph::Rename, &theme);
+        let browse = dialog::button(self, dialog::BROWSE_BOOKMARK, tr("浏览…"), dialog::Tone::Neutral,
+            editable, Self::choose_bookmark_target, frame, cx);
+        let body = div().flex().flex_col().gap(px(13.))
+            .child(field(&edit.name, 74240, tr("书签名称"), cx))
+            .child(div().flex().items_end().gap(px(8.))
+                .child(field(&edit.address, 74241, tr("文件路径或网页地址"), cx).flex_1())
+                .child(browse))
+            .children(edit.error.as_ref().map(|error| {
+                div().whitespace_normal().text_color(rgb(theme.danger)).child(error.clone())
+            }));
+        let cancel = dialog::button(self, dialog::CANCEL_BOOKMARK, tr("取消"), dialog::Tone::Quiet,
+            true, Self::close_bookmark_editor, frame, cx);
+        let save = dialog::button(self, dialog::SAVE_BOOKMARK, tr("保存"), dialog::Tone::Primary,
+            editable, Self::save_bookmark_editor, frame, cx);
+        let panel = dialog::panel("bookmark-editor", window, dialog::width(window, 480.), &theme,
+            header, body, dialog::actions().child(cancel).child(save));
+        Some(semantic::element(panel, EDITOR, 1, Role::Dialog, title, None, None, frame).into_any_element())
     }
 }

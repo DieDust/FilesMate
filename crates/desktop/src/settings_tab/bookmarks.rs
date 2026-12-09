@@ -123,7 +123,6 @@ impl Browser {
         }
         page.update(cx, |ui, cx| {
             ui.bookmark_group = group;
-            ui.bookmark_edit = None;
             ui.bookmark_folder_edit = None;
             ui.bookmark_selection.clear();
             if let Some(ancestry) = ancestry {
@@ -159,7 +158,6 @@ impl Browser {
         }).detach();
         self.settings_scroll(Category::Bookmarks.index(), cx).set_offset(point(px(0.), px(0.)));
         page.update(cx, |ui, cx| {
-            ui.bookmark_edit = None;
             ui.bookmark_folder_edit = Some(FolderEdit { action, input: field, focus_once: true });
             cx.notify();
         });
@@ -389,7 +387,11 @@ impl Browser {
                 if host.tabs[host.active].session.id == owner && host.tabs[host.active].kind == TabKind::Settings
                     && host.settings_category(cx) == Category::Bookmarks.index() {
                     match command {
-                        Some(Ok(command)) => { host.add_managed_bookmark(&page, destination, command, cx); }
+                        Some(Ok(command)) => {
+                            if let Err(error) = host.add_managed_bookmark(&page, destination, command, cx) {
+                                host.operation_error(error, cx);
+                            }
+                        }
                         Some(Err(error)) => host.operation_error(error, cx),
                         None => {}
                     }
@@ -400,27 +402,26 @@ impl Browser {
         cx.notify();
     }
 
-    fn add_managed_bookmark(&mut self, page: &Entity<SettingsUi>, group: Group, command: Command, cx: &mut Context<Self>) {
+    fn add_managed_bookmark(&mut self, page: &Entity<SettingsUi>, group: Group, command: Command,
+        cx: &mut Context<Self>) -> Result<(), String> {
         let mut candidate = self.preferences.read(cx).prefs.clone();
         let before = candidate.navigation.references(Surface::Bar).len();
-        let id = match candidate.reference_command(Surface::Bar, command) {
-            Ok(fm_settings::bookmarks::Changed::Selected(id)) => id,
-            Ok(_) => return,
-            Err(error) => { self.operation_error(error, cx); return; }
+        let fm_settings::bookmarks::Changed::Selected(id) = candidate.reference_command(Surface::Bar, command)? else {
+            return Ok(());
         };
         let mut folders = Folders::read(&candidate);
         let group = if candidate.navigation.references(Surface::Bar).len() == before {
             folders.location(id).map_or(Group::Bar, Group::Folder)
         } else {
-            if let Err(error) = folders.assign(id, group.folder()) {
-                self.operation_error(error, cx);
-                return;
-            }
+            folders.assign(id, group.folder())?;
             folders.write(&mut candidate);
-            if !self.commit_dropped_pins(Surface::Bar, candidate, Some(id), cx) { return; }
+            if !self.commit_dropped_pins(Surface::Bar, candidate, Some(id), cx) {
+                return Err(tr("设置正在处理其他保存事务，请稍后重试").into());
+            }
             group
         };
         self.select_bookmark_group(page, group, cx);
+        Ok(())
     }
 
     fn bookmark_management_menu(&mut self, target: MenuTarget, page: Entity<SettingsUi>,
@@ -452,9 +453,8 @@ impl Browser {
                 menu.add(74610, tr("打开"), Glyph::Open.into(), open, move |host, cx| {
                     host.open_reference(Surface::Bar, id, cx);
                 });
-                let rename = page.clone();
                 menu.add(74611, tr("编辑书签…"), Glyph::Rename.into(), writable, move |host, cx| {
-                    host.begin_bookmark_edit(&rename, displayed, Some(id), cx);
+                    host.open_bookmark_editor(Some(id), cx);
                 });
                 let path = bookmark.address().into_owned();
                 menu.add(74612, tr(if bookmark.website().is_some() { "复制网址" } else { "复制路径" }), Glyph::Copy.into(), true, move |_, cx| {
@@ -687,7 +687,7 @@ impl Browser {
         let keys = items.iter().map(FolderItem::key).collect::<BTreeSet<_>>();
         let list = super::list_selection::List::new(page.clone(), keys.clone(),
             |ui| (&mut ui.bookmark_marquee, &mut ui.bookmark_selection), writable);
-        let editing = folder_edit.is_some() || page.read(cx).bookmark_edit.is_some()
+        let editing = folder_edit.is_some() || self.bookmark_editor.is_some()
             || filter.read(cx).buffer.marked.is_some();
         let selected = keys.intersection(&selection).copied().collect::<BTreeSet<_>>();
         let count = keys.len();
@@ -698,7 +698,7 @@ impl Browser {
             .value(filter.read(cx).buffer.text.clone()).into_any_element();
         let editor = page.clone();
         let new_folder=page.clone();
-        let adding = Action::primary_when(folder_edit.is_none() && page.read(cx).bookmark_edit.is_none());
+        let adding = Action::primary_when(folder_edit.is_none());
         let add_label = tr("添加书签…");
         let folder_label = tr("新建书签文件夹");
         let display_label = tr("显示书签栏");
@@ -712,18 +712,14 @@ impl Browser {
             ((width * 0.32).clamp(160., 320.), search),
             (self.settings_management_button_width(add_label, adding, w, cx),
                 self.settings_management_button(74200, add_label, adding, writable,
-                    move |host, cx| host.begin_bookmark_edit(&editor, group, None, cx), cx)),
+                    move |host, cx| host.add_bookmark_in_group(editor.clone(), group, cx), cx)),
             (self.settings_management_button_width(folder_label, Action::Secondary, w, cx),
                 self.settings_management_button(74204, folder_label, Action::Secondary, writable, move |host, cx|
                     host.edit_bookmark_folder(&new_folder, FolderAction::Create(group.folder()), cx), cx)),
             (self.settings_management_toggle_width(display_label, w, cx) + 24., display.into_any_element()),
         ], cx);
-        let timing = page.update(cx, |state,_| {
-            if let Some(edit) = state.bookmark_folder_edit.as_mut() {
-                return std::mem::take(&mut edit.focus_once).then(|| edit.input.clone());
-            }
-            state.bookmark_edit.as_mut().and_then(|edit| std::mem::take(&mut edit.focus_once).then(|| edit.input.clone()))
-        });
+        let timing = page.update(cx, |state, _| state.bookmark_folder_edit.as_mut()
+            .and_then(|edit| std::mem::take(&mut edit.focus_once).then(|| edit.input.clone())));
         if let Some(field) = timing { w.focus(&field.read(cx).focus); }
 
         let label_width = [tr("全部书签"), tr("书签栏")].into_iter()
@@ -897,7 +893,6 @@ impl Browser {
         list.bind_shortcuts(editing, cx);
         div().w(px(width)).max_w_full().min_w_0().min_h_0().flex_1().flex().flex_col().gap(px(design.card_gap))
             .child(toolbar.flex_none())
-            .children(self.render_bookmark_edit(&page, width, frame, w, cx))
             .child(self.settings_collection_panes(rail_width, groups, results, cx)).into_any_element()
     }
 }

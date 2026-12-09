@@ -1,4 +1,4 @@
-//! Window-level decisions for file operations.
+//! Modal dialogs for the active browser window.
 use crate::{Browser, semantic, ui_catalog::Glyph, ui_elided_label, ui_style};
 use fm_contracts::ThemeSnapshot;
 use fm_platform_windows::accessibility::Role;
@@ -18,6 +18,7 @@ pub(crate) enum Decision {
     Recycle(u64),
     Empty(crate::host_recycle_page::empty_entry::Pending),
     Elevation(u64),
+    Bookmark,
 }
 
 pub(crate) const SKIP: Action = Action {
@@ -65,6 +66,18 @@ pub(crate) const CONFIRM_ELEVATION: Action = Action {
     key: "operation-confirm-elevation",
     node: 56541,
 };
+pub(crate) const BROWSE_BOOKMARK: Action = Action {
+    key: "bookmark-editor-browse",
+    node: 74242,
+};
+pub(crate) const SAVE_BOOKMARK: Action = Action {
+    key: "bookmark-editor-save",
+    node: 74243,
+};
+pub(crate) const CANCEL_BOOKMARK: Action = Action {
+    key: "bookmark-editor-cancel",
+    node: 74244,
+};
 
 impl Decision {
     fn actions(self, host: &Browser, cx: &App) -> &'static [Action] {
@@ -86,6 +99,10 @@ impl Decision {
             }
             Self::Empty(_) => &[CANCEL_EMPTY],
             Self::Elevation(_) => &[CANCEL_ELEVATION, CONFIRM_ELEVATION],
+            Self::Bookmark if host.bookmark_editor.as_ref().is_some_and(|edit| edit.can_submit(host, cx)) => {
+                &[BROWSE_BOOKMARK, CANCEL_BOOKMARK, SAVE_BOOKMARK]
+            }
+            Self::Bookmark => &[CANCEL_BOOKMARK],
         }
     }
 
@@ -99,12 +116,13 @@ impl Decision {
                 crate::host_recycle_page::empty_entry::decide(host, pending, false, cx)
             }
             Self::Elevation(operation) => host.cancel_elevation_retry(operation, cx),
+            Self::Bookmark => host.close_bookmark_editor(cx),
         }
     }
 }
 
 impl Browser {
-    fn file_operation_decision(&self, cx: &App) -> Option<Decision> {
+    fn window_decision(&self, cx: &App) -> Option<Decision> {
         if let Some(conflict) = &self.operations.read(cx).conflict {
             return Some(Decision::Conflict(conflict.operation, conflict.item));
         }
@@ -120,14 +138,15 @@ impl Browser {
             return Some(Decision::Elevation(pending.id));
         }
         crate::host_recycle_page::empty_entry::pending(self, cx).map(Decision::Empty)
+            .or_else(|| self.bookmark_editor.as_ref().map(|_| Decision::Bookmark))
     }
 
     pub(crate) fn operation_decision_open(&self, cx: &App) -> bool {
-        self.file_operation_decision(cx).is_some()
+        self.window_decision(cx).is_some()
     }
 
     pub(crate) fn dismiss_operation_decision(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(decision) = self.file_operation_decision(cx) else {
+        let Some(decision) = self.window_decision(cx) else {
             return false;
         };
         decision.dismiss(self, cx);
@@ -139,10 +158,12 @@ impl Browser {
         route: &semantic::Route,
         cx: &App,
     ) -> bool {
-        self.file_operation_decision(cx).is_none_or(|decision| {
+        self.window_decision(cx).is_none_or(|decision| {
             matches!(route, semantic::Route::Button { key, .. }
                 if (matches!(decision, Decision::Conflict(..)) && *key == INSPECT_CANDIDATE)
                     || decision.actions(self, cx).iter().any(|action| action.key == *key))
+                || matches!((decision, route), (Decision::Bookmark, semantic::Route::InputEntity(field))
+                    if self.bookmark_editor.as_ref().is_some_and(|edit| edit.fields().contains(&field)))
         })
     }
 
@@ -152,7 +173,7 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(decision) = self.file_operation_decision(cx) else {
+        let Some(decision) = self.window_decision(cx) else {
             return false;
         };
         match event.keystroke.key.as_str() {
@@ -165,11 +186,13 @@ impl Browser {
                 self.browse_conflict(key == "down", cx);
             }
             "tab" if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
-                let handles: Vec<_> = decision
-                    .actions(self, cx)
-                    .iter()
-                    .map(|action| self.semantic_focus(action.node, cx))
-                    .collect();
+                let mut handles = Vec::new();
+                if decision == Decision::Bookmark && let Some(edit) = &self.bookmark_editor {
+                    handles.extend(edit.fields().map(|field| field.read(cx).focus.clone()));
+                }
+                for action in decision.actions(self, cx) {
+                    handles.push(self.semantic_focus(action.node, cx));
+                }
                 let backward = event.keystroke.modifiers.shift;
                 let next = match handles.iter().position(|handle| handle.is_focused(window)) {
                     Some(index) if backward => (index + handles.len() - 1) % handles.len(),
@@ -200,16 +223,26 @@ impl Browser {
         {
             return None;
         }
-        let current = self.file_operation_decision(cx);
+        let current = self.window_decision(cx);
         if !matches!(current, Some(Decision::Conflict(..))) {
             self.conflict_card.clear();
         }
         let changed = self.operation_dialog != current;
         self.operation_dialog = current;
+        if current.is_none() && let Some(focus) = self.bookmark_editor_return_focus.take() {
+            window.focus(&focus);
+        }
         let decision = current?;
         if changed {
-            let safe = decision.actions(self, cx)[0];
-            window.focus(&self.semantic_focus(safe.node, cx));
+            if decision == Decision::Bookmark && let Some(edit) = &self.bookmark_editor {
+                self.bookmark_editor_return_focus.get_or_insert_with(|| {
+                    window.focused(cx).unwrap_or_else(|| self.focus.clone())
+                });
+                window.focus(&edit.fields()[0].read(cx).focus);
+            } else {
+                let safe = decision.actions(self, cx)[0];
+                window.focus(&self.semantic_focus(safe.node, cx));
+            }
         }
         let panel = match decision {
             Decision::Conflict(..) => self.render_conflict_card(window, frame, cx),
@@ -218,6 +251,7 @@ impl Browser {
                 crate::host_recycle_page::empty_entry::render(self, pending, window, frame, cx)
             }
             Decision::Elevation(id) => self.render_elevation_confirmation(id, window, frame, cx),
+            Decision::Bookmark => self.render_bookmark_editor(window, frame, cx),
         }?;
         let viewport = window.viewport_size();
         let backdrop = div()
