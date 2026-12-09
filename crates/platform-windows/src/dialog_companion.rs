@@ -212,7 +212,9 @@ pub fn save_dialog_type(filters: &[DialogFileFilter], active: usize, name: &str)
         .and_then(|filter| filter.native_index)
         .or_else(|| filters.iter().filter(|filter| matching(filter)).find_map(|filter| filter.native_index))
     {
-        return SaveDialogType { native_index: Some(native_index), quote_filename: false };
+        // Even when the format matches, the dialog may normalize an alternate
+        // suffix (such as .jpeg) to its first choice (.jpg) without an exact name.
+        return SaveDialogType { native_index: Some(native_index), quote_filename: true };
     }
     // Keep the caller's selected format if it supplied no identifiable alternative.
     SaveDialogType { native_index: selected, quote_filename: true }
@@ -2151,7 +2153,7 @@ mod tests {
         for name in ["19150903_07.jpg", "19150903_07.jpeg", "显像.JPEG"] {
             assert_eq!(
                 save_dialog_type(&filters, 0, name),
-                SaveDialogType { native_index: Some(1), quote_filename: false },
+                SaveDialogType { native_index: Some(1), quote_filename: true },
             );
         }
         assert_eq!(

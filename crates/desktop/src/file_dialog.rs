@@ -633,10 +633,6 @@ impl Browser {
                 return;
             }
             session.filter_menu_open = false;
-            if session.active_filter == index {
-                cx.notify();
-                return;
-            }
             if matches!(session.mode, DialogMode::SaveFile { .. }) {
                 let input = session.save_input.clone();
                 let name = save_filename(&input.read(cx).buffer.text);
@@ -651,6 +647,10 @@ impl Browser {
                         cx.notify();
                     });
                 }
+            }
+            if session.active_filter == index {
+                cx.notify();
+                return;
             }
             session.active_filter = index;
             session.filter_user_changed = true;
