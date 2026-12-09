@@ -68,7 +68,7 @@ fn each_legacy_schema_keeps_eight_tab_rule() {
         assert!(validate_snapshot_bytes(&s).is_err());
     }
     let mut s=snapshot(0);s.schema=0;assert!(validate_snapshot_bytes(&s).is_err());
-    s.schema=18;assert!(validate_snapshot_bytes(&s).is_err());
+    s.schema=SCHEMA+1;assert!(validate_snapshot_bytes(&s).is_err());
 }
 #[test]
 fn schema16_migration_exact_original_and_restart_32_tabs() {
@@ -76,7 +76,7 @@ fn schema16_migration_exact_original_and_restart_32_tabs() {
     let mut value=serde_json::to_value(&old).unwrap();value["preferences"]["future_fixture"]=serde_json::json!({"keep":true});
     let bytes=serde_json::to_vec(&value).unwrap();fs::write(p.join("settings.json"),&bytes).unwrap();
     let (mut store,loaded)=Store::open(p.clone(),None).unwrap();assert!(loaded.writable);
-    assert_eq!(loaded.snapshot.schema,17);assert_eq!(fs::read(p.join("schema16-original.json")).unwrap(),bytes);
+    assert_eq!(loaded.snapshot.schema,SCHEMA);assert_eq!(fs::read(p.join("schema16-original.json")).unwrap(),bytes);
     store.save(&snapshot(32)).unwrap();drop(store);
     let (_,loaded)=Store::open(p.clone(),None).unwrap();assert!(loaded.writable);
     assert_eq!(loaded.snapshot.preferences.navigation.tabs.len(),32);
@@ -85,7 +85,7 @@ fn schema16_migration_exact_original_and_restart_32_tabs() {
 }
 #[test]
 fn invalid_legacy_unknown_and_failed_save_leave_original_intact() {
-    for schema in [16,18] {
+    for schema in [16, SCHEMA + 1] {
         let p=fixture("blocked");let mut s=snapshot(9);s.schema=schema;
         let bytes=serde_json::to_vec(&s).unwrap();fs::write(p.join("settings.json"),&bytes).unwrap();
         let (mut store,loaded)=Store::open(p.clone(),None).unwrap();assert!(!loaded.writable);
@@ -98,7 +98,7 @@ fn invalid_legacy_unknown_and_failed_save_leave_original_intact() {
 }
 #[test]
 fn explicit_downgrade_reverse_restores_all_bytes_no_truncation() {
-    let source=snapshot(32);let mut value=serde_json::to_value(&source).unwrap();value["unknown_top_level"]=serde_json::json!("retain");
+    let mut source=snapshot(32);source.schema=17;let mut value=serde_json::to_value(&source).unwrap();value["unknown_top_level"]=serde_json::json!("retain");
     let bytes=serde_json::to_vec_pretty(&value).unwrap();let mut chosen=snapshot(3);chosen.schema=16;
     let archive=schema17_transfer::Archive::prepare(&bytes,&chosen,BTreeMap::new()).unwrap();
     assert_eq!(archive.restore_original().unwrap(),bytes);
@@ -112,7 +112,7 @@ fn explicit_downgrade_reverse_restores_all_bytes_no_truncation() {
 }
 #[test]
 fn missing_referenced_views_reject_complete_archive() {
-    let mut source=snapshot(32);source.preferences.navigation.tabs[31].back=vec![point(200)];
+    let mut source=snapshot(32);source.schema=17;source.preferences.navigation.tabs[31].back=vec![point(200)];
     source.preferences.navigation.tabs[31].back[0].view=Some(ViewReference {key:Some("a".repeat(64)),notice:None});
     let mut legacy=snapshot(1);legacy.schema=16;
     assert!(schema17_transfer::Archive::prepare(&serde_json::to_vec(&source).unwrap(),&legacy,BTreeMap::new()).is_err());
@@ -126,7 +126,7 @@ fn retained_original_protects_late_tab_history_blob_from_gc_and_archive_roundtri
         options:Default::default(),query_scope:None,selected:vec![],expanded:vec![],parents:vec![],
         primary:None,anchor:None,anchor_index:0,fractional_ratio:0.,state:fm_contracts::LoadState::Complete};
     let repo=store.sessions();let reference=repo.save(&memory,77).unwrap();
-    let mut source=snapshot(32);source.preferences.navigation.tabs[31].back=vec![point(200)];
+    let mut source=snapshot(32);source.schema=17;source.preferences.navigation.tabs[31].back=vec![point(200)];
     source.preferences.navigation.tabs[31].back[0].view=Some(reference.clone());
     let original=serde_json::to_vec_pretty(&source).unwrap();let mut legacy=snapshot(1);legacy.schema=16;
     let blob=serde_json::to_string(&memory).unwrap();
@@ -185,16 +185,16 @@ fn compact_legacy_over_pretty_budget_is_viewable_but_not_writable() {
 fn current_schema_unknown_fields_and_invalid_json_preserve_exact_readonly_source(){
     for nested in [false,true] {
         let p=fixture("schema17-original-bytes");let mut value=serde_json::to_value(snapshot(8)).unwrap();
-        assert_eq!(value["schema"],serde_json::json!(17));
+        assert_eq!(value["schema"],serde_json::json!(SCHEMA));
         if nested {value["preferences"]["navigation"]["tabs"][0]["future_state"]=serde_json::json!({"retain":17});}
         else {value["future_snapshot_state"]=serde_json::json!(null);}
         // Noncanonical whitespace remains exact on disk; no legacy branch supplies bytes.
         let bytes=format!("  {}  \n",serde_json::to_string(&value).unwrap()).into_bytes();
         fs::write(p.join("settings.json"),&bytes).unwrap();
         let(mut store,loaded)=Store::open(p.clone(),None).unwrap();
-        assert_eq!(loaded.snapshot.schema,17);assert!(!loaded.writable);
+        assert_eq!(loaded.snapshot.schema,SCHEMA);assert!(!loaded.writable);
         assert!(store.save(&snapshot(1)).is_err());assert_eq!(fs::read(p.join("settings.json")).unwrap(),bytes);
-        assert!(!p.join("schema17-original.json").exists(),"current schema has no migration write");
+        assert!(!p.join(format!("schema{SCHEMA}-original.json")).exists(),"current schema has no migration write");
     }
     let p=fixture("malformed-readonly");let bytes=b"{ invalid json retained exactly }";
     fs::write(p.join("settings.json"),bytes).unwrap();
