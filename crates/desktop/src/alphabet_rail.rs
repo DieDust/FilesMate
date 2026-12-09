@@ -28,7 +28,6 @@ struct RailColors {
     surface: u32,
     border: u32,
     label: u32,
-    muted_label: u32,
     hover: u32,
     hover_label: u32,
     selected: u32,
@@ -54,18 +53,17 @@ fn floating_rail_background(theme: &ThemeSnapshot, surface: u32) -> Background {
 
 impl RailColors {
     fn new(theme: &ThemeSnapshot, surface: u32) -> Self {
-        use ui_style::color_math::{mix, readable};
+        use ui_style::color_math::{ink_endpoint, mix, readable};
         let hover = mix(surface, theme.accent, 12, 100);
         let selected = readable(theme.accent, surface, 3.0);
         Self {
             surface,
             border: theme.border,
-            label: readable(theme.muted, surface, 4.5),
-            muted_label: readable(mix(surface, theme.muted, 70, 100), surface, 3.0),
+            label: ink_endpoint(surface),
             hover,
-            hover_label: readable(theme.muted, hover, 4.5),
+            hover_label: ink_endpoint(hover),
             selected,
-            selected_label: readable(theme.on_accent, selected, 4.5),
+            selected_label: ink_endpoint(selected),
         }
     }
 }
@@ -766,10 +764,11 @@ impl Browser {
             .snap_to_window_with_margin(px(8.)).child(loupe)).with_priority(78).into_any_element())
     }
 
-    fn letter_button(&self, projection: Projection, rail: &Rc<Rail>, group: usize, track_row: Option<(f32, RailColors)>,
-        focus: Option<FocusHandle>, theme: &ThemeSnapshot, frame: &semantic::Frame,
+    fn letter_button(&self, projection: Projection, rail: &Rc<Rail>, group: usize, track_row: Option<f32>,
+        colors: RailColors, focus: Option<FocusHandle>, theme: &ThemeSnapshot, frame: &semantic::Frame,
         cx: &mut Context<Self>) -> AnyElement {
         use fm_settings::localization::tr;
+        use ui_style::color_math::ink_endpoint;
         let track = track_row.is_some();
         let enabled = rail.data(Scope::All)[group].is_some();
         let active = rail.gesture.get().filter(|gesture| gesture.moved).and_then(|d| d.target)
@@ -782,24 +781,29 @@ impl Browser {
         let capture = measure.clone();
         let letter = alphabet_jump::label(group as u8);
         let scope = rail.landed.get().filter(|(key, _)| *key == group).map(|(_, scope)| scope);
-        let (label, muted_label, hover_bg, hover_label, selected_bg, selected_label) =
-            track_row.map_or((theme.text, theme.disabled, theme.selected, theme.text, theme.accent, theme.on_accent),
-                |(_, c)| (c.label, c.muted_label, c.hover, c.hover_label, c.selected, c.selected_label));
+        let tile = ui_style::blend(theme.accent, theme.raised, 0.06);
+        let label = if !track && enabled { ink_endpoint(tile) } else { colors.label };
+        let (hover_fill, hover_label) = if track {
+            (colors.hover, colors.hover_label)
+        } else {
+            (theme.selected, ink_endpoint(theme.selected))
+        };
+        let selected_label = colors.selected_label;
         let mut button = div().id(("alphabet-letter", group)).relative().flex_none()
-            .w(px(if track { TRACK_WIDTH - 10. } else { TILE })).h(px(track_row.map_or(TILE, |(height, _)| height)))
+            .w(px(if track { TRACK_WIDTH - 10. } else { TILE })).h(px(track_row.unwrap_or(TILE)))
             .flex().items_center().justify_center()
             .when(track, |d| d.rounded_full())
             .when(!track, |d| d.rounded(px(9.)))
             .text_size(px(if track { if selected { 12.5 } else { 11.5 } } else { 13. }))
             .font_weight(if enabled { FontWeight::BOLD } else { FontWeight::MEDIUM })
-            .text_color(rgb(if enabled { label } else { muted_label }))
+            .text_color(rgb(label))
             .when(!track && enabled && !selected, |d| d
                 .border_1()
                 .border_color(rgb(ui_style::blend(theme.border, theme.raised, 0.42)))
-                .bg(rgb(ui_style::blend(theme.accent, theme.raised, 0.06))))
+                .bg(rgb(tile)))
             .when(enabled, |d| d.cursor_pointer())
-            .when(enabled && !selected, |d| d.hover(move |d| d.bg(rgb(hover_bg)).text_color(rgb(hover_label))))
-            .when(selected, |d| d.bg(rgb(selected_bg)).text_color(rgb(selected_label))
+            .when(enabled && !selected, |d| d.hover(move |d| d.bg(rgb(hover_fill)).text_color(rgb(hover_label))))
+            .when(selected, |d| d.bg(rgb(colors.selected)).text_color(rgb(selected_label))
                 .shadow(vec![ui_style::elevation::control(theme)]))
             .child(letter.clone())
             .when_some(scope, |d, scope| {
@@ -905,7 +909,7 @@ impl Browser {
         let letters = div().id("alphabet-track-content").relative().flex_none().flex().flex_col().items_center()
             .h(px(row_height * GROUPS as f32)).w_full()
             .children((0..GROUPS).map(|group| self.letter_button(projection, &rail, group,
-                Some((row_height, colors)), Some(focus.clone()), theme, frame, cx)))
+                Some(row_height), colors, Some(focus.clone()), theme, frame, cx)))
             .child(capture);
         let status = match availability {
             Availability::Ready(_) => None,
@@ -1001,7 +1005,7 @@ impl Browser {
             .border_1().border_color(rgb(ui_style::blend(theme.border, floating, 0.70)))
             .bg(floating_rail_background(theme, floating))
             .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
-            .child(div().text_size(px(12.)).text_color(rgb(theme.muted)).child(message));
+            .child(div().text_size(px(12.)).text_color(rgb(ui_style::color_math::ink_endpoint(floating))).child(message));
         if needs_name {
             let label = tr("alphabet.use_name_sort");
             let id = LETTER_NODE - 3;
@@ -1029,15 +1033,16 @@ impl Browser {
         use fm_settings::localization::tr;
         let columns = (((width - 32.) / (TILE + TILE_GAP)).floor() as usize).clamp(1, 5);
         let panel_width = columns as f32 * (TILE + TILE_GAP) + 15.;
+        let colors = RailColors::new(theme, floating);
         let keys = div().id("alphabet-grid-letters").flex().flex_col().items_center()
             .gap(px(TILE_GAP)).max_h(px((height - 65.).max(TILE))).overflow_y_scroll()
             .children((0..GROUPS).step_by(columns).map(|first| {
                 div().flex().flex_none().gap(px(TILE_GAP)).children((first..(first + columns).min(GROUPS)).map(|group|
-                    self.letter_button(projection, &rail, group, None, None, theme, frame, cx)))
+                    self.letter_button(projection, &rail, group, None, colors, None, theme, frame, cx)))
             }));
         let dismiss = self.alphabet_panel_dismiss(&rail, cx);
         let header = match rail.available.get() {
-            Availability::Loading => div().child(tr("读取字母索引…")).text_color(rgb(theme.muted)).into_any_element(),
+            Availability::Loading => div().child(tr("读取字母索引…")).into_any_element(),
             Availability::Retry => div().id("alphabet-retry").cursor_pointer().child(tr("重新读取字母索引"))
                 .on_click(cx.listener(move |host, _, _, cx| {
                     host.read_alphabet_positions(projection, rail.clone(), cx);
@@ -1054,7 +1059,8 @@ impl Browser {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(div().min_h(px(26.)).pb(px(3.)).border_b_1()
                 .border_color(rgb(ui_style::blend(theme.border, floating, 0.45)))
-                .flex().items_center().justify_center().text_size(px(12.)).child(header))
+                .flex().items_center().justify_center().text_size(px(12.))
+                .text_color(rgb(colors.label)).child(header))
             .child(keys).child(dismiss);
         ui_style::appear_menu("alphabet-grid-reveal", panel, theme, false)
     }
@@ -1062,13 +1068,17 @@ impl Browser {
 
 pub(crate) fn toolbar_face(item: &fm_settings::toolbar_layout::Item, theme: &ThemeSnapshot,
     selected: bool) -> Stateful<Div> {
+    use ui_style::color_math::ink_endpoint;
     let caption = item.text_visible().then(|| item.display_text(fm_settings::localization::tr("字母定位")).to_owned());
+    let hover_ink = ui_style::ink(theme, ui_style::SurfaceRole::ControlHover);
     div().id(TOOLBAR_KEY).min_w(px(TOOLBAR_WIDTH)).h(px(chrome_ui::metrics(theme).control_height))
         .px(px(6.)).gap(px(5.)).flex_none().flex().justify_center().items_center()
         .rounded(px(ui_style::CornerRadii::new(theme).control))
         .text_size(px(11.)).font_weight(FontWeight::BOLD).cursor_pointer()
-        .hover(|d| d.bg(ui_style::role_surface(theme, ui_style::SurfaceRole::ControlHover)))
-        .when(selected, |d| d.bg(rgb(theme.selected)).text_color(rgb(theme.accent)))
+        .text_color(rgb(ink_endpoint(theme.panel)))
+        .when(!selected, |d| d.hover(|d| d.bg(ui_style::surface(theme, hover_ink))
+            .text_color(rgb(ink_endpoint(hover_ink)))))
+        .when(selected, |d| d.bg(rgb(theme.selected)).text_color(rgb(ink_endpoint(theme.selected))))
         .when(item.icon_visible(), |d| d.child("A–Z"))
         .when_some(caption, |d, caption| d.child(caption))
 }
@@ -1093,7 +1103,9 @@ mod tests {
                     let colors = RailColors::new(&theme, surface);
                     assert_eq!(colors.surface, surface);
                     assert!(contrast(colors.label, colors.surface) >= 4.5);
-                    assert!(contrast(colors.muted_label, colors.surface) >= 3.0);
+                    assert!([0, 0xffffff].contains(&colors.label));
+                    assert!([0, 0xffffff].contains(&colors.hover_label));
+                    assert!([0, 0xffffff].contains(&colors.selected_label));
                     assert!(contrast(colors.hover_label, colors.hover) >= 4.5);
                     assert!(contrast(colors.selected, colors.surface) >= 3.0);
                     assert!(contrast(colors.selected_label, colors.selected) >= 4.5);

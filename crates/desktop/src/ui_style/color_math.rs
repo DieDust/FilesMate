@@ -19,7 +19,7 @@ pub(crate) fn contrast(a: u32, b: u32) -> f64 {
 
 pub(crate) fn light_surface(color: u32) -> bool { luminance(color) > 0.35 }
 
-fn ink_endpoint(surface: u32) -> u32 {
+pub(crate) fn ink_endpoint(surface: u32) -> u32 {
     if contrast(0xffffff, surface) > contrast(0, surface) { 0xffffff } else { 0 }
 }
 
