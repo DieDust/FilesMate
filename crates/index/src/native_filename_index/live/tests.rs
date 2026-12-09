@@ -833,6 +833,35 @@ fn two_roots_follow_changes_and_resume_with_open_readers() {
 }
 
 #[test]
+fn requesting_ntfs_indexing_interrupts_only_the_selected_scan() {
+    let fixture = Fixture::new();
+    let first = Scope::new(fixture.root("first-volume"), &HashSet::new()).unwrap();
+    let second = Scope::new(fixture.root("second-volume"), &HashSet::new()).unwrap();
+    let mut mailboxes = vec![Mailbox::new(&first), Mailbox::new(&second)];
+    let selected_scan = fm_contracts::Cancel::default();
+    let other_scan = fm_contracts::Cancel::default();
+    mailboxes[0].active_scan = Some(selected_scan.clone());
+    mailboxes[1].active_scan = Some(other_scan.clone());
+    mailboxes[0].status.ntfs_volume = true;
+    mailboxes[1].status.ntfs_volume = true;
+    let index = LiveIndex {
+        shared: Arc::new(Shared {
+            stop: AtomicBool::new(false), state: Mutex::new(mailboxes), wake: Condvar::new(),
+        }),
+        threads: Vec::new(),
+    };
+
+    index.rebuild_ntfs(&first.root.root, 10).unwrap();
+    assert!(selected_scan.is_cancelled());
+    assert!(!other_scan.is_cancelled());
+    assert!(index.rebuild_ntfs(&first.root.root, 11).is_err());
+    let state = index.shared.state.lock().unwrap();
+    assert_eq!(state[0].ntfs_owner, Some(10));
+    assert!(state[0].status.ntfs_requested && state[0].force_full);
+    assert!(state[1].ntfs_owner.is_none() && !state[1].force_full);
+}
+
+#[test]
 fn warm_store_handles_offline_replacement_of_files_and_directories() {
     let fixture = Fixture::new();
     let root = fixture.root("source");

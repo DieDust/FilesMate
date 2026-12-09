@@ -8072,6 +8072,10 @@ fn fixed_keys() -> Vec<KeyBinding> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = fm_platform_windows::ntfs::run_layout_worker_if_requested() {
+        std::process::exit(code);
+    }
     diagnostics::install_panic_hook();
     // This frozen GPUI also serves internal builds. Remove its private probes in
     // this process before any worker or UI thread can read and cache them.

@@ -11,6 +11,8 @@ pub(super) mod layout_baseline;
 #[path = "layout_recovery.rs"]
 mod layout_recovery;
 
+use fm_platform_windows::ntfs::LayoutReader;
+
 const ROOT_ID: u64 = 1;
 const WALK_CACHE_BYTES: usize = 1024 * 1024;
 const JOURNAL_WALK_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -219,6 +221,23 @@ pub(super) fn publish(
     let directory = scope
         .inspect_root()
         .map_err(|error| at_path("Could not inspect index source", root, error))?;
+    // UAC can wait for a user to respond. Open the reader before taking the
+    // SQLite write transaction, and let the helper wait for a scan command.
+    let mut rebuild_layout = None;
+    let mut volume_access_denied = false;
+    if let Job::Rebuild(owner) = &job && let Some(start) = &checkpoint {
+        match LayoutReader::open(root, *owner, || layout_baseline::cancel(&shared)) {
+            Ok(reader) if reader.volume == start.volume && reader.volume.serial == directory.volume => {
+                rebuild_layout = Some(reader);
+            }
+            Err(error) => {
+                shared.checkpoint()?;
+                volume_access_denied = error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1223);
+            }
+            _ => {}
+        }
+    }
     let (mut db, empty_at_open) = writer_connection(scope, directory, &shared)
         .map_err(|error| at_path("Could not open index storage for writing", storage, error))?;
     // Let Windows schedule the first local build at background priority.
@@ -263,7 +282,7 @@ pub(super) fn publish(
         .as_ref()
         .is_none_or(|state| !compatible(state, scope, directory));
     let recover_gap = !scope_changed && matches!(&job, Job::RecoverJournalGap);
-    let full_check = matches!(&job, Job::Full | Job::RecoverJournalGap | Job::Baseline(_));
+    let full_check = matches!(&job, Job::Full | Job::Rebuild(_) | Job::RecoverJournalGap | Job::Baseline(_));
     let journal_repair = matches!(&job, Job::Journal(_));
     let refresh_metadata = matches!(&job, Job::Journal(repair)
         if !repair.parents.is_empty() || !repair.files.is_empty());
@@ -281,17 +300,25 @@ pub(super) fn publish(
         } else { (0, 0) };
         ScanProgress { shared: &shared, index, visited, skipped_before, last_report: Instant::now() }
     });
-    if let Some(progress) = &progress
-        && fresh && !scope.is_network() && matches!(&job, Job::Full | Job::Baseline(_))
+    if let Some(progress) = &progress && !scope.is_network()
+        && (fresh && matches!(&job, Job::Full | Job::Baseline(_)) || matches!(&job, Job::Rebuild(_)))
     {
-        progress.build_method(LiveBuildMethod::Directories);
+        progress.build_method(if volume_access_denied {
+            LiveBuildMethod::DirectoriesVolumeAccessDenied
+        } else { LiveBuildMethod::Directories });
     }
     let recovered = if recover_gap && let Some(start) = &checkpoint {
         layout_recovery::try_recover(&tx, scope, directory, &shared, start, progress.as_mut())?
     } else { None };
-    let bulk = if fresh && matches!(&job, Job::Full) && let Some(start) = checkpoint.clone() {
-        layout_baseline::try_build(&tx, scope, directory, &shared, start, progress.as_mut())?
+    let bulk = if fresh && matches!(&job, Job::Full | Job::Rebuild(_))
+        && let Some(start) = checkpoint.clone()
+    {
+        layout_baseline::try_build(&tx, scope, directory, &shared, start, rebuild_layout.as_mut(), progress.as_mut())?
+    } else if !scope_changed && let Some(reader) = rebuild_layout.as_mut() {
+        layout_recovery::try_rebuild(&tx, scope, directory, &shared, reader, progress.as_mut())?
     } else { recovered };
+    let rebuilt_from_layout = matches!(&job, Job::Rebuild(_)) && bulk.is_some();
+    drop(rebuild_layout);
     let checkpoint = if recover_gap && bulk.is_none() {
         // The layout attempt can take longer than the retained log interval.
         Some(journal::initial_cursor(scope).ok_or("NTFS change journal unavailable for index recovery")?)
@@ -432,7 +459,7 @@ pub(super) fn publish(
     }
     shared.checkpoint()?;
     let posting_backlog = packed::delta_count(&tx)?;
-    if recover_gap {
+    if recover_gap || rebuilt_from_layout {
         journal::verify_cursor(scope, cursor.as_ref().ok_or("Missing recovered NTFS checkpoint")?)?;
     }
     tx.commit()

@@ -167,6 +167,8 @@ pub struct LiveStatus {
     pub indexed_entries: Option<u64>,
     pub check: Option<LiveCheck>,
     pub build_method: Option<LiveBuildMethod>,
+    pub ntfs_volume: bool,
+    pub ntfs_requested: bool,
     pub journal_progress: Option<LiveJournalProgress>,
     pub network: bool,
     pub offline: bool,
@@ -308,20 +310,32 @@ impl LiveIndex {
     }
 
     pub fn rebuild(&self, root: &Path) -> Result<()> {
-        self.request_check(root, true)
+        self.request_check(root, true, None)
+    }
+
+    pub fn rebuild_ntfs(&self, root: &Path, owner: isize) -> Result<()> {
+        self.request_check(root, true, Some(owner))
     }
 
     pub fn retry(&self, root: &Path) -> Result<()> {
-        self.request_check(root, false)
+        self.request_check(root, false, None)
     }
 
-    fn request_check(&self, root: &Path, force_full: bool) -> Result<()> {
+    fn request_check(&self, root: &Path, force_full: bool, ntfs_owner: Option<isize>) -> Result<()> {
         let wanted = key(root);
         self.shared.edit(|mailboxes| {
             let mailbox = mailboxes
                 .iter_mut()
                 .find(|mail| key(&mail.status.root) == wanted)
                 .ok_or("Unknown native index source")?;
+            if let Some(owner) = ntfs_owner {
+                if !mailbox.status.ntfs_volume || mailbox.status.ntfs_requested {
+                    return Err("所选位置暂不能使用 NTFS 快速索引".into());
+                }
+                mailbox.ntfs_owner = Some(owner);
+                mailbox.status.ntfs_requested = true;
+                if let Some(scan) = &mailbox.active_scan { scan.cancel(); }
+            }
             mailbox.require_rescan();
             mailbox.immediate = true;
             mailbox.force_full |= force_full;
@@ -627,6 +641,8 @@ struct Mailbox {
     rescan: bool,
     immediate: bool,
     force_full: bool,
+    ntfs_owner: Option<isize>,
+    active_scan: Option<fm_contracts::Cancel>,
     requested: bool,
     next_network_sync: Option<Instant>,
     wal: pacing::WalSchedule,
@@ -673,6 +689,10 @@ impl Mailbox {
                 indexed_entries: None,
                 check: None,
                 build_method: None,
+                ntfs_volume: scope.is_whole_drive() && fm_platform_windows::ntfs::volume(&scope.root.root)
+                    .is_ok_and(|volume| volume.filesystem.eq_ignore_ascii_case("NTFS")
+                        && key(&volume.mount) == scope.root_key),
+                ntfs_requested: false,
                 journal_progress: None,
                 network: scope.is_network(),
                 offline: false,
@@ -684,6 +704,8 @@ impl Mailbox {
             rescan: true,
             immediate: true,
             force_full: false,
+            ntfs_owner: None,
+            active_scan: None,
             requested: false,
             next_network_sync: None,
             wal: pacing::WalSchedule::default(),
@@ -984,6 +1006,7 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
 
 enum Job {
     Full,
+    Rebuild(Option<isize>),
     RecoverJournalGap,
     Baseline(Arc<MemoryBaseline>),
     Changes(Arc<Batch>),
@@ -1291,10 +1314,13 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     mail.status.journal_progress = None;
                     mail.clear_pending();
                     let mode = if std::mem::take(&mut mail.force_full) {
-                        journal::Reconcile::Forced
+                        journal::Reconcile::Forced(mail.ntfs_owner.take())
                     } else {
                         journal::Reconcile::Required
                     };
+                    if mail.status.ntfs_volume {
+                        mail.active_scan = Some(fm_contracts::Cancel::default());
+                    }
                     return Some(Work::Reconcile { mode, watcher_initialized, defer_full, first_local_build });
                 }
                 if mail.status.ready && watches && !mail.rescan
@@ -1330,7 +1356,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             let saved_baseline = matches!(&job, Work::SaveBaseline(_));
             let first_local_build = saved_baseline || matches!(&job, Work::Reconcile { first_local_build: true, .. });
             let full = saved_baseline || matches!(&job, Work::Reconcile { .. });
-            let forced = matches!(&job, Work::Reconcile { mode: journal::Reconcile::Forced, .. });
+            let forced = matches!(&job, Work::Reconcile { mode: journal::Reconcile::Forced(_), .. });
+            let active_scan = shared.state.lock().unwrap_or_else(|error| error.into_inner())[index].active_scan.clone();
+            let _scan = io_budget::with_scan_cancel(active_scan);
             let started = Instant::now();
             let mut replay_pending = false;
             store::take_wal_pages();
@@ -1406,12 +1434,23 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                                 mail[index].status.phase = LivePhase::Queued;
                                 mail[index].status.journal_progress = None;
                                 mail[index].rescan = true;
+                                if let journal::Reconcile::Forced(owner) = mode {
+                                    mail[index].force_full = true;
+                                    mail[index].ntfs_owner = mail[index].ntfs_owner.or(owner);
+                                }
                             });
                             return None;
                         }
                     }
                 }
             }))();
+            if full {
+                shared.edit(|mailboxes| {
+                    let mail = &mut mailboxes[index];
+                    mail.active_scan = None;
+                    mail.status.ntfs_requested = mail.ntfs_owner.is_some();
+                });
+            }
             let now = Instant::now();
             let wal_pages = store::take_wal_pages();
             if wal_pages > 0 {

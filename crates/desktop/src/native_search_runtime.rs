@@ -67,6 +67,7 @@ impl IndexPreferences {
 
 enum Command {
     Rebuild(PathBuf),
+    RebuildNtfs(PathBuf, isize),
     Retry(PathBuf),
     SetLocation(PathBuf),
 }
@@ -113,6 +114,10 @@ pub(super) struct Source {
     pub memory_ready: bool,
     pub scanning: bool,
     pub can_rebuild: bool,
+    #[serde(default)]
+    pub ntfs_volume: bool,
+    #[serde(default)]
+    pub ntfs_requested: bool,
     pub detail: Option<String>,
     #[serde(default)]
     pub phase: LivePhase,
@@ -251,6 +256,13 @@ pub(super) fn request_scan(root: PathBuf, retry: bool) -> Result<(), String> {
     } else {
         send(Command::Rebuild(root))
     }
+}
+
+pub(super) fn request_ntfs_scan(root: PathBuf, owner: isize) -> Result<(), String> {
+    status().sources.iter().find(|source| source.root == root && source.ntfs_volume
+        && !source.ntfs_requested && source.can_rebuild)
+        .ok_or("所选位置暂不能使用 NTFS 快速索引")?;
+    send(Command::RebuildNtfs(root, owner))
 }
 
 pub(super) fn set_location(path: PathBuf) -> Result<(), String> {
@@ -470,6 +482,8 @@ fn run(
                     root: source.root,
                     scanning: source.scanning,
                     can_rebuild: true,
+                    ntfs_volume: source.ntfs_volume,
+                    ntfs_requested: source.ntfs_requested,
                     detail: source.detail,
                     phase: source.phase,
                     entries: source.entries,
@@ -493,6 +507,8 @@ fn run(
             let result = match command {
                 Command::Rebuild(root) => live.as_ref().ok_or_else(|| "索引暂不可用".to_owned())
                     .and_then(|index| index.rebuild(&root).map_err(|error| error.to_string())),
+                Command::RebuildNtfs(root, owner) => live.as_ref().ok_or_else(|| "索引暂不可用".to_owned())
+                    .and_then(|index| index.rebuild_ntfs(&root, owner).map_err(|error| error.to_string())),
                 Command::Retry(root) => live.as_ref().ok_or_else(|| "索引尚未就绪".to_owned())
                     .and_then(|index| index.retry(&root).map_err(|error| error.to_string())),
                 Command::SetLocation(path) => (|| {
@@ -655,6 +671,7 @@ fn prepare_network_sources(
 
 fn unavailable_source(root: &Path) -> Source {
     Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
+        ntfs_volume: false, ntfs_requested: false,
         detail: None, phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
         indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
@@ -664,6 +681,7 @@ fn unavailable_source(root: &Path) -> Source {
 
 fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
     Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
+        ntfs_volume: false, ntfs_requested: false,
         detail: Some("无效的网络共享路径".into()), phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
         indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,

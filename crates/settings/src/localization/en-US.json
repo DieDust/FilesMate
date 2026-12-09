@@ -2881,6 +2881,7 @@
   "未找到正文匹配": "No matching text",
   "正文匹配": "Content matches",
   "NTFS 快速索引": "Fast NTFS indexing",
+  "授权 NTFS 快速索引": "Authorize fast NTFS indexing",
   "逐目录扫描": "Directory scan",
   "逐目录扫描 · NTFS 卷读取受限": "Directory scan · NTFS volume access restricted",
   "正在建立文件名索引": "Building the filename index",

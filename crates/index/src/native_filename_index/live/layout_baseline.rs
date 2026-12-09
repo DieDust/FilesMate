@@ -1,6 +1,6 @@
 //! Use the kernel's names-only NTFS layout for a new whole-drive snapshot.
 use super::*;
-use fm_platform_windows::ntfs::{LayoutName, Reader};
+use fm_platform_windows::ntfs::{LayoutName, LayoutReader, Reader};
 use std::{collections::HashMap, fs::OpenOptions, os::windows::fs::OpenOptionsExt, thread};
 
 const DIRECTORY_BATCH: usize = 4096;
@@ -16,18 +16,22 @@ pub(super) struct Build {
 }
 
 pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &Shared,
-    start: Cursor, mut progress: Option<&mut ScanProgress<'_>>) -> Result<Option<Build>>
+    start: Cursor, authorized: Option<&mut LayoutReader>, mut progress: Option<&mut ScanProgress<'_>>) -> Result<Option<Build>>
 {
     // This only uses an already-authorized volume handle. The ordinary index
     // remains available for standard accounts and filesystems without layout.
-    let reader = match Reader::open(&scope.root.root) {
-        Ok(reader) => reader,
-        Err(error) => {
-            if error.kind() == io::ErrorKind::PermissionDenied && let Some(progress) = &progress {
-                progress.build_method(LiveBuildMethod::DirectoriesVolumeAccessDenied);
+    let mut local;
+    let reader = match authorized {
+        Some(reader) => reader,
+        None => match LayoutReader::open(&scope.root.root, None, || cancel(shared)) {
+            Ok(reader) => { local = reader; &mut local }
+            Err(error) => {
+                if error.kind() == io::ErrorKind::PermissionDenied && let Some(progress) = &progress {
+                    progress.build_method(LiveBuildMethod::DirectoriesVolumeAccessDenied);
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
+        },
     };
     if reader.volume != start.volume || reader.volume.serial != root.volume { return Ok(None); }
     if let Some(progress) = &progress { progress.build_method(LiveBuildMethod::NtfsVolume); }
@@ -37,8 +41,8 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
         let scanned = write_names(scope, root, shared, DIRECTORY_LAYOUT_BUDGET,
             |parent, name, attrs, _| writer.observe(parent, name, attrs, shared, None).map(|(id, _)| id),
             |skipped| { if let Some(progress) = &mut progress { progress.visit(skipped); } },
-            |directories, visit| Ok(reader.file_layout(
-                |attrs| physical_directory(attrs) == directories,
+            |directories, visit| Ok(reader.scan(
+                directories,
                 || cancel(shared),
                 |name| {
                     super::io_budget::read(96 + name.name.encode_wide().count() * 2);

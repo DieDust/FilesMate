@@ -203,6 +203,11 @@ pub fn parse_journal(b: &[u8]) -> io::Result<Journal> {
 mod file_layout;
 #[cfg(windows)]
 pub use file_layout::LayoutName;
+#[cfg(windows)]
+#[path = "ntfs_layout_worker.rs"]
+mod layout_worker;
+#[cfg(windows)]
+pub use layout_worker::{LayoutReader, run_layout_worker_if_requested};
 
 #[cfg(windows)]
 mod native {

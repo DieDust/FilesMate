@@ -15,6 +15,7 @@ const NAS_PICK_BUTTON: u64 = CONTROL + 301;
 const NAS_MAP_BUTTON: u64 = CONTROL + 302;
 const NAS_DRIVE_BASE: u64 = CONTROL + 320;
 const NAS_POLICY_BASE: u64 = CONTROL + 400;
+const NTFS_AUTHORIZE_BASE: u64 = CONTROL + 512;
 
 #[derive(Clone, Copy)]
 enum FolderChoice {
@@ -516,9 +517,12 @@ impl Browser {
             })
         };
         let remove_label = tr("移除");
+        let offer_ntfs = source.ntfs_volume && !fm_platform_windows::elevation::is_elevated();
+        let ntfs_label = tr("授权 NTFS 快速索引");
         let policy_label = source.network.then(|| network_policy_label(source.refresh_policy));
         let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
         let action_width = button_width(action)
+            + if offer_ntfs { button_width(ntfs_label) + d.card_gap / 2. } else { 0. }
             + if let Some(pl) = policy_label { button_width(pl) + d.card_gap / 2. } else { 0. }
             + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
         let label = if source.network {
@@ -683,6 +687,18 @@ impl Browser {
             move |host, cx| {
                 host.show_native_index_result(runtime::request_scan(root.clone(), retry), cx);
             }, cx);
+        let fast_rebuild = offer_ntfs.then(|| {
+            let root = source.root.clone();
+            self.settings_management_button(
+                NTFS_AUTHORIZE_BASE + index as u64, ntfs_label, Action::Secondary,
+                writable && source.can_rebuild && !source.ntfs_requested,
+                move |host, cx| {
+                    let result = runtime::request_ntfs_scan(root.clone(), host.native_handle);
+                    host.show_native_index_result(result, cx);
+                },
+                cx,
+            )
+        });
         let is_net = source.network;
         let remove = custom.then(|| {
             let root = source.root.clone();
@@ -708,7 +724,7 @@ impl Browser {
             .child(div().w(px(card_layout.action)).min_w_0().max_w_full().flex_none()
                 .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
                 .when(!card_layout.stacked, |actions| actions.justify_end())
-                .children(policy_btn).children(remove).child(rebuild))
+                .children(policy_btn).children(remove).child(rebuild).children(fast_rebuild))
             .into_any_element()
     }
 

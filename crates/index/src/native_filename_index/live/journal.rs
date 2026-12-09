@@ -102,7 +102,7 @@ fn journal_gap(error: &(dyn std::error::Error + 'static)) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reconcile {
     Required,
-    Forced,
+    Forced(Option<isize>),
     Periodic,
 }
 
@@ -393,7 +393,7 @@ impl Recovery {
         if !periodic && required.is_some() {
             set_stage(shared, index, LiveJournalStage::ReadingJournal);
         }
-        let position = if reconcile == Reconcile::Forced {
+        let position = if matches!(reconcile, Reconcile::Forced(_)) {
             self.position = None;
             None
         } else {
@@ -469,7 +469,11 @@ impl Recovery {
             reader.journal().ok().and_then(|journal| capture(&reader.volume, &journal))
         });
         mark_check(shared, index, LiveCheck::Full);
-        let job = if recover_gap { Job::RecoverJournalGap } else { Job::Full };
+        let job = match reconcile {
+            Reconcile::Forced(owner) => Job::Rebuild(owner),
+            _ if recover_gap => Job::RecoverJournalGap,
+            _ => Job::Full,
+        };
         let result = store::publish(scope, job, index, shared.clone(), start, true);
         // A scan can keep a usable snapshot after an incomplete enumeration.
         // Only the checkpoint actually committed with that scan enables replay.

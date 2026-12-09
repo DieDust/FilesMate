@@ -20,7 +20,7 @@ const BURST: Duration = Duration::from_millis(80);
 thread_local! {
     static WRITER: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
     static CATALOG_READ: Cell<bool> = const { Cell::new(false) };
-    static VOLUME_CANCEL: RefCell<Option<[Cancel; 2]>> = const { RefCell::new(None) };
+    static VOLUME_CANCEL: RefCell<Option<[Cancel; 3]>> = const { RefCell::new(None) };
 }
 
 pub(super) struct VolumeWork {
@@ -34,7 +34,7 @@ impl VolumeWork {
         let source = volume_reads().enter(root, true, &session).ok()?;
         let output = volume_reads().enter(storage, true, &session).ok()?;
         Some(Self {
-            _scope: with_volume_cancel(Some([source.cancel.clone(), output.cancel.clone()])),
+            _scope: with_volume_cancel(Some([source.cancel.clone(), output.cancel.clone(), session])),
             _leases: vec![source, output],
         })
     }
@@ -44,13 +44,13 @@ impl VolumeWork {
         let output = volume_reads().enter(storage, true, &session).ok()?;
         let cancel = output.cancel.clone();
         Some(Self {
-            _scope: with_volume_cancel(Some([cancel.clone(), cancel])),
+            _scope: with_volume_cancel(Some([cancel.clone(), cancel, session])),
             _leases: vec![output],
         })
     }
 }
 
-pub(super) fn volume_cancel() -> Option<[Cancel; 2]> {
+pub(super) fn volume_cancel() -> Option<[Cancel; 3]> {
     VOLUME_CANCEL.with(|scope| scope.borrow().clone())
 }
 
@@ -60,10 +60,16 @@ pub(super) fn volume_cancelled() -> bool {
     })
 }
 
-pub(super) struct VolumeScope(Option<[Cancel; 2]>);
+pub(super) struct VolumeScope(Option<[Cancel; 3]>);
 
-pub(super) fn with_volume_cancel(cancel: Option<[Cancel; 2]>) -> VolumeScope {
+pub(super) fn with_volume_cancel(cancel: Option<[Cancel; 3]>) -> VolumeScope {
     VolumeScope(VOLUME_CANCEL.replace(cancel))
+}
+
+pub(super) fn with_scan_cancel(scan: Option<Cancel>) -> VolumeScope {
+    let mut tokens = volume_cancel();
+    if let Some(tokens) = &mut tokens && let Some(scan) = scan { tokens[2] = scan; }
+    with_volume_cancel(tokens)
 }
 
 impl Drop for VolumeScope {

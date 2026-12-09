@@ -130,11 +130,41 @@ pub(super) fn try_recover(
                 |entry| visit(entry).map_err(io::Error::other),
             )?)
         };
+        if let Some(progress) = &progress {
+            journal::mark_check(shared, progress.index, LiveCheck::VolumeLayout);
+        }
         return recover(db, scope, root, shared, volume, progress, Some(&mut read));
     }
     // Standard accounts can still compare exactly once against the stored
     // names without a child-index lookup or a temporary write for every entry.
+    if let Some(progress) = &progress {
+        journal::mark_check(shared, progress.index, LiveCheck::JournalGap);
+    }
     recover(db, scope, root, shared, volume, progress, None)
+}
+
+pub(super) fn try_rebuild(
+    db: &Connection,
+    scope: &Scope,
+    root: FileId,
+    shared: &Shared,
+    reader: &mut LayoutReader,
+    mut progress: Option<&mut ScanProgress<'_>>,
+) -> Result<Option<Build>> {
+    if let Some(progress) = &progress { progress.build_method(LiveBuildMethod::NtfsVolume); }
+    let _fast_build = io_budget::suspend_rate_limit();
+    let volume = reader.volume.clone();
+    let mut read = |directories, visit: Visit<'_>| -> Result<()> {
+        Ok(reader.scan(directories, || layout_baseline::cancel(shared), |entry| {
+            io_budget::read(96 + entry.name.encode_wide().count() * 2);
+            visit(entry).map_err(io::Error::other)
+        })?)
+    };
+    let result = recover(db, scope, root, shared, &volume, progress.as_deref_mut(), Some(&mut read))?;
+    if result.is_none() && let Some(progress) = &progress {
+        progress.build_method(LiveBuildMethod::Directories);
+    }
+    Ok(result)
 }
 
 fn recover(
@@ -146,14 +176,6 @@ fn recover(
     mut progress: Option<&mut ScanProgress<'_>>,
     read_layout: Option<&mut dyn FnMut(bool, Visit<'_>) -> Result<()>>,
 ) -> Result<Option<Build>> {
-    if let Some(progress) = &progress {
-        let check = if read_layout.is_some() {
-            LiveCheck::VolumeLayout
-        } else {
-            LiveCheck::JournalGap
-        };
-        journal::mark_check(shared, progress.index, check);
-    }
     let recovered = atomically(db, || {
         let budget = baseline::memory_budget().saturating_sub(DIRECTORY_WORKING_BYTES);
         let catalog = Catalog::load(db, shared, budget)?;
