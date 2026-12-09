@@ -736,7 +736,7 @@ impl Store {
                 let file = entry.path();
                 let old: Snapshot =
                     serde_json::from_value(json(&read(&file)?)?).map_err(|e| e.to_string())?;
-                if ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, SCHEMA].contains(&old.schema) {
+                if !(1..=SCHEMA).contains(&old.schema) {
                     return Err(crate::localization::tr("备份版本未知，会话快照回收暂停").into());
                 }
                 validate_snapshot_structure(&old)?;

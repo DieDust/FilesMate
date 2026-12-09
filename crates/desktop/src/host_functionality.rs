@@ -477,6 +477,11 @@ impl Browser {
                     .on_key_down(cx.listener(move |s,e:&KeyDownEvent,w,cx|{
                         if !key_focus.is_focused(w) { return; }
                         if s.handle_reference_menu_key(bookmarks::Surface::Bar, id, 1_100_000 + id, e, w, cx) { return; }
+                        if e.keystroke.key == "f2" && !e.keystroke.modifiers.modified() {
+                            if !e.is_held { s.open_bookmark_editor(Some(id), cx); }
+                            cx.stop_propagation();
+                            return;
+                        }
                         if matches!(e.keystroke.key.as_str(), "enter" | "space") && !e.keystroke.modifiers.modified() {
                             // Consume first: navigation may move focus back to the directory list.
                             cx.stop_propagation();

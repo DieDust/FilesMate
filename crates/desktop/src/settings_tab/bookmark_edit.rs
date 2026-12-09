@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub(crate) struct Edit {
     initial: Option<Pin>,
     group: Group,
+    return_to: Option<u64>,
     pub(super) input: Entity<input::Input>,
     address: Entity<input::Input>,
     pub(super) focus_once: bool,
@@ -49,12 +50,18 @@ impl Browser {
             }
             return;
         }
+        let return_to = self.tabs.get(self.active).filter(|tab| tab.kind != TabKind::Settings)
+            .map(|tab| tab.session.id);
         self.open_bookmark_management(cx);
-        let Some(page) = self.active_settings_presentation() else { return; };
+        if self.tabs[self.active].kind != TabKind::Settings { return; }
+        let page = self.settings_presentation(cx);
         let group = id.and_then(|id| Folders::read(&self.preferences.read(cx).prefs).location(id))
             .map_or(Group::Bar, Group::Folder);
         self.select_bookmark_group(&page, group, cx);
         self.begin_bookmark_edit(&page, group, id, cx);
+        page.update(cx, |ui, _| {
+            if let Some(edit) = ui.bookmark_edit.as_mut() { edit.return_to = return_to; }
+        });
     }
 
     pub(super) fn begin_bookmark_edit(&mut self, page: &Entity<SettingsUi>, group: Group,
@@ -79,7 +86,7 @@ impl Browser {
         let address = build_field("文件路径或网页地址", address, cx);
         page.update(cx, |ui, cx| {
             ui.bookmark_folder_edit = None;
-            ui.bookmark_edit = Some(Edit { initial, group, input, address, focus_once: true, busy: false, error: None });
+            ui.bookmark_edit = Some(Edit { initial, group, return_to: None, input, address, focus_once: true, busy: false, error: None });
             cx.notify();
         });
         cx.notify();
@@ -125,7 +132,12 @@ impl Browser {
 
     fn finish_bookmark_edit(&mut self, page: &Entity<SettingsUi>, save: bool, cx: &mut Context<Self>) {
         if !save {
-            page.update(cx, |ui, cx| { ui.bookmark_edit = None; cx.notify(); });
+            let return_to = page.update(cx, |ui, cx| {
+                let return_to = ui.bookmark_edit.take().and_then(|edit| edit.return_to);
+                cx.notify();
+                return_to
+            });
+            if let Some(session) = return_to { self.activate_page_host(session, cx); }
             cx.notify();
             return;
         }
@@ -190,6 +202,9 @@ impl Browser {
                         BookmarkTarget::Website { url } => Command::AddWebsite { url, label },
                     };
                     host.add_managed_bookmark(&page, edit.group, command, cx);
+                    if page.read(cx).bookmark_edit.is_none() && let Some(session) = edit.return_to {
+                        host.activate_page_host(session, cx);
+                    }
                 }
             });
         }).detach();

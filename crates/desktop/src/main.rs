@@ -3080,8 +3080,7 @@ impl Browser {
                                     {
                                         match result {
                                             Ok(file) => {
-                                                pin.target = fm_settings::BookmarkTarget::Local { directory: file };
-                                                pin.unavailable = None;
+                                                pin.rebind_local(file);
                                             }
                                             Err(e) => {
                                                 pin.unavailable =

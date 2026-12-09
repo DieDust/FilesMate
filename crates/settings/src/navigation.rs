@@ -104,6 +104,21 @@ impl Pin {
         }
     }
 
+    pub fn rebind_local(&mut self, directory: LocatedFile) {
+        let generated_label = |file: &LocatedFile| {
+            file.path.file_name().map(|name| name.to_string_lossy().chars()
+                .filter(|character| !character.is_control()).take(64).collect::<String>())
+        };
+        if !self.custom_label && self.default_folder.is_none()
+            && self.location().and_then(generated_label).as_deref() == Some(self.label.as_str())
+            && let Some(label) = generated_label(&directory).filter(|label| !label.trim().is_empty())
+        {
+            self.label = label;
+        }
+        self.target = BookmarkTarget::Local { directory };
+        self.unavailable = None;
+    }
+
     pub fn display_label(&self) -> &str {
         self.default_folder.map(|folder| crate::localization::tr(folder.label())).unwrap_or(&self.label)
     }

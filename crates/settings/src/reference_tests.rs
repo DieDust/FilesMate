@@ -29,6 +29,26 @@ fn add(p:&mut Preferences,surface:Surface,object:u64)->u64{match p.reference_com
     assert!(p.reference_command(Surface::Bar,Command::Add{directory:file(999),label:"overflow".into()}).is_err());assert_eq!(p.navigation.pins.len(),1);
 }
 #[test]
+fn rebinding_updates_generated_caption_and_retains_explicit_bookmark_name() {
+    let mut prefs = Preferences::default();
+    let mut original = file(10);
+    original.path.set_file_name("Document.txt");
+    let Changed::Selected(id) = prefs.reference_command(Surface::Bar,
+        Command::Add { directory: original.clone(), label: "Document.txt".into() }).unwrap()
+    else { panic!("Bookmark was not created"); };
+    let mut renamed = original.clone();
+    renamed.path.set_file_name("Renamed.txt");
+    prefs.navigation.bookmarks.as_mut().unwrap()[0].rebind_local(renamed.clone());
+    assert_eq!(prefs.navigation.references(Surface::Bar)[0].label, "Renamed.txt");
+    prefs.reference_command(Surface::Bar, Command::Rename { id, label: "My document".into() }).unwrap();
+    renamed.path.set_file_name("Moved.txt");
+    prefs.navigation.bookmarks.as_mut().unwrap()[0].rebind_local(renamed.clone());
+    let pin = &prefs.navigation.references(Surface::Bar)[0];
+    assert_eq!(pin.label, "My document");
+    assert_eq!(pin.location(), Some(&renamed));
+}
+
+#[test]
 fn webpage_bookmarks_keep_local_legacy_records_and_edit_in_place() {
     let mut prefs = Preferences::default();
     let pin = add(&mut prefs, Surface::Bar, 10);

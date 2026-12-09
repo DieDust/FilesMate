@@ -170,7 +170,7 @@ impl Browser {
         };
         let cut=item(78900,"剪切",Glyph::Cut,Action::Cut);
         let recycle=item(78903,"移入回收站",Glyph::Recycle,Action::Recycle);
-        let rename=item(78904,"重命名",Glyph::Rename,Action::Rename);
+        let rename_file=item(78904,"重命名",Glyph::Rename,Action::Rename);
         let copy=item(78901,"复制",Glyph::Copy,Action::Copy);
         let open=item(78905,"打开",Glyph::Open,Action::Open);
         let open_tab = item(78920, fm_settings::localization::tr("reference.open_in_tab"), Glyph::Add, Action::OpenInTab);
@@ -184,7 +184,15 @@ impl Browser {
         b.icons.insert(78908,Icon::Terminal);
         let not_adapted="此引用操作尚未接入安全协调器，请在所在文件夹内操作";
         let disabled=|id,label|Item::command(id,label).enabled(false).disabled_reason(Some(not_adapted.into()));
-        let quick=[cut,copy,disabled(78902,"粘贴"),recycle,rename];
+        let edit_or_rename = if capture.surface == Surface::Bar {
+            let id = capture.pin.id;
+            b.item(78904, fm_settings::localization::tr("编辑书签"), Glyph::Rename.into(),
+                self.preferences.read(cx).sidebar_writable(), None,
+                move |host, cx| host.open_bookmark_editor(Some(id), cx))
+        } else {
+            rename_file
+        };
+        let quick=[cut,copy,disabled(78902,"粘贴"),recycle,edit_or_rename];
         for (id,glyph) in [(78902,Glyph::Paste),(78903,Glyph::Recycle),(78904,Glyph::Rename),(78911,Glyph::Info),(78912,Glyph::More)]{b.icons.insert(id,glyph.into());}
         let mut primary=vec![open];
         if self.is_primary && matches!(state, Availability::Ready { directory: true }) { primary.push(open_tab); }
