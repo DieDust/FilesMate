@@ -17,6 +17,8 @@ mod selection;
 pub(crate) mod scroll_rail;
 mod recovery;
 mod transfers;
+pub(crate) use compact_row::card_description as notification_description;
+pub(crate) use transfers::TransferNotification;
 pub(crate) use popup_policy::{undo_target,redo_target};
 
 actions!(operation_history, [UndoHistory, RedoHistory, CancelHistory]);
@@ -550,7 +552,7 @@ pub(crate) fn recycle_view_changed(report: &FileReport) -> bool {
                 .any(|file| matches!(card_summary::Endpoint::from_file(file, false), card_summary::Endpoint::RecycleBin))
     })
 }
-fn command_label(command: &FileCommand) -> &'static str {
+pub(crate) fn command_label(command: &FileCommand) -> &'static str {
     match command {
         FileCommand::Transfer(OperationKind::Copy) => fm_settings::localization::tr("复制"),
         FileCommand::Transfer(OperationKind::Move) => fm_settings::localization::tr("移动"),

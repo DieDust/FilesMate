@@ -2061,7 +2061,7 @@ fn assemble(
             .absolute()
             .size_full(),
         );
-    let delete_notice=s.render_delete_feedback(s.accessibility_frame.as_ref().unwrap(), w, cx);
+    let delete_notice=s.render_operation_notifications(s.accessibility_frame.as_ref().unwrap(), w, cx);
     let popup = s.render_operation_history_popup(s.accessibility_frame.as_ref().unwrap(), w, cx);
     let hotkey = s.render_quick_hotkey_details(s.accessibility_frame.as_ref().unwrap(), w, cx);
     let update = s.render_update_popup(w, cx);

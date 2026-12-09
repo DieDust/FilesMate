@@ -42,7 +42,7 @@ impl OperationHub {
         }
         let operation = next();
         let empty = matches!(command, FileCommand::EmptyRecycleBin);
-        let receipt = match self.runtime.begin_recycle_receipt(operation, command, self.roots.clone()) {
+        let receipt = match self.runtime.begin_recycle_receipt(operation, command.clone(), self.roots.clone()) {
             Ok(receipt) => receipt,
             Err(error) => {
                 self.message = error;
@@ -53,6 +53,7 @@ impl OperationHub {
         };
         let preferences = operation_preferences_host::snapshot(cx).operations;
         self.recycle_receipt = Some((receipt, preferences));
+        self.delete_feedback.start(operation, &command, None, None);
         match start(&mut self.recycle, operation) {
             Ok(ticket) => {
                 self.busy = true;
@@ -91,6 +92,7 @@ impl OperationHub {
                 self.progress = None;
                 self.terminal_message = None;
                 self.message = format!("{} · {error}", fm_settings::localization::tr("结果待核对"));
+                self.delete_feedback.finish_unknown(operation, error);
                 if let Some(history) = &mut self.history {
                     history.outcome_unknown = true;
                     history.can_undo = false;

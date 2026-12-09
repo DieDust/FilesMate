@@ -4,7 +4,7 @@ use crate::ui_catalog::Glyph;
 use fm_settings::localization::{format, tr};
 use super::transfers::Record as TransferRecord;
 
-pub(super) fn card_description(title: &str, subject: Option<&str>, subtitle: &str,
+pub(crate) fn card_description(title: &str, subject: Option<&str>, subtitle: &str,
     subtitle_color: u32, t: &ThemeSnapshot) -> Div {
     div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
         .child(div().min_w_0().flex().items_center().gap(px(6.))

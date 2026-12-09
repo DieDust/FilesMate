@@ -62,7 +62,6 @@ impl OperationHub {
         let deletes_network = matches!(admitted.request.command, FileCommand::DeleteNetwork { .. });
         let deletes_permanently = matches!(admitted.request.command, FileCommand::DeletePermanent);
         let submitted_copy = admitted.request.clone();
-        let tracked=recycle.then(||admitted.request.clone());
         self.runtime.operate_request_with_content(
             admitted.request,
             self.roots.clone(),
@@ -70,9 +69,9 @@ impl OperationHub {
             admitted.approval,
             content,
         )?;
+        self.delete_feedback.started(&submitted_copy);
         self.active_file_request = Some(submitted_copy);
         self.pending_elevation = None;
-        if let Some(request)=tracked {self.delete_feedback.started(request);}
         self.busy = true;
         self.progress = None;
         self.conflict = None;

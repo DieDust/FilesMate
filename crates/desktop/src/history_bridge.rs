@@ -279,6 +279,7 @@ impl Browser {
                 }
                 self.operations.update(cx, |hub, cx| {
                     hub.settings_activity.clear();
+                    hub.delete_feedback.clear_finished();
                     hub.history_ui_revision = hub.history_ui_revision.wrapping_add(1);
                     cx.notify();
                 });

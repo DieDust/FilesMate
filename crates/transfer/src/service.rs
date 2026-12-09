@@ -2549,6 +2549,34 @@ impl WebDropCallbacks for WebDropCb {
         finish_task(&self.state, &self.events_tx, id, saved.is_ok(), saved.err().map(str::to_owned));
     }
 
+    fn on_download_started(&self, id: &str, name: &str, bytes: u64, files: usize) {
+        let mut task = self.task(id.to_owned(), TransferDirection::Send, name, bytes, files, None);
+        task.status = TransferStatus::Running;
+        task.completed_files = 0;
+        task.transferred_bytes = 0;
+        task.finished_ms = None;
+        self.record(task);
+    }
+
+    fn on_download_progress(&self, id: &str, name: &str, bytes: u64, completed: usize) {
+        update_task_progress(&self.state, &self.events_tx, id, name, bytes, completed);
+    }
+
+    fn on_download_finished(&self, id: &str, _name: &str, result: Result<(u64, usize), &str>) {
+        if let Ok((bytes, files)) = result
+            && let Ok(mut state) = self.state.write()
+        {
+            if let Some(web_drop) = state.active_web_drop.as_ref() {
+                state.snapshot.web_drop = Some(web_drop.snapshot());
+            }
+            if let Some(task) = state.snapshot.tasks.iter_mut().find(|task| task.id == id) {
+                task.total_bytes = bytes;
+                task.total_files = files;
+            }
+        }
+        finish_task(&self.state, &self.events_tx, id, result.is_ok(), result.err().map(str::to_owned));
+    }
+
     fn on_download_served(&self, file_name: String, bytes: u64, files: usize) {
         self.record(self.task(format!("wd-{}", Uuid::new_v4().simple()), TransferDirection::Send,
             &file_name, bytes, files, None));

@@ -63,10 +63,50 @@ pub trait WebDropCallbacks: Send + Sync + 'static {
     fn on_upload_progress(&self, _id: &str, _file_name: &str, _bytes: u64) {}
     fn on_upload_finished(&self, _id: &str, _saved: Result<(&str, u64), &str>) {}
     fn on_download_served(&self, file_name: String, bytes: u64, files: usize);
+    fn on_download_started(&self, _id: &str, _name: &str, _bytes: u64, _files: usize) {}
+    fn on_download_progress(&self, _id: &str, _name: &str, _bytes: u64, _completed: usize) {}
+    fn on_download_finished(&self, _id: &str, name: &str, result: Result<(u64, usize), &str>) {
+        if let Ok((bytes, files)) = result {
+            self.on_download_served(name.to_owned(), bytes, files);
+        }
+    }
     fn on_text_received(&self, item: WebDropTextItem) {
         let _ = item;
     }
     fn on_state_changed(&self) {}
+}
+
+struct DownloadProgress<'a> {
+    callbacks: &'a dyn WebDropCallbacks,
+    id: String,
+    name: &'a str,
+    finished: bool,
+}
+
+impl<'a> DownloadProgress<'a> {
+    fn start(state: &'a WebDropState, name: &'a str, bytes: u64, files: usize) -> Self {
+        let callbacks = state.callbacks.as_ref();
+        let id = format!("wd-{}", Uuid::new_v4().simple());
+        callbacks.on_download_started(&id, name, bytes, files);
+        Self { callbacks, id, name, finished: false }
+    }
+
+    fn advance(&self, bytes: u64, completed: usize) {
+        self.callbacks.on_download_progress(&self.id, self.name, bytes, completed);
+    }
+
+    fn finish(mut self, result: Result<(u64, usize), &str>) {
+        self.finished = true;
+        self.callbacks.on_download_finished(&self.id, self.name, result);
+    }
+}
+
+impl Drop for DownloadProgress<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.callbacks.on_download_finished(&self.id, self.name, Err("Web download was interrupted"));
+        }
+    }
 }
 
 pub struct ActiveWebDrop {
@@ -827,7 +867,18 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
     } else {
         "private, max-age=60"
     };
-    http_srv::write_stream_file_response(
+    let bounds = if as_attachment && !head_only {
+        match range {
+            None => Some((0, actual_len)),
+            Some(_) if actual_len == 0 => Some((0, 0)),
+            Some(header) => http_srv::parse_single_byte_range(header, actual_len).map(|(start, end)| (start, end + 1)),
+        }
+    } else { None };
+    // Split ranges only report completion when the browser has received all
+    // ranges. Full-file responses have a measurable live stream.
+    let progress = (bounds == Some((0, actual_len)))
+        .then(|| DownloadProgress::start(state, &item.name, actual_len, 1));
+    let result = http_srv::write_stream_file_response(
         stream,
         &mut file,
         actual_len,
@@ -835,19 +886,27 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
         &[("Content-Disposition", &disp), ("Cache-Control", cache)],
         range,
         head_only,
-    )
-    .await?;
-    if as_attachment && !head_only {
-        let bounds = match range {
-            None => Some((0, actual_len)),
-            Some(_) if actual_len == 0 => Some((0, 0)),
-            Some(header) => http_srv::parse_single_byte_range(header, actual_len).map(|(start, end)| (start, end + 1)),
-        };
+        |bytes| {
+            if let Some(progress) = &progress {
+                progress.advance(bytes, 0);
+            }
+        },
+    ).await;
+    if let Some(progress) = progress {
+        if result.is_ok()
+            && state.finish_download(browser_request(&head.query, "download").as_deref(), id, 0, actual_len, actual_len)
+        {
+            state.downloaded.fetch_add(1, Ordering::Relaxed);
+        }
+        progress.finish(result.as_ref().map(|_| (actual_len, 1)).map_err(String::as_str));
+        result?;
+    } else {
+        result?;
         if let Some((start, end)) = bounds
             && state.finish_download(browser_request(&head.query, "download").as_deref(), id, start, end, actual_len)
         {
             state.downloaded.fetch_add(1, Ordering::Relaxed);
-            state.callbacks.on_download_served(item.name, actual_len, 1);
+            state.callbacks.on_download_served(item.name.clone(), actual_len, 1);
         }
     }
     Ok(())
@@ -879,6 +938,22 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
         .await;
     }
 
+    let progress = DownloadProgress::start(state, "FilesMate-Share.zip", total_est, items.len());
+    let result = stream_download_zip(stream, &items, &progress).await;
+    if let Ok((size, files)) = result
+        && state.finish_download(browser_request(&head.query, "download").as_deref(), "zip", 0, size, size)
+    {
+        state.downloaded.fetch_add(files, Ordering::Relaxed);
+    }
+    progress.finish(result.as_ref().copied().map_err(String::as_str));
+    result.map(|_| ())
+}
+
+async fn stream_download_zip<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    items: &[SharedFileItem],
+    progress: &DownloadProgress<'_>,
+) -> Result<(u64, usize), String> {
     http_srv::write_chunked_head(
         stream,
         StatusCode::OK,
@@ -904,7 +979,7 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     let mut cd_entries: Vec<CdEntry> = Vec::with_capacity(items.len());
     let mut buf = vec![0u8; 256 * 1024];
 
-    for item in &items {
+    for item in items {
         let Ok(mut file) = File::open(&item.path).await else {
             continue;
         };
@@ -941,6 +1016,7 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
             crc = crc32_update(crc, &buf[..n]);
             http_srv::write_chunk(stream, &buf[..n]).await?;
             written += n as u64;
+            progress.advance(n as u64, cd_entries.len());
         }
         let final_crc = !crc;
         let size_u32 = written as u32;
@@ -1000,12 +1076,7 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     http_srv::write_chunk(stream, &cd_buf).await?;
     http_srv::finish_chunked(stream).await?;
 
-    let size = offset + u64::from(cd_size);
-    if state.finish_download(browser_request(&head.query, "download").as_deref(), "zip", 0, size, size) {
-        state.downloaded.fetch_add(cd_entries.len(), Ordering::Relaxed);
-        state.callbacks.on_download_served("FilesMate-Share.zip".into(), size, cd_entries.len());
-    }
-    Ok(())
+    Ok((offset + u64::from(cd_size), cd_entries.len()))
 }
 
 fn crc32_table() -> &'static [u32; 256] {
@@ -2583,9 +2654,21 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct NoopCb;
-    impl WebDropCallbacks for NoopCb {
+    #[derive(Default)]
+    struct DownloadEvents(Mutex<Vec<(&'static str, String, u64)>>);
+
+    impl WebDropCallbacks for DownloadEvents {
         fn on_download_served(&self, _: String, _: u64, _: usize) {}
+        fn on_download_started(&self, id: &str, _: &str, bytes: u64, _: usize) {
+            self.0.lock().unwrap().push(("start", id.into(), bytes));
+        }
+        fn on_download_progress(&self, id: &str, _: &str, bytes: u64, _: usize) {
+            self.0.lock().unwrap().push(("bytes", id.into(), bytes));
+        }
+        fn on_download_finished(&self, id: &str, _: &str, result: Result<(u64, usize), &str>) {
+            let (bytes, _) = result.expect("fixture download completed");
+            self.0.lock().unwrap().push(("finish", id.into(), bytes));
+        }
     }
 
     async fn http_get(port: u16, path: &str, extra_headers: &str) -> (u16, String, Vec<u8>) {
@@ -2647,12 +2730,13 @@ mod tests {
         let mut desktop_theme = ThemeSnapshot::new(Skin::Forest, 1);
         desktop_theme.accent = 0x6da9c4;
         let theme = Arc::new(RwLock::new(theme_css(&desktop_theme)));
+        let downloaded = Arc::new(DownloadEvents::default());
         let wd = start_prepared_web_drop(
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "Test-PC".into(),
             prepare_shared_files(vec![f1.clone(), dir.clone()]).await.unwrap(),
             recv,
-            Arc::new(NoopCb),
+            downloaded.clone(),
             theme.clone(),
             WebDropEndpoint::new(0),
         )
@@ -2726,6 +2810,15 @@ mod tests {
         assert!(head.contains("Content-Disposition: inline"));
         assert_eq!(body, b"Hello Nested Folder!");
 
+        assert!(downloaded.0.lock().unwrap().is_empty(), "preview and split ranges do not post full-stream progress");
+        let (status, _, body) = http_get(port, &format!("{prefix}/file/{first_id}"), "").await;
+        assert_eq!(status, 200);
+        assert_eq!(body, b"0123456789ABCDEF");
+        let events = std::mem::take(&mut *downloaded.0.lock().unwrap());
+        assert_eq!(events.iter().map(|event| (event.0, event.2)).collect::<Vec<_>>(),
+            [("start", 16), ("bytes", 16), ("finish", 16)]);
+        assert!(events.iter().all(|event| event.1 == events[0].1));
+
         // 5. Streaming Stored ZIP archive contains valid PKZIP signatures + EOCD
         let (st, head, raw_zip) = http_get(port, &format!("{prefix}/download-all.zip"), "").await;
         assert_eq!(st, 200);
@@ -2739,6 +2832,13 @@ mod tests {
         let entry_count =
             u16::from_le_bytes([zip_bytes[eocd_pos + 10], zip_bytes[eocd_pos + 11]]);
         assert_eq!(entry_count, 2);
+
+        let events = std::mem::take(&mut *downloaded.0.lock().unwrap());
+        assert_eq!(events.first().map(|event| event.0), Some("start"));
+        assert_eq!(events.last().map(|event| event.0), Some("finish"));
+        assert_eq!(events.iter().filter(|event| event.0 == "bytes").map(|event| event.2).sum::<u64>(),
+            events[0].2);
+        assert!(events.iter().all(|event| event.1 == events[0].1));
 
         // 6. Bidirectional text drop (PC push + Phone POST + DELETE)
         let (pc_txt, snap) = wd.push_text("https://filesmate.dev".into(), false).unwrap();

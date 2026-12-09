@@ -298,6 +298,7 @@ pub async fn write_stream_file_response<S: AsyncWrite + Unpin>(
     extra_headers: &[(&str, &str)],
     range_header: Option<&str>,
     head_only: bool,
+    mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
     let parsed_range = range_header.and_then(|h| parse_single_byte_range(h, total_len));
     if range_header.is_some() && parsed_range.is_none() && total_len > 0 {
@@ -367,6 +368,7 @@ pub async fn write_stream_file_response<S: AsyncWrite + Unpin>(
             .await
             .map_err(|e| e.to_string())?;
         remaining -= n as u64;
+        on_bytes(n as u64);
     }
     stream.flush().await.map_err(|e| e.to_string())?;
     Ok(())

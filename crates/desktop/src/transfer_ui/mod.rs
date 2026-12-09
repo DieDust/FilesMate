@@ -1265,9 +1265,8 @@ impl Browser {
     pub(crate) fn sync_transfer_history(&self, cx: &mut Context<Self>) {
         let snapshot = &self.transfer_ui.snapshot;
         let pending = snapshot.incoming_transfers.len() + snapshot.incoming_pairings.len();
-        let notify = self.is_primary && self.preferences.read(cx).prefs.operations.notify;
         self.history_panel.update(cx, |panel, cx| {
-            panel.sync_transfer_tasks(&snapshot.tasks, pending, notify, cx);
+            panel.sync_transfer_tasks(&snapshot.tasks, pending, self.is_primary, cx);
         });
     }
 
@@ -1276,9 +1275,6 @@ impl Browser {
             self.operation_details_from(None, cx);
         }
         self.history_panel.update(cx, |panel, cx| {
-            if let Some(key) = key {
-                panel.dismiss_transfer_notification(key, cx);
-            }
             panel.reveal_transfer_record(key, cx);
         });
         cx.notify();
@@ -1858,24 +1854,28 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let Some(service) = &self.transfer_ui.service else { return };
+        let title = if recycle {
+            l10n("移到对方回收站", "移到對方資源回收筒", "Move to the remote Recycle Bin", "リモートのごみ箱に移動")
+        } else {
+            l10n("从服务器删除", "從伺服器刪除", "Delete from server", "サーバーから削除")
+        };
         let response = service.remote_recycle_or_delete(source, root_id, vec![(entry.rel_path, entry.is_dir)]);
+        let key = self.history_panel.update(cx, |panel, cx| {
+            panel.begin_remote_activity(title, entry.name, crate::ui_catalog::Glyph::Recycle, cx)
+        });
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = response.await;
-            let _ = this.update(cx, |host, cx| match result {
-                Ok(Ok(())) => {
-                    let notice = if recycle {
-                        l10n("已移到对方回收站", "已移到對方資源回收筒", "Moved to the remote Recycle Bin", "リモートのごみ箱に移動しました")
-                    } else {
-                        l10n("已从服务器删除", "已從伺服器刪除", "Deleted from the server", "サーバーから削除しました")
-                    };
-                    host.record_transfer_notice(format!("{notice} · {}", entry.name), cx);
+            let result = response.await.unwrap_or_else(|_| Err(
+                l10n("删除结果未确认，请刷新目录核对。", "刪除結果未確認，請重新整理目錄核對。",
+                    "Deletion is unconfirmed. Refresh the directory to check.",
+                    "削除結果は未確認です。フォルダーを更新して確認してください。").into()));
+            let _ = this.update(cx, |host, cx| {
+                let succeeded = result.is_ok();
+                host.history_panel.update(cx, |panel, cx| panel.finish_remote_activity(&key, result, cx));
+                if succeeded {
                     host.remote_drawer_refresh(cx);
                 }
-                Ok(Err(error)) => {
-                    host.transfer_ui.remote_drawer.error = Some(error);
-                    cx.notify();
-                }
-                Err(_) => {}
+                cx.notify();
             });
         }).detach();
     }

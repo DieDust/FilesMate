@@ -1,8 +1,8 @@
-//! A short-lived surface for the current recycle action, separate from the durable history.
+//! Persistent reminders for file operations, backed by the existing progress and receipt data.
 use crate::*;
 use fm_settings::localization::{current, Language};
 use fm_platform_windows::accessibility::Role;
-use std::time::{Duration,Instant};
+use std::{collections::HashSet, sync::Arc, time::{Duration, Instant}};
 
 fn label(zh:&'static str,tw:&'static str,en:&'static str,ja:&'static str)->&'static str {
     match current(){Language::ZhCn=>zh,Language::ZhTw=>tw,Language::En=>en,Language::Ja=>ja}
@@ -25,8 +25,11 @@ fn target(file:&LocatedFile)->String {file.path.display().to_string()}
 fn lines(s:String)->String {s.chars().map(|c|if c.is_control() && c!='\n'{' '}else{c}).take(1024).collect()}
 #[derive(Clone)]
 struct Notice {
-    revision: u64,
+    order: u64,
     id: u64,
+    kind: Option<FileOperationKind>,
+    active: bool,
+    total: Option<u64>,
     title: String,
     details: String,
     path: Option<String>,
@@ -34,8 +37,46 @@ struct Notice {
     recycled_batch: Option<(String, usize)>,
     error: bool,
     expires: Option<Instant>,
-    retry: bool,
-    terminal: bool,
+    retry: Option<FileRequest>,
+    retained: Option<Arc<RetainedRecycleItems>>,
+}
+
+#[derive(Clone)]
+struct RetainedRecycleItems {
+    files: Vec<LocatedFile>,
+    other_issues: bool,
+}
+
+fn confirmed_identity(file: &LocatedFile) -> bool {
+    file.id.volume != 0 && file.id.object != 0
+}
+
+impl Notice {
+    fn new(id: u64, title: String, details: String, error: bool) -> Self {
+        Self {
+            order: next(),
+            id,
+            kind: None,
+            active: false,
+            total: None,
+            title,
+            details: lines(details),
+            path: None,
+            explorer: None,
+            recycled_batch: None,
+            error,
+            expires: None,
+            retry: None,
+            retained: None,
+        }
+    }
+
+    fn result(&mut self, title: String, details: String, error: bool) {
+        self.active = false;
+        self.title = title;
+        self.details = lines(details);
+        self.error = error;
+    }
 }
 
 fn active_items(progress: &FileOperationProgress, total: u64) -> u64 {
@@ -43,73 +84,207 @@ fn active_items(progress: &FileOperationProgress, total: u64) -> u64 {
     items.completed.saturating_add(items.skipped).saturating_add(items.failed)
         .saturating_add(items.cancelled).saturating_add(items.outcome_unknown).min(total)
 }
-pub(super) fn active_transfer(progress: Option<&FileOperationProgress>) -> Option<&FileOperationProgress> {
-    progress.filter(|progress| !progress.status.terminal()
-        && matches!(progress.kind, FileOperationKind::Copy | FileOperationKind::Move))
+
+fn stage_title(command: &FileCommand) -> Option<&'static str> {
+    use fm_settings::localization::tr;
+    Some(match command {
+        FileCommand::Transfer(OperationKind::Copy) => label("正在复制", "正在複製", "Copying files", "コピー中"),
+        FileCommand::Transfer(OperationKind::Move) => label("正在移动", "正在移動", "Moving files", "移動中"),
+        FileCommand::Recycle => running(),
+        FileCommand::DeleteNetwork { .. } => tr("operation.network_deleting"),
+        FileCommand::DeletePermanent => tr("operation.permanent_deleting"),
+        FileCommand::RestoreRecycleBin => tr("正在恢复所选项目…"),
+        FileCommand::EmptyRecycleBin => tr("正在清空回收站…"),
+        _ => return None,
+    })
 }
+
 #[derive(Default)]
 pub(super) struct State {
-    revision: u64,
-    card: Option<Notice>,
-    previous: Option<Notice>,
-    active: Option<FileRequest>,
-    retry: Option<FileRequest>,
-    dismissed_transfer: Option<u64>,
+    temporary: Option<Notice>,
+    cards: Vec<Notice>,
+    active: Option<u64>,
 }
+
 impl State {
-    fn put(&mut self,id:u64,title:String,details:String,error:bool,seconds:Option<u64>,retry:bool){
-        self.revision = self.revision.wrapping_add(1);
-        let now = Instant::now();
-        if let Some(mut previous) = self.card.take().filter(|notice|
-            notice.id != id && notice.terminal && notice.expires.is_some_and(|until| until > now))
-        {
-            previous.expires = Some(now + Duration::from_secs(8));
-            previous.retry = false;
-            self.previous = Some(previous);
+    pub(super) fn started(&mut self, request: &FileRequest) {
+        self.start(request.captured.id, &request.command, Some(request.captured.sources.len() as u64),
+            request.captured.sources.first().map(target));
+    }
+
+    pub(super) fn start(&mut self, id: u64, command: &FileCommand, total: Option<u64>, path: Option<String>) {
+        let Some(title) = stage_title(command) else { return; };
+        self.hide_preflight(id);
+        self.active = Some(id);
+        let mut card = Notice::new(id, title.into(), String::new(), false);
+        card.kind = Some(FileOperationKind::for_command(command));
+        card.active = true;
+        card.total = total;
+        card.path = path;
+        self.cards.push(card);
+    }
+
+    pub(super) fn running_id(&self) -> Option<u64> { self.active }
+
+    pub(super) fn preflight(&mut self, id: u64) {
+        let mut notice = Notice::new(id, fm_settings::localization::tr("正在核对选择，尚未移到回收站").into(),
+            String::new(), false);
+        notice.expires = Some(Instant::now() + Duration::from_secs(15));
+        self.temporary = Some(notice);
+    }
+
+    pub(super) fn hide_preflight(&mut self, id: u64) {
+        if self.temporary.as_ref().is_some_and(|notice| notice.id == id) {
+            self.temporary = None;
         }
-        self.card=Some(Notice{revision:self.revision,id,title,details:lines(details),path:None,explorer:None,recycled_batch:None,error,
-            expires:seconds.map(|n|now+Duration::from_secs(n)),retry,terminal:false});
-        if !retry {self.retry=None}
     }
-    pub(super) fn started(&mut self,r:FileRequest){
-        let id=r.captured.id;
-        self.active = Some(r);
-        self.put(id, running().into(), String::new(), false, None, false);
+
+    pub(super) fn error(&mut self, id: u64, detail: String) {
+        self.hide_preflight(id);
+        if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
+            card.result(unsuccessful().into(), detail, true);
+        } else {
+            self.cards.push(Notice::new(id, unsuccessful().into(), detail, true));
+        }
     }
-    pub(super) fn running_id(&self)->Option<u64>{self.active.as_ref().map(|r|r.captured.id)}
-    pub(super) fn preflight(&mut self,id:u64){self.put(id,fm_settings::localization::tr("正在核对选择，尚未移到回收站").into(),String::new(),false,Some(15),false)}
-    pub(super) fn hide_preflight(&mut self,id:u64){if self.card.as_ref().is_some_and(|c|c.id==id){self.card=None;self.retry=None}}
-    pub(super) fn error(&mut self,id:u64,detail:String){self.put(id,unsuccessful().into(),detail,true,Some(14),false)}
+
     pub(super) fn settings_result(&mut self, title: String, details: String, error: bool) {
-        if self.active.is_none() {
-            self.put(crate::next(),title,details,error,Some(if error { 8 } else { 4 }), false);
-        }
+        let mut notice = Notice::new(next(), title, details, error);
+        notice.expires = Some(Instant::now() + Duration::from_secs(if error { 8 } else { 4 }));
+        self.temporary = Some(notice);
     }
+
     pub(super) fn expire(&mut self) -> bool {
-        let now = Instant::now();
-        let expired = |notice: &Option<Notice>| notice.as_ref().and_then(|n| n.expires).is_some_and(|until| now >= until);
-        let current = expired(&self.card);
-        let previous = expired(&self.previous);
-        if current { self.card = None; self.retry = None; }
-        if previous { self.previous = None; }
-        current || previous
-    }
-    fn dismiss(&mut self, rev: u64) {
-        if self.card.as_ref().is_some_and(|n| n.revision == rev) {
-            self.card = None;
-            self.retry = None;
+        if self.temporary.as_ref().and_then(|notice| notice.expires).is_some_and(|until| Instant::now() >= until) {
+            self.temporary = None;
+            return true;
         }
-        if self.previous.as_ref().is_some_and(|n| n.revision == rev) {
-            self.previous = None;
+        false
+    }
+
+    pub(super) fn clear_finished(&mut self) {
+        self.cards.retain(|card| card.active);
+    }
+
+    fn dismiss(&mut self, order: u64) {
+        if self.temporary.as_ref().is_some_and(|notice| notice.order == order) {
+            self.temporary = None;
+        }
+        self.cards.retain(|notice| notice.order != order);
+    }
+
+    fn take_retry(&mut self, order: u64) -> Option<FileRequest> {
+        let request = self.cards.iter_mut().find(|notice| notice.order == order)?.retry.take()?;
+        self.dismiss(order);
+        Some(request)
+    }
+
+    pub(super) fn finish_unknown(&mut self, id: u64, detail: String) {
+        if self.active != Some(id) { return; }
+        self.active = None;
+        if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
+            card.result(fm_settings::localization::tr("结果待核对").into(), detail, true);
         }
     }
-    pub(super) fn finish(&mut self,r:&FileReport){
-        if !matches!(r.command,FileCommand::Recycle)||self.running_id()!=Some(r.operation){return}
-        let request=self.active.take().unwrap();
+
+    pub(super) fn finish(&mut self, report: &FileReport, request: Option<&FileRequest>, notify: bool) {
+        self.reconcile_recycle_notices(report, request);
+        if self.active != Some(report.operation) { return; }
+        self.active = None;
+        let Some(index) = self.cards.iter().position(|notice| notice.id == report.operation) else { return; };
+        let card = &mut self.cards[index];
+        match request.filter(|_| matches!(report.command, FileCommand::Recycle)) {
+            Some(request) => finish_recycle(card, report, request),
+            None => finish_operation(card, report),
+        }
+        if !notify && !card.error {
+            self.cards.remove(index);
+        }
+    }
+
+    fn reconcile_recycle_notices(&mut self, report: &FileReport, request: Option<&FileRequest>) {
+        let Some(request) = request.filter(|request| request.captured.id == report.operation
+            && std::mem::discriminant(&request.command) == std::mem::discriminant(&report.command)
+            && matches!(report.command, FileCommand::DeletePermanent | FileCommand::DeleteNetwork { .. } | FileCommand::Recycle))
+        else { return; };
+        let removed: HashSet<_> = report.items.iter()
+            .filter(|item| item.source_removed && matches!(item.state, ItemState::Complete))
+            .filter_map(|item| item.source.as_ref().filter(|file| confirmed_identity(file)
+                && request.captured.sources.get(item.item) == Some(*file)))
+            .map(|file| (file.id, file.path.as_path()))
+            .collect();
+        if removed.is_empty() { return; }
+
+        self.cards.retain_mut(|card| {
+            let Some(retained) = &mut card.retained else { return true; };
+            let removed_here = |file: &LocatedFile| removed.contains(&(file.id, file.path.as_path()));
+            if !retained.files.iter().any(removed_here) { return true; }
+            let retained = Arc::make_mut(retained);
+            retained.files.retain(|file| !removed_here(file));
+            let first = retained.files.first();
+            if first.is_none() && !retained.other_issues { return false; }
+
+            // A later receipt settles only its own identities. Keep unresolved
+            // items visible and update any path and actions that referred to a removed file.
+            card.path = first.map(target);
+            card.explorer = first.cloned();
+            card.retry = None;
+            card.details = if retained.other_issues {
+                label("先前的回收操作还有未处理的项目，请查看记录。", "先前的回收操作還有未處理的項目，請查看記錄。",
+                    "The earlier recycle operation has unresolved items. See the activity record.",
+                    "以前のごみ箱への移動に未処理の項目があります。操作履歴を確認してください。").into()
+            } else {
+                label("还有 {count} 项未移到回收站，请查看记录。", "還有 {count} 項未移到資源回收筒，請查看記錄。",
+                    "{count} items remain from the earlier recycle operation. See the activity record.",
+                    "以前のごみ箱への移動で未処理の項目が {count} 件あります。操作履歴を確認してください。")
+                    .replace("{count}", &retained.files.len().to_string())
+            };
+            true
+        });
+    }
+
+}
+
+fn finish_operation(card: &mut Notice, report: &FileReport) {
+    use fm_settings::localization::tr;
+    let total = card.total.unwrap_or(report.items.len() as u64);
+    let deletion = matches!(report.command, FileCommand::DeletePermanent | FileCommand::DeleteNetwork { .. });
+    let completed = report.items.iter()
+        .filter(|item| matches!(item.state, ItemState::Complete) && (!deletion || item.source_removed))
+        .count() as u64;
+    let unknown = report.items.iter().any(|item| matches!(item.state, ItemState::OutcomeUnknown(_))
+        || (deletion && matches!(item.state, ItemState::Complete) && !item.source_removed))
+        || report.items.len() as u64 != total || total == 0;
+    let error = report.items.iter().find_map(|item| match &item.state {
+        ItemState::Failed(message) | ItemState::OutcomeUnknown(message) => Some(message.as_str()),
+        _ => None,
+    });
+    let state = if unknown { tr("结果待核对") }
+        else if completed == total { tr("已完成") }
+        else if completed > 0 { label("部分完成", "部分完成", "Partially completed", "一部完了") }
+        else if error.is_some() { label("失败", "失敗", "Failed", "失敗") }
+        else if report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled)) { tr("已取消") }
+        else { label("已跳过", "已略過", "Skipped", "スキップしました") };
+    let title = format!("{} · {state}", crate::operation_history::command_label(&report.command));
+    let mut details = if total > 1 {
+        label("已完成 {done}/{total} 项", "已完成 {done}/{total} 項", "{done}/{total} items completed", "{done}/{total} 件完了")
+            .replace("{done}", &completed.to_string()).replace("{total}", &total.to_string())
+    } else { String::new() };
+    if let Some(error) = error {
+        if !details.is_empty() { details.push('\n'); }
+        details.push_str(error);
+        card.path = report.items.iter().find(|item| matches!(item.state, ItemState::Failed(_) | ItemState::OutcomeUnknown(_)))
+            .and_then(|item| item.source.as_ref()).map(target);
+    }
+    card.result(title, details, unknown || error.is_some());
+}
+
+fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
         let total=request.captured.sources.len();
         let done=r.items.iter().filter(|item|matches!(item.state,ItemState::Complete)&&item.source_removed).count();
-        let complete=total>0 && done==total && r.items.len()==total &&
-            r.items.iter().enumerate().all(|(i,item)|item.item==i && item.source.as_ref()==request.captured.sources.get(i));
+        let matches_selection = r.items.len() == total && r.items.iter().enumerate()
+            .all(|(index, item)| item.item == index && item.source.as_ref() == request.captured.sources.get(index));
+        let complete = total > 0 && done == total && matches_selection;
         if complete {
             let recycled_batch = if total > 1 {
                 request.captured.sources[0].path.file_name()
@@ -122,12 +297,9 @@ impl State {
             } else {
                 String::new()
             };
-            self.put(r.operation, successful().into(), detail, false, Some(4), false);
-            if let Some(card) = &mut self.card {
-                card.terminal = true;
-                card.recycled_batch = recycled_batch;
-                if total == 1 { card.path = request.captured.sources.first().map(target); }
-            }
+            card.result(successful().into(), detail, false);
+            card.recycled_batch = recycled_batch;
+            card.path = (total == 1).then(|| target(&request.captured.sources[0]));
             return;
         }
         let uncertain=r.items.is_empty() || r.items.len()!=total || r.items.iter().any(|i|matches!(i.state,ItemState::OutcomeUnknown(_)) || (matches!(i.state,ItemState::Complete)!=i.source_removed));
@@ -155,139 +327,165 @@ impl State {
                 ItemState::Complete=>details.push_str(unknown_hint()),
             }
         } else {details.push_str(unknown_hint());}
-        self.put(r.operation,title,details,true,Some(14),retry);
-        if let Some(card) = &mut self.card {
-            card.path = path;
-            card.explorer = bad.filter(|item| crate::operation_feedback_model::recycle_native_refusal(item))
-                .and_then(|item| item.source.clone());
-            card.terminal = true;
+        card.result(title, details, true);
+        card.path = path;
+        card.explorer = bad.filter(|item| crate::operation_feedback_model::recycle_native_refusal(item))
+            .and_then(|item| item.source.clone());
+        card.retry = retry.then(|| request.clone());
+        if matches_selection {
+            let files: Vec<_> = r.items.iter()
+                .filter(|item| crate::operation_feedback_model::recycle_native_refusal(item))
+                .filter_map(|item| item.source.as_ref().filter(|file| confirmed_identity(file)).cloned())
+                .collect();
+            if !files.is_empty() {
+                card.retained = Some(Arc::new(RetainedRecycleItems {
+                    other_issues: done + files.len() != total,
+                    files,
+                }));
+            }
         }
-        if retry {self.retry=Some(request);}
-    }
 }
+
+fn notice_node(order: u64) -> u64 {
+    897_600_000_000 + order.saturating_mul(16).min(u64::MAX - 897_600_000_016)
+}
+
+fn item_counts(done: u64, total: u64) -> String {
+    label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
+        "{done}/{total} items processed", "{done}/{total} 件処理済み")
+        .replace("{done}", &done.to_string()).replace("{total}", &total.to_string())
+}
+
 impl Browser {
-    pub(crate) fn render_delete_feedback(&self,frame:&semantic::Frame,window:&Window,cx:&mut Context<Self>)->Div {
+    pub(crate) fn render_operation_notifications(&self, frame: &semantic::Frame, window: &Window,
+        cx: &mut Context<Self>) -> Div {
+        if (self.show_history && self.file_history_visible(cx)) || self.operation_decision_open(cx) {
+            return div();
+        }
+        let prefs = &self.preferences.read(cx).prefs.operations;
+        let (progress, notify) = (prefs.show_progress, prefs.notify);
         let hub = self.operations.read(cx);
-        if self.show_history || self.operation_decision_open(cx) { return div(); }
-        let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
-        let transfer = active_transfer(hub.file_progress.as_ref()).filter(|_| hub.busy).filter(|p|
-            show_progress && hub.delete_feedback.dismissed_transfer != Some(p.operation)).cloned();
-        let previous = hub.delete_feedback.previous.clone();
-        let current = if let Some(progress) = transfer.as_ref() {
-            let finishing = progress.phase == "copy-pause-window-ended"
-                || progress.current_bytes.is_some_and(|bytes| bytes.total.is_some_and(|total| bytes.completed == total));
-            let title = if finishing {
-                label("正在校验并保存…", "正在驗證並儲存…", "Verifying and saving…", "検証して保存中…")
-            } else if progress.kind == FileOperationKind::Copy {
-                label("正在复制", "正在複製", "Copying files", "コピー中")
-            } else { label("正在移动", "正在移動", "Moving files", "移動中") };
-            Some(Notice { revision: progress.operation, id: progress.operation, title: title.into(),
-                details: String::new(), path: progress.source.as_ref().map(target), explorer: None, error: false,
-                recycled_batch: None, expires: None, retry: false, terminal: false })
-        } else { hub.delete_feedback.card.clone() };
-        let transfer_notice = self.preferences.read(cx).prefs.operations.notify
-            .then(|| self.history_panel.read(cx).transfer_notification()).flatten();
-        if previous.is_none() && current.is_none() && transfer_notice.is_none() { return div(); }
-        let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
-        let mut stack = div().flex().flex_col().gap(px(self.theme.read(cx).gap));
-        if let Some(previous) = previous {
-            stack = stack.child(self.render_file_notice(previous, None, 10, width, frame, cx));
-        }
-        if let Some(notice) = transfer_notice {
-            let theme = self.theme.read(cx).clone();
-            let accent = if notice.error { theme.danger } else { theme.accent };
-            let dismiss_key = notice.key.clone();
-            let close = self.management_action(897642, fm_settings::localization::tr("关闭"), ui_catalog::Glyph::Close,
-                true, move |host, cx| {
-                    host.history_panel.update(cx, |panel, cx| panel.dismiss_transfer_notification(&dismiss_key, cx));
-                    cx.notify();
-                }, cx);
-            let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
-                .child(notice.title.clone()), 897641, 1, Role::Label, notice.title, None, None, frame);
-            let card = crate::notification_card::surface(&theme, "operation-transfer-notice", width)
-                .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
-                .child(crate::notification_card::heading(notice.icon, accent, title, close))
-                .child(semantic::element(div().pl(px(42.)).min_w_0().truncate().text_color(rgb(theme.muted))
-                    .child(notice.detail.clone()), 897643, 1, Role::Label, notice.detail, None, None, frame))
-                .when(self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
-                    .child(self.settings_button(897644, fm_settings::localization::tr("history.card.view_activity"), true,
-                        { let key = notice.key.clone(); move |host, cx| host.open_transfer_record(Some(&key), cx) }, cx))));
-            let id: SharedString = format!("operation-transfer-notice-{}", notice.key).into();
-            stack = stack.child(ui_style::appear_menu(id, card, &theme, true));
-        }
-        if let Some(current) = current {
-            stack = stack.child(self.render_file_notice(current, transfer.as_ref(), 0, width, frame, cx));
-        }
+        let local = hub.delete_feedback.cards.iter().filter(|notice| {
+            if notice.active { progress } else { notice.error || notify }
+        }).chain(hub.delete_feedback.temporary.iter()).cloned().collect::<Vec<_>>();
+        let transfers = self.history_panel.read(cx).transfer_notifications(progress, notify).collect::<Vec<_>>();
+        if local.is_empty() && transfers.is_empty() { return div(); }
+
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 30.).clamp(1., 378.);
+        let max_height = (f32::from(viewport.height) * 0.56).max(120.).min((f32::from(viewport.height) - 56.).max(1.));
+        let mut cards: Vec<_> = local.into_iter().map(|notice| {
+            (notice.active, notice.order, self.render_file_notice(notice, width, frame, cx))
+        }).collect();
+        cards.extend(transfers.into_iter().map(|notice| {
+            (notice.active, notice.order, self.render_transfer_progress_notice(notice, width, frame, cx))
+        }));
+        cards.sort_unstable_by_key(|(active, order, _)| std::cmp::Reverse((*active, *order)));
+        let stack = div().id("operation-notifications")
+            .max_h(px(max_height)).overflow_y_scroll().p(px(3.))
+            .flex().flex_col().gap(px(self.theme.read(cx).gap))
+            .children(cards.into_iter().map(|(_, _, card)| card));
         div().child(Self::anchor_operation_panel(window, stack, 90))
     }
 
-    fn render_file_notice(&self, n: Notice, transfer: Option<&FileOperationProgress>,
-        offset: u64, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+    fn render_transfer_progress_notice(&self, notice: crate::operation_history::TransferNotification,
+        width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme.read(cx).clone();
+        let accent = if notice.error { t.danger } else { t.accent };
+        let node = notice_node(notice.order);
+        let dismiss_key = notice.key.clone();
+        let close = self.management_action(node + 2, fm_settings::localization::tr("关闭"), ui_catalog::Glyph::Close,
+            true, move |host, cx| {
+                host.history_panel.update(cx, |panel, cx| panel.dismiss_transfer_notification(&dismiss_key, cx));
+                cx.notify();
+            }, cx);
+        let description = crate::operation_history::notification_description(notice.title,
+            notice.subject.as_deref(), &notice.detail, if notice.error { accent } else { t.muted }, &t);
+        let accessible = [Some(notice.title), notice.subject.as_deref(), Some(notice.detail.as_str())]
+            .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let title = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
+        let body = crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
+            .gap(px((t.gap * 0.85).max(8.))).p(px((t.gap * 1.4).max(12.)))
+            .child(crate::notification_card::heading(notice.icon, accent, title, close))
+            .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,
+                notice.progress, &t, accent)))
+            .when(notice.in_history && self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
+                .child(self.settings_button(node + 3, fm_settings::localization::tr("history.card.view_activity"), true,
+                    move |host, cx| host.open_transfer_record(Some(&notice.key), cx), cx))));
+        ui_style::appear_menu(("operation-notice-entry", notice.order), body, &t, true)
+    }
+
+    fn render_file_notice(&self, n: Notice, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        use fm_settings::localization::tr;
         let hub = self.operations.read(cx);
-        let show_progress = self.preferences.read(cx).prefs.operations.show_progress;
-        let running = hub.delete_feedback.active.as_ref().filter(|request| request.captured.id == n.id);
-        let live = hub.file_progress.as_ref().filter(|progress| progress.operation == n.id);
-        let total = running.map(|request| request.captured.sources.len() as u64)
-            .or_else(|| transfer.map(|progress| progress.source_count));
-        let progress = total.filter(|_| show_progress).map(|total| {
-            let done = live.map_or(0, |p| active_items(p, total));
-            let item_ratio = if total == 0 { 0. } else { done as f32 / total as f32 };
-            let fraction = transfer.map_or(0., |p| {
-                if let Some(percent) = p.percentage.filter(|percent| percent.basis == ProgressBasis::Bytes) {
-                    return f32::from(percent.value) / 100.;
-                }
-                p.current_bytes.and_then(|counter| counter.total.filter(|total| *total > 0)
-                    .map(|total| counter.completed.min(total) as f32 / total as f32))
-                    .filter(|_| total > 0 && done < total)
-                    .map_or(item_ratio, |current| (done as f32 + current) / total as f32)
-            });
-            let items = live.filter(|p| p.counters_reliable && total > 1).map(|p| p.items);
-            (done, total, item_ratio.max(fraction).clamp(0., if transfer.is_some() { 0.99 } else { 1. }), items)
-        });
-        let path = running.and_then(|request| live.and_then(|progress| progress.source.as_ref())
-            .or_else(|| request.captured.sources.first())).map(target).or(n.path);
-        let active = transfer.map(|progress| progress.kind).or(running.map(|_| FileOperationKind::Recycle));
-        let record_kind = hub.history.as_ref().and_then(|history|
-            history.recent.iter().find(|entry| entry.report.operation == n.id && entry.direction.is_none()))
-            .map(|entry| FileOperationKind::for_command(&entry.report.command));
-        let recorded = active.is_none() && record_kind.is_some() && self.file_history_visible(cx);
-        let transferred = transfer.is_some();
-        let identity = (if transferred { "transfer-notice-entry" } else { "delete-notice-entry" }, n.revision);
+        let live = hub.file_progress.as_ref().filter(|progress| n.active && progress.operation == n.id
+            && !progress.status.terminal());
+        let legacy = hub.progress.as_ref().filter(|progress| n.active && progress.operation == n.id);
+        let copying = matches!(n.kind, Some(FileOperationKind::Copy | FileOperationKind::Move));
+        let finishing = copying && live.is_some_and(|p| p.phase == "copy-pause-window-ended"
+            || p.current_bytes.is_some_and(|bytes| bytes.total.is_some_and(|total| bytes.completed >= total)));
+        let title = match live.map(|p| p.status) {
+            Some(FileProgressStatus::Paused) => tr("已暂停").into(),
+            Some(FileProgressStatus::CancelRequested) => tr("history.card.cancelling").into(),
+            _ if finishing => label("正在校验并保存…", "正在驗證並儲存…", "Verifying and saving…", "検証して保存中…").into(),
+            _ => n.title,
+        };
+        let counts = if let Some(OperationProgressDetail::Steps { completed, total, .. }) =
+            legacy.and_then(|progress| progress.detail.as_ref()) {
+            Some(((*completed).min(*total), *total))
+        } else {
+            n.total.map(|total| (live.map_or(0, |progress| active_items(progress, total)), total))
+        };
+        let ratio = live.and_then(|p| p.percentage).map(|p| f32::from(p.value) / 100.)
+            .or_else(|| {
+                let (done, total) = counts.filter(|(_, total)| *total > 0)?;
+                let fractional_item = if copying && done < total {
+                    live.and_then(|p| p.current_bytes).and_then(|bytes| {
+                        bytes.total.filter(|total| *total > 0).map(|total| bytes.completed.min(total) as f32 / total as f32)
+                    }).unwrap_or(0.)
+                } else { 0. };
+                (copying || legacy.is_some() || live.is_some_and(|p| p.counters_reliable))
+                    .then_some((done as f32 + fractional_item) / total as f32)
+            })
+            .map(|ratio| ratio.min(0.99));
+        let path = live.and_then(|progress| progress.source.as_ref()).map(target).or(n.path);
+        let recorded = !n.active && self.file_history_visible(cx) && hub.history.as_ref().is_some_and(|history|
+            history.recent.iter().any(|entry| entry.report.operation == n.id && entry.direction.is_none()));
+        let view_history = recorded || (n.active && hub.delete_feedback.running_id() == Some(n.id)
+            && self.file_history_visible(cx));
+        let detail = match counts {
+            Some((done, total)) if copying && !finishing => ratio.map_or_else(|| item_counts(done, total),
+                |ratio| format!("{:.0}% · {}", (ratio * 100.).floor(), item_counts(done, total))),
+            Some((done, total)) if total > 0 => item_counts(done, total),
+            _ => legacy.map_or_else(String::new, |progress| progress.phase.clone()),
+        };
         let theme = self.theme.read(cx).clone();
-        let rev = n.revision;
+        let order = n.order;
+        let node = notice_node(order);
         let accent = if n.error { theme.danger } else { theme.accent };
-        let close = self.management_action(897623 + offset, fm_settings::localization::tr("关闭"),
-            ui_catalog::Glyph::Close, true, move |host, cx| {
+        let close = self.management_action(node + 2, tr("关闭"), ui_catalog::Glyph::Close,
+            true, move |host, cx| {
                 host.operations.update(cx, |hub, cx| {
-                    if transferred { hub.delete_feedback.dismissed_transfer = Some(rev); }
-                    else { hub.delete_feedback.dismiss(rev); }
+                    hub.delete_feedback.dismiss(order);
                     cx.notify();
                 });
             }, cx);
-        let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
-            .child(n.title.clone()),897621 + offset,1,Role::Label,n.title,None,None,frame);
-        let mut body = crate::notification_card::surface(&theme, "delete-feedback", width)
+        let heading = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
+            .child(title.clone()), node + 1, 1, Role::Label, title, None, None, frame);
+        let mut body = crate::notification_card::surface(&theme, ("operation-file-notice", order), width)
             .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
             .child(crate::notification_card::heading(if n.error { ui_catalog::Glyph::Info } else {
-                active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
-            }, accent, title, close));
-        if let Some((done, total, ratio, items)) = progress {
-            let count = label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
-                "{done}/{total} items processed", "{done}/{total} 件処理済み")
-                .replace("{done}", &done.to_string()).replace("{total}", &total.to_string());
-            let meter = div().id("recycle-progress").w_full().h(px(6.)).rounded_full().overflow_hidden()
-                .bg(rgba((theme.border << 8) | 0x85)).child(div().h_full().w(relative(ratio)).rounded_full().bg(rgb(accent)));
-            body = body.child(div().w_full().min_w_0().flex().flex_col().gap(px(5.))
-                .child(semantic::element(div().font_family("Consolas").font_weight(FontWeight::MEDIUM).child(count.clone()),
-                    897625 + offset, 1, Role::Label, count, None, None, frame))
-                .when_some(items, |d, items|
-                    d.child(crate::operation_dialog::subtitle(crate::operation_dialog::batch_status(items), &theme)))
-                .child(meter));
+                n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
+            }, accent, heading, close));
+        if n.active {
+            body = body.when(!detail.is_empty(), |body| body.child(semantic::element(
+                div().text_color(rgb(theme.muted)).child(detail.clone()), node + 4, 1, Role::Label, detail, None, None, frame)))
+                .child(crate::notification_card::progress_meter(order, ratio, &theme, accent));
         }
         if let Some(path) = path {
             let path_text = crate::operation_dialog::line("recycle-current-path", path.clone(), &theme,
                 crate::ui_elided_label::Elide::Directory).text_color(rgb(theme.muted)).overflow_hidden();
-            body = body.child(semantic::element(path_text, 897626 + offset, 1, Role::Label, path, None, None, frame));
+            body = body.child(semantic::element(path_text, node + 5, 1, Role::Label, path, None, None, frame));
         }
         if let Some((name, count)) = n.recycled_batch {
             let suffix = label("等 {count} 项", "等 {count} 項", "· {count} items", "など計 {count} 件")
@@ -297,19 +495,19 @@ impl Browser {
                 .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
                 .child(div().min_w_0().truncate().child(name))
                 .child(div().flex_shrink_0().whitespace_nowrap().child(suffix));
-            body = body.child(semantic::element(summary, 897622 + offset, 1, Role::Label,
+            body = body.child(semantic::element(summary, node + 6, 1, Role::Label,
                 accessible, None, None, frame));
         } else if !n.details.is_empty() {
             let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
             body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(32. + 10.))
                 .max_h(px(82.)).overflow_y_scroll().child(
-                    semantic::element(detail,897622 + offset,1,Role::Label,n.details,None,None,frame)));
+                    semantic::element(detail,node + 6,1,Role::Label,n.details,None,None,frame)));
         }
         let mut actions = div().w_full().pt(px(6.)).border_t_1().border_color(rgba((theme.border << 8) | 0x52))
             .flex().items_center().justify_end().gap(px(theme.gap));
         let show_explorer = n.explorer.is_some();
         if let Some(file) = n.explorer {
-            actions = actions.child(self.settings_button(897628 + offset,
+            actions = actions.child(self.settings_button(node + 7,
                 fm_settings::localization::tr("operation.recycle.open_explorer"), true, move |host, cx| {
                     let request = SystemRequest {
                         schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Menu,
@@ -320,25 +518,26 @@ impl Browser {
                     host.operations.update(cx, |hub, cx| hub.system(request, owner, cx));
                 }, cx));
         }
-        if n.retry{
+        let can_retry = n.retry.is_some();
+        if can_retry {
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
-            actions=actions.child(self.settings_button(897624 + offset,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
+            actions=actions.child(self.settings_button(node + 8,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
                 host.operations.update(cx,|h,cx|{
-                    if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() || !h.delete_feedback.card.as_ref().is_some_and(|n|n.revision==rev&&n.retry){return}
-                    if let Some(mut r)=h.delete_feedback.retry.take(){
-                        h.delete_feedback.dismiss(rev);r.captured.id=next();h.request(r,cx);
+                    if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() { return; }
+                    if let Some(mut request) = h.delete_feedback.take_retry(order) {
+                        request.captured.id = next();
+                        h.request(request, cx);
                     }
                 });
             },cx));
         }
-        if recorded {
-            let operation = n.id;
-            actions=actions.child(self.settings_button(897627 + offset,fm_settings::localization::tr("history.card.view_activity"),true,move|host,cx|{
-                host.request_operation_details(Some(operation),cx);
-            },cx));
+        if view_history {
+            let operation = recorded.then_some(n.id);
+            actions = actions.child(self.settings_button(node + 9, tr("history.card.view_activity"), true,
+                move |host, cx| host.request_operation_details(operation, cx), cx));
         }
-        if n.retry || recorded || show_explorer { body = body.child(actions); }
-        ui_style::appear_menu(identity, body, &theme, true).into_any_element()
+        if can_retry || view_history || show_explorer { body = body.child(actions); }
+        ui_style::appear_menu(("operation-notice-entry", order), body, &theme, true)
     }
 }
 
@@ -347,18 +546,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn earlier_terminal_card_keeps_its_operation_when_a_new_one_starts() {
+    fn a_new_operation_does_not_replace_finished_cards() {
         let mut state = State::default();
-        state.put(11, "First".into(), String::new(), false, Some(4), false);
-        state.card.as_mut().unwrap().terminal = true;
+        let command = FileCommand::DeletePermanent;
+        state.start(11, &command, Some(1), None);
+        state.finish_unknown(11, "Outcome unconfirmed".into());
+        let first = state.cards[0].order;
         state.preflight(12);
-        state.put(12, "Second".into(), String::new(), false, Some(4), false);
-        let first = state.previous.as_ref().unwrap();
-        assert_eq!(first.id, 11);
-        assert_eq!(state.card.as_ref().unwrap().id, 12);
-        state.dismiss(first.revision);
-        assert!(state.previous.is_none());
-        assert_eq!(state.card.as_ref().unwrap().id, 12);
+        state.start(12, &command, Some(1), None);
+        assert_eq!(state.cards.iter().map(|card| card.id).collect::<Vec<_>>(), [11, 12]);
+        assert!(!state.expire());
+        state.dismiss(first);
+        assert_eq!(state.cards[0].id, 12);
+    }
+
+    #[test]
+    fn dismissal_does_not_clear_running_operation_or_reopen_at_completion() {
+        let mut state = State::default();
+        let command = FileCommand::DeletePermanent;
+        state.start(11, &command, Some(1), None);
+        state.dismiss(state.cards[0].order);
+        assert_eq!(state.running_id(), Some(11));
+        state.finish_unknown(11, "Outcome unconfirmed".into());
+        assert!(state.cards.is_empty());
+        assert!(state.running_id().is_none());
     }
 
     #[test]
@@ -369,7 +580,7 @@ mod tests {
                 path: PathBuf::from(r"C:\Fixture").join(name),
             }).collect();
         let mut state = State::default();
-        state.started(FileRequest {
+        let request = FileRequest {
             schema: fm_contracts::OPERATION_SCHEMA,
             captured: fm_contracts::OperationIntent {
                 id: 21,
@@ -379,7 +590,8 @@ mod tests {
                 target: sources[0].clone(),
             },
             command: FileCommand::Recycle,
-        });
+        };
+        state.started(&request);
         state.finish(&FileReport {
             operation: 21,
             command: FileCommand::Recycle,
@@ -389,9 +601,67 @@ mod tests {
             }).collect(),
             undo_depth: 0,
             changed: Vec::new(),
-        });
-        let notice = state.card.unwrap();
+        }, Some(&request), true);
+        let notice = &state.cards[0];
+        assert!(!notice.active);
+        assert!(notice.expires.is_none());
         assert_eq!(notice.recycled_batch, Some(("Notes.txt".into(), 4)));
         assert!(notice.details.is_empty());
     }
+
+    #[test]
+    fn confirmed_delete_retires_only_the_recycle_warnings_it_resolves() {
+        fn request(id: u64, command: FileCommand, sources: Vec<LocatedFile>) -> FileRequest {
+            FileRequest {
+                schema: fm_contracts::OPERATION_SCHEMA,
+                captured: fm_contracts::OperationIntent {
+                    id, origin: CommandOrigin::Keyboard, kind: OperationKind::Copy,
+                    target: sources[0].clone(), sources,
+                },
+                command,
+            }
+        }
+        fn result(request: &FileRequest, confirmed: bool) -> FileReport {
+            FileReport {
+                operation: request.captured.id, command: request.command.clone(),
+                items: request.captured.sources.iter().enumerate().map(|(item, source)| fm_contracts::ItemReceipt {
+                    item, source: Some(source.clone()), destination: None,
+                    state: if confirmed { ItemState::Complete } else {
+                        ItemState::Failed(fm_platform_windows::mutations::RECYCLE_UNAVAILABLE.into())
+                    },
+                    source_removed: confirmed, undoable: false,
+                }).collect(),
+                undo_depth: 0, changed: Vec::new(),
+            }
+        }
+
+        let a = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 1 }, path: PathBuf::from("H:/a.bin") };
+        let b = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 2 }, path: PathBuf::from("H:/b.bin") };
+        let recycle = request(1, FileCommand::Recycle, vec![a.clone(), b.clone()]);
+        let mut state = State::default();
+        state.started(&recycle);
+        state.finish(&result(&recycle, false), Some(&recycle), true);
+        assert_eq!(state.cards[0].retained.as_ref().unwrap().files, [a.clone(), b.clone()]);
+
+        let replacement = LocatedFile { id: fm_contracts::FileId { volume: 2, object: 3 }, ..a.clone() };
+        let delete = request(2, FileCommand::DeletePermanent, vec![replacement]);
+        state.started(&delete);
+        state.finish(&result(&delete, true), Some(&delete), false);
+        assert_eq!(state.cards[0].retained.as_ref().unwrap().files.len(), 2);
+
+        let delete = request(3, FileCommand::DeletePermanent, vec![a]);
+        state.started(&delete);
+        state.finish(&result(&delete, true), Some(&delete), false);
+        assert_eq!(state.cards[0].retained.as_ref().unwrap().files, [b.clone()]);
+        assert_eq!(state.cards[0].explorer.as_ref(), Some(&b));
+
+        let delete = request(4, FileCommand::DeletePermanent, vec![b]);
+        state.started(&delete);
+        state.finish(&result(&delete, true), Some(&delete), true);
+        assert_eq!(state.cards.len(), 1);
+        assert_eq!(state.cards[0].id, 4);
+        assert!(!state.cards[0].active);
+        assert!(!state.cards[0].error);
+    }
+
 }

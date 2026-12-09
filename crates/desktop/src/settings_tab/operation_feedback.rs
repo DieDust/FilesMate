@@ -16,8 +16,8 @@ impl Browser {
             .unwrap_or_else(||fm_settings::localization::tr("最近操作").into());
         let mut feedback=operation_feedback_model::feedback(&hub.message,hub.terminal_message.as_deref(),hub.busy,
             self.preferences.read(cx).prefs.operations.show_progress,&recent);
-        if hub.busy && (hub.delete_feedback.running_id().is_some()
-            || crate::delete_feedback::active_transfer(hub.file_progress.as_ref()).is_some()) {
+        if hub.busy && hub.delete_feedback.running_id().is_some()
+            && self.preferences.read(cx).prefs.operations.show_progress {
             feedback.label.clear();
             feedback.details = None;
         }
@@ -202,7 +202,7 @@ impl Browser {
                 .bg(ui_style::surface(&t, t.panel)));
         }
         if self.tabs[self.active].panes.model.geometry.layout == crate::workspace_host::pane_geometry::Layout::Single {
-            result=result.child(self.render_delete_feedback(frame,window,cx))
+            result=result.child(self.render_operation_notifications(frame,window,cx))
                 .child(self.render_operation_history_popup(frame,window,cx))
                 .child(self.render_update_popup(window,cx));
         }

@@ -419,7 +419,8 @@ impl OperationHub {
                 });
             }
         }
-        self.delete_feedback.finish(&report);
+        self.delete_feedback.finish(&report, submitted_request.as_ref(),
+            operation_preferences_host::snapshot(cx).operations.notify);
         self.history = Some(history);
         if self.settings_delete_available()
             && self.operation_policy.pending_delete_operation().is_none()
