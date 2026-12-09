@@ -10,7 +10,7 @@ use super::{DIRECTORY, PostingLayout, Result, Scope, physical_directory, validat
 use crate::ntfs_backend::Cursor;
 use fm_platform_windows::ntfs_service::UsnStreamRecord;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -20,28 +20,36 @@ pub(super) const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 pub(super) const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
 pub(super) const USN_REASON_RENAME_OLD_NAME: u32 = 0x0000_1000;
 pub(super) const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
-pub(super) const USN_REASON_BASIC_INFO_CHANGE: u32 = 0x0000_8000;
 pub(super) const USN_REASON_HARD_LINK_CHANGE: u32 = 0x0001_0000;
 pub(super) const USN_REASON_REPARSE_POINT_CHANGE: u32 = 0x0010_0000;
 
-/// Structural + metadata reason mask excluding file-content writes (`DATA_OVERWRITE`/`DATA_EXTEND`),
-/// so heavy downloads, logs, and browser caches do NOT cause unnecessary USN wakeups.
+/// Pure structural reason mask excluding file-content writes (`DATA_OVERWRITE`/`DATA_EXTEND`)
+/// and attribute/timestamp-only touches (`BASIC_INFO_CHANGE`), so busy browsers, games, logs,
+/// and antivirus scans do NOT wake the USN loop or churn SQLite when no filename changed.
 pub(super) const REALTIME_USN_MASK: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_FILE_DELETE
     | USN_REASON_RENAME_OLD_NAME
     | USN_REASON_RENAME_NEW_NAME
-    | USN_REASON_BASIC_INFO_CHANGE
     | USN_REASON_HARD_LINK_CHANGE
     | USN_REASON_REPARSE_POINT_CHANGE;
 
-/// Flush to SQLite immediately once accumulated dirty ops hit this threshold.
+/// Flush to SQLite once distinct dirty overlay entries hit this threshold.
 pub(super) const OVERLAY_FLUSH_MAX_OPS: usize = 16_384;
-/// Flush to SQLite immediately once estimated overlay RAM exceeds this cap.
+/// Flush to SQLite once estimated overlay RAM exceeds this cap.
 pub(super) const OVERLAY_FLUSH_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum age of unpersisted changes before a lazy background flush (30 min).
 pub(super) const OVERLAY_FLUSH_IDLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Maximum deferred USN distance (16 MiB) before persisting cursor + overlay.
 pub(super) const OVERLAY_FLUSH_MAX_USN_DELTA: i64 = 16 * 1024 * 1024;
+/// Minimum cooldown between consecutive overlay flushes to prevent disk-write storms.
+pub(super) const OVERLAY_FLUSH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// Emergency cooldown when the NTFS USN journal nears retention capacity or cursor-only advance.
+pub(super) const OVERLAY_FLUSH_EMERGENCY_INTERVAL: Duration = Duration::from_secs(10);
+/// Debounce window before flushing directories moved in from excluded/unknown parents
+/// (most short-lived temp/staging renames vanish within seconds and need zero disk I/O).
+pub(super) const OVERLAY_RESCAN_DEBOUNCE: Duration = Duration::from_secs(60);
+const MAX_RESCAN_DIRS: usize = 256;
+const MAX_PENDING_RENAMES: usize = 2_048;
 
 #[derive(Clone, Debug)]
 pub(super) enum OverlayOp {
@@ -49,6 +57,10 @@ pub(super) enum OverlayOp {
         frn: u64,
         attributes: u32,
         is_dir: bool,
+        /// True when freshly created (`FILE_CREATE`) since the last flush without an earlier
+        /// delete at this path in the same overlay. If deleted before flush, the entry never
+        /// existed in SQLite and is canceled completely in RAM (zero SQLite work).
+        created_in_overlay: bool,
     },
     Delete {
         frn: u64,
@@ -74,6 +86,7 @@ pub(super) struct DirMove {
 struct PendingRename {
     old_path: Option<PathBuf>,
     is_dir: bool,
+    was_created_in_overlay: bool,
 }
 
 /// Snapshot of accumulated overlay changes ready to commit in one SQLite write transaction.
@@ -107,9 +120,13 @@ pub(super) struct LiveOverlay {
     /// Ordered O(1) directory moves `(from -> to)` not yet flushed to SQLite.
     pub moved_dirs: Vec<DirMove>,
     /// Directories moved into scope from an excluded or unknown parent needing one walk on flush.
-    pub rescan_dirs: Vec<PathBuf>,
+    pub rescan_dirs: BTreeSet<PathBuf>,
+    /// Earliest timestamp a pending `rescan_dirs` entry was queued (debounced before flush).
+    pub rescan_dir_since: Option<Instant>,
     /// Newly created or renamed directory FRNs -> current live path (checked before SQLite FRN table).
     pub live_dir_frns: HashMap<u64, PathBuf>,
+    /// Directory FRNs freshly created since the last flush (never persisted in SQLite yet).
+    created_dir_frns: HashSet<u64>,
     /// Directory FRNs deleted or moved out of scope since last flush.
     pub deleted_dir_frns: HashSet<u64>,
     /// In-progress `RENAME_OLD_NAME` records awaiting their paired `RENAME_NEW_NAME`.
@@ -120,7 +137,12 @@ pub(super) struct LiveOverlay {
     pub memory_cursor: Option<Cursor>,
     /// Timestamp of the earliest unflushed change (structural or cursor advance).
     pub dirty_since: Option<Instant>,
-    /// Count of applied structural ops since last flush.
+    /// Timestamp of the last completed flush (enforces minimum flush cooldown).
+    pub last_flush_at: Option<Instant>,
+    /// Monotonic counter incremented on every committed flush so the USN watcher knows
+    /// in O(1) RAM when to refresh its read-only SQLite snapshot without polling SQLite.
+    pub flush_generation: u64,
+    /// Distinct dirty path/move count (does not grow on repeated churn to the same path).
     pub dirty_ops: usize,
     /// Rough RAM byte counter for `paths` + `moved_dirs` + `live_dir_frns`.
     pub approx_bytes: usize,
@@ -141,6 +163,7 @@ impl LiveOverlay {
 
     pub(super) fn is_dirty(&self) -> bool {
         self.dirty_ops > 0
+            || !self.rescan_dirs.is_empty()
             || self.memory_cursor.as_ref().map(|c| c.next_usn)
                 != self.durable_cursor.as_ref().map(|c| c.next_usn)
     }
@@ -149,20 +172,53 @@ impl LiveOverlay {
         if !self.is_dirty() {
             return false;
         }
+        let cursor_delta_due = self
+            .memory_cursor
+            .as_ref()
+            .zip(self.durable_cursor.as_ref())
+            .is_some_and(|(mem, dur)| {
+                mem.next_usn.saturating_sub(dur.next_usn) >= OVERLAY_FLUSH_MAX_USN_DELTA
+            });
+        // Hard cooldown: never hammer SQLite with back-to-back overlay flushes.
+        if let Some(last) = self.last_flush_at {
+            let urgent = near_journal_limit
+                || (cursor_delta_due && self.dirty_ops == 0 && self.rescan_dirs.is_empty());
+            let min_gap = if urgent {
+                OVERLAY_FLUSH_EMERGENCY_INTERVAL
+            } else {
+                OVERLAY_FLUSH_MIN_INTERVAL
+            };
+            if now.saturating_duration_since(last) < min_gap {
+                return false;
+            }
+        }
         if near_journal_limit
+            || cursor_delta_due
             || self.dirty_ops >= OVERLAY_FLUSH_MAX_OPS
             || self.approx_bytes >= OVERLAY_FLUSH_MAX_BYTES
-            || !self.rescan_dirs.is_empty()
         {
             return true;
         }
-        if let (Some(mem), Some(dur)) = (&self.memory_cursor, &self.durable_cursor)
-            && mem.next_usn.saturating_sub(dur.next_usn) >= OVERLAY_FLUSH_MAX_USN_DELTA
+        if !self.rescan_dirs.is_empty()
+            && self
+                .rescan_dir_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= OVERLAY_RESCAN_DEBOUNCE)
         {
             return true;
         }
         self.dirty_since
-            .is_some_and(|since| now.duration_since(since) >= OVERLAY_FLUSH_IDLE_INTERVAL)
+            .is_some_and(|since| now.saturating_duration_since(since) >= OVERLAY_FLUSH_IDLE_INTERVAL)
+    }
+
+    /// Advance only the in-memory USN cursor when a batch contained zero matching filename records
+    /// (zero SQLite reads, zero resolver allocations).
+    pub(super) fn advance_cursor_only(&mut self, next_usn: i64, now: Instant) {
+        if let Some(cursor) = &mut self.memory_cursor
+            && next_usn > cursor.next_usn
+        {
+            cursor.next_usn = next_usn;
+            self.dirty_since.get_or_insert(now);
+        }
     }
 
     /// Resolve a directory FRN using the live in-memory map first, falling back to
@@ -240,24 +296,39 @@ impl LiveOverlay {
 
             // 2. Rename Old Name: remember source path for pairing with RENAME_NEW_NAME
             if reason & USN_REASON_RENAME_OLD_NAME != 0 {
+                let mut was_created_in_overlay = is_phys_dir && self.created_dir_frns.contains(&rec.frn);
                 if let Some(old_path) = &in_scope_path {
-                    // Hide old path immediately in case RENAME_NEW_NAME lands in an excluded
-                    // folder or next batch. If paired as a directory move, `record_dir_move`
-                    // converts this into an O(1) `moved_dirs` entry!
-                    self.record_path_op(
-                        old_path.clone(),
-                        OverlayOp::Delete {
-                            frn: rec.frn,
-                            is_dir,
-                        },
-                    );
+                    if matches!(
+                        self.paths.get(old_path),
+                        Some(OverlayOp::Upsert { created_in_overlay: true, .. })
+                    ) {
+                        // File or directory was freshly created in RAM since the last flush —
+                        // simply remove its temporary Upsert without leaving a dead Delete marker!
+                        was_created_in_overlay = true;
+                        self.remove_path_op(old_path);
+                    } else {
+                        // Hide old path immediately in case RENAME_NEW_NAME lands in an excluded
+                        // folder or next batch. If paired as a directory move, `record_dir_move`
+                        // converts this into an O(1) `moved_dirs` entry!
+                        self.record_path_op(
+                            old_path.clone(),
+                            OverlayOp::Delete {
+                                frn: rec.frn,
+                                is_dir,
+                            },
+                        );
+                    }
                     applied += 1;
+                }
+                if self.pending_renames.len() >= MAX_PENDING_RENAMES {
+                    self.pending_renames.clear();
                 }
                 self.pending_renames.insert(
                     rec.frn,
                     PendingRename {
                         old_path: in_scope_path.clone(),
                         is_dir: is_phys_dir,
+                        was_created_in_overlay,
                     },
                 );
                 // If the same record also carries RENAME_NEW_NAME (unusual, defensive), fall through.
@@ -270,54 +341,69 @@ impl LiveOverlay {
             if reason & USN_REASON_RENAME_NEW_NAME != 0 {
                 let pending = self.pending_renames.remove(&rec.frn);
                 match (pending, in_scope_path) {
-                    (Some(PendingRename { old_path: Some(old_path), is_dir: was_dir }), Some(new_path))
-                        if was_dir && is_phys_dir =>
-                    {
-                        self.record_dir_move(old_path, new_path, rec.frn, rec.attributes);
+                    (
+                        Some(PendingRename {
+                            old_path: Some(old_path),
+                            is_dir: was_dir,
+                            was_created_in_overlay,
+                        }),
+                        Some(new_path),
+                    ) if was_dir && is_phys_dir => {
+                        self.record_dir_move(
+                            old_path,
+                            new_path,
+                            rec.frn,
+                            rec.attributes,
+                            was_created_in_overlay,
+                        );
                         applied += 1;
                     }
                     (Some(PendingRename { old_path: None, .. }), Some(new_path)) => {
                         // Moved INTO indexed scope from an excluded/untracked folder!
-                        self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir);
+                        self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir, false);
                         if is_phys_dir {
-                            self.rescan_dirs.push(new_path);
+                            self.queue_rescan_dir(new_path, now);
                         }
                         applied += 1;
                     }
                     (None, Some(new_path)) => {
                         // Standalone RENAME_NEW_NAME without prior RENAME_OLD_NAME in window.
-                        self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir);
+                        self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir, false);
                         if is_phys_dir {
-                            self.rescan_dirs.push(new_path);
+                            self.queue_rescan_dir(new_path, now);
                         }
                         applied += 1;
                     }
                     (_, Some(new_path)) => {
-                        // Regular file rename (old_path was already marked Delete above).
-                        self.record_upsert(new_path, rec.frn, rec.attributes, is_dir);
+                        // Regular file rename (old_path was already removed/marked Delete above).
+                        // Destination might replace an existing durable file, so created_in_overlay = false.
+                        self.record_upsert(new_path, rec.frn, rec.attributes, is_dir, false);
                         applied += 1;
                     }
                     (_, None) => {
                         // Moved OUT of indexed scope into an excluded folder.
                         if is_dir {
                             self.live_dir_frns.remove(&rec.frn);
-                            self.deleted_dir_frns.insert(rec.frn);
+                            if !self.created_dir_frns.remove(&rec.frn) {
+                                self.deleted_dir_frns.insert(rec.frn);
+                            }
                         }
                     }
                 }
                 continue;
             }
 
-            // 4. Create / Basic Info / Hard Link / Reparse Point Change
+            // 4. Create / Hard Link / Reparse Point Change (excludes BASIC_INFO_CHANGE noise!)
             if reason
                 & (USN_REASON_FILE_CREATE
-                    | USN_REASON_BASIC_INFO_CHANGE
                     | USN_REASON_HARD_LINK_CHANGE
                     | USN_REASON_REPARSE_POINT_CHANGE)
                 != 0
                 && let Some(path) = in_scope_path
             {
-                self.record_upsert(path, rec.frn, rec.attributes, is_dir);
+                let pure_create = reason & USN_REASON_FILE_CREATE != 0
+                    && reason & (USN_REASON_HARD_LINK_CHANGE | USN_REASON_REPARSE_POINT_CHANGE) == 0;
+                self.record_upsert(path, rec.frn, rec.attributes, is_dir, pure_create);
                 applied += 1;
             }
         }
@@ -329,10 +415,28 @@ impl LiveOverlay {
             self.dirty_since.get_or_insert(now);
         }
         if applied > 0 {
-            self.dirty_ops = self.dirty_ops.saturating_add(applied);
+            self.dirty_ops = self.paths.len().saturating_add(self.moved_dirs.len());
             self.dirty_since.get_or_insert(now);
         }
         Ok(applied)
+    }
+
+    fn queue_rescan_dir(&mut self, dir: PathBuf, now: Instant) {
+        if self.rescan_dirs.iter().any(|existing| dir.starts_with(existing)) {
+            return;
+        }
+        self.rescan_dirs.retain(|existing| !existing.starts_with(&dir));
+        if self.rescan_dirs.len() < MAX_RESCAN_DIRS {
+            self.rescan_dirs.insert(dir);
+            self.rescan_dir_since.get_or_insert(now);
+        }
+    }
+
+    fn remove_path_op(&mut self, path: &Path) -> Option<OverlayOp> {
+        let removed = self.paths.remove(path)?;
+        let freed = path.as_os_str().encode_wide().count() * 2 + 64;
+        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+        Some(removed)
     }
 
     fn record_path_op(&mut self, path: PathBuf, op: OverlayOp) {
@@ -345,9 +449,22 @@ impl LiveOverlay {
         self.approx_bytes = self.approx_bytes.saturating_add(added);
     }
 
-    fn record_upsert(&mut self, path: PathBuf, frn: u64, attributes: u32, is_dir: bool) {
+    fn record_upsert(
+        &mut self,
+        path: PathBuf,
+        frn: u64,
+        attributes: u32,
+        is_dir: bool,
+        pure_create: bool,
+    ) {
+        // Only mark `created_in_overlay = true` when there was NO earlier Delete/Upsert for this
+        // path in the current overlay (so deleting + recreating a durable file keeps `false`).
+        let created_in_overlay = pure_create && !self.paths.contains_key(&path);
         if physical_directory(attributes) {
             self.deleted_dir_frns.remove(&frn);
+            if created_in_overlay && frn != 0 {
+                self.created_dir_frns.insert(frn);
+            }
             if !self.live_dir_frns.contains_key(&frn) {
                 self.approx_bytes = self
                     .approx_bytes
@@ -361,29 +478,79 @@ impl LiveOverlay {
                 frn,
                 attributes,
                 is_dir,
+                created_in_overlay,
             },
         );
     }
 
     fn record_delete(&mut self, path: PathBuf, frn: u64, is_dir: bool) {
+        let was_created_only = matches!(
+            self.paths.get(&path),
+            Some(OverlayOp::Upsert { created_in_overlay: true, .. })
+        );
         if is_dir {
             self.live_dir_frns.remove(&frn);
-            self.deleted_dir_frns.insert(frn);
+            let dir_was_created = self.created_dir_frns.remove(&frn);
+            if !dir_was_created {
+                self.deleted_dir_frns.insert(frn);
+            }
             // Drop any in-RAM child directory FRNs underneath the deleted directory.
             self.live_dir_frns.retain(|_, p| !p.starts_with(&path));
             // Drop any child path ops strictly under the deleted directory (the directory
             // Delete op itself hides the entire subtree in search!).
-            self.paths.retain(|p, _| p == &path || !p.starts_with(&path));
+            let child_keys: Vec<PathBuf> = self
+                .paths
+                .keys()
+                .filter(|p| *p != &path && p.starts_with(&path))
+                .cloned()
+                .collect();
+            for child in child_keys {
+                self.remove_path_op(&child);
+            }
+            // Cancel any pending rescan inside the deleted directory!
+            self.rescan_dirs.retain(|p| !p.starts_with(&path));
+            if self.rescan_dirs.is_empty() {
+                self.rescan_dir_since = None;
+            }
+            // If this directory had an unflushed durable `DirMove (orig -> path)` and is now
+            // deleted before flush, drop the move and delete `orig` directly instead!
+            if let Some(pos) = self.moved_dirs.iter().rposition(|m| m.to == path) {
+                let mv = self.moved_dirs.remove(pos);
+                self.remove_path_op(&path);
+                self.record_path_op(
+                    mv.from,
+                    OverlayOp::Delete {
+                        frn: mv.frn,
+                        is_dir: true,
+                    },
+                );
+                return;
+            }
+            if was_created_only && dir_was_created {
+                self.remove_path_op(&path);
+                return;
+            }
+        } else if was_created_only {
+            // Ephemeral temp file created & deleted before flush: cancel completely in RAM!
+            self.remove_path_op(&path);
+            return;
         }
         self.record_path_op(path, OverlayOp::Delete { frn, is_dir });
     }
 
-    fn record_dir_move(&mut self, old_path: PathBuf, new_path: PathBuf, frn: u64, attributes: u32) {
+    fn record_dir_move(
+        &mut self,
+        old_path: PathBuf,
+        new_path: PathBuf,
+        frn: u64,
+        attributes: u32,
+        was_created_in_overlay: bool,
+    ) {
         // Remove the temporary Delete marker placed by RENAME_OLD_NAME on `old_path`:
         // `moved_dirs` handles hiding `old_path` itself and rewriting all durable descendants
         // in O(1) without tombstoning the subtree!
         if matches!(self.paths.get(&old_path), Some(OverlayOp::Delete { is_dir: true, .. })) {
-            self.paths.remove(&old_path);
+            self.remove_path_op(&old_path);
         }
         // Rewrite any in-RAM `live_dir_frns` inside `old_path`.
         for val in self.live_dir_frns.values_mut() {
@@ -406,10 +573,49 @@ impl LiveOverlay {
             .map(|(p, op)| (p.clone(), op.clone()))
             .collect();
         for (old_child, op) in affected {
-            self.paths.remove(&old_child);
+            self.remove_path_op(&old_child);
             if let Ok(rel) = old_child.strip_prefix(&old_path) {
-                self.paths.insert(new_path.join(rel), op);
+                self.record_path_op(new_path.join(rel), op);
             }
+        }
+
+        // Rewrite any pending `rescan_dirs` under `old_path`.
+        if !self.rescan_dirs.is_empty() {
+            let moved_rescans: Vec<PathBuf> = self
+                .rescan_dirs
+                .iter()
+                .filter(|p| p.starts_with(&old_path))
+                .cloned()
+                .collect();
+            for old_dir in moved_rescans {
+                self.rescan_dirs.remove(&old_dir);
+                if let Ok(rel) = old_dir.strip_prefix(&old_path) {
+                    let target = if rel.as_os_str().is_empty() {
+                        new_path.clone()
+                    } else {
+                        new_path.join(rel)
+                    };
+                    self.rescan_dirs.insert(target);
+                }
+            }
+        }
+
+        let dir_only_in_ram =
+            was_created_in_overlay && frn != 0 && self.created_dir_frns.contains(&frn);
+        if dir_only_in_ram {
+            // Directory was freshly created since the last flush (never existed in SQLite at
+            // `old_path`): all its children were rewritten above, so NO `DirMove` or `walk` needed!
+            let created_in_overlay = !self.paths.contains_key(&new_path);
+            self.record_path_op(
+                new_path,
+                OverlayOp::Upsert {
+                    frn,
+                    attributes,
+                    is_dir: true,
+                    created_in_overlay,
+                },
+            );
+            return;
         }
 
         // Collapse chained moves `A -> B` + `B -> C` into `A -> C` when possible,
@@ -438,6 +644,7 @@ impl LiveOverlay {
                 frn,
                 attributes,
                 is_dir: true,
+                created_in_overlay: false,
             },
         );
     }
@@ -465,11 +672,13 @@ impl LiveOverlay {
         let cursor = self.memory_cursor.clone()?;
         let paths = std::mem::take(&mut self.paths);
         let moved_dirs = std::mem::take(&mut self.moved_dirs);
-        let rescan_dirs = std::mem::take(&mut self.rescan_dirs);
+        let rescan_dirs: Vec<PathBuf> = std::mem::take(&mut self.rescan_dirs).into_iter().collect();
+        self.rescan_dir_since = None;
         let new_dir_frns: Vec<(u64, PathBuf)> = self
             .live_dir_frns
             .drain()
             .collect();
+        self.created_dir_frns.clear();
         let deleted_dir_frns: Vec<u64> = self.deleted_dir_frns.drain().collect();
         self.dirty_ops = 0;
         self.dirty_since = None;
@@ -485,8 +694,10 @@ impl LiveOverlay {
     }
 
     /// Record that a flush transaction succeeded durably at `committed_cursor`.
-    pub(super) fn commit_flush(&mut self, committed_cursor: Cursor) {
+    pub(super) fn commit_flush(&mut self, committed_cursor: Cursor, now: Instant) {
         self.durable_cursor = Some(committed_cursor);
+        self.last_flush_at = Some(now);
+        self.flush_generation = self.flush_generation.wrapping_add(1);
     }
 
     /// Apply a list of `(old_prefix, new_prefix)` directory moves to a candidate path
@@ -633,7 +844,7 @@ mod tests {
             None
         );
 
-        // 3. Delete new-note.md -> present flips to false
+        // 3. Delete freshly created new-note.md -> ephemeral create+delete cancels completely in RAM!
         ov.apply_records(
             &scope,
             &[rec(file_frn, docs_frn, 1520, USN_REASON_FILE_DELETE, 0x20, "new-note.md")],
@@ -645,13 +856,92 @@ mod tests {
         view_paths.clear();
         view_moves.clear();
         ov.export_view(&mut view_paths, &mut view_moves);
-        assert_eq!(view_paths.get(Path::new(r"C:\Docs\new-note.md")), Some(&false));
+        assert!(!view_paths.contains_key(Path::new(r"C:\Docs\new-note.md")));
 
         // 4. Take flush & commit
         let flush = ov.take_flush().unwrap();
         assert_eq!(flush.cursor.next_usn, 1600);
         assert_eq!(flush.moved_dirs.len(), 1);
-        ov.commit_flush(flush.cursor);
+        ov.commit_flush(flush.cursor, t0 + Duration::from_secs(4));
         assert!(!ov.is_dirty());
+        assert_eq!(ov.flush_generation, 1);
+
+        // 5. Verify rescan_dirs debounce + cooldown + temp-dir deletion cancellation (zero disk storm!)
+        let t1 = t0 + Duration::from_secs(5);
+        ov.apply_records(
+            &scope,
+            &[rec(0x900, docs_frn, 1664, USN_REASON_RENAME_NEW_NAME, DIRECTORY, "TempStaging")],
+            1700,
+            t1,
+            &mut resolve,
+        )
+        .unwrap();
+        assert_eq!(ov.rescan_dirs.len(), 1);
+        // Must NOT flush immediately after 1s (debounced by OVERLAY_RESCAN_DEBOUNCE & cooldown!)
+        assert!(!ov.should_flush(t1 + Duration::from_secs(1), false));
+        // Deleting the short-lived staging dir cancels its rescan completely!
+        ov.apply_records(
+            &scope,
+            &[rec(0x900, docs_frn, 1728, USN_REASON_FILE_DELETE, DIRECTORY, "TempStaging")],
+            1800,
+            t1 + Duration::from_secs(2),
+            &mut resolve,
+        )
+        .unwrap();
+        assert!(ov.rescan_dirs.is_empty());
+        assert!(!ov.should_flush(t1 + Duration::from_secs(90), false));
+        // Durable/unmatched delete of TempStaging is preserved in paths (1 entry).
+        let paths_before_ephemeral = ov.paths.len();
+        assert_eq!(paths_before_ephemeral, 1);
+
+        // 6. Ephemeral unique temp files (CREATE -> DELETE) cancel completely in RAM
+        //    and NEVER trigger a 16K flush even after 20,000 unique temp files!
+        for step in 0..20_000i64 {
+            let tmp_name = format!("ephemeral_{step:05}.tmp");
+            let frn = 0x10_000 + step as u64;
+            ov.apply_records(
+                &scope,
+                &[
+                    rec(frn, docs_frn, 1900 + step * 128, USN_REASON_FILE_CREATE, 0x20, &tmp_name),
+                    rec(frn, docs_frn, 1964 + step * 128, USN_REASON_FILE_DELETE, 0x20, &tmp_name),
+                ],
+                2028 + step * 128,
+                t1 + Duration::from_secs(20),
+                &mut resolve,
+            )
+            .unwrap();
+        }
+        assert_eq!(ov.paths.len(), paths_before_ephemeral);
+        assert_eq!(ov.dirty_ops, paths_before_ephemeral);
+        assert!(!ov.should_flush(t1 + Duration::from_secs(90), false));
+
+        // 7. Ephemeral directory CREATE -> RENAME -> DELETE creates ZERO DirMove and ZERO rescan_dirs!
+        let stage_frn = 0x99_001u64;
+        ov.apply_records(
+            &scope,
+            &[
+                rec(stage_frn, docs_frn, 3_000_000, USN_REASON_FILE_CREATE, DIRECTORY, "StageA"),
+                rec(0x99_002, stage_frn, 3_000_064, USN_REASON_FILE_CREATE, 0x20, "inner.tmp"),
+                rec(stage_frn, docs_frn, 3_000_128, USN_REASON_RENAME_OLD_NAME, DIRECTORY, "StageA"),
+                rec(stage_frn, docs_frn, 3_000_192, USN_REASON_RENAME_NEW_NAME, DIRECTORY, "StageB"),
+            ],
+            3_000_256,
+            t1 + Duration::from_secs(30),
+            &mut resolve,
+        )
+        .unwrap();
+        assert!(ov.moved_dirs.is_empty(), "RAM-only dir rename must not emit DirMove");
+        assert!(ov.rescan_dirs.is_empty());
+        assert!(ov.paths.contains_key(Path::new(r"C:\Docs\StageB\inner.tmp")));
+        ov.apply_records(
+            &scope,
+            &[rec(stage_frn, docs_frn, 3_000_320, USN_REASON_FILE_DELETE, DIRECTORY, "StageB")],
+            3_000_384,
+            t1 + Duration::from_secs(31),
+            &mut resolve,
+        )
+        .unwrap();
+        assert_eq!(ov.paths.len(), paths_before_ephemeral);
+        assert_eq!(ov.dirty_ops, paths_before_ephemeral);
     }
 }

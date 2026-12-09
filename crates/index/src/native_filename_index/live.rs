@@ -1482,13 +1482,15 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 Work::Update(batch, false) => store::update(scope, Job::Changes(batch), index, shared.clone()),
                 Work::FlushOverlay(flush) => {
                     let result = store::flush_overlay(scope, index, shared, &flush);
+                    let interrupted = shared.interrupted();
+                    let finished_at = Instant::now();
                     shared.edit(|mailboxes| {
                         let mail = &mut mailboxes[index];
                         mail.in_flight_overlay = None;
                         if result.is_ok() {
-                            mail.overlay.commit_flush(flush.cursor.clone());
+                            mail.overlay.commit_flush(flush.cursor.clone(), finished_at);
                             mail.overlay_pressure = false;
-                        } else {
+                        } else if !interrupted {
                             mail.overlay.reset();
                             mail.overlay_pressure = false;
                             mail.require_rescan();
@@ -1738,8 +1740,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             });
             if let Some(flush) = pending_flush {
                 if store::flush_overlay(&scopes[index], index, &shutdown_shared, &flush).is_ok() {
+                    let now = Instant::now();
                     shared.edit(|mailboxes| {
-                        mailboxes[index].overlay.commit_flush(flush.cursor.clone());
+                        mailboxes[index].overlay.commit_flush(flush.cursor.clone(), now);
                     });
                 }
             } else {

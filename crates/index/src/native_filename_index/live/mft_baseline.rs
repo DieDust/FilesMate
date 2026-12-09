@@ -76,6 +76,9 @@ pub(super) fn try_build(
         return Ok(None);
     };
     let mode = source_mode(&source);
+    if let Some(p) = &progress {
+        p.build_method(super::LiveBuildMethod::NtfsVolume);
+    }
     match build_from_source(db, scope, root, shared, &mut source, progress)? {
         Some(build) => Ok(Some((build, mode))),
         None => Ok(None),
@@ -341,7 +344,7 @@ pub(super) fn apply_overlay_flush_tx(
                     upsert_dir_frn.execute(params![mv.frn as i64, node_id as i64])?;
                 }
                 dir_cache.insert(mv.to.clone(), node_id);
-            } else {
+            } else if mv.to.is_dir() {
                 let (node_id, _) =
                     writer.observe(new_parent_id, new_name, mv.attributes, shared, None)?;
                 if mv.frn != 0 {
@@ -360,6 +363,7 @@ pub(super) fn apply_overlay_flush_tx(
             frn,
             attributes,
             is_dir,
+            ..
         } = *op
         else {
             continue;
@@ -463,6 +467,8 @@ pub(super) fn apply_overlay_flush_tx(
     }
 
     // 4. Walk any directories moved into indexed scope from outside (rare).
+    // Never abort the entire overlay flush on transient sharing/cloud/lock errors on one folder,
+    // which previously triggered a full multi-million-file MFT rebuild!
     for dir in extra_rescan_dirs {
         shared.checkpoint()?;
         if !dir.is_dir() || scope.excluded(&dir) {
@@ -470,16 +476,22 @@ pub(super) fn apply_overlay_flush_tx(
         }
         let (id, existing) = writer.closest_parent_db(scope, &dir)?;
         if existing == dir {
-            let _ = writer.walk(
-                scope,
-                shared,
-                id,
-                &existing,
-                true,
-                &std::collections::BTreeSet::new(),
-                None,
-                None,
-            )?;
+            if writer
+                .walk(
+                    scope,
+                    shared,
+                    id,
+                    &existing,
+                    true,
+                    &std::collections::BTreeSet::new(),
+                    None,
+                    None,
+                )
+                .is_err()
+            {
+                // Propagate stop/volume-unmount interrupts; ignore transient folder locks.
+                shared.checkpoint()?;
+            }
         }
     }
 

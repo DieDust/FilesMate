@@ -684,13 +684,20 @@ mod native {
             if out_buf.len() < BUFFER_BYTES {
                 out_buf.resize(BUFFER_BYTES, 0);
             }
-            let timeout_100ns = u64::from(wait_ms).saturating_mul(10_000);
+            // READ_USN_JOURNAL_DATA_V0.Timeout is in SECONDS (NOT 100ns intervals!).
+            // Passing wait_ms * 10_000 previously waited ~173 days instead of 2s, preventing
+            // idle reader release and client-disconnect cleanup.
+            let timeout_secs: u64 = if wait_ms > 0 {
+                u64::from(wait_ms.div_ceil(1_000)).max(1)
+            } else {
+                0
+            };
             let bytes_to_wait: u64 = if wait_ms > 0 { 1 } else { 0 };
             let mut input = [0u8; 40];
             input[0..8].copy_from_slice(&start_usn.to_le_bytes());
             input[8..12].copy_from_slice(&reason_mask.to_le_bytes());
             input[12..16].copy_from_slice(&0u32.to_le_bytes()); // ReturnOnlyOnClose = 0 (real-time!)
-            input[16..24].copy_from_slice(&timeout_100ns.to_le_bytes());
+            input[16..24].copy_from_slice(&timeout_secs.to_le_bytes());
             input[24..32].copy_from_slice(&bytes_to_wait.to_le_bytes());
             input[32..40].copy_from_slice(&journal_id.to_le_bytes());
             let size = self.ioctl_into(FSCTL_READ_USN_JOURNAL, &input, out_buf, cancel_event)?;
