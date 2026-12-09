@@ -2039,6 +2039,7 @@
   "shortcuts.help": "點擊目前的按鍵即可修改。按 Esc 取消編輯，也可以清除快捷鍵或還原預設設定。",
   "history.workspace.deleted_tag": "刪除標籤",
   "history.workspace.closed_tab": "關閉分頁",
+  "history.workspace.changed_appearance": "調整外觀",
   "history.workspace.tag_count": "{count} 個標籤",
   "history.workspace.undone": "已復原",
   "history.workspace.restore_failed": "無法還原此分頁",

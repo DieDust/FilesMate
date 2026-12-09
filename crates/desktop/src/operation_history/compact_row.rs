@@ -228,11 +228,13 @@ impl HistoryPanel{
     fn render_workspace_row(&self, index: usize, record: &WorkspaceRecord, t: &ThemeSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (title, glyph) = match record.key {
-            WorkspaceKey::DeletedTag(_) => (tr("history.workspace.deleted_tag"), Glyph::Tag),
-            WorkspaceKey::ClosedTab(_) => (tr("history.workspace.closed_tab"), Glyph::Folder),
+        let glyph = match record.key {
+            WorkspaceKey::DeletedTag(_) => Glyph::Tag,
+            WorkspaceKey::ClosedTab(_) => Glyph::Folder,
+            WorkspaceKey::DisplaySettings(_) => Glyph::Settings,
         };
-        let text = format!("{} · {}", title, record.subject);
+        let title = tr(record.title);
+        let text = if record.subject.is_empty() { title.to_owned() } else { format!("{title} · {}", record.subject) };
         let mut row = div().w_full().min_w_0().flex().items_center().gap(px(7.)).p(px(7.))
             .rounded(px(crate::ui_style::CornerRadii::new(t).surface))
             .border_1().border_color(rgba((t.border << 8) | 0x60))
@@ -243,8 +245,15 @@ impl HistoryPanel{
             .children(record.at_ms.map(|at| div().flex_none().text_size(px(t.details_font_size))
                 .text_color(rgb(t.muted)).child(time_caption(Some(at), false))));
         if record.restored {
-            row = row.child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted))
-                .child(tr("history.workspace.undone")));
+            if let WorkspaceKey::DisplaySettings(edit) = record.key
+                && self.settings_redo == Some(edit)
+            {
+                row = row.child(self.row_action(9_420_000 + index as u64, tr("重做"),
+                    HistoryAction::RedoSettings(edit), true, t, cx));
+            } else {
+                row = row.child(div().flex_none().text_size(px(t.details_font_size)).text_color(rgb(t.muted))
+                    .child(tr("history.workspace.undone")));
+            }
         } else {
             row = row.child(self.row_action(9_420_000 + index as u64, tr("history.card.undo"),
                 HistoryAction::UndoWorkspace(record.key), record.can_undo, t, cx));

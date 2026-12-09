@@ -2039,6 +2039,7 @@
   "shortcuts.help": "点击当前按键来修改。按 Esc 取消编辑，也可以清除快捷键或恢复默认设置。",
   "history.workspace.deleted_tag": "删除标签",
   "history.workspace.closed_tab": "关闭标签页",
+  "history.workspace.changed_appearance": "调整外观",
   "history.workspace.tag_count": "{count} 个标签",
   "history.workspace.undone": "已撤销",
   "history.workspace.restore_failed": "无法恢复该标签页",

@@ -1,7 +1,7 @@
 #[path = "skin_editor/mod.rs"]
 pub(crate) mod skin_editor;
 #[path = "preference_history.rs"]
-mod history;
+pub(super) mod history;
 #[path = "shared_preferences_policy.rs"]
 mod policy;
 #[path = "filter_sort_store.rs"]
@@ -235,8 +235,22 @@ impl State {
     }
 
     pub(crate) fn settings_history_target(&self, redo: bool) -> Option<u64> {
+        self.settings_history_step(redo).map(|step| step.id)
+    }
+
+    pub(crate) fn settings_history_step(&self, redo: bool) -> Option<history::Step> {
         if self.compact_closing || !self.sidebar_writable() || self.compatibility_pending.is_some() { return None; }
         self.history.target(redo)
+    }
+
+    pub(crate) fn appearance_history(&self) -> impl Iterator<Item = crate::operation_history::WorkspaceRecord> + '_ {
+        self.history.appearance_records(self.settings_history_target(false))
+    }
+
+    pub(crate) fn hide_appearance_history(&mut self, edit: Option<u64>, cx: &mut Context<Self>) {
+        if self.history.hide_appearance(edit) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn apply_history(&mut self, prefs: Preferences, redo: bool, cx: &mut Context<Self>) -> Result<(u64, u64), String> {

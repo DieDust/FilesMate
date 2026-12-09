@@ -171,11 +171,12 @@ impl OperationHub {
     }
 }
 impl Browser {
-    fn workspace_history(&self) -> Vec<WorkspaceRecord> {
+    fn workspace_history(&self, cx: &App) -> Vec<WorkspaceRecord> {
         let tabs_can_reopen = self.tabs.len() < fm_settings::TAB_LIMIT && self.session_closing.is_none();
         let tags_are_idle = self.tag_history_idle();
         self.tag_deletions().iter().map(|deletion| WorkspaceRecord {
             key: WorkspaceKey::DeletedTag(deletion.id),
+            title: "history.workspace.deleted_tag",
             subject: if deletion.count == 1 { deletion.name.clone() } else {
                 fm_settings::localization::format("history.workspace.tag_count", &[("count", deletion.count.to_string())])
             },
@@ -184,11 +185,12 @@ impl Browser {
             can_undo: tags_are_idle && !deletion.restored,
         }).chain(self.closed_tabs.iter().rev().map(|tab| WorkspaceRecord {
             key: WorkspaceKey::ClosedTab(tab.id),
+            title: "history.workspace.closed_tab",
             subject: tab.title.clone(),
             at_ms: tab.at_ms,
             restored: tab.restored,
             can_undo: tabs_can_reopen && !tab.restored,
-        })).collect()
+        })).chain(self.preferences.read(cx).appearance_history()).collect()
     }
 
     pub(super) fn recent_undo_action(&self, cx: &App) -> Option<HistoryAction> {
@@ -203,7 +205,10 @@ impl Browser {
             .map(|tag| (WorkspaceKey::DeletedTag(tag.id), Some(tag.at_ms), self.tag_history_idle()));
         let closed = self.closed_tabs.iter().rev().find(|tab| !tab.restored)
             .map(|tab| (WorkspaceKey::ClosedTab(tab.id), tab.at_ms, self.tabs.len() < fm_settings::TAB_LIMIT));
-        let workspace = [deleted, closed].into_iter().flatten().max_by_key(|(_, at, _)| *at);
+        let settings = self.preferences.read(cx).settings_history_step(false)
+            .filter(|step| step.appearance || self.tabs[self.active].kind == TabKind::Settings)
+            .map(|step| (WorkspaceKey::DisplaySettings(step.id), Some(step.at_ms), true));
+        let workspace = [deleted, closed, settings].into_iter().flatten().max_by_key(|(_, at, _)| *at);
         match (workspace, file) {
             (Some((key, time, available)), file) if file.is_none_or(|(_, at)| time >= at) =>
                 available.then_some(HistoryAction::UndoWorkspace(key)),
@@ -221,7 +226,7 @@ impl Browser {
         self.operations.update(cx,|hub,_|hub.runtime.set_history_checks_visible(owner,visible));
         let hub = self.operations.read(cx);
         let settings_redo = self.preferences.read(cx).settings_history_target(true);
-        let workspace_records = self.workspace_history();
+        let workspace_records = self.workspace_history(cx);
         let panel = self.history_panel.read(cx);
         if self.seen_history_revision == hub.history_ui_revision && panel.settings_redo == settings_redo
             && panel.workspace_records == workspace_records {
@@ -257,12 +262,22 @@ impl Browser {
                     self.step_preferences(true, cx);
                 }
             }
+            HistoryAction::UndoWorkspace(WorkspaceKey::DisplaySettings(edit)) => {
+                if self.preferences.read(cx).settings_history_target(false) == Some(edit) {
+                    self.step_preferences(false, cx);
+                }
+            }
             HistoryAction::UndoWorkspace(WorkspaceKey::DeletedTag(event)) => self.undo_tag_deletion(event, cx),
             HistoryAction::UndoWorkspace(WorkspaceKey::ClosedTab(id)) => self.reopen_history_tab(id, cx),
             HistoryAction::RemoveWorkspaceRecord(WorkspaceKey::ClosedTab(id)) => {
                 let count = self.closed_tabs.len();
                 self.closed_tabs.retain(|tab| tab.id != id);
                 if self.closed_tabs.len() != count { self.persist_workspace(cx); }
+                self.sync_history_panel(cx);
+                cx.notify();
+            }
+            HistoryAction::RemoveWorkspaceRecord(WorkspaceKey::DisplaySettings(edit)) => {
+                self.preferences.update(cx, |prefs, cx| prefs.hide_appearance_history(Some(edit), cx));
                 self.sync_history_panel(cx);
                 cx.notify();
             }
@@ -277,6 +292,7 @@ impl Browser {
                     self.closed_tabs.clear();
                     self.persist_workspace(cx);
                 }
+                self.preferences.update(cx, |prefs, cx| prefs.hide_appearance_history(None, cx));
                 self.operations.update(cx, |hub, cx| {
                     hub.settings_activity.clear();
                     hub.delete_feedback.clear_finished();

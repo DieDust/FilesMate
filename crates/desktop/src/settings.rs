@@ -68,6 +68,10 @@ impl Browser {
             }
         })();
         let recorded = result.as_ref().ok().copied().flatten();
+        let appearance = recorded.is_some_and(|edit| {
+            self.preferences.read(cx).settings_history_step(!redo)
+                .is_some_and(|step| step.id == edit && step.appearance)
+        });
         let (title, detail, error) = match result {
             Ok(Some(_)) => (if redo { "已重做设置更改" } else { "已撤回设置更改" }, String::new(), false),
             Ok(None) => (if redo { "没有可重做的设置更改" } else { "没有可撤回的设置更改" }, String::new(), false),
@@ -75,8 +79,10 @@ impl Browser {
         };
         self.operations.update(cx, |hub, cx| {
             if let Some(edit) = recorded {
-                if hub.settings_activity.len() == 128 { hub.settings_activity.pop_front(); }
-                hub.settings_activity.push_back(crate::operation_history::SettingsActivity::new(edit, redo));
+                if !appearance {
+                    if hub.settings_activity.len() == 128 { hub.settings_activity.pop_front(); }
+                    hub.settings_activity.push_back(crate::operation_history::SettingsActivity::new(edit, redo));
+                }
                 hub.history_ui_revision = hub.history_ui_revision.wrapping_add(1);
             }
             hub.delete_feedback.settings_result(title.into(), detail, error);

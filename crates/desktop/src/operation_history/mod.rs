@@ -68,11 +68,13 @@ pub struct JournalReview {
 pub enum WorkspaceKey {
     DeletedTag(i64),
     ClosedTab(u64),
+    DisplaySettings(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceRecord {
     pub key: WorkspaceKey,
+    pub title: &'static str,
     pub subject: String,
     pub at_ms: Option<u64>,
     pub restored: bool,

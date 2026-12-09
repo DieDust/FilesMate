@@ -2039,6 +2039,7 @@
   "shortcuts.help": "ショートカットを選択して編集できます。Esc で取り消すか、割り当てを解除して既定値に戻せます。",
   "history.workspace.deleted_tag": "タグを削除",
   "history.workspace.closed_tab": "タブを閉じた",
+  "history.workspace.changed_appearance": "外観の変更",
   "history.workspace.tag_count": "{count} 個のタグ",
   "history.workspace.undone": "元に戻しました",
   "history.workspace.restore_failed": "このタブを復元できませんでした",

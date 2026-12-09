@@ -114,13 +114,7 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
         cx.stop_propagation();
     }))
     .on_action(cx.listener(|host, _: &UndoFiles, _, cx| {
-        if host.tabs[host.active].kind == TabKind::Settings
-            && !host.tag_deletion_pending()
-            && host.preferences.read(cx).settings_history_target(false).is_some()
-            && !matches!(host.recent_undo_action(cx), Some(operation_history::HistoryAction::UndoWorkspace(_)))
-        {
-            host.step_preferences(false, cx);
-        } else { host.undo_recent(cx); }
+        host.undo_recent(cx);
         cx.stop_propagation();
     }))
     .on_action(cx.listener(|host, _: &RedoFiles, _, cx| {

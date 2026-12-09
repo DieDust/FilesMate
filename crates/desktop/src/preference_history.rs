@@ -1,3 +1,4 @@
+use crate::operation_history::{WorkspaceKey, WorkspaceRecord, recorded_now};
 use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -9,8 +10,62 @@ struct Field {
 }
 
 struct Change {
-    id: u64,
+    step: Step,
     fields: Vec<Field>,
+    hidden: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Step {
+    pub id: u64,
+    pub at_ms: u64,
+    pub appearance: bool,
+}
+
+fn appearance_label(field: &Field) -> Option<&'static str> {
+    let [name] = field.path.as_slice() else { return None; };
+    Some(match name.as_str() {
+        "font" => "字体",
+        "name_size" => "文件/文件夹名称字号",
+        "details_size" => "次要信息字号",
+        "ui_scale_percent" => "ui.scale.title",
+        _ => return None,
+    })
+}
+
+fn appearance_value(value: Option<&Value>, percent: bool) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) if percent => format!("{number}%"),
+        Some(Value::Number(number)) => number.as_f64().map_or_else(|| number.to_string(), |size| size.to_string()),
+        _ => "—".into(),
+    }
+}
+
+impl Change {
+    fn appearance_record(&self, restored: bool, undo: Option<u64>) -> Option<WorkspaceRecord> {
+        if self.hidden || !self.step.appearance {
+            return None;
+        }
+        let mut fields = self.fields.iter().filter_map(|field| appearance_label(field).map(|label| (field, label)));
+        let (field, label) = fields.next()?;
+        let (title, subject) = if fields.next().is_none() {
+            let percent = label == "ui.scale.title";
+            let before = appearance_value(field.before.as_ref(), percent);
+            let after = appearance_value(field.after.as_ref(), percent);
+            (label, format!("{before} → {after}"))
+        } else {
+            ("history.workspace.changed_appearance", String::new())
+        };
+        Some(WorkspaceRecord {
+            key: WorkspaceKey::DisplaySettings(self.step.id),
+            title,
+            subject,
+            at_ms: Some(self.step.at_ms),
+            restored,
+            can_undo: undo == Some(self.step.id),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -52,15 +107,36 @@ impl History {
         self.redo.clear();
         if self.undo.len() >= 32 { self.undo.pop_front(); }
         self.last_id += 1;
-        self.undo.push_back(Change { id: self.last_id, fields: change });
+        let step = Step {
+            id: self.last_id,
+            at_ms: recorded_now(),
+            appearance: change.iter().any(|field| appearance_label(field).is_some()),
+        };
+        self.undo.push_back(Change { step, fields: change, hidden: false });
     }
 
     fn current(&self, forward: bool) -> Option<&Change> {
         if forward { self.redo.last() } else { self.undo.back() }
     }
 
-    pub fn target(&self, forward: bool) -> Option<u64> {
-        self.current(forward).map(|change| change.id)
+    pub fn target(&self, forward: bool) -> Option<Step> {
+        self.current(forward).map(|change| change.step)
+    }
+
+    pub fn appearance_records(&self, undo: Option<u64>) -> impl Iterator<Item = WorkspaceRecord> + '_ {
+        self.undo.iter().rev().filter_map(move |change| change.appearance_record(false, undo))
+            .chain(self.redo.iter().rev().filter_map(|change| change.appearance_record(true, None)))
+    }
+
+    pub fn hide_appearance(&mut self, edit: Option<u64>) -> bool {
+        let mut changed = false;
+        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+            if entry.step.appearance && !entry.hidden && edit.is_none_or(|id| id == entry.step.id) {
+                entry.hidden = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn preview(&self, current: Value, forward: bool) -> Result<Option<Value>, &'static str> {
@@ -122,21 +198,47 @@ mod tests {
     }
 
     #[test]
+    fn appearance_records_follow_the_same_undo_and_redo_step() {
+        let mut history = History::default();
+        let original = json!({"name_size": 13.0, "details_size": 12.0, "ui_scale_percent": 100, "view": {"icons": true}});
+        let larger = json!({"name_size": 17.0, "details_size": 12.0, "ui_scale_percent": 100, "view": {"icons": true}});
+        let scaled = json!({"name_size": 17.0, "details_size": 12.0, "ui_scale_percent": 125, "view": {"icons": true}});
+        history.record(&original, &larger);
+        let font = history.target(false).unwrap();
+        history.record(&larger, &scaled);
+        let scale = history.target(false).unwrap();
+        assert!(font.appearance && scale.appearance);
+        let rows: Vec<_> = history.appearance_records(Some(scale.id)).collect();
+        assert_eq!(rows[0].subject, "100% → 125%");
+        assert!(rows[0].can_undo);
+        assert_eq!(rows[1].subject, "13 → 17");
+        assert!(!rows[1].can_undo);
+        assert_eq!(history.preview(scaled, false).unwrap(), Some(larger));
+        history.applied(false);
+        assert_eq!(history.target(true).unwrap().id, scale.id);
+        let rows: Vec<_> = history.appearance_records(Some(font.id)).collect();
+        assert!(rows[0].can_undo && rows[1].restored);
+        assert!(history.hide_appearance(Some(scale.id)));
+        assert_eq!(history.appearance_records(Some(font.id)).count(), 1);
+        assert_eq!(history.target(true).unwrap().id, scale.id);
+    }
+
+    #[test]
     fn redo_identifies_the_exact_pending_edit() {
         let mut h = History::default();
         let first = json!({"text": true});
         let second = json!({"text": false});
         let third = json!({"text": false, "sort": "name"});
         h.record(&first, &second);
-        let earlier = h.target(false).unwrap();
+        let earlier = h.target(false).unwrap().id;
         h.record(&second, &third);
-        let later = h.target(false).unwrap();
+        let later = h.target(false).unwrap().id;
         h.applied(false);
         h.applied(false);
-        assert_eq!(h.target(true), Some(earlier));
+        assert_eq!(h.target(true).map(|step| step.id), Some(earlier));
         h.applied(true);
-        assert_eq!(h.target(true), Some(later));
+        assert_eq!(h.target(true).map(|step| step.id), Some(later));
         h.record(&second, &first);
-        assert_eq!(h.target(true), None);
+        assert!(h.target(true).is_none());
     }
 }

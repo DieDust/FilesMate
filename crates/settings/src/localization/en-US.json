@@ -2039,6 +2039,7 @@
   "shortcuts.help": "Select a shortcut to edit it. Press Esc to cancel, or clear or restore the shortcut.",
   "history.workspace.deleted_tag": "Deleted tag",
   "history.workspace.closed_tab": "Closed tab",
+  "history.workspace.changed_appearance": "Change appearance",
   "history.workspace.tag_count": "{count} tags",
   "history.workspace.undone": "Undone",
   "history.workspace.restore_failed": "Couldn't restore this tab",
