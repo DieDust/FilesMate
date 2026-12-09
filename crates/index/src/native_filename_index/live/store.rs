@@ -52,13 +52,6 @@ pub(super) fn checkpoint_wal(scope: &Scope, shared: &Shared) -> Result<bool> {
     if busy != 0 || copied < log {
         return Ok(false);
     }
-    // Version 6 files did not start with incremental auto-vacuum. Reclaim
-    // their old pages during checkpoint maintenance, after publishing v7.
-    let auto_vacuum: i32 = db.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-    if auto_vacuum == 0 {
-        shared.checkpoint()?;
-        db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
-    }
     // Truncate the WAL file back to 0 bytes so idle stores do not retain
     // tens or hundreds of megabytes of dead WAL frames on disk. Because
     // busy_timeout is 0 on this connection, TRUNCATE never waits on readers.
@@ -84,17 +77,25 @@ pub(super) fn reusable(scope: &Scope) -> Result<Option<State>> {
     } else {
         scope.inspect_root()?
     };
-    let path = &scope.root.storage;
-    if !path.join(DATABASE).try_exists()? {
+    let Some(db) = open_current_reader(&scope.root.storage)? else {
+        return Ok(None);
+    };
+    Ok(persisted(&db)?.filter(|saved| compatible(saved, scope, directory)))
+}
+
+fn open_current_reader(storage: &Path) -> Result<Option<Connection>> {
+    let file = storage.join(DATABASE);
+    if !file.try_exists()? {
         return Ok(None);
     }
-    require_physical_storage(path)?;
-    let snapshot = Snapshot::open(path)?;
-    if !matches!(store_format(&snapshot.0)?.1, COMPACT_V6_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
+    require_physical_storage(storage)?;
+    let db = open_file(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if store_format(&db)? != (APPLICATION_ID, LIVE_FORMAT_VERSION) {
         return Ok(None);
     }
-    let saved = state(&snapshot.0)?;
-    Ok(compatible(&saved, scope, directory).then_some(saved))
+    configure(&db)?;
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    Ok(Some(db))
 }
 
 pub(super) fn can_capture(scope: &Scope) -> bool {
@@ -148,27 +149,16 @@ pub(super) fn read_journal_checkpoint(
     replay_reader: &mut Option<Snapshot>,
 ) -> Result<Option<Cursor>> {
     let directory = scope.inspect_root()?;
-    let storage = &scope.root.storage;
-    if !storage.join(DATABASE).try_exists()? {
+    let Some(db) = open_current_reader(&scope.root.storage)? else {
         return Ok(None);
-    }
-    require_physical_storage(storage)?;
-    let snapshot = Snapshot::open(storage)?;
-    let version: i32 = snapshot
-        .0
-        .pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !matches!(version, COMPACT_V6_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
-        return Ok(None);
-    }
-    let state = state(&snapshot.0)?;
-    let cursor = compatible(&state, scope, directory)
-        .then(|| saved_cursor(&state))
-        .flatten();
-    // A short-lived query still checks the current saved cursor on every
-    // slice. Keep one idle connection so SQLite can reuse its WAL index
-    // across slices instead of rescanning the WAL after the last close.
+    };
+    let cursor = persisted(&db)?
+        .filter(|state| compatible(state, scope, directory))
+        .and_then(|state| saved_cursor(&state));
+    // Keep a read connection so slices can reuse the WAL index after checking
+    // the durable cursor. Obsolete caches never seed the new scan.
     if cursor.is_some() && replay_reader.is_none() {
-        *replay_reader = Some(snapshot);
+        *replay_reader = Some(Snapshot(db, PostingLayout::Packed));
     }
     Ok(cursor)
 }
@@ -571,70 +561,6 @@ fn require_physical_storage(storage: &Path) -> Result<()> {
     Ok(())
 }
 
-fn migrate_v6(db: &mut Connection, scope: &Scope, directory: FileId, shared: &Shared) -> Result<()> {
-    shared.checkpoint()?;
-    db.execute_batch("PRAGMA temp_store = FILE; PRAGMA synchronous = FULL;")?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if store_format(&tx)? == (APPLICATION_ID, LIVE_FORMAT_VERSION) {
-        return Ok(());
-    }
-    if store_format(&tx)? != (APPLICATION_ID, COMPACT_V6_LIVE_FORMAT_VERSION) {
-        return Err("The filename index format changed before its upgrade".into());
-    }
-    let marker: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='live_format')",
-        [], |row| row.get(0),
-    )?;
-    if !marker {
-        return Err("The previous filename index has no FilesMate live marker".into());
-    }
-
-    let saved = persisted(&tx)?;
-    if let Some(saved) = &saved {
-        if key(&saved.root) != scope.root_key || saved.root_id != ROOT_ID
-            || !matches!(saved.source, Source::Live { directory: id, network, .. }
-                if id == directory && network == scope.is_network())
-        {
-            return Err("The previous filename index belongs to a different source".into());
-        }
-    } else if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM nodes) OR EXISTS(SELECT 1 FROM gram_blocks)
-         OR EXISTS(SELECT 1 FROM gram_counts)", [], |row| row.get::<_, bool>(0),
-    )? {
-        return Err("The previous filename index has entries but no source binding".into());
-    }
-
-    tx.execute_batch(include_str!("schema_v7.sql"))?;
-    if let Some(mut saved) = saved {
-        let mut builder = packed::PackedBuilder::new(&tx);
-        let mut count = 0u64;
-        {
-            let mut names = tx.prepare("SELECT id,parent,name,attributes FROM nodes WHERE id > ?1")?;
-            let mut rows = names.query([ROOT_ID])?;
-            while let Some(row) = rows.next()? {
-                if count.is_multiple_of(4096) {
-                    shared.checkpoint()?;
-                }
-                builder.add_with_id(row.get(0)?, row.get(1)?, row.get_ref(2)?.as_blob()?, row.get(3)?)?;
-                count += 1;
-            }
-        }
-        let emitted = builder.finish(|| shared.checkpoint())?;
-        if emitted != count {
-            return Err("The packed filename index did not preserve the previous entries".into());
-        }
-        saved.indexed_entries = Some(emitted);
-        saved.revision = saved.revision.checked_add(1).ok_or("Filename index revision overflow")?;
-        write_state(&tx, &saved)?;
-    }
-    shared.checkpoint()?;
-    tx.execute_batch("DROP TABLE IF EXISTS live_delta; DROP TABLE gram_blocks;
-        DROP TABLE gram_counts; DROP TABLE nodes;")?;
-    tx.pragma_update(None, "user_version", LIVE_FORMAT_VERSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
 fn writer_connection(
     scope: &Scope,
     directory: FileId,
@@ -648,16 +574,14 @@ fn writer_connection(
     let (mut app, mut version) = store_format(&db)?;
     if app == APPLICATION_ID && obsolete_live_format(version) {
         drop(db);
+        shared.checkpoint()?;
         super::legacy::retire_if_needed(scope, directory)?;
+        shared.checkpoint()?;
         require_physical_storage(path)?;
         db = open_file(&file, OpenFlags::default())?;
         (app, version) = store_format(&db)?;
     }
     configure(&db)?;
-    if (app, version) == (APPLICATION_ID, COMPACT_V6_LIVE_FORMAT_VERSION) {
-        migrate_v6(&mut db, scope, directory, shared)?;
-        version = LIVE_FORMAT_VERSION;
-    }
     let empty: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
         r.get(0)
     })?;
@@ -1603,43 +1527,24 @@ mod tests {
 
 
     #[test]
-    fn v6_conversion_keeps_local_and_nas_caches_readable_and_resumes_after_cancellation() {
-        for network in [false, true] {
-            let fixture = crate::native_filename_index::live::tests::Fixture::new();
-            let mut root = fixture.root("upgrade");
-            if network {
-                root.refresh_policy = RefreshPolicy::NetworkManual;
-            }
-            let name = "outdated-旧缓存.txt";
-            fs::write(root.root.join(name), b"owned upgrade fixture").unwrap();
-            let scope = Scope::new(root.clone(), &HashSet::new()).unwrap();
-            let directory = scope.inspect_root().unwrap();
-            crate::native_filename_index::live::tests::legacy_cache(
-                &root, directory, COMPACT_V6_LIVE_FORMAT_VERSION,
-            );
-            let reader = Snapshot::open(&root.storage).unwrap();
-            assert_eq!(reader.revision().unwrap(), 8);
-            assert_eq!(reader.search("旧缓存", 20).unwrap().len(), 1);
+    fn stopped_rebuild_skips_retiring_an_old_cache() {
+        let fixture = crate::native_filename_index::live::tests::Fixture::new();
+        let root = fixture.root("upgrade");
+        let scope = Scope::new(root.clone(), &HashSet::new()).unwrap();
+        let directory = scope.inspect_root().unwrap();
+        crate::native_filename_index::live::tests::legacy_cache(
+            &root, directory, COMPACT_V6_LIVE_FORMAT_VERSION,
+        );
 
-            let shared = Shared {
-                stop: AtomicBool::new(true),
-                state: Mutex::new(Vec::new()),
-                wake: Condvar::new(),
-            };
-            assert!(writer_connection(&scope, directory, &shared).is_err());
-            assert_eq!(store_format(&reader.0).unwrap().1, COMPACT_V6_LIVE_FORMAT_VERSION);
-            assert_eq!(reader.search("旧缓存", 20).unwrap().len(), 1);
-
-            shared.stop.store(false, Ordering::Release);
-            let (writer, fresh) = writer_connection(&scope, directory, &shared).unwrap();
-            assert!(!fresh);
-            assert_eq!(store_format(&writer).unwrap().1, LIVE_FORMAT_VERSION);
-            assert_eq!(reader.revision().unwrap(), 9);
-            let hits = reader.search("旧缓存", 20).unwrap();
-            assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].path, root.root.join(name));
-            assert_eq!(fs::read(root.root.join(name)).unwrap(), b"owned upgrade fixture");
-        }
+        let shared = Shared {
+            stop: AtomicBool::new(true),
+            state: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        };
+        assert!(writer_connection(&scope, directory, &shared).is_err());
+        let reader = Snapshot::open(&root.storage).unwrap();
+        assert_eq!(store_format(&reader.0).unwrap().1, COMPACT_V6_LIVE_FORMAT_VERSION);
+        assert_eq!(reader.search("旧缓存", 20).unwrap().len(), 1);
     }
 
     #[test]

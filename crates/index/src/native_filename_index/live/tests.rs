@@ -258,6 +258,7 @@ fn obsolete_live_cache_is_replaced_from_disk_in_the_same_storage() {
         BLOCK_LIVE_FORMAT_VERSION,
         TRIGRAM_LIVE_FORMAT_VERSION,
         PREVIOUS_LIVE_FORMAT_VERSION,
+        COMPACT_V6_LIVE_FORMAT_VERSION,
     ] {
         let fixture = Fixture::new();
         let root = fixture.root("upgrade-source");
@@ -290,6 +291,85 @@ fn obsolete_live_cache_is_replaced_from_disk_in_the_same_storage() {
             assert_eq!(results(&compact, query), [current.clone()]);
         }
         assert_eq!(fs::read_to_string(current).unwrap(), "fixture file");
+    }
+}
+
+#[test]
+fn old_packed_cache_is_rebuilt_from_disk_and_releases_unused_pages() {
+    for network in [false, true] {
+        let fixture = Fixture::new();
+        let mut root = fixture.root("source");
+        if network {
+            root.refresh_policy = RefreshPolicy::NetworkManual;
+            root.storage = fixture.path.join("network-cache");
+        }
+        fs::create_dir(&root.storage).unwrap();
+        let path = root.storage.join(DATABASE);
+        let directory = if network {
+            deterministic_network_root_id(&root.root)
+        } else {
+            fm_platform_windows::inspect(&root.root).unwrap().file.id
+        };
+
+        let mut db = open_file(&path, OpenFlags::default()).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
+        db.pragma_update(None, "user_version", PACKED_V7_LIVE_FORMAT_VERSION).unwrap();
+        db.execute_batch(include_str!("schema_v7.sql")).unwrap();
+        let tx = db.transaction().unwrap();
+        let mut packed = packed::PackedBuilder::new(&tx);
+        packed.add(1, b"old-only.txt", 0).unwrap();
+        let entries = packed.finish(|| Ok(())).unwrap();
+        write_state(&tx, &State {
+            root: root.root.clone(),
+            root_id: 1,
+            source: Source::Live {
+                directory,
+                excluded: Vec::new(),
+                journal_volume: None,
+                network,
+                last_synced_unix_ms: Some(now_unix_ms()),
+            },
+            checkpoint: None,
+            revision: 8,
+            indexed_entries: Some(entries),
+        }).unwrap();
+        tx.execute_batch("CREATE TABLE former_pages (data BLOB);
+            INSERT INTO former_pages VALUES (zeroblob(4194304)); DROP TABLE former_pages;")
+            .unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let old_id = fm_platform_windows::inspect(&path).unwrap().file.id;
+        let old_bytes = path.metadata().unwrap().len();
+        assert!(old_bytes >= 4 * 1024 * 1024);
+        assert_eq!(results(&Snapshot::open(&root.storage).unwrap(), "old-only").len(), 1);
+        let new_file = root.root.join("new-only.py");
+        fs::write(&new_file, "fixture content").unwrap();
+
+        let offline_path = fixture.path.join("offline-source");
+        if network {
+            fs::rename(&root.root, &offline_path).unwrap();
+        }
+        let mut index = LiveIndex::start(vec![root.clone()]).unwrap();
+        if network {
+            wait_for(|| index.status()[0].offline);
+            assert_eq!(path.metadata().unwrap().len(), old_bytes);
+            fs::rename(&offline_path, &root.root).unwrap();
+            index.retry(&root.root).unwrap();
+        }
+        wait_for(|| ready(&index));
+        index.shutdown().unwrap();
+
+        let compact = Snapshot::open(&root.storage).unwrap();
+        let version: i32 = compact.0.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let integrity: String = compact.0.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, LIVE_FORMAT_VERSION);
+        assert_eq!(integrity, "ok");
+        assert_ne!(fm_platform_windows::inspect(&path).unwrap().file.id, old_id);
+        assert!(path.metadata().unwrap().len() < old_bytes / 8);
+        assert!(results(&compact, "old-only").is_empty());
+        assert_eq!(results(&compact, ".py"), [new_file.clone()]);
+        assert_eq!(fs::read_to_string(new_file).unwrap(), "fixture content");
     }
 }
 

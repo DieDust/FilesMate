@@ -405,6 +405,7 @@ impl Browser {
             .into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let title = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
         let body = crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
+            .shadow(Vec::new())
             .gap(px((t.gap * 0.85).max(8.))).p(px((t.gap * 1.4).max(12.)))
             .child(crate::notification_card::heading(notice.icon, accent, title, close))
             .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,

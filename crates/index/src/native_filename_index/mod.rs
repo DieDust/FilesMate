@@ -43,7 +43,10 @@ const BLOCK_LIVE_FORMAT_VERSION: i32 = 3;
 const TRIGRAM_LIVE_FORMAT_VERSION: i32 = 4;
 const PREVIOUS_LIVE_FORMAT_VERSION: i32 = 5;
 const COMPACT_V6_LIVE_FORMAT_VERSION: i32 = 6;
-const LIVE_FORMAT_VERSION: i32 = 7;
+const PACKED_V7_LIVE_FORMAT_VERSION: i32 = 7;
+// The packed layout stays the same. Version 8 marks indexes rebuilt from
+// the filesystem without the allocations carried over by the v6 conversion.
+const LIVE_FORMAT_VERSION: i32 = 8;
 const LIVE_GRAM_BYTES: usize = 2;
 const LIVE_SEARCH_TEXT: &str = "coalesce(folded, lower(cast(name AS TEXT)))";
 const DATABASE: &str = "filenames.sqlite";
@@ -151,6 +154,8 @@ fn obsolete_live_format(version: i32) -> bool {
             | BLOCK_LIVE_FORMAT_VERSION
             | TRIGRAM_LIVE_FORMAT_VERSION
             | PREVIOUS_LIVE_FORMAT_VERSION
+            | COMPACT_V6_LIVE_FORMAT_VERSION
+            | PACKED_V7_LIVE_FORMAT_VERSION
     )
 }
 
@@ -162,23 +167,12 @@ impl Snapshot {
         Ok(Self(db, layout))
     }
 
-    fn layout_for(&self, connection: &Connection) -> Result<PostingLayout> {
-        if self.1 == PostingLayout::Compact
-            && connection.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?
-                == LIVE_FORMAT_VERSION
-        {
-            Ok(PostingLayout::Packed)
-        } else {
-            Ok(self.1)
-        }
-    }
-
     pub fn info(&self) -> Result<SnapshotInfo> {
         let view = self.0.unchecked_transaction()?;
         let state = state(&view)?;
         let entries = match state.indexed_entries {
             Some(entries) => entries,
-            None if self.layout_for(&view)? == PostingLayout::Packed => packed::count_live_entries(&view)?,
+            None if self.1 == PostingLayout::Packed => packed::count_live_entries(&view)?,
             None => view.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?,
         };
         Ok(SnapshotInfo {
@@ -250,7 +244,7 @@ impl Snapshot {
         accept: impl FnMut(&Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<Vec<Match>> {
-        if self.layout_for(&self.0)? == PostingLayout::Packed {
+        if self.1 == PostingLayout::Packed {
             if limit > 1000 {
                 return Err("Filename search accepts up to 1000 results".into());
             }
@@ -303,7 +297,7 @@ impl Snapshot {
         mut visit: impl FnMut(Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<u64> {
-        if self.layout_for(&self.0)? == PostingLayout::Packed {
+        if self.1 == PostingLayout::Packed {
             let cancel_flag = std::sync::Arc::new(std::sync::Mutex::new(cancelled));
             let sql_cancel = cancel_flag.clone();
             let check_stop = move || -> Result<bool> {
@@ -349,7 +343,7 @@ impl Snapshot {
         visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool)> {
-        if self.layout_for(&self.0)? == PostingLayout::Packed {
+        if self.1 == PostingLayout::Packed {
             let trimmed = text.trim();
             let terms: &[&str] = if trimmed.is_empty() { &[] } else { &[trimmed] };
             return self.visit_filtered_until_selected_terms(
@@ -369,7 +363,7 @@ impl Snapshot {
         mut visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool)> {
-        if self.layout_for(&self.0)? != PostingLayout::Packed {
+        if self.1 != PostingLayout::Packed {
             return self.visit_filtered_until_selected_legacy(
                 terms.first().copied().unwrap_or(""),
                 deadline,
@@ -534,7 +528,7 @@ impl Snapshot {
             return Ok(Vec::new());
         }
         let mut hits = Vec::new();
-        if self.layout_for(&self.0)? == PostingLayout::Packed {
+        if self.1 == PostingLayout::Packed {
             self.visit_packed(
                 text,
                 |_, _| Some(()),
@@ -572,7 +566,7 @@ impl Snapshot {
         opened(state.revision);
         // A cached v6 connection can outlive the atomic layout upgrade.
         // Use the layout from this read transaction before querying tables.
-        let layout = self.layout_for(&view)?;
+        let layout = self.1;
         if layout == PostingLayout::Packed {
             let terms: &[&str] = if folded.is_empty() { &[] } else { &[&folded] };
             packed::visit_terms(&view, &state, terms, select, visit, || Ok(false))?;
@@ -869,13 +863,13 @@ fn open(storage: &Path, write: bool) -> Result<(Connection, PostingLayout)> {
         (APPLICATION_ID, PREVIOUS_LIVE_FORMAT_VERSION | COMPACT_V6_LIVE_FORMAT_VERSION, false) => {
             PostingLayout::Compact
         }
-        (APPLICATION_ID, LIVE_FORMAT_VERSION, false) => PostingLayout::Packed,
+        (APPLICATION_ID, PACKED_V7_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION, false) => PostingLayout::Packed,
         _ => return Err("The directory is not a supported FilesMate filename snapshot".into()),
     };
     if write {
         db.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")?;
     }
-    if matches!(version, COMPACT_V6_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
+    if matches!(version, COMPACT_V6_LIVE_FORMAT_VERSION | PACKED_V7_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     let saved = state(&db)?;

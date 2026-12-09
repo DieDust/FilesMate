@@ -16,7 +16,10 @@ pub(super) fn retire_if_needed(scope: &Scope, directory: FileId) -> Result<()> {
     let path = storage.join(DATABASE);
     let source = directory_lease(&scope.root.root)?;
     let storage_lease = directory_lease(storage)?;
-    if identity(&source)? != directory || key(&path_of_handle(&storage_lease)?) != key(storage) {
+    let source_id = identity(&source)?;
+    if (!scope.is_network() && source_id != directory)
+        || key(&path_of_handle(&storage_lease)?) != key(storage)
+    {
         return Err("The obsolete index source or storage moved before retirement".into());
     }
 
@@ -41,7 +44,9 @@ pub(super) fn retire_if_needed(scope: &Scope, directory: FileId) -> Result<()> {
     }
     drop(db);
     let checked = facts(&main, &path)?;
-    if checked.id != original.id || scope.inspect_root()? != directory {
+    if checked.id != original.id || scope.inspect_root()? != directory
+        || (scope.is_network() && identity(&directory_lease(&scope.root.root)?)? != source_id)
+    {
         return Err("The obsolete index or its source changed before retirement".into());
     }
     drop(main);
@@ -87,24 +92,29 @@ fn verify_owned(db: &Connection, scope: &Scope, directory: FileId) -> Result<()>
         let saved: State = serde_json::from_str(&saved)?;
         if saved.root_id != 1
             || key(&saved.root) != scope.root_key
-            || !matches!(saved.source, Source::Live { directory: stored, .. } if stored == directory)
+            || !matches!(saved.source, Source::Live { directory: stored, network, .. }
+                if stored == directory && network == scope.is_network())
         {
             return Err("The obsolete index belongs to a different source".into());
         }
     } else {
         // An interrupted first build published just its schema. A partially
         // populated store with no source binding cannot establish ownership.
-        let postings = if version == FORMAT_VERSION { "postings" } else { "gram_blocks" };
-        let empty: bool = db.query_row(
-            &format!("SELECT NOT EXISTS(SELECT 1 FROM snapshot)
-                AND NOT EXISTS(SELECT 1 FROM nodes)
-                AND NOT EXISTS(SELECT 1 FROM {postings})
-                AND NOT EXISTS(SELECT 1 FROM gram_counts)"),
-            [],
-            |row| row.get(0),
-        )?;
-        if !empty {
-            return Err("The obsolete index has entries but no source binding".into());
+        let tables: &[&str] = match version {
+            FORMAT_VERSION => &["snapshot", "nodes", "postings", "gram_counts"],
+            PACKED_V7_LIVE_FORMAT_VERSION => &[
+                "snapshot", "packed_meta", "node_blocks", "block_grams",
+                "block_bloom", "live_nodes", "live_tombstones",
+            ],
+            _ => &["snapshot", "nodes", "gram_blocks", "gram_counts"],
+        };
+        for table in tables {
+            let populated: bool = db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get(0),
+            )?;
+            if populated {
+                return Err("The obsolete index has entries but no source binding".into());
+            }
         }
     }
     Ok(())
