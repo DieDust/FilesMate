@@ -434,14 +434,43 @@ impl Browser {
             };
             f32::from(w.text_system().shape_line(value.to_owned().into(), px(t.font_size), &[run], None).width)
         };
-        let device_cap = (width * 0.23).clamp(42., 160.);
-        let root_cap = (width * 0.24).clamp(52., 180.);
-        let available = width - 3. * 22. - 5. * 4. - 2. * (t.gap * 0.65).max(5.) - 16.;
-        let leading = text_width(&title).min(device_cap) + text_width(&active_root_label).min(root_cap)
-            + 52. + if has_multiple_roots { 24. } else { 0. };
+        let gap = 2.;
+        let segment_chrome = 20.;
+        let overflow_width = 28.;
+        let available =
+            (width - 4. * 22. - 6. * 4. - 2. * (t.gap * 0.65).max(5.) - 8.).max(0.);
+        let leading_chrome = 43.
+            + if has_multiple_roots {
+                if segments.is_empty() { 12. } else { 26. }
+            } else {
+                0.
+            };
+        let device_width = text_width(&title).min(160.);
+        let root_width = text_width(&active_root_label).min(180.);
+        let segment_widths: Vec<_> = segments.iter().map(|(name, _)| text_width(name)).collect();
+        let path_width: f32 = segment_widths.iter().map(|width| width + segment_chrome + gap).sum();
+        let shows_overflow =
+            segments.len() > 1 && leading_chrome + device_width + root_width + path_width > available;
+        let last_reserve = segment_widths.last().map_or(0., |width| {
+            (width + segment_chrome + gap).min(available * 0.48)
+        });
+        let leading_text = (available - leading_chrome - last_reserve
+            - if shows_overflow { overflow_width } else { 0. })
+            .max(0.);
+        let device_cap = (leading_text - root_width).max(leading_text * 0.48).min(device_width);
+        let root_cap = (leading_text - device_cap).min(root_width);
+        let leading = leading_chrome + device_cap + root_cap;
         let mut widths = vec![leading];
-        widths.extend(segments.iter().map(|(name, _)| text_width(name) + 20.));
-        let first_visible = crate::host_chrome::breadcrumb_suffix(&widths, 2., 28., available).saturating_sub(1);
+        widths.extend(segment_widths.iter().map(|width| width + segment_chrome));
+        let first_visible =
+            crate::host_chrome::breadcrumb_suffix(&widths, gap, overflow_width, available)
+                .saturating_sub(1);
+        let suffix_width: f32 = segment_widths[first_visible..]
+            .iter().rev().skip(1)
+            .map(|width| width + segment_chrome + gap).sum();
+        let last_width = (available - leading - suffix_width - segment_chrome - gap
+            - if first_visible > 0 { overflow_width } else { 0. })
+            .max(0.);
         let peer_tooltip = if proto.is_empty() {
             title.clone()
         } else {
@@ -635,7 +664,7 @@ impl Browser {
                                     div()
                                         .id("remote-crumb-root")
                                         .flex_none()
-                                        .max_w(px(root_cap + 10.))
+                                        .max_w(px(root_cap + 10. + if has_multiple_roots && !has_segs { 12. } else { 0. }))
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(radii.row))
@@ -701,25 +730,30 @@ impl Browser {
                                 })
                                 .children(segments.iter().enumerate().skip(first_visible).map(|(idx, (name, full_rel))| {
                                     let is_last = idx + 1 == segments.len();
+                                    let label_width = if is_last {
+                                        segment_widths[idx].min(last_width)
+                                    } else {
+                                        segment_widths[idx]
+                                    };
                                     let rid = root_for_crumb.clone();
                                     let rel_go = full_rel.clone();
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap(px(2.))
-                                        .min_w_0()
-                                        .when(!is_last, |chip| chip.flex_none())
+                                        .flex_none()
                                         .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
                                         .child(
                                             div()
                                                 .id(("remote-crumb-seg", idx))
-                                                .min_w_0()
+                                                .flex_none()
+                                                .w(px(label_width + 8.))
                                                 .px(px(4.))
                                                 .py(px(1.))
                                                 .rounded(px(radii.row))
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(hover_ctrl))
-                                                                                                .text_size(px(t.font_size))
+                                                .text_size(px(t.font_size))
                                                 .text_color(rgb(if is_last && remote_active {
                                                     t.text
                                                 } else {
@@ -744,7 +778,7 @@ impl Browser {
                                     div()
                                         .id("remote-addr-blank-edit")
                                         .flex_1()
-                                        .min_w(px(16.))
+                                        .min_w(px(4.))
                                         .h_full()
                                         .cursor_text()
                                         .tooltip(move |_, cx| {
