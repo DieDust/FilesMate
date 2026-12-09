@@ -5,8 +5,8 @@ use std::{collections::HashMap, fs::OpenOptions, os::windows::fs::OpenOptionsExt
 
 const DIRECTORY_BATCH: usize = 4096;
 const DIRECTORY_WORKERS: usize = 8;
-const DIRECTORY_PATH_BUDGET: usize = 32 * 1024 * 1024;
-const DIRECTORY_LAYOUT_BUDGET: usize = 192 * 1024 * 1024;
+const DIRECTORY_PATH_BUDGET: usize = 16 * 1024 * 1024;
+const DIRECTORY_LAYOUT_BUDGET: usize = 96 * 1024 * 1024;
 
 pub(super) struct Build {
     pub(super) entries: i64,
@@ -37,10 +37,8 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
                 },
             )?))?;
         if let Some(progress) = &progress { progress.publish(LivePhase::Finalizing, scanned); }
-        writer.postings.finish()?;
-        let entries = writer.node_delta;
+        let entries = writer.finish_fresh(shared)? as i64;
         drop(writer);
-        create_child_lookup(db)?;
         prepare_reconciliation(db)?;
         let mut repair = Writer::new(db, false)?;
         let (cursor, repaired) = journal::replay_baseline(scope, shared, start, |changes| {
@@ -48,10 +46,9 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
             if repair.incomplete { return Err("Could not completely reconcile the volume baseline".into()); }
             Ok(observed)
         })?;
-        repair.postings.finish()?;
         let entries = entries.checked_add(repair.node_delta).ok_or("Invalid volume baseline count")?;
         drop(repair);
-        db.execute_batch("DROP TABLE live_seen; DROP TABLE live_prune;")?;
+        db.execute_batch("DROP TABLE IF EXISTS live_seen;")?;
         Ok(Build { entries, changed: true, skipped: scanned.saturating_add(repaired), cursor })
     })();
     match build {
@@ -326,7 +323,7 @@ mod tests {
         let _denied = DeniedFixtureAccess::add(&fixture, &blocked, "RD");
         let shared = Shared { stop: AtomicBool::new(false), state: Mutex::new(Vec::new()), wake: Condvar::new() };
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(include_str!("schema_v7.sql")).unwrap();
         let mut writer = Writer::new(&db, true).unwrap();
         let skipped = write_names(&scope, root, &shared, DIRECTORY_LAYOUT_BUDGET,
             |parent, name, attrs, _| writer.observe(parent, name, attrs, &shared, None).map(|(id, _)| id),
@@ -336,17 +333,29 @@ mod tests {
             }
             Ok(())
         }).unwrap();
-        writer.postings.finish().unwrap();
-        assert_eq!(writer.node_delta, 4);
+        let emitted = writer.finish_fresh(&shared).unwrap();
+        assert_eq!(emitted, 4);
         assert_eq!(skipped, 2);
         drop(writer);
-        create_child_lookup(&db).unwrap();
-        ensure_distinct_paths(&db).unwrap();
-        let mut rows = db.prepare("SELECT parent, CAST(name AS TEXT) FROM nodes ORDER BY id").unwrap();
-        let names = rows.query_map([], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)))
-            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert_eq!(names, [(ROOT_ID, "visible".into()), (ROOT_ID, "blocked".into()),
-            (ROOT_ID + 1, "report-first.txt".into()), (ROOT_ID, "report-alias.txt".into())]);
+        let mut names = Vec::new();
+        packed::for_each_live_node(&db, || Ok(()), |_id, parent, raw, _attrs| {
+            names.push((parent, std::str::from_utf8(raw)?.to_owned()));
+            Ok(())
+        }).unwrap();
+        // Directories are sorted by name under ROOT_ID: blocked (id=2), visible (id=3).
+        let visible_dir_id = {
+            let mut lookup = packed::PackedLookup::new(&db).unwrap();
+            lookup.find_child(ROOT_ID, b"visible", &HashSet::new()).unwrap().unwrap().0
+        };
+        names.sort();
+        let mut expected_db = vec![
+            (ROOT_ID, "visible".into()),
+            (ROOT_ID, "blocked".into()),
+            (visible_dir_id, "report-first.txt".into()),
+            (ROOT_ID, "report-alias.txt".into()),
+        ];
+        expected_db.sort();
+        assert_eq!(names, expected_db);
 
         let mut streamed = Vec::new();
         let skipped = capture_names(&scope, root, &shared, 64 * 1024 * 1024,

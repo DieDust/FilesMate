@@ -14,6 +14,7 @@ fm-index.workspace = true
 fm-preview.workspace = true
 
 rusqlite.workspace = true
+flate2 = "=1.1.10"
 serde_json.workspace = true
 serde.workspace = true
 sha2 = "=0.10.9"

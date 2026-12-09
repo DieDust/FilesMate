@@ -32,28 +32,30 @@ impl Catalog {
         };
         {
             let _reads = io_budget::catalog_read_scope();
-            let mut query = db.prepare(
-                "SELECT id, parent, name_hash, attributes, name
-                 FROM nodes NOT INDEXED WHERE id > ?1 ORDER BY id",
+            packed::for_each_live_node(
+                db,
+                || shared.checkpoint(),
+                |id, parent, name, attributes| {
+                    if id <= ROOT_ID {
+                        return Ok(());
+                    }
+                    if catalog.rows.len().is_multiple_of(4096) {
+                        shared.checkpoint()?;
+                    }
+                    baseline::reserve(&mut catalog.rows, 1, &mut budget)?;
+                    baseline::reserve(&mut catalog.names, name.len(), &mut budget)?;
+                    catalog.rows.push(StoredName {
+                        parent,
+                        id,
+                        offset: u32::try_from(catalog.names.len())?,
+                        length: u32::try_from(name.len())?,
+                        hash: name_hash(name),
+                        attributes,
+                    });
+                    catalog.names.extend_from_slice(name);
+                    Ok(())
+                },
             )?;
-            let mut rows = query.query([ROOT_ID])?;
-            while let Some(row) = rows.next()? {
-                if catalog.rows.len().is_multiple_of(4096) {
-                    shared.checkpoint()?;
-                }
-                let name = row.get_ref(4)?.as_blob()?;
-                baseline::reserve(&mut catalog.rows, 1, &mut budget)?;
-                baseline::reserve(&mut catalog.names, name.len(), &mut budget)?;
-                catalog.rows.push(StoredName {
-                    parent: row.get(1)?,
-                    id: row.get(0)?,
-                    offset: u32::try_from(catalog.names.len())?,
-                    length: u32::try_from(name.len())?,
-                    hash: row.get(2)?,
-                    attributes: row.get(3)?,
-                });
-                catalog.names.extend_from_slice(name);
-            }
         }
         catalog
             .rows
@@ -91,17 +93,17 @@ impl Catalog {
         Ok(None)
     }
 
-    fn stage_missing(self, db: &Connection, shared: &Shared) -> Result<()> {
-        let mut stage = db.prepare("INSERT INTO live_prune VALUES (?1)")?;
+    fn missing_ids(self, shared: &Shared) -> Result<Vec<u64>> {
+        let mut missing = Vec::new();
         for (index, row) in self.rows.into_iter().enumerate() {
             if index.is_multiple_of(4096) {
                 shared.checkpoint()?;
             }
             if row.id & SEEN == 0 {
-                stage.execute([row.id])?;
+                missing.push(row.id);
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }
 
@@ -197,10 +199,9 @@ fn recover(
             .recovery_catalog
             .take()
             .expect("active index recovery");
-        catalog.stage_missing(db, shared)?;
-        writer.remove_pruned(shared)?;
+        let missing = catalog.missing_ids(shared)?;
+        writer.remove_missing_ids(missing, shared)?;
         let (cursor, repaired) = writer.replay_recovery(scope, shared, root.volume, start)?;
-        writer.postings.finish()?;
         Ok(Build {
             entries: writer.node_delta,
             changed: writer.changed,

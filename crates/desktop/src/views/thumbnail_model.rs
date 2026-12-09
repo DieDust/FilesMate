@@ -5,7 +5,7 @@ use fm_application::view_thumbnails::{FolderFileTypes, FolderOccupancy};
 
 pub const MAX_ROWS: usize = DIRECTORY_PAGE * DIRECTORY_UI_PAGES;
 pub const MAX_IMAGES_PER_FOLDER: usize = 3;
-pub const MAX_RESIDENT_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_RESIDENT_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 1_000_000;
 // Original plus at most one presentation crop, including retired leases.
 pub const MAX_RETAINED_IMAGE_BYTES: usize = 2 * MAX_IMAGE_BYTES;

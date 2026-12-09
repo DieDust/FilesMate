@@ -88,9 +88,7 @@ fn retains_the_old_snapshot_until_the_new_layout_and_real_journal_are_confirmed(
     .unwrap();
     let pinned = old_reader.transaction().unwrap();
     let retained_id = node(&pinned, &kept).unwrap();
-    let old_entries: u64 = pinned
-        .query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))
-        .unwrap();
+    let old_entries: u64 = packed::count_live_entries(&pinned).unwrap();
     assert!(node(&pinned, &before).is_some());
     assert!(node(&pinned, &after).is_none());
     let before_state = state(&pinned).unwrap();
@@ -398,11 +396,14 @@ fn layout_name(path: &Path) -> LayoutName {
 }
 
 fn node(db: &Connection, path: &Path) -> Option<u64> {
-    db.query_row(
-        "SELECT id FROM nodes WHERE name = ?1",
-        [filename_key(path.file_name().unwrap()).as_ref()],
-        |row| row.get(0),
-    )
-    .optional()
-    .unwrap()
+    let wanted = filename_key(path.file_name().unwrap());
+    let mut found = None;
+    packed::for_each_live_node(db, || Ok(()), |id, _parent, raw, _attrs| {
+        if found.is_none() && raw == wanted.as_ref() {
+            found = Some(id);
+        }
+        Ok(())
+    })
+    .unwrap();
+    found
 }

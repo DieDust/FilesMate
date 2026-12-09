@@ -1542,6 +1542,7 @@ dependencies = [
 name = "fm-application"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "fm-contracts",
  "fm-directory",
  "fm-index",
@@ -1587,6 +1588,7 @@ name = "fm-index"
 version = "0.1.0"
 dependencies = [
  "filesmate-compact-index-slice",
+ "flate2",
  "fm-contracts",
  "fm-directory",
  "fm-guarded-sql",

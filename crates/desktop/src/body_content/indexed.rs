@@ -48,6 +48,13 @@ pub(crate) fn source_epoch() -> Option<u64> {
     None
 }
 
+pub(super) fn clear_idle_cache(all: bool) {
+    #[cfg(feature = "experimental-native-filename-index")]
+    persistent::clear_idle(all);
+    #[cfg(not(feature = "experimental-native-filename-index"))]
+    let _ = all;
+}
+
 struct CandidateSet {
     entries: Vec<Entry>,
     partial: bool,

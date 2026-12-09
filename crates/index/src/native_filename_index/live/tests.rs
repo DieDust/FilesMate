@@ -204,7 +204,9 @@ fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
     }
     if matches!(
         version,
-        TRIGRAM_LIVE_FORMAT_VERSION | PREVIOUS_LIVE_FORMAT_VERSION
+        TRIGRAM_LIVE_FORMAT_VERSION
+            | PREVIOUS_LIVE_FORMAT_VERSION
+            | COMPACT_V6_LIVE_FORMAT_VERSION
     ) {
         tx.execute_batch("DELETE FROM gram_blocks; DELETE FROM gram_counts;")
             .unwrap();
@@ -256,6 +258,7 @@ fn obsolete_live_cache_is_replaced_from_disk_in_the_same_storage() {
         BLOCK_LIVE_FORMAT_VERSION,
         TRIGRAM_LIVE_FORMAT_VERSION,
         PREVIOUS_LIVE_FORMAT_VERSION,
+        COMPACT_V6_LIVE_FORMAT_VERSION,
     ] {
         let fixture = Fixture::new();
         let root = fixture.root("upgrade-source");
@@ -274,7 +277,7 @@ fn obsolete_live_cache_is_replaced_from_disk_in_the_same_storage() {
         let index = LiveIndex::start(vec![root.clone()]).unwrap();
         wait_for(|| ready(&index));
         let compact = Snapshot::open(&root.storage).unwrap();
-        assert!(compact.1 == PostingLayout::Compact);
+        assert!(compact.1 == PostingLayout::Packed);
         assert_eq!(
             compact
                 .0
@@ -356,13 +359,10 @@ fn colliding_filenames_and_hard_links_keep_independent_paths() {
     let snapshot = Snapshot::open(&root.storage).unwrap();
     assert_eq!(results(&snapshot, "costarring"), [first.clone()]);
     assert_eq!(results(&snapshot, "liquid"), [other.clone()]);
-    let same_projection: i64 = snapshot
-        .0
-        .query_row("SELECT count(DISTINCT name_hash) FROM nodes", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(same_projection, 1);
+    assert_eq!(
+        packed::name_hash(b"costarring.txt"),
+        packed::name_hash(b"liquid.txt")
+    );
     fs::remove_file(first).unwrap();
     wait_for(|| results(&snapshot, "costarring").is_empty());
     assert_eq!(results(&snapshot, "liquid"), [other.clone()]);
@@ -560,11 +560,11 @@ fn recent_names_survive_reopen_and_merge_without_rewriting_packed_postings_on_ea
     });
     store::update(&scope, Job::Full, 0, shared.clone()).unwrap();
     let original = Snapshot::open(&root.storage).unwrap();
-    let packed_count = |snapshot: &Snapshot| -> i64 {
-        snapshot.0.query_row("SELECT sum(hits) FROM gram_counts", [], |row| row.get(0)).unwrap()
+    let packed_blocks = |snapshot: &Snapshot| -> i64 {
+        snapshot.0.query_row("SELECT count(*) FROM node_blocks", [], |row| row.get(0)).unwrap()
     };
-    let before = packed_count(&original);
-    assert!(!postings::delta::exists(&original.0).unwrap());
+    let before = packed_blocks(&original);
+    assert_eq!(packed::delta_count(&original.0).unwrap(), 0);
     let change = |path: &Path| {
         let changes = BTreeMap::from([(path.to_owned(), Change { structural: true, ..Default::default() })]);
         store::update(&scope, Job::Changes(Arc::new(Batch::Paths(changes))), 0, shared.clone()).unwrap();
@@ -578,8 +578,8 @@ fn recent_names_survive_reopen_and_merge_without_rewriting_packed_postings_on_ea
     change(&transient);
     fs::remove_file(&transient).unwrap();
     change(&transient);
-    assert_eq!(packed_count(&original), before);
-    assert_eq!(postings::delta::count(&original.0).unwrap(), 2);
+    assert_eq!(packed_blocks(&original), before);
+    assert_eq!(packed::delta_count(&original.0).unwrap(), 2);
     drop(original);
 
     let snapshot = Snapshot::open(&root.storage).unwrap();
@@ -589,6 +589,7 @@ fn recent_names_survive_reopen_and_merge_without_rewriting_packed_postings_on_ea
     assert!(results(&snapshot, "scratch-ephemeral").is_empty());
     let revision = snapshot.revision().unwrap();
     assert_eq!(store::merge_postings(&scope, &shared).unwrap(), 0);
+    assert_eq!(packed::delta_count(&snapshot.0).unwrap(), 0);
     assert_eq!(snapshot.revision().unwrap(), revision);
     assert_eq!(results(&snapshot, "鲜见"), [new]);
     assert!(results(&snapshot, "original-qax").is_empty());

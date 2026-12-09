@@ -337,7 +337,7 @@ fn byte_and_item_cache_limits_evict_oldest() {
         assert!(state.bytes <= CACHE_BYTES);
         assert!(state.cache.len() <= CACHE_ITEMS);
     }
-    assert_eq!(state.cache.len(), 16);
+    assert_eq!(state.cache.len(), CACHE_BYTES / 1_000_000);
     for i in 40..200 {
         let key = Key {
             id: FileId {

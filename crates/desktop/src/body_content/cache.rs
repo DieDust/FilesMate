@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FILES: usize = 384;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILES: usize = 192;
 const MAX_AGE: Duration = Duration::from_secs(90);
 
 #[derive(PartialEq, Eq)]
@@ -73,4 +73,18 @@ pub(super) fn store(version: Version, text: Arc<str>, pdf_pages: usize) {
     }
     cache.bytes += text.len();
     cache.records.push_back(Record { version, text, pdf_pages, last_use: Instant::now() });
+}
+
+pub(super) fn clear_idle(all: bool) {
+    let Ok(mut cache) = TEXT.lock() else { return; };
+    if all {
+        cache.records.clear();
+        cache.records.shrink_to_fit();
+        cache.bytes = 0;
+        return;
+    }
+    let now = Instant::now();
+    while cache.records.front().is_some_and(|record| now.duration_since(record.last_use) > MAX_AGE) {
+        cache.discard_oldest();
+    }
 }

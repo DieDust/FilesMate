@@ -249,7 +249,9 @@ impl TransferHandle {
             .name("fm-transfer-rt".into())
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(1)
+                    .max_blocking_threads(4)
+                    .thread_keep_alive(Duration::from_secs(10))
                     .enable_all()
                     .build()
                 {

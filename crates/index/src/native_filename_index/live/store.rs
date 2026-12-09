@@ -4,7 +4,7 @@ use super::directory_listing::{Buffers, Listing};
 use super::*;
 use crate::ntfs_backend::Cursor;
 use rusqlite::{Statement, config::DbConfig, hooks::Wal};
-use std::{borrow::Cow, cell::Cell, collections::BTreeSet};
+use std::{borrow::Cow, cell::Cell, collections::{BTreeSet, VecDeque}};
 
 #[path = "layout_baseline.rs"]
 pub(super) mod layout_baseline;
@@ -12,7 +12,6 @@ pub(super) mod layout_baseline;
 mod layout_recovery;
 
 const ROOT_ID: u64 = 1;
-const PRUNE_BATCH: usize = 256;
 const WALK_CACHE_BYTES: usize = 1024 * 1024;
 const JOURNAL_WALK_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -45,13 +44,23 @@ pub(super) fn checkpoint_wal(scope: &Scope, shared: &Shared) -> Result<bool> {
     if store_format(&db)? != (APPLICATION_ID, LIVE_FORMAT_VERSION) {
         return Ok(true);
     }
-    // A passive checkpoint gives active readers their snapshot and never
-    // waits for them. Retry a partial checkpoint on a later idle slice.
+    // First pass copies frames without blocking active readers.
     let (busy, log, copied): (i32, i32, i32) =
         db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    Ok(busy == 0 && copied >= log)
+    if busy != 0 || copied < log {
+        return Ok(false);
+    }
+    // Truncate the WAL file back to 0 bytes so idle stores do not retain
+    // tens or hundreds of megabytes of dead WAL frames on disk. Because
+    // busy_timeout is 0 on this connection, TRUNCATE never waits on readers.
+    let (trunc_busy, trunc_log, trunc_copied): (i32, i32, i32) =
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    let _ = db.execute_batch("PRAGMA incremental_vacuum;");
+    Ok(trunc_busy == 0 && trunc_copied >= trunc_log && !has_wal(scope))
 }
 
 fn at_path(
@@ -100,7 +109,7 @@ pub(super) fn update(scope: &Scope, job: Job, index: usize, shared: Arc<Shared>)
 pub(super) fn posting_backlog(scope: &Scope) -> Result<usize> {
     require_physical_storage(&scope.root.storage)?;
     let snapshot = Snapshot::open(&scope.root.storage)?;
-    postings::delta::count(&snapshot.0)
+    packed::delta_count(&snapshot.0)
 }
 
 pub(super) fn merge_postings(scope: &Scope, shared: &Shared) -> Result<usize> {
@@ -115,9 +124,10 @@ pub(super) fn merge_postings(scope: &Scope, shared: &Shared) -> Result<usize> {
     if !compatible(&saved, scope, directory) {
         return Err("Filename index source changed before posting maintenance".into());
     }
-    let remaining = postings::delta::merge(&tx, || shared.checkpoint())?;
+    let remaining = packed::compact(&tx, || shared.checkpoint())?;
     shared.checkpoint()?;
     tx.commit()?;
+    let _ = db.execute_batch("PRAGMA incremental_vacuum;");
     Ok(remaining)
 }
 
@@ -277,7 +287,6 @@ pub(super) fn publish(
     let bulk = if fresh && matches!(&job, Job::Full) && let Some(start) = checkpoint.clone() {
         layout_baseline::try_build(&tx, scope, directory, &shared, start, progress.as_mut())?
     } else { recovered };
-    let completed_bulk = bulk.is_some();
     let checkpoint = if recover_gap && bulk.is_none() {
         // The layout attempt can take longer than the retained log interval.
         Some(journal::initial_cursor(scope).ok_or("NTFS change journal unavailable for index recovery")?)
@@ -335,18 +344,18 @@ pub(super) fn publish(
             let (cursor, repaired) = writer.replay_recovery(scope, &shared, directory.volume, start)?;
             (skipped.saturating_add(repaired), Some(cursor))
         } else { (skipped, checkpoint) };
-        writer.postings.finish()?;
-        (skipped, writer.changed, writer.node_delta, writer.incomplete, checkpoint)
+        let node_delta = if fresh {
+            writer.finish_fresh(&shared)? as i64
+        } else {
+            writer.node_delta
+        };
+        (skipped, writer.changed, node_delta, writer.incomplete, checkpoint)
     };
     // A partially read directory cannot establish a complete journal
     // baseline. Definite missing or inaccessible subtrees are pruned below.
     let checkpoint = checkpoint.filter(|_| !incomplete);
     let changed = changed || scope_changed;
     shared.checkpoint()?;
-    if fresh {
-        if !completed_bulk { create_child_lookup(&tx)?; }
-        ensure_distinct_paths(&tx)?;
-    }
     let prior_cursor = previous.as_ref().and_then(saved_cursor);
     let previous_entries = previous.as_ref().and_then(|saved| saved.indexed_entries);
     let persist_cursor = persist_cursor_only || changed || previous_entries.is_none();
@@ -372,9 +381,7 @@ pub(super) fn publish(
     let indexed_entries = if fresh || previous_entries.is_some() {
         previous_entries.unwrap_or(0).checked_add_signed(node_delta).ok_or("Invalid live index count")?
     } else {
-        // Populate the count once for existing v6 databases using the narrow
-        // child index. Later writes maintain it alongside the cursor.
-        tx.query_row("SELECT count(*) FROM nodes INDEXED BY live_children", [], |row| row.get(0))?
+        packed::count_live_entries(&tx)?
     };
     let synced_at = scope.is_network().then(now_unix_ms);
     if changed || cursor_changed || previous_entries.is_none() || scope.is_network() {
@@ -419,7 +426,7 @@ pub(super) fn publish(
         .into());
     }
     shared.checkpoint()?;
-    let posting_backlog = postings::delta::count(&tx)?;
+    let posting_backlog = packed::delta_count(&tx)?;
     if recover_gap {
         journal::verify_cursor(scope, cursor.as_ref().ok_or("Missing recovered NTFS checkpoint")?)?;
     }
@@ -450,18 +457,12 @@ pub(super) fn publish(
 
 fn prepare_reconciliation(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TEMP TABLE live_seen (
+        "CREATE TEMP TABLE IF NOT EXISTS live_seen (
             parent INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (parent, id)
          ) WITHOUT ROWID;
-         CREATE TEMP TABLE live_prune (id INTEGER PRIMARY KEY);
+         DELETE FROM live_seen;
          PRAGMA temp.cache_size = -8192;",
     )?;
-    Ok(())
-}
-
-fn create_child_lookup(db: &Connection) -> Result<()> {
-    db.execute_batch("DROP TABLE live_gram_stage;
-        CREATE INDEX live_children ON nodes (parent, name_hash);")?;
     Ok(())
 }
 
@@ -479,30 +480,6 @@ fn saved_cursor(state: &State) -> Option<Cursor> {
         journal_id: checkpoint.journal_id,
         next_usn: checkpoint.next_usn,
     })
-}
-
-fn ensure_distinct_paths(db: &Connection) -> Result<()> {
-    // The compact lookup holds only a fingerprint. A transient repeat from
-    // filesystem enumeration is an error only when the full names agree.
-    let duplicate = db
-        .prepare(
-            "WITH collisions AS (
-                SELECT parent, name_hash FROM nodes INDEXED BY live_children
-                GROUP BY parent, name_hash HAVING count(*) > 1
-             )
-             SELECT 1 FROM collisions AS c
-             CROSS JOIN nodes AS n INDEXED BY live_children
-                 ON n.parent = c.parent AND n.name_hash = c.name_hash
-             CROSS JOIN nodes AS other INDEXED BY live_children
-                 ON other.parent = c.parent AND other.name_hash = c.name_hash
-                 AND other.id > n.id AND other.name = n.name
-             LIMIT 1",
-        )?
-        .exists([])?;
-    if duplicate {
-        return Err("A live filename changed during initial enumeration".into());
-    }
-    Ok(())
 }
 
 struct ScanProgress<'a> {
@@ -606,12 +583,15 @@ fn writer_connection(scope: &Scope, directory: FileId) -> Result<(Connection, bo
         r.get(0)
     })?;
     if app == 0 && version == 0 && empty {
+        // Enable incremental auto-vacuum before creating any tables so future
+        // compactions return freed pages to the OS without rewriting the file.
+        db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
         // The marker and empty schema commit together. On interruption the
         // same owned path is safe to resume without losing a previous view.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", LIVE_FORMAT_VERSION)?;
-        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.execute_batch(include_str!("schema_v7.sql"))?;
         tx.commit()?;
     } else if app != APPLICATION_ID
         || version != LIVE_FORMAT_VERSION
@@ -627,6 +607,10 @@ fn writer_connection(scope: &Scope, directory: FileId) -> Result<(Connection, bo
     let fresh = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM snapshot)", [], |row| {
         row.get(0)
     })?;
+    if fresh && fs::metadata(&file).is_ok_and(|meta| meta.len() > 256 * 1024) {
+        // Reclaim dead pages left behind by an interrupted first build.
+        let _ = db.execute_batch("VACUUM;");
+    }
     journal(&db, fresh)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // The hook reports the current WAL size and replaces the inline
@@ -640,10 +624,7 @@ fn writer_connection(scope: &Scope, directory: FileId) -> Result<(Connection, bo
     ",
     )?;
     if fresh {
-        // The first build reads its new pages again to create the child
-        // lookup. Keep a bounded cache during that build to avoid a disk
-        // round trip for pages it has just produced.
-        db.execute_batch("PRAGMA cache_size = -12288; PRAGMA temp.cache_size = -8192;")?;
+        db.execute_batch("PRAGMA cache_size = -8192; PRAGMA temp.cache_size = -8192;")?;
     }
     Ok((db, fresh))
 }
@@ -723,11 +704,15 @@ impl ChildCache {
 
 struct Writer<'db> {
     db: &'db Connection,
-    node: Statement<'db>,
-    postings: postings::Writer<'db>,
-    child: Statement<'db>,
-    update_attributes: Statement<'db>,
+    builder: Option<packed::PackedBuilder<'db>>,
+    live_insert: Statement<'db>,
+    live_child: Statement<'db>,
+    live_delete: Statement<'db>,
+    tombstone_insert: Statement<'db>,
     reconcile: Option<Reconcile<'db>>,
+    packed_lookup: Option<packed::PackedLookup<'db>>,
+    tombstones: HashSet<u64>,
+    max_packed_id: u64,
     recovery_catalog: Option<layout_recovery::Catalog>,
     next: u64,
     node_delta: i64,
@@ -736,83 +721,87 @@ struct Writer<'db> {
 }
 
 struct Reconcile<'db> {
-    large_directory: Statement<'db>,
-    directory_children: Statement<'db>,
+    live_children: Statement<'db>,
     seen: Statement<'db>,
+    is_seen: Statement<'db>,
     finish_directory: Statement<'db>,
-    stage_prune: Statement<'db>,
-    stage_missing_children: Statement<'db>,
-    prune_batch: Statement<'db>,
-    finish_prune: Statement<'db>,
 }
 
 impl<'db> Reconcile<'db> {
     fn new(db: &'db Connection) -> Result<Self> {
         Ok(Self {
-            large_directory: db.prepare("SELECT 1 FROM nodes WHERE parent = ?1 LIMIT 1 OFFSET ?2")?,
-            directory_children: db.prepare(
-                "SELECT name, id, attributes FROM nodes INDEXED BY live_children
+            live_children: db.prepare(
+                "SELECT name, id, attributes FROM live_nodes INDEXED BY live_nodes_children
                  WHERE parent = ?1",
             )?,
             seen: db.prepare("INSERT OR IGNORE INTO live_seen VALUES (?1, ?2)")?,
+            is_seen: db.prepare("SELECT 1 FROM live_seen WHERE parent = ?1 AND id = ?2")?,
             finish_directory: db.prepare("DELETE FROM live_seen WHERE parent = ?1")?,
-            stage_prune: db.prepare("
-                INSERT INTO live_prune
-                WITH RECURSIVE missing(id) AS (
-                    SELECT id FROM nodes WHERE parent = ?1
-                        AND (?2 OR id NOT IN (SELECT id FROM live_seen WHERE parent = ?1))
-                    UNION SELECT n.id FROM nodes AS n JOIN missing AS m ON n.parent = m.id
-                ) SELECT id FROM missing
-            ")?,
-            stage_missing_children: db.prepare("
-                INSERT INTO live_prune
-                WITH RECURSIVE missing(id) AS (
-                    SELECT value FROM json_each(?1)
-                    UNION SELECT n.id FROM nodes AS n JOIN missing AS m ON n.parent = m.id
-                ) SELECT id FROM missing
-            ")?,
-            prune_batch: db.prepare(&format!("
-                SELECT n.id, {LIVE_SEARCH_TEXT} FROM live_prune AS p CROSS JOIN nodes AS n ON n.id = p.id
-                WHERE p.id > ?1 ORDER BY p.id LIMIT ?2
-            "))?,
-            finish_prune: db.prepare("DELETE FROM live_prune")?,
         })
     }
 
-    fn cache(&mut self, parent: u64, budget: usize) -> Result<Option<ChildCache>> {
+    fn cache(
+        &mut self,
+        parent: u64,
+        budget: usize,
+        packed_lookup: &mut packed::PackedLookup<'db>,
+        tombstones: &HashSet<u64>,
+    ) -> Result<Option<ChildCache>> {
         // Charge for name allocation and spare capacity as well as live rows.
         const ITEM_BYTES: usize = size_of::<CachedChild>();
         const ROW_BYTES: usize = 2 * ITEM_BYTES + 24;
         const BASE_BYTES: usize = 4 * ITEM_BYTES;
-        let limit = budget.saturating_sub(BASE_BYTES) / ROW_BYTES;
-        if limit == 0
-            || self
-                .large_directory
-                .exists(params![parent as i64, limit as i64])?
-        {
+        if budget.saturating_sub(BASE_BYTES) < ROW_BYTES {
             return Ok(None);
         }
-        // The parent index bounds the read to this folder. Sort exact name
-        // bytes once in memory rather than materializing a second ID order.
-        let mut rows = self.directory_children.query([parent as i64])?;
         let mut cache = ChildCache {
             children: Vec::new(),
             bytes: BASE_BYTES,
         };
-        while let Some(row) = rows.next()? {
-            let name: Vec<u8> = row.get(0)?;
+        let mut seen_ids = HashSet::new();
+        {
+            let mut rows = self.live_children.query([parent as i64])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get::<_, i64>(1)? as u64;
+                if tombstones.contains(&id) {
+                    continue;
+                }
+                let name: Vec<u8> = row.get(0)?;
+                cache.bytes += ROW_BYTES + name.capacity();
+                if cache.bytes > budget {
+                    return Ok(None);
+                }
+                seen_ids.insert(id);
+                cache.children.push(CachedChild {
+                    name,
+                    node: Child {
+                        id,
+                        attributes: row.get(2)?,
+                    },
+                    seen: false,
+                });
+            }
+        }
+        let mut exceeded = false;
+        packed_lookup.visit_children(parent, tombstones, |name_bytes, id, attributes| {
+            if seen_ids.contains(&id) {
+                return Ok(true);
+            }
+            let name = name_bytes.to_vec();
             cache.bytes += ROW_BYTES + name.capacity();
             if cache.bytes > budget {
-                return Ok(None);
+                exceeded = true;
+                return Ok(false);
             }
             cache.children.push(CachedChild {
                 name,
-                node: Child {
-                    id: row.get::<_, i64>(1)? as u64,
-                    attributes: row.get(2)?,
-                },
+                node: Child { id, attributes },
                 seen: false,
             });
+            Ok(true)
+        })?;
+        if exceeded {
+            return Ok(None);
         }
         cache.children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(Some(cache))
@@ -821,38 +810,68 @@ impl<'db> Reconcile<'db> {
 
 impl<'db> Writer<'db> {
     fn new(db: &'db Connection, fresh: bool) -> Result<Self> {
-        let postings = postings::Writer::for_live_store(db, fresh)?;
-        // A removed node may still appear in the packed postings until the
-        // deletion is merged. Reserve its ID until both records are gone.
-        let next_id = if fresh {
-            "SELECT coalesce(max(id),1) FROM nodes"
+        let (builder, reconcile, packed_lookup, tombstones, max_packed_id, next) = if fresh {
+            (
+                Some(packed::PackedBuilder::new(db)),
+                None,
+                None,
+                HashSet::new(),
+                ROOT_ID,
+                ROOT_ID + 1,
+            )
         } else {
-            "SELECT max((SELECT coalesce(max(id),1) FROM nodes),
-                        (SELECT coalesce(max(node),1) FROM live_posting_delta))"
+            let lookup = packed::PackedLookup::new(db)?;
+            let max_packed_id = lookup.max_packed_id().max(ROOT_ID);
+            let live_max: i64 = db.query_row(
+                "SELECT coalesce(max(id), 1) FROM live_nodes",
+                [],
+                |row| row.get(0),
+            )?;
+            let next = (live_max.max(1) as u64)
+                .max(max_packed_id)
+                .checked_add(1)
+                .ok_or("Native index has exhausted its node IDs")?;
+            let tombstones = packed::load_tombstones(db)?;
+            (
+                None,
+                Some(Reconcile::new(db)?),
+                Some(lookup),
+                tombstones,
+                max_packed_id,
+                next,
+            )
         };
-        let next = db
-            .query_row(next_id, [], |row| row.get::<_, i64>(0))?
-            .checked_add(1)
-            .ok_or("Native index has exhausted its node IDs")? as u64;
         Ok(Self {
             db,
-            node: db.prepare(
-                "INSERT INTO nodes (id,parent,name,folded,attributes,name_hash)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+            builder,
+            live_insert: db.prepare(
+                "INSERT INTO live_nodes (id, parent, name, folded, attributes, name_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET attributes = excluded.attributes",
             )?,
-            postings,
-            child: db.prepare(
-                "SELECT id, attributes FROM nodes
-                     WHERE parent = ?1 AND name_hash = ?2 AND name = ?3",
+            live_child: db.prepare(
+                "SELECT id, attributes FROM live_nodes INDEXED BY live_nodes_children
+                 WHERE parent = ?1 AND name_hash = ?2 AND name = ?3",
             )?,
-            update_attributes: db.prepare("UPDATE nodes SET attributes = ?2 WHERE id = ?1")?,
-            reconcile: (!fresh).then(|| Reconcile::new(db)).transpose()?,
+            live_delete: db.prepare("DELETE FROM live_nodes WHERE id = ?1")?,
+            tombstone_insert: db.prepare("INSERT OR IGNORE INTO live_tombstones (id) VALUES (?1)")?,
+            reconcile,
+            packed_lookup,
+            tombstones,
+            max_packed_id,
             recovery_catalog: None,
             next,
             node_delta: 0,
             changed: false,
             incomplete: false,
         })
+    }
+
+    fn finish_fresh(&mut self, shared: &Shared) -> Result<u64> {
+        let Some(builder) = self.builder.take() else {
+            return Ok(self.node_delta.max(0) as u64);
+        };
+        builder.finish(|| shared.checkpoint())
     }
 
     fn child(&mut self, parent: u64, name: &OsStr) -> Result<Option<Child>> {
@@ -864,15 +883,26 @@ impl<'db> Writer<'db> {
     }
 
     fn child_encoded(&mut self, parent: u64, name: &[u8]) -> Result<Option<Child>> {
-        self.child
+        if let Some(found) = self
+            .live_child
             .query_row(params![parent as i64, name_hash(name), name], |row| {
                 Ok(Child {
                     id: row.get::<_, i64>(0)? as u64,
                     attributes: row.get(1)?,
                 })
             })
-            .optional()
-            .map_err(Into::into)
+            .optional()?
+        {
+            if !self.tombstones.contains(&found.id) {
+                return Ok(Some(found));
+            }
+        }
+        if let Some(lookup) = &mut self.packed_lookup
+            && let Some((id, attributes)) = lookup.find_child(parent, name, &self.tombstones)?
+        {
+            return Ok(Some(Child { id, attributes }));
+        }
+        Ok(None)
     }
 
     fn observe(
@@ -884,6 +914,12 @@ impl<'db> Writer<'db> {
         cache: Option<&mut ChildCache>,
     ) -> Result<(u64, bool)> {
         let raw = filename_key(name);
+        if let Some(builder) = &mut self.builder {
+            let id = builder.add(parent, &raw, attributes)?;
+            self.node_delta += 1;
+            self.changed = true;
+            return Ok((id, true));
+        }
         let known = if let Some(catalog) = &mut self.recovery_catalog {
             match catalog.observe(parent, &raw)? {
                 Some(child) => Some(child),
@@ -898,43 +934,76 @@ impl<'db> Writer<'db> {
             None
         };
         if let Some(known) = known {
-            return self.observe_existing(known, attributes, shared);
+            return self.observe_existing(parent, name, &raw, known, attributes, shared);
         }
         let id = self.next;
         if id > i64::MAX as u64 {
             return Err("Native index has exhausted its node IDs".into());
         }
         self.next += 1;
-        let folded = fold(&name.to_string_lossy());
-        // SQLite can fold ASCII in place. Keep an override only for names
-        // that need Unicode case mapping or the lossy UTF-16 search text.
-        let stored_folded = name
-            .to_str()
-            .is_none_or(|name| !name.eq_ignore_ascii_case(&folded))
-            .then_some(folded.as_str());
-        self.node.execute(params![
-            id as i64,
-            parent as i64,
-            raw.as_ref(),
-            stored_folded,
-            attributes,
-            name_hash(&raw)
-        ])?;
-        self.postings.add(id, &folded)?;
+        self.upsert_live_node(id, parent, name, &raw, attributes)?;
         self.node_delta += 1;
         self.changed = true;
         Ok((id, true))
     }
 
-    fn observe_existing(&mut self, known: Child, attributes: u32, shared: &Shared) -> Result<(u64, bool)> {
+    fn upsert_live_node(
+        &mut self,
+        id: u64,
+        parent: u64,
+        name: &OsStr,
+        raw: &[u8],
+        attributes: u32,
+    ) -> Result<()> {
+        let folded = fold(&name.to_string_lossy());
+        let stored_folded = name
+            .to_str()
+            .is_none_or(|name| !name.eq_ignore_ascii_case(&folded))
+            .then_some(folded.as_str());
+        self.live_insert.execute(params![
+            id as i64,
+            parent as i64,
+            raw,
+            stored_folded,
+            attributes,
+            name_hash(raw)
+        ])?;
+        Ok(())
+    }
+
+    fn observe_existing(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        raw: &[u8],
+        known: Child,
+        attributes: u32,
+        shared: &Shared,
+    ) -> Result<(u64, bool)> {
         if known.attributes != attributes {
             if physical_directory(known.attributes) && !physical_directory(attributes) {
                 self.prune(known.id, true, shared)?;
             }
-            self.update_attributes.execute(params![known.id as i64, attributes])?;
+            self.upsert_live_node(known.id, parent, name, raw, attributes)?;
             self.changed = true;
         }
         Ok((known.id, !physical_directory(known.attributes)))
+    }
+
+    fn delete_single_node(&mut self, id: u64) -> Result<bool> {
+        let deleted_live = self.live_delete.execute([id as i64])? > 0;
+        let tombstoned = if id <= self.max_packed_id && self.tombstones.insert(id) {
+            self.tombstone_insert.execute([id as i64])?;
+            true
+        } else {
+            false
+        };
+        if deleted_live || tombstoned {
+            self.node_delta -= 1;
+            self.changed = true;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn replay_recovery(
@@ -1022,9 +1091,7 @@ impl<'db> Writer<'db> {
             }
             (Some(false), Err(error)) if error.kind() == io::ErrorKind::NotFound => {
                 let Some(node) = known else { return Ok(false) };
-                self.postings.remove(node.id, &fold(&name.to_string_lossy()))?;
-                self.node_delta -= self.db.execute("DELETE FROM nodes WHERE id=?1", [node.id])? as i64;
-                self.changed = true;
+                self.delete_single_node(node.id)?;
                 Ok(true)
             }
             // Directories, links, unmatched names and ambiguous notifications
@@ -1118,7 +1185,7 @@ impl<'db> Writer<'db> {
             if !ordinary_file(node.attributes) {
                 return Ok(false);
             }
-            self.refresh_attributes(node, attributes)?;
+            self.refresh_attributes(parent, name, node, attributes)?;
         } else if hint.may_insert
             && fs::canonicalize(path).is_ok_and(|leaf| leaf.file_name() == Some(name))
         {
@@ -1145,14 +1212,20 @@ impl<'db> Writer<'db> {
         if physical_directory(node.attributes) != physical_directory(attributes) {
             return Ok(false);
         }
-        self.refresh_attributes(node, attributes)?;
+        self.refresh_attributes(id, name, node, attributes)?;
         Ok(true)
     }
 
-    fn refresh_attributes(&mut self, node: Child, attributes: u32) -> Result<()> {
+    fn refresh_attributes(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        node: Child,
+        attributes: u32,
+    ) -> Result<()> {
         if node.attributes != attributes {
-            self.update_attributes
-                .execute(params![node.id as i64, attributes])?;
+            let raw = filename_key(name);
+            self.upsert_live_node(node.id, parent, name, &raw, attributes)?;
             self.changed = true;
         }
         Ok(())
@@ -1285,8 +1358,9 @@ impl<'db> Writer<'db> {
     }
 
     fn cache_frame(&mut self, frame: &mut Frame, budget: &mut usize) -> Result<()> {
-        if self.recovery_catalog.is_none() && let Some(reconcile) = &mut self.reconcile
-            && let Some(cache) = reconcile.cache(frame.id, *budget)?
+        if self.recovery_catalog.is_none()
+            && let (Some(reconcile), Some(packed)) = (&mut self.reconcile, &mut self.packed_lookup)
+            && let Some(cache) = reconcile.cache(frame.id, *budget, packed, &self.tombstones)?
         {
             *budget -= cache.bytes;
             frame.cache = Some(cache);
@@ -1302,67 +1376,102 @@ impl<'db> Writer<'db> {
             .children
             .iter()
             .filter(|child| !child.seen)
-            .map(|child| child.node.id as i64)
+            .map(|child| (child.node.id, child.node.attributes))
             .collect::<Vec<_>>();
         if missing.is_empty() {
             return Ok(());
         }
-        // The complete cache already identified the absent children. Use
-        // just those IDs to find unreachable subtrees in the same transaction.
-        let reconcile = self
-            .reconcile
-            .as_mut()
-            .expect("cache requires a reconcile writer");
-        reconcile
-            .stage_missing_children
-            .execute([serde_json::to_string(&missing)?])?;
-        self.remove_pruned(shared)
+        self.prune_subtree(missing, shared)
+    }
+
+    fn collect_direct_children(
+        &mut self,
+        parent: u64,
+        filter_unseen: bool,
+    ) -> Result<Vec<(u64, u32)>> {
+        let mut children = Vec::new();
+        let mut seen_ids = HashSet::new();
+        if let Some(reconcile) = &mut self.reconcile {
+            let mut rows = reconcile.live_children.query([parent as i64])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get::<_, i64>(1)? as u64;
+                if self.tombstones.contains(&id) {
+                    continue;
+                }
+                let attrs: u32 = row.get(2)?;
+                seen_ids.insert(id);
+                if !filter_unseen
+                    || !reconcile
+                        .is_seen
+                        .exists(params![parent as i64, id as i64])?
+                {
+                    children.push((id, attrs));
+                }
+            }
+        }
+        if let Some(packed) = &mut self.packed_lookup {
+            let mut packed_children = Vec::new();
+            packed.visit_children(parent, &self.tombstones, |_, id, attrs| {
+                if !seen_ids.contains(&id) {
+                    packed_children.push((id, attrs));
+                }
+                Ok(true)
+            })?;
+            if filter_unseen {
+                if let Some(reconcile) = &mut self.reconcile {
+                    for (id, attrs) in packed_children {
+                        if !reconcile
+                            .is_seen
+                            .exists(params![parent as i64, id as i64])?
+                        {
+                            children.push((id, attrs));
+                        }
+                    }
+                }
+            } else {
+                children.extend(packed_children);
+            }
+        }
+        Ok(children)
     }
 
     /// Delete the entries a scan proved absent and their unreachable subtrees.
-    /// The temporary table is disk-backed. Only a small batch of names is held
-    /// in memory while their sorted posting keys are removed.
     fn prune(&mut self, id: u64, all_children: bool, shared: &Shared) -> Result<()> {
-        let Some(reconcile) = &mut self.reconcile else {
-            return Ok(());
-        };
-        if reconcile
-            .stage_prune
-            .execute(params![id as i64, all_children])?
-            == 0
-        {
+        if self.reconcile.is_none() {
             return Ok(());
         }
-        self.remove_pruned(shared)
+        let seeds = self.collect_direct_children(id, !all_children)?;
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        self.prune_subtree(seeds, shared)
     }
 
-    fn remove_pruned(&mut self, shared: &Shared) -> Result<()> {
-        let reconcile = self
-            .reconcile
-            .as_mut()
-            .expect("prune requires a reconcile writer");
-        let mut remove_node = self.db.prepare("DELETE FROM nodes WHERE id=?1")?;
-        let mut from = ROOT_ID as i64;
-        loop {
+    fn prune_subtree(&mut self, seeds: Vec<(u64, u32)>, shared: &Shared) -> Result<()> {
+        let mut queue = VecDeque::from(seeds);
+        let mut visited = HashSet::new();
+        while let Some((id, attrs)) = queue.pop_front() {
             shared.checkpoint()?;
-            let batch = reconcile
-                .prune_batch
-                .query_map(params![from, PRUNE_BATCH as i64], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if batch.is_empty() {
-                break;
+            if !visited.insert(id) {
+                continue;
             }
-            for (id, folded) in batch {
-                shared.checkpoint()?;
-                self.postings.remove(id as u64, &folded)?;
-                self.node_delta -= remove_node.execute([id])? as i64;
-                from = id;
-                self.changed = true;
+            if attrs & DIRECTORY != 0 {
+                let children = self.collect_direct_children(id, false)?;
+                queue.extend(children);
             }
+            self.delete_single_node(id)?;
         }
-        reconcile.finish_prune.execute([])?;
+        Ok(())
+    }
+
+    /// Remove an already-enumerated set of absent node IDs (used by layout recovery).
+    pub(super) fn remove_missing_ids(&mut self, ids: Vec<u64>, shared: &Shared) -> Result<()> {
+        for (idx, id) in ids.into_iter().enumerate() {
+            if idx.is_multiple_of(1024) {
+                shared.checkpoint()?;
+            }
+            self.delete_single_node(id)?;
+        }
         Ok(())
     }
 }
@@ -1416,28 +1525,28 @@ mod tests {
     #[test]
     fn compact_child_index_distinguishes_collisions_and_rejects_exact_duplicates() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
-        db.execute_batch("CREATE INDEX live_children ON nodes (parent,name_hash);").unwrap();
+        db.execute_batch(include_str!("schema_v7.sql")).unwrap();
         prepare_reconciliation(&db).unwrap();
         let name = b"costarring.txt";
         let other = b"liquid.txt";
-        let insert = |id, parent, name: &[u8], attributes| {
-            db.execute(
-                "INSERT INTO nodes VALUES(?1,?2,?3,NULL,?4,?5)",
-                params![id, parent, name, attributes, name_hash(name)],
-            )
-            .unwrap();
-        };
         assert_eq!(name_hash(name), name_hash(other));
-        insert(2, 1, name, DIRECTORY);
-        insert(3, 1, other, 0);
-        insert(4, 2, other, 0);
-        ensure_distinct_paths(&db).unwrap();
+        let mut builder = packed::PackedBuilder::new(&db);
+        let dir_id = builder.add(1, name, DIRECTORY).unwrap();
+        builder.add(1, other, 0).unwrap();
+        builder.add(dir_id, other, 0).unwrap();
+        builder.finish(|| Ok(())).unwrap();
         let mut writer = Writer::new(&db, false).unwrap();
-        assert_eq!(writer.child_encoded(1, name).unwrap().unwrap().id, 2);
-        assert_eq!(writer.child_encoded(1, other).unwrap().unwrap().id, 3);
-        assert_eq!(writer.child_encoded(2, other).unwrap().unwrap().id, 4);
-        insert(5, 1, other, 0);
-        assert!(ensure_distinct_paths(&db).is_err());
+        let dir_child = writer.child_encoded(1, name).unwrap().unwrap();
+        assert_eq!(dir_child.attributes, DIRECTORY);
+        assert!(writer.child_encoded(1, other).unwrap().is_some());
+        assert!(writer.child_encoded(dir_child.id, other).unwrap().is_some());
+
+        // Duplicate name under same parent must be rejected during packed build.
+        let db_dup = Connection::open_in_memory().unwrap();
+        db_dup.execute_batch(include_str!("schema_v7.sql")).unwrap();
+        let mut dup = packed::PackedBuilder::new(&db_dup);
+        dup.add(1, other, 0).unwrap();
+        dup.add(1, other, 0).unwrap();
+        assert!(dup.finish(|| Ok(())).is_err());
     }
 }

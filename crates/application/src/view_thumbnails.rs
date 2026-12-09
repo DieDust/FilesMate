@@ -23,8 +23,8 @@ use std::{
 pub const MAX_PENDING: usize = 128;
 pub const MAX_REQUESTS: usize = 256;
 pub const MAX_EVENTS: usize = 16;
-pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
-pub const CACHE_ITEMS: usize = 128;
+pub const CACHE_BYTES: usize = 8 * 1024 * 1024;
+pub const CACHE_ITEMS: usize = 96;
 const CACHE_IDLE_GRACE: Duration = Duration::from_secs(3);
 static PERSIST_THUMBNAILS: AtomicBool = AtomicBool::new(true);
 

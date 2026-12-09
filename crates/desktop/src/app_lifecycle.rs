@@ -21,6 +21,9 @@ struct Coordinator {
     windows: BTreeMap<isize, AnyWindowHandle>,
     registered_window: bool,
     memory_release_at: Option<Instant>,
+    next_memory_check: Instant,
+    was_actively_shown: bool,
+    last_visible_trim: Option<Instant>,
     last: Option<isize>,
     exit_started: Option<Instant>,
     observed: Option<(bool, u32, u32)>,
@@ -50,6 +53,9 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
     };
     cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(),
         registered_window: false, last: None, exit_started: None, observed: None, memory_release_at: None,
+        next_memory_check: Instant::now() + Duration::from_secs(2),
+        was_actively_shown: true,
+        last_visible_trim: None,
         drives: None, next_drive_check: Instant::now(),
         #[cfg(feature="experimental-compact-index")] compact_failure_reported:false });
     cx.spawn(async move |cx| loop {

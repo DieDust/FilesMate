@@ -1,11 +1,12 @@
 use super::Key;
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use fm_contracts::Entry;
 use fm_preview::Pixels;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,10 +14,35 @@ use std::{
 
 const PAGE_BYTES: u64 = 4096;
 const MAX_PAGES: u64 = 32_768;
-const PIXEL_BUDGET: i64 = 96 * 1024 * 1024;
+const PIXEL_BUDGET: i64 = 32 * 1024 * 1024;
 const MAX_ITEMS: i64 = 1024;
 const LIFETIME: i64 = 30 * 24 * 3600;
 const NAME: &str = "thumbnails.sqlite3";
+const COMPRESSED_MAGIC: &[u8; 4] = b"FMZ1";
+
+fn encode_pixels(bgra: &[u8]) -> Vec<u8> {
+    if bgra.len() < 256 {
+        return bgra.to_vec();
+    }
+    let mut out = Vec::with_capacity(COMPRESSED_MAGIC.len() + bgra.len() / 2);
+    out.extend_from_slice(COMPRESSED_MAGIC);
+    let mut encoder = DeflateEncoder::new(&mut out, Compression::fast());
+    if encoder.write_all(bgra).is_ok() && encoder.finish().is_ok() && out.len() < bgra.len() {
+        return out;
+    }
+    bgra.to_vec()
+}
+
+fn decode_pixels(stored: Vec<u8>, expected_len: usize) -> Option<Vec<u8>> {
+    if stored.len() == expected_len {
+        return Some(stored);
+    }
+    let payload = stored.strip_prefix(COMPRESSED_MAGIC)?;
+    let mut out = Vec::with_capacity(expected_len);
+    let mut decoder = DeflateDecoder::new(payload).take((expected_len as u64) + 1);
+    decoder.read_to_end(&mut out).ok()?;
+    (out.len() == expected_len).then_some(out)
+}
 
 pub(super) struct Cache {
     database: Connection,
@@ -117,22 +143,25 @@ impl Cache {
     pub(super) fn get(&self, wanted: &Key) -> Option<Pixels> {
         let id = key(wanted);
         let now = time();
-        let result = self.database.query_row(
+        let (width, height, stored, used): (u32, u32, Vec<u8>, i64) = self.database.query_row(
             "SELECT width,height,pixels,used FROM thumbnail
              WHERE key=?1 AND used>=?2 AND width BETWEEN 1 AND ?3 AND height BETWEEN 1 AND ?3
-             AND length(pixels)=width*height*4",
-            params![id.as_slice(), now - LIFETIME, wanted.edge],
-            |r| Ok((Pixels { width: r.get(0)?, height: r.get(1)?, bgra: r.get(2)? }, r.get::<_, i64>(3)?)),
+             AND (length(pixels)=width*height*4 OR substr(pixels,1,4)=?4)",
+            params![id.as_slice(), now - LIFETIME, wanted.edge, COMPRESSED_MAGIC.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         ).optional().ok()??;
-        if result.1 < now - 3600 {
+        let expected_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let bgra = decode_pixels(stored, expected_len)?;
+        if used < now - 3600 {
             let _ = self.database.execute("UPDATE thumbnail SET used=?1 WHERE key=?2", params![now, id.as_slice()]);
         }
-        Some(result.0)
+        Some(Pixels { width, height, bgra })
     }
 
     pub(super) fn put(&mut self, value: &Key, pixels: &Pixels) -> rusqlite::Result<()> {
         let id = key(value);
         let now = time();
+        let stored = encode_pixels(&pixels.bgra);
         let transaction = self.database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "DELETE FROM thumbnail WHERE key=?2 OR key IN
@@ -142,7 +171,7 @@ impl Cache {
         let (mut bytes, mut items): (i64, i64) = transaction.query_row(
             "SELECT coalesce(sum(length(pixels)),0),count(*) FROM thumbnail", [], |row| Ok((row.get(0)?, row.get(1)?))
         )?;
-        while bytes + pixels.bgra.len() as i64 > PIXEL_BUDGET || items >= MAX_ITEMS {
+        while bytes + stored.len() as i64 > PIXEL_BUDGET || items >= MAX_ITEMS {
             let removed: i64 = transaction.query_row(
                 "DELETE FROM thumbnail WHERE key=(SELECT key FROM thumbnail ORDER BY used,key LIMIT 1)
                  RETURNING length(pixels)", [], |row| row.get(0),
@@ -152,7 +181,7 @@ impl Cache {
         }
         transaction.execute(
             "INSERT INTO thumbnail (key,width,height,pixels,used) VALUES (?1,?2,?3,?4,?5)",
-            params![id.as_slice(), pixels.width, pixels.height, pixels.bgra, now],
+            params![id.as_slice(), pixels.width, pixels.height, stored, now],
         )?;
         transaction.commit()
     }

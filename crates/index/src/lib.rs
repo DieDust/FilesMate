@@ -4651,7 +4651,8 @@ mod entry_predicate;
 pub use entry_predicate::EntryPredicate;
 #[cfg(all(windows, feature = "experimental-compact-index", feature = "experimental-native-filename-index"))]
 pub use compact_contract_adapter::{
-    NativeEntryPredicate, native_entry_order, native_entry_plan, native_entry_predicate,
+    NativeEntryPredicate, native_entry_order, native_entry_plan, native_entry_plan_terms,
+    native_entry_predicate,
 };
 #[cfg(all(test, windows))]
 mod compact_contract_tests;

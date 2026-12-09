@@ -5,9 +5,9 @@ use gpui::RenderImage;
 use std::{collections::{HashMap,HashSet,VecDeque},future::poll_fn,
     sync::{Arc,Mutex,Condvar,atomic::{AtomicUsize,Ordering}},task::{Poll,Waker},time::{Duration,Instant}};
 const QUEUE:usize=32;
-const ENTRIES:usize=256;
-const BYTES:usize=16*1024*1024;
-const SUCCESS_TTL:Duration=Duration::from_secs(300);
+const ENTRIES:usize=192;
+const BYTES:usize=6*1024*1024;
+const SUCCESS_TTL:Duration=Duration::from_secs(180);
 const FAILURE_TTL:Duration=Duration::from_secs(30);
 pub(super) enum Lookup{Ready(Arc<RenderImage>),Pending,Fallback}
 struct Cached{image:Option<Arc<RenderImage>>,bytes:usize,touched:u64,expires:Instant}

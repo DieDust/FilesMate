@@ -1,7 +1,7 @@
 //! A warm read-only snapshot owned by the launcher. The manager uses its broker.
 use super::{Cancel, Config, wire};
 use fm_contracts::{Entry, LocatedFile, ViewOptions, path_on_volume, volume_reads};
-use fm_index::{native_entry_order, native_entry_plan, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
+use fm_index::{native_entry_order, native_entry_plan_terms, native_filename_index::{LiveChanges, Match, MemoryBaseline, Snapshot}};
 use fm_query::{categories::{Builtin, Category}, conditions::{Conditions, SearchQuery}, syntax::Flags};
 use std::{
     cmp::Ordering,
@@ -18,7 +18,8 @@ const INSPECTION_BATCH: usize = 128;
 const EARLY_INSPECTIONS: usize = 8;
 const INSPECTION_LANE_MIN: usize = 32;
 const EXTRA_INSPECTION_LANES: usize = 3;
-const READ_CACHE_IDLE: Duration = Duration::from_secs(30);
+const READ_CACHE_IDLE: Duration = Duration::from_secs(15);
+const CONNECTION_CLOSE_IDLE: Duration = Duration::from_secs(45);
 static INSPECTION_LANES: AtomicUsize = AtomicUsize::new(EXTRA_INSPECTION_LANES);
 
 pub(super) struct Source {
@@ -47,15 +48,19 @@ impl ReadView<'_> {
         }
     }
 
-    fn visit<T>(
-        &self, needle: &str, deadline: Instant,
+    fn visit_terms<T>(
+        &self, terms: &[&str], deadline: Instant,
         select: impl FnMut(&OsStr, bool) -> Option<T>,
         visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool), String> {
         match self {
-            Self::Memory(snapshot) => snapshot.visit_filtered_until_selected(needle, deadline, select, visit, cancelled),
-            Self::Durable(snapshot) => snapshot.visit_filtered_until_selected(needle, deadline, select, visit, cancelled),
+            Self::Memory(snapshot) => snapshot.visit_filtered_until_selected(
+                terms.first().copied().unwrap_or(""), deadline, select, visit, cancelled,
+            ),
+            Self::Durable(snapshot) => snapshot.visit_filtered_until_selected_terms(
+                terms, deadline, select, visit, cancelled,
+            ),
         }.map_err(|error| error.to_string())
     }
 }
@@ -120,10 +125,27 @@ impl Source {
     pub(super) fn release_idle_cache(&self, now: Instant) -> bool {
         let Ok(_read) = volume_reads().enter(&self.storage, false, &Cancel::default()) else { return false; };
         let Ok(mut reader) = self.reader.try_lock() else { return false; };
-        if !reader.last_query.is_some_and(|last| now.saturating_duration_since(last) >= READ_CACHE_IDLE) {
+        let Some(last) = reader.last_query else {
             return false;
+        };
+        let idle = now.saturating_duration_since(last);
+        if idle >= CONNECTION_CLOSE_IDLE {
+            reader.last_query = None;
+            return reader.snapshot.take().is_some();
         }
-        reader.last_query = None;
+        if idle >= READ_CACHE_IDLE {
+            return reader.snapshot.as_ref().is_some_and(|snapshot| snapshot.release_read_cache().is_ok());
+        }
+        false
+    }
+
+    pub(super) fn release_cache_now(&self, drop_connection: bool) -> bool {
+        let Ok(_read) = volume_reads().enter(&self.storage, false, &Cancel::default()) else { return false; };
+        let Ok(mut reader) = self.reader.try_lock() else { return false; };
+        if drop_connection {
+            reader.last_query = None;
+            return reader.snapshot.take().is_some();
+        }
         reader.snapshot.as_ref().is_some_and(|snapshot| snapshot.release_read_cache().is_ok())
     }
 
@@ -205,21 +227,24 @@ impl Source {
         // Apps is populated by the launcher's existing registered application catalog.
         if category.builtin == Some(Builtin::Applications) { return Ok((revision, Vec::new(), Some(0))); }
         let prepared = search_query(query, options)?;
-        let (mut needle, predicate) = native_entry_plan(&prepared, &category)?;
-        // The literal dot can make extension-only postings much smaller.
-        // The existing predicate still enforces the actual suffix and kind.
-        if let Some(extension) = prepared.text.strip_prefix("ext:")
-            && !extension.is_empty() && extension.bytes().all(|b| b.is_ascii_alphanumeric())
-            && needle.eq_ignore_ascii_case(extension)
+        let (mut terms, predicate) = native_entry_plan_terms(&prepared, &category)?;
+        // Also intersect the instant view filter if provided and pure ASCII/Han,
+        // so filtered searches skip non-matching blocks directly.
+        if !options.filter.is_empty()
+            && options
+                .filter
+                .chars()
+                .all(|c| c.is_ascii() || matches!(c, '\u{3400}'..='\u{9fff}'))
         {
-            needle.insert(0, '.');
+            terms.push(options.filter.clone());
         }
+        let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
         let order = native_entry_order(options, &prepared)?;
         let filter = options.filter.to_lowercase();
         let hidden: HashSet<_> = search.hidden.iter().copied().collect();
         let limit = query.limit as usize;
         let mut hits = BinaryHeap::with_capacity(limit);
-        let budget = if query.limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
+        let budget = if query.limit <= 51 { Duration::from_millis(450) } else { Duration::from_secs(4) };
         let deadline = Instant::now() + budget;
         let mut matched = 0usize;
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
@@ -315,8 +340,8 @@ impl Source {
                 }
             }
         }
-        let (revision, complete) = snapshot.visit(
-            &needle,
+        let (revision, complete) = snapshot.visit_terms(
+            &term_refs,
             deadline,
             |name, is_dir| {
                 let name = name.to_str()?;

@@ -204,7 +204,7 @@ impl Store {
         let mut db =
             Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
         db.busy_timeout(Duration::from_millis(250)).map_err(error)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=65536;").map_err(error)?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=65536; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;").map_err(error)?;
         if created {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)

@@ -38,9 +38,9 @@ const MAX_PENDING_DIRECTORIES: usize = 128;
 const POSTING_MERGE_DELAY: Duration = Duration::from_secs(300);
 const POSTING_MERGE_INTERVAL: Duration = Duration::from_secs(15);
 const POSTING_MERGE_PRESSURE_INTERVAL: Duration = Duration::from_secs(3);
-const POSTING_MERGE_START: usize = 1024;
+const POSTING_MERGE_START: usize = 4096;
 const POSTING_MERGE_RETAIN: usize = 512;
-const POSTING_MERGE_PRESSURE: usize = 6144;
+const POSTING_MERGE_PRESSURE: usize = 16384;
 
 fn physical_directory(attributes: u32) -> bool {
     attributes & (DIRECTORY | REPARSE_POINT) == DIRECTORY
@@ -1329,6 +1329,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 }
                 Work::MergePostings => {
                     let merged = store::merge_postings(scope, shared);
+                    release_idle_heap_pages();
                     shared.edit(|mail| {
                         let mail = &mut mail[index];
                         if let Ok(remaining) = merged {
@@ -1521,6 +1522,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     LivePhase::Ready
                 };
             });
+            if saved_baseline || full {
+                release_idle_heap_pages();
+            }
         }
         if !worked {
             let state = shared
@@ -1540,3 +1544,34 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
         }
     }
 }
+
+#[cfg(windows)]
+fn release_idle_heap_pages() {
+    #[repr(C)]
+    struct HeapOptimizeResourcesInformation {
+        version: u32,
+        flags: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn HeapSetInformation(
+            heap_handle: *mut std::ffi::c_void,
+            information_class: i32,
+            information: *const std::ffi::c_void,
+            information_length: usize,
+        ) -> i32;
+    }
+    const HEAP_OPTIMIZE_RESOURCES: i32 = 3;
+    let info = HeapOptimizeResourcesInformation { version: 1, flags: 0 };
+    unsafe {
+        let _ = HeapSetInformation(
+            std::ptr::null_mut(),
+            HEAP_OPTIMIZE_RESOURCES,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn release_idle_heap_pages() {}

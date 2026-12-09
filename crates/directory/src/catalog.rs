@@ -414,7 +414,7 @@ impl Catalog {
         // PERSIST retains transaction rollback; cap the retained file at 4 MiB.
         crate::sqlite_paths::configure_private_pages(&db, 512 * 1024 * 1024).map_err(err)?;
         db.execute_batch("PRAGMA foreign_keys=ON;
-            PRAGMA cache_size=-4096; PRAGMA temp_store=FILE; PRAGMA journal_mode=PERSIST; PRAGMA journal_size_limit=4194304; PRAGMA synchronous=OFF;
+            PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA journal_mode=PERSIST; PRAGMA journal_size_limit=4194304; PRAGMA synchronous=OFF;
             CREATE TABLE IF NOT EXISTS node(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER REFERENCES node ON DELETE CASCADE,
                 path BLOB NOT NULL,base BLOB NOT NULL,name TEXT NOT NULL,key TEXT NOT NULL,kind TEXT NOT NULL,
                 volume INTEGER NOT NULL,object INTEGER NOT NULL,dir INTEGER NOT NULL,link INTEGER NOT NULL,

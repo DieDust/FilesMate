@@ -154,6 +154,11 @@ pub fn release_idle_native_readers() -> usize {
     backend::release_idle_native_readers(Instant::now())
 }
 
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn release_native_readers_now(drop_connections: bool) -> usize {
+    backend::release_native_readers_now(drop_connections)
+}
+
 /// Exact native scope identity; shared by the local launcher and its broker clients.
 #[cfg(feature = "experimental-native-filename-index")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

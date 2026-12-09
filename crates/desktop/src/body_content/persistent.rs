@@ -189,6 +189,20 @@ pub(super) fn preload(query: &Query, source: u64) {
     schedule(query, source, ScopeProbe::Pending);
 }
 
+pub(super) fn clear_idle(all: bool) {
+    let Ok(mut jobs) = JOBS.lock() else { return; };
+    jobs.retain(|(_, job)| {
+        let state = job.snapshot();
+        match state.completed {
+            None => true,
+            Some((at, _)) => !all && at.elapsed() < RETAIN,
+        }
+    });
+    if jobs.is_empty() {
+        jobs.shrink_to_fit();
+    }
+}
+
 fn directory() -> Result<(PathBuf, Vec<File>), String> {
     let root = fm_application::data_directory();
     let _parent = hold_directory(&root, false)?;

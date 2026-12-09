@@ -6,6 +6,11 @@ mod line_hit;
 #[path = "body_content/postings.rs"] mod postings;
 #[path = "body_content/indexed.rs"]
 pub(crate) mod indexed;
+
+pub(crate) fn clear_idle_cache(all: bool) {
+    cache::clear_idle(all);
+    indexed::clear_idle_cache(all);
+}
 use fm_contracts::{Cancel, LocatedFile};
 use rusqlite::{Connection, params};
 use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;

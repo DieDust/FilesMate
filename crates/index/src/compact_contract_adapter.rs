@@ -94,39 +94,84 @@ pub fn native_entry_plan(
     query: &SearchQuery,
     category: &fm_query::categories::Category,
 ) -> Result<(String, NativeEntryPredicate), String> {
+    let (terms, predicate) = native_entry_plan_terms(query, category)?;
+    Ok((terms.into_iter().next().unwrap_or_default(), predicate))
+}
+
+/// Extract ALL required literal filename fragments from top-level `AND`
+/// conjunctions (including wildcard literal spans and `ext:` suffixes) ordered
+/// by selectivity (UTF-8 byte length descending, so CJK naturally outranks short
+/// ASCII). Never extracts from `OR` or `NOT`, guaranteeing zero false negatives.
+#[cfg(feature = "experimental-native-filename-index")]
+pub fn native_entry_plan_terms(
+    query: &SearchQuery,
+    category: &fm_query::categories::Category,
+) -> Result<(Vec<String>, NativeEntryPredicate), String> {
     let expression = fm_query::conditions::and(query.compile()?, category.indexed_expression()?);
-    fn required_name_fragment(expression: &Expr) -> &str {
-        match expression {
-            Expr::Term(Term::Text { field: Field::Name | Field::Extension, value, wildcard: false, .. }) => {
-                // Case conversion with contextual Unicode rules can differ from
-                // the postings' scalar fold. ASCII and Han segments agree in both.
-                value.split(|c: char| !c.is_ascii() && !matches!(c, '\u{3400}'..='\u{9fff}'))
-                    .max_by_key(|part| part.chars().count()).unwrap_or("")
+    fn push_safe_spans(value: &str, split_wildcards: bool, out: &mut Vec<String>) {
+        // Case conversion with contextual Unicode rules can differ from
+        // scalar fold; ASCII and Han segments always agree identically.
+        for part in value.split(|c: char| {
+            (split_wildcards && matches!(c, '*' | '?'))
+                || (!c.is_ascii() && !matches!(c, '\u{3400}'..='\u{9fff}'))
+        }) {
+            if !part.is_empty() {
+                out.push(part.to_owned());
             }
-            Expr::And(left, right) => {
-                let a = required_name_fragment(left);
-                let b = required_name_fragment(right);
-                if a.chars().count() >= b.chars().count() { a } else { b }
-            }
-            _ => "",
         }
     }
-    let mut needle = required_name_fragment(&expression).to_owned();
-    if needle.is_empty() && !query.flags.regex && !query.flags.match_case {
-        // The query parser lowers ordinal-insensitive literals containing K
-        // to a specialized regex. Recover literal spans from the case-exact
-        // syntax for candidate selection, retaining the real regex predicate
-        // below, so names such as DeepSeek do not scan every indexed row.
+    fn collect_required_fragments(expression: &Expr, out: &mut Vec<String>) {
+        match expression {
+            Expr::Term(Term::Text {
+                field: Field::Name,
+                value,
+                wildcard,
+                ..
+            }) => {
+                push_safe_spans(value, *wildcard, out);
+            }
+            Expr::Term(Term::Text {
+                field: Field::Extension,
+                value,
+                wildcard: false,
+                ..
+            }) => {
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    out.push(format!(".{value}"));
+                } else {
+                    push_safe_spans(value, false, out);
+                }
+            }
+            Expr::And(left, right) => {
+                collect_required_fragments(left, out);
+                collect_required_fragments(right, out);
+            }
+            _ => {}
+        }
+    }
+    let mut terms = Vec::new();
+    collect_required_fragments(&expression, &mut terms);
+    if !query.flags.regex && !query.flags.match_case {
+        // The query parser lowers ordinal-insensitive literals containing K/k
+        // (e.g. DeepSeek, work, markdown) to a specialized regex. Always recover
+        // those required literal spans from the case-exact syntax even when other
+        // terms (such as ext:pdf) are present, retaining the real regex predicate
+        // below, so multi-term block intersection gets all required terms.
         let mut literal_syntax = query.clone();
         literal_syntax.flags.match_case = true;
         if let Ok(parsed) = literal_syntax.compile() {
-            needle = required_name_fragment(&parsed).to_owned();
+            collect_required_fragments(&parsed, &mut terms);
         }
     }
+    for term in &mut terms {
+        term.make_ascii_lowercase();
+    }
+    terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    terms.dedup();
     let (year, month, day) = fm_platform_windows::local_today();
     let calendar = CapturedCalendar::capture(query, &format!("{year:04}-{month:02}-{day:02}"))?;
     let predicate = prepare(expression, Some(&calendar))?;
-    Ok((needle, NativeEntryPredicate(predicate)))
+    Ok((terms, NativeEntryPredicate(predicate)))
 }
 
 /// The native filename reader orders its bounded result window using the same

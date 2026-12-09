@@ -232,6 +232,17 @@ pub(super) fn release_idle_native_readers(now: Instant) -> usize {
     readers.iter().filter(|reader| reader.release_idle_cache(now)).count()
 }
 
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn release_native_readers_now(drop_connections: bool) -> usize {
+    let Ok(catalog) = state().lock() else { return 0; };
+    let readers = catalog.sources.iter().filter_map(|source| match &source.state.mode {
+        Mode::Native(Some(reader)) => Some(Arc::clone(reader)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    drop(catalog);
+    readers.iter().filter(|reader| reader.release_cache_now(drop_connections)).count()
+}
+
 pub(super) fn native_pending() -> bool {
     state().lock().is_ok_and(|catalog| catalog.native_limit.is_some()
         && catalog.sources.iter().all(|source| matches!(source.state.mode, Mode::Unavailable)))

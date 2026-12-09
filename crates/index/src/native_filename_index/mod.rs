@@ -1,6 +1,7 @@
 //! FilesMate filename index. Each searchable snapshot has its own SQLite database.
 
 mod live;
+mod packed;
 mod postings;
 mod query_blocks;
 #[cfg(test)]
@@ -41,7 +42,8 @@ const FORMAT_VERSION: i32 = 2;
 const BLOCK_LIVE_FORMAT_VERSION: i32 = 3;
 const TRIGRAM_LIVE_FORMAT_VERSION: i32 = 4;
 const PREVIOUS_LIVE_FORMAT_VERSION: i32 = 5;
-const LIVE_FORMAT_VERSION: i32 = 6;
+const COMPACT_V6_LIVE_FORMAT_VERSION: i32 = 6;
+const LIVE_FORMAT_VERSION: i32 = 7;
 const LIVE_GRAM_BYTES: usize = 2;
 const LIVE_SEARCH_TEXT: &str = "coalesce(folded, lower(cast(name AS TEXT)))";
 const DATABASE: &str = "filenames.sqlite";
@@ -111,6 +113,7 @@ enum PostingLayout {
     Blocks,
     Trigrams,
     Compact,
+    Packed,
 }
 
 impl PostingLayout {
@@ -118,12 +121,12 @@ impl PostingLayout {
         match self {
             Self::Rows | Self::Blocks => 4,
             Self::Trigrams => 3,
-            Self::Compact => LIVE_GRAM_BYTES,
+            Self::Compact | Self::Packed => LIVE_GRAM_BYTES,
         }
     }
 
     fn compact_names(self) -> bool {
-        matches!(self, Self::Trigrams | Self::Compact)
+        matches!(self, Self::Trigrams | Self::Compact | Self::Packed)
     }
 
     fn filename(self, raw: &[u8]) -> Result<OsString> {
@@ -142,8 +145,14 @@ impl PostingLayout {
 }
 
 fn obsolete_live_format(version: i32) -> bool {
-    matches!(version, FORMAT_VERSION | BLOCK_LIVE_FORMAT_VERSION | TRIGRAM_LIVE_FORMAT_VERSION
-        | PREVIOUS_LIVE_FORMAT_VERSION)
+    matches!(
+        version,
+        FORMAT_VERSION
+            | BLOCK_LIVE_FORMAT_VERSION
+            | TRIGRAM_LIVE_FORMAT_VERSION
+            | PREVIOUS_LIVE_FORMAT_VERSION
+            | COMPACT_V6_LIVE_FORMAT_VERSION
+    )
 }
 
 pub struct Snapshot(Connection, PostingLayout);
@@ -159,6 +168,7 @@ impl Snapshot {
         let state = state(&view)?;
         let entries = match state.indexed_entries {
             Some(entries) => entries,
+            None if self.1 == PostingLayout::Packed => packed::count_live_entries(&view)?,
             None => view.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?,
         };
         Ok(SnapshotInfo {
@@ -230,6 +240,46 @@ impl Snapshot {
         accept: impl FnMut(&Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<Vec<Match>> {
+        if self.1 == PostingLayout::Packed {
+            if limit > 1000 {
+                return Err("Filename search accepts up to 1000 results".into());
+            }
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let cancel_flag = std::sync::Arc::new(std::sync::Mutex::new(cancelled));
+            let sql_cancel = cancel_flag.clone();
+            let mut accept = accept;
+            let mut hits = Vec::new();
+            let check_stop = move || -> Result<bool> {
+                if (cancel_flag.lock().unwrap_or_else(|e| e.into_inner()))() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Filename search cancelled",
+                    )
+                    .into());
+                }
+                Ok(false)
+            };
+            self.with_cancel(
+                move || (sql_cancel.lock().unwrap_or_else(|e| e.into_inner()))(),
+                || {
+                    self.visit_packed(
+                        text,
+                        |_, _| Some(()),
+                        |candidate, ()| {
+                            if accept(&candidate) {
+                                hits.push(candidate);
+                            }
+                            hits.len() < limit
+                        },
+                        |_| {},
+                        check_stop,
+                    )
+                },
+            )?;
+            return Ok(hits);
+        }
         self.with_cancel(cancelled, || self.search_matching(text, limit, false, accept))
     }
 
@@ -243,6 +293,24 @@ impl Snapshot {
         mut visit: impl FnMut(Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<u64> {
+        if self.1 == PostingLayout::Packed {
+            let cancel_flag = std::sync::Arc::new(std::sync::Mutex::new(cancelled));
+            let sql_cancel = cancel_flag.clone();
+            let check_stop = move || -> Result<bool> {
+                if (cancel_flag.lock().unwrap_or_else(|e| e.into_inner()))() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Filename search cancelled",
+                    )
+                    .into());
+                }
+                Ok(false)
+            };
+            return self.with_cancel(
+                move || (sql_cancel.lock().unwrap_or_else(|e| e.into_inner()))(),
+                || self.visit_packed(text, |_, _| Some(()), |hit, ()| visit(hit), |_| {}, check_stop),
+            );
+        }
         self.with_cancel(cancelled, || {
             self.visit_matching(text, false, |_, _| Some(()), |hit, ()| visit(hit), |_| {})
         })
@@ -264,6 +332,92 @@ impl Snapshot {
     /// volume snapshots the selector runs only after the same path access
     /// and identity checks as the visitor.
     pub fn visit_filtered_until_selected<T>(
+        &self,
+        text: &str,
+        deadline: std::time::Instant,
+        select: impl FnMut(&OsStr, bool) -> Option<T>,
+        visit: impl FnMut(Match, T) -> bool,
+        cancelled: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(u64, bool)> {
+        if self.1 == PostingLayout::Packed {
+            let trimmed = text.trim();
+            let terms: &[&str] = if trimmed.is_empty() { &[] } else { &[trimmed] };
+            return self.visit_filtered_until_selected_terms(
+                terms, deadline, select, visit, cancelled,
+            );
+        }
+        self.visit_filtered_until_selected_legacy(text, deadline, select, visit, cancelled)
+    }
+
+    /// Multi-term conjunction query for v7 packed snapshots. Intersects 3-gram/2-gram
+    /// block postings and 4-gram Bloom filters across all required fragments.
+    pub fn visit_filtered_until_selected_terms<T>(
+        &self,
+        terms: &[&str],
+        deadline: std::time::Instant,
+        mut select: impl FnMut(&OsStr, bool) -> Option<T>,
+        mut visit: impl FnMut(Match, T) -> bool,
+        cancelled: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(u64, bool)> {
+        if self.1 != PostingLayout::Packed {
+            return self.visit_filtered_until_selected_legacy(
+                terms.first().copied().unwrap_or(""),
+                deadline,
+                select,
+                visit,
+                cancelled,
+            );
+        }
+        use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let expired = move |flag: &AtomicBool| {
+            if std::time::Instant::now() < deadline { return false; }
+            flag.store(true, Ordering::Relaxed);
+            true
+        };
+        let cancel_fn = Arc::new(Mutex::new(cancelled));
+        let sql_cancel = cancel_fn.clone();
+        let sql_deadline = timed_out.clone();
+        let loop_cancel = cancel_fn;
+        let loop_deadline = timed_out.clone();
+        let mut revision = None;
+        let read = self.with_cancel(
+            move || (sql_cancel.lock().unwrap_or_else(|e| e.into_inner()))() || expired(&sql_deadline),
+            || {
+                self.visit_packed_terms(
+                    terms,
+                    |name, is_dir| {
+                        if expired(&timed_out) { return None; }
+                        select(name, is_dir)
+                    },
+                    |hit, state| !expired(&timed_out) && visit(hit, state),
+                    |opened| revision = Some(opened),
+                    move || {
+                        if (loop_cancel.lock().unwrap_or_else(|e| e.into_inner()))() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Filename search cancelled",
+                            )
+                            .into());
+                        }
+                        Ok(expired(&loop_deadline))
+                    },
+                )
+            },
+        );
+        let complete = !timed_out.load(Ordering::Relaxed);
+        match read {
+            Ok(revision) => Ok((revision, complete)),
+            Err(error) if !complete
+                && matches!(error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(code, _))
+                        if code.code == rusqlite::ErrorCode::OperationInterrupted)
+                && let Some(revision) = revision => Ok((revision, false)),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn visit_filtered_until_selected_legacy<T>(
         &self,
         text: &str,
         deadline: std::time::Instant,
@@ -302,6 +456,48 @@ impl Snapshot {
         }
     }
 
+    fn visit_packed<T>(
+        &self,
+        text: &str,
+        select: impl FnMut(&OsStr, bool) -> Option<T>,
+        visit: impl FnMut(Match, T) -> bool,
+        opened: impl FnOnce(u64),
+        check_stop: impl FnMut() -> Result<bool>,
+    ) -> Result<u64> {
+        let trimmed = text.trim();
+        let terms: &[&str] = if trimmed.is_empty() { &[] } else { &[trimmed] };
+        self.visit_packed_terms(terms, select, visit, opened, check_stop)
+    }
+
+    fn visit_packed_terms<T>(
+        &self,
+        terms: &[&str],
+        select: impl FnMut(&OsStr, bool) -> Option<T>,
+        visit: impl FnMut(Match, T) -> bool,
+        opened: impl FnOnce(u64),
+        check_stop: impl FnMut() -> Result<bool>,
+    ) -> Result<u64> {
+        let mut folded_owned = Vec::with_capacity(terms.len());
+        let mut total_bytes = 0usize;
+        for &term in terms {
+            let trimmed = term.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(trimmed.len());
+            if total_bytes > 2048 || trimmed.len() > 1024 {
+                return Err("Filename search accepts up to 1024 query bytes".into());
+            }
+            folded_owned.push(fold(trimmed));
+        }
+        let folded_refs: Vec<&str> = folded_owned.iter().map(String::as_str).collect();
+        let view = self.0.unchecked_transaction()?;
+        let state = state(&view)?;
+        opened(state.revision);
+        packed::visit_terms(&view, &state, &folded_refs, select, visit, check_stop)?;
+        Ok(state.revision)
+    }
+
     fn with_cancel<T>(
         &self,
         mut cancelled: impl FnMut() -> bool + Send + 'static,
@@ -328,6 +524,21 @@ impl Snapshot {
             return Ok(Vec::new());
         }
         let mut hits = Vec::new();
+        if self.1 == PostingLayout::Packed {
+            self.visit_packed(
+                text,
+                |_, _| Some(()),
+                |candidate, ()| {
+                    if accept(&candidate) {
+                        hits.push(candidate);
+                    }
+                    hits.len() < limit
+                },
+                |_| {},
+                || Ok(false),
+            )?;
+            return Ok(hits);
+        }
         self.visit_matching(text, short_postings, |_, _| Some(()), |candidate, ()| {
             if accept(&candidate) { hits.push(candidate); }
             hits.len() < limit
@@ -637,13 +848,16 @@ fn open(storage: &Path, write: bool) -> Result<(Connection, PostingLayout)> {
         (APPLICATION_ID, FORMAT_VERSION, _) => PostingLayout::Rows,
         (APPLICATION_ID, BLOCK_LIVE_FORMAT_VERSION, false) => PostingLayout::Blocks,
         (APPLICATION_ID, TRIGRAM_LIVE_FORMAT_VERSION, false) => PostingLayout::Trigrams,
-        (APPLICATION_ID, PREVIOUS_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION, false) => PostingLayout::Compact,
+        (APPLICATION_ID, PREVIOUS_LIVE_FORMAT_VERSION | COMPACT_V6_LIVE_FORMAT_VERSION, false) => {
+            PostingLayout::Compact
+        }
+        (APPLICATION_ID, LIVE_FORMAT_VERSION, false) => PostingLayout::Packed,
         _ => return Err("The directory is not a supported FilesMate filename snapshot".into()),
     };
     if write {
         db.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")?;
     }
-    if version == LIVE_FORMAT_VERSION {
+    if matches!(version, COMPACT_V6_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     let saved = state(&db)?;
@@ -658,7 +872,7 @@ fn configure(db: &Connection) -> Result<()> {
     // Bound the resident per-source page cache. The OS can still cache disk pages without
     // mapping an entire snapshot into the launcher's working set.
     db.execute_batch(
-        "PRAGMA trusted_schema = OFF; PRAGMA cache_size = -1536; PRAGMA mmap_size = 0;",
+        "PRAGMA trusted_schema = OFF; PRAGMA cache_size = -1024; PRAGMA mmap_size = 0;",
     )?;
     Ok(())
 }

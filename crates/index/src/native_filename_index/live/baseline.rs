@@ -17,7 +17,7 @@ use std::{
 pub(super) const ROOT_NODE: u32 = 1;
 const QUERY_WINDOW: usize = 1024 * 1024;
 const ALLOCATION_CHUNK: usize = 512 * 1024;
-const MAX_MEMORY: usize = 768 * 1024 * 1024;
+const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const DIRECTORY_WORKERS: usize = 6;
 const DIRECTORY_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const DIRECTORY_BATCH: usize = 512;
@@ -395,7 +395,7 @@ pub(super) fn memory_budget() -> usize {
         physical_available: 0, other: [0; 5],
     };
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { return MAX_MEMORY / 4; }
-    (status.physical_available / 5).min(MAX_MEMORY as u64) as usize
+    (status.physical_available / 10).min(MAX_MEMORY as u64) as usize
 }
 
 #[cfg(test)]
