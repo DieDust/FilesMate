@@ -649,8 +649,8 @@ fn read_volume_info(r: &mut impl Read) -> io::Result<VolumeSnapshotInfo> {
 // Named Pipe Server (runs inside Windows Service or test harness)
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-fn run_pipe_server(
+/// Run an isolated server under the current account with a caller-provided provider.
+pub fn run_pipe_server(
     pipe_name: &str,
     provider: Arc<dyn VolumeProvider>,
     stop: StopSignal,
