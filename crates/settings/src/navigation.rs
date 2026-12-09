@@ -11,6 +11,7 @@ pub use pane_folder_tabs::{
 };
 
 pub const PIN_LIMIT: usize = 32;
+pub const BOOKMARK_LIMIT: usize = 256;
 /// Legacy serialized schemas 1..=16 accepted at most eight logical tabs.
 pub const LEGACY_TAB_LIMIT: usize = 8;
 /// Current bounded resident experiment; legacy schemas remain capped at eight.
@@ -61,10 +62,18 @@ impl DefaultPinnedFolder {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BookmarkTarget {
+    Local { directory: LocatedFile },
+    Website { url: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
     pub id: u64,
     pub label: String,
-    pub directory: LocatedFile,
+    #[serde(flatten)]
+    pub target: BookmarkTarget,
     #[serde(default)]
     pub unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +83,27 @@ pub struct Pin {
 }
 
 impl Pin {
+    pub fn location(&self) -> Option<&LocatedFile> {
+        match &self.target {
+            BookmarkTarget::Local { directory } => Some(directory),
+            BookmarkTarget::Website { .. } => None,
+        }
+    }
+
+    pub fn website(&self) -> Option<&str> {
+        match &self.target {
+            BookmarkTarget::Website { url } => Some(url),
+            BookmarkTarget::Local { .. } => None,
+        }
+    }
+
+    pub fn address(&self) -> std::borrow::Cow<'_, str> {
+        match &self.target {
+            BookmarkTarget::Local { directory } => directory.path.to_string_lossy(),
+            BookmarkTarget::Website { url } => url.as_str().into(),
+        }
+    }
+
     pub fn display_label(&self) -> &str {
         self.default_folder.map(|folder| crate::localization::tr(folder.label())).unwrap_or(&self.label)
     }
@@ -283,7 +313,7 @@ impl Default for Navigation {
 impl Navigation {
     pub fn default_pin(&self, folder: DefaultPinnedFolder, location: Option<&LocatedFile>) -> Option<&Pin> {
         self.pins.iter().find(|pin| pin.default_folder == Some(folder)
-            || location.is_some_and(|file| file.id == pin.directory.id))
+            || location.is_some_and(|file| pin.location().is_some_and(|target| file.id == target.id)))
     }
 
     pub fn references(&self, surface: crate::bookmarks::Surface) -> &[Pin] {
@@ -308,33 +338,13 @@ impl Navigation {
         if schema <= 16 && self.tabs.len() > LEGACY_TAB_LIMIT {
             return Err("Legacy navigation supports at most eight tabs".into());
         }
+        validate_references(&self.pins, PIN_LIMIT, false)?;
         if let Some(bookmarks) = &self.bookmarks {
-            // Reuse exactly the pin identity/path/label budget, independently.
-            let mut check = self.clone();
-            check.pins = bookmarks.clone();
-            check.bookmarks = None;
-            check.validate_for_schema(schema)?;
-        }
-        if self.pins.len() > PIN_LIMIT {
-            return Err("At most 32 pinned directories are supported".into());
+            let limit = if schema >= 18 { BOOKMARK_LIMIT } else { PIN_LIMIT };
+            validate_references(bookmarks, limit, schema >= 18)?;
         }
         if !self.tabs.is_empty() && self.active >= self.tabs.len() {
             return Err(crate::localization::tr("恢复标签的活动位置无效").into());
-        }
-        for (i, p) in self.pins.iter().enumerate() {
-            if p.id == 0
-                || p.id > 1_000_000
-                || self.pins[..i].iter().any(|x| x.id == p.id)
-                || p.label.trim().is_empty()
-                || p.label.chars().count() > 64
-                || p.label.chars().any(char::is_control)
-                || p.unavailable
-                    .as_ref()
-                    .is_some_and(|x| x.chars().count() > 512)
-            {
-                return Err(crate::localization::tr("固定目录身份或名称无效").into());
-            }
-            valid_path(&p.directory)?;
         }
         if self.closed.len() > 16
             || serde_json::to_vec(&self.closed)
@@ -363,6 +373,31 @@ impl Navigation {
         Ok(())
     }
 }
+fn validate_references(items: &[Pin], limit: usize, websites: bool) -> Result<(), String> {
+    if items.len() > limit {
+        return Err(crate::localization::tr("书签数量已达上限").into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for item in items {
+        if item.id == 0 || item.id > 1_000_000 || !ids.insert(item.id)
+            || item.label.trim().is_empty() || item.label.chars().count() > 64
+            || item.label.chars().any(char::is_control)
+            || item.unavailable.as_ref().is_some_and(|reason| reason.chars().count() > 512)
+        {
+            return Err(crate::localization::tr("固定目录身份或名称无效").into());
+        }
+        match &item.target {
+            BookmarkTarget::Local { directory } => valid_path(directory)?,
+            BookmarkTarget::Website { url } if websites && item.default_folder.is_none()
+                && crate::bookmarks::valid_website(url) => {}
+            BookmarkTarget::Website { .. } => {
+                return Err(crate::localization::tr("请输入有效的 HTTP 或 HTTPS 网页地址").into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_point(t: &NavigationPoint) -> Result<(), String> {
     t.directory.validate()?;
     if t.directory.id.is_none() && t.unavailable.as_ref().is_none_or(|x| x.is_empty()) {

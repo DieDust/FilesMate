@@ -365,7 +365,7 @@ impl Browser {
         ]
     }
     fn main_new_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
-        let enabled=self.chrome_action_enabled("toolbar-new-folder",cx);
+        let state = self.chrome_action_state("toolbar-new-folder", cx);
         self.new_file_menu_formats(cx).into_iter().map(|(id,format)| {
             let name=match &format {
                 NewFileFormat::Folder=>"",NewFileFormat::Txt=>"_.txt",NewFileFormat::Word=>"_.docx",
@@ -374,7 +374,8 @@ impl Browser {
                 NewFileFormat::Custom(_)=>"_",
             };
             b.item(id,crate::new_file_formats::format_label(&format),Icon::File{name,directory:format==NewFileFormat::Folder},
-                enabled,None,move|s,cx|s.new_file_format(format.clone(),cx))
+                state.enabled,None,move|s,cx|s.new_file_format(format.clone(),cx))
+                .disabled_reason(state.disabled_reason.clone())
         }).collect()
     }
     fn page_search_mode_items(&self, b: &mut Commands, cx: &App) -> Vec<Item> {
@@ -600,10 +601,18 @@ impl Browser {
 
     fn main_bookmark_bar_items(&self, b: &mut Commands, cx: &App) -> Vec<Item> {
         let writable = self.preferences.read(cx).sidebar_writable();
-        vec![
+        let mut items = Vec::new();
+        if self.bookmark_bar_has_selection() {
+            items.push(b.item(68914, fm_settings::localization::tr("移除选中书签"), Glyph::Close.into(), writable,
+                None, |host, cx| host.remove_bookmark_bar_selection(cx)));
+            items.push(Item::separator());
+        }
+        items.extend([
             b.item(68910, "添加当前目录", Glyph::Pin.into(),
                 writable && self.current_bookmark_directory().is_some(), None,
                 |host, cx| host.bookmark_current(cx)),
+            b.item(68915, fm_settings::localization::tr("添加书签…"), Glyph::Add.into(), writable, None,
+                |host, cx| host.open_bookmark_editor(None, cx)),
             b.item(68913, fm_settings::localization::tr("新建书签文件夹"), Glyph::Add.into(), writable, None,
                   |host, cx| host.begin_bookmark_folder_editor(crate::settings_tab::bookmarks::FolderAction::Create(None), cx)),
             b.item(68911, "管理书签", Icon::Bookmark, true, None,
@@ -611,7 +620,8 @@ impl Browser {
             b.item(68912, "隐藏书签栏", Glyph::Close.into(), writable, None, |host, cx| {
                 host.preferences.update(cx, |state, cx| state.change(|prefs| prefs.bookmark_bar_visible = false, cx));
             }),
-        ]
+        ]);
+        items
     }
 
     fn main_bookmark_items(&self,b:&mut Commands,cx:&App)->Vec<Item> {
@@ -649,7 +659,8 @@ impl Browser {
             };
             let id=pin.id;
             let node=(1u64<<44)+70_000_000+id*4;
-            rows.push(b.item(node,crate::known_folder_labels::pin_caption(&pin).to_owned(),Icon::File{name:"", directory:true},pin.unavailable.is_none(),None,
+            let icon = if pin.website().is_some() { Glyph::Globe.into() } else { Icon::File { name: "", directory: true } };
+            rows.push(b.item(node,crate::known_folder_labels::pin_caption(pin).to_owned(),icon,pin.unavailable.is_none(),None,
                 move|s,cx|s.open_reference(fm_settings::bookmarks::Surface::Bar,id,cx)));
             // One visible row per bookmark. Secondary actions never crowd the list.
             let owner=b.owner;
@@ -674,6 +685,8 @@ impl Browser {
         if !rows.is_empty() {rows.push(Item::separator());}
         rows.push(b.item(68910,fm_settings::localization::tr("添加当前目录"),Glyph::Pin.into(),self.chrome_action_enabled("pin-current",cx),None,
             |s,cx|s.bookmark_current(cx)));
+        rows.push(b.item(68912, fm_settings::localization::tr("添加书签…"), Glyph::Add.into(),
+            self.preferences.read(cx).sidebar_writable(), None, |host, cx| host.open_bookmark_editor(None, cx)));
         rows.push(b.item(68911,fm_settings::localization::tr("管理书签"),Icon::Bookmark,true,None,
             |s,cx|s.open_bookmark_management(cx)));
         rows

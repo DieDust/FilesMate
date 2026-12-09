@@ -81,15 +81,13 @@ fn pin_reorder(original:&fm_settings::Preferences,expected:&[fm_settings::Pin],i
 }
 fn reference_reorder(original:&fm_settings::Preferences,surface:fm_settings::bookmarks::Surface,expected:&[fm_settings::Pin],id:u64,before:Option<u64>)
     ->Result<fm_settings::Preferences,String> {
-    if original.navigation.references(surface)!=expected {return Err("固定项已变化；未应用旧拖放顺序".into());}
+    if !fm_settings::bookmarks::reorder_allowed(surface, surface, expected,
+        original.navigation.references(surface), id, before) {
+        return Err("固定项已变化；未应用旧拖放顺序".into());
+    }
     let mut candidate=original.clone();
     if let Some(before)=before {candidate.reference_command(surface,fm_settings::bookmarks::Command::MoveBefore {id,before})?;}
-    else {
-        let index=candidate.navigation.references(surface).iter().position(|pin|pin.id==id).ok_or("固定项已移除")?;
-        for _ in index+1..candidate.navigation.references(surface).len() {
-            candidate.reference_command(surface,fm_settings::bookmarks::Command::Shift {id,down:true})?;
-        }
-    }
+    else { candidate.reference_command(surface, fm_settings::bookmarks::Command::MoveToEnd(id))?; }
     candidate.validate()?;Ok(candidate)
 }
 

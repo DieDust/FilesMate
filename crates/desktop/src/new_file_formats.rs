@@ -26,15 +26,28 @@ fn default_template_name(format: &NewFileFormat) -> String {
 }
 
 impl Browser {
-    pub(crate) fn new_file_format(&mut self, format: NewFileFormat, cx: &mut Context<Self>) {
-        // All entry points (keyboard, retained menus and toolbar) must accept
-        // the same current directory projection before capturing a target.
-        if self.tabs[self.active].kind != TabKind::Directory
-            || !self.directory_projection_current()
-            || !self.chrome_action_enabled("toolbar-new-folder", cx)
-        {
-            return;
+    pub(super) fn new_file_destination(&self) -> Option<&fm_contracts::LocatedFile> {
+        let tab = &self.tabs[self.active];
+        if tab.kind != TabKind::Directory || !tab.directory_projection_current() {
+            return None;
         }
+        let root = tab.view.as_ref()?.root_file.as_ref()?;
+        (root.path == tab.session.directory && tab.root_file.as_ref().is_none_or(|bound| bound == root))
+            .then_some(root)
+    }
+
+    pub(crate) fn new_file_format(&mut self, format: NewFileFormat, cx: &mut Context<Self>) {
+        let state = self.chrome_action_state("toolbar-new-folder", cx);
+        let Some(expected) = self.new_file_destination().cloned().filter(|_| state.enabled) else {
+            let reason = state.disabled_reason.unwrap_or_else(|| fm_settings::localization::tr("目录尚未就绪").into());
+            crate::record(serde_json::json!({
+                "event": "new_item_admission_blocked",
+                "session": self.tabs[self.active].session.id,
+                "reason": reason,
+            }));
+            self.operation_error(reason, cx);
+            return;
+        };
         let inline=true;
         let name = default_template_name(&format);
         let extension_len = format.extension().map_or(0, |extension| extension.len() + 1);
@@ -51,14 +64,14 @@ impl Browser {
                 return;
             }
         };
-        let target = self.tabs[self.active].session.directory.clone();
+        let target = expected.path.clone();
         let origin = if self.accessibility_dispatch {
             CommandOrigin::Accessibility
         } else {
             CommandOrigin::Menu
         };
         match Runtime::capture(next(), origin, OperationKind::Copy, vec![], &target) {
-            Ok(captured) => {
+            Ok(captured) if captured.target == expected => {
                 self.menu = false;
                 self.workspace_policy.cancel_rename();
                 if inline {
@@ -92,6 +105,7 @@ impl Browser {
                 }
                 cx.notify();
             }
+            Ok(_) => self.operation_error(fm_settings::localization::tr("目录身份已变化，请刷新后再新建").into(), cx),
             Err(e) => self.operation_error(e, cx),
         }
     }

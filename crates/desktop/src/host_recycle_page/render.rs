@@ -218,7 +218,11 @@ impl Browser {
                         }));
                     let row = views::presentation::row_frame(g, &row_layout).id(("recycle-row", index))
                         .group("directory-row").cursor_pointer()
-                        .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {text: hint.clone(), theme: hint_theme.clone()}).into())
+                        .when(s.preferences.read(cx).prefs.show_file_path_tooltip, |row| {
+                            row.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                                text: hint.clone(), theme: hint_theme.clone(),
+                            }).into())
+                        })
                         .child(views::presentation::row_highlight_with_region(index, display_selected, false,
                             g, &row_layout, &t, views::presentation::item_regions(g, &row_layout, &t, &details, 0)))
                         .child(content)

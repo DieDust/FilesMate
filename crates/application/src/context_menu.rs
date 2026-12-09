@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(preferences.bookmark_command(add()).unwrap(),first);
         let decoded:fm_settings::Preferences=serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert_eq!(decoded.navigation.pins.len(),1);decoded.validate().unwrap();
-        let saved=decoded.navigation.pins[0].directory.clone();assert_eq!(saved,file);
+        let saved=decoded.navigation.pins[0].location().unwrap().clone();assert_eq!(saved,file);
         // Hold the old inode at a different path so a replacement cannot reuse it.
         let moved=root.join("renamed.ini");std::fs::rename(&path,&moved).unwrap();
         let destination=fm_platform_windows::locate(&moved).unwrap();assert_eq!(destination.id,file.id);

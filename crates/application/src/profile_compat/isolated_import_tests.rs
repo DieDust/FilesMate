@@ -105,8 +105,8 @@ fn detached_wayfinding_commit_survives_marker_failure_and_rejects_stale_native_b
     let (reopened, data) = Store::open(ready.settings_directory.clone(), None).unwrap();
     let prefs = data.snapshot.preferences;
     assert!(!prefs.bookmark_bar_visible);
-    assert_eq!(prefs.navigation.references(Surface::Bar)[0].directory.id, bar.file.id);
-    assert_eq!(prefs.navigation.references(Surface::Sidebar)[0].directory.id, pin.file.id);
+    assert_eq!(prefs.navigation.references(Surface::Bar)[0].location().unwrap().id, bar.file.id);
+    assert_eq!(prefs.navigation.references(Surface::Sidebar)[0].location().unwrap().id, pin.file.id);
     let state = admit(&ready.data_directory, &prefs).unwrap().unwrap();
     assert_eq!(state.children(None).unwrap().iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Same group", "Same group"]);
     for (group, first) in [("g-a", 0), ("g-b", 2)] {

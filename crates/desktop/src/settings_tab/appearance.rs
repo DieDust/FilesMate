@@ -548,10 +548,10 @@ impl Browser {
             .border_1().border_color(rgb(chip_border))
             .bg(ui_style::surface(theme, chip_bg))
             .px(px(10.)).py(px(4.)).flex().items_center().gap(px(8.))
-            .child(div().min_w_0().text_size(px(design.description))
+            .child(div().min_w_0().truncate().text_size(px(design.description))
                 .font_weight(if checked && enabled { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                 .text_color(rgb(if enabled { theme.text } else { theme.disabled })).child(label.to_owned()))
-            .child(self.settings_toggle_track(id, checked, enabled, cx));
+            .child(self.settings_toggle_track(id, checked, enabled, cx).flex_none());
         self.settings_visual_action(
             id, label, Role::CheckBox, SettingsActionState::Checked(checked), enabled, body, action, cx,
         )

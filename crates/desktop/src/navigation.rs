@@ -160,8 +160,8 @@ impl Render for PinDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.read(cx);
         let original = self.original.iter().find(|pin| pin.id == self.id);
-        let icon = original.zip(self.directory).map(|(pin, directory)| {
-            let name = pin.directory.path.file_name().unwrap_or(pin.directory.path.as_os_str()).to_string_lossy();
+        let icon = original.and_then(Pin::location).zip(self.directory).map(|(file, directory)| {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy();
             crate::ui_icons::file_icon(&name, directory, 16.).into_any_element()
         }).unwrap_or_else(|| ui_style::glyph(crate::ui_catalog::Glyph::Document, 16., theme.muted).into_any_element());
         reference_drag_chip_with_icon(&self.label, theme, icon, None)
@@ -363,7 +363,7 @@ impl Browser {
                     pins.push(Pin {
                         id,
                         label: label.into(),
-                        directory,
+                        target: fm_settings::BookmarkTarget::Local { directory },
                         unavailable: None,
                         default_folder: None,
                         custom_label: false,
@@ -903,7 +903,11 @@ impl Browser {
         if !manager && !matches!(kind, TabKind::Directory | TabKind::Home | TabKind::Search | TabKind::Recycle) { return; }
         if surface == fm_settings::bookmarks::Surface::Sidebar { self.selected_pin = Some(id); }
         let explicit = manager.then_some(fm_settings::workspace_policy::OpenTarget::NewTab);
-        let expected = pin.directory.clone();
+        if let Some(url) = pin.website() {
+            if fm_settings::bookmarks::valid_website(url) { cx.open_url(url); }
+            return;
+        }
+        let Some(expected) = pin.location().cloned() else { return; };
         let available = pin.unavailable.is_none();
         let cached_kind = available.then(|| self.cached_reference_kind(&expected)).flatten();
         let default_folder = pin.default_folder.filter(|_| self.is_primary);
@@ -1080,7 +1084,7 @@ impl Browser {
             let click_focus = focus.clone();
             let key_focus = focus.clone();
             let selected = active_path.as_ref().map_or(self.selected_pin == Some(id), |path|
-                *path == fm_contracts::path_key(&pin.directory.path));
+                pin.location().is_some_and(|file| *path == fm_contracts::path_key(&file.path)));
             let caption = crate::known_folder_labels::pin_caption(pin);
             let label = if pin.unavailable.is_some() {
                 fm_settings::localization::format("{} · 不可用", &[("0", caption.to_owned())])

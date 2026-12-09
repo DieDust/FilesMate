@@ -128,8 +128,8 @@ impl Browser {
             let mut items = Vec::new();
             for (index, pin) in self.preferences.read(cx).prefs.navigation.pins.clone().into_iter().enumerate() {
                 let mut item = Location::card(LOCATION_NODE + index as u64, tile_width, crate::known_folder_labels::pin_caption(&pin).to_owned(),
-                    pin.unavailable.clone().map(|e| format!("{} · {e}", pin.directory.path.display()))
-                        .unwrap_or_else(|| pin.directory.path.display().to_string()), true);
+                    pin.unavailable.clone().map(|e| format!("{} · {e}", pin.address()))
+                        .unwrap_or_else(|| pin.address().to_string()), true);
                 item.enabled = pin.unavailable.is_none(); item.trailing = Some(ui_catalog::Glyph::Pin.into());
                 item.mouse_activate_once = true;
                 item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
@@ -202,8 +202,8 @@ impl Browser {
             let legacy_paths=self.profile_compat.state.as_ref().map(|state|state.bookmarks.iter()
                 .filter_map(|b|b.path.clone()).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
             for (index,pin) in self.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).to_vec().into_iter()
-                .filter(|pin|!legacy_paths.contains(&pin.directory.path)).take(3usize.saturating_sub(items.len())).enumerate() {
-                let detail=pin.unavailable.clone().unwrap_or_else(||pin.directory.path.display().to_string());
+                .filter(|pin|pin.location().is_none_or(|file| !legacy_paths.contains(&file.path))).take(3usize.saturating_sub(items.len())).enumerate() {
+                let detail=pin.unavailable.clone().unwrap_or_else(||pin.address().to_string());
                 let mut item=Location::card(LOCATION_NODE+2100+index as u64,(width-inset-layout::RECENT_RAIL_WIDTH).max(1.),crate::known_folder_labels::pin_caption(&pin).to_owned(),detail,true);
                 item.card=false; item.row_layout_width=row_layout_width; item.icon=Some(self.reference_icon(&pin,cx));
                 item.enabled=pin.unavailable.is_none();item.trailing=Some(ui_catalog::Glyph::ChevronRight.into());

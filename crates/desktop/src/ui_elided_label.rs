@@ -43,9 +43,9 @@ pub(crate) fn excerpt_card(theme:&fm_contracts::ThemeSnapshot)->Div {
 pub enum Elide { Middle, Tail, Directory, Timestamp }
 #[path="quick_directory_label.rs"]
 pub(crate) mod directory_label;
-pub struct ElidedLabel { search: SearchInk, painted_ranges: Vec<std::ops::Range<usize>>, text: SharedString, font_size: f32, mode: Elide, right_aligned: bool, centered_ink: bool, name_hit: Option<(crate::item_interaction::NameHit, usize)>, hit_end: usize, name_hover: bool, inherit_line_height: bool }
+pub struct ElidedLabel { search: SearchInk, painted_ranges: Vec<std::ops::Range<usize>>, text: SharedString, font_size: f32, mode: Elide, right_aligned: bool, centered_ink: bool, name_hit: Option<(crate::item_interaction::NameHit, usize)>, hit_end: usize, name_hover: bool, inherit_line_height: bool, clipped_tooltip: Option<fm_contracts::ThemeSnapshot> }
 pub fn label(text: impl Into<SharedString>, font_size: f32, mode: Elide) -> ElidedLabel {
-    ElidedLabel { search: Default::default(), painted_ranges: Vec::new(), text: text.into(), font_size, mode, right_aligned: false, centered_ink: false, name_hit: None, hit_end: 0, name_hover: false, inherit_line_height: false }
+    ElidedLabel { search: Default::default(), painted_ranges: Vec::new(), text: text.into(), font_size, mode, right_aligned: false, centered_ink: false, name_hit: None, hit_end: 0, name_hover: false, inherit_line_height: false, clipped_tooltip: None }
 }
 impl ElidedLabel {
     pub(crate) fn with_search_matches(mut self, ranges:Vec<std::ops::Range<usize>>, color:Hsla)->Self { self.search=SearchInk::new(ranges,color);self }
@@ -55,6 +55,10 @@ impl ElidedLabel {
         self.name_hit = Some((hit, name_bytes)); self
     }
     pub fn with_name_hover(mut self, enabled: bool) -> Self { self.name_hover = enabled; self }
+    pub fn with_clipped_tooltip(mut self, theme: Option<&fm_contracts::ThemeSnapshot>) -> Self {
+        self.clipped_tooltip = theme.cloned();
+        self
+    }
     pub fn align_right(mut self) -> Self { self.right_aligned=true; self.centered_ink=false; self }
     /// Only compact badges opt in; file-name and right-aligned labels keep their origins.
     pub fn align_center_ink(mut self) -> Self { self.right_aligned=false; self.centered_ink=true; self }
@@ -139,13 +143,27 @@ impl ElidedLabel {
         shape(displayed,w)
     }
 }
+pub(crate) fn clipped_file_name_hint(text: String, theme: &fm_contracts::ThemeSnapshot,
+    bounds: Bounds<Pixels>, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let bounds = bounds.intersect(&w.content_mask().bounds);
+    if cx.has_active_drag() || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        return None;
+    }
+    let theme = theme.clone();
+    let mut hint = div().id("clipped-file-name").size_full().tooltip(move |_, cx| {
+        cx.new(|_| crate::ui_style::Hint { text: text.clone(), theme: theme.clone() }).into()
+    }).into_any_element();
+    hint.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), w, cx);
+    Some(hint)
+}
+
 impl IntoElement for ElidedLabel {
     type Element = Self;
     fn into_element(self) -> Self { self }
 }
 impl Element for ElidedLabel {
     type RequestLayoutState = ();
-    type PrepaintState = (ShapedLine, Vec<Hitbox>);
+    type PrepaintState = (ShapedLine, Vec<Hitbox>, Option<AnyElement>);
     fn id(&self) -> Option<ElementId> { None }
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, w: &mut Window, cx: &mut App) -> (LayoutId, ()) {
@@ -165,12 +183,15 @@ impl Element for ElidedLabel {
                 [Bounds::new(self.origin(bounds, &line), size(line.x_for_index(self.hit_end), bounds.size.height))], w);
             crate::item_interaction::name_hover_hitboxes(self.name_hover, hit, w)
         } else { Vec::new() };
-        let _ = cx;
-        (line, hitboxes)
+        let hint = self.clipped_tooltip.as_ref().and_then(|theme| {
+            (line.text != self.text).then(|| clipped_file_name_hint(self.text.to_string(), theme, bounds, w, cx))
+        }).flatten();
+        (line, hitboxes, hint)
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), state: &mut Self::PrepaintState, w: &mut Window, cx: &mut App) {
-        let (line, hitboxes) = state;
+        let (line, hitboxes, hint) = state;
+        if let Some(hint) = hint { hint.paint(w, cx); }
         let origin = self.origin(bounds, line);
         let paint_height=if self.centered_ink {(line.ascent+line.descent).max(px(1.))}else{bounds.size.height};
         self.search.paint(line,&self.painted_ranges,origin,paint_height,w);

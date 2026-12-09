@@ -111,12 +111,9 @@ impl Render for BookmarkPreview {
         crate::navigation::reference_drag_chip(&self.drag.title, &self.drag.theme, Some(self.offset))
     }
 }
-pub(crate) struct Edit {
-    surface: Surface,
-    id: u64,
-    input: Entity<input::Input>,
-    focus_once: bool,
-}
+#[path = "bookmark_edit.rs"]
+mod edit;
+pub(crate) use edit::Edit;
 
 impl Browser {
     fn select_bookmark_group(&self, page: &Entity<SettingsUi>, group: Group, cx: &mut Context<Self>) {
@@ -325,7 +322,7 @@ impl Browser {
             }))
     }
 
-    fn remove_managed_bookmarks(&mut self, selection: &std::collections::BTreeSet<BookmarkKey>,
+    pub(crate) fn remove_managed_bookmarks(&mut self, selection: &std::collections::BTreeSet<BookmarkKey>,
         cx: &mut Context<Self>) -> bool {
         let mut candidate = self.preferences.read(cx).prefs.clone();
         let mut folders = Folders::read(&candidate);
@@ -426,40 +423,6 @@ impl Browser {
         self.select_bookmark_group(page, group, cx);
     }
 
-    fn begin_bookmark_name(&mut self, page: Entity<SettingsUi>, surface: Surface, id: u64, cx: &mut Context<Self>) {
-        if !self.preferences.read(cx).sidebar_writable() { return; }
-        let Some(label) = self.preferences.read(cx).prefs.navigation.references(surface)
-            .iter().find(|bookmark|bookmark.id==id)
-            .map(|bookmark|crate::known_folder_labels::pin_caption(bookmark).to_owned()) else { return; };
-        let theme = self.theme.clone();
-        let input = cx.new(|cx| {
-            let mut field = input::Input::new("书签名称", theme, cx);
-            field.role = input::InputRole::SettingsControl;
-            field.buffer.text = label;
-            field.buffer.selection = 0..field.buffer.text.len();
-            field.buffer.anchor = 0;
-            field
-        });
-        page.update(cx, |state, _| {
-            state.bookmark_folder_edit = None;
-            state.bookmark_edit = Some(Edit { surface, id, input, focus_once: true });
-        });
-        cx.notify();
-    }
-
-    fn finish_bookmark_name(&mut self, page: &Entity<SettingsUi>, accept: bool, cx: &mut Context<Self>) {
-        if accept {
-            let Some(edit) = page.read(cx).bookmark_edit.as_ref() else { return; };
-            let draft = edit.input.read(cx);
-            if draft.buffer.marked.is_some() { return; }
-            let id = edit.id;
-            let label = draft.buffer.text.clone();
-            if !self.rename_reference(edit.surface, id, label, cx) { return; }
-        }
-        page.update(cx, |state,_| state.bookmark_edit=None);
-        cx.notify();
-    }
-
     fn bookmark_management_menu(&mut self, target: MenuTarget, page: Entity<SettingsUi>,
         position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.preferences.read(cx);
@@ -490,11 +453,11 @@ impl Browser {
                     host.open_reference(Surface::Bar, id, cx);
                 });
                 let rename = page.clone();
-                menu.add(74611, tr("重命名书签"), Glyph::Rename.into(), writable, move |host, cx| {
-                    host.begin_bookmark_name(rename.clone(), Surface::Bar, id, cx);
+                menu.add(74611, tr("编辑书签…"), Glyph::Rename.into(), writable, move |host, cx| {
+                    host.begin_bookmark_edit(&rename, displayed, Some(id), cx);
                 });
-                let path = bookmark.directory.path.to_string_lossy().into_owned();
-                menu.add(74612, tr("复制路径"), Glyph::Copy.into(), true, move |_, cx| {
+                let path = bookmark.address().into_owned();
+                menu.add(74612, tr(if bookmark.website().is_some() { "复制网址" } else { "复制路径" }), Glyph::Copy.into(), true, move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                 });
                 let location = folders.location(id);
@@ -719,7 +682,7 @@ impl Browser {
         }
         items.retain(|item| match item {
             FolderItem::Folder(_, name) => matches_filter(&query, name, ""),
-            FolderItem::Bookmark(pin) => matches_filter(&query, crate::known_folder_labels::pin_caption(pin), &pin.directory.path.to_string_lossy()),
+            FolderItem::Bookmark(pin) => matches_filter(&query, crate::known_folder_labels::pin_caption(pin), &pin.address()),
         });
         let keys = items.iter().map(FolderItem::key).collect::<BTreeSet<_>>();
         let list = super::list_selection::List::new(page.clone(), keys.clone(),
@@ -733,11 +696,10 @@ impl Browser {
         let search = semantic::element(filter.clone(), 74203, 1, Role::TextInput, tr("搜索名称或路径"),
             Some(semantic::Route::InputEntity(filter.clone())), Some(filter.read(cx).focus.clone()), frame)
             .value(filter.read(cx).buffer.text.clone()).into_any_element();
-        let picker = page.clone();
-        let picking = page.read(cx).bookmark_picker;
+        let editor = page.clone();
         let new_folder=page.clone();
         let adding = Action::primary_when(folder_edit.is_none() && page.read(cx).bookmark_edit.is_none());
-        let add_label = tr("添加文件夹为书签…");
+        let add_label = tr("添加书签…");
         let folder_label = tr("新建书签文件夹");
         let display_label = tr("显示书签栏");
         let display = div().w_full().min_w_0().flex().items_center().gap(px(4.))
@@ -749,8 +711,8 @@ impl Browser {
         let toolbar = self.settings_management_flow(width, [
             ((width * 0.32).clamp(160., 320.), search),
             (self.settings_management_button_width(add_label, adding, w, cx),
-                self.settings_management_button(74200, add_label, adding, writable && !picking,
-                    move |host, cx| host.choose_managed_bookmark(picker.clone(), group, cx), cx)),
+                self.settings_management_button(74200, add_label, adding, writable,
+                    move |host, cx| host.begin_bookmark_edit(&editor, group, None, cx), cx)),
             (self.settings_management_button_width(folder_label, Action::Secondary, w, cx),
                 self.settings_management_button(74204, folder_label, Action::Secondary, writable, move |host, cx|
                     host.edit_bookmark_folder(&new_folder, FolderAction::Create(group.folder()), cx), cx)),
@@ -871,7 +833,7 @@ impl Browser {
             let id = bookmark.id;
             let key = BookmarkKey::Bookmark(id);
             let node = (1u64 << 44) + 71_000_000 + id * 10;
-            let path = bookmark.directory.path.to_string_lossy().into_owned();
+            let path = bookmark.address().into_owned();
             let caption = crate::known_folder_labels::pin_caption(bookmark);
             let checked = selection.contains(&key);
             let mark = super::list_selection::control(
@@ -885,56 +847,22 @@ impl Browser {
                 .child(self.management_row_text(caption, &path, cx))
                 .tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:path_hint.clone(),theme:tooltip.clone()}).into());
             let mut row = self.settings_management_row(checked, cx).flex().flex_col().gap(px(4.));
-            let active_edit = page.read(cx).bookmark_edit.as_ref().filter(|edit|edit.id==id && edit.surface==surface)
-                .map(|edit|edit.input.clone());
-            if let Some(field) = active_edit {
-                let keyboard_page = page.clone();
-                let keyboard = field.clone();
-                let save = page.clone();
-                let cancel = page.clone();
-                let focus = field.read(cx).focus.clone();
-                let value = field.read(cx).buffer.text.clone();
-                let save_label = tr("保存");
-                let cancel_label = tr("取消");
-                let fields = self.settings_management_flow((inner - design.card_gap).max(1.), [
-                    (220., semantic::element(
-                        field.clone(),node+5,1,Role::TextInput,tr("书签名称"),
-                        Some(semantic::Route::InputEntity(field)),Some(focus),frame).value(value).into_any_element()),
-                    (self.settings_management_button_width(save_label, Action::Primary, w, cx),
-                        self.settings_management_button(node+6,save_label,Action::Primary,writable,move|s,cx|s.finish_bookmark_name(&save,true,cx),cx)),
-                    (self.settings_management_button_width(cancel_label, Action::Secondary, w, cx),
-                        self.settings_management_button(node+7,cancel_label,Action::Secondary,true,move|s,cx|s.finish_bookmark_name(&cancel,false,cx),cx)),
-                ], cx);
-                row = row.child(div().flex().items_center().child(mark).child(header))
-                    .child(super::list_selection::control(fields.id(("managed-bookmark-edit",node))
-                    .capture_key_down(cx.listener(move|s,e:&KeyDownEvent,w,cx| {
-                        if !keyboard.read(cx).focus.is_focused(w) || keyboard.read(cx).buffer.marked.is_some()
-                            || e.keystroke.modifiers.modified() || e.is_held { return; }
-                        match e.keystroke.key.as_str() {
-                            "enter"=>s.finish_bookmark_name(&keyboard_page,true,cx),
-                            "escape"=>s.finish_bookmark_name(&keyboard_page,false,cx),
-                            _=>return,
-                        }
+            let focus=self.semantic_focus(node,cx);
+            let can_open=bookmark.unavailable.is_none();
+            header=header.track_focus(&focus).tab_stop(can_open)
+                .when(can_open,|row|row.cursor_pointer().on_click(cx.listener(move|s,e:&ClickEvent,_,cx|{
+                    if !e.is_keyboard(){s.open_reference(surface,id,cx);}
+                })).on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{
+                    if matches!(e.keystroke.key.as_str(),"enter"|"space") {
+                        s.open_reference(surface,id,cx);
                         cx.stop_propagation();
-                    }))));
-            } else {
-                let focus=self.semantic_focus(node,cx);
-                let can_open=bookmark.unavailable.is_none();
-                header=header.track_focus(&focus).tab_stop(can_open)
-                    .when(can_open,|row|row.cursor_pointer().on_click(cx.listener(move|s,e:&ClickEvent,_,cx|{
-                        if !e.is_keyboard(){s.open_reference(surface,id,cx);}
-                    })).on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{
-                        if matches!(e.keystroke.key.as_str(),"enter"|"space") {
-                            s.open_reference(surface,id,cx);
-                            cx.stop_propagation();
-                        }
-                    })));
-                let contents = div().w_full().min_w_0().flex().items_center().gap(px(3.))
-                    .child(mark).child(semantic::element(header,node,1,Role::Button,caption.to_owned(),
-                        can_open.then(||semantic::Route::Button{key:"managed-bookmark-open",run:std::rc::Rc::new(move|s,cx|s.open_reference(surface,id,cx))}),
-                        Some(focus),frame).disabled(!can_open));
-                row = row.child(contents);
-            }
+                    }
+                })));
+            let contents = div().w_full().min_w_0().flex().items_center().gap(px(3.))
+                .child(mark).child(semantic::element(header,node,1,Role::Button,caption.to_owned(),
+                    can_open.then(||semantic::Route::Button{key:"managed-bookmark-open",run:std::rc::Rc::new(move|s,cx|s.open_reference(surface,id,cx))}),
+                    Some(focus),frame).disabled(!can_open));
+            row = row.child(contents);
             let context = page.clone();
             let ancestors = folders.location(id).map_or_else(Vec::new, |folder| folders.ancestry(folder));
             let row = row.id(("managed-bookmark-sort", node))
@@ -969,6 +897,7 @@ impl Browser {
         list.bind_shortcuts(editing, cx);
         div().w(px(width)).max_w_full().min_w_0().min_h_0().flex_1().flex().flex_col().gap(px(design.card_gap))
             .child(toolbar.flex_none())
+            .children(self.render_bookmark_edit(&page, width, frame, w, cx))
             .child(self.settings_collection_panes(rail_width, groups, results, cx)).into_any_element()
     }
 }

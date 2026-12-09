@@ -6,7 +6,7 @@ pub(crate) mod design;
 mod components;
 pub(crate) use components::SettingsPickerOption;
 pub(crate) mod management;
-mod list_selection;
+pub(crate) mod list_selection;
 mod picker;
 mod general;
 pub(crate) mod quick_setup;

@@ -135,29 +135,8 @@ pub(crate) fn http_links(line:&str)->Vec<std::ops::Range<usize>>{
  }
  links
 }
-pub(crate) fn safe_http_url(value:&str)->bool{
- if value.len()>2048||value.chars().any(|c|c.is_whitespace()||c.is_control()||c=='\\'){return false;}
- let Some((scheme,rest))=value.split_once("://")else{return false;};
- if !(scheme.eq_ignore_ascii_case("http")||scheme.eq_ignore_ascii_case("https")){return false;}
- let authority=rest.split(['/' ,'?','#']).next().unwrap_or("");
- if authority.is_empty()||authority.contains('@'){return false;}
- let valid_port=|port:&str|port.is_empty()||port.parse::<u16>().is_ok_and(|p|p>0);
- if let Some(ipv6)=authority.strip_prefix('['){
-  let Some((host,suffix))=ipv6.split_once(']')else{return false;};
-  if host.is_empty()||!host.contains(':')||!host.chars().all(|c|c.is_ascii_hexdigit()||matches!(c,':'|'.')){return false;}
-  return suffix.is_empty()||(suffix.starts_with(':')&&valid_port(&suffix[1..]));
- }
- let (host,port)=match authority.rsplit_once(':'){
-  Some((host,port))if !host.contains(':')=>(host,port),
-  Some(_)=>return false,
-  None=>(authority,""),
- };
- if host.is_empty()||!valid_port(port){return false;}
- let labels=host.strip_suffix('.').unwrap_or(host).split('.');
- labels.into_iter().all(|label|!label.is_empty()&&label.len()<=63
-  &&!label.starts_with('-')&&!label.ends_with('-')
-  &&label.chars().all(|c|c.is_alphanumeric()||c=='-'))
-}
+pub(crate) use fm_settings::bookmarks::valid_website as safe_http_url;
+
 /// The `.url` file format is an INI section; only the explicit URL key in an
 /// `[InternetShortcut]` section becomes an actionable range. Source stays intact.
 pub(crate) fn internet_shortcut_url(source:&str)->Option<std::ops::Range<usize>>{

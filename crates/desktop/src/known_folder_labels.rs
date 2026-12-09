@@ -78,7 +78,7 @@ pub(crate) fn pin_caption(pin: &Pin) -> &str {
 
 fn inferred_pin_folder(pin: &Pin, locations: &Locations) -> Option<DefaultPinnedFolder> {
     if pin.custom_label { return None; }
-    let path = &pin.directory.path;
+    let path = &pin.location()?.path;
     let folder = locations.label(path)?;
     let generated = path.file_name().is_some_and(|name| name == pin.label.as_str())
         || fm_settings::localization::is_text(folder.label(), &pin.label);
@@ -145,13 +145,13 @@ fn rebind(
     else {
         return false;
     };
-    if location.key == fm_contracts::path_key(&pin.directory.path) {
+    if pin.location().is_some_and(|file| location.key == fm_contracts::path_key(&file.path)) {
         return false;
     }
     let Some(directory) = locate(&location.path) else {
         return false;
     };
-    pin.directory = directory;
+    pin.target = fm_settings::BookmarkTarget::Local { directory };
     pin.unavailable = None;
     true
 }
@@ -179,7 +179,7 @@ mod tests {
         pin.custom_label = true;
         assert_eq!(inferred_pin_folder(&pin, &paths), None);
         pin.custom_label = false;
-        pin.directory.path = PathBuf::from(r"D:\Other\Downloads");
+        pin.target = fm_settings::BookmarkTarget::Local { directory: LocatedFile { path: PathBuf::from(r"D:\Other\Downloads"), ..pin.location().unwrap().clone() } };
         assert_eq!(inferred_pin_folder(&pin, &paths), None);
     }
 
@@ -214,7 +214,7 @@ mod tests {
         let custom = Pin {
             id: 7,
             label: "My files".into(),
-            directory: file(Path::new(r"C:\Old")).unwrap(),
+            target: fm_settings::BookmarkTarget::Local { directory: file(Path::new(r"C:\Old")).unwrap() },
             unavailable: None,
             default_folder: None,
             custom_label: true,
@@ -228,7 +228,7 @@ mod tests {
             ..custom
         };
         assert!(rebind(&mut default, &paths, file));
-        assert_eq!(default.directory.path, Path::new(r"D:\Windowsdata\2"));
+        assert_eq!(default.location().unwrap().path, Path::new(r"D:\Windowsdata\2"));
         assert_eq!(default.id, 7);
         assert!(!rebind(&mut default, &paths, |_| panic!(
             "unchanged location should not be probed"

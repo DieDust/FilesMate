@@ -3987,6 +3987,7 @@ impl SearchPanel {
         let theme = self.theme.read(cx).clone();
         let size = ui_style::Metrics::new(&theme).quick_details_size;
         let hint = theme.clone();
+        let show_path = crate::shared_preferences::entity(cx).read(cx).prefs.show_file_path_tooltip;
         div().id(SharedString::from(key.to_owned()))
             .w_full().min_w_0().h(px(result_layout::parent_height(size)))
             .flex().items_center().truncate().text_size(px(size))
@@ -3995,7 +3996,7 @@ impl SearchPanel {
             .child(crate::ui_elided_label::label(crate::ui_elided_label::directory_label::display(&full),
                 size, crate::ui_elided_label::Elide::Directory)
                 .with_inherited_line_height())
-            .when(!full.is_empty() && context_visibility::show_row_hint(self.host_menu_requested)
+            .when(show_path && !full.is_empty() && context_visibility::show_row_hint(self.host_menu_requested)
                 && quick_auto_path_hint(m.viewport_width,theme.font_size,theme.details_font_size),
                 |path| path.tooltip(move |_,cx| cx.new(|_| ui_style::Hint {
                     text: full.clone(), theme: hint.clone(),

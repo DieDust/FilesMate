@@ -462,11 +462,11 @@ fn collect_companion_shortcuts(cx: &App) -> CompanionShortcuts {
     if cx.has_global::<crate::shared_preferences::Shared>() {
         let prefs = &crate::shared_preferences::entity(cx).read(cx).prefs;
         for pin in &prefs.navigation.pins {
-            if pin.directory.path.is_dir() {
-                let key = pin.directory.path.to_string_lossy().to_ascii_lowercase();
+            if let Some(file) = pin.location().filter(|file| file.path.is_dir()) {
+                let key = file.path.to_string_lossy().to_ascii_lowercase();
                 if seen_pins.insert(key) {
                     let label = crate::known_folder_labels::pin_caption(pin).to_owned();
-                    pins.push((label, pin.directory.path.clone()));
+                    pins.push((label, file.path.clone()));
                 }
             }
         }

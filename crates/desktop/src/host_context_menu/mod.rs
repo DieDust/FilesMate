@@ -67,7 +67,7 @@ impl LocationMenuTarget {
 
     fn file(&self) -> &LocatedFile {
         match self {
-            Self::Reference(capture) => &capture.pin.directory,
+            Self::Reference(capture) => &capture.file,
             Self::Background { directory, .. } => directory,
         }
     }

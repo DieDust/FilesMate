@@ -740,11 +740,11 @@ impl Browser {
         // 3. Pinned bookmarks
         let prefs = &self.preferences.read(cx).prefs;
         for pin in &prefs.navigation.pins {
-            if pin.directory.path.is_dir() {
-                let key = pin.directory.path.to_string_lossy().to_ascii_lowercase();
+            if let Some(file) = pin.location().filter(|file| file.path.is_dir()) {
+                let key = file.path.to_string_lossy().to_ascii_lowercase();
                 if seen.insert(key) {
                     raw.push(JumpCandidate {
-                        path: pin.directory.path.clone(),
+                        path: file.path.clone(),
                         label: crate::known_folder_labels::pin_caption(pin).to_owned(),
                         group: "已固定",
                         badge: "固定",

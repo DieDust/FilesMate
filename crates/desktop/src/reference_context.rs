@@ -11,7 +11,7 @@ struct Permit;
 impl Permit {fn acquire()->Option<Self>{PROBES.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<2).then_some(n+1)).ok().map(|_|Self)}}
 impl Drop for Permit{fn drop(&mut self){PROBES.fetch_sub(1,Ordering::AcqRel);}}
 #[derive(Clone)]
-pub(crate) struct Capture {surface:Surface,pub(crate) pin:fm_settings::Pin,pub(crate) session:u64,pub(crate) generation:u64,preferences_revision:u64,screen:Option<(i32,i32)>}
+pub(crate) struct Capture {surface:Surface,pub(crate) pin:fm_settings::Pin,pub(crate) file:LocatedFile,pub(crate) session:u64,pub(crate) generation:u64,preferences_revision:u64,screen:Option<(i32,i32)>}
 fn probe(file:&LocatedFile)->Availability {
     match fm_platform_windows::inspect(&file.path) {
         Ok(entry)=>policy::identity(entry.file.id==file.id,entry.is_dir),
@@ -30,8 +30,9 @@ impl Browser {
     fn capture_reference(&mut self, surface: Surface, id: u64, screen: Option<(i32, i32)>, cx: &App) -> Option<Capture> {
         let preferences = self.preferences.read(cx);
         let pin = preferences.prefs.navigation.references(surface).iter().find(|pin| pin.id == id)?.clone();
+        let file = pin.location()?.clone();
         self.functionality.reference_menu_generation = next();
-        Some(Capture { surface, pin, session: self.tabs[self.active].session.id,
+        Some(Capture { surface, pin, file, session: self.tabs[self.active].session.id,
             generation: self.functionality.reference_menu_generation, preferences_revision: preferences.revision, screen })
     }
 
@@ -78,6 +79,9 @@ impl Browser {
         if self.session_closing.is_some() || self.operation_decision_open(cx) || cx.has_active_drag() { return; }
         if let Some(capture) = self.capture_reference(surface, id, None, cx) {
             self.invoke_reference_context(capture, action, cx);
+        } else if action == Action::OpenInTab && self.preferences.read(cx).prefs.navigation.references(surface)
+            .iter().any(|pin| pin.id == id && pin.website().is_some()) {
+            self.open_reference(surface, id, cx);
         }
     }
 
@@ -94,6 +98,13 @@ impl Browser {
             _=>return false,
         };
         let anchor=self.approved_chrome.anchors.get(key).copied().unwrap_or(point(px(100.),px(100.)));
+        if let Some(id) = id
+            && self.preferences.read(cx).prefs.navigation.references(surface)
+                .iter().any(|pin| pin.id == id && pin.website().is_some())
+        {
+            self.open_website_bookmark_menu(id, anchor, w, cx);
+            return true;
+        }
         let screen = crate::host_context_menu::physical_point(self.native_handle, anchor, w.scale_factor());
         let Some(capture) = id.and_then(|id| self.capture_reference(surface, id, screen, cx)) else { return true; };
         let (model,icons,commands)=self.reference_context_model(&capture,&Availability::Checking,cx);
@@ -105,7 +116,7 @@ impl Browser {
             let (model,icons,commands)=self.reference_context_model(&capture,&Availability::Failed("目标核验繁忙，请稍后重试".into()),cx);
             self.replace_chrome_menu_data(&popup,model,icons,commands,cx);return true;
         };
-        let file=capture.pin.directory.clone();let started=Instant::now();
+        let file=capture.file.clone();let started=Instant::now();
         let task=cx.background_executor().spawn(async move{let _permit=permit;probe(&file)});
         let timeout_capture=capture.clone();let timeout_popup=popup.clone();let timer=cx.background_executor().timer(DEADLINE);
         cx.spawn(async move|owner,cx|{
@@ -128,6 +139,26 @@ impl Browser {
             });
         }).detach();true
     }
+    fn open_website_bookmark_menu(&mut self, id: u64, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut menu = crate::chrome_context::Menu::default();
+        let writable = self.preferences.read(cx).sidebar_writable();
+        let tr = fm_settings::localization::tr;
+        menu.add(78905, tr("打开"), Glyph::Globe.into(), true,
+            move |host, cx| host.open_reference(Surface::Bar, id, cx));
+        menu.add(78906, tr("复制网址"), Glyph::Link.into(), true, move |host, cx| {
+            if let Some(url) = host.preferences.read(cx).prefs.navigation.references(Surface::Bar).iter()
+                .find(|pin| pin.id == id).and_then(fm_settings::Pin::website).map(str::to_owned) {
+                cx.write_to_clipboard(ClipboardItem::new_string(url));
+            }
+        });
+        menu.add(78921, tr("编辑书签…"), Glyph::Rename.into(), writable,
+            move |host, cx| host.open_bookmark_editor(Some(id), cx));
+        menu.add(78910, tr("移除书签"), Glyph::Close.into(), writable, move |host, cx| {
+            host.apply_reference(Surface::Bar, Command::Remove(id), cx);
+        });
+        menu.open(self, anchor, window, cx);
+    }
+
     fn reference_context_model(&self,capture:&Capture,state:&Availability,cx:&App)
         ->(Model,BTreeMap<u64,Icon>,BTreeMap<u64,semantic::Command>) {
         let mut b=Commands{owner:capture.session,icons:BTreeMap::new(),actions:BTreeMap::new()};
@@ -171,6 +202,13 @@ impl Browser {
                     host.place_bookmark(id, None, cx);
                 }));
         }
+        if capture.surface == Surface::Bar {
+            let id = capture.pin.id;
+            primary.push(b.item(78921, fm_settings::localization::tr("编辑书签…"), Glyph::Rename.into(),
+                self.preferences.read(cx).sidebar_writable(), None, move |host, cx| {
+                    host.open_bookmark_editor(Some(id), cx);
+                }));
+        }
         primary.push(remove);
         if let Some(message)=reason(state){primary.push(Item::heading(message));}
         let model=Model::context(quick,primary,None,Vec::new(),Some(full_menu),properties);
@@ -188,7 +226,7 @@ impl Browser {
         if !self.reference_capture_matches(&capture,cx){self.operation_error("引用已变化，请重新打开菜单".into(),cx);return;}
         match action {
             Action::Remove=>{self.apply_reference(capture.surface,Command::Remove(capture.pin.id),cx);return;},
-            Action::CopyPath=>{cx.write_to_clipboard(ClipboardItem::new_string(capture.pin.directory.path.to_string_lossy().into_owned()));return;},
+            Action::CopyPath=>{cx.write_to_clipboard(ClipboardItem::new_string(capture.file.path.to_string_lossy().into_owned()));return;},
             _=>{},
         }
         if action == Action::WindowsMenu {
@@ -198,7 +236,7 @@ impl Browser {
         }
         if matches!(action,Action::Rename|Action::Recycle){self.prepare_reference_mutation(capture,action,cx);return;}
         let Some(permit)=Permit::acquire()else{self.operation_error("目标核验繁忙，请稍后重试".into(),cx);return;};
-        let file=capture.pin.directory.clone();let started=Instant::now();
+        let file=capture.file.clone();let started=Instant::now();
         let task=cx.background_executor().spawn(async move{
             let _permit=permit;
             // Retain a no-delete metadata handle through dispatch, so the verified
@@ -217,7 +255,7 @@ impl Browser {
                 if started.elapsed()>=DEADLINE{s.operation_error("目标核验超时，操作未执行".into(),cx);return;}
                 if !policy::allowed(action,&state){s.operation_error(reason(&state).unwrap_or_else(||"此目标不适用该操作".into()),cx);return;}
                 record(serde_json::json!({"event":"reference_context_dispatch","generation":capture.generation,"preferences_revision":capture.preferences_revision,"action":format!("{action:?}"),"reference_id":capture.pin.id}));
-                let file=capture.pin.directory.clone();
+                let file=capture.file.clone();
                 match action {
                     Action::Copy|Action::Cut=>s.write_captured_clipboard(vec![file],action==Action::Cut,cx),
                     Action::LockOwners=>s.open_lock_owners(vec![file],cx),
@@ -236,7 +274,7 @@ impl Browser {
     fn prepare_reference_mutation(&mut self,capture:Capture,action:Action,cx:&mut Context<Self>){
         if self.naming.is_some(){self.operation_error("请先完成当前重命名".into(),cx);return;}
         let Some(permit)=Permit::acquire()else{self.operation_error("目标核验繁忙，请稍后重试".into(),cx);return;};
-        let file=capture.pin.directory.clone();let operation=next();let started=Instant::now();
+        let file=capture.file.clone();let operation=next();let started=Instant::now();
         let task=cx.background_executor().spawn(async move{
             let _permit=permit;
             let _lease=fm_platform_windows::directory_lease(&file.path).map_err(|error|

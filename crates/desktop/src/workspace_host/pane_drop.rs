@@ -104,7 +104,7 @@ fn captured_content(s: &Browser, drag: &TabDrag, index: usize) -> Option<PaneCon
 fn pin_directory(s: &Browser, drag: &PinDrag, cx: &App) -> Option<LocatedFile> {
     if drag.directory == Some(false) { return None; }
     let captured = drag.original.iter().find(|pin| pin.id == drag.id && pin.unavailable.is_none())?;
-    s.reference_drop_directory(drag.surface, drag.id, cx).filter(|file| *file == captured.directory)
+    s.reference_drop_directory(drag.surface, drag.id, cx).filter(|file| captured.location() == Some(file))
 }
 
 fn current_plan(s: &Browser, session: u64, bounds: Bounds<Pixels>, point: Point<Pixels>) -> Option<DropPlan> {

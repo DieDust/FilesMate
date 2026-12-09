@@ -25,7 +25,7 @@ pub mod directory_sort_memory;
 pub use toolbar::{Toolbar, ToolbarAction};
 mod navigation;
 pub use navigation::*;
-pub const SCHEMA: u16 = 17;
+pub const SCHEMA: u16 = 18;
 pub mod schema17_transfer;
 #[cfg(test)]
 mod logical_tabs_tests;
@@ -174,6 +174,8 @@ pub struct Preferences {
     pub folder_transition_animation: bool,
     /// Missing in older profiles: retain the existing FilesMate icon presentation.
     pub use_system_file_icons: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_file_path_tooltip: bool,
     pub background_opacity: u8,
     pub sort: SortKey,
     pub descending: bool,
@@ -221,6 +223,7 @@ impl Default for Preferences {
             reduce_motion: false,
             folder_transition_animation: true,
             use_system_file_icons: false,
+            show_file_path_tooltip: false,
             background_opacity: 100,
             sort: SortKey::Name,
             descending: false,
@@ -525,24 +528,7 @@ impl Store {
                     Ok((snapshot, bytes))
                 })
                 .and_then(|(s, bytes)| {
-                    if s.schema != 1
-                        && s.schema != 2
-                        && s.schema != 3
-                        && s.schema != 4
-                        && s.schema != 5
-                        && s.schema != 6
-                        && s.schema != 7
-                        && s.schema != 8
-                        && s.schema != 9
-                        && s.schema != 10
-                        && s.schema != 11
-                        && s.schema != 12
-                        && s.schema != 13
-                        && s.schema != 14
-                        && s.schema != 15
-                        && s.schema != 16
-                        && s.schema != SCHEMA
-                    {
+                    if !(1..=SCHEMA).contains(&s.schema) {
                         return Err(crate::localization::format("不支持设置版本 {}", &[("0", format!("{}", s.schema))]));
                     }
                     validate_snapshot_structure(&s)?;
@@ -933,7 +919,7 @@ mod tests {
         snapshot.preferences.navigation.pins = vec![Pin {
             id: 9,
             label: "Private directory".into(),
-            directory: file.clone(),
+            target: BookmarkTarget::Local { directory: file.clone() },
             unavailable: None,
             default_folder: None,
             custom_label: false,

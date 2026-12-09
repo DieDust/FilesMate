@@ -178,8 +178,8 @@ impl Browser {
 
     pub(super) fn settings_management_toggle_width(&self, label: &str, window: &Window, cx: &App) -> f32 {
         let design = self.settings_design(cx);
-        self.settings_text_width(label, design.description, FontWeight::NORMAL, window, cx)
-            + design.toggle_width + design.card_gap * 1.5 + 2.
+        self.settings_text_width(label, design.description, FontWeight::MEDIUM, window, cx)
+            + design.toggle_width + 34.
     }
 
     pub(crate) fn settings_management_row(&self, selected: bool, cx: &App) -> Div {

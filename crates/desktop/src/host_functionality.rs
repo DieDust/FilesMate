@@ -9,6 +9,8 @@ impl State {
 }
 #[path="reference_feedback.rs"]
 pub(crate) mod reference_feedback;
+#[path = "bookmark_bar_selection.rs"]
+mod bookmark_bar_selection;
 use crate::*;
 use fm_application::folder_sizes::{
     Binding as SizeBinding, Controller, Failure as SizeFailure, Limits, Mode, Snapshot, Stage as SizeStage, Status,
@@ -52,6 +54,7 @@ pub(crate) struct State {
     pub pin_picker: bool,
     pub bookmark_save_revision: Option<u64>,
     pub bookmark_context: Option<u64>,
+    bookmark_bar_selection: bookmark_bar_selection::State,
     pub bookmark_folder_context: Option<u64>,
     pub bookmark_folder_hover: Option<(u64, u64)>,
     pub bookmark_folder_editor: Option<(crate::settings_tab::bookmarks::FolderAction, Entity<input::Input>, Point<Pixels>)>,
@@ -300,7 +303,7 @@ impl Browser {
     pub(crate) fn current_bookmark_id(&self,cx:&App)->Option<u64> {
         let identity=self.current_bookmark_directory()?.id;
         self.preferences.read(cx).prefs.navigation.references(bookmarks::Surface::Bar)
-            .iter().find(|r|r.directory.id==identity).map(|r|r.id)
+            .iter().find(|r|r.location().is_some_and(|file|file.id==identity)).map(|r|r.id)
     }
     pub(crate) fn toggle_current_bookmark(&mut self,cx:&mut Context<Self>) {
         if self.current_bookmark_directory().is_none() || !self.preferences.read(cx).sidebar_writable(){return;}
@@ -401,10 +404,13 @@ impl Browser {
         let t = self.theme.read(cx).clone();
         let frame=self.accessibility_frame.as_ref().expect("current browser frame");
         let mut items:Vec<AnyElement>=Vec::new();
+        let selection = bookmark_bar_selection::Layout::default();
         let chrome=crate::chrome_ui::metrics(&t);
         let gap = crate::chrome_ui::ChromeRoles::BOOKMARK_GAP;
         let chrome_controls = crate::chrome_ui::action_min_width(&t) + 5.;
-        let mut available = (width - sidebar_width - 2. * chrome.gap - chrome_controls - gap - 6.).max(0.);
+        let end_drop_width = 18.;
+        let mut available = (width - sidebar_width - 2. * chrome.gap
+            - chrome_controls - gap - end_drop_width).max(0.);
         let slot = crate::reference_surfaces::BOOKMARK_SLOT_WIDTH;
         let prefs = &self.preferences.read(cx).prefs;
         let pins: std::rc::Rc<[fm_settings::Pin]> = prefs.navigation.references(bookmarks::Surface::Bar).into();
@@ -418,7 +424,9 @@ impl Browser {
                     let desired = crate::chrome_ui::bookmark_chip_width(label, &t, window);
                     let Some(width) = crate::chrome_ui::fit_bookmark_chip(available - gap, desired) else { clipped = true; break; };
                     available -= width + gap;
-                    items.push(self.bookmark_folder_chip(id, label, width, &t, frame, cx));
+                    let key = crate::settings_tab::bookmarks::BookmarkKey::Folder(id);
+                    let chip = self.bookmark_folder_chip(id, label, width, &t, frame, cx);
+                    items.push(selection.chip(key, chip, self.bookmark_bar_selected(key), &t));
                     continue;
                 }
                 FolderItem::Bookmark(pin) => pin,
@@ -448,7 +456,11 @@ impl Browser {
                         }
                     }))
                     .on_mouse_down(MouseButton::Right,cx.listener(move|s,e:&MouseDownEvent,_,cx|{
-                        s.show_reference_menu(bookmarks::Surface::Bar, id, e.position, cx);
+                        if s.bookmark_bar_selected(crate::settings_tab::bookmarks::BookmarkKey::Bookmark(id)) {
+                            s.open_bookmark_bar_context(e.position, cx);
+                        } else {
+                            s.show_reference_menu(bookmarks::Surface::Bar, id, e.position, cx);
+                        }
                         cx.stop_propagation();
                     }))
                     .on_drag(pin_drag, |d:&navigation::PinDrag,_,_,cx|navigation::pin_drag_view(d,cx))
@@ -473,7 +485,9 @@ impl Browser {
                     })),
                 1_100_000+id,1,fm_platform_windows::accessibility::Role::Button,crate::known_folder_labels::pin_caption(pin).to_owned(),
                 Some(semantic::Route::Button{key:"bookmark",run}),Some(focus),frame).into_any_element();
-            items.push(self.reference_drop_item(bookmarks::Surface::Bar,Some(id),item,cx));
+            let key = crate::settings_tab::bookmarks::BookmarkKey::Bookmark(id);
+            let chip = self.reference_drop_item(bookmarks::Surface::Bar, Some(id), item, cx);
+            items.push(selection.chip(key, chip, self.bookmark_bar_selected(key), &t));
         }
         if !clipped {
             // The growing end drop target is added once, after all visible items.
@@ -483,7 +497,7 @@ impl Browser {
             if let Some(state)=self.profile_compat.state.as_ref() {
                 let mut leaves=state.bookmarks.iter().enumerate().filter(|(_,b)|b.parent.is_none()
                     && !b.is_group()&&!b.needs_confirmation()
-                    && b.path.as_ref().is_some_and(|path|!pins.iter().any(|p|p.directory.path==*path)))
+                    && b.path.as_ref().is_some_and(|path|!pins.iter().filter_map(fm_settings::Pin::location).any(|file|file.path==*path)))
                     .collect::<Vec<_>>();
                 has_bar_items |= !leaves.is_empty();
                 leaves.sort_by_key(|(_,b)|b.ordinal);
@@ -514,22 +528,22 @@ impl Browser {
         // Keep migrated hierarchy and additional bookmarks in the same drawer.
         // Empty strip can still accept a drag via the existing reference guard.
         let drop_area=div().h(px(chrome.control_height)).flex().items_center()
-            .when(has_bar_items, |d| d.w(px(6.)))
+            .when(has_bar_items, |d| d.w(px(end_drop_width)))
             .when(!has_bar_items, |d| d.px(px(chrome.gap)).text_color(rgb(t.muted))
                 .text_size(px(t.details_font_size)).child(fm_settings::localization::tr("书签栏")));
         let spacer=self.reference_drop_item(bookmarks::Surface::Bar,None,drop_area.into_any_element(),cx);
         items.push(spacer);
         let more=self.render_main_popup_button("bookmark-menu",68713,fm_settings::localization::tr("所有书签"),
             crate::chrome_ui::Icon::BookmarkOverflow,cx);
-        let controls = div().relative().flex().items_center().child(more)
+        let controls = div().relative().flex().items_center().child(self.bookmark_overflow_drop(more, cx))
             .child(div().absolute().right(px(21.)).top(px(-6.))
                 .child(self.render_reference_save_status("bookmark-save-status", cx))).into_any_element();
-        let bar = crate::chrome_ui::bookmarks(items,controls,&t).id("bookmark-reference-drop")
-             .on_mouse_down(MouseButton::Right, cx.listener(|host, event: &MouseDownEvent, _, cx| {
-                 host.approved_chrome.anchors.insert("bookmark-bar-menu", event.position);
-                 host.refresh_main_menu("bookmark-bar-menu", cx);
-                 cx.stop_propagation();
-             }));
+        let bar = crate::chrome_ui::bookmarks(items, controls, &t).id("bookmark-reference-drop")
+            .on_mouse_down(MouseButton::Right, cx.listener(|host, event: &MouseDownEvent, _, cx| {
+                host.open_bookmark_bar_context(event.position, cx);
+                cx.stop_propagation();
+            }));
+        let bar = selection.attach(bar, chrome_controls, &t, self, cx);
         div().w_full().flex_none().child(bar).children(self.render_bookmark_folder_editor(cx)).into_any_element()
     }
 
@@ -555,7 +569,11 @@ impl Browser {
             .w(px(width)).relative().track_focus(&focus).when(open, |row| row.bg(rgb(hover_ink)))
             .child(canvas(move |bounds, _, _| measure.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full())
             .on_mouse_down(MouseButton::Right, cx.listener(move |host, event: &MouseDownEvent, _, cx| {
-                host.open_bookmark_folder_context(id, event.position, cx);
+                if host.bookmark_bar_selected(crate::settings_tab::bookmarks::BookmarkKey::Folder(id)) {
+                    host.open_bookmark_bar_context(event.position, cx);
+                } else {
+                    host.open_bookmark_folder_context(id, event.position, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_click(cx.listener(move |host, event: &ClickEvent, _, cx| {
@@ -692,17 +710,17 @@ impl Browser {
             let file_owner = owner.clone();
             let external_owner = owner.clone();
             let file_can_drop = item.is_none_or(|(_, bookmark)| {
-                bookmark.unavailable.is_none() && kinds.borrow()
-                    .get(&(bookmark.directory.id, bookmark.directory.path.clone()))
-                    .and_then(crate::reference_surfaces::ReferenceKind::value) != Some(false)
+                bookmark.unavailable.is_none() && bookmark.location().is_some_and(|file| kinds.borrow()
+                    .get(&(file.id, file.path.clone()))
+                    .and_then(crate::reference_surfaces::ReferenceKind::value) != Some(false))
             });
             let face = row.relative().top(px(offset))
                 .when(lifted, |face| face.opacity(0.))
                 .when_some(item, |row, (_, bookmark)| {
                     let payload = navigation::PinDrag { source, surface: bookmarks::Surface::Bar, id: bookmark.id,
                         original: bookmarks.clone(), label: bookmark.label.clone(),
-                        directory: kinds.borrow().get(&(bookmark.directory.id, bookmark.directory.path.clone()))
-                            .and_then(crate::reference_surfaces::ReferenceKind::value),
+                        directory: bookmark.location().and_then(|file| kinds.borrow().get(&(file.id, file.path.clone()))
+                            .and_then(crate::reference_surfaces::ReferenceKind::value)),
                         theme: theme.clone() };
                     row.on_drag(payload, |drag: &navigation::PinDrag, _, _, cx| navigation::pin_drag_view(drag, cx))
                 });

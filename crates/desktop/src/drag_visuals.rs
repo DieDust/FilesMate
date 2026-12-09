@@ -25,7 +25,7 @@ pub(crate) fn record_directory_item_hit(hit:crate::item_interaction::NameHit,g:v
 }
 /// Tooltip and cursor targets use the same clipped regions as pointer ownership.
 /// This passive child does not own presses or start a drag.
-pub(crate) fn directory_item_hint(g:views::Geometry,layout:&columns::Layout,t:&ThemeSnapshot,spec:views::item_region::Spec,hint:String,enabled:bool)->AnyElement {
+pub(crate) fn directory_item_hint(g:views::Geometry,layout:&columns::Layout,t:&ThemeSnapshot,spec:views::item_region::Spec,hint:Option<String>,enabled:bool)->AnyElement {
     if !spec.icon_left.is_finite()||!enabled {return div().into_any_element();}
     div().absolute().top_0().left_0().size_full().child(DirectoryItemHint {
         geometry:g,right:layout.right,inset:t.gap*0.75,spec,
@@ -34,7 +34,7 @@ pub(crate) fn directory_item_hint(g:views::Geometry,layout:&columns::Layout,t:&T
 }
 struct DirectoryItemHint {
     geometry:views::Geometry,right:f32,inset:f32,spec:views::item_region::Spec,
-    theme:std::rc::Rc<ThemeSnapshot>,hint:std::rc::Rc<String>,
+    theme:std::rc::Rc<ThemeSnapshot>,hint:std::rc::Rc<Option<String>>,
 }
 impl IntoElement for DirectoryItemHint {type Element=Self;fn into_element(self)->Self{self}}
 impl Element for DirectoryItemHint {
@@ -55,7 +55,11 @@ impl Element for DirectoryItemHint {
             let hint=self.hint.clone();let theme=self.theme.clone();
             body=body.child(div().id(("directory-item-hint",index)).absolute()
                 .left(px(r.x)-bounds.left()).top(px(r.y)-bounds.top()).w(px(r.w)).h(px(r.h))
-                .cursor_pointer().tooltip(move|_,cx|cx.new(|_|ui_style::Hint{text:(*hint).clone(),theme:(*theme).clone()}).into()));
+                .cursor_pointer().when_some(hint.as_ref().clone(), |region, text| {
+                    region.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                        text: text.clone(), theme: (*theme).clone(),
+                    }).into())
+                }));
         }
         let mut body=body.into_any_element();
         body.prepaint_as_root(bounds.origin,bounds.size.map(AvailableSpace::Definite),w,cx);

@@ -475,6 +475,9 @@ impl Browser {
         let m = ui_style::Metrics::new(&t);
         let entry = &row.entry;
         let display_name = crate::known_folder_labels::entry_name(entry);
+        let clipped_name_hint = (!self.preferences.read(cx).prefs.show_file_path_tooltip
+            && self.file_context.menu.is_none() && !self.directory_marquee.active()
+            && !self.operation_decision_open(cx)).then_some(&t);
         let tab=&self.tabs[self.active];
         let hits=if display_name != entry.name {
             Vec::new()
@@ -697,7 +700,8 @@ impl Browser {
                                     } else {
                                         crate::ui_elided_label::label(value.clone(), t.font_size, crate::ui_elided_label::Elide::Middle)
                                             .with_search_matches(hits.clone(),text_ink(t.accent))
-                                            .with_name_hit(name_hit.clone(), display_name.len()).with_name_hover(name_hover).into_any_element()
+                                            .with_name_hit(name_hit.clone(), display_name.len()).with_name_hover(name_hover)
+                                            .with_clipped_tooltip(clipped_name_hint).into_any_element()
                                     }, &details)
                             ).children(locator)
                     } else if column == fm_settings::Column::Type {
@@ -795,7 +799,8 @@ impl Browser {
                             self.view_inline_rename(node_id, frame, cx)
                         } else {
                             icon_name::label(display_name.to_owned(), entry.is_dir,
-                                g.name_size, g.name_height).with_search_matches(hits.clone(),text_ink(t.accent)).with_name_hit(name_hit.clone()).with_name_hover(name_hover).into_any_element()
+                                g.name_size, g.name_height).with_search_matches(hits.clone(),text_ink(t.accent)).with_name_hit(name_hit.clone())
+                                .with_name_hover(name_hover).with_clipped_tooltip(clipped_name_hint).into_any_element()
                         }),
                 )
         } else {
@@ -848,7 +853,8 @@ impl Browser {
                         } else {
                             crate::ui_elided_label::label(
                                 display_name.to_owned(), g.name_size, crate::ui_elided_label::Elide::Middle,
-                            ).with_search_matches(hits.clone(),text_ink(t.accent)).with_name_hit(name_hit.clone(), display_name.len()).with_name_hover(name_hover).into_any_element()
+                            ).with_search_matches(hits.clone(),text_ink(t.accent)).with_name_hit(name_hit.clone(), display_name.len())
+                            .with_name_hover(name_hover).with_clipped_tooltip(clipped_name_hint).into_any_element()
                         })
                         .when(card, |d| {
                             d.child(
@@ -987,7 +993,6 @@ impl Browser {
         let inset_right = if icon_view { 2. } else { layout.right };
         let inset_top = if icon_view { 0. } else { 1. };
         let theme = t.clone();
-        let path = e.file.path.display().to_string();
         let compare = crate::workspace_host::comparison::row_mark(self, id, cx);
         let compare_label = compare.map(crate::workspace_host::comparison::mark_label);
         let state = if !row.available {
@@ -1003,7 +1008,8 @@ impl Browser {
         };
         let metadata=crate::directory_read_status::notice(&e.details.verification).map(|notice|format!(" · {notice}")).unwrap_or_default();
         let comparison_hint = compare_label.map_or_else(String::new, |label| format!(" · {label}"));
-        let hint = format!("{path}{state}{metadata}{comparison_hint}");
+        let hint = self.preferences.read(cx).prefs.show_file_path_tooltip
+            .then(|| format!("{}{state}{metadata}{comparison_hint}", e.file.path.display()));
         if display_selected && self.preferences.read(cx).uses_explorer_dark_colors(&t) {
             t.selected = 0x505050;
         }

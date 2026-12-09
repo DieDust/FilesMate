@@ -12,17 +12,21 @@ impl<K> Default for State<K> {
     fn default() -> Self { Self { gesture: None } }
 }
 
-struct Gesture<K> {
+pub(crate) struct Gesture<K> {
     origin: Point<Pixels>,
     current: Point<Pixels>,
     scope: Rc<BTreeSet<K>>,
-    original: BTreeSet<K>,
+    pub(crate) original: BTreeSet<K>,
     additive: bool,
-    moved: bool,
+    pub(crate) moved: bool,
 }
 
 impl<K> Gesture<K> {
-    fn rectangle(&self, viewport: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    pub(crate) fn begin(origin: Point<Pixels>, scope: Rc<BTreeSet<K>>, original: BTreeSet<K>, additive: bool) -> Self {
+        Self { origin, current: origin, scope, original, additive, moved: false }
+    }
+
+    pub(crate) fn rectangle(&self, viewport: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
         let pos = point(self.current.x.clamp(viewport.left(), viewport.right()),
                         self.current.y.clamp(viewport.top(), viewport.bottom()));
         if (pos.x - self.origin.x).abs() < px(4.) && (pos.y - self.origin.y).abs() < px(4.) {
@@ -103,11 +107,8 @@ impl<K: Clone + Ord + 'static> List<K> {
                 }
                 let _ = page.update(cx, |ui, _| {
                     let (state, selected) = selection(ui);
-                    state.gesture = Some(Gesture {
-                        origin: event.position, current: event.position, scope: scope.clone(),
-                        original: selected.clone(), additive: event.modifiers.control || event.modifiers.shift,
-                        moved: false,
-                    });
+                    state.gesture = Some(Gesture::begin(event.position, scope.clone(), selected.clone(),
+                        event.modifiers.control || event.modifiers.shift));
                 });
             });
 
@@ -181,7 +182,7 @@ impl<K: Clone + Ord + 'static> List<K> {
 }
 
 impl<K: Clone + Ord> Gesture<K> {
-    fn update(
+    pub(crate) fn update(
         &mut self, position: Point<Pixels>, viewport: Bounds<Pixels>,
         rows: &BTreeMap<K, Bounds<Pixels>>, selected: &mut BTreeSet<K>,
     ) -> bool {

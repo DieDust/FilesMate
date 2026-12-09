@@ -37,10 +37,10 @@ fn preferences(ids:&[u64])->fm_settings::Preferences {
 fn pin_reorder_has_a_real_end_target_without_changing_other_settings() {
     let original=preferences(&[1,2,3]);let id=original.navigation.pins[0].id;
     let next=pin_reorder(&original,&original.navigation.pins,id,None).unwrap();
-    assert_eq!(next.navigation.pins.iter().map(|p|p.directory.id.object).collect::<Vec<_>>(),vec![2,3,1]);
+    assert_eq!(next.navigation.pins.iter().map(|p|p.location().unwrap().id.object).collect::<Vec<_>>(),vec![2,3,1]);
     let mut expected=original.clone();expected.navigation.pins=next.navigation.pins.clone();
     assert_eq!(serde_json::to_vec(&next).unwrap(),serde_json::to_vec(&expected).unwrap());
-    assert_eq!(original.navigation.pins[0].directory,folder(1));
+    assert_eq!(original.navigation.pins[0].location(),Some(&folder(1)));
 }
 #[test]
 fn stale_pin_gesture_or_removed_anchor_cannot_change_order() {
@@ -51,10 +51,26 @@ fn stale_pin_gesture_or_removed_anchor_cannot_change_order() {
     assert!(pin_reorder(&original,&original.navigation.pins,999,None).is_err());
 }
 #[test]
+fn bar_order_accepts_metadata_updates_and_appends_when_visually_full() {
+    use fm_settings::bookmarks::Surface;
+    let mut original = surface_preferences(Surface::Bar, 32);
+    let expected = original.navigation.references(Surface::Bar).to_vec();
+    let id = expected[2].id;
+    original.navigation.bookmarks.as_mut().unwrap()[2].unavailable = Some("Rebinding".into());
+    let (more, added) = prepare_references(&original, Surface::Bar, &[folder(33)], None).unwrap();
+    assert_eq!(more.navigation.references(Surface::Bar).len(), 33);
+    assert_eq!(more.navigation.references(Surface::Bar).last().map(|pin| pin.id), added);
+    let sorted = reference_reorder(&original, Surface::Bar, &expected, id, Some(expected[0].id)).unwrap();
+    assert_eq!(sorted.navigation.references(Surface::Bar)[0].id, id);
+    assert_eq!(sorted.navigation.references(Surface::Bar)[0].unavailable.as_deref(), Some("Rebinding"));
+    assert!(reference_reorder(&more, Surface::Bar, &expected, id, None).is_err());
+}
+
+#[test]
 fn pin_batch_inserts_before_anchor_and_selects_duplicates_by_identity() {
     let original=preferences(&[1,2]);let anchor=original.navigation.pins[1].id;
     let (next,selected)=prepare_pins(&original,&[folder(3),folder(1),folder(3)],Some(anchor)).unwrap();
-    assert_eq!(next.navigation.pins.iter().map(|p|p.directory.id.object).collect::<Vec<_>>(),vec![3,1,2]);
+    assert_eq!(next.navigation.pins.iter().map(|p|p.location().unwrap().id.object).collect::<Vec<_>>(),vec![3,1,2]);
     assert_eq!(selected,Some(next.navigation.pins[1].id));
 }
 #[test]
@@ -148,7 +164,8 @@ fn surface_preferences(surface:fm_settings::bookmarks::Surface,count:u64)->fm_se
 fn both_surfaces_reject_known_overflow_and_keep_unknown_identity_neutral() {
     use fm_settings::bookmarks::Surface;
     for surface in [Surface::Bar,Surface::Sidebar] {
-        for (count,files) in [(32,vec![folder(99)]),(31,vec![folder(98),folder(99)])] {
+        let limit = if surface == Surface::Bar { fm_settings::BOOKMARK_LIMIT } else { fm_settings::PIN_LIMIT } as u64;
+        for (count,files) in [(limit,vec![folder(999)]),(limit-1,vec![folder(998),folder(999)])] {
             let p=surface_preferences(surface,count);
             let bytes=serde_json::to_vec(&p).unwrap();
             assert_eq!(reference_incoming_preview(&p,surface,None,files.len(),Some(&files)),ReferenceDropPreview::Rejected);
@@ -177,8 +194,8 @@ fn both_surfaces_allow_31_plus_one_and_deduplicate_before_counting_capacity() {
         assert_eq!(reference_incoming_preview(&full,surface,Some(anchor),2,Some(&files)),ReferenceDropPreview::Pending);
         let (next,_)=prepare_references(&full,surface,&files,Some(anchor)).unwrap();
         assert_eq!(next.navigation.references(surface).len(),32);
-        assert_eq!(next.navigation.references(surface)[0].directory,folder(2));
-        assert_eq!(next.navigation.references(surface)[1].directory,folder(1));
+        assert_eq!(next.navigation.references(surface)[0].location(),Some(&folder(2)));
+        assert_eq!(next.navigation.references(surface)[1].location(),Some(&folder(1)));
         assert_eq!(next.bookmark_next_id,full.bookmark_next_id);
     }
 }

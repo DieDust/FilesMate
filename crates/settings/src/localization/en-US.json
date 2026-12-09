@@ -3118,5 +3118,19 @@
   "扫描附近设备": "Scan Nearby",
   "设备与传输": "Devices & Transfer",
   "手动添加设备": "Add Device by IP",
-  "远端设备": "Remote"
+  "远端设备": "Remote",
+  "添加书签…": "Add bookmark…",
+  "编辑书签…": "Edit bookmark…",
+  "编辑书签": "Edit bookmark",
+  "文件路径或网页地址": "File path or web address",
+  "请输入完整的文件路径或网页地址": "Enter a full file path or web address.",
+  "请输入有效的 HTTP 或 HTTPS 网页地址": "Enter a valid HTTP or HTTPS address.",
+  "无法访问书签目标": "Can't access the bookmark target.",
+  "这个目标已经有书签": "This target is already bookmarked.",
+  "书签已变化，请重新打开编辑": "The bookmark changed. Reopen it to edit.",
+  "选择书签目标": "Choose a bookmark target",
+  "书签数量已达上限": "The bookmark limit has been reached.",
+  "复制网址": "Copy web address",
+  "移除选中书签": "Remove selected bookmarks",
+  "悬停时显示文件完整路径": "Show full file paths on hover"
 }

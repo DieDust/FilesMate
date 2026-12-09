@@ -114,6 +114,8 @@ pub(crate) struct WindowSnapshot {
     pub hwnd: isize,
     pub role: String,
     pub active_tab: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_item_disabled_reason: Option<String>,
     pub tabs: Vec<TabSnapshot>,
 }
 
@@ -547,6 +549,7 @@ fn sanitize_windows(windows: &[WindowSnapshot], mask: bool) -> Vec<WindowSnapsho
             hwnd: w.hwnd,
             role: w.role.clone(),
             active_tab: w.active_tab,
+            new_item_disabled_reason: w.new_item_disabled_reason.clone(),
             tabs: w
                 .tabs
                 .iter()
@@ -669,6 +672,9 @@ pub(crate) fn export_report_to(
                 w.hwnd,
                 w.active_tab
             ));
+            if let Some(reason) = &w.new_item_disabled_reason {
+                md.push_str(&format!("当前目录无法新建 · {reason}\n\n"));
+            }
             md.push_str("| 标签 | 类型 | 目录 | 状态 | 视图行数 | 缓存行数 | 待加载页 | 重定位 | 投影一致 | 异常 |\n");
             md.push_str("|---|---|---|---|---:|---:|---|---|---|---|\n");
             for t in &w.tabs {
@@ -1722,6 +1728,7 @@ mod tests {
             hwnd: 12345,
             role: "主窗口".into(),
             active_tab: 0,
+            new_item_disabled_reason: Some("目录尚未就绪".into()),
             tabs: vec![TabSnapshot {
                 index: 0,
                 active: true,

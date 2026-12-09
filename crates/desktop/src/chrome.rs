@@ -81,7 +81,11 @@ impl Browser {
         let tab = &self.tabs[self.active];
         let capabilities = ui_catalog::HostCapabilities {
             selection_count: if tab.navigation_frame.is_some() { 0 } else { tab.view.as_ref().map_or(0, |view| view.selected as u64) },
-            has_root: tab.navigation_frame.is_none() && tab.root_file.is_some(),
+            has_root: if matches!(id, ui_catalog::CommandId::NewFile | ui_catalog::CommandId::NewFolder) {
+                self.new_file_destination().is_some()
+            } else {
+                tab.navigation_frame.is_none() && tab.root_file.is_some()
+            },
             busy: hub.busy,
             mutation_blocked: hub.operation_ids_exhausted
                 || hub.history.as_ref().is_some_and(|h| h.outcome_unknown),

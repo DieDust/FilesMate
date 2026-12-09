@@ -173,7 +173,7 @@ impl Browser{
   if !self.reference_capture_matches(&capture,cx){return Err(Disabled::StaleContext)}
   self.properties_requests.revoke();
   let request=SystemRequest{schema:SYSTEM_COMMAND_SCHEMA,id:next(),session:capture.session,origin:CommandOrigin::Menu,
-   command:SystemCommand::Properties,files:vec![capture.pin.directory.clone()]};
+   command:SystemCommand::Properties,files:vec![capture.file.clone()]};
   let owner=self.native_handle;self.operations.update(cx,|hub,cx|hub.system(request,owner,cx));Ok(())
  }
  pub(crate) fn reference_properties_generation_is_current(&self,generation:u64)->bool{

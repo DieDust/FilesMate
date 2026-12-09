@@ -69,6 +69,14 @@ impl Browser {
                 },
                 cx,
             ));
+        let show_path = self.settings_toggle(
+            52155, fm_settings::localization::tr("悬停时显示文件完整路径"),
+            p.show_file_path_tooltip, |host, cx| {
+                host.preferences.update(cx, |settings, cx| {
+                    settings.change(|prefs| prefs.show_file_path_tooltip = !prefs.show_file_path_tooltip, cx);
+                });
+            }, cx,
+        );
         self.settings_group(
             "settings-file-options",
             vec![
@@ -83,6 +91,13 @@ impl Browser {
                     fm_settings::localization::tr("排序"),
                     fm_settings::localization::tr("目录列表使用同一已提交排序设置。"),
                     sort.into_any_element(),
+                    width,
+                    cx,
+                ),
+                self.settings_row(
+                    fm_settings::localization::tr("悬停时显示文件完整路径"),
+                    "",
+                    show_path,
                     width,
                     cx,
                 ),

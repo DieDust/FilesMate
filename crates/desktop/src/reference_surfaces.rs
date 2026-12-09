@@ -37,12 +37,18 @@ impl ReferenceKind {
 
 impl Browser {
     pub(crate) fn reference_drop_slot(&self, surface: Surface, before: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
-        self.reference_drop_zone(surface,before,None,cx)
+        self.reference_drop_zone(surface, before, None, false, cx)
     }
     pub(crate) fn reference_drop_item(&self, surface: Surface, before: Option<u64>, item:AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        self.reference_drop_zone(surface,before,Some(item),cx)
+        self.reference_drop_zone(surface, before, Some(item), false, cx)
     }
-    fn reference_drop_zone(&self, surface:Surface, before:Option<u64>, item:Option<AnyElement>, cx:&mut Context<Self>)->AnyElement {
+
+    pub(crate) fn bookmark_overflow_drop(&self, control: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        self.reference_drop_zone(Surface::Bar, None, Some(control), true, cx)
+    }
+
+    fn reference_drop_zone(&self, surface: Surface, before: Option<u64>, item: Option<AnyElement>,
+        overflow: bool, cx: &mut Context<Self>) -> AnyElement {
         let t=self.theme.read(cx).clone();
         let directory_item = item.is_some() && before.is_some();
         let prefs=self.preferences.clone();
@@ -57,14 +63,15 @@ impl Browser {
                     ReferenceDropPreview::Ready
                 } else { ReferenceDropPreview::Rejected };
             }
+            if let Some(d) = value.downcast_ref::<navigation::PinDrag>() {
+                return if state.sidebar_writable() && browser.session_closing.is_none()
+                    && fm_settings::bookmarks::reorder_allowed(surface, d.surface, &d.original,
+                        state.prefs.navigation.references(surface), d.id, before)
+                { ReferenceDropPreview::Ready } else { ReferenceDropPreview::Rejected };
+            }
             if !reference_target_open(&state.prefs,surface,before,state.sidebar_writable(),
                 browser.session_closing.is_some() || browser.collection_busy(cx) || browser.pending_operations.len()>=4) {
                 return ReferenceDropPreview::Rejected;
-            }
-            if let Some(d)=value.downcast_ref::<navigation::PinDrag>() {
-                return if fm_settings::bookmarks::reorder_allowed(surface,d.surface,&d.original,state.prefs.navigation.references(surface),d.id,before) {
-                    ReferenceDropPreview::Ready
-                } else {ReferenceDropPreview::Rejected};
             }
             if let Some(d)=value.downcast_ref::<FileDrag>() {
                 return match &d.source {
@@ -89,7 +96,7 @@ impl Browser {
         let source_window=cx.entity_id();
         let motion_theme=t.clone();
         let horizontal=surface==Surface::Bar;let accent=t.accent;let muted=t.muted;let slot=item.is_none();
-        let group:SharedString=format!("reference-{:?}-{}-{}",surface,before.unwrap_or(0),slot).into();
+        let group:SharedString=format!("reference-{surface:?}-{}-{slot}-{overflow}", before.unwrap_or(0)).into();
         let code=if horizontal{0}else{1};let zone=crate::insertion_policy::Zone{surface:code,id:before.unwrap_or(0),slot};
         // Fixed hitboxes: the paint marker below is the insertion preview.
         // Expanding flow space under the pointer repeatedly changed the hit target
@@ -130,9 +137,15 @@ impl Browser {
             .group_drag_over::<navigation::PinDrag>(group.clone(),|s|s.opacity(1.))
             .group_drag_over::<FileDrag>(group.clone(),|s|s.opacity(1.))
             .group_drag_over::<ExternalPaths>(group.clone(),|s|s.opacity(1.)).child(line(muted));
-        div().id((match (horizontal,slot){(true,true)=>"bar-insert",(true,false)=>"bar-target",(false,true)=>"side-insert",(false,false)=>"side-target"},before.unwrap_or(0)))
+        div().id((match (horizontal,slot,overflow){
+            (_,_,true)=>"bar-overflow-drop",
+            (true,true,_)=>"bar-insert",
+            (true,false,_)=>"bar-target",
+            (false,true,_)=>"side-insert",
+            (false,false,_)=>"side-target",
+        },before.unwrap_or(0)))
             .relative().group(group).flex_none().flex().when(!horizontal,|d|d.flex_col()).rounded(px(target_radius)).text_color(transparent_black())
-            .when(horizontal&&!slot&&before.is_none(),|d|d.flex_1().min_w_0())
+            .when(horizontal&&!slot&&before.is_none()&&!overflow,|d|d.flex_1().min_w_0())
             .when(horizontal&&slot,|d|d.w(px(BOOKMARK_SLOT_WIDTH)).h(px(crate::chrome_ui::metrics(&t).control_height)))
             .when(!horizontal&&slot,|d|d.w_full().h(px(crate::navigation_drop::PIN_ROW_GAP)))
             .when(!horizontal&&!slot,|d|d.w_full())
@@ -190,7 +203,7 @@ impl Browser {
     pub(crate) fn reference_drop_directory(&self, surface: Surface, id: u64, cx: &App) -> Option<LocatedFile> {
         let state = self.preferences.read(cx);
         let pin = state.prefs.navigation.references(surface).iter().find(|pin| pin.id == id)?;
-        let file = &pin.directory;
+        let file = pin.location()?;
         let known = self.cached_reference_kind(file);
         (pin.unavailable.is_none() && known != Some(false)).then(|| file.clone())
     }
@@ -206,8 +219,9 @@ impl Browser {
     /// Metadata is queried off the UI thread and compared to the saved identity.
     /// Unknown/offline objects show a neutral type, never a Pin in place of type.
     pub(crate) fn reference_directory_kind(&self, pin:&fm_settings::Pin, cx:&mut Context<Self>)->Option<bool> {
-        self.cached_reference_kind(&pin.directory)
-            .or_else(|| self.probe_reference_kind(&pin.directory, false, cx).value())
+        let file = pin.location()?;
+        self.cached_reference_kind(file)
+            .or_else(|| self.probe_reference_kind(file, false, cx).value())
     }
 
     pub(crate) fn probe_reference_kind(&self, file: &LocatedFile, retry: bool, cx: &mut Context<Self>) -> ReferenceKind {
@@ -218,11 +232,12 @@ impl Browser {
         {
             return kind.clone();
         }
-        if kinds.len() >= 2 * fm_settings::PIN_LIMIT {
+        if kinds.len() >= fm_settings::PIN_LIMIT + fm_settings::BOOKMARK_LIMIT {
             let navigation = &self.preferences.read(cx).prefs.navigation;
             kinds.retain(|(id, path), _| navigation.references(Surface::Sidebar).iter()
                 .chain(navigation.references(Surface::Bar))
-                .any(|pin| pin.directory.id == *id && pin.directory.path == *path));
+                .filter_map(fm_settings::Pin::location)
+                .any(|file| file.id == *id && file.path == *path));
         }
         let (signal, complete) = async_channel::bounded(1);
         let result = Arc::new(OnceLock::new());
@@ -265,8 +280,10 @@ impl Browser {
         let mut files = std::collections::BTreeMap::new();
         let references = self.preferences.read(cx).prefs.navigation.references(Surface::Bar).to_vec();
         for pin in references {
-            self.reference_directory_kind(&pin, cx);
-            files.insert((1u64 << 44) + 70_000_000 + pin.id * 4, (pin.directory.id, pin.directory.path));
+            if let Some(file) = pin.location() {
+                self.reference_directory_kind(&pin, cx);
+                files.insert((1u64 << 44) + 70_000_000 + pin.id * 4, (file.id, file.path.clone()));
+            }
         }
         let kinds = self.functionality.reference_kinds.clone();
         std::rc::Rc::new(move |id, size| {
@@ -280,10 +297,14 @@ impl Browser {
     pub(crate) fn reference_icon(&self, pin: &fm_settings::Pin, cx: &mut Context<Self>) -> AnyElement {
         let directory = self.reference_directory_kind(pin, cx);
         let t = self.theme.read(cx);
-        match directory {
-            Some(directory)=>crate::ui_icons::file_icon(&pin.directory.path.file_name().unwrap_or(pin.directory.path.as_os_str()).to_string_lossy(),directory,
-                crate::chrome_ui::ChromeRoles::SIDEBAR_ICON).into_any_element(),
-            None=>crate::chrome_ui::Icon::Bookmark.render(t,crate::chrome_ui::ChromeRoles::SIDEBAR_ICON,t.muted).into_any_element(),
+        let size = crate::chrome_ui::ChromeRoles::SIDEBAR_ICON;
+        if let Some((file, directory)) = pin.location().zip(directory) {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str()).to_string_lossy();
+            crate::ui_icons::file_icon(&name, directory, size).into_any_element()
+        } else if pin.website().is_some() {
+            ui_style::glyph(ui_catalog::Glyph::Globe, size, t.muted).into_any_element()
+        } else {
+            crate::chrome_ui::Icon::Bookmark.render(t, size, t.muted).into_any_element()
         }
     }
 }

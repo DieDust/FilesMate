@@ -1189,7 +1189,7 @@ struct Browser {
     picker_session: Option<file_dialog::PickerSession>,
     pending_rebind_retry: Option<(Instant, u8)>,
     blank_projection_recovery: Option<(u64, Instant, bool)>,
-    pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, FileId)>,
+    pending_pin_bindings: std::collections::HashMap<u64, (fm_settings::bookmarks::Surface, u64, LocatedFile)>,
     preferences: Entity<settings::State>,
     font_picker: font_picker::FontPickerState,
     pref_font: Entity<input::Input>,
@@ -2413,7 +2413,7 @@ impl Browser {
             && !(self.is_primary
                 && [fm_settings::bookmarks::Surface::Sidebar, fm_settings::bookmarks::Surface::Bar]
                     .into_iter().any(|surface| self.preferences.read(cx).prefs.navigation.references(surface)
-                        .iter().any(|pin| affected(&pin.directory))))
+                        .iter().any(|pin| pin.location().is_some_and(&affected))))
         {
             return;
         }
@@ -2438,17 +2438,17 @@ impl Browser {
             let navigation=&self.preferences.read(cx).prefs.navigation;
             for (surface,pin) in [fm_settings::bookmarks::Surface::Sidebar,fm_settings::bookmarks::Surface::Bar]
                 .into_iter().flat_map(|surface|navigation.references(surface).iter().map(move|pin|(surface,pin))) {
-                if !affected(&pin.directory) { continue; }
+                let Some(file) = pin.location().filter(|file| affected(file)) else { continue; };
                 let session = next();
                 self.pending_pin_bindings
-                    .insert(session, (surface, pin.id, pin.directory.id));
+                    .insert(session, (surface, pin.id, file.clone()));
                 requests.push((
                     Ticket {
                         session,
                         lane: Lane::Directory,
                         generation: 1,
                     },
-                    pin.directory.clone(),
+                    file.clone(),
                     Cancel::default(),
                 ));
             }
@@ -2787,7 +2787,7 @@ impl Browser {
     pub(crate) fn open_diagnostics_console(&mut self, cx: &mut Context<Self>) {
         debug_console::publish_window_snapshot(
             cx.entity_id().as_u64(),
-            self.diagnostic_window_snapshot(),
+            self.diagnostic_window_snapshot(cx),
         );
         let theme = self.theme.clone();
         cx.defer(move |cx| debug_console::open_console(theme, cx));
@@ -2796,7 +2796,7 @@ impl Browser {
     pub(crate) fn export_diagnostics_report(&mut self, cx: &mut Context<Self>) {
         debug_console::publish_window_snapshot(
             cx.entity_id().as_u64(),
-            self.diagnostic_window_snapshot(),
+            self.diagnostic_window_snapshot(cx),
         );
         let windows = debug_console::collect_workspace_snapshot(cx);
         match debug_console::export_report(false, &windows) {
@@ -2813,7 +2813,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn diagnostic_window_snapshot(&self) -> debug_console::WindowSnapshot {
+    pub(crate) fn diagnostic_window_snapshot(&self, cx: &App) -> debug_console::WindowSnapshot {
         let role = if self.picker_session.is_some() {
             "系统文件框".to_owned()
         } else if !self.is_primary {
@@ -2888,6 +2888,8 @@ impl Browser {
             hwnd: self.native_handle,
             role,
             active_tab: self.active,
+            new_item_disabled_reason: (self.tabs.get(self.active).is_some_and(|tab| tab.kind == TabKind::Directory))
+                .then(|| self.chrome_action_state("toolbar-new-folder", cx).disabled_reason).flatten(),
             tabs,
         }
     }
@@ -2896,7 +2898,7 @@ impl Browser {
         if debug_console::is_debug_mode() {
             debug_console::publish_window_snapshot(
                 cx.entity_id().as_u64(),
-                self.diagnostic_window_snapshot(),
+                self.diagnostic_window_snapshot(cx),
             );
         }
         // 1. Bounded automatic retry if a previous rebind burst returned transient busy.
@@ -3074,11 +3076,11 @@ impl Browser {
                                     };
                                     if let Some(pin) = pins
                                         .iter_mut()
-                                        .find(|p| p.id == id && p.directory.id == original)
+                                        .find(|p| p.id == id && p.location() == Some(&original))
                                     {
                                         match result {
                                             Ok(file) => {
-                                                pin.directory = file;
+                                                pin.target = fm_settings::BookmarkTarget::Local { directory: file };
                                                 pin.unavailable = None;
                                             }
                                             Err(e) => {

@@ -120,7 +120,7 @@ impl Browser {
         let pins = self.preferences.read(cx).prefs.navigation.references(Surface::Sidebar);
         let file = (pins == drag.original.as_ref()).then(|| pins.iter()
             .find(|pin| pin.id == drag.id && pin.unavailable.is_none()))
-            .flatten().map(|pin| pin.directory.clone());
+            .flatten().and_then(fm_settings::Pin::location).cloned();
         if let Some(file) = file {
             self.receive_drop(Incoming::Pin(file), DropDestination::bookmark_group(folder),
                 Modifiers::default(), cx);
@@ -132,7 +132,7 @@ impl Browser {
         if drag.directory == Some(false) { return; }
         let captured = drag.original.iter().find(|pin| pin.id == drag.id && pin.unavailable.is_none());
         let current = self.reference_drop_directory(drag.surface, drag.id, cx);
-        if let Some(file) = current.filter(|file| captured.is_some_and(|pin| pin.directory == *file)) {
+        if let Some(file) = current.filter(|file| captured.and_then(fm_settings::Pin::location) == Some(file)) {
             self.receive_drop(Incoming::Pin(file), destination, Modifiers::default(), cx);
         }
     }
@@ -295,7 +295,7 @@ impl Browser {
                                 if let Some(folder) = folder {
                                     let mut folders = crate::settings_tab::bookmarks::Folders::read(&candidate);
                                     for pin in candidate.navigation.references(surface) {
-                                        if files.iter().any(|file| file.id == pin.directory.id) {
+                                        if pin.location().is_some_and(|target| files.iter().any(|file| file.id == target.id)) {
                                             folders.assign(pin.id, Some(folder))?;
                                         }
                                     }
