@@ -254,7 +254,7 @@ impl Browser {
             Some(semantic::Route::Button { key: "operation-history-clear", run: clear_run }),
             Some(clear_focus), frame).disabled(count == 0);
         let key_scroll=scroll.clone();
-        let card=crate::notification_card::surface(&t,"operation-history-popup",geometry.width)
+        let card=crate::notification_card::popover(&t,"operation-history-popup",geometry.width)
             .max_h(px(geometry.max_height)).p(px(padding)).gap(px(design.gap)).track_focus(&panel_focus)
             .on_key_down(cx.listener(move|s,e:&KeyDownEvent,_,cx|{
                 if e.keystroke.key=="escape"{s.close_operation_details(notification,cx);cx.stop_propagation();}

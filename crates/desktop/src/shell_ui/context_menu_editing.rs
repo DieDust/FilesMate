@@ -224,7 +224,7 @@ impl Browser {
         let t = self.theme.read(cx).clone();
         let dismiss = ui.clone();
         let escape = ui.clone();
-        let mut body = crate::notification_card::surface(&t, "menu-editor-actions", 232.).p_1().gap_1()
+        let mut body = crate::notification_card::popover(&t, "menu-editor-actions", 232.).p_1().gap_1()
             .on_mouse_down_out(cx.listener(move |_,_,_,cx| dismiss.update(cx, |u,cx| { u.menu_popup = None; cx.notify(); })))
             .on_key_down(cx.listener(move |_,e: &KeyDownEvent,_,cx| {
                 if e.keystroke.key == "escape" { escape.update(cx, |u,cx| {u.menu_popup = None; cx.notify();}); cx.stop_propagation(); }

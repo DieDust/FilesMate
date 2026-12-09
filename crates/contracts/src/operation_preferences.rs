@@ -24,6 +24,7 @@ pub struct OperationPreferences {
     pub permanent_delete: bool,
     pub confirm_permanent_delete: bool,
     pub show_progress: bool,
+    pub show_notification_cards: bool,
     /// Active product Undo/Redo limit. Resolved older receipts are archived without deleting objects.
     /// Isolated acceptance mode retains its strict admission limit.
     pub history_limit: usize,
@@ -38,6 +39,7 @@ impl Default for OperationPreferences {
             permanent_delete: false,
             confirm_permanent_delete: true,
             show_progress: true,
+            show_notification_cards: true,
             history_limit: 32,
             notify: true,
         }

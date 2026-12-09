@@ -260,7 +260,7 @@ impl Browser {
                 host.functionality.toolbar_options_anchor = None;
                 host.edit_toolbar_label(selected, cx);
             }, cx));
-        let mut body = crate::notification_card::surface(&t, "toolbar-item-options", 196.)
+        let mut body = crate::notification_card::popover(&t, "toolbar-item-options", 196.)
             .p(px(9.)).gap(px(3.)).child(heading);
         for (label, toggle) in [("显示工具", visible), ("显示图标", icon), ("显示名称", text)] {
             body = body.child(div().w_full().min_w_0().min_h(px(26.)).flex_none()

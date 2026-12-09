@@ -1878,6 +1878,8 @@
   "history.card.redo_recycled": "Redone · moved to Recycle Bin",
   "history.card.open_recycle_bin": "Open Recycle Bin",
   "history.card.path_unrecorded": "Unrecorded",
+  "history.card.show_notifications": "Show operation cards",
+  "history.card.show_notifications_hint": "Show file and transfer progress and results in the lower-right corner.",
   "history.card.view_activity": "View activity",
   "sidebar.width.invalid": "Sidebar width is outside the allowed range",
   "文件操作或待核验结果阻止了原生拖出": "A file operation or an unresolved outcome blocked the native drag",

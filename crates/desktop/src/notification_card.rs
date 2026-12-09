@@ -2,6 +2,10 @@
 use crate::ui_style;
 use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
+use std::time::Duration;
+
+mod slot;
+pub(crate) use slot::{NotificationSlot, RESULT_RETENTION};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Position { Operations, Updates, ReleaseNotes }
@@ -11,11 +15,28 @@ pub(crate) fn surface(theme: &ThemeSnapshot, id: impl Into<ElementId>, width: f3
     let border = ui_style::blend(theme.border, theme.panel, 0.72);
     div().id(id).w(px(width)).min_w_0().flex_none().flex().flex_col().overflow_hidden().occlude()
         .border_1().border_color(rgb(border)).rounded(px(radius))
-        .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
         .bg(ui_style::floating_material(theme))
         .font(ui_style::font(theme)).text_color(rgb(theme.text)).text_size(px(ui_style::Typography::BODY))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+pub(crate) fn popover(theme: &ThemeSnapshot, id: impl Into<ElementId>, width: f32) -> Stateful<Div> {
+    surface(theme, id, width)
+        .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
+}
+
+pub(crate) fn exit_duration(theme: &ThemeSnapshot) -> Duration {
+    ui_style::motion_duration(theme, ui_style::MotionRole::Popup).min(Duration::from_millis(120))
+}
+
+pub(crate) fn animate(body: Stateful<Div>, order: u64, leaving: bool, theme: &ThemeSnapshot) -> AnyElement {
+    if !leaving {
+        return ui_style::appear_menu(("operation-notice-entry", order), body, theme, true);
+    }
+    body.with_animation(("operation-notice-exit", order), Animation::new(exit_duration(theme)),
+        |body, progress| body.opacity(1. - progress).top(px(7. * progress.powi(2))))
+        .into_any_element()
 }
 
 pub(crate) fn heading(glyph: crate::ui_catalog::Glyph, accent: u32, title: impl IntoElement, close: AnyElement) -> Div {

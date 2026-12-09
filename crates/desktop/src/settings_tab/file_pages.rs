@@ -108,6 +108,7 @@ impl Browser {
                 p.show_file_path_tooltip = defaults.show_file_path_tooltip;
                 p.operations.conflict = defaults.operations.conflict; p.operations.delete = defaults.operations.delete;
                 p.operations.show_progress = defaults.operations.show_progress; p.operations.history_limit = defaults.operations.history_limit;
+                p.operations.show_notification_cards = defaults.operations.show_notification_cards;
                 p.file_backup = defaults.file_backup;
             }, cx));
             let limit = host.preferences.read(cx).prefs.operations.history_limit;

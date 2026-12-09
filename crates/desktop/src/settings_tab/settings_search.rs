@@ -105,7 +105,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("界面", "文件图标 系统图标 统一图标 布局 密度 去除动画 行高 导航 sidebar interface file icons density", Category::Appearance, "settings-interface", None),
     ("皮肤", "颜色 色彩 强调色 自定义主题 皮肤库 兼容主题 skin palette accent customize", Category::Appearance, "settings-appearance", None),
     ("打开与重命名", "文件打开方式 文件夹打开方式 双击 单击 再次单击名称重命名 保留文件扩展名 名称主体 open rename single double click preserve extension", Category::Files, "settings-opening", None),
-    ("文件操作", "同名项目处理 文件冲突 每次询问 跳过 保留两者 自动替换 显示操作进度 删除 回收站 确认 直接永久删除 永久删除前确认 操作完成提示 file operations conflicts copy move delete overwrite progress", Category::Files, "settings-file-operations", None),
+    ("文件操作", "同名项目处理 文件冲突 每次询问 跳过 保留两者 自动替换 显示操作进度 删除 回收站 确认 直接永久删除 永久删除前确认 操作完成提示 右下角操作卡片 通知 显示操作通知 file operations conflicts copy move delete overwrite progress notification cards", Category::Files, "settings-file-operations", None),
     ("新建类型", "新建 文件类型 文件模板 扩展名 默认文件名 new file types templates", Category::Files, "settings-new-types", None),
     ("备份与安全", "替换副本 本地替换副本 自动备份配置 配置备份 导入 导出 恢复 backup safety configuration restore import export", Category::Files, "settings-config-backup", None),
     ("默认视图", "默认布局 详细信息 列表 图标 平铺 默认排序 显示隐藏文件 文件夹视图记忆 排序 列宽 视图模式 default view layout remember folder view", Category::ViewPreview, "settings-default-view", None),

@@ -374,7 +374,7 @@ impl Browser {
         let t = self.theme.read(cx).clone();
         let focus = field.read(cx).focus.clone();
         let focused = std::rc::Rc::new(std::cell::Cell::new(false));
-        let body = crate::notification_card::surface(&t, "bookmark-folder-editor", 265.)
+        let body = crate::notification_card::popover(&t, "bookmark-folder-editor", 265.)
             .relative().p(px(12.)).gap(px(9.))
             .child(self.settings_subtitle(tr(title), cx))
             .child(field)

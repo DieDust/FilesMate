@@ -1878,6 +1878,8 @@
   "history.card.redo_recycled": "重做 · 已移到回收站",
   "history.card.open_recycle_bin": "打开回收站",
   "history.card.path_unrecorded": "未记录",
+  "history.card.show_notifications": "显示右下角操作卡片",
+  "history.card.show_notifications_hint": "显示文件操作与传输的进度和结果。",
   "history.card.view_activity": "查看记录",
   "sidebar.width.invalid": "侧栏宽度超出允许范围",
   "文件操作或待核验结果阻止了原生拖出": "文件操作或待核验结果阻止了原生拖出",

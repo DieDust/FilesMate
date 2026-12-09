@@ -1878,6 +1878,8 @@
   "history.card.redo_recycled": "やり直し · ごみ箱に移動",
   "history.card.open_recycle_bin": "ごみ箱を開く",
   "history.card.path_unrecorded": "未記録",
+  "history.card.show_notifications": "右下の操作カードを表示",
+  "history.card.show_notifications_hint": "ファイル操作と転送の進行状況や結果を表示します。",
   "history.card.view_activity": "操作履歴を表示",
   "sidebar.width.invalid": "サイドバーの幅が許容範囲外です",
   "文件操作或待核验结果阻止了原生拖出": "ファイル操作または未確認の結果により外部ドラッグを開始できません",

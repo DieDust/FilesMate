@@ -32,6 +32,7 @@ struct Notice {
     total: Option<u64>,
     title: String,
     details: String,
+    completed_items: Option<String>,
     path: Option<String>,
     explorer: Option<LocatedFile>,
     recycled_batch: Option<(String, usize)>,
@@ -61,11 +62,12 @@ impl Notice {
             total: None,
             title,
             details: lines(details),
+            completed_items: None,
             path: None,
             explorer: None,
             recycled_batch: None,
             error,
-            expires: None,
+            expires: Some(Instant::now() + notification_card::RESULT_RETENTION),
             retry: None,
             retained: None,
         }
@@ -75,6 +77,8 @@ impl Notice {
         self.active = false;
         self.title = title;
         self.details = lines(details);
+        self.completed_items = None;
+        self.expires = Some(Instant::now() + notification_card::RESULT_RETENTION);
         self.error = error;
     }
 }
@@ -119,6 +123,7 @@ impl State {
         let mut card = Notice::new(id, title.into(), String::new(), false);
         card.kind = Some(FileOperationKind::for_command(command));
         card.active = true;
+        card.expires = None;
         card.total = total;
         card.path = path;
         self.cards.push(card);
@@ -149,17 +154,17 @@ impl State {
     }
 
     pub(super) fn settings_result(&mut self, title: String, details: String, error: bool) {
-        let mut notice = Notice::new(next(), title, details, error);
-        notice.expires = Some(Instant::now() + Duration::from_secs(if error { 8 } else { 4 }));
-        self.temporary = Some(notice);
+        self.temporary = Some(Notice::new(next(), title, details, error));
     }
 
     pub(super) fn expire(&mut self) -> bool {
-        if self.temporary.as_ref().and_then(|notice| notice.expires).is_some_and(|until| Instant::now() >= until) {
-            self.temporary = None;
-            return true;
-        }
-        false
+        let now = Instant::now();
+        let count = self.cards.len();
+        self.cards.retain(|notice| notice.expires.is_none_or(|until| now < until));
+        let expired_temporary = self.temporary.as_ref().and_then(|notice| notice.expires)
+            .is_some_and(|until| now >= until);
+        if expired_temporary { self.temporary = None; }
+        expired_temporary || self.cards.len() != count
     }
 
     pub(super) fn clear_finished(&mut self) {
@@ -266,17 +271,16 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
         else if report.items.iter().any(|item| matches!(item.state, ItemState::Cancelled)) { tr("已取消") }
         else { label("已跳过", "已略過", "Skipped", "スキップしました") };
     let title = format!("{} · {state}", crate::operation_history::command_label(&report.command));
-    let mut details = if total > 1 {
+    let completed_items = (total > 1).then(|| {
         label("已完成 {done}/{total} 项", "已完成 {done}/{total} 項", "{done}/{total} items completed", "{done}/{total} 件完了")
             .replace("{done}", &completed.to_string()).replace("{total}", &total.to_string())
-    } else { String::new() };
-    if let Some(error) = error {
-        if !details.is_empty() { details.push('\n'); }
-        details.push_str(error);
+    });
+    if error.is_some() {
         card.path = report.items.iter().find(|item| matches!(item.state, ItemState::Failed(_) | ItemState::OutcomeUnknown(_)))
             .and_then(|item| item.source.as_ref()).map(target);
     }
-    card.result(title, details, unknown || error.is_some());
+    card.result(title, error.unwrap_or_default().to_owned(), unknown || error.is_some());
+    card.completed_items = completed_items;
 }
 
 fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
@@ -356,40 +360,64 @@ fn item_counts(done: u64, total: u64) -> String {
         .replace("{done}", &done.to_string()).replace("{total}", &total.to_string())
 }
 
+enum OperationCard {
+    File(Notice),
+    Transfer(crate::operation_history::TransferNotification),
+}
+
+impl OperationCard {
+    fn presentation(&self) -> (u64, bool) {
+        match self {
+            Self::File(notice) => (notice.order, notice.active),
+            Self::Transfer(notice) => (notice.order, notice.active),
+        }
+    }
+}
+
 impl Browser {
     pub(crate) fn render_operation_notifications(&self, frame: &semantic::Frame, window: &Window,
         cx: &mut Context<Self>) -> Div {
-        if (self.show_history && self.file_history_visible(cx)) || self.operation_decision_open(cx) {
-            return div();
-        }
         let prefs = &self.preferences.read(cx).prefs.operations;
-        let (progress, notify) = (prefs.show_progress, prefs.notify);
+        let (progress, notify, enabled) = (prefs.show_progress, prefs.notify, prefs.show_notification_cards);
         let hub = self.operations.read(cx);
         let local = hub.delete_feedback.cards.iter().filter(|notice| {
             if notice.active { progress } else { notice.error || notify }
-        }).chain(hub.delete_feedback.temporary.iter()).cloned().collect::<Vec<_>>();
-        let transfers = self.history_panel.read(cx).transfer_notifications(progress, notify).collect::<Vec<_>>();
-        if local.is_empty() && transfers.is_empty() { return div(); }
+        }).chain(hub.delete_feedback.temporary.iter())
+            .max_by_key(|notice| notice.order).cloned().map(OperationCard::File);
+        let latest = local.into_iter().chain(self.history_panel.read(cx).transfer_notifications(progress, notify)
+            .map(OperationCard::Transfer)).max_by_key(|card| card.presentation().0);
+        let Some(card) = latest else { return div(); };
 
-        let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 30.).clamp(1., 378.);
-        let max_height = (f32::from(viewport.height) * 0.56).max(120.).min((f32::from(viewport.height) - 56.).max(1.));
-        let mut cards: Vec<_> = local.into_iter().map(|notice| {
-            (notice.active, notice.order, self.render_file_notice(notice, width, frame, cx))
-        }).collect();
-        cards.extend(transfers.into_iter().map(|notice| {
-            (notice.active, notice.order, self.render_transfer_progress_notice(notice, width, frame, cx))
-        }));
-        cards.sort_unstable_by_key(|(active, order, _)| std::cmp::Reverse((*active, *order)));
-        let stack = div().id("operation-notifications")
-            .max_h(px(max_height)).overflow_y_scroll().p(px(3.))
-            .flex().flex_col().gap(px(self.theme.read(cx).gap))
-            .children(cards.into_iter().map(|(_, _, card)| card));
-        div().child(Self::anchor_operation_panel(window, stack, 90))
+        let (order, running) = card.presentation();
+        let now = Instant::now();
+        let theme = self.theme.read(cx).clone();
+        let mut slot = self.operation_notice.get();
+        let presentation = slot.update(order, running, enabled, now, notification_card::exit_duration(&theme));
+        self.operation_notice.set(slot);
+        let Some(presentation) = presentation else { return div(); };
+        if let Some(at) = presentation.wake {
+            cx.spawn(async move |browser, cx| {
+                Timer::after(at.saturating_duration_since(Instant::now())).await;
+                let _ = browser.update(cx, |browser, cx| {
+                    if browser.operation_notice.get().wake_at == Some(at) { cx.notify(); }
+                });
+            }).detach();
+        }
+        if (self.show_history && self.file_history_visible(cx)) || self.operation_decision_open(cx) {
+            return div();
+        }
+
+        let width = (f32::from(window.viewport_size().width) - 30.).clamp(1., 378.);
+        let body = match card {
+            OperationCard::File(notice) => self.render_file_notice(notice, width, frame, cx),
+            OperationCard::Transfer(notice) => self.render_transfer_progress_notice(notice, width, frame, cx),
+        };
+        let card = notification_card::animate(body, order, presentation.leaving, &theme);
+        div().child(Self::anchor_operation_panel(window, card, 90))
     }
 
     fn render_transfer_progress_notice(&self, notice: crate::operation_history::TransferNotification,
-        width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+        width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme.read(cx).clone();
         let accent = if notice.error { t.danger } else { t.accent };
         let node = notice_node(notice.order);
@@ -404,19 +432,17 @@ impl Browser {
         let accessible = [Some(notice.title), notice.subject.as_deref(), Some(notice.detail.as_str())]
             .into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let title = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
-        let body = crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
-            .shadow(Vec::new())
+        crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
             .gap(px((t.gap * 0.85).max(8.))).p(px((t.gap * 1.4).max(12.)))
             .child(crate::notification_card::heading(notice.icon, accent, title, close))
             .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,
                 notice.progress, &t, accent)))
             .when(notice.in_history && self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
                 .child(self.settings_button(node + 3, fm_settings::localization::tr("history.card.view_activity"), true,
-                    move |host, cx| host.open_transfer_record(Some(&notice.key), cx), cx))));
-        ui_style::appear_menu(("operation-notice-entry", notice.order), body, &t, true)
+                    move |host, cx| host.open_transfer_record(Some(&notice.key), cx), cx))))
     }
 
-    fn render_file_notice(&self, n: Notice, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_notice(&self, n: Notice, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> Stateful<Div> {
         use fm_settings::localization::tr;
         let hub = self.operations.read(cx);
         let live = hub.file_progress.as_ref().filter(|progress| n.active && progress.operation == n.id
@@ -471,41 +497,41 @@ impl Browser {
                     cx.notify();
                 });
             }, cx);
-        let heading = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
-            .child(title.clone()), node + 1, 1, Role::Label, title, None, None, frame);
-        let mut body = crate::notification_card::surface(&theme, ("operation-file-notice", order), width)
-            .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
-            .child(crate::notification_card::heading(if n.error { ui_catalog::Glyph::Info } else {
-                n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
-            }, accent, heading, close));
-        if n.active {
-            body = body.when(!detail.is_empty(), |body| body.child(semantic::element(
-                div().text_color(rgb(theme.muted)).child(detail.clone()), node + 4, 1, Role::Label, detail, None, None, frame)))
-                .child(crate::notification_card::progress_meter(order, ratio, &theme, accent));
-        }
+        let detail = if n.active { detail.as_str() } else { "" };
+        let mut description = crate::operation_history::notification_description(&title, None, detail, theme.muted, &theme);
         if let Some(path) = path {
-            let path_text = crate::operation_dialog::line("recycle-current-path", path.clone(), &theme,
+            let path_text = crate::operation_dialog::line("operation-notice-path", path.clone(), &theme,
                 crate::ui_elided_label::Elide::Directory).text_color(rgb(theme.muted)).overflow_hidden();
-            body = body.child(semantic::element(path_text, node + 5, 1, Role::Label, path, None, None, frame));
+            description = description.child(semantic::element(path_text, node + 5, 1, Role::Label, path, None, None, frame));
         }
         if let Some((name, count)) = n.recycled_batch {
             let suffix = label("等 {count} 项", "等 {count} 項", "· {count} items", "など計 {count} 件")
                 .replace("{count}", &count.to_string());
             let accessible = format!("{name} {suffix}");
-            let summary = div().w_full().min_w_0().pl(px(42.)).flex().items_center().gap(px(4.))
+            let summary = div().w_full().min_w_0().flex().items_center().gap(px(4.))
                 .text_size(px(theme.details_font_size)).text_color(rgb(theme.muted))
                 .child(div().min_w_0().truncate().child(name))
                 .child(div().flex_shrink_0().whitespace_nowrap().child(suffix));
-            body = body.child(semantic::element(summary, node + 6, 1, Role::Label,
+            description = description.child(semantic::element(summary, node + 6, 1, Role::Label,
                 accessible, None, None, frame));
-        } else if !n.details.is_empty() {
-            let detail = div().whitespace_normal().text_color(rgb(theme.muted)).child(n.details.clone());
-            body = body.child(div().id("delete-feedback-text").w_full().min_w_0().pl(px(32. + 10.))
-                .max_h(px(82.)).overflow_y_scroll().child(
-                    semantic::element(detail,node + 6,1,Role::Label,n.details,None,None,frame)));
         }
-        let mut actions = div().w_full().pt(px(6.)).border_t_1().border_color(rgba((theme.border << 8) | 0x52))
-            .flex().items_center().justify_end().gap(px(theme.gap));
+        let accessible = if detail.is_empty() { title } else { format!("{title} · {detail}") };
+        let heading = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
+        let mut body = crate::notification_card::surface(&theme, ("operation-file-notice", order), width)
+            .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
+            .child(crate::notification_card::heading(if n.error { ui_catalog::Glyph::Info } else {
+                n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
+            }, accent, heading, close))
+            .when(n.active, |body| body.child(crate::notification_card::progress_meter(order, ratio, &theme, accent)));
+        if !n.details.is_empty() {
+            let detail = div().whitespace_normal().text_size(px(theme.details_font_size))
+                .text_color(rgb(theme.muted)).child(n.details.clone());
+            body = body.child(div().id("delete-feedback-text").w_full().min_w_0()
+                .max_h(px(82.)).overflow_y_scroll().child(
+                    semantic::element(detail, node + 4, 1, Role::Label, n.details, None, None, frame)));
+        }
+        let mut actions = div().ml_auto().max_w_full().flex().flex_wrap()
+            .items_center().justify_end().gap(px(theme.gap));
         let show_explorer = n.explorer.is_some();
         if let Some(file) = n.explorer {
             actions = actions.child(self.settings_button(node + 7,
@@ -537,8 +563,19 @@ impl Browser {
             actions = actions.child(self.settings_button(node + 9, tr("history.card.view_activity"), true,
                 move |host, cx| host.request_operation_details(operation, cx), cx));
         }
-        if can_retry || view_history || show_explorer { body = body.child(actions); }
-        ui_style::appear_menu(("operation-notice-entry", order), body, &theme, true)
+        if n.completed_items.is_some() || can_retry || view_history || show_explorer {
+            let footer = div().w_full().min_w_0().flex().flex_wrap().items_center()
+                .justify_between().gap(px(theme.gap))
+                .when_some(n.completed_items, |row, summary| {
+                    row.child(semantic::element(
+                        div().max_w_full().text_size(px(theme.details_font_size))
+                            .text_color(rgb(theme.muted)).child(summary.clone()),
+                        node + 3, 1, Role::Label, summary, None, None, frame))
+                })
+                .when(can_retry || view_history || show_explorer, |row| row.child(actions));
+            body = body.child(footer);
+        }
+        body
     }
 }
 
@@ -605,7 +642,7 @@ mod tests {
         }, Some(&request), true);
         let notice = &state.cards[0];
         assert!(!notice.active);
-        assert!(notice.expires.is_none());
+        assert!(notice.expires.is_some());
         assert_eq!(notice.recycled_batch, Some(("Notes.txt".into(), 4)));
         assert!(notice.details.is_empty());
     }

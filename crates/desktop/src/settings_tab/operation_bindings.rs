@@ -127,6 +127,10 @@ impl Browser {
         let progress = self.settings_toggle(53434, tr("显示操作进度"), prefs.show_progress,
             |host, cx| host.preferences.update(cx, |state, cx|
                 state.change(|p| p.operations.show_progress = !p.operations.show_progress, cx)), cx);
+        let notifications_label = tr("history.card.show_notifications");
+        let notifications = self.settings_toggle(54707, notifications_label, prefs.show_notification_cards,
+            |host, cx| host.preferences.update(cx, |state, cx|
+                state.change(|p| p.operations.show_notification_cards = !p.operations.show_notification_cards, cx)), cx);
         let history_help = if self.operations.read(cx).user_operations {
             tr("1–32 笔；较早记录归档后不可撤销。")
         } else {
@@ -185,6 +189,9 @@ impl Browser {
                 tr("operation.confirm_permanent_delete_help"), width, d.toggle_width, confirm_permanent, cx)))
             .when(!prefs.permanent_delete, |group| group.child(self.files_row(confirm_label, "",
                 width, d.toggle_width, confirm_recycle, cx)))
+            .child(self.files_line(cx))
+            .child(self.files_row(notifications_label, tr("history.card.show_notifications_hint"),
+                width, d.toggle_width, notifications, cx))
             .child(self.files_line(cx))
             .child(self.files_row(tr("显示操作进度"), "", width, d.toggle_width, progress, cx))
             .child(self.files_line(cx))
