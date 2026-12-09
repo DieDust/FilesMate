@@ -122,7 +122,7 @@ impl MemoryBaseline {
     pub fn visit_filtered_until_selected<T>(
         &self,
         text: &str,
-        deadline: Instant,
+        deadline: impl Into<Option<Instant>>,
         mut select: impl FnMut(&OsStr, bool) -> Option<T>,
         mut visit: impl FnMut(Match, T) -> bool,
         mut cancelled: impl FnMut() -> bool,
@@ -146,7 +146,8 @@ impl MemoryBaseline {
             let Some(path) = self.path(index) else { return true; };
             visit(Match { path, name: name.to_owned(), is_dir, attributes, identity: None }, selected)
         };
-        let mut within_budget = || !cancelled() && Instant::now() < deadline;
+        let deadline = deadline.into();
+        let mut within_budget = || !cancelled() && deadline.is_none_or(|deadline| Instant::now() < deadline);
         if query.is_empty() {
             for index in 0..self.names.len() {
                 if !within_budget() || !offer(index) { return Ok((0, false)); }

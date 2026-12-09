@@ -347,10 +347,10 @@ impl Snapshot {
             let trimmed = text.trim();
             let terms: &[&str] = if trimmed.is_empty() { &[] } else { &[trimmed] };
             return self.visit_filtered_until_selected_terms(
-                terms, deadline, select, visit, cancelled,
+                terms, Some(deadline), select, visit, cancelled,
             );
         }
-        self.visit_filtered_until_selected_legacy(text, deadline, select, visit, cancelled)
+        self.visit_filtered_until_selected_legacy(text, Some(deadline), select, visit, cancelled)
     }
 
     /// Multi-term conjunction query for v7 packed snapshots. Intersects 3-gram/2-gram
@@ -358,11 +358,12 @@ impl Snapshot {
     pub fn visit_filtered_until_selected_terms<T>(
         &self,
         terms: &[&str],
-        deadline: std::time::Instant,
+        deadline: impl Into<Option<std::time::Instant>>,
         mut select: impl FnMut(&OsStr, bool) -> Option<T>,
         mut visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool)> {
+        let deadline = deadline.into();
         if self.1 != PostingLayout::Packed {
             return self.visit_filtered_until_selected_legacy(
                 terms.first().copied().unwrap_or(""),
@@ -375,7 +376,7 @@ impl Snapshot {
         use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
         let timed_out = Arc::new(AtomicBool::new(false));
         let expired = move |flag: &AtomicBool| {
-            if std::time::Instant::now() < deadline { return false; }
+            if deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) { return false; }
             flag.store(true, Ordering::Relaxed);
             true
         };
@@ -424,7 +425,7 @@ impl Snapshot {
     fn visit_filtered_until_selected_legacy<T>(
         &self,
         text: &str,
-        deadline: std::time::Instant,
+        deadline: Option<std::time::Instant>,
         mut select: impl FnMut(&OsStr, bool) -> Option<T>,
         mut visit: impl FnMut(Match, T) -> bool,
         mut cancelled: impl FnMut() -> bool + Send + 'static,
@@ -432,7 +433,7 @@ impl Snapshot {
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
         let timed_out = Arc::new(AtomicBool::new(false));
         let expired = move |flag: &AtomicBool| {
-            if std::time::Instant::now() < deadline { return false; }
+            if deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) { return false; }
             flag.store(true, Ordering::Relaxed);
             true
         };

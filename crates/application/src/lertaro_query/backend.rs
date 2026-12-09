@@ -34,12 +34,26 @@ struct Catalog {
     history: super::fanout::History,
     native_limit: Option<u32>,
     native_complete: bool,
+    #[cfg(feature = "experimental-native-filename-index")]
+    last_native_revocation: u64,
 }
 impl Catalog {
     fn new()->Self {
-        Self { sources:vec![], epoch:1, remote:None, history:Default::default(), native_limit:None, native_complete:false }
+        Self { sources:vec![], epoch:1, remote:None, history:Default::default(), native_limit:None, native_complete:false,
+            #[cfg(feature = "experimental-native-filename-index")]
+            last_native_revocation: 1,
+        }
     }
-    fn changed(&mut self){self.epoch=self.epoch.checked_add(1).expect("source epoch exhausted");self.history.clear();}
+    fn advance(&mut self) {
+        self.epoch = self.epoch.checked_add(1).expect("source epoch exhausted");
+        self.history.clear();
+    }
+
+    fn changed(&mut self) {
+        self.advance();
+        #[cfg(feature = "experimental-native-filename-index")]
+        { self.last_native_revocation = self.epoch; }
+    }
 }
 static STATE:OnceLock<Mutex<Catalog>>=OnceLock::new();
 fn state()->&'static Mutex<Catalog>{STATE.get_or_init(||Mutex::new(Catalog::new()))}
@@ -193,6 +207,11 @@ pub(super) fn publish_native(
     {
         return Ok(false);
     }
+    let added_only = catalog.native_limit == Some(quick_limit)
+        && attached.len() == catalog.sources.len() && attached.len() < next.len()
+        && attached.iter().all(|(old_config, old)| next.iter().any(|(config, new)| {
+            same_config(old_config, config) && Arc::ptr_eq(old, new)
+        }));
     for source in &catalog.sources { source.state.lease.cancel(); }
     catalog.sources = next.into_iter().map(|(config, reader)| {
         let mut state = Registry::new();
@@ -201,9 +220,16 @@ pub(super) fn publish_native(
         Source { config, state }
     }).collect();
     catalog.native_limit = Some(quick_limit);
-    catalog.changed();
+    if added_only { catalog.advance(); } else { catalog.changed(); }
     SOURCE_HEALTHY.store(!catalog.sources.is_empty(), Ordering::Release);
     Ok(true)
+}
+
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn native_addition_since(epoch: u64) -> bool {
+    state().lock().is_ok_and(|catalog| {
+        catalog.native_limit.is_some() && (catalog.last_native_revocation..catalog.epoch).contains(&epoch)
+    })
 }
 
 pub(super) fn native_limit() -> Option<u32> {
@@ -674,6 +700,61 @@ pub(super)fn query(_c:&Config,q:&wire::Query,_revision:u64,cancel:&Cancel,intent
 }
 fn live_status(b:&LiveBinding,c:&super::live_transport::Cancel)->Result<u64,String>{let r=super::live_transport::exchange(b,true,1,0,0,&[],c).map_err(|e|e.to_string())?;if r.status!=0{return Err("实时后台状态不可用".into())}let v:serde_json::Value=serde_json::from_slice(&r.body).map_err(|_|"实时状态格式无效")?;if v["source_id"].as_str()!=Some(b.source_id.as_str())||v["incarnation"].as_u64()!=Some(b.incarnation)||v["connected"]!=true||v["phase"]!="observing"||v["ready"]!=true||v["continuous_observer"]!=true{return Err("实时来源尚未就绪或已断开，未退回旧索引".into())}if let Some(hint)=v.get("current_live_revision"){return hint.as_u64().ok_or_else(||"实时来源当前版本不可用，未沿用旧读样".into())}match v["live_revision_last_sample"].as_i64(){Some(-1)=>Ok(0),Some(n)if n>=0=>Ok(n as u64),_=>Err("实时版本格式无效".into())}}
 static QUERY:AtomicU64=AtomicU64::new(1);
+#[cfg(feature = "experimental-native-filename-index")]
+pub(super) fn collect_full_query(
+    query: &wire::Query, cancel: &Cancel,
+) -> Result<(u64, super::search_rows::Rows, Option<usize>), String> {
+    let order = super::native::entry_order(query)?;
+    let mut sorter = super::search_rows::Sorter::new(&order);
+    let authority = epoch();
+    let (sources, before) = statuses(cancel)?;
+    if query.directory.as_ref().is_some_and(|directory| {
+        directory.authority_epoch != authority
+            || !sources.iter().any(|source| key(&source.c) == directory.source_key)
+    }) {
+        return Err("目录索引来源已更改".into());
+    }
+    let mut stamps = Vec::with_capacity(sources.len());
+    let mut complete = true;
+    for (source, stamp) in sources.iter().zip(before) {
+        let Mode::Native(Some(reader)) = &source.mode else {
+            return Err("Native index source is unavailable".into());
+        };
+        let revision = if query.directory.as_ref().is_some_and(|dir| dir.source_key != stamp.source) {
+            stamp.revision
+        } else {
+            let stop = cancel.child();
+            let mut cache_failure = None;
+            let scanned = reader.scan(query, &stop, &source.lease, None, |entry| {
+                if cache_failure.is_none() && let Err(error) = sorter.push(entry) {
+                    cache_failure = Some(error);
+                    stop.cancel();
+                }
+            });
+            if let Some(error) = cache_failure {
+                return Err(format!("Search result cache could not be saved: {error}"));
+            }
+            let (revision, scanned_complete) = scanned?;
+            if revision < stamp.revision {
+                return Err("Source query revision regressed".into());
+            }
+            complete &= scanned_complete;
+            revision
+        };
+        stamps.push(super::fanout::Stamp { revision, ..stamp });
+    }
+    let rows = sorter.finish(cancel).map_err(|error| error.to_string())?;
+    let (_, now) = statuses(cancel)?;
+    let mut catalog = state().lock().map_err(|_| "Search catalog lock poisoned")?;
+    if catalog.epoch != authority || sources.iter().any(|source| source.epoch != authority || source.lease.is_cancelled()) {
+        return Err("Search sources changed".into());
+    }
+    let batch = catalog.history.record(stamps)?;
+    catalog.history.verify(batch, &now)?;
+    let matched = complete.then(|| rows.len());
+    Ok((batch, rows, matched))
+}
+
 fn query_one(c:&Config,q:&wire::Query,revision:u64,cancel:&Cancel,intent:QueryIntent)->Result<Option<(u64,SourceRows,Option<usize>)>,String>{let(mode,lease,e)=selected(c)?;let answer=match mode{
  Mode::Snapshot=>(revision,SourceRows::Wire(super::transport::query(c,q,revision,cancel)?),None),
  #[cfg(feature="experimental-native-filename-index")]

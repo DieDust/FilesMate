@@ -367,10 +367,9 @@ fn ancestor_for(
         && panel.revision == revision && !panel.stale && !panel.failed
         && !panel.cancel.is_cancelled() && panel.authority_epoch == backend::epoch())
         .ok_or("结果已变化，请重新选择")?;
-    let row = panel.rows.iter().find(|row| row.available && row.entry.file == *file)
-        .ok_or("目标不是当前索引文件结果")?;
+    let is_dir = panel.rows.file_kind(file, panel.cache_start()).ok_or("目标不是当前索引文件结果")?;
     let entry = scope.inspect(&file.path).map_err(|error| error.to_string())?;
-    if entry.file != *file || entry.is_dir != row.entry.is_dir || entry.is_link {
+    if entry.file != *file || entry.is_dir != is_dir || entry.is_link {
         return Err("文件已移动或替换".into());
     }
     let ancestor = file.path.ancestors().skip(1).nth(levels_up).filter(|path| path.is_absolute())
@@ -385,11 +384,14 @@ pub fn configured()->bool{CLIENT.get().is_some()}
 pub(crate) fn route(command:Command)->Result<Option<Command>,String>{let Some(c)=CLIENT.get()else{return Ok(Some(command))};let mut sessions=c.sessions.lock().map_err(|e|e.to_string())?;let (dispatch,add,remove)=match &command{Command::Search{ticket,..}=>(true,Some(ticket.session),None),Command::Directory(D::Close(id))=>(sessions.contains(id),None,Some(*id)),Command::Directory(d)=>(ticket(d).is_some_and(|t|sessions.contains(&t.session)),None,None),_=>(false,None,None)};if dispatch{c.tx.try_send(Work::Command(command)).map_err(|e|format!("搜索后台忙：{e}"))?;if let Some(id)=add{sessions.insert(id);}if let Some(id)=remove{sessions.remove(&id);}Ok(None)}else{Ok(Some(command))}}
 
 fn ticket(d:&D)->Option<Ticket>{match d{D::SelectVisibleRow{ticket,..}|D::ToggleVisibleRow{ticket,..}|D::Page{ticket,..}|D::Select{ticket,..}|D::Anchor{ticket,..}|D::Capture{ticket,..}|D::CaptureSelection{ticket,..}|D::Details{ticket,..}|D::Options{ticket,..}|D::Refresh{ticket,..}|D::CaptureMemory{ticket,..}|D::RestoreMemory{ticket,..}|D::RestoreSelectionMemory{ticket,..}|D::CaptureOpenDirectory{ticket,..}=>Some(*ticket),_=>None}}
-struct Panel{authority_epoch:u64,ticket:Ticket,qg:u64,revision:u64,host_revision:u64,matched:Option<usize>,cancel:Cancel,reply:SyncSender<DirectoryUpdate>,rows:Vec<DirectoryRow>,selected:HashSet<RowId>,primary:Option<RowId>,selection_revision:u64,failed:bool,options:ViewOptions,offset:usize,viewport_top:Option<usize>,pending:VecDeque<DirectoryUpdate>,stale:bool,refresh:Option<refresh_policy::Refresh>,source_transition:Option<fanout::Reissue>}
+struct Panel{authority_epoch:u64,ticket:Ticket,qg:u64,revision:u64,host_revision:u64,matched:Option<usize>,cancel:Cancel,reply:SyncSender<DirectoryUpdate>,rows:Rows,selected:HashSet<RowId>,primary:Option<RowId>,selection_revision:u64,failed:bool,options:ViewOptions,offset:usize,viewport_top:Option<usize>,pending:VecDeque<DirectoryUpdate>,stale:bool,refresh:Option<refresh_policy::Refresh>,source_transition:Option<fanout::Reissue>,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: full_search::State,
+}
 impl Panel{
  fn observe_viewport(&mut self, index: usize, row: Option<RowId>) {
      // Explicit result-page offsets are separate from the scroll position in a result page.
-     if self.offset == 0 && self.rows.get(index).is_some_and(|entry| row.is_none_or(|id| id == entry.id)) {
+     if self.offset == 0 && self.rows.at(index).is_some_and(|entry| row.is_none_or(|id| id == entry.id)) {
          self.viewport_top = Some(index);
      }
  }
@@ -415,7 +417,7 @@ impl Panel{
      // The projection revision fixes index-to-row identity for this query.
      // Validate the complete input before changing any selected rows.
      let rows = indices.iter().map(|&index| {
-         self.rows.get(index).filter(|row| index >= self.offset && row.available)
+         self.rows.at(index).filter(|row| index >= self.offset && row.available)
              .map(|row| row.id).ok_or(PROJECTION_CHANGED)
      }).collect::<Result<HashSet<_>, _>>()?;
      match mode {
@@ -434,7 +436,27 @@ impl Panel{
      self.publish();
      Ok(())
  }
- fn view(&self)->ViewSummary{let primary=self.primary.and_then(|id|self.rows.iter().position(|r|r.id==id));ViewSummary{cache_epoch:0,selection_revision:self.selection_revision,memory_revision:0,cached_rows:self.rows.iter().enumerate().skip(self.cache_start()).take(MAX_PAGE).map(|(i,r)|{let mut r=r.clone();r.selected=self.selected.contains(&r.id);(i,r)}).collect(),metadata:Default::default(),selection_size:SelectionSize::unknown(self.selected.len()),ticket:self.ticket,revision:self.revision,query_generation:self.qg,root:RowId(0),root_file:None,rows:self.rows.len().saturating_sub(self.offset),total:self.rows.len(),selected:self.selected.len(),state:self.load_state(),issues:0,unknown:0,anchor_index:self.viewport_anchor(),preview_changed:false,primary:primary.map(|i|(self.rows[i].id,self.rows[i].entry.clone())),primary_index:primary}}
+ fn view(&self) -> ViewSummary {
+     let primary = self.primary.and_then(|id| self.rows.find(id));
+     let start = self.cache_start();
+     let cached_rows = self.rows.page(start, MAX_PAGE).unwrap_or_default().into_iter().enumerate()
+         .map(|(index, mut row)| {
+             row.selected = self.selected.contains(&row.id);
+             row.available &= !self.stale;
+             (start + index, row)
+         }).collect();
+     ViewSummary {
+         cache_epoch: 0, selection_revision: self.selection_revision, memory_revision: 0,
+         cached_rows, metadata: Default::default(), selection_size: SelectionSize::unknown(self.selected.len()),
+         ticket: self.ticket, revision: self.revision, query_generation: self.qg,
+         root: RowId(0), root_file: None,
+         rows: self.rows.len().saturating_sub(self.offset), total: self.rows.len(),
+         selected: self.selected.len(), state: self.load_state(), issues: 0, unknown: 0,
+         anchor_index: self.viewport_anchor(), preview_changed: false,
+         primary_index: primary.as_ref().map(|(index, _)| *index),
+         primary: primary.map(|(_, row)| (row.id, row.entry)),
+     }
+ }
  fn load_state(&self) -> LoadState {
      if self.failed { return LoadState::Failed("搜索结果已失效，请重新搜索".into()); }
      if self.stale { return LoadState::Partial("索引已更新，正在合并结果".into()); }
@@ -458,10 +480,10 @@ impl Panel{
  // Reuse a row identity only for the same verified file at the same path.
  // A same-source refresh may change its position without changing the selection.
  fn replace_refreshed_rows(&mut self, mut rows: Vec<DirectoryRow>) {
-     let old_ids: HashMap<_, _> = self.rows.iter()
+     let old_ids: HashMap<_, _> = self.rows.inline.iter()
          .map(|row| ((row.entry.file.id, row.entry.file.path.as_path()), row.id))
          .collect();
-     let mut last_id = self.rows.iter().map(|row| row.id.0).max().unwrap_or(0);
+     let mut last_id = self.rows.inline.iter().map(|row| row.id.0).max().unwrap_or(0);
      let mut selected = HashSet::new();
      for row in &mut rows {
          let file = &row.entry.file;
@@ -478,14 +500,30 @@ impl Panel{
          self.selected = selected;
          self.selection_revision += 1;
      }
-     self.rows = rows;
+     self.rows = rows.into();
      self.offset = self.offset.min(self.rows.len().saturating_sub(1) / MAX_PAGE * MAX_PAGE);
  }
  fn publish(&mut self){if !self.failed&&self.authority_epoch!=backend::epoch(){self.fail("来源已切换");return}self.emit(DirectoryUpdate::View(self.view()));self.page(self.cache_start());}
- fn page(&mut self,start:usize){if self.authority_epoch!=backend::epoch(){return}if start>self.rows.len(){return}let rows=self.rows.iter().skip(start).take(MAX_PAGE).cloned().map(|mut r|{r.selected=self.selected.contains(&r.id);r}).collect();self.emit(DirectoryUpdate::Page{ticket:self.ticket,revision:self.revision,query_generation:self.qg,start,rows});}
+ fn page(&mut self, start: usize) {
+     if self.authority_epoch != backend::epoch() || start > self.rows.len() { return; }
+     let mut rows = match self.rows.page(start, MAX_PAGE) {
+         Ok(rows) => rows,
+         Err(error) => { self.fail(&error); return; }
+     };
+     for row in &mut rows {
+         row.selected = self.selected.contains(&row.id);
+         row.available &= !self.stale;
+     }
+     self.emit(DirectoryUpdate::Page { ticket: self.ticket, revision: self.revision,
+         query_generation: self.qg, start, rows });
+ }
  fn fail(&mut self,s:&str){if self.failed{return}self.failed=true;self.pending.clear();self.rows.clear();self.selected.clear();self.primary=None;self.revision=REVISIONS.fetch_add(1,Ordering::Relaxed);self.emit(DirectoryUpdate::View(self.view()));self.emit(DirectoryUpdate::Error{ticket:self.ticket,message:s.into()});}
 }
 mod filename_grammar;
+mod search_rows;
+use search_rows::Rows;
+#[cfg(feature = "experimental-native-filename-index")]
+mod full_search;
 fn batch_notice(rows: usize) -> String {
     #[cfg(feature = "experimental-native-filename-index")]
     if backend::native_limit().is_some() {
@@ -533,20 +571,35 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
   if cancel.is_cancelled(){return}
   let previous=panels.remove(&ticket.session);if let Some(old)=&previous{old.cancel.cancel();}
   if options.query_offset>0{
-   let result=(||{validate(query_scope,&options)?;let old=previous.ok_or("结果快照已失效，请从第一页重新搜索")?;let mut a=old.options.clone();let mut b=options.clone();a.query_offset=0;b.query_offset=0;if old.authority_epoch!=backend::epoch()||old.failed||old.stale||a!=b||options.query_offset%MAX_PAGE!=0||options.query_offset>=old.rows.len(){return Err("结果页与原查询不匹配".into())}if backend::native_limit().is_some(){backend::verify_display_batch(c,old.host_revision,&cancel)?;}else if backend::status(c,&cancel)?!=old.host_revision{return Err("索引已更新，请重新搜索；未混合新旧页面".into())}Ok(Panel{authority_epoch:old.authority_epoch,ticket,qg:query_generation,revision:REVISIONS.fetch_add(1,Ordering::Relaxed),host_revision:old.host_revision,matched:old.matched,cancel:cancel.clone(),reply:reply.clone(),rows:old.rows,selected:HashSet::new(),primary:None,selection_revision:0,failed:false,offset:options.query_offset,options:options.clone(),viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None})})();
+   let result=(||{validate(query_scope,&options)?;let old=previous.ok_or("结果快照已失效，请从第一页重新搜索")?;let mut a=old.options.clone();let mut b=options.clone();a.query_offset=0;b.query_offset=0;if old.authority_epoch!=backend::epoch()||old.failed||old.stale||a!=b||options.query_offset%MAX_PAGE!=0||options.query_offset>=old.rows.len(){return Err("结果页与原查询不匹配".into())}if backend::native_limit().is_some(){backend::verify_display_batch(c,old.host_revision,&cancel)?;}else if backend::status(c,&cancel)?!=old.host_revision{return Err("索引已更新，请重新搜索；未混合新旧页面".into())}Ok(Panel{authority_epoch:old.authority_epoch,ticket,qg:query_generation,revision:REVISIONS.fetch_add(1,Ordering::Relaxed),host_revision:old.host_revision,matched:old.matched,cancel:cancel.clone(),reply:reply.clone(),rows:old.rows,selected:HashSet::new(),primary:None,selection_revision:0,failed:false,offset:options.query_offset,options:options.clone(),viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ })})();
    match result{Ok(mut p)if !cancel.is_cancelled()=>{p.publish();panels.insert(ticket.session,p);},Ok(_)=>{},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}return;
   }
   let authority_epoch=backend::epoch();
-  let result = if backend::native_pending() {
+  let complete_filename_query = options.full_filename_results && backend::native_limit().is_some()
+      && !broker::enabled() && !options.document_candidates;
+  let result = if backend::native_pending() || complete_filename_query {
       validate(query_scope, &options).map(|_| (0, Vec::new(), None))
   } else {
       query_rows(c,scope,expected,query_scope,&options,&cancel,backend::QueryIntent::Initial)
           .and_then(|v| if authority_epoch==backend::epoch(){Ok(v)}else{Err("搜索来源已切换".into())})
   };
-  if cancel.is_cancelled(){return}match result{Ok((host_revision,rows,matched))=>{let mut p=Panel{authority_epoch,ticket,qg:query_generation,revision:REVISIONS.fetch_add(1,Ordering::Relaxed),host_revision,matched,cancel,reply,rows,selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:options.clone(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None};p.publish();panels.insert(ticket.session,p);},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}
+  if cancel.is_cancelled(){return}match result{Ok((host_revision,rows,matched))=>{let mut p=Panel{authority_epoch,ticket,qg:query_generation,revision:REVISIONS.fetch_add(1,Ordering::Relaxed),host_revision,matched,cancel,reply,rows:rows.into(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:options.clone(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ };p.publish();panels.insert(ticket.session,p);},Err(message)=>{let _=reply.try_send(DirectoryUpdate::Error{ticket,message});}}
  },Command::Directory(D::Close(id))=>{if let Some(p)=panels.remove(&id){p.cancel.cancel();}},Command::Directory(d)=>{
   let Some(t)=ticket(&d)else{return};let Some(p)=panels.get_mut(&t.session).filter(|p|p.ticket==t)else{reject_old_action(d,t);return};if p.cancel.is_cancelled(){reject_old_action(d,t);return}
-  if p.authority_epoch!=backend::epoch(){p.fail("搜索来源已切换，旧结果不可操作，请重新搜索");reject_old_action(d,t);return}
+  if p.authority_epoch!=backend::epoch(){
+   #[cfg(feature = "experimental-native-filename-index")]
+   let retaining = p.options.full_filename_results && backend::native_addition_since(p.authority_epoch);
+   #[cfg(not(feature = "experimental-native-filename-index"))]
+   let retaining = false;
+   if !retaining { p.fail("搜索来源已切换，旧结果不可操作，请重新搜索"); }
+   reject_old_action(d,t);return
+  }
   match d{
    D::Page{revision,start,..}if revision==p.revision&&!p.failed&&!p.stale=>p.page(start),
    D::Select {
@@ -559,10 +612,10 @@ fn handle(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&Loca
            });
        }
    },
-   D::Select{revision,selection,primary,..}if revision==p.revision&&!p.failed&&!p.stale=>{match selection{SelectionCommand::One{row,toggle}=>{if p.rows.iter().any(|r|r.id==row){if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Index{index,toggle}=>{if let Some(r)=p.rows.get(index){let row=r.id;if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Clear=>p.selected.clear(),_=>{p.emit(DirectoryUpdate::Error{ticket:t,message:"有限查询暂不支持全量/范围选择；未假设完整结果".into()});return}}p.primary=primary.filter(|id|p.selected.contains(id));p.selection_revision+=1;p.publish();},
-   D::SelectVisibleRow{query_generation,row,expected,provisional_epoch,reply,..}=>{let result=if p.failed||p.stale||query_generation!=p.qg||provisional_epoch.is_some()||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){Err("查询行已失效".into())}else if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_err()||!selection_identity_current(scope, &expected){p.fail("查询或文件已变化");Err("查询或文件已变化".into())}else if p.authority_epoch!=backend::epoch(){p.fail("来源已切换");Err("来源已切换".into())}else{p.selected.clear();p.selected.insert(row);p.primary=Some(row);p.selection_revision+=1;p.publish();Ok(Some((p.revision,row)))};let _=reply.try_send(result);},
-   D::ToggleVisibleRow{revision,query_generation,row,expected,..}=>{if p.failed||p.stale||revision!=p.revision||query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected){return}if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_ok()&&selection_identity_current(scope, &expected)&&p.authority_epoch==backend::epoch(){if !p.selected.insert(row){p.selected.remove(&row);}p.primary=p.selected.contains(&row).then_some(row);p.selection_revision+=1;p.publish();}else{p.fail("查询行或文件已变化");}},
-   D::CaptureOpenDirectory{revision,query_generation,request,row,expected,reply,..}=>{if query_generation!=p.qg||!p.rows.iter().any(|r|r.id==row&&r.entry.file==expected.file&&r.entry.is_dir){let _=reply.try_send(DirectoryUpdate::Captured{ticket:t,request,result:Err("目录结果已失效".into())});}else{capture(c,scope,p,revision,None,request,Some(row),reply)}},
+   D::Select{revision,selection,primary,..}if revision==p.revision&&!p.failed&&!p.stale=>{match selection{SelectionCommand::One{row,toggle}=>{if p.rows.find(row).is_some(){if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Index{index,toggle}=>{if let Some(r)=p.rows.at(index){let row=r.id;if !toggle{p.selected.clear();}if toggle&&!p.selected.insert(row){p.selected.remove(&row);}else{p.selected.insert(row);}}},SelectionCommand::Clear=>p.selected.clear(),_=>{p.emit(DirectoryUpdate::Error{ticket:t,message:"有限查询暂不支持全量/范围选择；未假设完整结果".into()});return}}p.primary=primary.filter(|id|p.selected.contains(id));p.selection_revision+=1;p.publish();},
+   D::SelectVisibleRow{query_generation,row,expected,provisional_epoch,reply,..}=>{let result=if p.failed||p.stale||query_generation!=p.qg||provisional_epoch.is_some()||!p.rows.find(row).is_some_and(|(_, r)| r.entry.file == expected){Err("查询行已失效".into())}else if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_err()||!selection_identity_current(scope, &expected){p.fail("查询或文件已变化");Err("查询或文件已变化".into())}else if p.authority_epoch!=backend::epoch(){p.fail("来源已切换");Err("来源已切换".into())}else{p.selected.clear();p.selected.insert(row);p.primary=Some(row);p.selection_revision+=1;p.publish();Ok(Some((p.revision,row)))};let _=reply.try_send(result);},
+   D::ToggleVisibleRow{revision,query_generation,row,expected,..}=>{if p.failed||p.stale||revision!=p.revision||query_generation!=p.qg||!p.rows.find(row).is_some_and(|(_, r)| r.entry.file == expected){return}if backend::verify_display_batch(c,p.host_revision,&p.cancel).is_ok()&&selection_identity_current(scope, &expected)&&p.authority_epoch==backend::epoch(){if !p.selected.insert(row){p.selected.remove(&row);}p.primary=p.selected.contains(&row).then_some(row);p.selection_revision+=1;p.publish();}else{p.fail("查询行或文件已变化");}},
+   D::CaptureOpenDirectory{revision,query_generation,request,row,expected,reply,..}=>{if query_generation!=p.qg||!p.rows.find(row).is_some_and(|(_, r)| r.entry.file == expected.file && r.entry.is_dir){let _=reply.try_send(DirectoryUpdate::Captured{ticket:t,request,result:Err("目录结果已失效".into())});}else{capture(c,scope,p,revision,None,request,Some(row),reply)}},
    D::Capture{revision,request,one,reply,..}=>capture(c,scope,p,revision,None,request,one,reply),
    D::CaptureSelection{revision,expected_selection_revision,request,one,reply,..}=>capture(c,scope,p,revision,Some(expected_selection_revision),request,one,reply),
    D::Anchor { row, index, .. } => {
@@ -598,14 +651,57 @@ fn selection_identity_current(scope: &fm_index::read_scope::ReadScope, file: &Lo
     backend::cached_network_result(file) || scope.inspect(&file.path).ok().is_some_and(|entry| entry.file == *file)
 }
 
-fn capture(c:&Config,scope:&fm_index::read_scope::ReadScope,p:&mut Panel,revision:u64,selection:Option<u64>,request:u64,one:Option<RowId>,reply:SyncSender<DirectoryUpdate>){if p.authority_epoch!=backend::epoch()||p.stale||p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision)||!p.rows.iter().any(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)){let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result:Err("请求已过期或结果正在更新；当前结果保持不变".into())});return}let result=(||{if p.failed||p.cancel.is_cancelled()||revision!=p.revision||selection.is_some_and(|r|r!=p.selection_revision){return Err("旧查询或选择已失效".into())}verify_action_scope(c,scope,p)?;let rows:Vec<_>=p.rows.iter().filter(|r|one.map_or(p.selected.contains(&r.id),|id|id==r.id)).collect();if rows.is_empty(){return Err("没有当前选中文件".into())}let mut files=vec![];for row in rows{let entry=scope.inspect(&row.entry.file.path).map_err(|e|e.to_string())?;let indexed_path=backend::cached_network_result(&row.entry.file)&&entry.file.path==row.entry.file.path;if (!indexed_path&&entry.file!=row.entry.file)||entry.is_dir!=row.entry.is_dir{return Err("文件已移动或替换，操作已拒绝".into())}files.push(entry.file);}verify_action_scope(c,scope,p)?;if p.authority_epoch!=backend::epoch(){return Err("来源已切换，捕获已拒绝".into())}Ok(files)})();if result.is_err(){p.fail("文件或索引已变化，请重新搜索");}let _=reply.try_send(DirectoryUpdate::Captured{ticket:p.ticket,request,result});}
+fn capture(
+    config: &Config, scope: &fm_index::read_scope::ReadScope, panel: &mut Panel,
+    revision: u64, selection: Option<u64>, request: u64, one: Option<RowId>,
+    reply: SyncSender<DirectoryUpdate>,
+) {
+    let valid = panel.authority_epoch == backend::epoch() && !panel.stale && !panel.failed
+        && !panel.cancel.is_cancelled() && revision == panel.revision
+        && selection.is_none_or(|value| value == panel.selection_revision);
+    let mut ids = match one {
+        Some(id) => vec![id],
+        None => panel.selected.iter().copied().collect(),
+    };
+    ids.sort_unstable_by_key(|id| id.0);
+    if !valid || ids.is_empty() || ids.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
+        let _ = reply.try_send(DirectoryUpdate::Captured { ticket: panel.ticket, request,
+            result: Err("请求已过期、选择超限或结果正在更新".into()) });
+        return;
+    }
+    let result = (|| {
+        let mut rows = ids.into_iter().map(|id| panel.rows.find(id))
+            .collect::<Option<Vec<_>>>().ok_or("结果已经变化，请重新选择")?;
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        verify_action_scope(config, scope, panel)?;
+        let mut files = Vec::with_capacity(rows.len());
+        for (_, row) in rows {
+            let entry = scope.inspect(&row.entry.file.path).map_err(|error| error.to_string())?;
+            let indexed_path = backend::cached_network_result(&row.entry.file) && entry.file.path == row.entry.file.path;
+            if (!indexed_path && entry.file != row.entry.file) || entry.is_dir != row.entry.is_dir {
+                return Err("文件已移动或替换，操作已拒绝".into());
+            }
+            files.push(entry.file);
+        }
+        verify_action_scope(config, scope, panel)?;
+        if panel.authority_epoch != backend::epoch() {
+            return Err("来源已切换，捕获已拒绝".into());
+        }
+        Ok(files)
+    })();
+    if result.is_err() { panel.fail("文件或索引已变化，请重新搜索"); }
+    let _ = reply.try_send(DirectoryUpdate::Captured { ticket: panel.ticket, request, result });
+}
 
 #[cfg(test)]mod tests{
  use super::*;
- fn panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch(),ticket:Ticket{session:1,lane:Lane::Directory,generation:1},qg:1,revision:1,host_revision:1,matched:None,cancel:Cancel::default(),reply,rows:vec![],selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None}}
+ fn panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch(),ticket:Ticket{session:1,lane:Lane::Directory,generation:1},qg:1,revision:1,host_revision:1,matched:None,cancel:Cancel::default(),reply,rows:Rows::default(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ }}
  fn filename_marquee_panel(reply: SyncSender<DirectoryUpdate>) -> Panel {
      let mut panel = panel(reply);
-     panel.rows = (1..=4).map(|id| {
+     panel.rows.inline = (1..=4).map(|id| {
          let name = format!("file-{id}.txt");
          DirectoryRow {
              id: RowId(id), tree_lines: None, depth: 0, expanded: false,
@@ -663,7 +759,7 @@ fn capture(c:&Config,scope:&fm_index::read_scope::ReadScope,p:&mut Panel,revisio
      let mut panel = filename_marquee_panel(reply);
      let (ticket, revision, query_generation) = (panel.ticket, panel.revision, panel.qg);
      panel.offset = 1;
-     panel.rows[2].available = false;
+     panel.rows.inline[2].available = false;
      panel.selected.insert(RowId(2));
      panel.primary = Some(RowId(2));
      panel.selection_revision = 1;
@@ -786,12 +882,17 @@ fn query_rows(
 
 fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Option<&LocatedFile>,p:&mut Panel,status:&Result<u64,String>,now:u64){
  if p.cancel.is_cancelled(){return}
+ #[cfg(feature = "experimental-native-filename-index")]
+ if p.options.full_filename_results && backend::native_limit().is_some() && !broker::enabled() && !p.options.document_candidates {
+    full_search::refresh(p, status);
+    return;
+ }
  let new_authority=backend::epoch();
  if p.host_revision == 0 && backend::native_limit().is_some() {
     if p.failed || status.is_err() { return; }
     match query_rows(c,scope,expected,fm_index::Scope::Global,&p.options,&p.cancel,backend::QueryIntent::Initial) {
         Ok((revision,rows,matched)) if !p.cancel.is_cancelled() && backend::epoch()==new_authority => {
-            p.pending.clear();p.authority_epoch=new_authority;p.host_revision=revision;p.matched=matched;p.rows=rows;
+            p.pending.clear();p.authority_epoch=new_authority;p.host_revision=revision;p.matched=matched;p.rows=rows.into();
             p.revision=REVISIONS.fetch_add(1,Ordering::Relaxed);p.publish();
         }
         Err(error) if !p.cancel.is_cancelled() && backend::epoch()==new_authority => p.fail(&error),
@@ -810,7 +911,7 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
   if !p.source_transition.as_mut().unwrap().begin(now){return}
   match query_rows(c,scope,expected,fm_index::Scope::Global,&p.options,&p.cancel,backend::QueryIntent::Initial){
    Ok((revision,rows,matched))if !p.cancel.is_cancelled()&&backend::epoch()==new_authority=>{
-    p.pending.clear();p.authority_epoch=new_authority;p.host_revision=revision;p.matched=matched;p.rows=rows;p.offset=0;p.failed=false;p.stale=false;p.refresh=None;p.source_transition=None;
+    p.pending.clear();p.authority_epoch=new_authority;p.host_revision=revision;p.matched=matched;p.rows=rows.into();p.offset=0;p.failed=false;p.stale=false;p.refresh=None;p.source_transition=None;
     p.revision=REVISIONS.fetch_add(1,Ordering::Relaxed);p.publish();
    },_=>p.fail("Source coverage changed; fresh query did not complete"),
   }
@@ -832,7 +933,7 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
  Ok((rev,rows,matched))=>{
   if p.authority_epoch!=backend::epoch(){p.fail("搜索来源已切换");return}if !p.refresh.as_mut().unwrap().finish_revision(token,rev,now){return}
   let counts_changed = p.matched != matched;
-  let same=p.rows.len()==rows.len()&&p.rows.iter().zip(&rows).all(|(a,b)|a.entry==b.entry);
+  let same=p.rows.len()==rows.len()&&p.rows.inline.iter().zip(&rows).all(|(a,b)|a.entry==b.entry);
   // A time-limited requery can omit files that are still present. Keep the
   // displayed results and their selection until a complete scan can replace
   // them. Explicit searches and actual source revocation take their own paths.
@@ -841,8 +942,8 @@ fn refresh_panel(c:&Config,scope:&fm_index::read_scope::ReadScope,expected:Optio
    if same || incomplete_replacement {
     // The accepted rows did not change. Only the backend revision advances.
     // Leave the displayed row cache and its scroll position intact.
-    if counts_changed || p.rows.iter().any(|row| !row.available) {
-     for row in &mut p.rows { row.available=true; }
+    if counts_changed || p.rows.inline.iter().any(|row| !row.available) {
+     for row in &mut p.rows.inline { row.available=true; }
      p.publish();
     }
    } else {
@@ -859,22 +960,31 @@ fn reject_old_action(d:D,t:Ticket){match d{
  D::Capture{request,reply,..}|D::CaptureSelection{request,reply,..}|D::CaptureOpenDirectory{request,reply,..}=>{let _=reply.try_send(DirectoryUpdate::Captured{ticket:t,request,result:Err("搜索来源已切换".into())});},_=>{}}}
 
 #[cfg(test)]mod switch_panel_tests{use super::*;
- fn stale_panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch().wrapping_sub(1),ticket:Ticket{session:41,lane:Lane::Directory,generation:1},qg:1,revision:11,host_revision:7,matched:None,cancel:Cancel::default(),reply,rows:vec![],selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None}}
+ fn stale_panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch().wrapping_sub(1),ticket:Ticket{session:41,lane:Lane::Directory,generation:1},qg:1,revision:11,host_revision:7,matched:None,cancel:Cancel::default(),reply,rows:Rows::default(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ }}
  #[test]fn old_pending_page_replaced_by_terminal_after_mailbox_backpressure(){let(tx,rx)=mpsc::sync_channel(1);let mut p=stale_panel(tx.clone());tx.send(DirectoryUpdate::Details{ticket:p.ticket,text:"occupied".into()}).unwrap();p.pending.push_back(DirectoryUpdate::Page{ticket:p.ticket,revision:11,query_generation:1,start:0,rows:vec![]});p.flush();assert!(p.failed);rx.recv().unwrap();p.flush();assert!(matches!(rx.recv().unwrap(),DirectoryUpdate::View(v)if matches!(v.state,LoadState::Failed(_))));p.flush();assert!(matches!(rx.recv().unwrap(),DirectoryUpdate::Error{..}));assert!(p.pending.is_empty());}
  #[test]fn emit_does_not_append_old_page_after_flush_retires_epoch(){let(tx,rx)=mpsc::sync_channel(8);let mut p=stale_panel(tx);let old=DirectoryUpdate::Page{ticket:p.ticket,revision:p.revision,query_generation:p.qg,start:0,rows:vec![]};p.emit(old);assert!(p.failed);assert!(!rx.try_iter().any(|v|matches!(v,DirectoryUpdate::Page{..})));}
  #[test]fn old_epoch_publish_never_emits_page_even_equal_numeric_host_revision(){let(tx,rx)=mpsc::sync_channel(8);let mut p=stale_panel(tx);p.host_revision=7;p.publish();assert!(p.failed);assert!(!rx.try_iter().any(|v|matches!(v,DirectoryUpdate::Page{..})));}
 }
 
 #[cfg(test)]mod closed_request_tests{use super::*;
- fn run(cancelled:bool){let root=fm_platform_windows::locate(&std::env::temp_dir()).unwrap();let c=Config{compound_client:false,root,endpoint:"not-contacted".into(),server_pid:1};let scope=fm_index::read_scope::ReadScope::ordinary();let t=Ticket{session:81,lane:Lane::Directory,generation:1};let mut panels=HashMap::new();if cancelled{let(tx,_rx)=mpsc::sync_channel(8);let cancel=Cancel::default();cancel.cancel();panels.insert(81,Panel{authority_epoch:backend::epoch(),ticket:t,qg:1,revision:1,host_revision:1,matched:None,cancel,reply:tx,rows:vec![],selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:Default::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None});}let(tx,rx)=mpsc::sync_channel(1);handle(&c,&scope,None,&mut panels,Command::Directory(D::Capture{ticket:t,revision:1,request:91,one:Some(RowId(1)),reply:tx}));assert!(matches!(rx.try_recv(),Ok(DirectoryUpdate::Captured{request:91,result:Err(_),..})));}
+ fn run(cancelled:bool){let root=fm_platform_windows::locate(&std::env::temp_dir()).unwrap();let c=Config{compound_client:false,root,endpoint:"not-contacted".into(),server_pid:1};let scope=fm_index::read_scope::ReadScope::ordinary();let t=Ticket{session:81,lane:Lane::Directory,generation:1};let mut panels=HashMap::new();if cancelled{let(tx,_rx)=mpsc::sync_channel(8);let cancel=Cancel::default();cancel.cancel();panels.insert(81,Panel{authority_epoch:backend::epoch(),ticket:t,qg:1,revision:1,host_revision:1,matched:None,cancel,reply:tx,rows:Rows::default(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:Default::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ });}let(tx,rx)=mpsc::sync_channel(1);handle(&c,&scope,None,&mut panels,Command::Directory(D::Capture{ticket:t,revision:1,request:91,one:Some(RowId(1)),reply:tx}));assert!(matches!(rx.try_recv(),Ok(DirectoryUpdate::Captured{request:91,result:Err(_),..})));}
  #[test]fn cancelled_panel_capture_gets_typed_refusal(){run(true)}
  #[test]fn removed_panel_capture_gets_typed_refusal(){run(false)}
 }
 
 #[cfg(test)]mod content_refresh_stability_tests{use super::*;
- fn panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch(),ticket:Ticket{session:77,lane:Lane::Directory,generation:1},qg:1,revision:9,host_revision:10,matched:None,cancel:Cancel::default(),reply,rows:vec![],selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None}}
+ fn panel(reply:SyncSender<DirectoryUpdate>)->Panel{Panel{authority_epoch:backend::epoch(),ticket:Ticket{session:77,lane:Lane::Directory,generation:1},qg:1,revision:9,host_revision:10,matched:None,cancel:Cancel::default(),reply,rows:Rows::default(),selected:HashSet::new(),primary:None,selection_revision:0,failed:false,options:ViewOptions::default(),offset:0,viewport_top:None,pending:VecDeque::new(),stale:false,refresh:None,source_transition:None,
+ #[cfg(feature = "experimental-native-filename-index")]
+ full: Default::default(),
+ }}
  fn config()->Config{Config{compound_client:false,endpoint:"unused-owned-fixture".into(),server_pid:1,root:LocatedFile{id:FileId{volume:1,object:1},path:r"C:\owned".into()}}}
- #[test]fn healthy_content_advance_schedules_without_revoking_visible_batch(){let(tx,rx)=mpsc::sync_channel(8);let mut p=panel(tx);p.rows.push(DirectoryRow{tree_lines: None,id:RowId(1),entry:Entry{details:Default::default(),file:LocatedFile{id:FileId{volume:1,object:2},path:r"C:\owned\fixture.txt".into()},name:"fixture.txt".into(),is_dir:false,is_link:false,size:17,modified_ms:0},depth:0,expanded:false,selected:true,available:true,state:LoadState::Complete});p.selected.insert(RowId(1));p.primary=Some(RowId(1));let scope=fm_index::read_scope::ReadScope::ordinary();refresh_panel(&config(),&scope,None,&mut p,&Ok(11),0);assert!(!p.stale&&!p.failed);assert_eq!(p.rows.len(),1);assert!(p.rows[0].available);assert_eq!(p.rows[0].entry.file.id.object,2);assert_eq!(p.revision,9);assert_eq!(p.host_revision,10);assert!(p.selected.contains(&RowId(1)));assert!(p.refresh.as_ref().unwrap().pending());assert!(rx.try_recv().is_err());}
+ #[test]fn healthy_content_advance_schedules_without_revoking_visible_batch(){let(tx,rx)=mpsc::sync_channel(8);let mut p=panel(tx);p.rows.inline.push(DirectoryRow{tree_lines: None,id:RowId(1),entry:Entry{details:Default::default(),file:LocatedFile{id:FileId{volume:1,object:2},path:r"C:\owned\fixture.txt".into()},name:"fixture.txt".into(),is_dir:false,is_link:false,size:17,modified_ms:0},depth:0,expanded:false,selected:true,available:true,state:LoadState::Complete});p.selected.insert(RowId(1));p.primary=Some(RowId(1));let scope=fm_index::read_scope::ReadScope::ordinary();refresh_panel(&config(),&scope,None,&mut p,&Ok(11),0);assert!(!p.stale&&!p.failed);assert_eq!(p.rows.len(),1);assert!(p.rows.inline[0].available);assert_eq!(p.rows.inline[0].entry.file.id.object,2);assert_eq!(p.revision,9);assert_eq!(p.host_revision,10);assert!(p.selected.contains(&RowId(1)));assert!(p.refresh.as_ref().unwrap().pending());assert!(rx.try_recv().is_err());}
  #[test]fn source_health_loss_still_revokes_instead_of_silently_using_old_rows(){let(tx,_)=mpsc::sync_channel(8);let mut p=panel(tx);let scope=fm_index::read_scope::ReadScope::ordinary();refresh_panel(&config(),&scope,None,&mut p,&Err("unavailable".into()),0);assert!(p.failed);}
 }
 

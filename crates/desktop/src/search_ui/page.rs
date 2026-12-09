@@ -256,7 +256,7 @@ impl SearchPage {
     /// second footer between result rows and the shell. Keep its keyboard/AX identity.
     pub(crate) fn details_button(page:&Entity<Self>,frame:&semantic::Frame,status:PageStatus<'_>,cx:&mut App)->Option<AnyElement> {
             let owner=page.read(cx).session;
-            if !status.has_rows(owner){return None;}
+            status.bound_view(owner)?;
             let panel=page.read(cx).panel.clone();
             let idle=super::quick_scope::idle(true,&panel.read(cx).snapshot(cx));
             #[cfg(feature="experimental-compact-index")]
@@ -364,10 +364,11 @@ impl SearchPage {
                     _ => "已索引磁盘",
                 };
                 let count = status.bound_view(owner).map_or(0, |view| view.total);
-                let details = if matches!(status.state, LoadState::Partial(reason) if reason.contains("全部匹配数量未知")) {
-                    format!("{scope} · 已加载 {count} 项")
+                let scope = fm_settings::localization::tr(scope);
+                let details = if matches!(status.state, LoadState::Partial(_)) {
+                    format!("{scope} · {caption}")
                 } else {
-                    format!("{scope} · {count} 项匹配")
+                    format!("{scope} · {}", fm_settings::localization::format("{} 个结果", &[("0", count.to_string())]))
                 };
                 body=body.child(label(div().px(px(metrics.gap)).text_color(rgb(theme.muted))
                     .child(details).into_any_element()));

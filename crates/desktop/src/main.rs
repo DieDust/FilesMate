@@ -2329,13 +2329,15 @@ impl Browser {
             let expected=if t.search_scope==SearchScope::Global {None} else {
                 t.navigation_expected.or_else(||t.root_file.as_ref().map(|r|r.id))
             };
+            let mut options = t.options.clone();
+            options.full_filename_results = t.kind == TabKind::Search && t.search_scope == SearchScope::Global;
             let submitted=if quick_folder.is_some() {
                 self.directories.client.search_captured_in_index_directory(
-                    ticket,t.session.directory.clone(),expected,t.search_scope,t.options.clone(),
+                    ticket,t.session.directory.clone(),expected,t.search_scope,options,
                     t.query_generation,cancel,self.directories.reply.clone(),quick_folder)
             } else {
                 self.directories.client.search_captured(
-                    ticket,t.session.directory.clone(),expected,t.search_scope,t.options.clone(),
+                    ticket,t.session.directory.clone(),expected,t.search_scope,options,
                     t.query_generation,cancel,self.directories.reply.clone())
             };
             if let Err(e)=submitted {
@@ -3423,6 +3425,7 @@ impl Browser {
                                     }
                                     self.operation_error(e,cx);
                                 },
+                                CapturedAction::NativeDrag(binding) => self.native_drag_capture_failed(binding, e, cx),
                                 CapturedAction::Execute(r) if matches!(r.command,FileCommand::Recycle) => {
                                     self.operations.update(cx,|hub,cx|{hub.delete_feedback.error(r.captured.id,e.clone());hub.message=e;cx.notify();});
                                 }

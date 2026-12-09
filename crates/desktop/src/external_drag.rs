@@ -62,15 +62,29 @@ pub(crate) fn transfer_drop_paths(paths: &ExternalPaths, cx: &mut App) -> Vec<Pa
 }
 
 #[derive(Clone)]
-pub(crate) struct BoundPress { owner:u64,ticket:Ticket,press:crate::item_interaction::DragPress }
+pub(crate) struct BoundPress {
+    owner: u64,
+    ticket: Ticket,
+    query_generation: u64,
+    press: crate::item_interaction::DragPress,
+    files: Vec<LocatedFile>,
+}
 impl BoundPress {
     fn press_for(&self,owner:u64,ticket:Ticket,state:&crate::item_interaction::State)->Option<crate::item_interaction::DragPress>{
         (self.owner==owner&&self.ticket==ticket&&state.accepts_drag_press(&self.press)).then(||self.press.clone())
     }
 }
 
-fn source_tuple_matches(expected:(Ticket,u64,u64,u64),actual:Option<(Ticket,u64,u64,u64)>,current:bool,pending:bool)->bool {
-    current&&!pending&&actual==Some(expected)
+fn source_tuple_matches(
+    expected: (Ticket, u64, u64, u64),
+    actual: Option<(Ticket, u64, u64, u64)>,
+    current: bool,
+    pending: bool,
+    exact_files: bool,
+) -> bool {
+    current && !pending && actual.is_some_and(|actual| {
+        actual == expected || exact_files && actual.0 == expected.0 && actual.2 == expected.2
+    })
 }
 
 /// One pending handoff from the existing Browser press and actor generation.
@@ -81,6 +95,7 @@ pub(crate) struct CaptureBinding {
     query_generation: u64,
     selection_revision: u64,
     expected_count: usize,
+    exact_files: bool,
     preview: Option<std::sync::Arc<fm_platform_windows::native_drag::preview::Preview>>,
     pub press: crate::item_interaction::DragPress,
     window: AnyWindowHandle,
@@ -94,8 +109,9 @@ impl CaptureBinding {
         let Some(tab)=owner.tabs.iter().find(|tab|tab.session.id==self.ticket.session)else{return false;};
         source_tuple_matches((self.ticket,self.revision,self.query_generation,self.selection_revision),
             tab.view.as_ref().map(|v|(v.ticket,v.revision,v.query_generation,v.selection_revision)),
-            tab.directory_projection_current(),tab.click_intent.is_some()||tab.sibling_restore.is_some()||tab.sibling_restore_ack.is_some()||tab.sibling_restore_wait_view)
-
+            tab.directory_projection_current(),
+            tab.click_intent.is_some() || tab.sibling_restore.is_some() || tab.sibling_restore_ack.is_some() || tab.sibling_restore_wait_view,
+            self.exact_files)
     }
 }
 impl Browser {
@@ -106,8 +122,22 @@ impl Browser {
         if !source.claim.valid()||self.selection_intent_pending()||!tab.directory_projection_current()
             ||!tab.view.as_ref().is_some_and(|v|v.ticket==*ticket&&v.revision==*revision&&v.selection_revision==*selection_revision){return;}
         self.capture_drag_hint(source, *one);
-        if let Some(press)=self.item_interaction.drag_press(){
-            *source.native_press.borrow_mut()=Some(BoundPress{owner,ticket:*ticket,press});
+        if let Some(press) = self.item_interaction.drag_press() {
+            // A complete painted selection already carries the file identities.
+            // Keep them through harmless directory refreshes. The native handoff
+            // verifies every identity before any path is exposed to Windows.
+            let mut files = Vec::new();
+            if tab.kind == TabKind::Directory && tab.options.query.is_none() && tab.options.search.is_none() {
+                files.extend(tab.cache.iter().filter(|(index, row)| {
+                    self.directory_selection_is_fresh(**index) && row.available
+                        && !matches!(row.entry.details.verification, fm_contracts::EntryVerification::Failed(_))
+                        && row.entry.file.id.object != 0
+                        && one.map_or(row.selected, |id| row.id == id)
+                }).take(fm_contracts::DIRECTORY_OPERATION_LIMIT).map(|(_, row)| row.entry.file.clone()));
+                if files.len() != source.count { files.clear(); }
+            }
+            let query_generation = tab.query_generation;
+            *source.native_press.borrow_mut() = Some(BoundPress { owner, ticket: *ticket, query_generation, press, files });
         }
     }
 
@@ -233,17 +263,26 @@ impl Browser {
         if self.pending_operations.len() >= 4 || !self.operations.read(cx).shell_available() {
             return;
         }
-        let Some(press)=source.native_press.borrow().as_ref().and_then(|b|b.press_for(cx.entity_id().as_u64(),*ticket,&self.item_interaction))else{return;};
-        let Some(tab)=self.tabs.iter().find(|t|t.session.id==ticket.session)else{return;};
-        let Some(view) = tab.view.as_ref().filter(|view| view.ticket == *ticket && view.revision == *revision && view.selection_revision == *selection_revision) else { return; };
+        let capture = source.native_press.borrow();
+        let Some(bound) = capture.as_ref() else { return; };
+        let Some(press) = bound.press_for(cx.entity_id().as_u64(), *ticket, &self.item_interaction) else { return; };
+        let Some(tab) = self.tabs.iter().find(|tab| tab.session.id == ticket.session) else { return; };
+        let exact_files = !bound.files.is_empty();
         let binding = CaptureBinding { ticket: *ticket, revision: *revision,
-            query_generation: view.query_generation, selection_revision: *selection_revision,
-            expected_count: source.count, preview:source.preview.borrow().upgrade(), press,
+            query_generation: bound.query_generation, selection_revision: *selection_revision,
+            expected_count: source.count, exact_files, preview:source.preview.borrow().upgrade(), press,
             window: window.window_handle(), source_cancel: tab.task.clone(), source_claim:source.claim.clone() };
         // Keep receiving pointer events while the actor resolves the selection.
         if !binding.accepts(self, *ticket)
             || !fm_platform_windows::native_drag::ensure_capture(self.native_handle)
         {
+            return;
+        }
+        if exact_files {
+            let files = bound.files.clone();
+            drop(capture);
+            record(serde_json::json!({"event":"native_drag_exact_selection","ticket":ticket,"count":files.len()}));
+            self.begin_native_drag(*ticket, binding, files, cx);
             return;
         }
         let request = next();
@@ -269,6 +308,17 @@ impl Browser {
         self.item_interaction.cancel_drag_press();
         self.pending_operations.retain(|_, action| !matches!(action, CapturedAction::NativeDrag(_)));
     }
+    pub(super) fn native_drag_capture_failed(&mut self, binding: CaptureBinding, error: String, cx: &mut Context<Self>) {
+        record(serde_json::json!({"event":"native_drag_capture_failed","ticket":binding.ticket,"error":error}));
+        if !self.item_interaction.accepts_drag_press(&binding.press) { return; }
+        let changed = matches!(error.as_str(),
+            "captured source session/revision changed; no partial operation"
+            | "captured source selection changed; no partial operation");
+        self.operation_error(if changed {
+            fm_settings::localization::tr("drag.source_changed").into()
+        } else { error }, cx);
+    }
+
     pub(super) fn begin_native_drag(&mut self, reply: Ticket, binding: CaptureBinding, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
         use fm_platform_windows::native_drag;
         if !binding.accepts(self, reply) || files.len() != binding.expected_count {
@@ -386,8 +436,16 @@ impl Browser {
 
 #[cfg(test)]mod source_binding_tests {
  use super::*;
- #[test]fn source_view_is_required_not_target_view(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let source=(t,4,5,6);assert!(source_tuple_matches(source,Some(source),true,false));let target=(Ticket{session:8,lane:Lane::Directory,generation:3},4,5,6);assert!(!source_tuple_matches(source,Some(target),true,false));assert!(!source_tuple_matches(source,None,true,false));}
- #[test]fn stale_query_selection_navigation_or_pending_source_is_rejected(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let e=(t,4,5,6);for a in [(t,9,5,6),(t,4,9,6),(t,4,5,9)]{assert!(!source_tuple_matches(e,Some(a),true,false));}assert!(!source_tuple_matches(e,Some(e),false,false));assert!(!source_tuple_matches(e,Some(e),true,true));}
+ #[test]fn source_view_is_required_not_target_view(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let source=(t,4,5,6);assert!(source_tuple_matches(source,Some(source),true,false,false));let target=(Ticket{session:8,lane:Lane::Directory,generation:3},4,5,6);assert!(!source_tuple_matches(source,Some(target),true,false,false));assert!(!source_tuple_matches(source,None,true,false));}
+ #[test]fn stale_query_selection_navigation_or_pending_source_is_rejected(){let t=Ticket{session:7,lane:Lane::Directory,generation:3};let e=(t,4,5,6);for a in [(t,9,5,6),(t,4,9,6),(t,4,5,9)]{assert!(!source_tuple_matches(e,Some(a),true,false,false));}assert!(!source_tuple_matches(e,Some(e),false,false,false));assert!(!source_tuple_matches(e,Some(e),true,true,false));}
+ #[test]
+ fn exactly_captured_files_survive_background_revision_but_not_navigation() {
+    let ticket = Ticket { session: 7, lane: Lane::Directory, generation: 3 };
+    let original = (ticket, 4, 5, 6);
+    assert!(source_tuple_matches(original, Some((ticket, 9, 5, 6)), true, false, true));
+    assert!(!source_tuple_matches(original, Some((ticket, 9, 6, 6)), true, false, true));
+    assert!(!source_tuple_matches(original, Some((Ticket { generation: 4, ..ticket }, 9, 5, 6)), true, false, true));
+ }
  #[test]fn original_press_survives_context_change_but_not_next_press_or_release(){let mut s=crate::item_interaction::State::default();s.pointer_down();let p=s.drag_press().unwrap();s.cancel_context();assert!(s.accepts_drag_press(&p));s.pointer_down();assert!(!s.accepts_drag_press(&p));let p=s.drag_press().unwrap();s.pointer_up();assert!(!s.accepts_drag_press(&p));}
 }
 
@@ -396,7 +454,7 @@ impl Browser {
  fn ticket(session:u64)->Ticket{Ticket{session,lane:Lane::Directory,generation:3}}
  #[test]fn bound_original_press_rejects_target_owner_ticket_and_new_press(){
     let mut state=crate::item_interaction::State::default();state.pointer_down();
-    let bound=BoundPress{owner:11,ticket:ticket(7),press:state.drag_press().unwrap()};
+    let bound=BoundPress{owner:11,ticket:ticket(7),query_generation:0,press:state.drag_press().unwrap(),files:Vec::new()};
     let session=Cancel::default();let intent=Cancel::default();
     let claim=host_collection::bridge::DropClaim::bound(session,intent);
     state.cancel_context(); // actual interaction context retirement used by navigation; not a new press
@@ -408,7 +466,7 @@ impl Browser {
  }
  #[test]fn release_and_source_cancellation_remain_independent_gates(){
     let mut state=crate::item_interaction::State::default();state.pointer_down();
-    let bound=BoundPress{owner:11,ticket:ticket(7),press:state.drag_press().unwrap()};
+    let bound=BoundPress{owner:11,ticket:ticket(7),query_generation:0,press:state.drag_press().unwrap(),files:Vec::new()};
     let session=Cancel::default();let intent=Cancel::default();let claim=host_collection::bridge::DropClaim::bound(session.clone(),intent.clone());
     assert!(bound.press_for(11,ticket(7),&state).is_some()&&claim.available());
     intent.cancel();assert!(!claim.available());assert!(bound.press_for(11,ticket(7),&state).is_some());

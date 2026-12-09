@@ -101,6 +101,9 @@ pub struct ViewOptions {
     /// This request option is local to the query actor.
     #[serde(skip)]
     pub document_candidates: bool,
+    /// The full filename search tab visits every match in the indexed scope.
+    #[serde(skip)]
+    pub full_filename_results: bool,
     pub query_offset: usize,
     #[serde(default)]
     pub query_case: bool,
@@ -129,6 +132,7 @@ impl Default for ViewOptions {
             index_directory:None,
             search: None,
             document_candidates: false,
+            full_filename_results: false,
             query_offset: 0,
             query_case: false,
             query_path: false,

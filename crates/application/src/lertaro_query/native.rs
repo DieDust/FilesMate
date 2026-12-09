@@ -49,7 +49,7 @@ impl ReadView<'_> {
     }
 
     fn visit_terms<T>(
-        &self, terms: &[&str], deadline: Instant,
+        &self, terms: &[&str], deadline: Option<Instant>,
         select: impl FnMut(&OsStr, bool) -> Option<T>,
         visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
@@ -170,6 +170,32 @@ impl Source {
     pub(super) fn query(&self, query: &wire::Query, cancel: &Cancel, lease: &Cancel)
         -> Result<(u64, Vec<Entry>, Option<usize>), String>
     {
+        let max_limit = if query.document_candidates { fm_contracts::DOCUMENT_CANDIDATE_LIMIT as u32 } else { 1000 };
+        if !(1..=max_limit).contains(&query.limit) {
+            return Err("Unsupported native search query budget".into());
+        }
+        let order = entry_order(query)?;
+        let limit = query.limit as usize;
+        let mut hits = BinaryHeap::with_capacity(limit);
+        let budget = if limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
+        let mut matched = 0usize;
+        let (revision, complete) = self.scan(query, cancel, lease, Some(budget), |entry| {
+            let ranked = Ranked { entry, order: &order };
+            matched += 1;
+            if hits.len() < limit {
+                hits.push(ranked);
+            } else if hits.peek().is_some_and(|worst| ranked < *worst) {
+                *hits.peek_mut().expect("full result window") = ranked;
+            }
+        })?;
+        Ok((revision, hits.into_sorted_vec().into_iter().map(|hit| hit.entry).collect(),
+            complete.then_some(matched)))
+    }
+
+    pub(super) fn scan(
+        &self, query: &wire::Query, cancel: &Cancel, lease: &Cancel, budget: Option<Duration>,
+        mut offer: impl FnMut(Entry),
+    ) -> Result<(u64, bool), String> {
         let source_read = if self.network {
             None
         } else {
@@ -180,10 +206,7 @@ impl Source {
         let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
         let search = options.search.as_ref().ok_or("Native search filters are absent")?;
         search.validate()?;
-        let max_limit = if query.document_candidates { fm_contracts::DOCUMENT_CANDIDATE_LIMIT as u32 } else { 1000 };
-        if !(1..=max_limit).contains(&query.limit)
-            || options.filter.encode_utf16().count() > 2048 || options.filter.contains('\0')
-        {
+        if options.filter.encode_utf16().count() > 2048 || options.filter.contains('\0') {
             return Err("Unsupported native search order or query budget".into());
         }
         let category = Category {
@@ -200,7 +223,7 @@ impl Source {
         let memory = pending.as_ref().and_then(|view| view.memory.as_deref());
         // Candidate expansion can hold a read transaction through thousands
         // of handle checks. Keep the foreground read connection available.
-        let mut foreground = if memory.is_none() && !query.document_candidates {
+        let mut foreground = if memory.is_none() && !query.document_candidates && budget.is_some() {
             let mut reader = self.reader.lock().map_err(|_| "Native index read lock poisoned")?;
             reader.last_query = Some(Instant::now());
             Some(reader)
@@ -225,7 +248,7 @@ impl Source {
             }
         }
         // Apps is populated by the launcher's existing registered application catalog.
-        if category.builtin == Some(Builtin::Applications) { return Ok((revision, Vec::new(), Some(0))); }
+        if category.builtin == Some(Builtin::Applications) { return Ok((revision, true)); }
         let prepared = search_query(query, options)?;
         let (mut terms, predicate) = native_entry_plan_terms(&prepared, &category)?;
         // Also intersect the instant view filter if provided and pure ASCII/Han,
@@ -241,20 +264,15 @@ impl Source {
             terms.push(options.filter.clone());
         }
         let term_refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-        let order = native_entry_order(options, &prepared)?;
         let filter = options.filter.to_lowercase();
         let hidden: HashSet<_> = search.hidden.iter().copied().collect();
-        let limit = query.limit as usize;
-        let mut hits = BinaryHeap::with_capacity(limit);
-        let budget = if query.limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
-        let deadline = Instant::now() + budget;
-        let mut matched = 0usize;
+        let deadline = budget.map(|budget| Instant::now() + budget);
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);
         let mut candidates = Vec::with_capacity(INSPECTION_BATCH);
         let mut inline_remaining = EARLY_INSPECTIONS;
         let cancelled = || source_read.as_ref().is_some_and(|r| r.cancel.is_cancelled())
-            || storage_read.cancel.is_cancelled() || lease.is_cancelled();
-        let within_budget = || !cancelled() && Instant::now() < deadline;
+            || storage_read.cancel.is_cancelled() || lease.is_cancelled() || cancel.is_cancelled();
+        let within_budget = || !cancelled() && deadline.is_none_or(|deadline| Instant::now() < deadline);
         let in_scope = |path: &Path| path.is_absolute() && path.to_str().is_some()
             && path.starts_with(&self.root.path)
             && scope.is_none_or(|root| path != root && path.starts_with(root));
@@ -295,15 +313,7 @@ impl Source {
             }
             Some(entry)
         };
-        let mut offer = |entry| {
-            let ranked = Ranked { entry, order: &order };
-            matched += 1;
-            if hits.len() < limit {
-                hits.push(ranked);
-            } else if hits.peek().is_some_and(|worst| ranked < *worst) {
-                *hits.peek_mut().expect("full result window") = ranked;
-            }
-        };
+        let request_stop = cancel.clone();
         let source_stop = source_read.as_ref().map(|r| r.cancel.clone());
         let storage_stop = storage_read.cancel.clone();
         let retired = lease.clone();
@@ -394,7 +404,8 @@ impl Source {
                 }
                 inspected_all
             },
-            move || source_stop.as_ref().is_some_and(Cancel::is_cancelled) || storage_stop.is_cancelled() || retired.is_cancelled(),
+            move || source_stop.as_ref().is_some_and(Cancel::is_cancelled) || storage_stop.is_cancelled()
+                || retired.is_cancelled() || request_stop.is_cancelled(),
         )?;
         if inspected_all && !candidates.is_empty() {
             inspected_all = inspect_batch(&candidates, &within_budget, &inspect, &mut offer);
@@ -402,9 +413,7 @@ impl Source {
         if cancelled() {
             return Err("Query cancelled".into());
         }
-        Ok((revision + pending_revision,
-            hits.into_sorted_vec().into_iter().map(|hit| hit.entry).collect(),
-            (complete && inspected_all && pending.as_ref().is_none_or(|view| view.complete)).then_some(matched)))
+        Ok((revision + pending_revision, complete && inspected_all && pending.as_ref().is_none_or(|view| view.complete)))
     }
 }
 
@@ -541,6 +550,11 @@ fn inspect_batch(
         }
         complete
     })
+}
+
+pub(super) fn entry_order(query: &wire::Query) -> Result<impl Fn(&Entry, &Entry) -> Ordering + use<>, String> {
+    let options = query.native_options.as_ref().ok_or("Native search options are absent")?;
+    native_entry_order(options, &search_query(query, options)?)
 }
 
 fn search_query(query: &wire::Query, options: &ViewOptions) -> Result<SearchQuery, String> {
@@ -740,10 +754,10 @@ fn native_batches_keep_live_metadata_ranking_and_exact_counts() {
 #[ignore = "owns the process-wide native query actor; run this test alone"]
 fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     use super::*;
-    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    use std::{fs, time::Duration};
 
-    let fixture = std::env::temp_dir().join(format!("fm-native-catalog-{}-{}", std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+    let owned = tempfile::tempdir().unwrap();
+    let fixture = owned.path();
     let a = fixture.join("root-a");
     let b = fixture.join("root-b");
     fs::create_dir_all(&a).unwrap();
@@ -752,10 +766,16 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
         (&a, "native-match-large.txt", 16), (&b, "native-match-medium.txt", 8)] {
         fs::write(root.join(name), vec![0; size]).unwrap();
     }
-    let search = |generation, text: &str, column: &str, descending| {
+    const MANY: usize = 4_104;
+    for number in 0..MANY {
+        fs::write(a.join(format!("{number:04}年313历史学历年真题.pdf")), b"sample").unwrap();
+    }
+    let target = b.join("ZZZ 313历史学考研真题.txt");
+    fs::write(&target, b"another indexed root").unwrap();
+    let search = |generation, text: &str, column: &str, descending, full| {
         let (sender, receiver) = mpsc::sync_channel(16);
         let ticket = Ticket { session: 740, lane: Lane::Query, generation };
-        let options = ViewOptions { query: Some(text.into()),
+        let options = ViewOptions { query: Some(text.into()), full_filename_results: full,
             search: Some(SearchSnapshot { sort: column.into(), descending, ..Default::default() }),
             ..Default::default() };
         assert!(route(Command::Search { ticket, path: a.clone(), expected: None, scope: fm_index::Scope::Global,
@@ -773,7 +793,7 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     }
     publish_native_snapshots(&[], 2).unwrap();
     assert!(configured() && !source_ready());
-    let waiting = search(1, "native-match", "size", true);
+    let waiting = search(1, "native-match", "size", true, false);
     assert!(matches!(view(&waiting).state, LoadState::Loading));
 
     let sa = fixture.join("store-a");
@@ -789,9 +809,45 @@ fn native_catalog_admits_waiting_queries_and_merges_complete_source_windows() {
     let authority = endpoint_set().authority;
     publish_native_snapshots(&stores, 2).unwrap();
     assert_eq!(endpoint_set().authority, authority);
-    assert!(matches!(view(&search(2, "absent", "name", false)).state, LoadState::Empty));
+    assert!(matches!(view(&search(2, "absent", "name", false, false)).state, LoadState::Empty));
+    let full = search(3, "历史", "name", false, true);
+    let all = loop {
+        let update = view(&full);
+        if matches!(update.state, LoadState::Complete) { break update; }
+    };
+    assert_eq!(all.total, MANY + 1);
+    assert_eq!(all.cached_rows.len(), fm_contracts::MAX_PAGE);
+
+    let (sender, receiver) = mpsc::sync_channel(16);
+    // Query a separate session with the same full result mode and request a
+    // page in the temporary sorted result beyond both old limits.
+    let ticket = Ticket { session: 741, lane: Lane::Query, generation: 4 };
+    let options = ViewOptions {
+        query: Some("313".into()), full_filename_results: true,
+        search: Some(SearchSnapshot::default()), ..Default::default()
+    };
+    assert!(route(Command::Search { ticket, path: a.clone(), expected: None, scope: fm_index::Scope::Global,
+        options, query_generation: 4, cancel: Cancel::default(), reply: sender }).unwrap().is_none());
+    let complete = loop {
+        let update = view(&receiver);
+        if matches!(update.state, LoadState::Complete) { break update; }
+    };
+    assert_eq!(complete.total, MANY + 1);
+    assert!(route(Command::Directory(D::Page { ticket, revision: complete.revision, start: MANY - 2 }))
+        .unwrap().is_none());
+    let late = loop {
+        match receiver.recv_timeout(Duration::from_secs(6)).unwrap() {
+            DirectoryUpdate::Page { start, rows, .. } if start == MANY - 2 => break rows,
+            DirectoryUpdate::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    };
+    assert_eq!(late.len(), 3);
+    assert_eq!(late[2].entry.file.path.canonicalize().unwrap(), target.canonicalize().unwrap());
+    assert_eq!(late[2].entry.file.id, fm_platform_windows::locate(&target).unwrap().id);
+    assert_eq!(late[2].id.0, MANY as i64 + 1);
     publish_native_snapshots(&stores[1..], 2).unwrap();
-    let remaining = view(&search(3, "native-match", "name", false));
+    let remaining = view(&search(5, "native-match", "name", false, false));
     assert_eq!(remaining.cached_rows[0].1.entry.name, "native-match-medium.txt");
     shutdown().unwrap();
 }

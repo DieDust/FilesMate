@@ -3017,6 +3017,7 @@
   "drag.destination.move": "Move to {folder}",
   "drag.destination.drop": "Drop into {folder}",
   "drag.destination.invalid": "Cannot drop into {folder}",
+  "drag.source_changed": "The file list changed during the drag. Drag the files again.",
   "drag.split.open": "Open in this pane",
   "drag.split.move": "Move tab to this pane",
   "breadcrumb.hidden": "Show or edit the full path",

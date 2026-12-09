@@ -3017,6 +3017,7 @@
   "drag.destination.move": "移动到 {folder}",
   "drag.destination.drop": "放到 {folder}",
   "drag.destination.invalid": "无法放到 {folder}",
+  "drag.source_changed": "拖动期间文件列表已更新，请重新拖动。",
   "drag.split.open": "在此打开分栏",
   "drag.split.move": "移到此分栏",
   "breadcrumb.hidden": "查看或编辑完整路径",
