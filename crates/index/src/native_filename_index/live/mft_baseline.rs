@@ -18,6 +18,8 @@ use fm_platform_windows::ntfs_service::NtfsSource;
 use rusqlite::{Connection, params};
 use std::{
     collections::{HashMap, HashSet},
+    fs, io,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -468,36 +470,42 @@ pub(super) fn apply_overlay_flush_tx(
         }
     }
 
-    // 4. Walk any directories moved into indexed scope from outside (rare).
-    // Never silently drop directories that fail transiently (e.g. sharing locks): return them in
-    // `failed_rescan_dirs` so the caller re-queues them for bounded retry (or promotes to MFT rescan).
+    // Keep pending work for directories that the current account cannot fully enumerate.
     let mut failed_rescan_dirs = Vec::new();
     for (dir, attempts) in extra_rescan_dirs {
         shared.checkpoint()?;
-        if !dir.is_dir() || scope.excluded(&dir) {
+        if scope.excluded(&dir) {
             continue;
         }
-        let (id, existing) = writer.closest_parent_db(scope, &dir)?;
-        if existing == dir {
-            if writer
-                .walk(
-                    scope,
-                    shared,
-                    id,
-                    &existing,
-                    true,
-                    &std::collections::BTreeSet::new(),
-                    None,
-                    None,
-                )
-                .is_err()
-            {
-                // Propagate stop/volume-unmount interrupts; otherwise schedule bounded retry!
-                shared.checkpoint()?;
-                if dir.is_dir() {
-                    failed_rescan_dirs.push((dir, attempts));
-                }
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if physical_directory(metadata.file_attributes()) => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                failed_rescan_dirs.push((dir, attempts));
+                continue;
             }
+        }
+        let (id, existing) = writer.closest_parent_db(scope, &dir)?;
+        if existing != dir {
+            failed_rescan_dirs.push((dir, attempts));
+            continue;
+        }
+        let complete = writer
+            .walk(
+                scope,
+                shared,
+                id,
+                &dir,
+                true,
+                &std::collections::BTreeSet::new(),
+                None,
+                None,
+            )
+            .is_ok_and(|(skipped, _)| skipped == 0);
+        if !complete {
+            shared.checkpoint()?;
+            failed_rescan_dirs.push((dir, attempts));
         }
     }
 

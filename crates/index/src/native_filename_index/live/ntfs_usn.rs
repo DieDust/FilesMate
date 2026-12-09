@@ -343,7 +343,7 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             let mail = &mut mailboxes[index];
             mail.overlay.activate(durable_cursor.clone());
             for dir in persisted_rescans {
-                if dir.is_dir() && !scope.excluded(&dir) {
+                if dir.starts_with(&scope.root.root) && !scope.excluded(&dir) {
                     mail.overlay.queue_rescan_dir(scope, dir, 0, activate_now);
                 }
             }
