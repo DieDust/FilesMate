@@ -28,6 +28,7 @@ struct RailColors {
     surface: u32,
     border: u32,
     label: u32,
+    unavailable_label: u32,
     hover: u32,
     hover_label: u32,
     selected: u32,
@@ -54,12 +55,14 @@ fn floating_rail_background(theme: &ThemeSnapshot, surface: u32) -> Background {
 impl RailColors {
     fn new(theme: &ThemeSnapshot, surface: u32) -> Self {
         use ui_style::color_math::{ink_endpoint, mix, readable};
+        let label = ink_endpoint(surface);
         let hover = mix(surface, theme.accent, 12, 100);
         let selected = readable(theme.accent, surface, 3.0);
         Self {
             surface,
             border: theme.border,
-            label: ink_endpoint(surface),
+            label,
+            unavailable_label: readable(mix(surface, label, 42, 100), surface, 3.5),
             hover,
             hover_label: ink_endpoint(hover),
             selected,
@@ -615,12 +618,16 @@ impl Browser {
         let key_focus = focus.clone();
         let keyboard = rail.clone();
         let floating = floating_rail_surface(theme);
-        let dark = ui_style::color_math::dark_surface(floating);
-        let surface = if docked && !dark { theme.panel } else { floating };
+        let surface = if !docked {
+            floating
+        } else if ui_style::color_math::dark_surface(theme.panel) {
+            ui_style::color_math::mix(theme.panel, 0, 15, 100)
+        } else {
+            theme.panel
+        };
         let mut index = div().id("alphabet-index-host").flex().flex_col().justify_center()
             .items_center().track_focus(&focus)
             .when(docked, |d| d.w(px(TRACK_WIDTH)).h_full().flex_shrink_0()
-                .when(dark, |d| d.bg(rgb(surface)))
                 .border_l_1().border_color(rgba((theme.border << 8) | 0x45))
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
             .when(!docked, |d| d.absolute().top_0().bottom_0().right(px(EDGE))
@@ -782,7 +789,13 @@ impl Browser {
         let letter = alphabet_jump::label(group as u8);
         let scope = rail.landed.get().filter(|(key, _)| *key == group).map(|(_, scope)| scope);
         let tile = ui_style::blend(theme.accent, theme.raised, 0.06);
-        let label = if !track && enabled { ink_endpoint(tile) } else { colors.label };
+        let label = if !enabled {
+            colors.unavailable_label
+        } else if track {
+            colors.label
+        } else {
+            ink_endpoint(tile)
+        };
         let (hover_fill, hover_label) = if track {
             (colors.hover, colors.hover_label)
         } else {
@@ -937,7 +950,10 @@ impl Browser {
         let track = div().id("alphabet-track").relative().flex_none().occlude()
             .flex().flex_col().justify_center().p(px(TRACK_PADDING))
             .h(px(track_height)).min_h_0().overflow_hidden()
-            .when(docked, |d| d.w_full())
+            .when(docked, |d| d.w_full()
+                .when(ui_style::color_math::dark_surface(colors.surface), |d| {
+                    d.w(px(TRACK_WIDTH - 4.)).rounded(px(pill_radius)).bg(rgb(colors.surface))
+                }))
             .when(!docked, |d| d.w(px(TRACK_WIDTH)).rounded(px(pill_radius))
                 .border_1().border_color(rgb(ui_style::blend(colors.border, colors.surface, 0.72)))
                 .bg(floating_rail_background(theme, colors.surface))
@@ -1104,6 +1120,8 @@ mod tests {
                     assert_eq!(colors.surface, surface);
                     assert!(contrast(colors.label, colors.surface) >= 4.5);
                     assert!([0, 0xffffff].contains(&colors.label));
+                    assert_ne!(colors.unavailable_label, colors.label);
+                    assert!(contrast(colors.unavailable_label, colors.surface) >= 3.5);
                     assert!([0, 0xffffff].contains(&colors.hover_label));
                     assert!([0, 0xffffff].contains(&colors.selected_label));
                     assert!(contrast(colors.hover_label, colors.hover) >= 4.5);
