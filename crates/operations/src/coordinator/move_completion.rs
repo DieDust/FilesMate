@@ -57,7 +57,7 @@ impl Coordinator {
                     .ok_or_else(||error("cross-volume source recovery receipt missing"))?;
                 if destination.id.volume!=intent.target.id.volume || !same_tree(published,&current,true)
                     || !same_tree(&saved.stamp,&manifest(&saved.shell.file,cancel)?,true)
-                    || !same_tree(&saved.stamp,&current,false)
+                    || !same_copied_tree(&saved.stamp, &current, &intent.target.path)
                     || platform::locate(Path::new(&saved.shell.parsing))?.id!=source.id {
                     return Err(error("cross-volume terminal integrity or recovery receipt differs"));
                 }

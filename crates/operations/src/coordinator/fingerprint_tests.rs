@@ -214,6 +214,27 @@ fn manifest_keeps_full_content_identity_and_change_rejection_with_reused_storage
 }
 
 #[test]
+fn copy_verification_allows_volume_timestamp_precision_only() {
+    let root = retained_fixture();
+    fs::write(root.join("clock.txt"), b"same bytes").unwrap();
+    let file = platform::locate(&root.join("clock.txt")).unwrap();
+    let original = manifest(&file, &Cancel::default()).unwrap();
+    let mut copied = original.clone();
+    copied[0].modified -= 1_500_000_000;
+    copied[0].file.id.object ^= 1;
+    assert!(compare_tree(&original, &copied, false, copy_time_tolerance("fat32", false)));
+    assert!(compare_tree(&original, &copied, false, copy_time_tolerance("NTFS", true)));
+    assert!(!compare_tree(&original, &copied, false, copy_time_tolerance("NTFS", false)));
+    assert!(!compare_tree(&original, &copied, false, copy_time_tolerance("exFAT", false)));
+    assert!(!compare_tree(&original, &copied, true, copy_time_tolerance("FAT32", false)));
+    copied[0].digest[0] ^= 1;
+    assert!(!compare_tree(&original, &copied, false, copy_time_tolerance("FAT32", false)));
+    copied[0].digest[0] ^= 1;
+    copied[0].modified -= 500_000_001;
+    assert!(!compare_tree(&original, &copied, false, copy_time_tolerance("FAT32", false)));
+}
+
+#[test]
 fn manifest_precancelled_keeps_fixture_content_untouched() {
     let root = retained_fixture();
     fs::write(root.join("original.txt"), b"original").unwrap();

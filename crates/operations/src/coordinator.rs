@@ -242,6 +242,10 @@ fn manifest_owned(
     tree_manifest::Reader::default().read(root, cancel, owned, false)
 }
 fn same_tree(a: &[Stamp], b: &[Stamp], identities: bool) -> bool {
+    compare_tree(a, b, identities, 0)
+}
+
+fn compare_tree(a: &[Stamp], b: &[Stamp], identities: bool, time_tolerance_ns: u64) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
             a.relative.path == b.relative.path
@@ -249,10 +253,47 @@ fn same_tree(a: &[Stamp], b: &[Stamp], identities: bool) -> bool {
                 && a.size == b.size
                 && a.digest == b.digest
                 && a.streams == b.streams
-                && a.modified == b.modified
+                && a.modified.abs_diff(b.modified) <= time_tolerance_ns
                 && (!identities || a.file.id == b.file.id)
         })
 }
+
+fn copy_time_tolerance(filesystem: &str, network: bool) -> u64 {
+    if network || ["FAT", "FAT32"].iter().any(|name| filesystem.eq_ignore_ascii_case(name)) {
+        // FAT and some network providers store last-write times in two-second units.
+        2_000_000_000
+    } else if filesystem.eq_ignore_ascii_case("exFAT") {
+        10_000_000
+    } else {
+        0
+    }
+}
+
+fn same_copied_tree(expected: &[Stamp], actual: &[Stamp], target: &Path) -> bool {
+    if same_tree(expected, actual, false) {
+        return true;
+    }
+    use platform::shell_commands::features::home::is_network_path;
+    let network = is_network_path(target);
+    let tolerance = if network {
+        copy_time_tolerance("", true)
+    } else {
+        platform::ntfs::volume(target)
+            .map_or(0, |volume| copy_time_tolerance(&volume.filesystem, false))
+    };
+    tolerance != 0 && compare_tree(expected, actual, false, tolerance)
+}
+
+fn verify_copied_tree(expected: &[Stamp], actual: &[Stamp], target: &Path) -> io::Result<()> {
+    if same_copied_tree(expected, actual, target) {
+        Ok(())
+    } else if compare_tree(expected, actual, false, u64::MAX) {
+        Err(error("复制校验失败：目标的修改时间超出文件系统精度范围，已保留原文件"))
+    } else {
+        Err(error("复制校验失败：目标的文件内容或附加数据与原文件不一致，已保留原文件"))
+    }
+}
+
 fn tree_bytes(tree: &[Stamp]) -> u64 {
     tree.iter().fold(0u64, |total, stamp| {
         stamp.streams.iter().fold(total.saturating_add(stamp.size), |total, stream| {
@@ -1059,9 +1100,7 @@ impl Coordinator {
                         return Err(error("source tree changed before publication"));
                     }
                     let verified = reader.read(&staged, cancel, None, false)?;
-                    if !same_tree(&initial, &verified, false) {
-                        return Err(error("copy verification failed; source retained"));
-                    }
+                    verify_copied_tree(&initial, &verified, &intent.target.path)?;
                     loop {
                         self.log(serde_json::json!({"event":"before_publish","source":source,"stage":staged,"destination":destination}))?;
                         match copy_stage::publish_staged_copy(&stage, &destination, cancel, || {

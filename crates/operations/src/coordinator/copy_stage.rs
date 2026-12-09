@@ -170,8 +170,9 @@ impl Coordinator {
             check(cancel)?;
             platform::verify(target)?;
             let actual = manifest_owned(&stage, cancel, Some(&output))?;
-            if !same_tree(std::slice::from_ref(&expected), &actual, false) || !pinned.unchanged()? {
-                return Err(error("copy verification failed; source retained"));
+            verify_copied_tree(std::slice::from_ref(&expected), &actual, &target.path)?;
+            if !pinned.unchanged()? {
+                return Err(error("source changed before publication; source retained"));
             }
             self.metadata_budget(transaction, metadata_bytes(&actual)?.saturating_mul(3))?;
             check(cancel)?;
