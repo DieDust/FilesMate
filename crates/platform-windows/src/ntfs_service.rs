@@ -3,7 +3,7 @@
 //!
 //! Security boundary:
 //! - Pipe uses `PIPE_REJECT_REMOTE_CLIENTS` and a strict DACL granting access only to
-//!   `LocalSystem`, `Built-in Administrators`, object owner, and `INTERACTIVE` local users.
+//!   `LocalSystem`, `Built-in Administrators`, and the account authorized at setup.
 //! - Strictly read-only metadata RPCs: volume info, single-pass MFT filename enumeration
 //!   (`FSCTL_ENUM_USN_DATA`), and real-time USN journal streaming (`FSCTL_READ_USN_JOURNAL`).
 //! - Never reads file contents, never writes to any NTFS volume, never executes commands.
@@ -12,10 +12,11 @@ use crate::ntfs::{self, Journal, Reader, Volume, encode_utf16_compact};
 use std::{
     collections::HashMap,
     ffi::{OsStr, c_void},
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
     os::windows::{
         ffi::OsStrExt,
+        fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
@@ -441,10 +442,8 @@ impl Drop for SecurityDescriptorGuard {
     }
 }
 
-fn build_pipe_security_descriptor() -> io::Result<SecurityDescriptorGuard> {
-    // LocalSystem Full + Admins Full + Owner Full + Local Interactive Users Read/Write.
-    const SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGW;;;IU)";
-    let sddl_w = wide_null(SDDL);
+fn security_descriptor(sddl: &str) -> io::Result<SecurityDescriptorGuard> {
+    let sddl_w = wide_null(sddl);
     let mut sd = ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -458,6 +457,30 @@ fn build_pipe_security_descriptor() -> io::Result<SecurityDescriptorGuard> {
         return Err(io::Error::last_os_error());
     }
     Ok(SecurityDescriptorGuard(sd))
+}
+
+fn valid_account_sid(sid: &str) -> bool {
+    let Some(tail) = sid.strip_prefix("S-1-").filter(|tail| tail.len() <= 95) else {
+        return false;
+    };
+    let parts: Result<Vec<u32>, _> = tail.split('-').map(str::parse).collect();
+    parts.is_ok_and(|parts| matches!(parts.as_slice(), [5, 21, _, _, _, _] | [12, 1, _, _, _, _] | [5, 18]))
+}
+
+const PIPE_CLIENT_ACCESS: u32 = 0x0012_008b;
+
+fn build_pipe_security_descriptor(
+    owner: &str,
+    server_account: &str,
+) -> io::Result<SecurityDescriptorGuard> {
+    if !valid_account_sid(owner) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid NTFS service account SID",
+        ));
+    }
+    // Grant payload access without granting FILE_CREATE_PIPE_INSTANCE.
+    security_descriptor(&format!("D:P(A;;GA;;;{server_account})(A;;GA;;;BA)(A;;{PIPE_CLIENT_ACCESS:#x};;;{owner})"))
 }
 
 /// Cancelable Win32 event handle wrapper for cleanly waking blocked overlapped I/O.
@@ -626,13 +649,26 @@ fn read_volume_info(r: &mut impl Read) -> io::Result<VolumeSnapshotInfo> {
 // Named Pipe Server (runs inside Windows Service or test harness)
 // ---------------------------------------------------------------------------
 
-pub fn run_pipe_server(
+#[cfg(test)]
+fn run_pipe_server(
     pipe_name: &str,
     provider: Arc<dyn VolumeProvider>,
     stop: StopSignal,
 ) -> io::Result<()> {
+    let owner = crate::private_directory::current_user()?;
+    run_pipe_server_for_owner(pipe_name, provider, stop, &owner, &owner)
+}
+
+fn run_pipe_server_for_owner(
+    pipe_name: &str,
+    provider: Arc<dyn VolumeProvider>,
+    stop: StopSignal,
+    owner: &str,
+    server_account: &str,
+) -> io::Result<()> {
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
@@ -642,8 +678,9 @@ pub fn run_pipe_server(
     const WAIT_OBJECT_0: u32 = 0;
 
     let pipe_w = wide_null(pipe_name);
-    let sd = build_pipe_security_descriptor()?;
+    let sd = build_pipe_security_descriptor(owner, server_account)?;
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let mut first = true;
 
     while !stop.is_stopped() {
         let sa = SecurityAttributes {
@@ -654,7 +691,8 @@ pub fn run_pipe_server(
         let pipe = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+                    | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 },
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 MAX_ACTIVE_CLIENTS as u32,
                 256 * 1024,
@@ -664,12 +702,17 @@ pub fn run_pipe_server(
             )
         };
         if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
+            let error = io::Error::last_os_error();
             if stop.is_stopped() {
                 break;
+            }
+            if first {
+                return Err(error);
             }
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        first = false;
 
         let conn_ev = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if conn_ev.is_null() {
@@ -1050,8 +1093,7 @@ impl NtfsServiceClient {
     }
 
     pub fn connect_named(pipe_name: &str, timeout_ms: u32) -> io::Result<Self> {
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const SECURITY_IDENTIFICATION_QOS: u32 = 0x0011_0000;
         const OPEN_EXISTING: u32 = 3;
         const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -1061,11 +1103,11 @@ impl NtfsServiceClient {
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    PIPE_CLIENT_ACCESS,
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    SECURITY_IDENTIFICATION_QOS,
                     ptr::null_mut(),
                 )
             };
@@ -1419,15 +1461,19 @@ fn run_elevated_service_cli(owner_hwnd: isize, arg: &str) -> Result<(), String> 
         core::{PCWSTR, w},
     };
     let exe = locate_service_executable()?;
+    let owner = (arg == "--install")
+        .then(crate::private_directory::current_user)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     if crate::elevation::is_elevated() {
-        return match arg {
-            "--install" => install_and_start_service(&exe),
-            "--uninstall" => uninstall_service(),
+        return match (arg, owner.as_deref()) {
+            ("--install", Some(owner)) => install_and_start_service(&exe, owner),
+            ("--uninstall", _) => uninstall_service(),
             _ => Err("不支持的服务控制参数".into()),
         };
     }
     let exe_w = wide_null(&exe.to_string_lossy());
-    let arg_w = wide_null(arg);
+    let arg_w = wide_null(&owner.map_or_else(|| arg.to_owned(), |sid| format!("{arg} {sid}")));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -1477,53 +1523,43 @@ pub fn uninstall_elevated(owner_hwnd: isize) -> Result<(), String> {
     run_elevated_service_cli(owner_hwnd, "--uninstall")
 }
 
-/// Return the Admin-protected system installation path for the `LocalSystem` NTFS service binary:
-/// `%ProgramData%\FilesMate\NtfsService\filesmate-ntfs-service.exe`.
-///
-/// Running the `LocalSystem` service from `%ProgramData%` (Admin/SYSTEM write-only) instead of a
-/// user-writable `%LOCALAPPDATA%` app directory provides two guarantees:
-/// 1. Prevents unprivileged binary tampering of a `LocalSystem` service.
-/// 2. Keeps `%LOCALAPPDATA%\Programs\FilesMate\filesmate-ntfs-service.exe` unlocked so all future
-///    per-user FilesMate upgrades succeed with ZERO file-lock conflicts and ZERO UAC prompts!
-fn installed_service_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("FilesMate").join("NtfsService")
+/// Store LocalSystem's executable under the Windows known folder with an
+/// administrator-owned ACL on the directory and on the executable itself.
+fn installed_service_dir() -> Result<PathBuf, String> {
+    use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
+    let base = crate::shell_commands::features::known_folder(&FOLDERID_ProgramFiles)?;
+    if !base.is_absolute() || !physical_service_path(&base, true) {
+        return Err("Windows 返回了无法确认的 Program Files 路径".into());
+    }
+    Ok(base.join("FilesMate NTFS Service"))
 }
 
-fn installed_service_exe() -> PathBuf {
-    installed_service_dir().join(SERVICE_EXE_NAME)
+const SERVICE_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const SERVICE_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+
+fn physical_service_path(path: &Path, directory: bool) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && if directory { meta.is_dir() } else { meta.is_file() }
+    })
+}
+
+fn protected_service_path(path: &Path, directory: bool) -> bool {
+    let sddl = if directory {
+        SERVICE_DIR_SDDL
+    } else {
+        SERVICE_FILE_SDDL
+    };
+    physical_service_path(path, directory)
+        && crate::private_directory::matches_security_descriptor(path, sddl).unwrap_or(false)
 }
 
 fn create_admin_protected_dir(dir: &Path) -> Result<(), String> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建服务目录失败（{}）：{e}", parent.display()))?;
-    }
-    // Protected DACL: SYSTEM Full, Built-in Admins Full, Built-in Users Read+Execute only.
-    const DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
-    let sddl_w = wide_null(DIR_SDDL);
-    let mut sd: *mut c_void = ptr::null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_w.as_ptr(), 1, &mut sd, ptr::null_mut())
-    };
-    if ok == 0 || sd.is_null() {
-        return Err(format!("构造服务目录安全描述符失败：{}", io::Error::last_os_error()));
-    }
-    struct SdGuard(*mut c_void);
-    impl Drop for SdGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { LocalFree(self.0) };
-            }
-        }
-    }
-    let _sd = SdGuard(sd);
+    let sd = security_descriptor(SERVICE_DIR_SDDL).map_err(|error| error.to_string())?;
     let sa = SecurityAttributes {
         length: size_of::<SecurityAttributes>() as u32,
-        security_descriptor: sd,
+        security_descriptor: sd.0,
         inherit_handle: 0,
     };
     #[link(name = "kernel32")]
@@ -1538,18 +1574,50 @@ fn create_admin_protected_dir(dir: &Path) -> Result<(), String> {
             return Err(format!("创建受保护的服务目录失败：{err}"));
         }
     }
-    // Re-apply explicit ACL if directory already existed to ensure non-admins cannot tamper.
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("icacls.exe")
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    if !protected_service_path(dir, true) {
+        return Err("NTFS 服务目录的所有者或权限不符合要求".into());
+    }
     Ok(())
 }
 
-fn stop_existing_service(svc: Handle) {
+fn deploy_service_image(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    const CREATE_NEW: u32 = 1;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let staged = destination.with_extension(format!("{}.staged", std::process::id()));
+    let path = wide_null(&staged.to_string_lossy());
+    let sd = security_descriptor(SERVICE_FILE_SDDL)?;
+    let attributes = SecurityAttributes {
+        length: size_of::<SecurityAttributes>() as u32,
+        security_descriptor: sd.0,
+        inherit_handle: 0,
+    };
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, 0, ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_handle(handle) };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| {
+        if !protected_service_path(&staged, false) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unexpected NTFS service image permissions",
+            ));
+        }
+        fs::rename(&staged, destination)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+fn stop_existing_service(svc: Handle) -> Result<(), String> {
     const SERVICE_CONTROL_STOP: u32 = 1;
     const SERVICE_STOPPED: u32 = 1;
     let mut st = ServiceStatusRaw {
@@ -1564,29 +1632,38 @@ fn stop_existing_service(svc: Handle) {
     unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
-        if unsafe { QueryServiceStatus(svc, &mut st) } != 0 && st.current_state == SERVICE_STOPPED {
-            break;
+        if unsafe { QueryServiceStatus(svc, &mut st) } == 0 {
+            return Err(format!("无法检查 NTFS 服务状态：{}", io::Error::last_os_error()));
+        }
+        if st.current_state == SERVICE_STOPPED {
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
     }
+    Err("等待 NTFS 服务停止超时".into())
 }
 
 /// Returns `true` if `FilesMateNtfsService` is not yet running or if the deployed
-/// `%ProgramData%` binary differs from `candidate_exe`. Returns `false` when the
-/// service is already running with identical bytes (so future upgrades need ZERO UAC).
+/// protected service executable differs from `candidate_exe`.
 pub fn service_needs_install_or_update(candidate_exe: &Path) -> bool {
     if !matches!(probe_status(), ServiceStatus::Running { .. }) {
         return true;
     }
-    let deployed = installed_service_exe();
+    let Ok(dir) = installed_service_dir() else {
+        return true;
+    };
+    let deployed = dir.join(SERVICE_EXE_NAME);
+    if !protected_service_path(&dir, true) || !protected_service_path(&deployed, false) {
+        return true;
+    }
     match (std::fs::read(candidate_exe), std::fs::read(&deployed)) {
-        (Ok(src), Ok(dst)) => src != dst,
+        (Ok(src), Ok(dst)) => src != dst || NtfsServiceClient::connect().is_err(),
         _ => true,
     }
 }
 
 /// Install (or update binary path) and start `FilesMateNtfsService`. Requires Administrator rights.
-pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
+pub fn install_and_start_service(exe_path: &Path, owner: &str) -> Result<(), String> {
     const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
     const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
     const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
@@ -1596,7 +1673,7 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     const SERVICE_RUNNING: u32 = 0x0000_0004;
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 
-    if !exe_path.is_absolute() || !exe_path.is_file() {
+    if !exe_path.is_absolute() || !exe_path.is_file() || !valid_account_sid(owner) {
         return Err("无效的服务可执行文件路径".into());
     }
 
@@ -1608,26 +1685,26 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
 
     let name_w = wide_null(SERVICE_NAME);
     let existing = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
+    let _existing = ScHandleGuard(existing);
 
-    // Deploy service binary into Admin-protected `%ProgramData%\FilesMate\NtfsService\`.
-    let target_dir = installed_service_dir();
+    let target_dir = installed_service_dir()?;
     create_admin_protected_dir(&target_dir)?;
-    let target_exe = installed_service_exe();
-    let needs_copy = match (std::fs::read(exe_path), std::fs::read(&target_exe)) {
-        (Ok(src), Ok(dst)) => src != dst,
-        (Ok(_), Err(_)) => true,
-        (Err(e), _) => return Err(format!("读取服务程序失败：{e}")),
-    };
+    let target_exe = target_dir.join(SERVICE_EXE_NAME);
+    if fs::symlink_metadata(&target_exe).is_ok() && !protected_service_path(&target_exe, false) {
+        return Err("现有 NTFS 服务程序的所有者或权限不符合要求".into());
+    }
+    let image = fs::read(exe_path).map_err(|error| format!("读取服务程序失败：{error}"))?;
+    let needs_copy = fs::read(&target_exe).map_or(true, |old| old != image);
+    if !existing.is_null() {
+        // Apply account access changes and the new image only after the old process exits.
+        stop_existing_service(existing)?;
+    }
     if needs_copy {
-        if !existing.is_null() {
-            stop_existing_service(existing);
-            thread::sleep(Duration::from_millis(150));
-        }
-        std::fs::copy(exe_path, &target_exe)
+        deploy_service_image(&target_exe, &image)
             .map_err(|e| format!("部署服务程序至 {} 失败：{e}", target_exe.display()))?;
     }
 
-    let bin_cmd = format!("\"{}\" --service", target_exe.display());
+    let bin_cmd = format!("\"{}\" --service {owner}", target_exe.display());
     let display_w = wide_null(SERVICE_DISPLAY_NAME);
     let bin_w = wide_null(&bin_cmd);
     let desc_w = wide_null(SERVICE_DESCRIPTION);
@@ -1650,7 +1727,6 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
-            unsafe { CloseServiceHandle(existing) };
             return Err(format!("更新服务配置失败：{err}"));
         }
         existing
@@ -1677,7 +1753,7 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
         }
         created
     };
-    let _svc = ScHandleGuard(svc);
+    let _created = (svc != existing).then(|| ScHandleGuard(svc));
 
     let desc = ServiceDescriptionW {
         description: desc_w.as_ptr(),
@@ -1716,7 +1792,7 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     Err("NTFS 服务启动超时".into())
 }
 
-/// Stop and remove `FilesMateNtfsService` and its `%ProgramData%` binary. Requires Administrator rights.
+/// Stop and remove `FilesMateNtfsService` and its protected binary. Requires Administrator rights.
 pub fn uninstall_service() -> Result<(), String> {
     const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
     const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
@@ -1731,7 +1807,7 @@ pub fn uninstall_service() -> Result<(), String> {
     let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
     if !svc.is_null() {
         let _svc = ScHandleGuard(svc);
-        stop_existing_service(svc);
+        stop_existing_service(svc)?;
         if unsafe { DeleteService(svc) } == 0 {
             return Err(format!("删除 NTFS 服务失败：{}", io::Error::last_os_error()));
         }
@@ -1741,9 +1817,15 @@ pub fn uninstall_service() -> Result<(), String> {
             return Err(format!("打开服务失败：{err}"));
         }
     }
-    let target_exe = installed_service_exe();
-    let _ = std::fs::remove_file(&target_exe);
-    let _ = std::fs::remove_dir(installed_service_dir());
+    if let Ok(dir) = installed_service_dir()
+        && protected_service_path(&dir, true)
+    {
+        let executable = dir.join(SERVICE_EXE_NAME);
+        if protected_service_path(&executable, false) {
+            let _ = fs::remove_file(executable);
+        }
+        let _ = fs::remove_dir(dir);
+    }
     Ok(())
 }
 
@@ -1822,7 +1904,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     report_scm_state(SERVICE_START_PENDING, 0, 3_000);
 
-    let Ok(stop) = StopSignal::new() else {
+    let owner = std::env::args().nth(2).filter(|sid| valid_account_sid(sid));
+    let (Ok(stop), Some(owner)) = (StopSignal::new(), owner) else {
         report_scm_state(SERVICE_STOPPED, 1, 0);
         return;
     };
@@ -1832,7 +1915,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     report_scm_state(SERVICE_RUNNING, 0, 0);
     let provider = Arc::new(RealNtfsProvider::default());
-    let exit_code = if run_pipe_server(PIPE_NAME, provider, stop).is_ok() {
+    let exit_code = if run_pipe_server_for_owner(PIPE_NAME, provider, stop, &owner, "SY").is_ok() {
         0
     } else {
         1

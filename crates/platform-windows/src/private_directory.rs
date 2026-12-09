@@ -90,7 +90,7 @@ unsafe fn string(pointer: *const u16) -> io::Result<String> {
     String::from_utf16(unsafe { std::slice::from_raw_parts(pointer, length) })
         .map_err(io::Error::other)
 }
-fn current_user() -> io::Result<String> {
+pub(crate) fn current_user() -> io::Result<String> {
     let mut token = ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
@@ -155,6 +155,10 @@ fn describe_info(descriptor: *const c_void, information:u32) -> io::Result<Strin
     unsafe { string(text) }
 }
 fn read_acl(path:&Path)->io::Result<String>{read_info(path,4)}
+pub(crate) fn matches_security_descriptor(path: &Path, sddl: &str) -> io::Result<bool> {
+    let expected = security_descriptor(sddl)?;
+    Ok(read_info(path, 5)? == describe_info(expected.0, 5)?)
+}
 fn read_info(path: &Path, information:u32) -> io::Result<String> {
     let path = wide(path)?;
     let mut needed = 0;

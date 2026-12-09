@@ -27,11 +27,11 @@ To try the desktop build in a disposable profile, place a text file named `.file
 
 ## Runtime components
 
-The launcher runs the FilesMate filename index inside the Rust desktop executable. The distribution also contains the Rust index worker, the native shell menu host, PDFium and the preview helpers.
+The launcher runs the FilesMate filename index inside the Rust desktop executable. The distribution also contains the Rust index worker, the NTFS read service, the native shell menu host, PDFium and the preview helpers.
 
 ```powershell
 cargo build --locked --release --target x86_64-pc-windows-msvc -p fm-index --bin filesmate-index-worker
-cargo build --locked --release --target x86_64-pc-windows-msvc -p fm-platform-windows --bin fm-shell-menu-host
+cargo build --locked --release --target x86_64-pc-windows-msvc -p fm-platform-windows --bin fm-shell-menu-host --bin filesmate-ntfs-service
 ```
 
 The NSIS recipes are under `installer/`. The Rust release tool stages the application, exercises the desktop and portable profiles, and builds the Rust setup worker with the verified package manifest embedded. NSIS 3 provides the installer and uninstaller windows. The worker verifies ownership and applies the installation, update, rollback, and uninstall transactions. Setup and uninstall preserve the user's profile and files outside the verified ownership record.

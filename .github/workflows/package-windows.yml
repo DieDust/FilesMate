@@ -87,13 +87,16 @@ jobs:
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'filesmate-target'
           "CARGO_TARGET_DIR=$($env:CARGO_TARGET_DIR)" >> $env:GITHUB_ENV
           $build = Join-Path $env:RUNNER_TEMP 'filesmate-build.cmd'
+          $ntfsServiceArg = if (Test-Path -LiteralPath release-source/crates/platform-windows/src/bin/filesmate-ntfs-service.rs) {
+            '--bin filesmate-ntfs-service'
+          }
           @"
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p filesmate-rust --bin filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4
           if errorlevel 1 exit /b 1
-          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p fm-index -p fm-platform-windows --bin filesmate-index-worker --bin fm-shell-menu-host
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p fm-index -p fm-platform-windows --bin filesmate-index-worker --bin fm-shell-menu-host $ntfsServiceArg
           "@ | Set-Content -LiteralPath $build -Encoding ascii
           & cmd.exe /d /c $build
           exit $LASTEXITCODE

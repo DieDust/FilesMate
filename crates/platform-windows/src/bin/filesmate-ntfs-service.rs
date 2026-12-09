@@ -3,7 +3,7 @@
 //!
 //! Modes:
 //! - `--service`   : Invoked by Windows Service Control Manager (`FilesMateNtfsService`).
-//! - `--install`   : Install (or update) and start the Windows Service (requires Administrator).
+//! - `--install <sid>` : Deploy the service for the Windows account that approved setup.
 //! - `--uninstall` : Stop and remove the Windows Service (requires Administrator).
 //! - `--status`    : Print current service status and exit 0.
 
@@ -22,7 +22,10 @@ fn main() {
             let Ok(exe) = std::env::current_exe() else {
                 std::process::exit(2);
             };
-            if let Err(err) = ntfs_service::install_and_start_service(&exe) {
+            let Some(owner) = args.get(1) else {
+                std::process::exit(2);
+            };
+            if let Err(err) = ntfs_service::install_and_start_service(&exe, owner) {
                 eprintln!("{err}");
                 std::process::exit(1);
             }
@@ -57,7 +60,7 @@ fn main() {
             println!("{:?}", ntfs_service::probe_status());
         }
         _ => {
-            eprintln!("Usage: filesmate-ntfs-service.exe [--service | --install | --uninstall | --status]");
+            eprintln!("Usage: filesmate-ntfs-service.exe [--service <sid> | --install <sid> | --uninstall | --status]");
             std::process::exit(2);
         }
     }
