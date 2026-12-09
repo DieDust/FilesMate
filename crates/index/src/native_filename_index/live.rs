@@ -166,6 +166,7 @@ pub struct LiveStatus {
     pub watching: bool,
     pub indexed_entries: Option<u64>,
     pub check: Option<LiveCheck>,
+    pub build_method: Option<LiveBuildMethod>,
     pub journal_progress: Option<LiveJournalProgress>,
     pub network: bool,
     pub offline: bool,
@@ -179,6 +180,13 @@ pub enum LiveCheck {
     Full,
     JournalGap,
     VolumeLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveBuildMethod {
+    Directories,
+    NtfsVolume,
+    DirectoriesVolumeAccessDenied,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +494,15 @@ impl Scope {
         self.root.refresh_policy.is_network()
     }
 
+    fn is_whole_drive(&self) -> bool {
+        if self.is_network() { return false; }
+        let mut parts = self.root.root.components();
+        matches!(parts.next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            && parts.next() == Some(Component::RootDir)
+            && parts.next().is_none()
+    }
+
     fn inspect_root(&self) -> Result<FileId> {
         if self.is_network() {
             let entry = fm_platform_windows::inspect(&self.root.root)?;
@@ -655,6 +672,7 @@ impl Mailbox {
                 watching: false,
                 indexed_entries: None,
                 check: None,
+                build_method: None,
                 journal_progress: None,
                 network: scope.is_network(),
                 offline: false,
@@ -678,6 +696,10 @@ impl Mailbox {
             posting_backlog: 0,
             posting_merge_at: None,
         }
+    }
+
+    fn can_defer_full(&self) -> bool {
+        self.status.ready && !self.requested
     }
 
     fn wants_reconcile(&self, continuing: bool, schedule: &ReconcileSchedule, now: Instant) -> bool {
@@ -979,6 +1001,7 @@ enum Work {
         mode: journal::Reconcile,
         watcher_initialized: bool,
         defer_full: bool,
+        first_local_build: bool,
     },
     MergePostings,
     Checkpoint,
@@ -1099,7 +1122,9 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
                 mail.set_posting_backlog(backlog, now);
                 if has_wal { mail.wal.inherit(now); }
             });
-        } else if !scope.is_network() && store::can_capture(scope) {
+        } else if !scope.is_network() && !scope.is_whole_drive() && store::can_capture(scope) {
+            // A folder can publish a bounded in-memory snapshot quickly.
+            // Whole drives stream to storage from the first record.
             cold.push(index);
         } else {
             shared.edit(|mail| mail[index].bootstrap = Bootstrap::Complete);
@@ -1124,6 +1149,7 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
             start.immediate = false;
             start.status.phase = LivePhase::Enumerating;
             start.status.check = Some(LiveCheck::Full);
+            start.status.build_method = Some(LiveBuildMethod::Directories);
             budget.saturating_sub(used)
         };
         let captured = if let Some(_volume) = scope.volume_work() {
@@ -1216,7 +1242,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             let job = (|| {
                 let mut mailboxes = shared.state.lock().unwrap_or_else(|error| error.into_inner());
                 let now = Instant::now();
-                let defer_full = !mailboxes[index].requested && indices.iter().copied().any(|peer| {
+                let defer_full = mailboxes[index].can_defer_full() && indices.iter().copied().any(|peer| {
                     let other = &mailboxes[peer];
                     peer != index && other.status.ready && !other.force_full
                         && !recovery[peer].waiting_for_full()
@@ -1227,7 +1253,6 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 let mail = &mut mailboxes[index];
                 match &mail.bootstrap {
                     Bootstrap::Inspecting | Bootstrap::Collecting => return None,
-                    Bootstrap::Staged(_) if defer_full => return None,
                     Bootstrap::Staged(snapshot) => return Some(Work::SaveBaseline(snapshot.clone())),
                     Bootstrap::Complete => {}
                 }
@@ -1237,6 +1262,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 }
                 let continuing = recovery[index].pending() && !mail.force_full;
                 let watcher_initialized = mail.watching.is_some();
+                let first_local_build = !mail.status.ready && !scope.is_network();
                 if mail.wants_reconcile(continuing, &schedules[index], now) {
                     if defer_full && recovery[index].waiting_for_full() {
                         return None;
@@ -1251,7 +1277,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     schedules[index].next = now;
                     if continuing {
                         return Some(Work::Reconcile {
-                            mode: journal::Reconcile::Required, watcher_initialized, defer_full,
+                            mode: journal::Reconcile::Required, watcher_initialized, defer_full, first_local_build,
                         });
                     }
                     mail.immediate = false;
@@ -1269,7 +1295,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     } else {
                         journal::Reconcile::Required
                     };
-                    return Some(Work::Reconcile { mode, watcher_initialized, defer_full });
+                    return Some(Work::Reconcile { mode, watcher_initialized, defer_full, first_local_build });
                 }
                 if mail.status.ready && watches && !mail.rescan
                     && recovery[index].periodic_due(now, disk_busy)
@@ -1278,7 +1304,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                         return Some(Work::Update(batch, true));
                     }
                     return Some(Work::Reconcile {
-                        mode: journal::Reconcile::Periodic, watcher_initialized, defer_full: false,
+                        mode: journal::Reconcile::Periodic, watcher_initialized, defer_full: false, first_local_build: false,
                     });
                 }
                 let names = mail.pending_directories.is_some()
@@ -1302,6 +1328,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             worked = true;
             first_source = (slot + 1) % indices.len();
             let saved_baseline = matches!(&job, Work::SaveBaseline(_));
+            let first_local_build = saved_baseline || matches!(&job, Work::Reconcile { first_local_build: true, .. });
             let full = saved_baseline || matches!(&job, Work::Reconcile { .. });
             let forced = matches!(&job, Work::Reconcile { mode: journal::Reconcile::Forced, .. });
             let started = Instant::now();
@@ -1344,7 +1371,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     });
                     return None;
                 }
-                Work::Reconcile { mode, watcher_initialized, defer_full } => {
+                Work::Reconcile { mode, watcher_initialized, defer_full, .. } => {
                     use journal::Outcome;
                     match recovery[index].run(scope, index, shared, mode, watcher_initialized, defer_full) {
                         Outcome::Complete(result) => result,
@@ -1392,8 +1419,8 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             }
             let cooldown = if replay_pending {
                 pacing::replay_delay(disk_busy)
-            } else if saved_baseline && completed.as_ref().is_some_and(Result::is_ok) {
-                // Baseline saves share one background writer for this drive.
+            } else if first_local_build && completed.as_ref().is_some_and(Result::is_ok) {
+                // Continue the initial queue on the same background writer.
                 Duration::ZERO
             } else {
                 pacing::io_delay(now.duration_since(started), capacity_pressure)

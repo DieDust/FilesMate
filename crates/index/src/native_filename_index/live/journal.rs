@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     os::windows::ffi::OsStrExt,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -681,12 +681,7 @@ pub(super) fn verify_cursor(scope: &Scope, cursor: &Cursor) -> Result<()> {
 fn open(scope: &Scope) -> Result<UnprivilegedJournal> {
     // The ordinary handle sees identities across its NTFS volume. Only a
     // configured whole drive authorizes using that volume for recovery.
-    let mut components = scope.root.root.components();
-    if !matches!(components.next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        || components.next() != Some(Component::RootDir)
-        || components.next().is_some()
-    {
+    if !scope.is_whole_drive() {
         return Err("Filename journal recovery requires a whole local drive".into());
     }
     let directory = scope.inspect_root()?;

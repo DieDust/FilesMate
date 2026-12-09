@@ -1,6 +1,6 @@
 use super::*;
 use crate::{native_search_runtime as runtime, settings_tab::management::Action, ui_elided_label, ui_style};
-use fm_index::native_filename_index::{LiveCheck, LiveJournalStage, LivePhase, RefreshPolicy};
+use fm_index::native_filename_index::{LiveBuildMethod, LiveCheck, LiveJournalStage, LivePhase, RefreshPolicy};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
 use std::path::Path;
@@ -601,6 +601,13 @@ impl Browser {
         }
         let name = display(&source.root);
         let status = status.join(" · ");
+        if !incremental && !gap_recovery && let Some(method) = source.build_method {
+            details.push(tr(match method {
+                LiveBuildMethod::NtfsVolume => "NTFS 快速索引",
+                LiveBuildMethod::Directories => "逐目录扫描",
+                LiveBuildMethod::DirectoriesVolumeAccessDenied => "逐目录扫描 · NTFS 卷读取受限",
+            }).to_owned());
+        }
         details.push(source_usage(source, scanning));
         let detail = details.join(" · ");
         let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying);

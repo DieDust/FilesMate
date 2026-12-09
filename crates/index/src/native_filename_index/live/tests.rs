@@ -694,6 +694,66 @@ fn compact_live_store_opens_at_a_long_selected_location() {
 }
 
 #[test]
+fn only_whole_local_drives_start_with_a_streaming_build() {
+    let storage = PathBuf::from(r"C:\index-fixture");
+    let scope = |root| Scope::new(root, &HashSet::new()).unwrap();
+    for root in [r"D:\", r"\\?\D:\"] {
+        assert!(scope(LiveRoot::local(root.into(), storage.clone(), Vec::new())).is_whole_drive());
+    }
+    assert!(!scope(LiveRoot::local(r"D:\project".into(), storage.clone(), Vec::new())).is_whole_drive());
+    assert!(!scope(LiveRoot::network(
+        r"Z:\".into(), storage, Vec::new(), RefreshPolicy::NetworkManual,
+    )).is_whole_drive());
+}
+
+#[test]
+fn a_ready_peers_check_does_not_defer_a_first_build_on_the_shared_writer() {
+    let fixture = Fixture::new();
+    let indexed = fixture.root("already-indexed");
+    let new_drive = fixture.root("first-build");
+    fs::write(indexed.root.join("existing.txt"), "").unwrap();
+    let mut initial = LiveIndex::start(vec![indexed.clone()]).unwrap();
+    wait_for(|| ready(&initial));
+    initial.shutdown().unwrap();
+
+    let added = indexed.root.join("changed-while-building.txt");
+    let first = new_drive.root.join("first-catalog-entry.txt");
+    fs::write(&added, "").unwrap();
+    fs::write(&first, "").unwrap();
+    let roots = [indexed.clone(), new_drive.clone()];
+    let stores = roots.iter().map(|root| key(&root.storage)).collect();
+    let scopes: Vec<_> = roots.into_iter().map(|root| Scope::new(root, &stores).unwrap()).collect();
+    assert_eq!(writer_groups(&scopes), [vec![0, 1]]);
+
+    // Begin with the unindexed root at the head of the write queue while its
+    // peer already has a snapshot and a pending refresh.
+    let mut mailboxes: Vec<_> = scopes.iter().map(Mailbox::new).collect();
+    for mailbox in &mut mailboxes {
+        mailbox.watching = Some(true);
+        mailbox.status.watching = true;
+    }
+    mailboxes[0].status.ready = true;
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        state: Mutex::new(mailboxes),
+        wake: Condvar::new(),
+    });
+    let writer = {
+        let shared = shared.clone();
+        thread::spawn(move || scan_roots(&scopes, &[1, 0], &shared))
+    };
+    let runtime = LiveIndex { shared, threads: vec![writer] };
+
+    wait_for(|| runtime.status()[0].phase != LivePhase::Queued);
+    let status = runtime.status();
+    assert!(status[1].ready, "peer refresh began before the first catalog was committed: {status:?}");
+    assert_eq!(status[1].build_method, Some(LiveBuildMethod::Directories));
+    assert_eq!(results(&Snapshot::open(&new_drive.storage).unwrap(), "first-catalog"), [first]);
+    wait_for(|| ready(&runtime));
+    assert_eq!(results(&Snapshot::open(&indexed.storage).unwrap(), "changed-while-building"), [added]);
+}
+
+#[test]
 fn two_roots_follow_changes_and_resume_with_open_readers() {
     let fixture = Fixture::new();
     let mut first = fixture.root("first");

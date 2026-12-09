@@ -4,7 +4,7 @@ use fm_application::lertaro_query;
 #[path = "live_output_preference.rs"]
 mod output_preference;
 use fm_index::native_filename_index::{
-    LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot, RefreshPolicy,
+    LiveBuildMethod, LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot, RefreshPolicy,
 };
 use fm_platform_windows::shell_commands::features::home::NetworkDrive;
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,8 @@ pub(super) struct Source {
     pub indexed_entries: Option<u64>,
     #[serde(default)]
     pub check: Option<LiveCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_method: Option<LiveBuildMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_progress: Option<LiveJournalProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -475,6 +477,7 @@ fn run(
                     watching: source.watching,
                     indexed_entries: source.indexed_entries,
                     check: source.check,
+                    build_method: source.build_method,
                     journal_progress: source.journal_progress,
                     storage_bytes: usage.logical,
                     storage_allocated_bytes: usage.allocated,
@@ -653,7 +656,7 @@ fn prepare_network_sources(
 fn unavailable_source(root: &Path) -> Source {
     Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
         detail: None, phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
-        indexed_entries: None, check: None, journal_progress: None,
+        indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
         network: false, offline: false, last_synced_unix_ms: None,
         refresh_policy: RefreshPolicy::LocalRealtime }
@@ -662,7 +665,7 @@ fn unavailable_source(root: &Path) -> Source {
 fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
     Source { root: root.to_owned(), ready: false, memory_ready: false, scanning: false, can_rebuild: false,
         detail: Some("无效的网络共享路径".into()), phase: LivePhase::Retrying, entries: 0, skipped: 0, watching: false,
-        indexed_entries: None, check: None, journal_progress: None,
+        indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
         network: true, offline: true, last_synced_unix_ms: None,
         refresh_policy: if policy.is_network() { policy } else { RefreshPolicy::NetworkEvery6Hours } }

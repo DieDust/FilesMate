@@ -20,8 +20,17 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
 {
     // This only uses an already-authorized volume handle. The ordinary index
     // remains available for standard accounts and filesystems without layout.
-    let Ok(reader) = Reader::open(&scope.root.root) else { return Ok(None); };
+    let reader = match Reader::open(&scope.root.root) {
+        Ok(reader) => reader,
+        Err(error) => {
+            if error.kind() == io::ErrorKind::PermissionDenied && let Some(progress) = &progress {
+                progress.build_method(LiveBuildMethod::DirectoriesVolumeAccessDenied);
+            }
+            return Ok(None);
+        }
+    };
     if reader.volume != start.volume || reader.volume.serial != root.volume { return Ok(None); }
+    if let Some(progress) = &progress { progress.build_method(LiveBuildMethod::NtfsVolume); }
     db.execute_batch("SAVEPOINT volume_baseline")?;
     let build = (|| -> Result<Build> {
         let mut writer = Writer::new(db, true)?;
@@ -59,7 +68,11 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
         Err(_) => {
             db.execute_batch("ROLLBACK TO volume_baseline; RELEASE volume_baseline")?;
             shared.checkpoint()?;
-            if let Some(progress) = &mut progress { progress.visited = 0; }
+            if let Some(progress) = &mut progress {
+                progress.visited = 0;
+                progress.build_method(LiveBuildMethod::Directories);
+                progress.publish(LivePhase::Enumerating, 0);
+            }
             Ok(None)
         }
     }

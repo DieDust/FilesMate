@@ -30,8 +30,8 @@ use std::{
 };
 
 pub use live::{
-    LiveChangeView, LiveChanges, LiveCheck, LiveIndex, LiveJournalProgress, LiveJournalStage, LivePhase,
-    LiveRoot, LiveStatus, MemoryBaseline, RefreshPolicy, deterministic_network_root_id,
+    LiveBuildMethod, LiveChangeView, LiveChanges, LiveCheck, LiveIndex, LiveJournalProgress,
+    LiveJournalStage, LivePhase, LiveRoot, LiveStatus, MemoryBaseline, RefreshPolicy, deterministic_network_root_id,
 };
 pub use volume::{FollowVolume, SyncReport, build_volume};
 

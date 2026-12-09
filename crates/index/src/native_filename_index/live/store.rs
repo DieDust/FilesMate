@@ -281,6 +281,11 @@ pub(super) fn publish(
         } else { (0, 0) };
         ScanProgress { shared: &shared, index, visited, skipped_before, last_report: Instant::now() }
     });
+    if let Some(progress) = &progress
+        && fresh && !scope.is_network() && matches!(&job, Job::Full | Job::Baseline(_))
+    {
+        progress.build_method(LiveBuildMethod::Directories);
+    }
     let recovered = if recover_gap && let Some(start) = &checkpoint {
         layout_recovery::try_recover(&tx, scope, directory, &shared, start, progress.as_mut())?
     } else { None };
@@ -499,6 +504,10 @@ impl ScanProgress<'_> {
             self.publish(LivePhase::Enumerating, skipped);
             self.last_report = Instant::now();
         }
+    }
+
+    fn build_method(&self, method: LiveBuildMethod) {
+        self.shared.edit(|mail| mail[self.index].status.build_method = Some(method));
     }
 
     fn publish(&self, phase: LivePhase, skipped: u64) {
