@@ -2137,14 +2137,19 @@ fn run(
             for id in &changed {
                 if (recursive_watch(p) || *id==p.root) && catalog.contains(p.root,*id).unwrap_or(false) {
                     p.lease_coverage.distrust();
-                    p.reuse_expansion=false;refresh.request_from(Some(*id),now,watch_refresh::Cause::NativeEvent);
+                    p.reuse_expansion = false;
+                    let first_for_row = refresh.request_native(*id, now);
                     #[cfg(test)] crate::watch196_tests::event(p.ticket);
                     // An acknowledged notification invalidates membership immediately,
                     // before the debounce interval can be bypassed by another Expand.
-                    if matches!(catalog.state(*id),Ok(LoadState::Complete|LoadState::Empty)) {
-                        let _=catalog.set_state(*id,LoadState::Unknown);
+                    let invalidated = matches!(catalog.state(*id), Ok(LoadState::Complete | LoadState::Empty));
+                    if invalidated {
+                        let _ = catalog.set_state(*id, LoadState::Unknown);
                     }
-                    p.dirty=true;p.projection_dirty=true;
+                    // A repeat event for the same pending read still affects the
+                    // watcher and size state. It shares the earlier row invalidation.
+                    p.dirty = true;
+                    p.projection_dirty |= first_for_row || invalidated;
                 }
             }
             // Commands are handled before watch coalescing. An Expand received
