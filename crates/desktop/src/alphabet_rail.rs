@@ -419,11 +419,12 @@ impl Browser {
         let observe = rail.clone();
         let state = rail.clone();
         let owner = cx.weak_entity();
+        let surface = floating_rail_surface(theme);
         let mut options = div().id(("alphabet-letter-options", group)).relative()
             .w(px(116.)).p(px(5.)).flex().flex_col().gap(px(3.)).occlude()
             .rounded(px(ui_style::CornerRadii::new(theme).surface.max(10.)))
-            .border_1().border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.70)))
-            .bg(ui_style::floating_material(theme))
+            .border_1().border_color(rgb(ui_style::blend(theme.border, surface, 0.70)))
+            .bg(floating_rail_background(theme, surface))
             .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
             .child(canvas(move |bounds, _, _| { observe.scope_bounds.set(Some(bounds)); bounds },
                 move |bounds, _, window, _| {
@@ -616,9 +617,12 @@ impl Browser {
         let key_focus = focus.clone();
         let keyboard = rail.clone();
         let floating = floating_rail_surface(theme);
+        let dark = ui_style::color_math::dark_surface(floating);
+        let surface = if docked && !dark { theme.panel } else { floating };
         let mut index = div().id("alphabet-index-host").flex().flex_col().justify_center()
             .items_center().track_focus(&focus)
             .when(docked, |d| d.w(px(TRACK_WIDTH)).h_full().flex_shrink_0()
+                .when(dark, |d| d.bg(rgb(surface)))
                 .border_l_1().border_color(rgba((theme.border << 8) | 0x45))
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
             .when(!docked, |d| d.absolute().top_0().bottom_0().right(px(EDGE))
@@ -646,7 +650,7 @@ impl Browser {
         if grid && !docked {
             return grid_panel;
         }
-        let colors = RailColors::new(theme, if docked { theme.panel } else { floating });
+        let colors = RailColors::new(theme, surface);
         if show_edge {
             index = index.child(self.render_alphabet_track(projection?, rail.clone(), viewport_height, docked, colors,
                 theme, focus, frame, cx));
@@ -995,7 +999,7 @@ impl Browser {
             .flex().flex_col().gap_2().p(px(10.)).occlude()
             .rounded(px(ui_style::CornerRadii::new(theme).surface.max(10.)))
             .border_1().border_color(rgb(ui_style::blend(theme.border, floating, 0.70)))
-            .bg(ui_style::floating_material(theme))
+            .bg(floating_rail_background(theme, floating))
             .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
             .child(div().text_size(px(12.)).text_color(rgb(theme.muted)).child(message));
         if needs_name {
@@ -1045,7 +1049,7 @@ impl Browser {
             .p(px(9.)).gap(px(6.)).occlude()
             .rounded(px(ui_style::CornerRadii::new(theme).surface.max(12.)))
             .border_1().border_color(rgb(ui_style::blend(theme.border, floating, 0.70)))
-            .bg(ui_style::floating_material(theme))
+            .bg(floating_rail_background(theme, floating))
             .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(div().min_h(px(26.)).pb(px(3.)).border_b_1()
