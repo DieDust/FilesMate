@@ -724,6 +724,9 @@ impl Coordinator {
         }
         if direction.is_none() { self.prepare_active_history(self.active_history_limit)?; }
         self.reserve_history_space()?;
+        if direction.is_none() {
+            self.prepare_recycle_journal(request)?;
+        }
         self.log(serde_json::json!({"event":"history_begin","schema":HISTORY_SCHEMA,"request":request,"direction":direction}))?;
         self.seen.insert(request.captured.id);
         self.active_operation = Some(request.captured.id);

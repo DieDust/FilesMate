@@ -1,4 +1,5 @@
 {
+  "operation.recycle.history_capacity": "撤销记录空间不足。这些文件已保留在原位置。",
   "drop.preflight_timeout": "等待拖放文件响应超时。请在磁盘恢复访问后重试。",
   "integration.desktop_recycle_bin": "桌面回收站",
   "integration.desktop_recycle_bin_help": "双击桌面回收站图标时在 FilesMate 中打开。",

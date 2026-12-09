@@ -326,6 +326,42 @@ fn production_pinned_copy_cancellation_releases_leases_and_removes_stage() {
 }
 
 #[test]
+fn batch_recycle_rotates_a_busy_journal_and_preserves_undo() {
+    let mut fixture = Fixture::new();
+    let parent = fixture.root.join("src");
+    let files: Vec<_> = (0..85).map(|index| {
+        let path = parent.join(format!("known-recycle-item-{index:04}.jpg"));
+        fs::write(&path, format!("disposable fixture {index}")).unwrap();
+        path
+    }).collect();
+    let original = fixture.c().journal_path.clone();
+    // Generic admission fits here, but an in-place Recycle and its inverse do not.
+    for _ in 0..2 {
+        fixture.c().log(serde_json::json!({
+            "event":"fixture_padding",
+            "text":"x".repeat(6 * 1024 * 1024),
+        })).unwrap();
+    }
+    let recycle = fixture.request(FileCommand::Recycle, &files, &parent);
+    let report = fixture.run(&recycle);
+    assert_eq!(report.items.len(), files.len());
+    assert!(report.items.iter().all(|item| matches!(item.state, ItemState::Complete) && item.undoable), "{:?}", report.items.iter().find(|item| !matches!(item.state, ItemState::Complete)));
+    assert_ne!(fixture.c().journal_path, original);
+    assert!(files.iter().all(|path| !path.exists()));
+    let archive = fs::read_to_string(&original).unwrap();
+    assert!(archive.contains("\"event\":\"history_archive\"") && archive.contains("fixture_padding"));
+
+    let active_journal = fixture.c().journal_path.clone();
+    fixture.coordinator = None;
+    fixture.coordinator = Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &active_journal).unwrap());
+    let undo = fixture.history(FileCommand::Undo);
+    assert!(undo.items.iter().all(|item| matches!(item.state, ItemState::Complete)), "{:?}", undo.items.iter().find(|item| !matches!(item.state, ItemState::Complete)));
+    assert!(files.iter().enumerate().all(|(index, path)| {
+        fs::read_to_string(path).is_ok_and(|value| value == format!("disposable fixture {index}"))
+    }));
+}
+
+#[test]
 fn production_pinned_recycle_keeps_a_restartable_shell_receipt() {
     let mut fixture = Fixture::new();
     let parent = fixture.root.join("src");

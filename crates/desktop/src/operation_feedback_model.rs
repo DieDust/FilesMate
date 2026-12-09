@@ -96,6 +96,8 @@ fn is_clipboard_prepared(message:&str)->bool {
 // from displayed text. Unknown outcomes stay unknown and are never retried.
 const STREAM_REFUSAL: &str =
     "alternate data streams require stream-aware copy/undo; original retained";
+const RECYCLE_HISTORY_REFUSAL: &str =
+    "complete Recycle/Undo lifecycle exceeds durable history reservation; no recycling";
 
 pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
     !item.source_removed && matches!(&item.state, fm_contracts::ItemState::Failed(error) if matches!(
@@ -146,6 +148,13 @@ pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<St
             }
             continue;
         }
+        if !item.source_removed && matches!(&item.state, ItemState::Failed(error) if error == RECYCLE_HISTORY_REFUSAL) {
+            let message = fm_settings::localization::tr("operation.recycle.history_capacity").to_owned();
+            if !details.contains(&message) && details.len() < 3 {
+                details.push(message);
+            }
+            continue;
+        }
         let message = match &item.state {
             ItemState::Failed(error) if !item.source_removed && error == STREAM_REFUSAL => {
                 streams += 1;
@@ -179,14 +188,14 @@ pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, n
     if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED) {
         return report.items.iter().any(recycle_native_refusal);
     }
-    if notice != STREAM_REFUSAL { return false; }
+    if !matches!(notice, STREAM_REFUSAL | RECYCLE_HISTORY_REFUSAL) { return false; }
     let mut has_proven_retained=false;
     for item in &report.items {
         match &item.state {
-            ItemState::Failed(error) if error==STREAM_REFUSAL && !item.source_removed => {
+            ItemState::Failed(error) if error==notice && !item.source_removed => {
                 has_proven_retained=true;
             }
-            ItemState::Failed(error) | ItemState::OutcomeUnknown(error) if error==STREAM_REFUSAL => {
+            ItemState::Failed(error) | ItemState::OutcomeUnknown(error) if error==notice => {
                 return false;
             }
             _=>{}

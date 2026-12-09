@@ -1,4 +1,5 @@
 {
+  "operation.recycle.history_capacity": "元に戻すための履歴領域が不足しています。対象ファイルは元の場所にあります。",
   "drop.preflight_timeout": "ドロップの準備がタイムアウトしました。ドライブに接続してから再試行してください。",
   "integration.desktop_recycle_bin": "デスクトップのごみ箱",
   "integration.desktop_recycle_bin_help": "デスクトップのごみ箱を FilesMate で開きます。",

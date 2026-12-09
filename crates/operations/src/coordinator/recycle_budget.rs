@@ -1,4 +1,4 @@
-//! Forward Recycle must reserve its durable result AND admission/completion of the next Undo.
+//! Reserve the durable forward result and a segment that can admit the next Undo.
 //! This is a conservative upper bound, not the current forward-only metadata estimate.
 use super::*;
 
@@ -6,6 +6,11 @@ use super::*;
 // bounds escaping and UTF-8; the quotes are included. Never budget string.chars().
 const PATH_JSON: usize = 32768 * 6 + 2;
 const ENVELOPES: usize = 8192;
+const JOURNAL_LIMIT: u64 = 16 * 1024 * 1024;
+const RECORD_LIMIT: usize = 8 * 1024 * 1024;
+const CHECKPOINT_ENVELOPE: usize = 128;
+const LIFECYCLE_REFUSED: &str =
+    "complete Recycle/Undo lifecycle exceeds durable history reservation; no recycling";
 
 pub(super) struct Reservation {
     pub checkpoint: usize,
@@ -18,9 +23,23 @@ impl Reservation {
     }
     pub fn check(&self, used:u64) -> io::Result<()> {
         // Include the actual history_commit envelope and newline as well as state.
-        if self.checkpoint.saturating_add(128) > 8*1024*1024
-            || used.saturating_add(self.required()) > 16*1024*1024 {
-            return Err(error("complete Recycle/Undo lifecycle exceeds durable history reservation; no recycling"));
+        if self.checkpoint.saturating_add(CHECKPOINT_ENVELOPE) > RECORD_LIMIT
+            || used.saturating_add(self.required()) > JOURNAL_LIMIT
+        {
+            return Err(error(LIFECYCLE_REFUSED));
+        }
+        Ok(())
+    }
+
+    fn check_rotatable(&self, used: u64) -> io::Result<()> {
+        let checkpoint_record = self.checkpoint.saturating_add(CHECKPOINT_ENVELOPE);
+        // Product histories can start Undo in a fresh segment. That segment still
+        // has to contain the durable forward checkpoint as well as the inverse.
+        if checkpoint_record > RECORD_LIMIT
+            || used.saturating_add(self.forward as u64) > JOURNAL_LIMIT
+            || (checkpoint_record as u64).saturating_add(self.inverse as u64) > JOURNAL_LIMIT
+        {
+            return Err(error(LIFECYCLE_REFUSED));
         }
         Ok(())
     }
@@ -55,9 +74,48 @@ impl Coordinator {
         let inverse=post.saturating_mul(3).saturating_add(MAX_FRAME_BYTES*2+4096);
         Ok(Reservation{checkpoint:post,forward,inverse})
     }
+    pub(super) fn prepare_recycle_journal(&mut self, request: &FileRequest) -> io::Result<()> {
+        if !self.user_captured || !match &request.command {
+            FileCommand::Recycle => true,
+            FileCommand::DeleteNetwork { permanent } => permanent.len() < request.captured.sources.len(),
+            _ => false,
+        } {
+            return Ok(());
+        }
+        let tx = Transaction {
+            id: request.captured.id,
+            command: request.command.clone(),
+            authority: self.captured_authority(),
+            relocations: Vec::new(),
+            inverse: Vec::new(),
+            completed: Vec::new(),
+            retained: 0,
+            blocked: false,
+            batch: false,
+        };
+        let reservation = self.recycle_reservation(request, &tx, 0)?;
+        let capture = serde_json::to_vec(request).map_err(io::Error::other)?.len();
+        let admission = capture.saturating_mul(2).saturating_add(ENVELOPES) as u64;
+        let used = self.journal.metadata()?.len().saturating_add(admission);
+        let rotated = self.checkpoint_size()?.saturating_add(CHECKPOINT_ENVELOPE) as u64;
+        if reservation.check_rotatable(used).is_err()
+            && reservation.check_rotatable(rotated.saturating_add(admission)).is_ok()
+        {
+            // Rotate before history_begin owns a new operation or the first
+            // item is touched. Old segments and recovery records remain intact.
+            self.rotate_journal()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn recycle_lifecycle_budget(&self, request:&FileRequest, tx:&Transaction, tree:usize) -> io::Result<()> {
         let reservation=self.recycle_reservation(request,tx,tree)?;
-        reservation.check(self.journal.metadata()?.len())?;
+        let used = self.journal.metadata()?.len();
+        if self.user_captured {
+            reservation.check_rotatable(used)?;
+        } else {
+            reservation.check(used)?;
+        }
         // The reciprocal restore also needs a new recovery slot/tree; do not
         // accept a forward mutation at the last free slot or metadata byte.
         let actions=tx.inverse.len().saturating_add(tx.completed.len());

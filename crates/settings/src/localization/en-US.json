@@ -1,4 +1,5 @@
 {
+  "operation.recycle.history_capacity": "There is not enough room in the undo history. These files remain in their original location.",
   "drop.preflight_timeout": "Timed out while preparing the drop. Try again when the drive is available.",
   "integration.desktop_recycle_bin": "Desktop Recycle Bin",
   "integration.desktop_recycle_bin_help": "Open the desktop Recycle Bin icon in FilesMate.",

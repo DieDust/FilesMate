@@ -1,4 +1,5 @@
 {
+  "operation.recycle.history_capacity": "復原記錄空間不足。這些檔案已保留在原位置。",
   "drop.preflight_timeout": "等待拖放檔案回應逾時。請在磁碟恢復存取後重試。",
   "integration.desktop_recycle_bin": "桌面資源回收筒",
   "integration.desktop_recycle_bin_help": "按兩下桌面資源回收筒圖示時在 FilesMate 開啟。",
