@@ -16,29 +16,12 @@ pub struct DetailsMetrics {
     pub icon_size: f32,
     pub name_inset: f32,
     pub name_gap: f32,
-    pub(super) compact_names: bool,
     pub cell_padding: f32,
     pub badge_width: f32,
     pub badge_height: f32,
     pub badge_font_size: f32,
 }
 impl DetailsMetrics {
-    pub(super) fn compact_picker_names(&mut self, t: &ThemeSnapshot) {
-        self.compact_names = true;
-        self.name_gap = (t.gap * 0.5).clamp(4., 8.);
-    }
-
-    pub(super) fn name_slots(
-        &self, first: bool, outer_left: f32, t: &ThemeSnapshot,
-    ) -> (f32, f32) {
-        if self.compact_names {
-            (0., if first { 0. } else { self.cell_padding })
-        } else {
-            let arrow_width = ui_style::Metrics::new(t).command_icon_size;
-            row_layout::name_slots(first, outer_left, self.name_inset, arrow_width, t.gap)
-        }
-    }
-
     /// Badge rounding follows the active control radius, never table gutters.
     pub fn badge_radius(&self, t: &ThemeSnapshot) -> f32 {
         ui_style::Metrics::new(t).control_radius.min(self.badge_height * 0.5)
@@ -63,7 +46,6 @@ impl DetailsMetrics {
             icon_slot: 18., icon_size: 18.,
             name_inset: t.gap * 0.875,
             name_gap: t.gap * 0.75,
-            compact_names: false,
             cell_padding: t.gap,
             badge_width: (60. * t.details_font_size / 12.).max(60.),
             badge_height: super::geometry::details_badge_height(t.details_font_size),
@@ -108,8 +90,10 @@ pub fn name_leading(layout: &columns::Layout, t: &ThemeSnapshot) -> f32 {
     name_leading_with(layout,t,&DetailsMetrics::new(t))
 }
 pub fn name_leading_with(layout: &columns::Layout, t: &ThemeSnapshot, details: &DetailsMetrics) -> f32 {
+    let m = ui_style::Metrics::new(t);
     let first = layout.cells.first().is_some_and(|(c, _)| *c == fm_settings::Column::Name);
-    details.name_slots(first, layout.left, t).1 + details.icon_slot + details.name_gap
+    row_layout::name_slots(first,layout.left,details.name_inset,m.command_icon_size,t.gap).1
+        + details.icon_slot + details.name_gap
 }
 pub fn row_frame(g: Geometry, layout: &columns::Layout) -> Div {
     div().relative().w(px(if g.kind == LayoutKind::Details { layout.column_end() } else { g.item_width }))
@@ -125,10 +109,7 @@ pub(crate) fn details_band<E: Styled>(row: E, index: usize, alternating_rows: bo
         row
     }
 }
-pub(super) fn list_icon_leading(g: Geometry, t: &ThemeSnapshot, compact_names: bool) -> f32 {
-    if compact_names {
-        return t.gap * 1.5;
-    }
+pub(super) fn list_icon_leading(g: Geometry, t: &ThemeSnapshot) -> f32 {
     let m = ui_style::Metrics::new(t);
     t.gap * 1.5 + 3. + (m.glyph_slot.max(g.icon_size + m.name_cell_padding) - g.icon_size).max(0.)
 }
@@ -195,15 +176,16 @@ pub(super) fn branch_guides(row: &DirectoryRow, disclosure: impl Fn(f32) -> (f32
 
 /// Match the actual icon position, including reordered Name columns and tree depth.
 pub(crate) fn item_leading(g: Geometry, layout: &columns::Layout, t: &ThemeSnapshot, details: &DetailsMetrics, depth: u32) -> f32 {
+    let m=ui_style::Metrics::new(t);
     let indent=super::geometry::tree_indent(depth);
     if g.kind==LayoutKind::Icons {return 4.;}
     if g.kind!=LayoutKind::Details {
-        return indent + list_icon_leading(g, t, details.compact_names);
+        return indent + list_icon_leading(g, t);
     }
     let mut offset=layout.left;
     for (index,(column,width)) in layout.cells.iter().enumerate() {
         if *column==fm_settings::Column::Name {
-            let content = details.name_slots(index == 0, layout.left, t).1;
+            let content=row_layout::name_slots(index==0,layout.left,details.name_inset,m.command_icon_size,t.gap).1;
             return offset+indent+content+(details.icon_slot-details.icon_size).max(0.);
         }
         offset+=width+layout.gap;

@@ -82,15 +82,8 @@ impl Browser {
         display
     }
     fn view_details_metrics(&self, t: &ThemeSnapshot, cx: &App) -> presentation::DetailsMetrics {
-        let mut details = if self.uses_main_details(cx) {
-            presentation::DetailsMetrics::main(t)
-        } else {
-            presentation::DetailsMetrics::new(t)
-        };
-        if self.is_picker() && !self.recursive_view() {
-            details.compact_picker_names(t);
-        }
-        details
+        if self.uses_main_details(cx) {presentation::DetailsMetrics::main(t)}
+        else {presentation::DetailsMetrics::new(t)}
     }
     fn view_inline_rename(&self, parent: u64, frame: &semantic::Frame, cx: &App) -> AnyElement {
         self.render_inline_name_editor(parent,frame,cx)
@@ -675,7 +668,8 @@ impl Browser {
                         .text_color(if column == fm_settings::Column::Name { name_ink } else { text_ink(t.muted) });
                     let cell = if column == fm_settings::Column::Name {
                         let first = layout.cells.first().is_some_and(|(c, _)| *c == column);
-                        let (arrow_slot, content_slot) = details.name_slots(first, layout.left, &t);
+                        let (arrow_slot, content_slot) = presentation::row_layout::name_slots(
+                            first,layout.left,details.name_inset,m.command_icon_size,t.gap);
                         let disclosure = |depth: f32| presentation::row_layout::disclosure_span(
                             depth + arrow_slot, if first { -layout.left } else { 0. }, (depth + content_slot).min(width));
                         let arrow = disclosure(indent);
@@ -811,9 +805,7 @@ impl Browser {
                 )
         } else {
             let card = g.kind == LayoutKind::TypeCards;
-            let compact_names = !read_only && self.is_picker() && !recursive;
-            let icon_left = presentation::list_icon_leading(g, &t, compact_names);
-            let name_gap = if compact_names { (t.gap * 0.5).clamp(4., 8.) } else { m.name_cell_padding };
+            let icon_left = presentation::list_icon_leading(g, &t);
             let disclosure = |depth: f32| presentation::row_layout::disclosure_span(depth, 0., depth + icon_left);
             let arrow = disclosure(indent);
             div()
@@ -825,7 +817,7 @@ impl Browser {
                 .items_center()
                 .gap(px(0.))
                 .pr(px(t.gap * 2.))
-                .pl(px(icon_left + indent))
+                .pl(px(t.gap * 1.5 + 3. + indent))
                 .when(show_guides, |d| {
                     d.children(presentation::branch_guides(row, disclosure, indent + icon_left,
                         can_expand.then_some(expanded), &t))
@@ -838,8 +830,16 @@ impl Browser {
                             .child(expander(arrow.1, cx)),
                     )
                 })
-                .child(file_icon(g.icon_size, cx))
-                .child(div().w(px(name_gap)).flex_shrink_0())
+                .child(
+                    div()
+                        .w(px(m.glyph_slot.max(g.icon_size + m.name_cell_padding)))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(file_icon(g.icon_size, cx)),
+                )
+                .child(div().w(px(m.name_cell_padding)).flex_shrink_0())
                 .child(
                     div()
                         .flex_1()

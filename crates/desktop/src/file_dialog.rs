@@ -1508,7 +1508,7 @@ impl Browser {
                                             .flex_1()
                                             .min_w(px(160.))
                                             .h(px(32.))
-                                            .px(px(10.))
+                                            .pr(px(10.))
                                             .rounded(px(radii.control.max(6.)))
                                             .border_1()
                                             .border_color(if save_input.read(cx).focus.is_focused(w) {

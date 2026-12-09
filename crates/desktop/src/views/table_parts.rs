@@ -18,7 +18,8 @@ pub fn name_content(width: f32, inset: f32, icon: AnyElement, label: AnyElement,
         .child(div().flex_1().min_w_0().child(label))
 }
 pub fn name_inset(layout: &crate::columns::Layout, t: &ThemeSnapshot, details: &DetailsMetrics) -> f32 {
-    details.name_slots(true, layout.left, t).1
+    super::row_layout::name_slots(true, layout.left, details.name_inset,
+        ui_style::Metrics::new(t).command_icon_size, t.gap).1
 }
 /// Same centered type cell for directory and recycle Details rows.
 pub fn type_cell(cell: Div, width: f32, details: &DetailsMetrics) -> Div {
