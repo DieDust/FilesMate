@@ -11,7 +11,8 @@ use crate::{
     sftp,
     types::*,
     webdav,
-    webdrop::{ActiveWebDrop, WebDropCallbacks, start_web_drop_with_texts, theme_css},
+    webdrop::{ActiveWebDrop, WebDropCallbacks, WebDropEndpoint, prepare_receive_directory,
+        prepare_shared_files, start_prepared_web_drop, theme_css},
 };
 use base64::Engine as _;
 use fm_contracts::{Cancel, ThemeSnapshot};
@@ -50,6 +51,8 @@ struct SharedState {
     pending_pairings: BTreeMap<String, (IncomingPairingPrompt, oneshot::Sender<PairingDecision>)>,
     task_controls: BTreeMap<String, TaskControl>,
     active_web_drop: Option<ActiveWebDrop>,
+    web_drop_epoch: u64,
+    web_drop_stopping: Option<tokio::task::JoinHandle<()>>,
     config_dirty_callback: Option<Arc<dyn Fn(TransferConfig) + Send + Sync>>,
 }
 
@@ -64,6 +67,7 @@ struct ServiceInner {
     config: Arc<RwLock<TransferConfig>>,
     web_drop_theme: Arc<StdRwLock<String>>,
     web_drop_edit: tokio::sync::Mutex<()>,
+    web_drop_file: PathBuf,
     state: Arc<StdRwLock<SharedState>>,
     events_tx: async_channel::Sender<TransferEvent>,
     event_listeners: Arc<Mutex<Vec<async_channel::Sender<TransferEvent>>>>,
@@ -73,6 +77,73 @@ struct ServiceInner {
     actual_localsend_port: u16,
     actual_fmlink_port: u16,
     _rt_guard: Arc<RuntimeOwner>,
+}
+
+impl ServiceInner {
+    async fn apply_web_drop(
+        &self,
+        epoch: Option<u64>,
+        files: Vec<PathBuf>,
+        directory: Option<PathBuf>,
+        rotate: bool,
+    ) -> Result<WebDropSessionSnapshot, String> {
+        let _edit = self.web_drop_edit.lock().await;
+        let config = self.config.read().await.clone();
+        let (destination, stopping) = {
+            let mut state = self.state.write().map_err(|_| "扫码服务状态异常")?;
+            state.check_web_drop_epoch(epoch)?;
+            let destination = directory.or_else(|| state.active_web_drop.as_ref()
+                .map(|existing| existing.upload_target_dir.clone())).unwrap_or(config.default_receive_dir);
+            (destination, state.web_drop_stopping.take())
+        };
+        if let Some(stopping) = stopping {
+            let _ = stopping.await;
+        }
+        prepare_receive_directory(&destination).await?;
+        let files = prepare_shared_files(files).await?;
+        {
+            let mut state = self.state.write().map_err(|_| "扫码服务状态异常")?;
+            state.check_web_drop_epoch(epoch)?;
+            if let Some(existing) = state.active_web_drop.as_mut() {
+                if rotate {
+                    existing.rotate(&self.web_drop_file)?;
+                }
+                existing.set_destination(destination);
+                let snapshot = existing.replace_prepared_files(files);
+                state.snapshot.web_drop = Some(snapshot.clone());
+                return Ok(snapshot);
+            }
+        }
+
+        let saved = WebDropEndpoint::load(&self.web_drop_file)?;
+        let persist = rotate || saved.is_none();
+        let endpoint = match saved {
+            Some(saved) if rotate => WebDropEndpoint::new(saved.port),
+            Some(saved) => saved,
+            None => WebDropEndpoint::new(0),
+        };
+        let callbacks = Arc::new(WebDropCb { state: self.state.clone(), events_tx: self.events_tx.clone() });
+        let session = start_prepared_web_drop(config.bind_ip, config.device_alias, files,
+            destination, callbacks, self.web_drop_theme.clone(), endpoint).await?;
+        let mut state = self.state.write().map_err(|_| "扫码服务状态异常")?;
+        let admitted = state.check_web_drop_epoch(epoch).and_then(|()| {
+            if persist { session.save_endpoint(&self.web_drop_file) } else { Ok(()) }
+        });
+        if let Err(error) = admitted {
+            state.web_drop_stopping = session.shutdown();
+            return Err(error);
+        }
+        let snapshot = session.snapshot();
+        state.snapshot.web_drop = Some(snapshot.clone());
+        state.active_web_drop = Some(session);
+        Ok(snapshot)
+    }
+}
+
+impl SharedState {
+    fn check_web_drop_epoch(&self, epoch: Option<u64>) -> Result<(), String> {
+        if epoch == Some(self.web_drop_epoch) { Ok(()) } else { Err("扫码服务已停止".into()) }
+    }
 }
 
 struct RuntimeOwner {
@@ -161,6 +232,8 @@ impl TransferHandle {
             pending_pairings: BTreeMap::new(),
             task_controls: BTreeMap::new(),
             active_web_drop: None,
+            web_drop_epoch: 0,
+            web_drop_stopping: None,
             config_dirty_callback: on_config_persist,
         }));
 
@@ -435,6 +508,7 @@ impl TransferHandle {
                 config: shared_config,
                 web_drop_theme: Arc::default(),
                 web_drop_edit: tokio::sync::Mutex::default(),
+                web_drop_file: identity_dir.join("qr-link.json"),
                 state,
                 events_tx,
                 event_listeners,
@@ -988,77 +1062,35 @@ impl TransferHandle {
         shared_files: Vec<PathBuf>,
         upload_target_dir: Option<PathBuf>,
     ) -> oneshot::Receiver<Result<WebDropSessionSnapshot, String>> {
+        self.request_web_drop(shared_files, upload_target_dir, false)
+    }
+
+    fn request_web_drop(
+        &self,
+        files: Vec<PathBuf>,
+        directory: Option<PathBuf>,
+        rotate: bool,
+    ) -> oneshot::Receiver<Result<WebDropSessionSnapshot, String>> {
         let (tx, rx) = oneshot::channel();
         let inner = self.inner.clone();
+        let epoch = inner.state.read().map(|state| state.web_drop_epoch).ok();
         self.inner.runtime_handle.spawn(async move {
-            let cfg = inner.config.read().await.clone();
-            let _edit = inner.web_drop_edit.lock().await;
-            let dir = upload_target_dir.as_ref().unwrap_or(&cfg.default_receive_dir).clone();
-            // Reuse active Web Drop session in-place when target directory is unchanged so the
-            // mobile QR code and URL stay stable while the user drags/adds more files!
-            let updated_existing = if let Ok(mut guard) = inner.state.write() {
-                if let Some(existing) = guard.active_web_drop.as_ref()
-                    && (upload_target_dir.is_none() || existing.upload_target_dir == dir)
-                {
-                    match existing.replace_shared_files(shared_files.clone()) {
-                        Ok(snap) => {
-                            guard.snapshot.web_drop = Some(snap.clone());
-                            Some(Ok(snap))
-                        }
-                        Err(e) => Some(Err(e)),
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(res) = updated_existing {
+            let result = inner.apply_web_drop(epoch, files, directory, rotate).await;
+            if result.is_ok() {
                 let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
-                let _ = tx.send(res);
-                return;
             }
-            let cb = Arc::new(WebDropCb {
-                state: inner.state.clone(),
-                events_tx: inner.events_tx.clone(),
-            });
-            match start_web_drop_with_texts(
-                cfg.bind_ip,
-                cfg.device_alias,
-                shared_files,
-                Vec::new(),
-                dir,
-                cb,
-                inner.web_drop_theme.clone(),
-            )
-            .await
-            {
-                Ok(session) => {
-                    let snap = session.snapshot();
-                    if let Ok(mut guard) = inner.state.write() {
-                        if let Some(mut prev) = guard.active_web_drop.take() {
-                            prev.stop();
-                        }
-                        guard.snapshot.web_drop = Some(snap.clone());
-                        guard.active_web_drop = Some(session);
-                    }
-                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
-                    let _ = tx.send(Ok(snap));
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                }
-            }
+            let _ = tx.send(result);
         });
         rx
     }
 
     pub fn stop_web_drop(&self) {
-        if let Ok(mut guard) = self.inner.state.write() {
-            if let Some(mut session) = guard.active_web_drop.take() {
-                session.stop();
+        if let Ok(mut state) = self.inner.state.write() {
+            state.web_drop_epoch = state.web_drop_epoch.wrapping_add(1);
+            if let Some(session) = state.active_web_drop.take() {
+                state.web_drop_stopping = session.shutdown();
             }
-            guard.snapshot.web_drop = None;
+            state.snapshot.web_drop = None;
         }
         let _ = self.inner.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
@@ -1095,58 +1127,12 @@ impl TransferHandle {
         snap
     }
 
-    /// Generate a brand-new Web Drop session token / QR URL while keeping current shared files & texts.
+    /// Change the code on the current listener without interrupting transfers already in progress.
     pub fn rotate_web_drop_token(
         &self,
         shared_files: Vec<PathBuf>,
     ) -> oneshot::Receiver<Result<WebDropSessionSnapshot, String>> {
-        let (tx, rx) = oneshot::channel();
-        let inner = self.inner.clone();
-        self.inner.runtime_handle.spawn(async move {
-            let cfg = inner.config.read().await.clone();
-            let _edit = inner.web_drop_edit.lock().await;
-            let (dir, prev_texts) = if let Ok(guard) = inner.state.read() {
-                if let Some(existing) = guard.active_web_drop.as_ref() {
-                    (existing.upload_target_dir.clone(), existing.shared_texts())
-                } else {
-                    (cfg.default_receive_dir.clone(), Vec::new())
-                }
-            } else {
-                (cfg.default_receive_dir.clone(), Vec::new())
-            };
-            let cb = Arc::new(WebDropCb {
-                state: inner.state.clone(),
-                events_tx: inner.events_tx.clone(),
-            });
-            match start_web_drop_with_texts(
-                cfg.bind_ip,
-                cfg.device_alias,
-                shared_files,
-                prev_texts,
-                dir,
-                cb,
-                inner.web_drop_theme.clone(),
-            )
-            .await
-            {
-                Ok(session) => {
-                    let snap = session.snapshot();
-                    if let Ok(mut guard) = inner.state.write() {
-                        if let Some(mut prev) = guard.active_web_drop.take() {
-                            prev.stop();
-                        }
-                        guard.snapshot.web_drop = Some(snap.clone());
-                        guard.active_web_drop = Some(session);
-                    }
-                    let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
-                    let _ = tx.send(Ok(snap));
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                }
-            }
-        });
-        rx
+        self.request_web_drop(shared_files, None, true)
     }
 
     /// Probe a WebDAV server configuration before saving (returns root entry count on success).

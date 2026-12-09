@@ -26,7 +26,65 @@ pub use types::*;
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use std::{fs, net::IpAddr, time::Duration};
+    use std::{fs, io::{Read, Write}, net::{IpAddr, TcpStream}, time::Duration};
+
+    fn fetch_qr(url: &str) -> String {
+        let url = url::Url::parse(url).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", url.path()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn qr_link_persists_across_stops_directory_changes_and_service_restarts_until_rotated() {
+        let base = std::env::temp_dir().join(format!("fm-qr-link-{}", uuid::Uuid::new_v4().simple()));
+        let identity = base.join("identity");
+        let config = TransferConfig {
+            device_alias: "QR link test".into(),
+            localsend_port: 0,
+            fmlink_port: 0,
+            default_receive_dir: base.join("receive"),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            enable_multicast: false,
+            ..TransferConfig::default()
+        };
+        let start = || TransferHandle::start(config.clone(), identity.clone(), None).unwrap();
+        let open = |service: &TransferHandle, directory| {
+            service.start_web_drop(Vec::new(), directory).blocking_recv().unwrap().unwrap()
+        };
+        let first = start();
+        let original = open(&first, None);
+        assert!(fetch_qr(&original.url).starts_with("HTTP/1.1 200"));
+        let changed = open(&first, Some(base.join("alternate destination")));
+        assert_eq!(changed.url, original.url);
+        assert_ne!(changed.upload_target_dir, original.upload_target_dir);
+
+        first.stop_web_drop();
+        assert!(first.snapshot().web_drop.is_none());
+        assert_eq!(open(&first, None).url, original.url);
+        first.stop_web_drop();
+        drop(first);
+
+        let second = start();
+        assert_eq!(open(&second, None).url, original.url);
+        let rotated = second.rotate_web_drop_token(Vec::new()).blocking_recv().unwrap().unwrap();
+        assert_ne!(rotated.token, original.token);
+        assert_eq!(url::Url::parse(&rotated.url).unwrap().port(), url::Url::parse(&original.url).unwrap().port());
+        assert!(fetch_qr(&original.url).starts_with("HTTP/1.1 404"));
+        assert!(fetch_qr(&rotated.url).starts_with("HTTP/1.1 200"));
+
+        second.stop_web_drop();
+        drop(second);
+        let restarted = start();
+        assert_eq!(open(&restarted, None).url, rotated.url);
+        assert!(fetch_qr(&original.url).starts_with("HTTP/1.1 404"));
+        restarted.stop_web_drop();
+        drop(restarted);
+        let _ = fs::remove_dir_all(base);
+    }
 
     #[test]
     fn dual_peer_localsend_and_fmlink_and_webdrop_end_to_end() {

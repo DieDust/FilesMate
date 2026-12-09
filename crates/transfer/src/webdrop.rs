@@ -35,6 +35,10 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+#[path = "webdrop/endpoint.rs"]
+mod endpoint;
+pub(crate) use endpoint::WebDropEndpoint;
+
 const MAX_SHARED_FILES: usize = 2000;
 const MAX_WALK_DEPTH: usize = 12;
 const MAX_TEXT_ITEMS: usize = 30;
@@ -42,7 +46,7 @@ const MAX_RECENT_UPLOADS: usize = 40;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct SharedFileItem {
+pub(crate) struct SharedFileItem {
     id: String,
     /// Display & zip relative path (forward slashes, e.g. `photo.png` or `设计素材/海报.png`).
     name: String,
@@ -74,7 +78,10 @@ pub struct ActiveWebDrop {
     recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
     uploaded: Arc<AtomicUsize>,
     downloaded: Arc<AtomicUsize>,
+    binding: Arc<RwLock<ShareBinding>>,
+    address: SocketAddr,
     stop_tx: Option<oneshot::Sender<()>>,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ActiveWebDrop {
@@ -118,7 +125,10 @@ impl ActiveWebDrop {
     /// Replace the shared downloadable file list in-place without restarting the HTTP listener
     /// or changing the session URL / QR code. Mobile clients pick up changes automatically.
     pub fn replace_shared_files(&self, files: Vec<PathBuf>) -> Result<WebDropSessionSnapshot, String> {
-        let mut next = collect_shared_items(&files)?;
+        Ok(self.replace_prepared_files(collect_shared_items(&files)?))
+    }
+
+    pub(crate) fn replace_prepared_files(&self, mut next: Vec<SharedFileItem>) -> WebDropSessionSnapshot {
         if let Ok(mut guard) = self.shared.write() {
             let previous: HashMap<_, _> = guard.iter().map(|file| (&file.path, file)).collect();
             for item in &mut next {
@@ -130,7 +140,27 @@ impl ActiveWebDrop {
             }
             *guard = next;
         }
-        Ok(self.snapshot())
+        self.snapshot()
+    }
+
+    pub(crate) fn set_destination(&mut self, destination: PathBuf) {
+        let mut binding = self.binding.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        binding.destination.clone_from(&destination);
+        self.upload_target_dir = destination;
+    }
+
+    pub(crate) fn save_endpoint(&self, path: &Path) -> Result<(), String> {
+        WebDropEndpoint { port: self.address.port(), token: self.token.clone() }.save(path)
+    }
+
+    pub(crate) fn rotate(&mut self, path: &Path) -> Result<(), String> {
+        let endpoint = WebDropEndpoint::new(self.address.port());
+        endpoint.save(path)?;
+        let mut binding = self.binding.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        binding.token.clone_from(&endpoint.token);
+        self.token = endpoint.token;
+        self.url = share_url(self.address, &self.token);
+        Ok(())
     }
 
     pub fn push_text(
@@ -172,8 +202,14 @@ impl ActiveWebDrop {
 
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
+            self.binding.write().unwrap_or_else(|poisoned| poisoned.into_inner()).enabled = false;
             let _ = tx.send(());
         }
+    }
+
+    pub(crate) fn shutdown(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.stop();
+        self.listener_task.take()
     }
 }
 
@@ -355,43 +391,52 @@ pub async fn start_web_drop(
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
 ) -> Result<ActiveWebDrop, String> {
-    start_web_drop_with_texts(
-        bind_ip, host_alias, files, Vec::new(), upload_target_dir, callbacks, Arc::default(),
-    )
-    .await
+    prepare_receive_directory(&upload_target_dir).await?;
+    start_prepared_web_drop(bind_ip, host_alias, prepare_shared_files(files).await?,
+        upload_target_dir, callbacks, Arc::default(), WebDropEndpoint::new(0)).await
 }
 
-pub(crate) async fn start_web_drop_with_texts(
+pub(crate) async fn prepare_receive_directory(path: &Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(path).await.map_err(|error| format!("无法准备上传接收目录：{error}"))
+}
+
+pub(crate) async fn prepare_shared_files(files: Vec<PathBuf>) -> Result<Vec<SharedFileItem>, String> {
+    tokio::task::spawn_blocking(move || collect_shared_items(&files)).await.map_err(|error| error.to_string())?
+}
+
+fn share_url(address: SocketAddr, token: &str) -> String {
+    format!("http://{address}/s/{token}")
+}
+
+pub(crate) async fn start_prepared_web_drop(
     bind_ip: Option<IpAddr>,
     host_alias: String,
-    files: Vec<PathBuf>,
-    initial_texts: Vec<WebDropTextItem>,
+    shared_vec: Vec<SharedFileItem>,
     upload_target_dir: PathBuf,
     callbacks: Arc<dyn WebDropCallbacks>,
     theme: Arc<RwLock<String>>,
+    endpoint: WebDropEndpoint,
 ) -> Result<ActiveWebDrop, String> {
-    tokio::fs::create_dir_all(&upload_target_dir)
-        .await
-        .map_err(|e| format!("无法准备上传接收目录: {e}"))?;
-
-    let shared_vec = tokio::task::spawn_blocking(move || collect_shared_items(&files))
-        .await.map_err(|e| e.to_string())??;
-
     let listen_ip = bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let listener = TcpListener::bind(SocketAddr::new(listen_ip, 0))
-        .await
-        .map_err(|e| format!("启动网页快传服务失败: {e}"))?;
+    let listener = TcpListener::bind(SocketAddr::new(listen_ip, endpoint.port)).await.map_err(|error| {
+        if endpoint.port != 0 && error.kind() == std::io::ErrorKind::AddrInUse {
+            format!("扫码链接的固定端口 {} 正在使用，请释放端口后重试", endpoint.port)
+        } else {
+            format!("启动网页快传服务失败：{error}")
+        }
+    })?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let display_ip = match bind_ip {
-        Some(ip) if !ip.is_unspecified() => ip.to_string(),
-        _ => detect_lan_ipv4().to_string(),
-    };
-
-    let token = Uuid::new_v4().simple().to_string()[..10].to_owned();
-    let url = format!("http://{display_ip}:{port}/s/{token}");
+    let display_ip = bind_ip.filter(|ip| !ip.is_unspecified())
+        .unwrap_or_else(|| detect_lan_ipv4().into());
+    let address = SocketAddr::new(display_ip, port);
+    let token = endpoint.token;
+    let url = share_url(address, &token);
+    let binding = Arc::new(RwLock::new(ShareBinding {
+        token: token.clone(), destination: upload_target_dir.clone(), enabled: true,
+    }));
 
     let shared = Arc::new(RwLock::new(shared_vec));
-    let texts = Arc::new(RwLock::new(initial_texts));
+    let texts = Arc::new(RwLock::new(Vec::new()));
     let recent_uploads = Arc::new(RwLock::new(Vec::new()));
     let uploaded = Arc::new(AtomicUsize::new(0));
     let downloaded = Arc::new(AtomicUsize::new(0));
@@ -400,20 +445,20 @@ pub(crate) async fn start_web_drop_with_texts(
     let state = Arc::new(WebDropState {
         host_alias,
         theme,
-        token: token.clone(),
+        binding: binding.clone(),
         shared: shared.clone(),
         texts: texts.clone(),
         recent_uploads: recent_uploads.clone(),
-        upload_target_dir: upload_target_dir.clone(),
         uploaded: uploaded.clone(),
         downloaded: downloaded.clone(),
         callbacks,
         downloads: Mutex::default(),
         active_uploads: Mutex::default(),
+        failed_uploads: Mutex::default(),
         upload_commit: tokio::sync::Mutex::default(),
     });
 
-    tokio::spawn(async move {
+    let listener_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
@@ -441,23 +486,33 @@ pub(crate) async fn start_web_drop_with_texts(
         recent_uploads,
         uploaded,
         downloaded,
+        binding,
+        address,
         stop_tx: Some(stop_tx),
+        listener_task: Some(listener_task),
     })
+}
+
+#[derive(Clone)]
+struct ShareBinding {
+    token: String,
+    destination: PathBuf,
+    enabled: bool,
 }
 
 struct WebDropState {
     host_alias: String,
     theme: Arc<RwLock<String>>,
-    token: String,
+    binding: Arc<RwLock<ShareBinding>>,
     shared: Arc<RwLock<Vec<SharedFileItem>>>,
     texts: Arc<RwLock<Vec<WebDropTextItem>>>,
     recent_uploads: Arc<RwLock<Vec<WebDropUploadedItem>>>,
-    upload_target_dir: PathBuf,
     uploaded: Arc<AtomicUsize>,
     downloaded: Arc<AtomicUsize>,
     callbacks: Arc<dyn WebDropCallbacks>,
     downloads: Mutex<VecDeque<DownloadReceipt>>,
     active_uploads: Mutex<HashSet<String>>,
+    failed_uploads: Mutex<VecDeque<(String, String)>>,
     upload_commit: tokio::sync::Mutex<()>,
 }
 
@@ -469,6 +524,14 @@ struct DownloadReceipt {
 }
 
 impl WebDropState {
+    fn upload_error(&self, request: Option<&str>, error: &str) {
+        if let Some(request) = request && let Ok(mut failures) = self.failed_uploads.lock() {
+            failures.retain(|(key, _)| key != request);
+            failures.push_front((request.to_owned(), error.to_owned()));
+            failures.truncate(MAX_RECENT_UPLOADS);
+        }
+    }
+
     // An attachment may be requested in several HTTP ranges by the browser.
     // Count it once, after the successfully written ranges cover the file.
     fn finish_download(&self, request: Option<&str>, file: &str, start: u64, end: u64, total: u64) -> bool {
@@ -519,15 +582,17 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(head) = http_srv::read_request_head(stream).await? else {
         return Ok(());
     };
-    let prefix = format!("/s/{}", state.token);
-    if !head.path.starts_with(&prefix) {
+    let binding = state.binding.read().map_err(|_| "扫码链接状态异常")?.clone();
+    let prefix = format!("/s/{}", binding.token);
+    let Some(tail) = head.path.strip_prefix(&prefix)
+        .filter(|tail| binding.enabled && (tail.is_empty() || tail.starts_with('/')))
+    else {
         return write_text(stream, StatusCode::NOT_FOUND, "Invalid session link").await;
-    }
-    let tail = &head.path[prefix.len()..];
+    };
 
     match (head.method.as_str(), tail) {
         ("GET", "" | "/") => {
-            let html = render_webdrop_html(&state);
+            let html = render_webdrop_html(&state, &binding.token);
             http_srv::write_response(
                 stream,
                 StatusCode::OK,
@@ -556,7 +621,7 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
             serve_shared_file(stream, &head, &state, id, false).await
         }
         ("GET", "/download-all.zip") => serve_download_all_zip(stream, &head, &state).await,
-        ("POST", "/upload") => handle_web_upload(stream, &head, state).await,
+        ("POST", "/upload") => handle_web_upload(stream, &head, state, &binding.destination).await,
         _ => write_text(stream, StatusCode::NOT_FOUND, "Not Found").await,
     }
 }
@@ -626,9 +691,17 @@ async fn handle_api_state<S: AsyncWrite + Unpin>(
     let completed_downloads: Vec<_> = state.downloads.lock().map(|downloads| downloads.iter()
         .filter(|receipt| receipt.complete && is_my_request(&receipt.request))
         .map(|receipt| receipt.request.clone()).collect()).unwrap_or_default();
+    let failed_uploads: Vec<_> = state.failed_uploads.lock().map(|failures| failures.iter()
+        .filter(|(request, _)| is_my_request(request))
+        .map(|(request, message)| serde_json::json!({ "request": request, "message": message }))
+        .collect()).unwrap_or_default();
+    let active_uploads: Vec<_> = state.active_uploads.lock().map(|uploads| uploads.iter()
+        .filter(|request| is_my_request(request)).cloned().collect()).unwrap_or_default();
     let payload = serde_json::json!({
         "host": state.host_alias,
         "completedDownloads": completed_downloads,
+        "failedUploads": failed_uploads,
+        "activeUploads": active_uploads,
         "themeCss": state.theme.read().map(|theme| theme.clone()).unwrap_or_default(),
         "files": items,
         "texts": texts,
@@ -989,19 +1062,8 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head: &ParsedRequestHead,
     state: Arc<WebDropState>,
+    destination: &Path,
 ) -> Result<(), String> {
-    let raw_name = query_param(&head.query, "name").unwrap_or_else(|| "upload.bin".to_owned());
-    let clean_name = match validate_single_name(&raw_name) {
-        Ok(name) => name,
-        Err(error) => return write_text(stream, StatusCode::BAD_REQUEST, &format!("非法文件名: {error}")).await,
-    };
-    let expected_size = match query_param(&head.query, "size").map(|size| size.parse::<u64>()).transpose() {
-        Ok(size) => size,
-        Err(_) => return write_text(stream, StatusCode::BAD_REQUEST, "上传大小无效").await,
-    };
-    if matches!((expected_size, head.content_length()), (Some(expected), Some(actual)) if expected != actual) {
-        return write_text(stream, StatusCode::BAD_REQUEST, "上传数据长度和手机端不一致").await;
-    }
     let request = browser_request(&head.query, "upload");
     let _claim = if let Some(id) = request.as_deref() {
         let claim = {
@@ -1022,13 +1084,20 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(saved) = saved {
         return write_text(stream, StatusCode::OK, &format!("OK: {}", saved.name)).await;
     }
-    if head.content_length().is_none() && !head.is_chunked() {
-        return write_text(stream, StatusCode::LENGTH_REQUIRED, "缺少上传长度").await;
+    if let (Some(request), Ok(mut failures)) = (request.as_deref(), state.failed_uploads.lock()) {
+        failures.retain(|(key, _)| key != request);
     }
+    let (clean_name, expected_size) = match upload_metadata(head) {
+        Ok(metadata) => metadata,
+        Err((status, error)) => {
+            state.upload_error(request.as_deref(), &error);
+            return write_text(stream, status, &error).await;
+        }
+    };
 
     let task = format!("wd-{}", Uuid::new_v4().simple());
-    let part_path = state.upload_target_dir.join(format!(".fm-{task}.part"));
-    state.callbacks.on_upload_started(&task, &clean_name, head.content_length().unwrap_or(0), &state.upload_target_dir);
+    let part_path = destination.join(format!(".fm-{task}.part"));
+    state.callbacks.on_upload_started(&task, &clean_name, head.content_length().unwrap_or(0), destination);
     let result = save_web_upload(stream, head, &state, &task, &clean_name, &part_path, expected_size).await;
     match result {
         Ok((name, bytes)) => {
@@ -1044,10 +1113,27 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Err((status, error)) => {
             let _ = tokio::fs::remove_file(&part_path).await;
+            state.upload_error(request.as_deref(), &error);
             state.callbacks.on_upload_finished(&task, Err(&error));
             write_text(stream, status, &error).await
         }
     }
+}
+
+fn upload_metadata(head: &ParsedRequestHead) -> Result<(String, Option<u64>), (StatusCode, String)> {
+    let bad_request = |error: String| (StatusCode::BAD_REQUEST, error);
+    let raw_name = query_param(&head.query, "name").unwrap_or_else(|| "upload.bin".to_owned());
+    let clean_name = validate_single_name(&raw_name)
+        .map_err(|error| bad_request(format!("电脑无法使用此文件名：{error}")))?;
+    let expected_size = query_param(&head.query, "size").map(|size| size.parse::<u64>()).transpose()
+        .map_err(|_| bad_request("上传大小无效".into()))?;
+    if matches!((expected_size, head.content_length()), (Some(expected), Some(actual)) if expected != actual) {
+        return Err(bad_request("手机浏览器发出的数据不完整，请重新选择文件后上传".into()));
+    }
+    if head.content_length().is_none() && !head.is_chunked() {
+        return Err((StatusCode::LENGTH_REQUIRED, "缺少上传长度".into()));
+    }
+    Ok((clean_name, expected_size))
 }
 
 async fn save_web_upload<S: AsyncRead + Unpin>(
@@ -1097,7 +1183,8 @@ async fn save_web_upload<S: AsyncRead + Unpin>(
     // Resolve a free filename at commit time so concurrent uploads of the same
     // name cannot replace one another within this share.
     let _commit = state.upload_commit.lock().await;
-    let final_path = unique_destination_path(&state.upload_target_dir, Path::new(name)).map_err(storage_error)?;
+    let destination = part_path.parent().ok_or_else(|| storage_error("接收目录无效".into()))?;
+    let final_path = unique_destination_path(destination, Path::new(name)).map_err(storage_error)?;
     tokio::fs::rename(part_path, &final_path).await
         .map_err(|error| storage_error(format!("保存失败: {error}")))?;
     let final_name = final_path.file_name().map(|leaf| leaf.to_string_lossy().into_owned())
@@ -1162,11 +1249,11 @@ pub(crate) fn theme_css(theme: &ThemeSnapshot) -> String {
     css
 }
 
-fn render_webdrop_html(state: &WebDropState) -> String {
+fn render_webdrop_html(state: &WebDropState, token: &str) -> String {
     let theme = state.theme.read().map(|theme| theme.clone()).unwrap_or_default();
     WEBDROP_HTML_TEMPLATE
         .replace("__HOST_THEME__", &theme)
-        .replace("__TOKEN__", &state.token)
+        .replace("__TOKEN__", token)
         .replace("__HOST_ALIAS__", &escape_html(&state.host_alias))
 }
 
@@ -2108,23 +2195,77 @@ function updateUploadSummary() {
   }
 }
 
-function sendTask(task) {
-  return new Promise(resolve => {
-    task.state = 'uploading';
-    task.fill.className = 'pfill';
-    task.fill.style.width = '2%';
-    task.sub.textContent = `连接中… · ${fmtBytes(task.file.size)}`;
-    task.actBtn.textContent = '取消';
-    task.actBtn.style.display = 'inline-flex';
-    updateUploadSummary();
+// Some mobile file providers give the page access to a selected File but
+// cannot attach that File directly to an HTTP request. A plain Blob view
+// avoids that path for large files without buffering the entire upload.
+const BUFFERED_UPLOAD_BYTES = 8 * 1024 * 1024;
+async function prepareUploadBody(file, size) {
+  const blob = file.slice(0, size, 'application/octet-stream');
+  if (size > BUFFERED_UPLOAD_BYTES) return blob;
+  const bytes = typeof blob.arrayBuffer === 'function' ? await blob.arrayBuffer()
+    : await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(blob);
+    });
+  if (bytes.byteLength !== size) throw new Error('读取到的数据长度与文件大小不一致');
+  return bytes;
+}
 
+async function sendTask(task) {
+  task.state = 'uploading';
+  task.fill.className = 'pfill';
+  task.fill.style.width = '2%';
+  task.sub.textContent = `正在读取文件… · ${fmtBytes(task.size)}`;
+  task.cancelled = false;
+  task.actBtn.textContent = '取消';
+  task.actBtn.style.display = 'inline-flex';
+  updateUploadSummary();
+
+  const finish = (success, label, detail = '') => {
+    task.xhr = null;
+    task.state = success ? 'done' : 'error';
+    task.fill.classList.add(success ? 'done' : 'fail');
+    if (success) task.fill.style.width = '100%';
+    task.sub.innerHTML = '<span class="' + (success ? 'status-ok' : 'status-err') + '">' + esc(label) + '</span>'
+      + (detail ? ' · ' + esc(detail) : '');
+    task.actBtn.textContent = '重试';
+    task.actBtn.style.display = success ? 'none' : 'inline-flex';
+    updateUploadSummary();
+    refreshState();
+  };
+  let body;
+  try {
+    body = await prepareUploadBody(task.file, task.size);
+  } catch (_) {
+    if (task.cancelled) {
+      finish(false, '已取消', fmtBytes(task.size));
+    } else {
+      finish(false, '手机无法读取文件', '请确认文件已下载到手机，再重新选择');
+    }
+    return;
+  }
+  if (task.cancelled) {
+    finish(false, '已取消', fmtBytes(task.size));
+    return;
+  }
+
+  return await new Promise(resolve => {
+    const complete = (success, label, detail) => {
+      finish(success, label, detail);
+      resolve();
+    };
     const startAt = performance.now();
     const xhr = new XMLHttpRequest();
     task.xhr = xhr;
+    task.sub.textContent = `正在连接电脑… · ${fmtBytes(task.size)}`;
     xhr.open('POST', API_BASE + '/upload?name=' + encodeURIComponent(task.file.name)
-      + '&upload=' + encodeURIComponent(task.request) + '&size=' + task.file.size);
-
+      + '&upload=' + encodeURIComponent(task.request) + '&size=' + task.size);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    let bytesSent = 0;
     xhr.upload.onprogress = ev => {
+      bytesSent = Math.max(bytesSent, ev.loaded);
       if (!ev.lengthComputable) return;
       const pct = Math.min(99, Math.round(ev.loaded * 100 / Math.max(1, ev.total)));
       const sec = Math.max(0.05, (performance.now() - startAt) / 1000);
@@ -2133,51 +2274,54 @@ function sendTask(task) {
       task.sub.textContent = ev.loaded === ev.total ? '电脑正在保存…'
         : `${pct}% · ${fmtBytes(bps)}/s · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
     };
-    const finish = (success, label, detail = '') => {
-      task.xhr = null;
-      task.state = success ? 'done' : 'error';
-      task.fill.classList.add(success ? 'done' : 'fail');
-      if (success) task.fill.style.width = '100%';
-      task.sub.innerHTML = '<span class="' + (success ? 'status-ok' : 'status-err') + '">' + esc(label) + '</span>'
-        + (detail ? ' · ' + esc(detail) : '');
-      task.actBtn.textContent = '重试';
-      task.actBtn.style.display = success ? 'none' : 'inline-flex';
-      updateUploadSummary();
-      refreshState();
-      resolve();
-    };
     const checkReceipt = async () => {
       task.xhr = null;
       task.state = 'checking';
       task.sub.textContent = '正在核对电脑是否已保存…';
       task.actBtn.style.display = 'none';
       updateUploadSummary();
-      let connected = false;
+      let lastState = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt) await new Promise(done => setTimeout(done, 1200));
         const data = await refreshState();
-        connected ||= Boolean(data);
+        if (data) lastState = data;
         const receipt = data?.recentUploads?.find(item => item.request === task.request);
         if (receipt) {
-          finish(true, '✓ 已保存到电脑', receipt.name);
+          complete(true, '✓ 已保存到电脑', receipt.name);
+          return;
+        }
+        const receiving = data?.activeUploads?.includes(task.request);
+        const failure = data?.failedUploads?.find(item => item.request === task.request);
+        if (failure && !receiving) {
+          complete(false, '发送失败', failure.message);
           return;
         }
       }
-      finish(false, '上传结果未确认', connected ? '可重试此文件' : '暂时连不到电脑，请稍后重试');
+      if (!lastState) {
+        complete(false, '暂时联系不到电脑', '连接恢复后可以重试');
+      } else if (lastState.activeUploads?.includes(task.request) || bytesSent >= task.size && task.size > 0) {
+        complete(false, '电脑尚未确认保存', '可稍后重试，已保存的文件会直接确认');
+      } else {
+        complete(false, '电脑未收到完整文件', '可以重试或重新选择此文件');
+      }
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
-        finish(true, '✓ 已保存到电脑', xhr.responseText.replace(/^OK: /, ''));
+        complete(true, '✓ 已保存到电脑', xhr.responseText.replace(/^OK: /, ''));
       } else if (xhr.status === 409) {
         checkReceipt();
       } else {
-        finish(false, '发送失败', xhr.responseText || String(xhr.status));
+        complete(false, '发送失败', xhr.responseText || String(xhr.status));
       }
     };
-    xhr.onabort = () => finish(false, '已取消', fmtBytes(task.file.size));
+    xhr.onabort = () => complete(false, '已取消', fmtBytes(task.size));
     xhr.onerror = checkReceipt;
-    xhr.send(task.file);
-  });
+    try {
+      xhr.send(body);
+    } catch (_) {
+      checkReceipt();
+    }
+  }).catch(() => finish(false, '暂时无法发送', '请重新选择文件后重试'));
 }
 
 let uploadingQueue = false;
@@ -2214,6 +2358,7 @@ function enqueueFiles(fileList) {
     els.uploadList.prepend(el);
     const task = {
       file,
+      size: file.size,
       request: browserClient + '.' + newRequestId(),
       el,
       sub: el.querySelector('.fsub'),
@@ -2224,8 +2369,14 @@ function enqueueFiles(fileList) {
       thumbUrl: localThumb,
     };
     task.actBtn.addEventListener('click', () => {
-      if (task.state === 'uploading' && task.xhr) {
-        task.xhr.abort();
+      if (task.state === 'uploading') {
+        task.cancelled = true;
+        if (task.xhr) {
+          task.xhr.abort();
+        } else {
+          task.sub.textContent = '正在取消…';
+          task.actBtn.style.display = 'none';
+        }
       } else if (task.state === 'queued') {
         task.state = 'error';
         task.sub.innerHTML = `<span class="status-err">已取消</span>`;
@@ -2245,11 +2396,15 @@ function enqueueFiles(fileList) {
   processUploadQueue();
 }
 
-els.btnMedia.addEventListener('click', () => els.pickMedia.click());
-els.btnFiles.addEventListener('click', () => els.pickFiles.click());
-els.dropStrip.addEventListener('click', () => els.pickFiles.click());
-els.pickMedia.addEventListener('change', e => { enqueueFiles(e.target.files); e.target.value = ''; });
-els.pickFiles.addEventListener('change', e => { enqueueFiles(e.target.files); e.target.value = ''; });
+function openUploadPicker(input) {
+  input.value = '';
+  input.click();
+}
+els.btnMedia.addEventListener('click', () => openUploadPicker(els.pickMedia));
+els.btnFiles.addEventListener('click', () => openUploadPicker(els.pickFiles));
+els.dropStrip.addEventListener('click', () => openUploadPicker(els.pickFiles));
+els.pickMedia.addEventListener('change', event => enqueueFiles(event.target.files));
+els.pickFiles.addEventListener('change', event => enqueueFiles(event.target.files));
 els.btnClearUploads.addEventListener('click', () => {
   uploadTasks.forEach(t => { if (t.thumbUrl) URL.revokeObjectURL(t.thumbUrl); });
   uploadTasks = uploadTasks.filter(t => ['uploading', 'queued', 'checking'].includes(t.state));
@@ -2492,14 +2647,14 @@ mod tests {
         let mut desktop_theme = ThemeSnapshot::new(Skin::Forest, 1);
         desktop_theme.accent = 0x6da9c4;
         let theme = Arc::new(RwLock::new(theme_css(&desktop_theme)));
-        let wd = start_web_drop_with_texts(
+        let wd = start_prepared_web_drop(
             Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "Test-PC".into(),
-            vec![f1.clone(), dir.clone()],
-            Vec::new(),
+            prepare_shared_files(vec![f1.clone(), dir.clone()]).await.unwrap(),
             recv,
             Arc::new(NoopCb),
             theme.clone(),
+            WebDropEndpoint::new(0),
         )
         .await
         .expect("start webdrop");
@@ -2638,6 +2793,22 @@ mod tests {
         let (_, _, reply) = http_get(port, &state_path, "").await;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["recentUploads"][0]["request"],
             serde_json::json!(upload));
+
+        // An empty browser request for a non-empty file must leave a correlated failure.
+        let failed = format!("{client}.{}", "f".repeat(32));
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let empty = format!("POST {prefix}/upload?name=document.zip&upload={failed}&size=512 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket.write_all(empty.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 400"));
+        assert!(!snap.upload_target_dir.join("document.zip").exists());
+        let (_, _, reply) = http_get(port, &state_path, "").await;
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["failedUploads"][0]["request"], serde_json::json!(failed));
+        assert_eq!(reply["activeUploads"], serde_json::json!([]));
+        let (_, _, reply) = http_get(port, &format!("{prefix}/api/state?client={}", "b".repeat(32)), "").await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["failedUploads"], serde_json::json!([]));
 
         drop(wd);
         let _ = std::fs::remove_dir_all(&base);
