@@ -1,5 +1,6 @@
 //! Persistent reminders for file operations, backed by the existing progress and receipt data.
 use crate::*;
+use crate::operation_dialog::{Action, Tone};
 use fm_settings::localization::{current, Language};
 use fm_platform_windows::accessibility::Role;
 use std::{collections::HashSet, sync::Arc, time::{Duration, Instant}};
@@ -438,8 +439,9 @@ impl Browser {
             .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,
                 notice.progress, &t, accent)))
             .when(notice.in_history && self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
-                .child(self.settings_button(node + 3, fm_settings::localization::tr("history.card.view_activity"), true,
-                    move |host, cx| host.open_transfer_record(Some(&notice.key), cx), cx))))
+                .child(operation_dialog::button(self, Action { key: "transfer-notice-history", node: node + 3 },
+                    fm_settings::localization::tr("history.card.view_activity"), Tone::Neutral, true,
+                    move |host, cx| host.open_transfer_record(Some(&notice.key), cx), frame, cx))))
     }
 
     fn render_file_notice(&self, n: Notice, width: f32, frame: &semantic::Frame, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -534,8 +536,8 @@ impl Browser {
             .items_center().justify_end().gap(px(theme.gap));
         let show_explorer = n.explorer.is_some();
         if let Some(file) = n.explorer {
-            actions = actions.child(self.settings_button(node + 7,
-                fm_settings::localization::tr("operation.recycle.open_explorer"), true, move |host, cx| {
+            actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-locate", node: node + 7 },
+                tr("operation.recycle.open_explorer"), Tone::Neutral, true, move |host, cx| {
                     let request = SystemRequest {
                         schema: SYSTEM_COMMAND_SCHEMA, id: next(), origin: CommandOrigin::Menu,
                         session: host.tabs[host.active].session.id, command: SystemCommand::Explorer,
@@ -543,12 +545,13 @@ impl Browser {
                     };
                     let owner = host.native_handle;
                     host.operations.update(cx, |hub, cx| hub.system(request, owner, cx));
-                }, cx));
+                }, frame, cx));
         }
         let can_retry = n.retry.is_some();
         if can_retry {
             let allowed=self.operations.read(cx).settings_delete_available() && self.operations.read(cx).operation_policy.pending_delete().is_none();
-            actions=actions.child(self.settings_button(node + 8,label("重试","重試","Retry","再試行"),allowed,move|host,cx|{
+            actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-retry", node: node + 8 },
+                label("重试","重試","Retry","再試行"), Tone::Neutral, allowed, move |host, cx| {
                 host.operations.update(cx,|h,cx|{
                     if !h.settings_delete_available() || h.operation_policy.pending_delete().is_some() { return; }
                     if let Some(mut request) = h.delete_feedback.take_retry(order) {
@@ -556,12 +559,13 @@ impl Browser {
                         h.request(request, cx);
                     }
                 });
-            },cx));
+            }, frame, cx));
         }
         if view_history {
             let operation = recorded.then_some(n.id);
-            actions = actions.child(self.settings_button(node + 9, tr("history.card.view_activity"), true,
-                move |host, cx| host.request_operation_details(operation, cx), cx));
+            actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-history", node: node + 9 },
+                tr("history.card.view_activity"), Tone::Neutral, true,
+                move |host, cx| host.request_operation_details(operation, cx), frame, cx));
         }
         if n.completed_items.is_some() || can_retry || view_history || show_explorer {
             let footer = div().w_full().min_w_0().flex().flex_wrap().items_center()
