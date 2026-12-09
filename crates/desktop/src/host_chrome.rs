@@ -3,7 +3,7 @@ use crate::ui_catalog::{CommandId, Glyph};
 use crate::*;
 
 /// First suffix index that fits together with the root and an overflow control.
-fn breadcrumb_suffix(widths: &[f32], gap: f32, overflow: f32, available: f32) -> usize {
+pub(crate) fn breadcrumb_suffix(widths: &[f32], gap: f32, overflow: f32, available: f32) -> usize {
     if widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32 <= available {
         return 0;
     }

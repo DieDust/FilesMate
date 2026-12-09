@@ -18,6 +18,7 @@ impl Browser {
         let request=next();let epoch=self.collection.epoch;let session=self.tabs[self.active].session.id;
         let folder_selection = self.capture_folder_drop(request, row, &target);
         self.collection.pending=Some(request);self.collection.drop_pending=true;
+        self.watch_drop_preflight(request, cx);
         let task=cx.background_executor().spawn(async move {
             fm_application::inbound_move::capture(request,origin,sources,&target)
         });

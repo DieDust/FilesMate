@@ -1,6 +1,6 @@
 //! Exact-byte HKCU adapter. Only the finite values used by toggle_policy are writable.
 //! No recursive key deletion; checked writes explicitly do not promise atomic CAS.
-use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,FOLDER,RUN,JOURNAL,DEFAULT_VERB};
+use super::toggle_policy::{Backend,Raw,Gate,DIRECTORY,DIRECTORY_OPEN,DIRECTORY_OPEN_COMMAND,FOLDER,RUN,JOURNAL,DEFAULT_VERB,RECYCLE_BIN};
 use std::{ffi::c_void,ptr};
 type H=*mut c_void;
 const HKCU:H=0x80000001u32 as i32 as isize as H;
@@ -46,9 +46,13 @@ impl Drop for FolderRegistrationLock {
 }
 
 fn writable(key:&str,name:&str)->bool {
- if key==JOURNAL{return matches!(name,"Startup"|"DefaultFolders");}
+ if key==JOURNAL{return matches!(name,"Startup"|"DefaultFolders"|"RecycleBin");}
  if key==RUN{return name=="FilesMate";}
  if key==DIRECTORY_OPEN_COMMAND{return name.is_empty();}
+ if key==RECYCLE_BIN { return name.is_empty(); }
+ let recycle_open = format!(r"{RECYCLE_BIN}\open");
+ if key==recycle_open { return name=="FilesMate.Owner"; }
+ if key==format!(r"{recycle_open}\command") { return name.is_empty(); }
  [DIRECTORY,FOLDER].iter().any(|root|{
   let verb=format!("{root}\\{DEFAULT_VERB}");
   (key==*root&&name.is_empty())||(key==verb&&matches!(name,""|"FilesMate.Owner"))||(key==format!("{verb}\\command")&&name.is_empty())
@@ -114,6 +118,12 @@ impl Backend for CurrentUser {
   let command=DIRECTORY_OPEN_COMMAND.strip_prefix(r"Software\Classes\").unwrap();
   Ok(contract_key(HKCR,open,&["","Icon","MultiSelectModel"],&["command"])?
       &&contract_key(HKCR,command,&[""],&[])?)
+ }
+ fn recycle_contract(&mut self)->Result<bool,String>{
+    let root=RECYCLE_BIN.strip_prefix(r"Software\Classes\").unwrap();
+    let open=format!(r"{root}\open");
+    Ok(contract_key(HKCR,&open,&["","FilesMate.Owner"],&["command"])?
+        && contract_key(HKCR,&format!(r"{open}\command"),&[""],&[])?)
  }
  fn startup_gate(&mut self)->Result<Gate,String>{
   if let Some(v)=self.read(POLICY,"DisableCurrentUserRun")? {
@@ -228,5 +238,20 @@ mod tests {
         assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(),
             Some(Raw::sz(&format!("\"{}\" --portable --open \"%1\"", relocated.display()))));
         assert_eq!(moved.set(&mut registry, false), Ok(State::Off));
+
+        let recycle = Plan::portable_recycle(relocated.to_str().unwrap()).unwrap();
+        let selector = Raw::sz("WindowsChoice");
+        registry.checked_write(RECYCLE_BIN, "", None, Some(&selector)).unwrap();
+        let command = format!(r"{RECYCLE_BIN}\open\command");
+        assert_eq!(recycle.status(&mut registry), Ok(State::Off));
+        assert_eq!(recycle.set(&mut registry, true), Ok(State::On));
+        assert_eq!(registry.read(&command, "").unwrap(),
+            Some(Raw::sz(&format!("\"{}\" --portable --open-recycle-bin", relocated.display()))));
+        assert_eq!(registry.read(RECYCLE_BIN, "").unwrap(), Some(Raw::sz("open")));
+        assert_eq!(registry.read(DIRECTORY_OPEN_COMMAND, "").unwrap(), None);
+        recycle.restore_owned_folders(&mut registry).unwrap();
+        assert_eq!(registry.read(RECYCLE_BIN, "").unwrap(), Some(selector));
+        assert_eq!(registry.read(&command, "").unwrap(), None);
+        assert_eq!(registry.read(JOURNAL, "RecycleBin").unwrap(), None);
     }
 }

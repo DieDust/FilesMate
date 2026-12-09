@@ -2022,6 +2022,7 @@ impl Window {
                 if let crate::ScrollDelta::Pixels(delta) = &mut e.delta { *delta = *delta / scale; }
             }
             PlatformInput::FileDrop(FileDropEvent::Entered { position, .. }
+                | FileDropEvent::AttachmentsEntered { position, .. }
                 | FileDropEvent::Pending { position } | FileDropEvent::Submit { position }) => *position = *position / scale,
             _ => {}
         }
@@ -4004,6 +4005,20 @@ impl Window {
                         position,
                         pressed_button: Some(MouseButton::Left),
                         modifiers: Modifiers::default(),
+                    })
+                }
+                FileDropEvent::AttachmentsEntered { position, attachments } => {
+                    self.mouse_position = position;
+                    if cx.active_drag.is_none() {
+                        cx.active_drag = Some(AnyDrag {
+                            value: Arc::new(attachments.clone()),
+                            view: cx.new(|_| attachments).into(),
+                            cursor_offset: position,
+                            cursor_style: None,
+                        });
+                    }
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default(),
                     })
                 }
                 FileDropEvent::Pending { position } => {

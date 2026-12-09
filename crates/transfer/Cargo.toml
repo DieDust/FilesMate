@@ -27,6 +27,7 @@ rustls-native-certs = "=0.8.4"
 rustls-pki-types = "=1.15.1"
 sha2 = "=0.10.9"
 socket2 = "=0.6.5"
+tempfile = "=3.27.0"
 tokio = { version = "=1.53.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros", "process"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 url = "=2.5.8"

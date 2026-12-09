@@ -32,8 +32,7 @@ use windows::{
         },
         UI::{
             Shell::{
-                FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-                SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+                SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
                 ShellExecuteExW, ShellExecuteW,
             },
             WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL},
@@ -491,20 +490,10 @@ fn move_entry(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn recycle_with_shell(path: &Path) -> Result<(), String> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    wide.push(0); // double-null terminated list for SHFileOperationW
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
-        ..Default::default()
-    };
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 || op.fAnyOperationsAborted.as_bool() {
-        return Err(format!("移入回收站失败（代码 {code}）"));
-    }
-    Ok(())
+    let file = crate::locate(path).map_err(|error| error.to_string())?;
+    crate::mutations::recycle(&file, &fm_contracts::Cancel::default())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn execute_op(op: &ElevatedOp) -> ElevatedOutcome {

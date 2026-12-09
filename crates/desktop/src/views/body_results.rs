@@ -215,7 +215,7 @@ impl Browser {
         let state=body.read(cx);
         let ticket=state.ticket();
         let mode=state.mode();
-        let selected=state.selection.contains(hit.file.id);
+        let selected=state.selection.contains(&hit.file.id);
         let focus=state.results_focus.clone();
         let term=state.term().to_owned();
         // Presentation IDs are not an actor ticket or authority to mutate a file.

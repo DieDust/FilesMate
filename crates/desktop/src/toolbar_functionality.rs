@@ -77,6 +77,15 @@ impl Browser {
         }
         if self.remote_drawer_is_active(cx) {
             match key {
+                "toolbar-copy" => {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.copy_remote_selection(cx));
+                    return;
+                }
+                "toolbar-paste" => {
+                    self.with_remote_drawer_owner(cx, |root, cx| root.paste_local_files_into_remote(cx));
+                    return;
+                }
+                "toolbar-cut" => return,
                 "toolbar-new-folder" => {
                     self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_begin_new_folder(cx));
                     return;

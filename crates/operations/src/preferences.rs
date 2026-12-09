@@ -23,6 +23,11 @@ impl Preferences {
         {
             return Err("Invalid operation capture".into());
         }
+        if matches!(request.command, FileCommand::Recycle | FileCommand::DeleteNetwork { .. } | FileCommand::DeletePermanent)
+            && request.captured.sources.is_empty()
+        {
+            return Err("Deletion capture is empty".into());
+        }
         match &request.command {
             FileCommand::DeleteNetwork { permanent } => {
                 if permanent.is_empty()
@@ -31,12 +36,10 @@ impl Preferences {
                     return Err("Invalid network deletion capture".into());
                 }
             }
-            FileCommand::DeletePermanent => {}
+            FileCommand::DeletePermanent
+                if !self.operations.permanent_delete || self.operations.confirm_permanent_delete => {}
             FileCommand::Recycle if self.operations.delete == DeletePolicy::ConfirmRecycle => {}
             _ => return Ok(None),
-        }
-        if request.captured.sources.is_empty() {
-            return Err("Deletion capture is empty".into());
         }
         Ok(Some(DeletionPrompt {
             binding: binding(self, request)?,

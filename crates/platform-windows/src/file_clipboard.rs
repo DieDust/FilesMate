@@ -72,6 +72,24 @@ unsafe fn publish(format: u32, data: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+fn remote_copy_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(windows::core::w!("FilesMate.RemoteCopy").as_ptr()) }
+}
+
+pub fn write_remote_copy(owner: isize) -> io::Result<u32> {
+    let format = remote_copy_format();
+    if format == 0 { return Err(io::Error::last_os_error()); }
+    let _clipboard = open(owner)?;
+    if unsafe { EmptyClipboard() } == 0 { return Err(io::Error::last_os_error()); }
+    unsafe { publish(format, &[1])?; }
+    Ok(sequence())
+}
+
+pub fn remote_copy_available(expected: u32) -> bool {
+    let format = remote_copy_format();
+    format != 0 && sequence() == expected && unsafe { IsClipboardFormatAvailable(format) != 0 }
+}
+
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }

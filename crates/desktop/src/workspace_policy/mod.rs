@@ -122,6 +122,7 @@ impl StartupConsumer for Bootstrap<'_, '_, '_> {
 pub(crate) enum ExternalTarget {
     File(fm_application::input_path::Target),
     ThisPc,
+    RecycleBin,
 }
 
 impl Browser {
@@ -130,6 +131,12 @@ impl Browser {
             ExternalTarget::File(file) => self.open_external_input_target(file, cx),
             ExternalTarget::ThisPc if self.operations.read(cx).user_operations => self.open_home_page_reason(cx),
             ExternalTarget::ThisPc => Reply::DirectoryRejected,
+            ExternalTarget::RecycleBin => {
+                if !self.operations.read(cx).user_operations { return Reply::DirectoryRejected; }
+                if self.open_recycle_page_local(cx) { Reply::Accepted }
+                else if self.tabs.len() >= fm_settings::TAB_LIMIT { Reply::TabLimit }
+                else { Reply::TabActivation }
+            },
         }
     }
     /// Cold restoration and hot activation share identity reuse and the same bounded admission.
@@ -188,6 +195,7 @@ impl Browser {
         } else {
             None
         };
+        let recycle = initial == Some(LaunchTarget::RecycleBin);
         let plan = if let Some(explicit) = initial {
             let p = &self.preferences.read(cx).prefs;
             let path = match &explicit {
@@ -229,6 +237,9 @@ impl Browser {
         }
         if self.tabs.is_empty(){self.active=self.ensure_recovery_home(cx).expect("startup recovery allocation");}
         self.enforce_navigation_policy(cx);
+        if recycle && self.operations.read(cx).user_operations {
+            self.open_recycle_page_local(cx);
+        }
         record(
             serde_json::json!({"event":"startup_policy_consumed", "plan":format!("{plan:?}"), "tabs":self.tabs.len()}),
         );

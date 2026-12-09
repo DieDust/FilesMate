@@ -15,7 +15,10 @@ use crate::{
         prepare_shared_files, start_prepared_web_drop, theme_css},
 };
 use base64::Engine as _;
-use fm_contracts::{Cancel, ThemeSnapshot};
+use fm_contracts::{Cancel, LocatedFile, ThemeSnapshot};
+
+#[path = "remote_download.rs"]
+mod remote_download;
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -1575,8 +1578,31 @@ impl TransferHandle {
         rel_paths: Vec<String>,
         local_dest_dir: PathBuf,
     ) -> oneshot::Receiver<Result<Vec<PathBuf>, String>> {
+        self.download(source, root_id, rel_paths, local_dest_dir, None)
+    }
+
+    pub fn remote_download_entries(
+        &self,
+        source: RemoteSource,
+        root_id: String,
+        entries: Vec<RemoteEntry>,
+        target: LocatedFile,
+    ) -> oneshot::Receiver<Result<Vec<PathBuf>, String>> {
+        let rel_paths = entries.iter().map(|entry| entry.rel_path.clone()).collect();
+        self.download(source, root_id, rel_paths, target.path.clone(), Some((entries, target)))
+    }
+
+    fn download(
+        &self,
+        source: RemoteSource,
+        root_id: String,
+        rel_paths: Vec<String>,
+        local_dest_dir: PathBuf,
+        selection: Option<(Vec<RemoteEntry>, LocatedFile)>,
+    ) -> oneshot::Receiver<Result<Vec<PathBuf>, String>> {
         let (tx, rx) = oneshot::channel();
         let inner = self.inner.clone();
+        let service = self.clone();
         let task_id = format!("dl-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let cancel = Cancel::default();
         self.inner.runtime_handle.spawn(async move {
@@ -1658,114 +1684,118 @@ impl TransferHandle {
             }
             let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
 
-            let mut saved = Vec::new();
-            let mut err = None;
-            for (idx, rel) in rel_paths.iter().enumerate() {
-                let st = inner.state.clone();
-                let ev = inner.events_tx.clone();
-                let tid = task_id.clone();
-                let label = rel.clone();
-                let res = match &source {
-                    RemoteSource::FmLink { peer_id } => match find_fmlink_peer(&inner, peer_id) {
-                        Ok((addr, fp)) => {
-                            inner
-                                .fmlink_client
-                                .pull_file(
-                                    addr,
-                                    Some(fp),
-                                    &root_id,
-                                    rel,
-                                    &local_dest_dir,
-                                    &cancel,
-                                    move |delta, total| {
-                                        if let Ok(mut g) = st.write()
-                                            && let Some(t) =
-                                                g.snapshot.tasks.iter_mut().find(|t| t.id == tid)
-                                            && t.total_bytes < total
-                                        {
-                                            t.total_bytes = total;
-                                        }
-                                        update_task_progress(&st, &ev, &tid, &label, delta, idx);
-                                    },
-                                )
-                                .await
-                        }
-                        Err(e) => Err(e),
-                    },
-                    RemoteSource::WebDav { server_id } => {
-                        let ep = inner
-                            .config
-                            .read()
-                            .await
-                            .webdav_servers
-                            .iter()
-                            .find(|s| s.id == *server_id)
-                            .cloned();
-                        match ep {
-                            Some(ep) => {
-                                webdav::download_file(
-                                    &ep,
-                                    rel,
-                                    &local_dest_dir,
-                                    &inner.identity,
-                                    move |delta, total| {
-                                        if let Ok(mut g) = st.write()
-                                            && let Some(t) =
-                                                g.snapshot.tasks.iter_mut().find(|t| t.id == tid)
-                                        {
-                                            t.total_bytes = t.total_bytes.max(total);
-                                        }
-                                        update_task_progress(&st, &ev, &tid, &label, delta, idx);
-                                    },
-                                )
-                                .await
-                            }
-                            None => Err("未找到 WebDAV 服务器".into()),
-                        }
-                    }
-                    RemoteSource::Sftp { server_id } => {
-                        let ep = inner
-                            .config
-                            .read()
-                            .await
-                            .sftp_servers
-                            .iter()
-                            .find(|s| s.id == *server_id)
-                            .cloned();
-                        match ep {
-                            Some(ep) => sftp::download_file(&ep, rel, &local_dest_dir).await,
-                            None => Err("未找到 SFTP 服务器".into()),
-                        }
-                    }
+            let result = async {
+                let staging = match selection {
+                    Some((entries, target)) => Some(remote_download::prepare(
+                        &service, &source, &root_id, entries, target, &cancel,
+                    ).await?),
+                    None => None,
                 };
-                match res {
-                    Ok(p) => {
-                        saved.push(p);
-                        update_task_progress(
-                            &inner.state,
-                            &inner.events_tx,
-                            &task_id,
-                            rel,
-                            0,
-                            idx + 1,
-                        );
+                let planned_total = staging.as_ref().map_or(0, |plan| plan.total_bytes);
+                let files: Vec<_> = match &staging {
+                    Some(plan) => plan.files.iter().map(|(rel, dir)| (rel.as_str(), dir.as_path())).collect(),
+                    None => rel_paths.iter().map(|rel| (rel.as_str(), local_dest_dir.as_path())).collect(),
+                };
+                if let Ok(mut state) = inner.state.write()
+                    && let Some(task) = state.snapshot.tasks.iter_mut().find(|task| task.id == task_id)
+                {
+                    task.total_files = files.len();
+                    task.total_bytes = planned_total;
+                }
+                let _ = inner.events_tx.try_send(TransferEvent::SnapshotChanged);
+                let mut saved = Vec::new();
+                let mut completed_bytes = 0_u64;
+                for (idx, (rel, write_dir)) in files.into_iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err("已取消下载".into());
                     }
-                    Err(e) => {
-                        err = Some(e);
-                        break;
+                    if let Some(plan) = &staging {
+                        plan.verify_target()?;
                     }
+                    let st = inner.state.clone();
+                    let ev = inner.events_tx.clone();
+                    let tid = task_id.clone();
+                    let label = rel.to_owned();
+                    let report = move |delta, total| {
+                        if let Ok(mut state) = st.write()
+                            && let Some(task) = state.snapshot.tasks.iter_mut().find(|task| task.id == tid)
+                        {
+                            task.total_bytes = task.total_bytes.max(completed_bytes.saturating_add(total));
+                        }
+                        update_task_progress(&st, &ev, &tid, &label, delta, idx);
+                    };
+                    let res = match &source {
+                        RemoteSource::FmLink { peer_id } => match find_fmlink_peer(&inner, peer_id) {
+                            Ok((addr, fp)) => {
+                                inner
+                                    .fmlink_client
+                                    .pull_file(
+                                        addr,
+                                        Some(fp),
+                                        &root_id,
+                                        rel,
+                                        write_dir,
+                                        &cancel,
+                                        report,
+                                    )
+                                    .await
+                            }
+                            Err(e) => Err(e),
+                        },
+                        RemoteSource::WebDav { server_id } => {
+                            let ep = inner
+                                .config
+                                .read()
+                                .await
+                                .webdav_servers
+                                .iter()
+                                .find(|s| s.id == *server_id)
+                                .cloned();
+                            match ep {
+                                Some(ep) => {
+                                    webdav::download_file(
+                                        &ep,
+                                        rel,
+                                        write_dir,
+                                        &inner.identity,
+                                        report,
+                                    )
+                                    .await
+                                }
+                                None => Err("未找到 WebDAV 服务器".into()),
+                            }
+                        }
+                        RemoteSource::Sftp { server_id } => {
+                            let ep = inner
+                                .config
+                                .read()
+                                .await
+                                .sftp_servers
+                                .iter()
+                                .find(|s| s.id == *server_id)
+                                .cloned();
+                            match ep {
+                                Some(ep) => sftp::download_file(&ep, rel, write_dir).await,
+                                None => Err("未找到 SFTP 服务器".into()),
+                            }
+                        }
+                    };
+                    let path = res?;
+                    let size = tokio::fs::metadata(&path).await.map(|meta| meta.len()).unwrap_or(0);
+                    let delta = if protocol == ProtocolKind::Sftp { size } else { 0 };
+                    if protocol == ProtocolKind::Sftp && let Ok(mut state) = inner.state.write()
+                        && let Some(task) = state.snapshot.tasks.iter_mut().find(|task| task.id == task_id)
+                    {
+                        task.total_bytes = task.total_bytes.max(completed_bytes.saturating_add(size));
+                    }
+                    completed_bytes = completed_bytes.saturating_add(size);
+                    update_task_progress(&inner.state, &inner.events_tx, &task_id, rel, delta, idx + 1);
+                    saved.push(path);
                 }
-            }
-            match err {
-                None => {
-                    finish_task(&inner.state, &inner.events_tx, &task_id, true, None);
-                    let _ = tx.send(Ok(saved));
-                }
-                Some(e) => {
-                    finish_task(&inner.state, &inner.events_tx, &task_id, false, Some(e.clone()));
-                    let _ = tx.send(Err(e));
-                }
-            }
+                if let Some(plan) = staging { plan.publish(&cancel) } else { Ok(saved) }
+            }.await;
+            finish_task(&inner.state, &inner.events_tx, &task_id, result.is_ok(), result.as_ref().err().cloned());
+            let _ = tx.send(result);
         });
         rx
     }

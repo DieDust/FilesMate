@@ -289,6 +289,30 @@ mod integration_tests {
         assert_eq!(pulled.len(), 1);
         assert_eq!(fs::read(&pulled[0]).unwrap(), b"Hello from FilesMate Peer A!");
 
+        #[cfg(windows)]
+        {
+            let destination = a_dl.join("exact drop target");
+            fs::create_dir(&destination).unwrap();
+            let target = fm_platform_windows::locate(&destination).unwrap();
+            let selected = peer_a.remote_list_dir(src_b.clone(), "inbox".into(), String::new())
+                .blocking_recv().unwrap().unwrap().into_iter()
+                .filter(|item| matches!(item.name.as_str(), "RenamedRemote" | "hello.txt"))
+                .collect::<Vec<_>>();
+            let output = peer_a.remote_download_entries(src_b.clone(), "inbox".into(), selected.clone(), target.clone())
+                .blocking_recv().unwrap().expect("copy a remote directory and file");
+            assert_eq!(output.len(), 2);
+            assert_eq!(fs::read(destination.join("hello.txt")).unwrap(), b"Hello from FilesMate Peer A!");
+            for name in batch {
+                assert_eq!(fs::read(destination.join("RenamedRemote").join(name)).unwrap(), name.as_bytes());
+                assert!(!a_dl.join(name).exists());
+            }
+            fs::rename(&destination, a_dl.join("moved drop target")).unwrap();
+            fs::create_dir(&destination).unwrap();
+            assert!(peer_a.remote_download_entries(src_b.clone(), "inbox".into(), selected, target)
+                .blocking_recv().unwrap().is_err());
+            assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+        }
+
         // 6. Test Web Drop QR server starts cleanly and generates a valid QR matrix
         let wd = peer_a
             .start_web_drop(vec![a_src.join("hello.txt")], Some(a_dl.clone()))

@@ -197,10 +197,10 @@ impl Browser {
         let external = paths.is_some();
         let epoch = self.collection.epoch;
         self.collection.pending = Some(request); self.collection.drop_pending = true;
+        self.watch_drop_preflight(request, cx);
         let session = self.tabs[self.active].session.id;
         let source_directory = self.tabs[self.active].session.directory.clone();
         let background_destination = destination.clone();
-        let accessibility = self.accessibility_dispatch;
         let task = cx.background_executor().spawn(async move {
             let files = if let Some((ticket,rx)) = source {
                 match rx.recv_timeout(std::time::Duration::from_secs(5)).map_err(|e|e.to_string())? {
@@ -239,8 +239,7 @@ impl Browser {
                     })
                 },
                 DropDestination::Recycle { origin } => {
-                    let origin = if accessibility { CommandOrigin::Accessibility } else { *origin };
-                    let request = fm_application::file_drop::capture_recycle(request, origin, files)?;
+                    let request = fm_application::file_drop::capture_recycle(request, *origin, files)?;
                     return Ok(Some(PreparedDrop::Recycle(request)));
                 }
             };
@@ -369,6 +368,19 @@ impl Browser {
             source: FileDragSource::Collection(ReferenceDrag { original: plan.original.clone(), captured,
                 preferences: self.preferences.clone(), preview: Default::default() }) })
     }
+    pub(super) fn watch_drop_preflight(&self, request: u64, cx: &mut Context<Self>) {
+        let deadline = cx.background_executor().timer(std::time::Duration::from_secs(15));
+        cx.spawn(async move |owner, cx| {
+            deadline.await;
+            let _ = owner.update(cx, |host, cx| {
+                if crate::navigation_drop::drop_reply_current(host.collection.pending, host.collection.drop_pending, request) {
+                    host.cancel_collection_drop(cx);
+                    host.operation_error(fm_settings::localization::tr("drop.preflight_timeout").into(), cx);
+                }
+            });
+        }).detach();
+    }
+
     pub(crate) fn cancel_collection_drop(&mut self,cx:&mut Context<Self>)->bool {
         if !self.collection.drop_pending {return false;}
         self.collection.drop_pending=false;self.collection.pending=None;
@@ -410,6 +422,7 @@ impl Browser {
         };
         let captured=reference.as_ref().map(|r|r.captured.files.clone());
         self.collection.pending=Some(id);self.collection.drop_pending=true;
+        self.watch_drop_preflight(id, cx);
         let task=cx.background_executor().spawn(async move {
             let files=if let Some((client,ticket,revision,selection_revision,one))=source {bridge::capture_directory(client,ticket,revision,selection_revision,one,id)?}
                 else if let Some(paths)=paths {paths.iter().map(|p|fm_platform_windows::locate(p).map_err(|e|e.to_string())).collect::<Result<Vec<_>,_>>()?}
@@ -449,6 +462,7 @@ impl Browser {
         };
         let reference=source.clone();let original=source.original.clone();let captured=source.captured.clone();
         self.collection.pending=Some(id);self.collection.drop_pending=true;
+        self.watch_drop_preflight(id, cx);
         let task=cx.background_executor().spawn(async move {bridge::prepare_transfer(&original,&captured,&target,kind,id,origin)});
         cx.spawn(async move|owner,cx| {
             let result=task.await;

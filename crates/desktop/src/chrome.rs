@@ -2,6 +2,40 @@ use crate::*;
 impl Browser {
     pub(super) fn chrome_action_state(&self, key: &str, cx: &App) -> ui_catalog::CommandState {
         let tab = &self.tabs[self.active];
+        if let Some((perm, has_sel, has_entries, can_upload, can_back, can_fwd, can_up)) =
+            self.remote_drawer_active_capabilities(cx)
+        {
+            match key {
+                "toolbar-new-folder" => {
+                    return ui_catalog::CommandState::enabled(perm.can_write());
+                }
+                "toolbar-rename" => {
+                    return ui_catalog::CommandState::enabled(has_sel && perm.can_write());
+                }
+                "toolbar-recycle" => {
+                    return ui_catalog::CommandState::enabled(has_sel && perm.can_recycle());
+                }
+                "back" => {
+                    return ui_catalog::CommandState::enabled(can_back);
+                }
+                "forward" => {
+                    return ui_catalog::CommandState::enabled(can_fwd);
+                }
+                "parent" | "up" => {
+                    return ui_catalog::CommandState::enabled(can_up);
+                }
+                "toolbar-copy" => return ui_catalog::CommandState::enabled(has_entries && perm.can_browse()),
+                "toolbar-cut" => return ui_catalog::CommandState::enabled(false),
+                "toolbar-paste" => return ui_catalog::CommandState::enabled(can_upload),
+                "refresh" => {
+                    return ui_catalog::CommandState::enabled(true);
+                }
+                _ => {}
+            }
+        }
+        if key == "toolbar-paste" && crate::transfer_ui::remote_clipboard_available(cx) {
+            return ui_catalog::CommandState::enabled(self.ready_paste_target(cx).is_some());
+        }
         // These pages have no filesystem parent or directory history.
         // Keep the shared navigation controls and let each page own Refresh.
         if matches!(tab.kind, TabKind::Home | TabKind::Search | TabKind::Recycle)
@@ -45,34 +79,6 @@ impl Browser {
         }
         if key.starts_with("index-") {
             return self.index_command_state(key, cx);
-        }
-        if let Some((perm, has_sel, can_back, can_fwd, can_up)) =
-            self.remote_drawer_active_capabilities(cx)
-        {
-            match key {
-                "toolbar-new-folder" => {
-                    return ui_catalog::CommandState::enabled(perm.can_write());
-                }
-                "toolbar-rename" => {
-                    return ui_catalog::CommandState::enabled(has_sel && perm.can_write());
-                }
-                "toolbar-recycle" => {
-                    return ui_catalog::CommandState::enabled(has_sel && perm.can_recycle());
-                }
-                "back" => {
-                    return ui_catalog::CommandState::enabled(can_back);
-                }
-                "forward" => {
-                    return ui_catalog::CommandState::enabled(can_fwd);
-                }
-                "parent" => {
-                    return ui_catalog::CommandState::enabled(can_up);
-                }
-                "refresh" => {
-                    return ui_catalog::CommandState::enabled(true);
-                }
-                _ => {}
-            }
         }
         let Some(id) = ui_catalog::from_action_key(key) else {
             return ui_catalog::CommandState::enabled(true);

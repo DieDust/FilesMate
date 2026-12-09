@@ -3,7 +3,7 @@
 use super::policy::LaunchMode;
 use std::{borrow::Cow, path::Path};
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Toggle {Startup,DefaultFolders,RecycleBin}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum State {Off,On,WindowsUnknown,Disabled,Conflict,Recovery,MovedPortable}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)] pub enum Gate {Enabled,Disabled,#[default] Unknown}
 #[derive(Clone,Debug,PartialEq,Eq)] pub struct Raw {pub kind:u32,pub bytes:Vec<u8>}
@@ -12,6 +12,7 @@ pub const DIRECTORY:&str=r"Software\Classes\Directory\shell";
 pub const DIRECTORY_OPEN:&str=r"Software\Classes\Directory\shell\open";
 pub const DIRECTORY_OPEN_COMMAND:&str=r"Software\Classes\Directory\shell\open\command";
 pub const FOLDER:&str=r"Software\Classes\Folder\shell";
+pub(super) const RECYCLE_BIN: &str = r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell";
 pub const RUN:&str=r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const JOURNAL:&str=r"Software\FilesMate\IntegrationV2";
 pub const DEFAULT_VERB:&str="FilesMate.DefaultFolder";
@@ -23,6 +24,7 @@ pub trait Backend {
  fn startup_gate(&mut self)->Result<Gate,String>;
  /// Reject unknown handlers/subkeys and a merged machine-level verb contract.
  fn folder_contract(&mut self)->Result<bool,String>;
+ fn recycle_contract(&mut self)->Result<bool,String> { Ok(true) }
  fn portable_target_missing(&mut self, exe: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(exe) {
         Ok(_) => Ok(false),
@@ -46,6 +48,9 @@ impl Plan {
  pub(super) fn portable_folders(exe: &str) -> Result<Self, String> {
     Self::for_launch(exe, Toggle::DefaultFolders, LaunchMode::Portable)
  }
+ pub(super) fn portable_recycle(exe: &str) -> Result<Self, String> {
+    Self::for_launch(exe, Toggle::RecycleBin, LaunchMode::Portable)
+ }
  fn for_launch(exe: &str, toggle: Toggle, mode: LaunchMode) -> Result<Self, String> {
   if !Path::new(exe).is_absolute() || exe.contains(['"','\0','\r','\n','%']) || !exe.to_ascii_lowercase().ends_with(".exe"){return Err("程序路径不可登记".into());}
   let launch=format!("\"{exe}\" {}", mode.flag());
@@ -53,6 +58,12 @@ impl Plan {
   if toggle==Toggle::Startup {
    if launch.encode_utf16().count()>260{return Err("启动命令过长".into());}
    entries.push(Entry{key:RUN.into(),name:"FilesMate".into(),value:Raw::sz(&launch),replaceable:false});
+  } else if toggle == Toggle::RecycleBin {
+   let verb = format!(r"{RECYCLE_BIN}\open");
+   entries.push(Entry { key: verb.clone(), name: "FilesMate.Owner".into(), value: Raw::sz(exe), replaceable: false });
+   entries.push(Entry { key: format!(r"{verb}\command"), name: String::new(),
+       value: Raw::sz(&format!("{launch} --open-recycle-bin")), replaceable: false });
+   entries.push(Entry { key: RECYCLE_BIN.into(), name: String::new(), value: Raw::sz("open"), replaceable: true });
   }else{
    let command=Raw::sz(&format!("{launch} --open \"%1\""));
    for key in [DIRECTORY,FOLDER]{
@@ -70,7 +81,7 @@ impl Plan {
   if exe.len()>65536||entries.iter().any(|entry|entry.value.bytes.len()>65536){return Err("登记命令超过可恢复的长度限制".into());}
   Ok(Self{owner:exe.into(),toggle,entries,launch:mode})
  }
- pub fn journal_name(&self)->&'static str {match self.toggle{Toggle::Startup=>"Startup",Toggle::DefaultFolders=>"DefaultFolders"}}
+ pub fn journal_name(&self)->&'static str {match self.toggle{Toggle::Startup=>"Startup",Toggle::DefaultFolders=>"DefaultFolders",Toggle::RecycleBin=>"RecycleBin"}}
  fn values(&self,b:&mut impl Backend)->Result<Vec<Option<Raw>>,String>{self.entries.iter().map(|e|b.read(&e.key,&e.name)).collect()}
  fn journal(&self, b: &mut impl Backend) -> Result<Option<Journal<'_>>, String> {
     let Some(raw) = b.read(JOURNAL, self.journal_name())? else { return Ok(None); };
@@ -78,7 +89,7 @@ impl Plan {
     let registered = if owner == self.owner {
         Cow::Borrowed(self)
     } else if self.launch == LaunchMode::Portable {
-        Cow::Owned(Self::portable_folders(owner)?)
+        Cow::Owned(Self::for_launch(owner, self.toggle, LaunchMode::Portable)?)
     } else {
         return Err("恢复记录属于另一安装路径".into());
     };
@@ -90,9 +101,10 @@ impl Plan {
  }
  pub fn status(&self,b:&mut impl Backend)->Result<State,String>{
   if self.toggle==Toggle::DefaultFolders&&!b.folder_contract()?{return Ok(State::Conflict);}
+  if self.toggle==Toggle::RecycleBin&&!b.recycle_contract()?{return Ok(State::Conflict);}
   let current=self.values(b)?;
   let Some(Journal { before, registered, .. })=self.journal(b)? else {
-   return Ok(if current.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||v.as_ref()==Some(&e.value))){State::Conflict}else{State::Off});
+   return Ok(if current.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||self.toggle!=Toggle::RecycleBin&&v.as_ref()==Some(&e.value))){State::Conflict}else{State::Off});
   };
   if registered.owner != self.owner { return Ok(State::MovedPortable); }
   if current.iter().zip(&self.entries).all(|(v,e)|v.as_ref()==Some(&e.value)) {
@@ -107,7 +119,7 @@ impl Plan {
   if self.status(b)?!=State::Off{return Err("已有其他路径或未认领的登记，未覆盖".into());}
   if self.toggle==Toggle::Startup && b.startup_gate()?==Gate::Disabled{return Err("Windows 策略已禁用自启".into());}
   let before=self.values(b)?;
-  if before.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||v.as_ref()==Some(&e.value))){return Err("登记读取期间已变化，未接管".into());}
+  if before.iter().zip(&self.entries).any(|(v,e)|v.is_some()&&(!e.replaceable||self.toggle!=Toggle::RecycleBin&&v.as_ref()==Some(&e.value))){return Err("登记读取期间已变化，未接管".into());}
   let record=self.encode(&before);
   b.checked_write(JOURNAL,self.journal_name(),None,Some(&record))?;
   // The durable record must exist before touching a target, including write-after-error recovery.
@@ -146,7 +158,7 @@ impl Plan {
   Ok(true)
  }
  pub(super) fn restore_owned_folders(&self,b:&mut impl Backend)->Result<(),String>{
-  debug_assert_eq!(self.toggle,Toggle::DefaultFolders);
+  debug_assert!(matches!(self.toggle, Toggle::DefaultFolders | Toggle::RecycleBin));
   let receipt=self.journal(b);
   if matches!(&receipt,Ok(Some(_))) {return self.restore(b).map(|_|());}
   // A different installation may own the user's selection. Only refuse

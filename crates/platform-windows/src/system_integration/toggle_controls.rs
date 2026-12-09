@@ -1,11 +1,11 @@
 //! UI request state shared by the real settings callbacks, independently testable.
 use super::toggle_policy::{State,Toggle};
 #[derive(Default)] pub struct Controls {
- pub startup:Option<Result<State,String>>,pub folder:Option<Result<State,String>>,
+ pub startup:Option<Result<State,String>>,pub folder:Option<Result<State,String>>,pub recycle:Option<Result<State,String>>,
  pub busy:bool,pub failure:Option<String>,pub advanced:bool,
 }
 impl Controls {
- pub fn state(&self,k:Toggle)->Option<&Result<State,String>>{match k{Toggle::Startup=>self.startup.as_ref(),Toggle::DefaultFolders=>self.folder.as_ref()}}
+ pub fn state(&self,k:Toggle)->Option<&Result<State,String>>{match k{Toggle::Startup=>self.startup.as_ref(),Toggle::DefaultFolders=>self.folder.as_ref(),Toggle::RecycleBin=>self.recycle.as_ref()}}
  pub fn refresh(&mut self)->bool{if self.busy{return false;}self.busy=true;true}
  pub fn request(&mut self,k:Toggle)->Option<bool>{
   if self.busy{return None;}
@@ -49,7 +49,7 @@ pub fn startup_registered(state: Option<&Result<State,String>>) -> bool {
 /// This projection never changes registration or infers Windows launch permission.
 pub struct Presentation {pub label: &'static str,pub detail:String,pub checked:bool}
 pub fn presentation(kind:Toggle,state:Option<&Result<State,String>>,busy:bool,tr:fn(&'static str)->&'static str)->Presentation {
- let label=tr(match kind {Toggle::Startup=>"开机启动登记",Toggle::DefaultFolders=>"默认资源管理器"});
+ let label=tr(match kind {Toggle::Startup=>"开机启动登记",Toggle::DefaultFolders=>"默认资源管理器",Toggle::RecycleBin=>"integration.desktop_recycle_bin"});
  let checked=if kind==Toggle::Startup {startup_registered(state)}else{matches!(state,Some(Ok(State::On|State::MovedPortable)))};
  let key=if busy {"更新中…"}else{match (kind,state) {
   (_,None)=>"",

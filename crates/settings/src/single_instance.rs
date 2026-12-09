@@ -19,6 +19,7 @@ const TICK: Duration = Duration::from_millis(10);
 const MAGIC: &[u8; 8] = b"FM-ACT01";
 const OPEN_MAGIC: &[u8; 8] = b"FM-OPN02";
 const THIS_PC_MAGIC: &[u8; 8] = b"FM-HOM01";
+const RECYCLE_MAGIC: &[u8; 8] = b"FM-BIN01";
 #[repr(C)]
 struct Attributes { length: u32, descriptor: H, inherit: i32 }
 #[link(name="kernel32")]
@@ -213,6 +214,7 @@ pub enum Target {
     Activate,
     Path(PathBuf),
     ThisPc,
+    RecycleBin,
 }
 pub struct Activation { reply: mpsc::SyncSender<Reply>, deadline: Instant, pub target: Target }
 impl Activation {
@@ -305,6 +307,7 @@ fn activate(name: &[u16], identity: &[u8;32], peer: &Peer, end: Instant,target:&
         Target::Activate => MAGIC,
         Target::Path(_) => OPEN_MAGIC,
         Target::ThisPc => THIS_PC_MAGIC,
+        Target::RecycleBin => RECYCLE_MAGIC,
     };
     let mut request = Vec::from(magic.as_slice());
     request.extend_from_slice(identity);
@@ -355,8 +358,9 @@ fn classify_request(message:&[u8],identity:&[u8;32])->Result<Target,Reply>{
  let legacy=&message[..8]==MAGIC;
  let open=&message[..8]==OPEN_MAGIC;
  let this_pc=&message[..8]==THIS_PC_MAGIC;
- if !legacy&&!open&&!this_pc{return Err(Reply::InvalidRequest);}
- if (legacy || this_pc) && message.len()!=40{return Err(Reply::InvalidRequest);}
+ let recycle=&message[..8]==RECYCLE_MAGIC;
+ if !legacy&&!open&&!this_pc&&!recycle{return Err(Reply::InvalidRequest);}
+ if (legacy || this_pc || recycle) && message.len()!=40{return Err(Reply::InvalidRequest);}
  if open {
   if message.len()<44{return Err(Reply::InvalidRequest);}
   let n=u32::from_le_bytes(message[40..44].try_into().map_err(|_|Reply::InvalidRequest)?) as usize;
@@ -366,6 +370,7 @@ fn classify_request(message:&[u8],identity:&[u8;32])->Result<Target,Reply>{
  if message[8..40]!=*identity{return Err(Reply::ProfileMismatch);}
  if legacy{return Ok(Target::Activate);}
  if this_pc{return Ok(Target::ThisPc);}
+ if recycle{return Ok(Target::RecycleBin);}
  let text=std::str::from_utf8(&message[44..]).map_err(|_|Reply::InvalidRequest)?;
  let path=PathBuf::from(text);validate_open(&path).map_err(|_|Reply::InvalidRequest)?;Ok(Target::Path(path))
 }
@@ -452,6 +457,15 @@ mod tests;
  #[test] fn short_headers_are_invalid(){let b=old(7);for n in 0..40{assert_eq!(classify_request(&b[..n],&[7;32]),Err(Reply::InvalidRequest));}let b=open(br"C:\fixture");for n in 40..44{assert_eq!(classify_request(&b[..n],&[7;32]),Err(Reply::InvalidRequest));}}
  #[test] fn valid_header_foreign_profile_is_refused(){assert_eq!(classify_request(&old(8),&[7;32]),Err(Reply::ProfileMismatch));let mut b=open(br"C:\fixture");b[8..40].fill(8);assert_eq!(classify_request(&b,&[7;32]),Err(Reply::ProfileMismatch));}
  #[test] fn malformed_lengths_and_paths_are_invalid(){let mut b=old(7);b.push(0);assert_eq!(classify_request(&b,&[7;32]),Err(Reply::InvalidRequest));let mut b=open(br"C:\fixture");b[40..44].copy_from_slice(&0u32.to_le_bytes());assert_eq!(classify_request(&b,&[7;32]),Err(Reply::InvalidRequest));for p in [b"relative".as_slice(),b"C:\\bad\0",b"",b"\xff"]{assert_eq!(classify_request(&open(p),&[7;32]),Err(Reply::InvalidRequest));}}
+ #[test]
+ fn recycle_activation_checks_identity_and_rejects_extra_data(){
+     let mut message = RECYCLE_MAGIC.to_vec();
+     message.extend_from_slice(&[7; 32]);
+     assert_eq!(classify_request(&message, &[7; 32]), Ok(Target::RecycleBin));
+     assert_eq!(classify_request(&message, &[1; 32]), Err(Reply::ProfileMismatch));
+     message.push(0);
+     assert_eq!(classify_request(&message, &[7; 32]), Err(Reply::InvalidRequest));
+ }
  #[test] fn valid_legacy_and_open_keep_acceptance(){assert_eq!(classify_request(&old(7),&[7;32]),Ok(Target::Activate));let path=br"C:\fixture";assert_eq!(classify_request(&open(path),&[7;32]),Ok(Target::Path(PathBuf::from(r"C:\fixture"))));}
  #[test]
  fn this_pc_has_a_fixed_payload_and_the_same_profile_binding() {

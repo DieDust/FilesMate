@@ -168,7 +168,7 @@ impl ContentView {
     }
     pub(crate) fn result_counts(&self) -> (usize, usize) {
         let hits = self.hits();
-        (hits.len(), hits.iter().filter(|hit| self.selection.contains(hit.file.id)).count())
+        (hits.len(), hits.iter().filter(|hit| self.selection.contains(&hit.file.id)).count())
     }
 
     fn return_to_filename(page:&WeakEntity<SearchPage>, owner:&WeakEntity<Self>, cx:&mut App) {
@@ -283,7 +283,7 @@ impl ContentView {
     pub(crate) fn selected_index(&self) -> Option<usize> {
         let hits = self.hits();
         self.selection.primary().and_then(|id| hits.iter().position(|hit| hit.file.id == id))
-            .or_else(|| hits.iter().position(|hit| self.selection.contains(hit.file.id)))
+            .or_else(|| hits.iter().position(|hit| self.selection.contains(&hit.file.id)))
     }
     pub(crate) fn choose_row(
         &mut self, ticket: u64, hit: &body::Hit, modifiers: Modifiers, cx: &mut Context<Self>,

@@ -516,6 +516,58 @@ impl Render for ExternalPaths {
     }
 }
 
+/// Files whose contents are provided by the drag source on demand during Drop.
+#[derive(Clone)]
+pub struct ExternalAttachments {
+    source: std::rc::Rc<AttachmentSource>,
+}
+
+type MaterializeAttachments = dyn FnOnce(&std::path::Path) -> Result<Vec<PathBuf>, String>;
+
+struct AttachmentSource {
+    materialize: std::cell::RefCell<Option<Box<MaterializeAttachments>>>,
+    accepted: std::cell::Cell<bool>,
+}
+
+impl ExternalAttachments {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn new(materialize: impl FnOnce(&std::path::Path) -> Result<Vec<PathBuf>, String> + 'static) -> Self {
+        Self { source: std::rc::Rc::new(AttachmentSource {
+            materialize: std::cell::RefCell::new(Some(Box::new(materialize))),
+            accepted: std::cell::Cell::new(false),
+        }) }
+    }
+
+    /// Read into a private staging directory while the source is still in Drop.
+    pub fn materialize(&self, staging: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+        let read = self.source.materialize.borrow_mut().take()
+            .ok_or_else(|| "Attachment data has already been read".to_owned())?;
+        read(staging)
+    }
+
+    /// Acknowledge COPY after the destination has admitted the completed staging files.
+    pub fn accept_copy(&self) {
+        self.source.accepted.set(true);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn accepted(&self) -> bool {
+        self.source.accepted.get()
+    }
+}
+
+impl std::fmt::Debug for ExternalAttachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAttachments").finish_non_exhaustive()
+    }
+}
+
+impl Render for ExternalAttachments {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 /// A file drop event from the platform, generated when files are dragged and dropped onto the window.
 #[derive(Debug, Clone)]
 pub enum FileDropEvent {
@@ -525,6 +577,13 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The paths of the files that are being dragged.
         paths: ExternalPaths,
+    },
+    /// A Windows drag source offers a virtual file group.
+    AttachmentsEntered {
+        /// Mouse position relative to the window.
+        position: Point<Pixels>,
+        /// On-demand attachment data for the eventual drop.
+        attachments: ExternalAttachments,
     },
     /// The files are being dragged over the window
     Pending {

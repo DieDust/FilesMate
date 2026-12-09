@@ -114,6 +114,16 @@ impl Browser {
                     DeletePolicy::ConfirmRecycle => DeletePolicy::Recycle,
                 };
             }, cx)), cx);
+        let permanent_label = tr("operation.direct_permanent_delete");
+        let permanent_delete = self.settings_toggle(54705, permanent_label, prefs.permanent_delete,
+            |host, cx| host.preferences.update(cx, |state, cx| state.change(|prefs| {
+                prefs.operations.permanent_delete = !prefs.operations.permanent_delete;
+            }, cx)), cx);
+        let confirm_permanent_label = tr("operation.confirm_permanent_delete");
+        let confirm_permanent = self.settings_toggle(54706, confirm_permanent_label, prefs.confirm_permanent_delete,
+            |host, cx| host.preferences.update(cx, |state, cx| state.change(|prefs| {
+                prefs.operations.confirm_permanent_delete = !prefs.operations.confirm_permanent_delete;
+            }, cx)), cx);
         let progress = self.settings_toggle(53434, tr("显示操作进度"), prefs.show_progress,
             |host, cx| host.preferences.update(cx, |state, cx|
                 state.change(|p| p.operations.show_progress = !p.operations.show_progress, cx)), cx);
@@ -168,8 +178,13 @@ impl Browser {
                 super::view_page::view_layout_trace("file-operation-rows", bounds)))
             .child(self.files_row(conflict_label, "", width, control_width, conflicts, cx))
             .child(self.files_line(cx))
-            .child(self.files_row(confirm_label, tr("永久删除仍需单独确认。"),
-                width, d.toggle_width, confirm_recycle, cx))
+            .child(self.files_row(permanent_label, tr("operation.direct_permanent_delete_help"),
+                width, d.toggle_width, permanent_delete, cx))
+            .child(self.files_line(cx))
+            .when(prefs.permanent_delete, |group| group.child(self.files_row(confirm_permanent_label,
+                tr("operation.confirm_permanent_delete_help"), width, d.toggle_width, confirm_permanent, cx)))
+            .when(!prefs.permanent_delete, |group| group.child(self.files_row(confirm_label, "",
+                width, d.toggle_width, confirm_recycle, cx)))
             .child(self.files_line(cx))
             .child(self.files_row(tr("显示操作进度"), "", width, d.toggle_width, progress, cx))
             .child(self.files_line(cx))

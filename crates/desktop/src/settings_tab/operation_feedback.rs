@@ -147,7 +147,11 @@ impl Browser {
             }).collect::<Vec<_>>()
         }).w_full().h(px(count.min(6) as f32 * row_height));
         let explanation = if permanent {
-            tr("operation.permanent_delete_no_bin").to_owned()
+            tr(if self.preferences.read(cx).prefs.operations.permanent_delete {
+                "operation.direct_permanent_delete_help"
+            } else {
+                "operation.permanent_delete_no_bin"
+            }).to_owned()
         } else if network == 0 {
             tr("operation.recycle_restore").to_owned()
         } else if network == count {

@@ -257,6 +257,7 @@ fn poll(cx: &mut App) {
                     Target::Activate => (Reply::Accepted, None),
                     Target::Path(path) => open_folder(path, cx),
                     Target::ThisPc => route_external_target(workspace_policy::ExternalTarget::ThisPc, cx),
+                    Target::RecycleBin => route_external_target(workspace_policy::ExternalTarget::RecycleBin, cx),
                 };
                 if received!=Reply::Accepted {received}else if match target {Some(h)=>restore_exact(h,cx),None=>restore_or_reopen(cx)}{Reply::Accepted}else{Reply::WindowRestore}
             };

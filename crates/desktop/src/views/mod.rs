@@ -1196,7 +1196,17 @@ impl Browser {
                 .when(drop_directory, |element| {
                     let internal_directory = e.file.clone();
                     let external_directory = e.file.clone();
+                    let remote_directory = e.file.clone();
+                    let attachment_directory = e.file.clone();
                     element
+                        .on_drop(cx.listener(move |s, files: &ExternalAttachments, _, cx| {
+                            s.drop_external_attachments(files, attachment_directory.clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .on_drop(cx.listener(move |s, files: &crate::transfer_ui::RemoteFileDrag, _, cx| {
+                            cx.stop_propagation();
+                            s.remote_drop_into_local(files, remote_directory.clone(), cx);
+                        }))
                         .on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
                             cx.stop_propagation();
                             s.drop_directory_internal(

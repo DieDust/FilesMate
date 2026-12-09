@@ -1093,14 +1093,24 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
+#[path = "virtual_attachments.rs"]
+mod virtual_attachments;
+
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>,RefCell<drop_policy::CopyState>,RefCell<Option<ExternalPaths>>,RefCell<Option<IDataObject>>);
+struct WindowsDragDropHandler(
+    pub Rc<WindowsWindowInner>,
+    RefCell<drop_policy::CopyState>,
+    RefCell<Option<ExternalPaths>>,
+    RefCell<Option<IDataObject>>,
+    RefCell<Option<ExternalAttachments>>,
+);
 
 impl Drop for WindowsDragDropHandler {
     fn drop(&mut self) {
         // The inner Rc (field 0) drops first. Release the cached COM payload
         // while that Rc still keeps its apartment alive.
         drop(self.3.get_mut().take());
+        drop(self.4.get_mut().take());
     }
 }
 
@@ -1152,7 +1162,16 @@ impl WindowsDragDropHandler {
         if reset { self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited)); }
         if let Some(paths)=self.2.borrow().as_ref(){if let Some(ticket)=paths.1.as_ref(){ticket.set_requested(effect==2);}}
         match transition {
-            drop_policy::Transition::Enter=>{let paths=self.2.borrow().clone();if let Some(paths)=paths{self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered{position,paths}));}},
+            drop_policy::Transition::Enter => {
+                let paths = self.2.borrow().clone();
+                let attachments = self.4.borrow().clone();
+                let event = if let Some(paths) = paths {
+                    Some(FileDropEvent::Entered { position, paths })
+                } else {
+                    attachments.map(|attachments| FileDropEvent::AttachmentsEntered { position, attachments })
+                };
+                if let Some(event) = event { self.handle_drag_drop(PlatformInput::FileDrop(event)); }
+            },
             drop_policy::Transition::Pending=>{self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Pending{position}));},
             drop_policy::Transition::Exit=>{self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));},
             drop_policy::Transition::None=>{},
@@ -1165,6 +1184,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let data=pdataobj.ok()?;self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
         let mut paths=external_drop_paths(data);let allowed=unsafe{(*effect).0};
         self.3.borrow_mut().take();
+        self.4.borrow_mut().take();
+        if paths.is_none() && allowed & 1 != 0 && virtual_attachments::offered(data) {
+            let source = data.clone();
+            *self.3.borrow_mut() = Some(data.clone());
+            *self.4.borrow_mut() = Some(ExternalAttachments::new(move |staging| virtual_attachments::materialize(&source, staging)));
+        }
         if self.0.state.borrow().async_external_moves && allowed&2!=0 && inbound_move::capable(data) {
             if let Some(paths)=paths.as_mut(){if let Ok(ids)=inbound_move::identities(paths.paths()){
                 paths.1=Some(ExternalMove::new(paths.paths().iter().zip(ids).map(|(path,(volume,object))|ExternalFileIdentity{path:path.clone(),volume,object}).collect()));
@@ -1172,14 +1197,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             }}
         }
         let move_ready=paths.as_ref().is_some_and(|p|p.1.is_some());
-        *self.1.borrow_mut()=drop_policy::CopyState::with_move(allowed,paths.is_some(),move_ready);*self.2.borrow_mut()=paths;
+        *self.1.borrow_mut()=drop_policy::CopyState::with_move(allowed,paths.is_some() || self.4.borrow().is_some(),move_ready);*self.2.borrow_mut()=paths;
         let next=DROPEFFECT(self.publish_transition(keys.0,self.logical_position(pt)));unsafe{*effect=next;self.0.drop_target_helper.DragEnter(self.0.hwnd,data,&POINT{x:pt.x,y:pt.y},next).log_err();}Ok(())
     }
     fn DragOver(&self,keys:MODIFIERKEYS_FLAGS,pt:&POINTL,effect:*mut DROPEFFECT)->windows::core::Result<()> {
         let next=DROPEFFECT(self.publish_transition(keys.0,self.logical_position(pt)));unsafe{*effect=next;self.0.drop_target_helper.DragOver(&POINT{x:pt.x,y:pt.y},next).log_err();}Ok(())
     }
     fn DragLeave(&self)->windows::core::Result<()> {
-        *self.1.borrow_mut()=Default::default();self.2.borrow_mut().take();self.3.borrow_mut().take();unsafe{self.0.drop_target_helper.DragLeave().log_err();}self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));Ok(())
+        *self.1.borrow_mut()=Default::default();self.2.borrow_mut().take();self.3.borrow_mut().take();self.4.borrow_mut().take();unsafe{self.0.drop_target_helper.DragLeave().log_err();}self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));Ok(())
     }
     fn Drop(&self,pdataobj:windows::core::Ref<IDataObject>,keys:MODIFIERKEYS_FLAGS,pt:&POINTL,effect:*mut DROPEFFECT)->windows::core::Result<()> {
         let data=pdataobj.ok()?;let position=self.logical_position(pt);
@@ -1188,10 +1213,26 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // Both masks are single COPY/MOVE effects (or zero). An unavailable
         // callback cannot start an async move or submit an older GPUI payload.
         let queued=self.1.borrow_mut().finish(keys.0) & delivered;let entered=self.2.borrow_mut().take();
+        let attachments = self.4.borrow_mut().take();
+        let original = self.3.borrow_mut().take();
+        if let Some(attachments) = attachments {
+            let same_source = original.as_ref().is_some_and(|original| {
+                matches!((original.cast::<IUnknown>(), data.cast::<IUnknown>()), (Ok(old), Ok(new)) if old == new)
+            });
+            let accepted = queued == 1 && same_source
+                && self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Submit { position }))
+                && attachments.accepted();
+            let next = DROPEFFECT(u32::from(accepted));
+            if !accepted { self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited)); }
+            unsafe {
+                *effect = next;
+                self.0.drop_target_helper.Drop(data, &POINT { x: pt.x, y: pt.y }, next).log_err();
+            }
+            return Ok(());
+        }
         let fresh=external_drop_paths(data);
         let same=entered.as_ref().zip(fresh.as_ref()).is_some_and(|(a,b)|a.paths()==b.paths());
         let ticket=entered.as_ref().and_then(|p|p.move_transfer()).cloned();
-        let original=self.3.borrow_mut().take();
         let identities_match=ticket.as_ref().zip(fresh.as_ref()).is_some_and(|(t,p)| {
             inbound_move::identities(p.paths()).is_ok_and(|ids|ids.iter().copied().eq(t.sources().iter().map(|f|(f.volume,f.object))))
         });
@@ -1462,7 +1503,8 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone(),RefCell::new(Default::default()),RefCell::new(None),RefCell::new(None));
+    let handler = WindowsDragDropHandler(window.clone(), RefCell::new(Default::default()),
+        RefCell::new(None), RefCell::new(None), RefCell::new(None));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.

@@ -310,6 +310,7 @@ struct OperationHub {
     settings_activity: std::collections::VecDeque<operation_history::SettingsActivity>,
     delete_feedback: delete_feedback::State,
     active_file_request: Option<FileRequest>,
+    attachment_staging: Option<tempfile::TempDir>,
     pending_elevation: Option<PendingElevation>,
     elevation_running: Option<(
         std::sync::mpsc::Receiver<Result<fm_platform_windows::elevation::ElevatedOutcome, String>>,
@@ -402,12 +403,13 @@ impl OperationHub {
         // Keep their exact error visible instead of substituting
         // an older history summary as if this operation completed.
         let submitted_request = self.active_file_request.take();
+        let attachment_staging = self.attachment_staging.take();
         if attention.is_empty() && errors.is_empty() { self.terminal_message=Some(self.message.clone()); }
         else {
             if !attention.is_empty() { self.message=format!("{} · {attention}",self.message); }
             self.terminal_message=None;
             #[cfg(windows)]
-            if !fm_platform_windows::elevation::is_elevated()
+            if attachment_staging.is_none() && !fm_platform_windows::elevation::is_elevated()
                 && fm_platform_windows::elevation::is_access_denied_error(&errors)
                 && let Some(req) = &submitted_request
                 && let Some(op) = elevated_op_from_request(req, Some(&report))
@@ -638,6 +640,7 @@ impl OperationHub {
             settings_activity: Default::default(),
             delete_feedback: Default::default(),
             active_file_request: None,
+            attachment_staging: None,
             pending_elevation: None,
             elevation_running: None,
             inbound_moves: Default::default(),
@@ -2572,9 +2575,6 @@ impl Browser {
         remember:bool,expected:Option<FileId>,child:Option<LocatedFile>,cx:&mut Context<Self>) {
         #[cfg(feature="experimental-compact-index")]
         let experimental_adopting=self.experimental_adopting(index);
-        if self.is_primary && path.is_dir() {
-            command_palette::record_directory_visit(&path, cx);
-        }
         debug_console::emit(
             debug_console::Category::Directory,
             "dir.navigate",
@@ -3597,6 +3597,12 @@ impl Browser {
                         continue;
                     }
                     ui_perf.apply();
+                    if self.is_primary && t.kind == TabKind::Directory
+                        && t.view.as_ref().and_then(|view| view.root_file.as_ref()) != v.root_file.as_ref()
+                        && let Some(root) = &v.root_file
+                    {
+                        command_palette::record_directory_visit(root, cx);
+                    }
                     if t.hidden_visibility.accept(&v) {
                         record(serde_json::json!({"event":"hidden_projection_committed","ticket":v.ticket,"query_generation":v.query_generation,"rows":v.rows,"selected":v.selected,"anchor_index":v.anchor_index,"primary_index":v.primary_index}));
                     }
@@ -4856,7 +4862,7 @@ impl Browser {
         self.waiting_file_paste = None;
         self.paste_files_sequence(None, cx);
     }
-    fn paste_files_sequence(&mut self, expected_sequence: Option<u32>, cx: &mut Context<Self>) {
+    fn ready_paste_target(&self, cx: &App) -> Option<(LocatedFile, Ticket)> {
         // Open is asynchronous: its capture and native validation can still be
         // pending while session.directory names the previous folder. Never
         // silently dispatch a transfer to that stale destination.
@@ -4865,7 +4871,7 @@ impl Browser {
         let capture_pending = self.pending_operations.values().any(|action|
             matches!(action, CapturedAction::System(request, _, _)
                 if request.command == SystemCommand::Open && request.session == tab.session.id));
-        let target = crate::paste_destination::ready_target(
+        crate::paste_destination::ready_target(
             &tab.session.directory,
             tab.kind == TabKind::Directory && tab.directory_projection_current(),
             capture_pending || hub.navigation_intents.blocked(tab.session.id),
@@ -4875,11 +4881,15 @@ impl Browser {
             let view = tab.view.as_ref()?;
             let root = view.root_file.as_ref().filter(|root| root.path == path)?;
             Some((root.clone(), view.ticket))
-        });
+        })
+    }
+    fn paste_files_sequence(&mut self, expected_sequence: Option<u32>, cx: &mut Context<Self>) {
+        let target = self.ready_paste_target(cx);
         let Some((target, ticket)) = target else {
             self.operation_error("文件夹尚未就绪，粘贴未执行。请等待目录加载完成后重试。".into(), cx);
             return;
         };
+        if expected_sequence.is_none() && self.paste_remote_selection(&target, cx) { return; }
         if expected_sequence.is_none() && self.wait_for_file_clipboard(&target, ticket, cx) {
             return;
         }
@@ -6716,6 +6726,8 @@ impl Render for Browser {
         let header = self.render_view_header_with_search(search_header, &frame, cx);
         let drop_root_external = if page_search || !self.directory_projection_current() { None } else { self.tabs[self.active].root_file.clone() };
         let drop_root_internal = drop_root_external.clone();
+        let drop_root_remote = drop_root_external.clone();
+        let drop_root_attachments = drop_root_external.clone();
         let drop_root_hint = drop_root_external.clone();
         let (view_epoch, view_dir) = {
             let tab = &self.tabs[self.active];
@@ -6792,6 +6804,20 @@ impl Render for Browser {
                             drag_destination::offer(e, w, cx, folder, 0, e.bounds);
                         }
                     })
+                    .on_drop(cx.listener(move |s, files: &ExternalAttachments, _, cx| {
+                        if let Some(target) = drop_root_attachments.clone() {
+                            s.drop_external_attachments(files, target, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .on_drop(cx.listener(move |s, files: &transfer_ui::RemoteFileDrag, _, cx| {
+                        if let Some(target) = drop_root_remote.clone() {
+                            s.remote_drop_into_local(files, target, cx);
+                        } else {
+                            s.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx);
+                        }
+                        cx.stop_propagation();
+                    }))
                     .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
                         if let Some(target) = drop_root_external.clone() {
                             s.external_checked(
@@ -7043,7 +7069,9 @@ impl Render for Browser {
                                         .child(self.render_new_file_menu(cx))
                                         .child(self.button(
                                             "recycle",
-                                            fm_settings::localization::tr("移到回收站"),
+                                            fm_settings::localization::tr(if self.preferences.read(cx).prefs.operations.permanent_delete {
+                                                "operation.permanent_delete"
+                                            } else { "移到回收站" }),
                                             |s, cx| {
                                                 s.selected_command(
                                                     FileCommand::Recycle,
@@ -7279,8 +7307,8 @@ impl Render for Browser {
         {
             let rd = &self.transfer_ui.remote_drawer;
             let count = rd.entries.len();
-            if rd.selected_rel.is_some() {
-                state.push_str(&format!(" · 远端 {}：{count} 项 (已选 1)", rd.title));
+            if rd.selection.len() > 0 {
+                state.push_str(&format!(" · 远端 {}：{count} 项 (已选 {})", rd.title, rd.selection.len()));
             } else {
                 state.push_str(&format!(" · 远端 {}：{count} 项", rd.title));
             }
@@ -8088,6 +8116,10 @@ fn main() {
     use fm_platform_windows::system_integration::shell_locations;
     let open_arg = value(&args, "--open");
     let normal_read_scope = read_scope.volume_allowed();
+    let open_recycle_bin = args.iter().skip(1).any(|arg| arg == "--open-recycle-bin");
+    if open_recycle_bin && (!normal_read_scope || compact_launch.is_some() || open_arg.is_some()) {
+        startup_error::exit("打开回收站", "当前启动参数无法打开回收站。", &exe);
+    }
     let (open_path, open_this_pc) = match open_arg.as_deref() {
         Some(path) => match shell_locations::input_name(path) {
             Some(name) => {
@@ -8174,7 +8206,9 @@ fn main() {
         None=>None,
     };
     use fm_settings::single_instance::Target as LaunchTarget;
-    let launch_target = if open_this_pc {
+    let launch_target = if open_recycle_bin {
+        LaunchTarget::RecycleBin
+    } else if open_this_pc {
         LaunchTarget::ThisPc
     } else {
         open_path.map_or(LaunchTarget::Activate, LaunchTarget::Path)
@@ -8258,6 +8292,15 @@ fn main() {
         }
     }
     if loaded.writable {diagnostics::schedule_cleanup(&loaded.snapshot.preferences);}
+    #[cfg(windows)]
+    if normal_read_scope && compact_launch.is_none() && loaded.writable
+        && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::Portable)
+    {
+        let choice = loaded.snapshot.preferences.desktop_recycle_bin();
+        if let Err(error) = fm_platform_windows::system_integration::sync_recycle_bin(choice) {
+            record(serde_json::json!({"event":"desktop_recycle_bin_integration","error":error}));
+        }
+    }
     let first_use = store.fresh_initialization() && loaded.writable && launch_target == LaunchTarget::Activate
         && compact_launch.is_none() && normal_read_scope
         && !cfg!(filesmate_private61);

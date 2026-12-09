@@ -6,12 +6,13 @@
 //! `columns::Layout` left/right insets, and `table_parts` cells so left and right table headers and
 //! every file row align horizontally to the exact pixel.
 
-use super::{RemoteInlineAction, RemotePreviewContent, RemoteSortCol, l10n, permission_label};
+use super::{RemoteFileDrag, RemoteInlineAction, RemotePreviewContent, RemoteSortCol, l10n, permission_label};
 use crate::{
     Browser, FileDrag, chrome_context::Menu, chrome_ui as chrome, columns,
     ui_catalog::Glyph,
     ui_icons, ui_style,
     views::{
+        body_selection::{Viewport, can_start},
         geometry,
         presentation::{self, table_parts},
     },
@@ -20,6 +21,126 @@ use fm_settings::Column;
 use fm_transfer::{RemoteEntry, RemoteRootKind, format_bytes};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, path::Path, rc::Rc};
+
+struct RemoteDragPreview {
+    first: RemoteEntry,
+    count: usize,
+    theme: fm_contracts::ThemeSnapshot,
+}
+
+impl Render for RemoteDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.theme;
+        div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(5.))
+            .max_w(px(280.)).rounded(px(ui_style::CornerRadii::new(t).control))
+            .border_1().border_color(rgb(t.border)).bg(ui_style::surface(t, t.panel))
+            .text_color(rgb(t.text)).text_size(px(t.font_size)).font(ui_style::font(t))
+            .child(ui_icons::file_icon(&self.first.name, self.first.is_dir, 16.))
+            .child(div().min_w_0().truncate().child(self.first.name.clone()))
+            .when(self.count > 1, |badge| badge.child(
+                div().flex_none().text_color(rgb(t.accent)).child(format!("+{}", self.count - 1)),
+            ))
+    }
+}
+
+#[derive(Clone)]
+struct RemoteMarquee {
+    owner: WeakEntity<Browser>,
+    request: u64,
+    rows: Rc<Vec<(String, Bounds<Pixels>)>>,
+    scroll: ScrollHandle,
+    accent: u32,
+}
+
+impl RemoteMarquee {
+    fn viewport(&self, hit: &Hitbox, origin: Point<Pixels>) -> Viewport {
+        Viewport { bounds: hit.bounds, content_origin: origin + self.scroll.offset() }
+    }
+
+    fn active(&self, cx: &App) -> bool {
+        self.owner.upgrade().is_some_and(|host| {
+            let drawer = &host.read(cx).transfer_ui.remote_drawer;
+            drawer.browse_request == self.request && drawer.selection.active(self.request)
+        })
+    }
+
+    fn element(self) -> AnyElement {
+        let measure = self.scroll.clone();
+        canvas(move |outer, window, _| {
+            let list = measure.bounds();
+            let hit = window.insert_hitbox(list.intersect(&outer).intersect(&window.content_mask().bounds), HitboxBehavior::Normal);
+            (hit, list.origin)
+        }, move |_, (hit, origin), window, cx| {
+            if let Some(host) = self.owner.upgrade()
+                && let Some(rectangle) = host.read(cx).transfer_ui.remote_drawer.selection
+                    .rectangle(self.request, self.viewport(&hit, origin))
+            {
+                window.paint_quad(quad(rectangle, px(2.), rgba((self.accent << 8) | 0x22),
+                    px(1.), rgb(self.accent), BorderStyle::Solid));
+            }
+
+            let start = self.clone();
+            let start_hit = hit.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left
+                    || cx.has_active_drag() || !start_hit.is_hovered(window)
+                {
+                    return;
+                }
+                let viewport = start.viewport(&start_hit, origin);
+                if !can_start(viewport, event.position, px(8.), &start.rows, &[]) { return; }
+                let started = start.owner.update(cx, |host, cx| {
+                    let drawer = &mut host.transfer_ui.remote_drawer;
+                    if drawer.browse_request != start.request || drawer.loading || drawer.root_picker_open {
+                        return false;
+                    }
+                    drawer.selection.begin(start.request, event.position, viewport, event.modifiers);
+                    window.focus(&drawer.focus);
+                    host.set_remote_drawer_active(true, cx);
+                    cx.notify();
+                    true
+                }).unwrap_or(false);
+                if started { cx.stop_propagation(); }
+            });
+
+            let motion = self.clone();
+            let motion_hit = hit.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || !motion.active(cx) { return; }
+                let viewport = motion.viewport(&motion_hit, origin);
+                let _ = motion.owner.update(cx, |host, cx| {
+                    let selection = &mut host.transfer_ui.remote_drawer.selection;
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        selection.cancel();
+                    } else {
+                        selection.update(motion.request, event.position, viewport, &motion.rows);
+                    }
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            });
+
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !self.active(cx) { return; }
+                let viewport = self.viewport(&hit, origin);
+                let _ = self.owner.update(cx, |host, cx| {
+                    let selection = &mut host.transfer_ui.remote_drawer.selection;
+                    selection.update(self.request, event.position, viewport, &self.rows);
+                    if !selection.finish(self.request) && !event.modifiers.modified() {
+                        selection.clear();
+                        if event.click_count >= 2 && viewport.bounds.contains(&event.position)
+                            && host.preferences.read(cx).prefs.opening.double_click_blank_parent
+                        {
+                            host.remote_drawer_up(cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            });
+        }).absolute().inset_0().into_any_element()
+    }
+}
 
 const SPLITTER_WIDTH: f32 = crate::sidebar::splitter::geometry::HIT_WIDTH;
 
@@ -197,6 +318,7 @@ impl Browser {
         let radii = ui_style::CornerRadii::new(&t);
         let alternating = self.preferences.read(cx).prefs.view.alternating_rows;
         let scale = self.last_scale.unwrap_or(1.);
+        let row_h = geometry::physical_row_height(dt.row_height, scale);
         let in_panel_mode = crate::workspace_host::panel_mode(self);
         let reveal = self.remote_drawer_reveal();
 
@@ -229,7 +351,8 @@ impl Browser {
         let roots = rd.roots.clone();
         let current_root_id = rd.current_root_id.clone();
         let current_rel_path = rd.current_rel_path.clone();
-        let selected_rel = rd.selected_rel.clone();
+        let request = rd.browse_request;
+        let list_scroll = rd.scroll.clone();
         let sort_col = rd.sort_col;
         let sort_asc = rd.sort_asc;
         let drawer_focus = rd.focus.clone();
@@ -258,10 +381,10 @@ impl Browser {
         });
 
         let total_visible = entries.len();
-        let entry_order: Vec<(String, bool)> = entries
-            .iter()
-            .map(|e| (e.rel_path.clone(), e.is_dir))
-            .collect();
+        let entry_order = Rc::new(entries.iter().map(|e| e.rel_path.clone()).collect::<Vec<_>>());
+        let open_preferences = self.preferences.read(cx).prefs.opening.clone();
+        let folder_name_click = open_preferences.mode(true) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
+        let file_name_click = open_preferences.mode(false) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
         let can_back = rd.history_pos > 0;
         let can_up = !current_rel_path.trim_matches('/').is_empty();
         let has_source = rd.source.is_some();
@@ -304,6 +427,21 @@ impl Browser {
         };
         let root_for_crumb = current_root_id.clone();
         let has_multiple_roots = roots.len() > 1;
+        let text_width = |value: &str| {
+            let run = TextRun {
+                len: value.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
+                background_color: None, underline: None, strikethrough: None,
+            };
+            f32::from(w.text_system().shape_line(value.to_owned().into(), px(t.font_size), &[run], None).width)
+        };
+        let device_cap = (width * 0.23).clamp(42., 160.);
+        let root_cap = (width * 0.24).clamp(52., 180.);
+        let available = width - 3. * 22. - 5. * 4. - 2. * (t.gap * 0.65).max(5.) - 16.;
+        let leading = text_width(&title).min(device_cap) + text_width(&active_root_label).min(root_cap)
+            + 52. + if has_multiple_roots { 24. } else { 0. };
+        let mut widths = vec![leading];
+        widths.extend(segments.iter().map(|(name, _)| text_width(name) + 20.));
+        let first_visible = crate::host_chrome::breadcrumb_suffix(&widths, 2., 28., available).saturating_sub(1);
         let peer_tooltip = if proto.is_empty() {
             title.clone()
         } else {
@@ -478,7 +616,7 @@ impl Browser {
                                 ))
                                 .child(
                                     div()
-                                        .max_w(px(118.))
+                                        .max_w(px(device_cap))
                                         .truncate()
                                         .font_weight(if remote_active {
                                             FontWeight::MEDIUM
@@ -497,7 +635,7 @@ impl Browser {
                                     div()
                                         .id("remote-crumb-root")
                                         .flex_none()
-                                        .max_w(px(124.))
+                                        .max_w(px(root_cap + 10.))
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(radii.row))
@@ -550,7 +688,18 @@ impl Browser {
                                         })),
                                     )
                                 })
-                                .children(segments.iter().enumerate().map(|(idx, (name, full_rel))| {
+                                .when(first_visible > 0, |bar| {
+                                    bar.child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
+                                        .child(div().id("remote-crumb-overflow").flex_none().px(px(4.))
+                                            .rounded(px(radii.row)).cursor_pointer()
+                                            .hover(move |style| style.bg(hover_ctrl))
+                                            .child("…")
+                                            .on_click(cx.listener(|host, _, window, cx| {
+                                                host.begin_remote_address_edit(window, cx);
+                                                cx.stop_propagation();
+                                            })))
+                                })
+                                .children(segments.iter().enumerate().skip(first_visible).map(|(idx, (name, full_rel))| {
                                     let is_last = idx + 1 == segments.len();
                                     let rid = root_for_crumb.clone();
                                     let rel_go = full_rel.clone();
@@ -559,18 +708,18 @@ impl Browser {
                                         .items_center()
                                         .gap(px(2.))
                                         .min_w_0()
+                                        .when(!is_last, |chip| chip.flex_none())
                                         .child(ui_style::glyph(Glyph::ChevronRight, 9.5, t.muted))
                                         .child(
                                             div()
                                                 .id(("remote-crumb-seg", idx))
-                                                .max_w(px(100.))
+                                                .min_w_0()
                                                 .px(px(4.))
                                                 .py(px(1.))
                                                 .rounded(px(radii.row))
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(hover_ctrl))
-                                                .truncate()
-                                                .text_size(px(t.font_size))
+                                                                                                .text_size(px(t.font_size))
                                                 .text_color(rgb(if is_last && remote_active {
                                                     t.text
                                                 } else {
@@ -587,7 +736,7 @@ impl Browser {
                                                     );
                                                     cx.stop_propagation();
                                                 }))
-                                                .child(name.clone()),
+                                                .child(crate::ui_elided_label::label(name.clone(), t.font_size, crate::ui_elided_label::Elide::Middle)),
                                         )
                                 }))
                                 // Clickable blank address area -> switches in-place to editable path input!
@@ -693,7 +842,6 @@ impl Browser {
             let name_leading = presentation::name_leading_with(&layout, &dt, &details);
             let name_inset = table_parts::name_inset(&layout, &dt, &details);
             // EXACT same DPI-snapped row height as Left Pane (`views/mod.rs:194`)!
-            let row_h = geometry::physical_row_height(dt.row_height, scale);
             let highlight_h = (row_h - 2.).max(1.);
             let row_radius = presentation::file_row_radius(&dt, highlight_h);
 
@@ -775,14 +923,27 @@ impl Browser {
                         .child(resize)
                 }));
 
-            // Native FilesMate Details Rows built with `table_parts` + `ui_icons::file_icon` + `type_badge`
+            let row_geometry = Rc::new(entry_order.iter().enumerate().map(|(index, path)| {
+                (path.clone(), Bounds::new(point(px(layout.left), px(index as f32 * row_h)),
+                    size(px(layout.content_width - layout.left - layout.right), px(row_h))))
+            }).collect::<Vec<_>>());
+            let marquee = (!loading && error.is_none()).then(|| {
+                RemoteMarquee {
+                    owner: cx.weak_entity(), request, rows: row_geometry,
+                    scroll: list_scroll.clone(), accent: t.accent,
+                }.element()
+            });
             let rows = entries.into_iter().enumerate().map(|(idx, entry)| {
-                let is_sel = selected_rel.as_deref() == Some(entry.rel_path.as_str());
+                let is_sel = rd.selection.contains(&entry.rel_path);
                 let rel_click = entry.rel_path.clone();
-                let rel_dbl = entry.rel_path.clone();
                 let rel_ctx = entry.rel_path.clone();
+                let rel_name = entry.rel_path.clone();
+                let order_click = entry_order.clone();
+                let order_name = entry_order.clone();
                 let is_dir = entry.is_dir;
-                let rid = current_root_id.clone();
+                let open_on_name = if is_dir { folder_name_click } else { file_name_click };
+                let row_drag = rd.capture(if is_sel { None } else { Some(&entry.rel_path) });
+                let drag_theme = t.clone();
 
                 let icon = ui_icons::file_icon(&entry.name, is_dir, details.icon_size)
                     .into_any_element();
@@ -836,39 +997,59 @@ impl Browser {
                     presentation::details_band(base_row, idx, alternating, &dt)
                 };
 
+                let drop_path = entry.rel_path.clone();
+                let external_path = entry.rel_path.clone();
                 banded
                     .hover(move |d| d.bg(hover_fill))
+                    .when(is_dir && can_upload, |row| row
+                        .drag_over::<FileDrag>(move |style, _, _, _| style.bg(selected_fill))
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(selected_fill))
+                        .on_drop(cx.listener(move |host, files: &FileDrag, _, cx| {
+                            if host.transfer_ui.remote_drawer.browse_request == request {
+                                host.remote_drawer_upload_drag(files, Some(drop_path.clone()), cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_drop(cx.listener(move |host, files: &ExternalPaths, _, cx| {
+                            let drawer = &host.transfer_ui.remote_drawer;
+                            if drawer.browse_request == request
+                                && let Ok(destination) = drawer.upload_destination_for(Some(&external_path))
+                            {
+                                let paths = crate::external_drag::transfer_drop_paths(files, cx);
+                                if !paths.is_empty() { host.upload_remote_paths(destination, paths, cx); }
+                            }
+                            cx.stop_propagation();
+                        })))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                             s.set_remote_drawer_active(true, cx);
                             window.focus(&s.transfer_ui.remote_drawer.focus);
                             s.transfer_ui.remote_drawer.root_picker_open = false;
-                            s.transfer_ui.remote_drawer.selected_rel = Some(rel_ctx.clone());
+                            let drawer = &mut s.transfer_ui.remote_drawer;
+                            if drawer.browse_request != request || drawer.loading { return; }
+                            if !drawer.selection.contains(&rel_ctx) {
+                                drawer.selection.pick(rel_ctx.clone(), &[], Modifiers::default());
+                            }
                             s.open_remote_context_menu(e.position, Some(rel_ctx.clone()), window, cx);
+                            cx.notify();
                             cx.stop_propagation();
                         }),
                     )
                     .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                        s.set_remote_drawer_active(true, cx);
-                        window.focus(&s.transfer_ui.remote_drawer.focus);
-                        s.transfer_ui.remote_drawer.root_picker_open = false;
-                        s.transfer_ui.remote_drawer.selected_rel = Some(rel_click.clone());
-                        if e.click_count() >= 2 {
-                            if is_dir {
-                                s.remote_drawer_navigate(rid.clone(), rel_dbl.clone(), true, cx);
-                            } else {
-                                s.remote_drawer_preview_selected(cx);
-                            }
-                        } else {
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
+                        s.remote_pick_row(request, &rel_click, &order_click, e, e.click_count() >= 2, window, cx);
                     }))
-                    // Column 1: Name
+                    .when_some(row_drag, |row, payload| row.on_drag(payload, move |drag: &RemoteFileDrag, _, _, cx| {
+                        cx.new(|_| RemoteDragPreview { first: drag.entries[0].clone(), count: drag.entries.len(), theme: drag_theme.clone() })
+                    }))
                     .child(
-                        table_parts::cell(Column::Name, name_w, &dt)
-                            .child(table_parts::name_content(name_w, name_inset, icon, label, &details)),
+                        table_parts::cell(Column::Name, name_w, &dt).child(
+                            div().id(("remote-row-name", idx)).flex().items_center().min_w_0()
+                                .when(open_on_name, |name| name.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                                    s.remote_pick_row(request, &rel_name, &order_name, e, true, window, cx);
+                                })))
+                                .child(table_parts::name_content(name_w, name_inset, icon, label, &details)),
+                        ),
                     )
                     // Column 2: Type
                     .child(
@@ -900,6 +1081,7 @@ impl Browser {
             });
 
             let table_inner = div()
+                .relative()
                 .h_full()
                 .min_h_0()
                 .w(px(layout.content_width))
@@ -914,6 +1096,7 @@ impl Browser {
                         .min_h_0()
                         .w_full()
                         .overflow_y_scroll()
+                        .track_scroll(&list_scroll)
                         .flex()
                         .flex_col()
                         .on_mouse_down(
@@ -978,7 +1161,7 @@ impl Browser {
                             )
                         })
                         .children(rows),
-                );
+                ).children(marquee);
 
             let viewport = div().id("remote-drawer-table-width").w_full().flex_1().min_h_0()
                 .overflow_x_scroll().child(table_inner);
@@ -1258,7 +1441,6 @@ impl Browser {
                 )
         });
 
-        let rid_key = current_root_id.clone();
         let accent = t.accent;
         let inner_panel = div()
             .id("remote-device-drawer")
@@ -1278,82 +1460,88 @@ impl Browser {
                     window.focus(&s.transfer_ui.remote_drawer.focus);
                 }
             }))
+            .on_action(cx.listener(|host, _: &crate::BackDirectory, _, cx| {
+                host.remote_drawer_history(false, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::ForwardDirectory, _, cx| {
+                host.remote_drawer_history(true, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::ParentDirectory, _, cx| {
+                host.remote_drawer_up(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::Refresh, _, cx| {
+                host.remote_drawer_refresh(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::FocusAddress, window, cx| {
+                host.begin_remote_address_edit(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::OpenSelected, _, cx| {
+                host.remote_open_selection(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::CopyFiles, _, cx| {
+                host.copy_remote_selection(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|_, _: &crate::CutFiles, _, cx| cx.stop_propagation()))
+            .on_action(cx.listener(|host, _: &crate::PasteFiles, _, cx| {
+                host.paste_local_files_into_remote(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::RenameFile, _, cx| {
+                host.remote_drawer_begin_rename(cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|host, _: &crate::RecycleFiles, _, cx| {
+                host.remote_drawer_recycle_selected(cx);
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, cx| {
-                if s.transfer_ui.remote_drawer.address_editing {
+                let drawer = &mut s.transfer_ui.remote_drawer;
+                if drawer.address_editing || drawer.browse_request != request {
                     return;
                 }
-                if s.transfer_ui.remote_drawer.inline_action.is_some() {
-                    if e.keystroke.key == "enter" {
-                        s.remote_drawer_commit_inline(cx);
-                        cx.stop_propagation();
-                    } else if e.keystroke.key == "escape" {
-                        s.transfer_ui.remote_drawer.inline_action = None;
+                let key = e.keystroke.key.as_str();
+                let mods = e.keystroke.modifiers;
+                if drawer.inline_action.is_some() {
+                    match key {
+                        "enter" => s.remote_drawer_commit_inline(cx),
+                        "escape" => { drawer.inline_action = None; cx.notify(); }
+                        _ => return,
+                    }
+                } else if key == "escape" {
+                    if drawer.root_picker_open || drawer.preview.is_some() || drawer.selection.cancel() {
+                        drawer.root_picker_open = false;
+                        drawer.preview = None;
                         cx.notify();
-                        cx.stop_propagation();
+                    } else {
+                        return;
                     }
+                } else if mods.control && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("a") {
+                    drawer.selection.all(&entry_order);
+                    cx.notify();
+                } else if key == "backspace" && !mods.modified() {
+                    s.remote_drawer_up(cx);
+                } else if key == "enter" && !mods.modified() {
+                    s.remote_open_selection(cx);
+                } else if key == "space" && !mods.modified() {
+                    s.remote_drawer_preview_selected(cx);
+                } else if !drawer.loading && !mods.alt && !mods.platform {
+                    let current = drawer.selection.primary().and_then(|primary| entry_order.iter().position(|path| *path == primary));
+                    let page = (f32::from(drawer.scroll.bounds().size.height) / row_h).floor() as usize;
+                    let Some(next) = crate::views::navigation::destination(key, current, entry_order.len(), 1, page) else { return };
+                    drawer.selection.pick(entry_order[next].clone(), &entry_order, mods);
+                    drawer.scroll.scroll_to_item(next);
+                    cx.notify();
+                } else {
                     return;
                 }
-                match e.keystroke.key.as_str() {
-                    "escape" => {
-                        if s.transfer_ui.remote_drawer.root_picker_open {
-                            s.transfer_ui.remote_drawer.root_picker_open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if s.transfer_ui.remote_drawer.preview.is_some() {
-                            s.transfer_ui.remote_drawer.preview = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }
-                    "f2" => {
-                        s.remote_drawer_begin_rename(cx);
-                        cx.stop_propagation();
-                    }
-                    "delete" => {
-                        if s.transfer_ui.remote_drawer.permission.can_recycle() {
-                            s.remote_drawer_recycle_selected(cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                    "backspace" => {
-                        s.remote_drawer_up(cx);
-                        cx.stop_propagation();
-                    }
-                    "enter" => {
-                        if let Some(sel) = s.transfer_ui.remote_drawer.selected_rel.clone()
-                            && let Some((_, is_dir)) =
-                                entry_order.iter().find(|(p, _)| *p == sel)
-                        {
-                            if *is_dir {
-                                s.remote_drawer_navigate(rid_key.clone(), sel, true, cx);
-                            } else {
-                                s.remote_drawer_preview_selected(cx);
-                            }
-                            cx.stop_propagation();
-                        }
-                    }
-                    "up" | "down" => {
-                        if !entry_order.is_empty() {
-                            let cur = s
-                                .transfer_ui
-                                .remote_drawer
-                                .selected_rel
-                                .as_deref()
-                                .and_then(|sel| entry_order.iter().position(|(p, _)| p == sel));
-                            let next = match (cur, e.keystroke.key.as_str()) {
-                                (None, "down") => 0,
-                                (None, _) => entry_order.len() - 1,
-                                (Some(i), "down") => (i + 1).min(entry_order.len() - 1),
-                                (Some(i), _) => i.saturating_sub(1),
-                            };
-                            s.transfer_ui.remote_drawer.selected_rel =
-                                Some(entry_order[next].0.clone());
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }
-                    _ => {}
-                }
+                cx.stop_propagation();
             }))
             .when(can_upload, |pane| {
                 pane.drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
@@ -1363,7 +1551,7 @@ impl Browser {
                     })
             })
             .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                s.remote_drawer_upload_drag(drag, cx);
+                s.remote_drawer_upload_drag(drag, None, cx);
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
@@ -1376,6 +1564,10 @@ impl Browser {
             .children(root_picker_overlay)
             .children(preview_card);
 
+        let inner_panel = crate::main_chrome::with_mouse_history_handler(inner_panel, cx, |host, forward, cx| {
+            host.set_remote_drawer_active(true, cx);
+            host.remote_drawer_history(forward, cx);
+        });
         let grip = crate::sidebar::splitter::hit(self, 7_101_000, true, false, false, &t, cx)
             .w(px(SPLITTER_WIDTH)).h_full().flex_none();
         let divider = self.remote_resize_handle(
@@ -1698,6 +1890,35 @@ impl Browser {
             .into_any_element()
     }
 
+    fn remote_pick_row(
+        &mut self, request: u64, path: &str, order: &[String], event: &ClickEvent,
+        open: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let drawer = &mut self.transfer_ui.remote_drawer;
+        if drawer.browse_request != request || drawer.loading { return; }
+        let modifiers = event.modifiers();
+        drawer.selection.pick(path.to_owned(), order, modifiers);
+        drawer.root_picker_open = false;
+        window.focus(&drawer.focus);
+        self.set_remote_drawer_active(true, cx);
+        if open && !modifiers.modified() {
+            self.remote_open_selection(cx);
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn remote_open_selection(&mut self, cx: &mut Context<Self>) {
+        let drawer = &self.transfer_ui.remote_drawer;
+        if drawer.loading || !drawer.permission.can_browse() { return; }
+        let Some(path) = drawer.single_selected() else { return };
+        if drawer.entries.iter().any(|entry| entry.rel_path == path && entry.is_dir) {
+            self.remote_drawer_navigate(drawer.current_root_id.clone(), path, true, cx);
+        } else {
+            self.remote_drawer_preview_selected(cx);
+        }
+    }
+
     fn open_remote_context_menu(
         &mut self,
         anchor: Point<Pixels>,
@@ -1707,62 +1928,55 @@ impl Browser {
     ) {
         let drawer = &self.transfer_ui.remote_drawer;
         let Some(source) = drawer.source.clone() else { return };
-        let root_id = drawer.current_root_id.clone();
-        let directory = drawer.current_rel_path.clone();
+        let request = drawer.browse_request;
         let permission = drawer.permission;
+        let selected_one = drawer.selection.len() == 1;
         let entry = selected.as_deref()
             .and_then(|path| drawer.entries.iter().find(|entry| entry.rel_path == path));
         let selection_available = !self.selected_local_paths_for_transfer().is_empty();
         let bound = |run: fn(&mut Self, &mut Context<Self>)| {
-            let source = source.clone();
-            let root_id = root_id.clone();
-            let directory = directory.clone();
             let selected = selected.clone();
             move |host: &mut Self, cx: &mut Context<Self>| {
-                let drawer = &mut host.transfer_ui.remote_drawer;
-                if !drawer.open || drawer.source.as_ref() != Some(&source)
-                    || drawer.current_root_id != root_id || drawer.current_rel_path != directory
+                let drawer = &host.transfer_ui.remote_drawer;
+                if drawer.open && !drawer.loading && drawer.browse_request == request
+                    && selected.as_ref().is_none_or(|path| drawer.selection.contains(path))
                 {
-                    return;
+                    run(host, cx);
                 }
-                if let Some(path) = &selected {
-                    if !drawer.entries.iter().any(|entry| entry.rel_path == *path) {
-                        return;
-                    }
-                    drawer.selected_rel = Some(path.clone());
-                }
-                run(host, cx);
             }
         };
 
         let mut menu = Menu::default();
         if let Some(entry) = entry {
-            if entry.is_dir {
-                menu.add(62810, l10n("打开文件夹", "開啟資料夾", "Open folder", "フォルダーを開く"),
-                    Glyph::Open.into(), permission.can_browse(), bound(|host, cx| {
-                        let drawer = &host.transfer_ui.remote_drawer;
-                        if let Some(path) = drawer.selected_rel.clone() {
-                            host.remote_drawer_navigate(drawer.current_root_id.clone(), path, true, cx);
-                        }
-                    }));
+            if selected_one {
+                menu.add(62810, if entry.is_dir {
+                    l10n("打开文件夹", "開啟資料夾", "Open folder", "フォルダーを開く")
+                } else {
+                    l10n("流式预览", "串流預覽", "Streaming preview", "ストリーミングプレビュー")
+                }, if entry.is_dir { Glyph::Open } else { Glyph::Preview }.into(),
+                    permission.can_browse(), bound(Self::remote_open_selection));
                 menu.shortcut("Enter");
-            } else {
-                menu.add(62811, l10n("流式预览", "串流預覽", "Streaming preview", "ストリーミングプレビュー"),
-                    Glyph::Preview.into(), permission.can_browse(), bound(Self::remote_drawer_preview_selected));
-                menu.shortcut("Enter");
-                menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
-                    Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
             }
+            menu.add(62818, fm_settings::localization::tr("复制"),
+                Glyph::Copy.into(), permission.can_browse(), bound(Self::copy_remote_selection));
+            menu.shortcut("Ctrl+C");
+            menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
+                Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
             menu.separator();
             menu.add(62813, fm_settings::localization::tr("重命名"), Glyph::Rename.into(),
-                permission.can_write(), bound(Self::remote_drawer_begin_rename));
+                selected_one && permission.can_write(), bound(Self::remote_drawer_begin_rename));
             menu.shortcut("F2");
             let remove_label = if matches!(source, fm_transfer::RemoteSource::FmLink { .. }) {
-                l10n("移入对方回收站", "移入對方資源回收筒", "Move to remote Recycle Bin", "リモートのごみ箱に移動")
+                if permission.can_recycle() {
+                    l10n("移入对方回收站", "移入對方資源回收筒", "Move to remote Recycle Bin", "リモートのごみ箱に移動")
+                } else {
+                    l10n("移入对方回收站（需对方授权）", "移入對方資源回收筒（需對方授權）",
+                        "Move to remote Recycle Bin (permission required)", "リモートのごみ箱に移動（権限が必要）")
+                }
             } else {
                 l10n("从服务器删除…", "從伺服器刪除…", "Delete from server…", "サーバーから削除…")
             };
-            menu.add(62814, remove_label, Glyph::Recycle.into(), permission.can_recycle(),
+            menu.add(62814, remove_label, Glyph::Recycle.into(), selected_one && permission.can_recycle(),
                 bound(Self::remote_drawer_recycle_selected));
             menu.shortcut("Del");
         } else {

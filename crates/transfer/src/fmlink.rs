@@ -814,11 +814,8 @@ fn recycle_local_path(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        if path.is_dir() {
-            fs::remove_dir_all(path).map_err(|e| e.to_string())
-        } else {
-            fs::remove_file(path).map_err(|e| e.to_string())
-        }
+        let _ = path;
+        Err("对方设备不支持移入回收站".into())
     }
 }
 

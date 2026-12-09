@@ -113,6 +113,11 @@ impl Browser {
 
     pub(crate) fn drop_directory_internal(&mut self, source: &FileDrag, target: PathBuf,
         expected: Option<FileId>, modifiers: Modifiers, origin: CommandOrigin, row: Option<RowId>, cx: &mut Context<Self>) {
+        if let Some(id) = expected {
+            self.receive_internal_drop(source,
+                host_collection::drag::DropDestination::Directory {file: LocatedFile { id, path: target }, origin, row}, modifiers, cx);
+            return;
+        }
         match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
             Ok(intent) => self.receive_internal_drop(source,
                 host_collection::drag::DropDestination::Directory {file:intent.target,origin,row},modifiers,cx),
@@ -120,8 +125,51 @@ impl Browser {
         }
     }
 
+    pub(crate) fn drop_external_attachments(
+        &mut self, files: &ExternalAttachments, target: LocatedFile, cx: &mut Context<Self>,
+    ) {
+        let Some((root, _)) = self.ready_paste_target(cx) else { return; };
+        if target != root && target.path.parent() != Some(root.path.as_path()) {
+            return;
+        }
+        if self.session_closing.is_some() || self.collection_busy(cx) {
+            self.operation_error(fm_settings::localization::tr("请等待当前文件操作结束").into(), cx);
+            return;
+        }
+        let staged = (|| {
+            let staging = tempfile::Builder::new().prefix("FilesMate-attachments-").tempdir()
+                .map_err(|error| error.to_string())?;
+            let sources = files.materialize(staging.path())?.into_iter()
+                .map(|path| fm_platform_windows::locate(&path).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if sources.is_empty() || sources.len() > fm_contracts::DIRECTORY_OPERATION_LIMIT {
+                return Err("Attachment selection is empty or too large".to_owned());
+            }
+            let request = OperationIntent {
+                id: next(), origin: CommandOrigin::ExternalDrop, kind: OperationKind::Copy, sources, target,
+            };
+            Ok((staging, request))
+        })();
+        match staged {
+            Ok((staging, request)) => {
+                let admitted = self.operations.update(cx, |hub, cx| {
+                    if !hub.admit_file_request(request.into(), None, cx) { return false; }
+                    hub.attachment_staging = Some(staging);
+                    true
+                });
+                if admitted { files.accept_copy(); }
+            }
+            Err(error) => self.operation_error(error, cx),
+        }
+    }
+
     pub(crate) fn drop_directory_external(&mut self, paths: &ExternalPaths, target: PathBuf,
         expected: Option<FileId>, origin: CommandOrigin, row: Option<RowId>, cx: &mut Context<Self>) {
+        if let Some(id) = expected {
+            self.receive_external_drop(paths,
+                host_collection::drag::DropDestination::Directory {file: LocatedFile { id, path: target }, origin, row}, Modifiers::default(), cx);
+            return;
+        }
         match fm_application::file_drop::capture(next(),origin,OperationKind::Copy,vec![],&target,expected) {
             Ok(intent) => self.receive_external_drop(paths,
                 host_collection::drag::DropDestination::Directory {file:intent.target,origin,row},Modifiers::default(),cx),

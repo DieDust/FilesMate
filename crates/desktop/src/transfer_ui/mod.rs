@@ -9,7 +9,8 @@ mod sidebar_menu;
 pub(crate) use hub_window::HubTab;
 
 use crate::{Browser, FileDrag, FileDragSource, TabKind, input, ui_catalog::Glyph};
-use fm_contracts::ThemeSnapshot;
+use fm_contracts::{LocatedFile, ThemeSnapshot};
+use crate::views::body_selection::Selection;
 use fm_settings::{
     localization::{Language, current},
     transfer::{
@@ -297,7 +298,7 @@ pub(crate) struct RemoteDrawerState {
     pub motion: RemoteDrawerMotion,
     /// Snapshot pushed by root owner `Browser` during `tab_panes::assemble` so embedded panes
     /// never reentrantly call `owner.read(cx)` while the owner is mid-render.
-    pub owner_active_caps: Option<(RemotePermission, bool, bool, bool, bool)>,
+    pub owner_active_caps: Option<(RemotePermission, bool, bool, bool, bool, bool, bool)>,
     pub source: Option<RemoteSource>,
     pub title: String,
     pub protocol_badge: String,
@@ -307,7 +308,8 @@ pub(crate) struct RemoteDrawerState {
     pub current_rel_path: String,
     browse_request: u64,
     pub entries: Vec<RemoteEntry>,
-    pub selected_rel: Option<String>,
+    pub selection: Selection<String, u64>,
+    scroll: ScrollHandle,
     pub sort_col: RemoteSortCol,
     pub sort_asc: bool,
     pub focus: FocusHandle,
@@ -325,7 +327,51 @@ pub(crate) struct RemoteDrawerState {
     pub history_pos: usize,
 }
 
+#[derive(Clone)]
+pub(crate) struct RemoteFileDrag {
+    request: u64,
+    source: RemoteSource,
+    root_id: String,
+    entries: Vec<RemoteEntry>,
+}
+
+struct RemoteClipboard {
+    sequence: u32,
+    service: TransferHandle,
+    selection: RemoteFileDrag,
+}
+impl Global for RemoteClipboard {}
+
+pub(crate) fn remote_clipboard_available(cx: &App) -> bool {
+    cx.try_global::<RemoteClipboard>().is_some_and(|copy| {
+        fm_platform_windows::file_clipboard::remote_copy_available(copy.sequence)
+    })
+}
+
 impl RemoteDrawerState {
+    fn single_selected(&self) -> Option<String> {
+        (self.selection.len() == 1).then(|| self.selection.primary()).flatten()
+    }
+
+    fn capture(&self, item: Option<&str>) -> Option<RemoteFileDrag> {
+        if !self.open || self.loading || self.needs_pairing || !self.permission.can_browse() {
+            return None;
+        }
+        let entries: Vec<_> = self.entries.iter()
+            .filter(|entry| match item {
+                Some(path) => entry.rel_path == path,
+                None => self.selection.contains(&entry.rel_path),
+            })
+            .cloned().collect();
+        let source = self.source.clone()?;
+        (!entries.is_empty()).then_some(RemoteFileDrag {
+            request: self.browse_request,
+            source,
+            root_id: self.current_root_id.clone(),
+            entries,
+        })
+    }
+
     fn new(theme: &Entity<ThemeSnapshot>, cx: &mut App) -> Self {
         let address_input = cx.new(|cx| {
             let mut value = input::Input::new(
@@ -363,7 +409,8 @@ impl RemoteDrawerState {
             current_rel_path: String::new(),
             browse_request: 0,
             entries: Vec::new(),
-            selected_rel: None,
+            selection: Selection::default(),
+            scroll: ScrollHandle::new(),
             sort_col: RemoteSortCol::Name,
             sort_asc: true,
             focus: cx.focus_handle(),
@@ -398,7 +445,7 @@ struct UploadDestination {
 
 impl RemoteDrawerState {
     fn upload_destination(&self) -> Result<UploadDestination, &'static str> {
-        if !self.open || self.needs_pairing || !self.roots.iter().any(|root| root.id == self.current_root_id) {
+        if !self.open || self.loading || self.needs_pairing || !self.roots.iter().any(|root| root.id == self.current_root_id) {
             return Err(l10n("请先打开远端目标文件夹", "請先開啟遠端目標資料夾", "Open a remote destination folder first.", "先にリモートの対象フォルダーを開いてください。"));
         }
         if !self.permission.can_write() {
@@ -408,6 +455,16 @@ impl RemoteDrawerState {
             return Err(l10n("远端设备未连接", "遠端裝置未連線", "Remote device disconnected.", "リモート端末が接続されていません。"));
         };
         Ok(UploadDestination { source: source.clone(), root: self.current_root_id.clone(), directory: self.current_rel_path.clone() })
+    }
+
+    fn upload_destination_for(&self, folder: Option<&str>) -> Result<UploadDestination, &'static str> {
+        let mut destination = self.upload_destination()?;
+        if let Some(folder) = folder {
+            destination.directory = self.entries.iter().find(|entry| entry.rel_path == folder && entry.is_dir)
+                .ok_or_else(|| fm_settings::localization::tr("目录目标尚未就绪，未投放文件"))?
+                .rel_path.clone();
+        }
+        Ok(destination)
     }
 }
 
@@ -1029,14 +1086,16 @@ impl Browser {
     pub(crate) fn remote_drawer_local_capabilities(
         &self,
         cx: &App,
-    ) -> Option<(RemotePermission, bool, bool, bool, bool)> {
+    ) -> Option<(RemotePermission, bool, bool, bool, bool, bool, bool)> {
         let rd = &self.transfer_ui.remote_drawer;
         if !(self.remote_drawer_visible(cx) && rd.active && rd.source.is_some() && !rd.needs_pairing) {
             return None;
         }
         Some((
             rd.permission,
-            rd.selected_rel.is_some(),
+            !rd.loading && rd.single_selected().is_some(),
+            !rd.loading && rd.selection.len() > 0,
+            rd.upload_destination().is_ok(),
             rd.history_pos > 0,
             rd.history_pos + 1 < rd.history.len(),
             !rd.current_rel_path.trim_matches('/').is_empty(),
@@ -1053,7 +1112,7 @@ impl Browser {
     pub(crate) fn remote_drawer_active_capabilities(
         &self,
         cx: &App,
-    ) -> Option<(RemotePermission, bool, bool, bool, bool)> {
+    ) -> Option<(RemotePermission, bool, bool, bool, bool, bool, bool)> {
         if crate::workspace_host::remote_drawer_owner(self).is_some() {
             return self.transfer_ui.remote_drawer.owner_active_caps;
         }
@@ -1383,7 +1442,7 @@ impl Browser {
         rd.error = None;
         rd.preview = None;
         rd.inline_action = None;
-        rd.selected_rel = None;
+        rd.selection.clear();
         rd.history.clear();
         rd.history_pos = 0;
         rd.needs_pairing = false;
@@ -1540,7 +1599,10 @@ impl Browser {
             drawer.current_root_id.clear();
             drawer.current_rel_path.clear();
             drawer.roots.clear();
+            drawer.selection.clear();
             drawer.entries.clear();
+        } else {
+            drawer.selection.cancel();
         }
         cx.notify();
         let rx = svc.remote_list_roots(source.clone());
@@ -1570,16 +1632,18 @@ impl Browser {
                             drawer.loading = false;
                             drawer.current_root_id.clear();
                             drawer.current_rel_path.clear();
+                            drawer.selection.clear();
                             drawer.entries.clear();
                         }
                     }
                     Ok(Err(e)) => {
-                        s.transfer_ui.remote_drawer.loading = false;
+                        drawer.loading = false;
                         if e.contains("配对") || e.contains("权限") || e.contains("信任") || e.contains("unpaired") {
-                            s.transfer_ui.remote_drawer.needs_pairing = true;
-                            s.transfer_ui.remote_drawer.error = None;
-                            s.transfer_ui.remote_drawer.roots.clear();
-                            s.transfer_ui.remote_drawer.entries.clear();
+                            drawer.needs_pairing = true;
+                            drawer.error = None;
+                            drawer.roots.clear();
+                            drawer.selection.clear();
+                            drawer.entries.clear();
                         } else {
                             s.transfer_ui.remote_drawer.error = Some(e);
                         }
@@ -1613,10 +1677,13 @@ impl Browser {
         rd.browse_request = request;
         if rd.current_root_id != root_id || rd.current_rel_path != rel_path {
             rd.entries.clear();
+            rd.selection.clear();
+            rd.scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            rd.selection.cancel();
         }
         rd.current_root_id = root_id.clone();
         rd.current_rel_path = rel_path.clone();
-        rd.selected_rel = None;
         rd.preview = None;
         rd.inline_action = None;
         rd.root_picker_open = false;
@@ -1645,8 +1712,9 @@ impl Browser {
                 drawer.loading = false;
                 match res {
                     Ok(Ok(entries)) => {
-                        s.transfer_ui.remote_drawer.entries = entries;
-                        s.transfer_ui.remote_drawer.error = None;
+                        drawer.selection.retain(entries.iter().map(|entry| entry.rel_path.clone()));
+                        drawer.entries = entries;
+                        drawer.error = None;
                     }
                     Ok(Err(e)) => {
                         s.transfer_ui.remote_drawer.error = Some(e);
@@ -1721,7 +1789,7 @@ impl Browser {
         if !self.transfer_ui.remote_drawer.permission.can_write() {
             return;
         }
-        if let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone()
+        if let Some(sel) = self.transfer_ui.remote_drawer.single_selected()
             && let Some(entry) = self
                 .transfer_ui
                 .remote_drawer
@@ -1800,9 +1868,8 @@ impl Browser {
             return;
         }
         let Some(source) = drawer.source.clone() else { return };
-        let Some(entry) = drawer.entries.iter().find(|entry| {
-            drawer.selected_rel.as_deref() == Some(entry.rel_path.as_str())
-        }).cloned() else { return };
+        let Some(selected) = drawer.single_selected() else { return };
+        let Some(entry) = drawer.entries.iter().find(|entry| entry.rel_path == selected).cloned() else { return };
         let root_id = drawer.current_root_id.clone();
         let recycle = matches!(source, RemoteSource::FmLink { .. });
         if recycle {
@@ -1894,8 +1961,9 @@ impl Browser {
         }
     }
 
-    fn remote_drawer_upload_drag(&mut self, drag: &FileDrag, cx: &mut Context<Self>) {
-        let destination = match self.transfer_ui.remote_drawer.upload_destination() {
+    fn remote_drawer_upload_drag(&mut self, drag: &FileDrag, folder: Option<String>, cx: &mut Context<Self>) {
+        let request = self.transfer_ui.remote_drawer.browse_request;
+        let destination = match self.transfer_ui.remote_drawer.upload_destination_for(folder.as_deref()) {
             Ok(destination) => destination,
             Err(error) => {
                 self.record_transfer_notice(error.into(), cx);
@@ -1939,7 +2007,10 @@ impl Browser {
         cx.spawn(async move |host, cx| {
             let result = capture.await;
             let _ = host.update(cx, |host, cx| {
-                if !claim.valid() || host.transfer_ui.remote_drawer.upload_destination().ok().as_ref() != Some(&destination) {
+                let drawer = &host.transfer_ui.remote_drawer;
+                if !claim.valid() || drawer.browse_request != request
+                    || drawer.upload_destination_for(folder.as_deref()).ok().as_ref() != Some(&destination)
+                {
                     host.record_transfer_notice("拖入的文件或目标目录已变化，请重新拖入".into(), cx);
                     return;
                 }
@@ -1979,60 +2050,119 @@ impl Browser {
         .detach();
     }
 
-    pub(crate) fn remote_drawer_download_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(rel_path) = self.transfer_ui.remote_drawer.selected_rel.clone() {
-            self.remote_drawer_download(rel_path, cx);
+    pub(crate) fn copy_remote_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.transfer_ui.remote_drawer.capture(None) else { return; };
+        let Some(service) = self.transfer_ui.service.clone() else { return; };
+        match fm_platform_windows::file_clipboard::write_remote_copy(self.native_handle) {
+            Ok(sequence) => cx.set_global(RemoteClipboard { sequence, service, selection }),
+            Err(error) => self.operation_error(error.to_string(), cx),
         }
     }
 
-    fn remote_drawer_download(&mut self, sel: String, cx: &mut Context<Self>) {
-        if !self.transfer_ui.remote_drawer.permission.can_browse() {
+    pub(crate) fn paste_local_files_into_remote(&mut self, cx: &mut Context<Self>) {
+        match fm_platform_windows::file_clipboard::read(self.native_handle) {
+            Ok(files) if !files.cut => self.remote_drawer_upload_local_paths(files.paths, cx),
+            _ => self.operation_error(l10n(
+                "请复制本地文件后再粘贴到远端。", "請複製本機檔案後再貼到遠端。",
+                "Copy local files before pasting them into the remote pane.", "ローカルファイルをコピーしてから貼り付けてください。",
+            ).into(), cx),
+        }
+    }
+
+    pub(crate) fn paste_remote_selection(&mut self, target: &LocatedFile, cx: &mut Context<Self>) -> bool {
+        if !remote_clipboard_available(cx) { return false; }
+        let copy = cx.global::<RemoteClipboard>();
+        let response = copy.service.remote_download_entries(
+            copy.selection.source.clone(), copy.selection.root_id.clone(),
+            copy.selection.entries.clone(), target.clone(),
+        );
+        Self::refresh_remote_copy(response, cx.weak_entity(), target.clone(), cx);
+        true
+    }
+
+    pub(crate) fn remote_drawer_download_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = self.transfer_ui.remote_drawer.capture(None) {
+            self.copy_remote_to_active_local(selection, cx);
+        }
+    }
+
+    fn remote_drawer_download(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(selection) = self.transfer_ui.remote_drawer.capture(Some(&path)) {
+            self.copy_remote_to_active_local(selection, cx);
+        }
+    }
+
+    fn copy_remote_to_active_local(&mut self, selection: RemoteFileDrag, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        let peer = tab.panes.model.active_index().checked_sub(1)
+            .and_then(|index| tab.panes.model.peers.get(index)).cloned();
+        let local = peer.as_ref().map_or(&*self, |entity| entity.read(cx));
+        let Some((target, _)) = local.ready_paste_target(cx) else {
+            self.operation_error(l10n(
+                "请先在本地窗格打开一个文件夹。", "請先在本機窗格開啟一個資料夾。",
+                "Open a folder in the local pane first.", "ローカルペインでフォルダーを開いてください。",
+            ).into(), cx);
+            return;
+        };
+        let owner = peer.map_or_else(|| cx.weak_entity(), |entity| entity.downgrade());
+        self.start_remote_pull(&selection, target.clone(), owner, target, cx);
+    }
+
+    pub(crate) fn remote_drop_into_local(
+        &mut self,
+        drag: &RemoteFileDrag,
+        target: LocatedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, _)) = self.ready_paste_target(cx) else {
+            self.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx);
+            return;
+        };
+        if target != root && target.path.parent() != Some(root.path.as_path()) {
             return;
         }
-        let entry = self
-            .transfer_ui
-            .remote_drawer
-            .entries
-            .iter()
-            .find(|e| e.rel_path == sel)
-            .cloned();
-        let Some(entry) = entry else {
-            return;
-        };
-        if entry.is_dir {
-            self.record_transfer_notice("请进入文件夹后选择文件复制下载".into(), cx);
+        let owner = cx.weak_entity();
+        self.with_remote_drawer_owner(cx, |browser, cx| browser.start_remote_pull(drag, target, owner, root, cx));
+    }
+
+    fn start_remote_pull(
+        &mut self,
+        drag: &RemoteFileDrag,
+        target: LocatedFile,
+        local_owner: WeakEntity<Self>,
+        local_root: LocatedFile,
+        cx: &mut Context<Self>,
+    ) {
+        let drawer = &self.transfer_ui.remote_drawer;
+        if !drawer.open || drawer.loading || drawer.browse_request != drag.request
+            || drawer.needs_pairing || !drawer.permission.can_browse()
+        {
             return;
         }
-        let Some(svc) = self.transfer_ui.service.clone() else {
-            return;
-        };
-        let Some(source) = self.transfer_ui.remote_drawer.source.clone() else {
-            return;
-        };
-        let dest = self
-            .active_local_directory_path()
-            .or_else(|| self.preferences.read(cx).prefs.transfer.default_receive_dir.clone())
-            .unwrap_or_else(fm_transfer::default_receive_directory);
-        let rid = self.transfer_ui.remote_drawer.current_root_id.clone();
-        let rx = svc.remote_download_files(source, rid, vec![sel], dest);
-        cx.spawn(async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |s, cx| {
-                match res {
-                    Ok(Ok(_)) => s.refresh_active(cx),
-                    Ok(Err(e)) => {
-                        s.transfer_ui.remote_drawer.error = Some(e);
-                        cx.notify();
+        let Some(service) = self.transfer_ui.service.clone() else { return; };
+        let response = service.remote_download_entries(drag.source.clone(), drag.root_id.clone(), drag.entries.clone(), target);
+        Self::refresh_remote_copy(response, local_owner, local_root, cx);
+    }
+
+    fn refresh_remote_copy<E: 'static>(
+        response: impl std::future::Future<Output = Result<Result<Vec<PathBuf>, String>, E>> + 'static,
+        local_owner: WeakEntity<Self>,
+        local_root: LocatedFile,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |_, cx| {
+            if matches!(response.await, Ok(Ok(_))) {
+                let _ = local_owner.update(cx, |local, cx| {
+                    if local.ready_paste_target(cx).is_some_and(|(root, _)| root == local_root) {
+                        local.refresh_active(cx);
                     }
-                    Err(_) => {}
-                }
-            });
-        })
-        .detach();
+                });
+            }
+        }).detach();
     }
 
     pub(crate) fn remote_drawer_preview_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.transfer_ui.remote_drawer.selected_rel.clone() else {
+        let Some(sel) = self.transfer_ui.remote_drawer.single_selected() else {
             return;
         };
         let Some(entry) = self

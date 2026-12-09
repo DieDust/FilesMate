@@ -33,6 +33,7 @@ impl LaunchMode {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 flag if flag == mode.flag() && !mode_seen => mode_seen = true,
+                "--open-recycle-bin" if !open_seen => open_seen = true,
                 "--open" if !open_seen && args.next().is_some_and(|path| std::path::Path::new(path).is_absolute()) =>
                     open_seen = true,
                 _ => return None,

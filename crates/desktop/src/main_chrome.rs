@@ -20,6 +20,14 @@ struct PageSearchInput {
 }
 
 pub(crate) fn with_mouse_history(surface: Div, cx: &mut Context<Browser>) -> Div {
+    with_mouse_history_handler(surface, cx, Browser::navigate_with_browser_button)
+}
+
+pub(crate) fn with_mouse_history_handler<E: Styled + ParentElement>(
+    surface: E,
+    cx: &mut Context<Browser>,
+    navigate: fn(&mut Browser, bool, &mut Context<Browser>),
+) -> E {
     let owner = cx.weak_entity();
     let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let paint_bounds = bounds.clone();
@@ -46,10 +54,7 @@ pub(crate) fn with_mouse_history(surface: Div, cx: &mut Context<Browser>) -> Div
                             return;
                         }
                         let _ = owner.update(cx, |host, cx| {
-                            host.navigate_with_browser_button(
-                                direction == NavigationDirection::Forward,
-                                cx,
-                            );
+                            navigate(host, direction == NavigationDirection::Forward, cx);
                         });
                         cx.stop_propagation();
                     });
@@ -80,7 +85,11 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
             _ => return,
         };
         if !event.is_held {
-            host.navigate_with_browser_button(forward, cx);
+            if host.remote_drawer_is_active(cx) && host.workspace_shortcuts_available(cx) {
+                host.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_history(forward, cx));
+            } else {
+                host.navigate_with_browser_button(forward, cx);
+            }
         }
         cx.stop_propagation();
     }))

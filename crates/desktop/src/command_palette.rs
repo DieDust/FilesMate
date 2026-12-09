@@ -86,8 +86,9 @@ fn ensure_loaded(cx: &mut App) {
 }
 
 /// Record a directory visit to power Quick Folder Jump (Ctrl+J).
-pub(crate) fn record_directory_visit(dir: &Path, cx: &mut App) {
-    if dir.as_os_str().is_empty() || !dir.is_dir() {
+pub(crate) fn record_directory_visit(directory: &fm_contracts::LocatedFile, cx: &mut App) {
+    let dir = &directory.path;
+    if dir.as_os_str().is_empty() {
         return;
     }
     ensure_loaded(cx);

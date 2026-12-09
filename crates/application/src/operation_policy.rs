@@ -42,6 +42,12 @@ impl Gate {
         if self.pending.is_some() {
             return Err("Resolve or cancel the pending recycle confirmation first".into());
         }
+        if matches!(request.command, FileCommand::Recycle) && self.preferences.operations.permanent_delete
+            && matches!(request.captured.origin, CommandOrigin::Keyboard | CommandOrigin::Toolbar
+                | CommandOrigin::Menu | CommandOrigin::Accessibility)
+        {
+            request.command = FileCommand::DeletePermanent;
+        }
         #[cfg(windows)]
         if matches!(request.command, FileCommand::Recycle) {
             use fm_platform_windows::shell_commands::features::home::is_network_path;
@@ -126,6 +132,32 @@ mod tests {
         assert!(admitted.preferences.admit(&admitted.request, None).is_err());
         assert!(admitted.preferences.admit(&admitted.request, admitted.approval.as_ref()).is_ok());
     }
+    #[test]
+    fn permanent_delete_setting_routes_before_the_recycle_or_network_path() {
+        let mut gate = Gate::default();
+        let mut prefs = Preferences::default();
+        prefs.operations.delete = DeletePolicy::ConfirmRecycle;
+        prefs.operations.permanent_delete = true;
+        gate.apply(prefs.clone()).unwrap();
+        assert!(gate.prepare(request(51)).unwrap().is_none());
+        assert!(gate.pending_delete().unwrap().permanent);
+        let admitted = gate.confirm_delete(51).unwrap();
+        assert!(matches!(admitted.request.command, FileCommand::DeletePermanent));
+        assert!(admitted.preferences.admit(&admitted.request, None).is_err());
+
+        prefs.operations.confirm_permanent_delete = false;
+        gate.apply(prefs.clone()).unwrap();
+        let admitted = gate.prepare(request(52)).unwrap().unwrap();
+        assert!(matches!(admitted.request.command, FileCommand::DeletePermanent));
+        assert!(admitted.approval.is_none());
+        assert!(admitted.preferences.admit(&admitted.request, None).is_ok());
+
+        prefs.operations.permanent_delete = false;
+        gate.apply(prefs).unwrap();
+        assert!(gate.prepare(request(53)).unwrap().is_none());
+        assert!(!gate.pending_delete().unwrap().permanent);
+    }
+
     fn request(id: u64) -> FileRequest {
         FileRequest {
             schema: OPERATION_SCHEMA,

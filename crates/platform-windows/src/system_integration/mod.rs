@@ -42,6 +42,7 @@ fn current_plan(kind:Kind)->Result<policy::Plan,String>{
 #[derive(Clone,Debug)] pub struct ToggleSnapshot {
  pub startup:Result<toggle_policy::State,String>,
  pub folder:Result<toggle_policy::State,String>,
+ pub recycle:Result<toggle_policy::State,String>,
 }
 #[cfg(windows)]
 fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, String> {
@@ -61,7 +62,7 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
     let path = exe.to_str().ok_or("程序路径不可引用")?;
     match (kind, mode) {
         (_, LaunchMode::Installed) => toggle_policy::Plan::new(path, kind),
-        (toggle_policy::Toggle::DefaultFolders, LaunchMode::Portable) => {
+        (toggle_policy::Toggle::DefaultFolders | toggle_policy::Toggle::RecycleBin, LaunchMode::Portable) => {
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
             let metadata = metadata.ok_or("便携版标记无效")?;
             if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -73,7 +74,11 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
             if contents.len() > 64 || contents.trim() != "FilesMate portable v1" {
                 return Err("便携版标记无效".into());
             }
-            toggle_policy::Plan::portable_folders(path)
+            if kind == toggle_policy::Toggle::RecycleBin {
+                toggle_policy::Plan::portable_recycle(path)
+            } else {
+                toggle_policy::Plan::portable_folders(path)
+            }
         }
         _ => Err(INSTALLED_COPY_REQUIRED.into()),
     }
@@ -87,18 +92,51 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
        let _folder = toggle_native::FolderRegistrationLock::acquire()?;
        plan.status(&mut toggle_native::CurrentUser)
    }),
+   recycle:toggle_plan(toggle_policy::Toggle::RecycleBin).and_then(|plan| {
+       let _folder = toggle_native::FolderRegistrationLock::acquire()?;
+       plan.status(&mut toggle_native::CurrentUser)
+   }),
   })
  })();
- result.unwrap_or_else(|e|ToggleSnapshot{startup:Err(e.clone()),folder:Err(e)})
+ result.unwrap_or_else(|e|ToggleSnapshot{startup:Err(e.clone()),folder:Err(e.clone()),recycle:Err(e)})
 }
 #[cfg(windows)] pub fn toggle_set(kind:toggle_policy::Toggle,on:bool)->Result<toggle_policy::State,String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
- let _folder = (kind == toggle_policy::Toggle::DefaultFolders)
+ let _folder = (kind != toggle_policy::Toggle::Startup)
      .then(toggle_native::FolderRegistrationLock::acquire).transpose()?;
  let result=toggle_plan(kind)?.set(&mut toggle_native::CurrentUser,on);
- if kind==toggle_policy::Toggle::DefaultFolders {toggle_native::notify_folder_associations();}
+ if kind!=toggle_policy::Toggle::Startup {toggle_native::notify_folder_associations();}
  result
 }
+/// Reconcile the independent Recycle Bin entry with the user's choice.
+#[cfg(windows)]
+pub fn sync_recycle_bin(choice: Option<bool>) -> Result<(), String> {
+    use toggle_policy::{State, Toggle};
+    let plan = toggle_plan(Toggle::RecycleBin)?;
+    let _guard = SERIAL.lock().map_err(|_| "系统集成状态锁不可用")?;
+    let _folder = toggle_native::FolderRegistrationLock::acquire()?;
+    let mut registry = toggle_native::CurrentUser;
+    let enabled = match choice {
+        Some(enabled) => enabled,
+        None => toggle_plan(Toggle::DefaultFolders)?.status(&mut registry)? == State::On,
+    };
+    let status = plan.status(&mut registry)?;
+    let result = if enabled {
+        plan.set(&mut registry, true).map(|_| ())
+    } else {
+        plan.restore_owned_folders(&mut registry)
+    };
+    if status != (if enabled { State::On } else { State::Off }) {
+        toggle_native::notify_folder_associations();
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn sync_recycle_bin(_: Option<bool>) -> Result<(), String> {
+    Err("仅 Windows 支持".into())
+}
+
 /// Add the explicit folder-open verb only to an already enabled registration.
 #[cfg(windows)] pub fn upgrade_default_folder_integration()->Result<(),String>{
  let _guard=SERIAL.lock().map_err(|_|"系统集成状态锁不可用")?;
@@ -113,9 +151,11 @@ fn toggle_plan(kind: toggle_policy::Toggle) -> Result<toggle_policy::Plan, Strin
  let _folder = toggle_native::FolderRegistrationLock::acquire()?;
  let exe=std::env::current_exe().map_err(|e|e.to_string())?;
  let plan=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::DefaultFolders)?;
- let result=plan.restore_owned_folders(&mut toggle_native::CurrentUser);
+ let folders=plan.restore_owned_folders(&mut toggle_native::CurrentUser);
+ let recycle=toggle_policy::Plan::new(exe.to_str().ok_or("安装路径不可引用")?,toggle_policy::Toggle::RecycleBin)?
+     .restore_owned_folders(&mut toggle_native::CurrentUser);
  toggle_native::notify_folder_associations();
- result
+ folders.and(recycle)
 }
-#[cfg(not(windows))] pub fn toggle_snapshot()->ToggleSnapshot{ToggleSnapshot{startup:Err("仅 Windows 支持".into()),folder:Err("仅 Windows 支持".into())}}
+#[cfg(not(windows))] pub fn toggle_snapshot()->ToggleSnapshot{ToggleSnapshot{startup:Err("仅 Windows 支持".into()),folder:Err("仅 Windows 支持".into()),recycle:Err("仅 Windows 支持".into())}}
 #[cfg(not(windows))] pub fn toggle_set(_:toggle_policy::Toggle,_:bool)->Result<toggle_policy::State,String>{Err("仅 Windows 支持".into())}

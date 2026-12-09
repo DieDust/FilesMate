@@ -21,6 +21,8 @@ pub enum DeletePolicy {
 pub struct OperationPreferences {
     pub conflict: ConflictPolicy,
     pub delete: DeletePolicy,
+    pub permanent_delete: bool,
+    pub confirm_permanent_delete: bool,
     pub show_progress: bool,
     /// Active product Undo/Redo limit. Resolved older receipts are archived without deleting objects.
     /// Isolated acceptance mode retains its strict admission limit.
@@ -33,6 +35,8 @@ impl Default for OperationPreferences {
         Self {
             conflict: ConflictPolicy::Ask,
             delete: DeletePolicy::Recycle,
+            permanent_delete: false,
+            confirm_permanent_delete: true,
             show_progress: true,
             history_limit: 32,
             notify: true,

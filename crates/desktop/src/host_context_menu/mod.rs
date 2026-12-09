@@ -276,7 +276,7 @@ impl Browser {
                     self.file_context.selection.as_ref().is_some_and(|stamp|stamp.matches(v)))) ,
             selection_pending:self.file_context.pending.is_some() || self.file_context.capture_pending,
             destination_ready:v.root_file.is_some(),
-            clipboard_available:fm_platform_windows::file_clipboard::paste_available(),
+            clipboard_available:crate::transfer_ui::remote_clipboard_available(cx) || fm_platform_windows::file_clipboard::paste_available(),
             mutation_blocked:!h.shell_available(),
         })
     }
@@ -1497,7 +1497,11 @@ impl Browser {
                 Some(action) => current_label(action, cx),
                 None => Some("Delete".into()),
             };
-            if i==3 {command.label=fm_settings::localization::tr("移入回收站").into();}
+            if i==3 {
+                command.label=fm_settings::localization::tr(if prefs.prefs.operations.permanent_delete {
+                    "operation.permanent_delete"
+                } else { "移入回收站" }).into();
+            }
             command
         });
         let primary=compact::primary(model.rows.iter().skip(5).filter(|r| policy::visible(r.spec.key,

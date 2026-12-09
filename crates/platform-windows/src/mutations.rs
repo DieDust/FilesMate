@@ -430,7 +430,104 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
             "Shell parsing path resolves to another identity; source retained",
         ));
     }
-    shell_operation_observed(source, &path, None, cancel)
+    // RecycleItem has no permanent-delete fallback. The transfer sink handles
+    // decisions directly, so the Shell cannot show a second confirmation.
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    unsafe {
+        shell_step("initialize_sta", || CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok())
+            .map_err(io::Error::other)?;
+    }
+    let _apartment = Apartment;
+    let mut attempted = false;
+    let wide: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        (|| -> windows::core::Result<IShellItem> {
+            let item: IShellItem = shell_step("parse_source", ||
+                SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None))?;
+            let parent = item.GetParent()?;
+            let transfer: ITransferSource = parent.BindToHandler(None, &BHID_Transfer)?;
+            let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+            let sink: ITransferAdviseSink = RecycleProgress { cancel: cancel.clone() }.into();
+            let cookie = transfer.Advise(&sink)?;
+            let result = if cancel.is_cancelled() || verify(source).is_err() {
+                Err(aborted())
+            } else {
+                attempted = true;
+                shell_step("recycle_item", || transfer.RecycleItem(&item, &bin, TSF_NORMAL.0 as u32))
+            };
+            let _ = transfer.Unadvise(cookie);
+            result
+        })()
+    };
+    let (status, receipt, refusal) = match result {
+        Ok(item) => {
+            let receipt = shell_name(&item, SIGDN_DESKTOPABSOLUTEPARSING).and_then(|parsing| {
+                shell_name(&item, SIGDN_FILESYSPATH).map(|path| (parsing, PathBuf::from(path)))
+            });
+            (Ok(()), Some(receipt.map_err(|error| error.to_string())), None)
+        }
+        Err(error) => {
+            let refusal = match error.code().0 as u32 {
+                0x80270036 | 0x80270037 | 0x80270038 | 0x8027003a => Some(RecycleRefusal::Unavailable),
+                0x80270000 | 0x800704c7 => Some(RecycleRefusal::Cancelled),
+                0x80004004 if cancel.is_cancelled() => Some(RecycleRefusal::Cancelled),
+                0x80004004 if attempted => Some(RecycleRefusal::Aborted),
+                _ => None,
+            };
+            if !attempted && refusal.is_none() {
+                return Err(io::Error::other(error));
+            }
+            (Err(error), None, refusal)
+        }
+    };
+    let mut observation = shell_observation::resolve_observation(status, receipt, |path| {
+        let file = locate(path)?;
+        if file.id != source.id {
+            return Err(io::Error::other("Recycled item identity changed"));
+        }
+        Ok(file)
+    });
+    observation.recycle_refusal = refusal;
+    Ok(observation)
+}
+
+#[implement(ITransferAdviseSink)]
+struct RecycleProgress {
+    cancel: Cancel,
+}
+
+impl ITransferAdviseSink_Impl for RecycleProgress_Impl {
+    fn UpdateProgress(&self, _: u64, _: u64, _: i32, _: i32, _: i32, _: i32) -> windows::core::Result<()> {
+        self.UpdateTransferState(0)
+    }
+
+    fn UpdateTransferState(&self, _: u32) -> windows::core::Result<()> {
+        if self.cancel.is_cancelled() { Err(aborted()) } else { Ok(()) }
+    }
+
+    fn ConfirmOverwrite(&self, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Err(aborted())
+    }
+
+    fn ConfirmEncryptionLoss(&self, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        Err(aborted())
+    }
+
+    fn FileFailure(&self, _: Ref<'_, IShellItem>, _: &PCWSTR, error: HRESULT,
+        _: windows::core::PWSTR, _: u32) -> windows::core::Result<()> {
+        error.ok().and_then(|()| Err(aborted()))
+    }
+
+    fn SubStreamFailure(&self, _: Ref<'_, IShellItem>, _: &PCWSTR, error: HRESULT) -> windows::core::Result<()> {
+        error.ok().and_then(|()| Err(aborted()))
+    }
+
+    fn PropertyFailure(&self, _: Ref<'_, IShellItem>, _: *const windows::Win32::Foundation::PROPERTYKEY,
+        error: HRESULT) -> windows::core::Result<()> {
+        error.ok().and_then(|()| Err(aborted()))
+    }
 }
 
 /// Called after explicit confirmation for a captured network item.
