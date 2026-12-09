@@ -35,6 +35,23 @@ struct RailColors {
     selected_label: u32,
 }
 
+fn floating_rail_surface(theme: &ThemeSnapshot) -> u32 {
+    let surface = ui_style::ink(theme, ui_style::SurfaceRole::Floating);
+    if ui_style::color_math::dark_surface(surface) {
+        ui_style::color_math::mix(surface, 0, 62, 100)
+    } else {
+        surface
+    }
+}
+
+fn floating_rail_background(theme: &ThemeSnapshot, surface: u32) -> Background {
+    if ui_style::color_math::dark_surface(surface) {
+        rgb(surface).into()
+    } else {
+        ui_style::floating_material(theme)
+    }
+}
+
 impl RailColors {
     fn new(theme: &ThemeSnapshot, surface: u32) -> Self {
         use ui_style::color_math::{mix, readable};
@@ -598,7 +615,7 @@ impl Browser {
         let focus = self.semantic_focus(LETTER_NODE - 1, cx).tab_stop(true);
         let key_focus = focus.clone();
         let keyboard = rail.clone();
-        let floating = ui_style::ink(theme, ui_style::SurfaceRole::Floating);
+        let floating = floating_rail_surface(theme);
         let mut index = div().id("alphabet-index-host").flex().flex_col().justify_center()
             .items_center().track_focus(&focus)
             .when(docked, |d| d.w(px(TRACK_WIDTH)).h_full().flex_shrink_0()
@@ -644,7 +661,7 @@ impl Browser {
             let edge = div().id("alphabet-edge-trigger").w(px(CAPSULE_WIDTH)).h(px(CAPSULE_HEIGHT))
                 .flex_none().cursor_pointer().rounded_full().border_1()
                 .border_color(rgb(ui_style::blend(colors.border, colors.surface, 0.72)))
-                .bg(ui_style::floating_material(theme))
+                .bg(floating_rail_background(theme, colors.surface))
                 .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Popover))
                 .hover(move |d| {
                     d.bg(rgb(colors.hover))
@@ -915,7 +932,7 @@ impl Browser {
             .when(docked, |d| d.w_full())
             .when(!docked, |d| d.w(px(TRACK_WIDTH)).rounded(px(pill_radius))
                 .border_1().border_color(rgb(ui_style::blend(colors.border, colors.surface, 0.72)))
-                .bg(ui_style::floating_material(theme))
+                .bg(floating_rail_background(theme, colors.surface))
                 .shadow(ui_style::elevation::shadows(theme, ui_style::elevation::Elevation::Floating)))
             .on_scroll_wheel(cx.listener(move |_, _: &ScrollWheelEvent, _, cx| {
                 if scroll_hover.hover_letter.get().is_some() {
