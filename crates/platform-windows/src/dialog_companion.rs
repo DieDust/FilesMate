@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsString, c_void},
-    os::windows::ffi::OsStrExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -52,6 +52,7 @@ const IDC_EDIT_FILENAME: i32 = 1152;
 const IDC_COMBO_FILENAME_MODERN: i32 = 41477;
 const BN_CLICKED: u32 = 0;
 const CBN_SELCHANGE: u32 = 1;
+const CBN_EDITCHANGE: u32 = 5;
 const CBN_SELENDOK: u32 = 9;
 const CB_GETCOUNT: u32 = 0x0146;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -835,10 +836,10 @@ fn read_dialog_filters(dialog: HWND, kind: ExternalDialogKind) -> (Vec<DialogFil
 }
 
 /// Sync the combo and let Windows process the type change before writing the filename.
-fn set_dialog_filter_index(dialog: HWND, native_index: usize) -> Result<(), String> {
+fn set_dialog_filter_index(dialog: HWND, native_index: usize) -> Result<bool, String> {
     let combo = find_filter_combobox(dialog).ok_or("未找到系统对话框的文件类型")?;
     if combo_cursel(combo) == Some(native_index) {
-        return Ok(());
+        return Ok(false);
     }
     let mut res = 0usize;
     let updated = unsafe {
@@ -855,28 +856,32 @@ fn set_dialog_filter_index(dialog: HWND, native_index: usize) -> Result<(), Stri
     if updated.0 == 0 || res != native_index {
         return Err("系统对话框无法切换文件类型".into());
     }
-    let ctrl_id = unsafe { GetDlgCtrlID(combo) } as u32;
-    let notify_target = unsafe { GetParent(combo) }.unwrap_or(dialog);
     // Common Item Dialog commits the selection on SELENDOK. SELCHANGE alone
     // can leave the caller's GetFileTypeIndex on the old encoder.
     for notification in [CBN_SELENDOK, CBN_SELCHANGE] {
-        let wparam = WPARAM(((notification << 16) | (ctrl_id & 0xFFFF)) as usize);
-        let notified = unsafe {
-            SendMessageTimeoutW(
-                notify_target,
-                WM_COMMAND,
-                wparam,
-                LPARAM(combo.0 as isize),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                450,
-                None,
-            )
-        };
-        if notified.0 == 0 {
+        if !notify_combo(dialog, combo, notification) {
             return Err("系统对话框未确认文件类型".into());
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+fn notify_combo(dialog: HWND, combo: HWND, notification: u32) -> bool {
+    let ctrl_id = unsafe { GetDlgCtrlID(combo) } as u32;
+    let notify_target = unsafe { GetParent(combo) }.unwrap_or(dialog);
+    let wparam = WPARAM(((notification << 16) | (ctrl_id & 0xFFFF)) as usize);
+    unsafe {
+        SendMessageTimeoutW(
+            notify_target,
+            WM_COMMAND,
+            wparam,
+            LPARAM(combo.0 as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            450,
+            None,
+        )
+        .0 != 0
+    }
 }
 
 struct EditFinder {
@@ -944,6 +949,18 @@ fn send_text_to_edit(edit: HWND, text: &Path) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn send_save_filename(dialog: HWND, text: &Path) -> Result<(), String> {
+    let edit = find_filename_edit(dialog).ok_or("未找到目标对话框的文件名输入框")?;
+    send_text_to_edit(edit, text)?;
+    if let Ok(combo) = unsafe { GetParent(edit) }
+        && matches!(window_class(combo).as_str(), "ComboBox" | "ComboBoxEx32")
+        && !notify_combo(dialog, combo, CBN_EDITCHANGE)
+    {
+        return Err("系统对话框未确认文件名".into());
+    }
+    Ok(())
 }
 
 fn send_str_to_edit(edit: HWND, text: &str) -> Result<(), String> {
@@ -1162,12 +1179,13 @@ pub fn restore_dialog_fields(
         return Err("目标系统对话框已关闭".into());
     }
     let dialog = HWND(raw_hwnd as *mut _);
-    if let Some(index) = native_index {
-        set_dialog_filter_index(dialog, index)?;
-    }
+    let changed = native_index.map(|index| set_dialog_filter_index(dialog, index))
+        .transpose()?.unwrap_or(false);
     if let Some(name) = filename {
-        let edit = find_filename_edit(dialog).ok_or("未找到目标对话框的文件名输入框")?;
-        send_str_to_edit(edit, name)?;
+        if changed {
+            thread::sleep(Duration::from_millis(60));
+        }
+        send_save_filename(dialog, Path::new(name))?;
     }
     Ok(())
 }
@@ -1303,19 +1321,26 @@ pub fn submit_save_path_to_dialog(
         return Err("目标系统对话框已关闭".into());
     }
     let dialog = HWND(raw_hwnd as *mut _);
-    if let Some(index) = native_index {
-        set_dialog_filter_index(dialog, index)?;
+    if let Some(index) = native_index
+        && set_dialog_filter_index(dialog, index)?
+    {
+        // The native type change can post a filename edit after the notification returns.
+        thread::sleep(Duration::from_millis(60));
     }
-    let edit = find_filename_edit(dialog).ok_or("未找到目标对话框的文件名输入框")?;
+    let native_path = path.as_os_str().encode_wide()
+        .map(|part| if part == u16::from(b'/') { u16::from(b'\\') } else { part })
+        .collect::<Vec<_>>();
+    let native_path = OsString::from_wide(&native_path);
     if explicit_filename {
         // Quoting an exact name is the common dialog's way to request no appended suffix.
         let mut quoted = OsString::from("\"");
-        quoted.push(path);
+        quoted.push(native_path);
         quoted.push("\"");
-        send_text_to_edit(edit, Path::new(&quoted))?;
+        send_save_filename(dialog, Path::new(&quoted))?;
     } else {
-        send_text_to_edit(edit, path)?;
+        send_save_filename(dialog, Path::new(&native_path))?;
     }
+    thread::sleep(Duration::from_millis(60));
     trigger_dialog_ok(dialog)?;
     schedule_uncloak_if_still_open(raw_hwnd);
     Ok(())
