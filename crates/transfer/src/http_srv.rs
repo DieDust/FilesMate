@@ -1,6 +1,7 @@
 //! Minimal, zero-extra-dependency streaming HTTP/1.1 server helper over tokio AsyncRead/AsyncWrite + httparse.
 //! Supports Content-Length, Transfer-Encoding: chunked, and constant-memory file upload streaming.
 
+use bytes::{Buf, BytesMut};
 use http::StatusCode;
 use std::collections::BTreeMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
@@ -117,7 +118,8 @@ where
     F: FnMut(&[u8]) -> Result<(), String>,
 {
     if head.is_chunked() {
-        return stream_chunked_body(stream, &head.leftover, &mut on_chunk).await;
+        return stream_chunked_body(stream, &head.leftover,
+            &mut |chunk: Vec<u8>| std::future::ready(on_chunk(&chunk))).await;
     }
     let Some(total) = head.content_length() else {
         if !head.leftover.is_empty() {
@@ -127,7 +129,7 @@ where
     };
     let mut remaining = total;
     if !head.leftover.is_empty() && remaining > 0 {
-        let take = (remaining as usize).min(head.leftover.len());
+        let take = remaining.min(head.leftover.len() as u64) as usize;
         on_chunk(&head.leftover[..take])?;
         remaining -= take as u64;
     }
@@ -159,16 +161,7 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     if head.is_chunked() {
-        let mut collected = Vec::new();
-        stream_chunked_body(stream, &head.leftover, &mut |chunk| {
-            collected.extend_from_slice(chunk);
-            Ok(())
-        })
-        .await?;
-        if !collected.is_empty() {
-            on_chunk(collected).await?;
-        }
-        return Ok(());
+        return stream_chunked_body(stream, &head.leftover, &mut on_chunk).await;
     }
     let Some(total) = head.content_length() else {
         if !head.leftover.is_empty() {
@@ -178,7 +171,7 @@ where
     };
     let mut remaining = total;
     if !head.leftover.is_empty() && remaining > 0 {
-        let take = (remaining as usize).min(head.leftover.len());
+        let take = remaining.min(head.leftover.len() as u64) as usize;
         on_chunk(head.leftover[..take].to_vec()).await?;
         remaining -= take as u64;
     }
@@ -198,47 +191,70 @@ where
     Ok(())
 }
 
-async fn stream_chunked_body<S, F>(
+async fn stream_chunked_body<S, F, Fut>(
     stream: &mut S,
     leftover: &[u8],
     on_chunk: &mut F,
 ) -> Result<(), String>
 where
     S: AsyncRead + Unpin,
-    F: FnMut(&[u8]) -> Result<(), String>,
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let mut buf = leftover.to_vec();
-    let mut tmp = vec![0u8; 64 * 1024];
+    let mut buf = BytesMut::from(leftover);
+    let mut scratch = vec![0u8; 64 * 1024];
     loop {
-        let crlf = loop {
-            if let Some(pos) = find_crlf(&buf) {
-                break pos;
-            }
-            let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("Unexpected EOF in chunked header".into());
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let line = String::from_utf8_lossy(&buf[..crlf]);
+        let crlf = chunk_line_end(stream, &mut buf, &mut scratch).await?;
+        let line = buf.split_to(crlf + 2);
+        let line = std::str::from_utf8(&line[..crlf]).map_err(|_| "Invalid HTTP chunk header")?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("Invalid chunk length '{size_hex}'"))?;
-        buf.drain(..crlf + 2);
-        if chunk_len == 0 {
-            return Ok(());
-        }
-        let need = chunk_len + 2;
-        while buf.len() < need {
-            let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("Unexpected EOF in chunked body".into());
+        let mut remaining = u64::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("Invalid HTTP chunk length '{size_hex}'"))?;
+        if remaining == 0 {
+            for _ in 0..64 {
+                let end = chunk_line_end(stream, &mut buf, &mut scratch).await?;
+                buf.advance(end + 2);
+                if end == 0 { return Ok(()); }
             }
-            buf.extend_from_slice(&tmp[..n]);
+            return Err("Too many HTTP chunk trailers".into());
         }
-        on_chunk(&buf[..chunk_len])?;
-        buf.drain(..need);
+        while remaining > 0 {
+            if buf.is_empty() {
+                read_chunk_bytes(stream, &mut buf, &mut scratch).await?;
+            }
+            let take = remaining.min(buf.len() as u64) as usize;
+            on_chunk(buf.split_to(take).to_vec()).await?;
+            remaining -= take as u64;
+        }
+        while buf.len() < 2 {
+            read_chunk_bytes(stream, &mut buf, &mut scratch).await?;
+        }
+        if !buf.starts_with(b"\r\n") {
+            return Err("Missing HTTP chunk terminator".into());
+        }
+        buf.advance(2);
     }
+}
+
+async fn chunk_line_end<S: AsyncRead + Unpin>(
+    stream: &mut S, buf: &mut BytesMut, scratch: &mut [u8],
+) -> Result<usize, String> {
+    loop {
+        if let Some(end) = find_crlf(buf).filter(|end| *end <= 4096) { return Ok(end); }
+        if buf.len() > 4096 {
+            return Err("HTTP chunk header is too long".into());
+        }
+        read_chunk_bytes(stream, buf, scratch).await?;
+    }
+}
+
+async fn read_chunk_bytes<S: AsyncRead + Unpin>(
+    stream: &mut S, buf: &mut BytesMut, scratch: &mut [u8],
+) -> Result<(), String> {
+    let read = stream.read(scratch).await.map_err(|error| error.to_string())?;
+    if read == 0 { return Err("Unexpected EOF in HTTP chunk".into()); }
+    buf.extend_from_slice(&scratch[..read]);
+    Ok(())
 }
 
 pub async fn write_response<S: AsyncWrite + Unpin>(

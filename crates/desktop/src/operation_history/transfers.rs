@@ -71,7 +71,23 @@ impl Record<'_> {
                 format!("{done} · {} · {}", task.completed_files, format_bytes(task.transferred_bytes))
             }
         };
-        format!("{} · {status}", task.peer_alias)
+        let peer = if task.protocol == ProtocolKind::WebDrop {
+            l10n("扫码网页", "掃碼網頁", "QR web page", "QR ウェブページ")
+        } else { &task.peer_alias };
+        format!("{peer} · {status}")
+    }
+
+    fn notification_title(&self) -> &'static str {
+        match self {
+            Self::Task(task) if task.status == TransferStatus::Failed =>
+                l10n("传输失败", "傳輸失敗", "Transfer failed", "転送に失敗"),
+            Self::Task(task) if task.direction == TransferDirection::Receive =>
+                l10n("已接收文件", "已接收檔案", "File received", "ファイルを受信しました"),
+            Self::Task(task) if task.protocol == ProtocolKind::WebDrop =>
+                l10n("手机端下载完成", "手機端下載完成", "Phone download complete", "スマートフォンでダウンロード完了"),
+            Self::Task(_) => l10n("文件已发送", "檔案已傳送", "Files sent", "ファイルを送信しました"),
+            Self::Notice(_) => self.title(),
+        }
     }
 
     fn subject(&self) -> Option<&str> {
@@ -178,7 +194,7 @@ impl HistoryPanel {
         let details = record.detail();
         Some(TransferNotification {
             key: key.clone(),
-            title: record.title().into(),
+            title: record.notification_title().into(),
             detail: record.subject().map_or_else(|| details.clone(), |name| format!("{name} · {details}")),
             icon: record.icon(),
             error: record.error(),
@@ -273,7 +289,10 @@ impl HistoryPanel {
         match record {
             Record::Task(task) => {
                 if let Some(path) = &task.destination_dir {
-                    details = details.child(div().truncate().child(path.display().to_string()));
+                    details = details.child(div().min_w_0().flex().items_center().gap(px(8.))
+                        .child(l10n("接收目录", "接收目錄", "Receive folder", "受信フォルダー"))
+                        .child(div().min_w_0().flex_1().h(px(22.)).overflow_hidden()
+                            .child(super::middle_ellipsis::render(path.display().to_string(), t))));
                     if task.status == TransferStatus::Completed {
                         actions = actions.child(self.row_action(9_761_000 + index as u64,
                             l10n("打开接收目录", "開啟接收目錄", "Open receive folder", "受信フォルダーを開く"),

@@ -995,6 +995,13 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(name) => name,
         Err(error) => return write_text(stream, StatusCode::BAD_REQUEST, &format!("非法文件名: {error}")).await,
     };
+    let expected_size = match query_param(&head.query, "size").map(|size| size.parse::<u64>()).transpose() {
+        Ok(size) => size,
+        Err(_) => return write_text(stream, StatusCode::BAD_REQUEST, "上传大小无效").await,
+    };
+    if matches!((expected_size, head.content_length()), (Some(expected), Some(actual)) if expected != actual) {
+        return write_text(stream, StatusCode::BAD_REQUEST, "上传数据长度和手机端不一致").await;
+    }
     let request = browser_request(&head.query, "upload");
     let _claim = if let Some(id) = request.as_deref() {
         let claim = {
@@ -1022,7 +1029,7 @@ async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
     let task = format!("wd-{}", Uuid::new_v4().simple());
     let part_path = state.upload_target_dir.join(format!(".fm-{task}.part"));
     state.callbacks.on_upload_started(&task, &clean_name, head.content_length().unwrap_or(0), &state.upload_target_dir);
-    let result = save_web_upload(stream, head, &state, &task, &clean_name, &part_path).await;
+    let result = save_web_upload(stream, head, &state, &task, &clean_name, &part_path, expected_size).await;
     match result {
         Ok((name, bytes)) => {
             state.uploaded.fetch_add(1, Ordering::Relaxed);
@@ -1050,6 +1057,7 @@ async fn save_web_upload<S: AsyncRead + Unpin>(
     task: &str,
     name: &str,
     part_path: &Path,
+    expected_size: Option<u64>,
 ) -> Result<(String, u64), (StatusCode, String)> {
     let storage_error = |error: String| (StatusCode::INTERNAL_SERVER_ERROR, error);
     let out = Arc::new(tokio::sync::Mutex::new(File::create(part_path).await
@@ -1081,6 +1089,10 @@ async fn save_web_upload<S: AsyncRead + Unpin>(
     out.lock().await.flush().await
         .map_err(|error| storage_error(format!("保存失败: {error}")))?;
     drop(out);
+    let bytes = written.load(Ordering::Relaxed);
+    if expected_size.is_some_and(|expected| bytes != expected) {
+        return Err((StatusCode::BAD_REQUEST, "上传未完成，已收到的数据长度和手机端不一致".into()));
+    }
 
     // Resolve a free filename at commit time so concurrent uploads of the same
     // name cannot replace one another within this share.
@@ -1090,7 +1102,7 @@ async fn save_web_upload<S: AsyncRead + Unpin>(
         .map_err(|error| storage_error(format!("保存失败: {error}")))?;
     let final_name = final_path.file_name().map(|leaf| leaf.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_owned());
-    Ok((final_name, written.load(Ordering::Relaxed)))
+    Ok((final_name, bytes))
 }
 
 async fn write_text<S: AsyncWrite + Unpin>(
@@ -2110,7 +2122,7 @@ function sendTask(task) {
     const xhr = new XMLHttpRequest();
     task.xhr = xhr;
     xhr.open('POST', API_BASE + '/upload?name=' + encodeURIComponent(task.file.name)
-      + '&upload=' + encodeURIComponent(task.request));
+      + '&upload=' + encodeURIComponent(task.request) + '&size=' + task.file.size);
 
     xhr.upload.onprogress = ev => {
       if (!ev.lengthComputable) return;
@@ -2602,7 +2614,7 @@ mod tests {
 
         // A repeated upload request reconciles the saved receipt instead of saving a duplicate.
         let upload = format!("{client}.{}", "c".repeat(32));
-        let request = format!("POST {prefix}/upload?name=phone.txt&upload={upload} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+        let request = format!("POST {prefix}/upload?name=phone.txt&upload={upload}&size=5 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
         for _ in 0..2 {
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             socket.write_all(request.as_bytes()).await.unwrap();
@@ -2613,6 +2625,15 @@ mod tests {
         let snap = wd.snapshot();
         assert_eq!(snap.uploaded_count, 1);
         assert_eq!(std::fs::read(snap.upload_target_dir.join("phone.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(&snap.upload_target_dir).unwrap().count(), 1);
+
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let short_upload = format!("POST {prefix}/upload?name=short.txt&size=6 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        socket.write_all(short_upload.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 400"));
+        assert_eq!(wd.snapshot().uploaded_count, 1);
         assert_eq!(std::fs::read_dir(&snap.upload_target_dir).unwrap().count(), 1);
         let (_, _, reply) = http_get(port, &state_path, "").await;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["recentUploads"][0]["request"],
