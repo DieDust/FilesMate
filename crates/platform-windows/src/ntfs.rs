@@ -530,12 +530,14 @@ mod native {
             input: &[u8],
             out: &mut [u8],
             cancel_event: Option<*mut std::ffi::c_void>,
+            wait_ms: Option<u32>,
         ) -> io::Result<usize> {
             if !self.overlapped {
                 return Ok(control(&self.file, code, input, out)?.len());
             }
             const ERROR_IO_PENDING: i32 = 997;
             const WAIT_OBJECT_0: u32 = 0;
+            const WAIT_TIMEOUT: u32 = 258;
             let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
             if ev.is_null() {
                 return Err(io::Error::last_os_error());
@@ -574,19 +576,28 @@ mod native {
             if err.raw_os_error() != Some(ERROR_IO_PENDING) {
                 return Err(err);
             }
-            let wait_res = if let Some(stop) = cancel_event {
-                let handles = [ev, stop];
-                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) }
-            } else {
-                let handles = [ev];
-                unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, u32::MAX) }
+            let handles = [ev, cancel_event.unwrap_or(std::ptr::null_mut())];
+            let count = if cancel_event.is_some() { 2 } else { 1 };
+            let wait = unsafe {
+                WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms.unwrap_or(u32::MAX))
             };
-            if wait_res == WAIT_OBJECT_0 + 1 {
-                unsafe {
+            if wait != WAIT_OBJECT_0 {
+                let error = match wait {
+                    WAIT_TIMEOUT => io::Error::new(io::ErrorKind::TimedOut, "NTFS IO wait expired"),
+                    state if state == WAIT_OBJECT_0 + 1 => {
+                        io::Error::new(io::ErrorKind::Interrupted, "NTFS IO cancelled")
+                    }
+                    _ => io::Error::last_os_error(),
+                };
+                // Drain the request before returning its stack buffers to the caller.
+                let completed = unsafe {
                     CancelIoEx(self.file.as_raw_handle(), &mut ov);
-                    GetOverlappedResult(self.file.as_raw_handle(), &mut ov, &mut size, 1);
+                    GetOverlappedResult(self.file.as_raw_handle(), &mut ov, &mut size, 1) != 0
+                };
+                if wait == WAIT_TIMEOUT && completed {
+                    return Ok(size as usize);
                 }
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "NTFS IO cancelled"));
+                return Err(error);
             }
             let done = unsafe {
                 GetOverlappedResult(self.file.as_raw_handle(), &mut ov, &mut size, 1)
@@ -598,7 +609,7 @@ mod native {
         }
         fn control(&self, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
             let mut out = vec![0; BUFFER_BYTES];
-            let size = self.ioctl_into(code, input, &mut out, None)?;
+            let size = self.ioctl_into(code, input, &mut out, None, None)?;
             out.truncate(size);
             Ok(out)
         }
@@ -607,7 +618,7 @@ mod native {
         }
         pub fn journal_with_capacity(&self) -> io::Result<(Journal, u64)> {
             let mut out = [0u8; 128];
-            let size = self.ioctl_into(QUERY_USN_JOURNAL, &[], &mut out, None)?;
+            let size = self.ioctl_into(QUERY_USN_JOURNAL, &[], &mut out, None, None)?;
             let bytes = out.get(..size).ok_or_else(|| invalid("NTFS journal response overflow"))?;
             Ok((parse_journal(bytes)?, u64_at(bytes, 40)))
         }
@@ -642,7 +653,7 @@ mod native {
             loop {
                 on_page()?;
                 input[0..8].copy_from_slice(&start.to_le_bytes());
-                let size = match self.ioctl_into(FSCTL_ENUM_USN_DATA, &input, &mut out, cancel_event) {
+                let size = match self.ioctl_into(FSCTL_ENUM_USN_DATA, &input, &mut out, cancel_event, None) {
                     Ok(sz) => sz,
                     Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF) => return Ok(()),
                     Err(e) => return Err(e),
@@ -664,9 +675,8 @@ mod native {
                 start = next;
             }
         }
-        /// Privileged `FSCTL_READ_USN_JOURNAL` with full filenames, optional kernel-pushed wait
-        /// (`wait_ms > 0` sets `BytesToWaitFor = 1` + `Timeout` so NTFS wakes instantly on any change),
-        /// and overlapped cancel support via `cancel_event`.
+        /// Read full filenames from the journal. A timed overlapped wait with no matching
+        /// records returns the same cursor so the watcher can release idle resources.
         pub fn read_usn_raw(
             &self,
             start_usn: i64,
@@ -684,15 +694,9 @@ mod native {
             if out_buf.len() < BUFFER_BYTES {
                 out_buf.resize(BUFFER_BYTES, 0);
             }
-            // READ_USN_JOURNAL_DATA_V0.Timeout is in SECONDS (NOT 100ns intervals!).
-            // Passing wait_ms * 10_000 previously waited ~173 days instead of 2s, preventing
-            // idle reader release and client-disconnect cleanup.
-            let timeout_secs: u64 = if wait_ms > 0 {
-                u64::from(wait_ms.div_ceil(1_000)).max(1)
-            } else {
-                0
-            };
-            let bytes_to_wait: u64 = if wait_ms > 0 { 1 } else { 0 };
+            // NTFS ignores the journal Timeout member on asynchronous handles.
+            let timeout_secs = u64::from(wait_ms.div_ceil(1_000));
+            let bytes_to_wait = u64::from(wait_ms > 0);
             let mut input = [0u8; 40];
             input[0..8].copy_from_slice(&start_usn.to_le_bytes());
             input[8..12].copy_from_slice(&reason_mask.to_le_bytes());
@@ -700,7 +704,16 @@ mod native {
             input[16..24].copy_from_slice(&timeout_secs.to_le_bytes());
             input[24..32].copy_from_slice(&bytes_to_wait.to_le_bytes());
             input[32..40].copy_from_slice(&journal_id.to_le_bytes());
-            let size = self.ioctl_into(FSCTL_READ_USN_JOURNAL, &input, out_buf, cancel_event)?;
+            let size = match self.ioctl_into(
+                FSCTL_READ_USN_JOURNAL,
+                &input,
+                out_buf,
+                cancel_event,
+                (wait_ms > 0).then_some(wait_ms),
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(start_usn),
+                result => result?,
+            };
             if size < 8 {
                 return Err(invalid("truncated USN journal reply"));
             }

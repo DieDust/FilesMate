@@ -65,8 +65,10 @@ fn main() {
                 std::process::exit(2);
             };
             let result = ntfs_service::NtfsServiceClient::connect().and_then(|mut client| {
+                const FILE_NAME_CHANGES: u32 = 0x0000_3300;
                 client.ping()?;
-                client.query_volume(root)
+                let snapshot = client.query_volume(root)?;
+                client.read_usn(root, snapshot.journal.id, snapshot.journal.next, FILE_NAME_CHANGES, 1_000)
             });
             if let Err(err) = result {
                 eprintln!("Unable to read the NTFS volume through the service: {err}");
