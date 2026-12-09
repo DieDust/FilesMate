@@ -72,7 +72,7 @@ const SETTINGS: &[(&str, &str, Category, &str, Option<u64>)] = &[
     ("ui.folder_transition.title", "目录切换 文件夹过渡 动效 folder directory transition animation 資料夾切換 フォルダー 切り替え", Category::Appearance, FOLDER_TRANSITION, Some(52364)),
     ("窗口材质", "背景 透明度 opacity material", Category::Appearance, "settings-material", None),
     ("排序", "升序 降序 名称 大小 修改 类型 sort order", Category::Files, "settings-file-order", None),
-    ("悬停时显示文件完整路径", "文件 文件夹 悬浮 提示 全路径 hover tooltip full path", Category::Files, "settings-file-options", Some(52155)),
+    ("悬停时显示文件完整路径", "文件 文件夹 悬浮 提示 全路径 hover tooltip full path", Category::Files, "settings-full-path-hover", Some(52155)),
     ("配置备份", "备份 保存 backup config save", Category::Files, "settings-config-backup", None),
     ("搜索默认范围", "搜索 默认 范围 当前 子树 全局 search scope", Category::SearchIndex, SEARCH_SCOPE, None),
     ("正文命中行数", "正文 内容 索引 摘要 文本 snippets content body", Category::SearchIndex, BODY_SNIPPETS, Some(56871)),

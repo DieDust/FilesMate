@@ -73,6 +73,14 @@ impl Browser {
             Browser::toggle_blank_parent, cx);
         let blank_row = self.files_row(blank_title, fm_settings::localization::tr("opening.blank_parent_hint"),
             inner, toggle_width, blank_parent, cx).id("settings-blank-parent");
+        let hover_path_title = fm_settings::localization::tr("悬停时显示文件完整路径");
+        let hover_path = self.settings_toggle(52155, hover_path_title, p.show_file_path_tooltip, |host, cx| {
+            host.preferences.update(cx, |state, cx| state.change(|p| {
+                p.show_file_path_tooltip = !p.show_file_path_tooltip;
+            }, cx));
+        }, cx);
+        let hover_path_row = self.files_row(hover_path_title, "", inner, toggle_width, hover_path, cx)
+            .id("settings-full-path-hover");
         let opening = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap / 3.))
             .child(self.settings_opening_row(false, inner, window, cx))
             .child(self.files_line(cx))
@@ -82,7 +90,9 @@ impl Browser {
             .child(self.files_line(cx))
             .child(self.files_row(fm_settings::localization::tr("再次单击名称重命名"), if rename_available { "" } else { fm_settings::localization::tr("当前打开方式不使用此规则；保留原设置。") }, inner, toggle_width, slow_rename, cx))
             .child(self.files_line(cx))
-            .child(self.files_row(fm_settings::localization::tr("保留文件扩展名"), fm_settings::localization::tr("重命名先选中名称主体，仍可修改后缀。"), inner, toggle_width, preserve, cx));
+            .child(self.files_row(fm_settings::localization::tr("保留文件扩展名"), fm_settings::localization::tr("重命名先选中名称主体，仍可修改后缀。"), inner, toggle_width, preserve, cx))
+            .child(self.files_line(cx))
+            .child(self.settings_search_reveal("settings-full-path-hover", hover_path_row, cx));
         let new_types = self.render_new_file_types(inner, page.clone(), window, cx);
         let operations = self.settings_operation_rows(inner, page.clone(), cx);
         let backup = self.settings_backup_rows(inner, page.clone(), cx);
@@ -95,6 +105,7 @@ impl Browser {
                 p.opening = defaults.opening; p.new_file_types = defaults.new_file_types;
                 p.backup = defaults.backup; p.sort = defaults.sort; p.descending = defaults.descending;
                 p.view.grouping = defaults.view.grouping;
+                p.show_file_path_tooltip = defaults.show_file_path_tooltip;
                 p.operations.conflict = defaults.operations.conflict; p.operations.delete = defaults.operations.delete;
                 p.operations.show_progress = defaults.operations.show_progress; p.operations.history_limit = defaults.operations.history_limit;
                 p.file_backup = defaults.file_backup;
