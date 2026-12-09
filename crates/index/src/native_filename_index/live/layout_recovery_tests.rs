@@ -127,7 +127,7 @@ fn retains_the_old_snapshot_until_the_new_layout_and_real_journal_are_confirmed(
         directories.len() + files.len(),
         "Fixture read skipped {skipped} directories. Admitted {admitted:?} from {directories:?}"
     );
-    let mut db = writer_connection(&scope, root).unwrap().0;
+    let mut db = writer_connection(&scope, root, &shared).unwrap().0;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();

@@ -231,6 +231,8 @@ impl Source {
         // Also intersect the instant view filter if provided and pure ASCII/Han,
         // so filtered searches skip non-matching blocks directly.
         if !options.filter.is_empty()
+            && options.filter.len() <= 1024
+            && terms.iter().map(String::len).sum::<usize>() + options.filter.len() <= 2048
             && options
                 .filter
                 .chars()
@@ -244,7 +246,7 @@ impl Source {
         let hidden: HashSet<_> = search.hidden.iter().copied().collect();
         let limit = query.limit as usize;
         let mut hits = BinaryHeap::with_capacity(limit);
-        let budget = if query.limit <= 51 { Duration::from_millis(450) } else { Duration::from_secs(4) };
+        let budget = if query.limit <= 51 { Duration::from_millis(220) } else { Duration::from_secs(4) };
         let deadline = Instant::now() + budget;
         let mut matched = 0usize;
         let scope = query.directory.as_ref().map(|scope| &scope.directory.path);

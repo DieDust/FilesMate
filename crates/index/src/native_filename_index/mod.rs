@@ -151,7 +151,6 @@ fn obsolete_live_format(version: i32) -> bool {
             | BLOCK_LIVE_FORMAT_VERSION
             | TRIGRAM_LIVE_FORMAT_VERSION
             | PREVIOUS_LIVE_FORMAT_VERSION
-            | COMPACT_V6_LIVE_FORMAT_VERSION
     )
 }
 
@@ -163,12 +162,23 @@ impl Snapshot {
         Ok(Self(db, layout))
     }
 
+    fn layout_for(&self, connection: &Connection) -> Result<PostingLayout> {
+        if self.1 == PostingLayout::Compact
+            && connection.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?
+                == LIVE_FORMAT_VERSION
+        {
+            Ok(PostingLayout::Packed)
+        } else {
+            Ok(self.1)
+        }
+    }
+
     pub fn info(&self) -> Result<SnapshotInfo> {
         let view = self.0.unchecked_transaction()?;
         let state = state(&view)?;
         let entries = match state.indexed_entries {
             Some(entries) => entries,
-            None if self.1 == PostingLayout::Packed => packed::count_live_entries(&view)?,
+            None if self.layout_for(&view)? == PostingLayout::Packed => packed::count_live_entries(&view)?,
             None => view.query_row("SELECT count(*) FROM nodes", [], |row| row.get(0))?,
         };
         Ok(SnapshotInfo {
@@ -240,7 +250,7 @@ impl Snapshot {
         accept: impl FnMut(&Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<Vec<Match>> {
-        if self.1 == PostingLayout::Packed {
+        if self.layout_for(&self.0)? == PostingLayout::Packed {
             if limit > 1000 {
                 return Err("Filename search accepts up to 1000 results".into());
             }
@@ -293,7 +303,7 @@ impl Snapshot {
         mut visit: impl FnMut(Match) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<u64> {
-        if self.1 == PostingLayout::Packed {
+        if self.layout_for(&self.0)? == PostingLayout::Packed {
             let cancel_flag = std::sync::Arc::new(std::sync::Mutex::new(cancelled));
             let sql_cancel = cancel_flag.clone();
             let check_stop = move || -> Result<bool> {
@@ -339,7 +349,7 @@ impl Snapshot {
         visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool)> {
-        if self.1 == PostingLayout::Packed {
+        if self.layout_for(&self.0)? == PostingLayout::Packed {
             let trimmed = text.trim();
             let terms: &[&str] = if trimmed.is_empty() { &[] } else { &[trimmed] };
             return self.visit_filtered_until_selected_terms(
@@ -359,7 +369,7 @@ impl Snapshot {
         mut visit: impl FnMut(Match, T) -> bool,
         cancelled: impl FnMut() -> bool + Send + 'static,
     ) -> Result<(u64, bool)> {
-        if self.1 != PostingLayout::Packed {
+        if self.layout_for(&self.0)? != PostingLayout::Packed {
             return self.visit_filtered_until_selected_legacy(
                 terms.first().copied().unwrap_or(""),
                 deadline,
@@ -524,7 +534,7 @@ impl Snapshot {
             return Ok(Vec::new());
         }
         let mut hits = Vec::new();
-        if self.1 == PostingLayout::Packed {
+        if self.layout_for(&self.0)? == PostingLayout::Packed {
             self.visit_packed(
                 text,
                 |_, _| Some(()),
@@ -560,15 +570,23 @@ impl Snapshot {
         let view = self.0.unchecked_transaction()?;
         let state = state(&view)?;
         opened(state.revision);
+        // A cached v6 connection can outlive the atomic layout upgrade.
+        // Use the layout from this read transaction before querying tables.
+        let layout = self.layout_for(&view)?;
+        if layout == PostingLayout::Packed {
+            let terms: &[&str] = if folded.is_empty() { &[] } else { &[&folded] };
+            packed::visit_terms(&view, &state, terms, select, visit, || Ok(false))?;
+            return Ok(state.revision);
+        }
         let bytes = folded.as_bytes();
-        let width = self.1.width();
+        let width = layout.width();
         let prefix_range = (short_postings && (2..width).contains(&bytes.len())).then(|| {
             let first = packed_key(bytes, width);
             let suffix_mask = (1_i64 << (8 * (width - bytes.len()))) - 1;
             (first, first | suffix_mask)
         });
         let grams = packed_windows(&folded, width, width);
-        let check_delta = self.1 == PostingLayout::Compact && !grams.is_empty();
+        let check_delta = layout == PostingLayout::Compact && !grams.is_empty();
         let mut missing_gram = false;
         let mut ranked_grams = Vec::with_capacity(grams.len());
         if !grams.is_empty() {
@@ -597,7 +615,7 @@ impl Snapshot {
         let mut paths = ParentPaths {
             lookup: view.prepare("SELECT parent, name, attributes FROM nodes WHERE id = ?1")?,
             state: &state,
-            layout: self.1,
+            layout: layout,
             root_units: state.root.as_os_str().encode_wide().count(),
             known: HashMap::new(),
         };
@@ -651,13 +669,13 @@ impl Snapshot {
         if missing_gram {
             return Ok(state.revision);
         }
-        if self.1 != PostingLayout::Rows && (prefix_range.is_some() || !ranked_grams.is_empty()) {
-            query_blocks::visit(&view, &folded, prefix_range, &ranked_grams, self.1, visit_node)?;
+        if layout != PostingLayout::Rows && (prefix_range.is_some() || !ranked_grams.is_empty()) {
+            query_blocks::visit(&view, &folded, prefix_range, &ranked_grams, layout, visit_node)?;
             return Ok(state.revision);
         }
 
         let ascii = bytes.first().copied().filter(|byte|
-            self.1 == PostingLayout::Compact && bytes.len() == 1 && byte.is_ascii_alphanumeric(),
+            layout == PostingLayout::Compact && bytes.len() == 1 && byte.is_ascii_alphanumeric(),
         );
         let sql = if prefix_range.is_some() {
             "SELECT n.id, n.parent, n.name, n.attributes FROM postings AS p
@@ -675,7 +693,7 @@ impl Snapshot {
              ORDER BY id".to_owned()
         } else if ranked_grams.is_empty() {
             format!("SELECT id, parent, name, attributes FROM nodes WHERE instr({}, ?1) > 0 ORDER BY id",
-                self.1.search_text())
+                layout.search_text())
         } else {
             let mut sql =
                 String::from("SELECT n.id, n.parent, n.name, n.attributes FROM postings AS p0");
@@ -711,7 +729,7 @@ impl Snapshot {
             let node = Node {
                 id: row.get::<_, i64>(0)? as u64,
                 parent: row.get::<_, i64>(1)? as u64,
-                name: self.1.filename(row.get_ref(2)?.as_blob()?)?,
+                name: layout.filename(row.get_ref(2)?.as_blob()?)?,
                 attributes: row.get(3)?,
             };
             if !visit_node(node)? { break; }

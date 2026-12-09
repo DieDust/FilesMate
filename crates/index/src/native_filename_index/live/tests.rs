@@ -173,7 +173,7 @@ fn filename_watch_ignores_content_and_times_and_reports_names_and_attributes() {
     assert!(!saw_content);
 }
 
-fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
+pub(super) fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
     let mut db = create(&root.storage).unwrap();
     db.execute_batch("CREATE TABLE live_format (id INTEGER PRIMARY KEY);")
         .unwrap();
@@ -239,7 +239,7 @@ fn legacy_cache(root: &LiveRoot, directory: FileId, version: i32) {
                 directory,
                 excluded: Vec::new(),
                 journal_volume: None,
-                network: false,
+                network: root.refresh_policy.is_network(),
                 last_synced_unix_ms: None,
             },
             checkpoint: None,
@@ -258,7 +258,6 @@ fn obsolete_live_cache_is_replaced_from_disk_in_the_same_storage() {
         BLOCK_LIVE_FORMAT_VERSION,
         TRIGRAM_LIVE_FORMAT_VERSION,
         PREVIOUS_LIVE_FORMAT_VERSION,
-        COMPACT_V6_LIVE_FORMAT_VERSION,
     ] {
         let fixture = Fixture::new();
         let root = fixture.root("upgrade-source");

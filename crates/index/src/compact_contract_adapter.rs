@@ -168,6 +168,16 @@ pub fn native_entry_plan_terms(
     }
     terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     terms.dedup();
+    // These are only candidate hints. The full expression still decides
+    // matches when a long valid query exceeds the packed lookup budget.
+    let mut remaining = 2048;
+    terms.retain(|term| {
+        if term.len() > 1024 || term.len() > remaining {
+            return false;
+        }
+        remaining -= term.len();
+        true
+    });
     let (year, month, day) = fm_platform_windows::local_today();
     let calendar = CapturedCalendar::capture(query, &format!("{year:04}-{month:02}-{day:02}"))?;
     let predicate = prepare(expression, Some(&calendar))?;

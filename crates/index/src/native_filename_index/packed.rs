@@ -383,7 +383,7 @@ fn lz4_decompress_block(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> i
     }
     out.clear();
     if out.capacity() < expected_len {
-        out.reserve(expected_len - out.capacity());
+        out.reserve(expected_len);
     }
     let mut ip = 0usize;
     let slen = src.len();
@@ -448,7 +448,7 @@ fn lz4_decompress_block(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> i
         } else {
             // Overlapping RLE-style copy (period = offset).
             let mut remaining = match_len;
-            let mut cur_start = start;
+            let cur_start = start;
             let mut cur_span = offset;
             while remaining > 0 {
                 let take = remaining.min(cur_span);
@@ -2361,8 +2361,7 @@ mod tests {
         let out_dir = PathBuf::from(
             std::env::var("FM_BENCH_OUT_DIR").expect("set FM_BENCH_OUT_DIR to temp output directory"),
         );
-        let _ = std::fs::remove_dir_all(&out_dir);
-        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir(&out_dir).expect("FM_BENCH_OUT_DIR must be a new directory");
 
         let src_db_path = src_dir.join(super::super::DATABASE);
         let src_wal_path = src_dir.join(format!("{}-wal", super::super::DATABASE));
@@ -2609,6 +2608,5 @@ mod tests {
         }
         drop(v6_snap);
         drop(v7_snap);
-        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

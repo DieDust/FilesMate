@@ -34,34 +34,10 @@ debug = 0
 incremental = false
 
 [profile.release]
-opt-level = "s"
+opt-level = 2
 debug = 0
-strip = "symbols"
+strip = "debuginfo"
 incremental = false
-
-[profile.release.package.fm-index]
-opt-level = 3
-
-[profile.release.package.fm-query]
-opt-level = 3
-
-[profile.release.package.fm-directory]
-opt-level = 3
-
-[profile.release.package.libsqlite3-sys]
-opt-level = 3
-
-[profile.release.package.rusqlite]
-opt-level = 3
-
-[profile.release.package.memchr]
-opt-level = 3
-
-[profile.release.package.flate2]
-opt-level = 3
-
-[profile.release.package.image]
-opt-level = 3
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
