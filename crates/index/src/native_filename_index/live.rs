@@ -1390,12 +1390,15 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             if wal_pages > 0 {
                 shared.edit(|mail| mail[index].wal.record(wal_pages, now));
             }
-            // All work on this index storage drive shares the same cooldown.
-            storage_available = now + if replay_pending {
+            let cooldown = if replay_pending {
                 pacing::replay_delay(disk_busy)
+            } else if saved_baseline && completed.as_ref().is_some_and(Result::is_ok) {
+                // Baseline saves share one background writer for this drive.
+                Duration::ZERO
             } else {
                 pacing::io_delay(now.duration_since(started), capacity_pressure)
             };
+            storage_available = now + cooldown;
             if io_budget::volume_cancelled() {
                 shared.edit(|mail| {
                     let slot = &mut mail[index];

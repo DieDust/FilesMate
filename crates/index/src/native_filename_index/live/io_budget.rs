@@ -78,6 +78,10 @@ pub(super) fn enter(shared: Arc<Shared>) -> WriterScope {
     WriterScope(WRITER.replace(Some(shared)))
 }
 
+pub(super) fn suspend_rate_limit() -> WriterScope {
+    WriterScope(WRITER.take())
+}
+
 impl Drop for WriterScope {
     fn drop(&mut self) {
         WRITER.replace(self.0.take());
@@ -310,6 +314,22 @@ unsafe extern "C" fn no_unfetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_build_restores_the_writer_budget_on_exit() {
+        let shared = Arc::new(Shared {
+            stop: std::sync::atomic::AtomicBool::new(false),
+            wake: std::sync::Condvar::new(),
+            state: Mutex::new(Vec::new()),
+        });
+        let _writer = enter(shared.clone());
+        {
+            let _initial_build = suspend_rate_limit();
+            assert!(WRITER.with(|writer| writer.borrow().is_none()));
+        }
+        assert!(WRITER.with(|writer| writer.borrow().as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &shared))));
+    }
 
     #[test]
     fn reservations_share_a_bounded_burst_and_keep_the_remaining_debt() {

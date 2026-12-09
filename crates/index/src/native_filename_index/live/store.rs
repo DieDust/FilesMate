@@ -221,6 +221,9 @@ pub(super) fn publish(
         .map_err(|error| at_path("Could not inspect index source", root, error))?;
     let (mut db, empty_at_open) = writer_connection(scope, directory, &shared)
         .map_err(|error| at_path("Could not open index storage for writing", storage, error))?;
+    // Let Windows schedule the first local build at background priority.
+    // Restoring the budget on exit keeps later updates paced on this writer.
+    let _first_build = (empty_at_open && !scope.is_network()).then(io_budget::suspend_rate_limit);
     db.progress_handler(
         4096,
         Some({
