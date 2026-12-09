@@ -35,7 +35,7 @@ const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 const GRAM_ENC_GAPS: u8 = 0;
 const GRAM_ENC_BITMAP: u8 = 1;
 const GRAM3_FLAG: i64 = 0x0100_0000;
-const PACK_INMEM_FILE_BYTES: usize = 768 * 1024 * 1024;
+const PACK_INMEM_FILE_BYTES: usize = 384 * 1024 * 1024;
 const DIR_FRN_BLOCK_ENTRIES: usize = 4096;
 const BLOCK_CACHE_SLOTS: usize = 96;
 const PARENT_PATH_CACHE_LIMIT: usize = 16_384;
@@ -2031,8 +2031,12 @@ impl<'db, 'state> DirFrnPathResolver<'db, 'state> {
             })
             .transpose()?;
         let mut paths = PackedParentPaths::new(db, state, tombstones, meta.dir_blocks_end)?;
-        let live_cnt: i64 = db.query_row("SELECT count(*) FROM live_nodes", [], |r| r.get(0))?;
-        paths.has_live_nodes = live_cnt > 0;
+        let has_live: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM live_nodes)",
+            [],
+            |r| r.get(0),
+        )?;
+        paths.has_live_nodes = has_live;
         Ok(Self {
             has_table: has_blocks,
             fetch_live_frn,

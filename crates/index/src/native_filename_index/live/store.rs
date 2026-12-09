@@ -510,6 +510,7 @@ pub(super) fn publish(
                     journal_volume: cursor.as_ref().map(|cursor| cursor.volume.clone()),
                     network: scope.is_network(),
                     last_synced_unix_ms: synced_at,
+                    pending_rescan_dirs: Vec::new(),
                 },
                 checkpoint: cursor.as_ref().map(cursor_key),
                 revision,
@@ -569,17 +570,25 @@ pub(super) fn publish(
     Ok(Publication { skipped, checkpoint: cursor, observed_parents })
 }
 
+pub(super) struct OverlayFlushOutcome {
+    pub changed: bool,
+    pub failed_rescan_dirs: Vec<(PathBuf, u8)>,
+}
+
 /// Atomically flush an accumulated in-memory `LiveOverlay` into SQLite in one transaction.
 pub(super) fn flush_overlay(
     scope: &Scope,
     index: usize,
     shared: &Shared,
     flush: &overlay::OverlayFlush,
-) -> Result<()> {
+) -> Result<OverlayFlushOutcome> {
     let directory = scope.inspect_root()?;
     let (mut db, fresh) = writer_connection(scope, directory, shared)?;
     if fresh {
-        return Ok(());
+        return Ok(OverlayFlushOutcome {
+            changed: false,
+            failed_rescan_dirs: Vec::new(),
+        });
     }
     // Keep incremental overlay reconciliation strictly in RAM (zero %TEMP%\etilqs_* disk churn)
     // and avoid per-commit full disk fsyncs in WAL mode (crash-safe: USN cursor rolls back
@@ -587,7 +596,10 @@ pub(super) fn flush_overlay(
     db.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(mut saved) = persisted(&tx)? else {
-        return Ok(());
+        return Ok(OverlayFlushOutcome {
+            changed: false,
+            failed_rescan_dirs: Vec::new(),
+        });
     };
     if !compatible(&saved, scope, directory) {
         return Err("Native index source changed before overlay flush".into());
@@ -598,6 +610,7 @@ pub(super) fn flush_overlay(
         mft_baseline::OverlayFlushStats {
             node_delta: 0,
             changed: false,
+            failed_rescan_dirs: Vec::new(),
         }
     };
     let next_entries = saved
@@ -611,8 +624,18 @@ pub(super) fn flush_overlay(
             .ok_or("Native index revision overflow")?;
     }
     saved.indexed_entries = Some(next_entries);
-    if let Source::Live { journal_volume, .. } = &mut saved.source {
+    if let Source::Live {
+        journal_volume,
+        pending_rescan_dirs,
+        ..
+    } = &mut saved.source
+    {
         *journal_volume = Some(flush.cursor.volume.clone());
+        *pending_rescan_dirs = stats
+            .failed_rescan_dirs
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
     }
     saved.checkpoint = Some(Checkpoint {
         journal_id: flush.cursor.journal_id,
@@ -630,7 +653,10 @@ pub(super) fn flush_overlay(
             mail.set_posting_backlog(posting_backlog, Instant::now());
         }
     });
-    Ok(())
+    Ok(OverlayFlushOutcome {
+        changed: stats.changed,
+        failed_rescan_dirs: stats.failed_rescan_dirs,
+    })
 }
 
 pub(super) fn prepare_reconciliation(db: &Connection) -> Result<()> {
@@ -642,6 +668,16 @@ pub(super) fn prepare_reconciliation(db: &Connection) -> Result<()> {
          PRAGMA temp.cache_size = -8192;",
     )?;
     Ok(())
+}
+
+pub(super) fn saved_pending_rescan_dirs(state: &State) -> Vec<PathBuf> {
+    match &state.source {
+        Source::Live {
+            pending_rescan_dirs,
+            ..
+        } => pending_rescan_dirs.clone(),
+        _ => Vec::new(),
+    }
 }
 
 pub(super) fn saved_cursor(state: &State) -> Option<Cursor> {

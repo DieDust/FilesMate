@@ -162,6 +162,7 @@ pub(super) fn build_from_source(
                 journal_volume: Some(start_info.volume.clone()),
                 network: false,
                 last_synced_unix_ms: None,
+                pending_rescan_dirs: Vec::new(),
             },
             checkpoint: Some(super::Checkpoint {
                 journal_id: start_cursor.journal_id,
@@ -251,6 +252,7 @@ pub(super) fn build_from_source(
 pub(super) struct OverlayFlushStats {
     pub node_delta: i64,
     pub changed: bool,
+    pub failed_rescan_dirs: Vec<(PathBuf, u8)>,
 }
 
 /// Apply an `OverlayFlush` inside an already-open SQLite write transaction!
@@ -351,7 +353,7 @@ pub(super) fn apply_overlay_flush_tx(
                     upsert_dir_frn.execute(params![mv.frn as i64, node_id as i64])?;
                 }
                 dir_cache.insert(mv.to.clone(), node_id);
-                extra_rescan_dirs.push(mv.to.clone());
+                extra_rescan_dirs.push((mv.to.clone(), 0));
             }
         }
     }
@@ -467,9 +469,10 @@ pub(super) fn apply_overlay_flush_tx(
     }
 
     // 4. Walk any directories moved into indexed scope from outside (rare).
-    // Never abort the entire overlay flush on transient sharing/cloud/lock errors on one folder,
-    // which previously triggered a full multi-million-file MFT rebuild!
-    for dir in extra_rescan_dirs {
+    // Never silently drop directories that fail transiently (e.g. sharing locks): return them in
+    // `failed_rescan_dirs` so the caller re-queues them for bounded retry (or promotes to MFT rescan).
+    let mut failed_rescan_dirs = Vec::new();
+    for (dir, attempts) in extra_rescan_dirs {
         shared.checkpoint()?;
         if !dir.is_dir() || scope.excluded(&dir) {
             continue;
@@ -489,8 +492,11 @@ pub(super) fn apply_overlay_flush_tx(
                 )
                 .is_err()
             {
-                // Propagate stop/volume-unmount interrupts; ignore transient folder locks.
+                // Propagate stop/volume-unmount interrupts; otherwise schedule bounded retry!
                 shared.checkpoint()?;
+                if dir.is_dir() {
+                    failed_rescan_dirs.push((dir, attempts));
+                }
             }
         }
     }
@@ -501,7 +507,11 @@ pub(super) fn apply_overlay_flush_tx(
     drop(delete_dir_frn);
     drop(writer);
     db.execute_batch("DROP TABLE IF EXISTS live_seen;")?;
-    Ok(OverlayFlushStats { node_delta, changed })
+    Ok(OverlayFlushStats {
+        node_delta,
+        changed,
+        failed_rescan_dirs,
+    })
 }
 
 #[cfg(test)]
@@ -757,6 +767,7 @@ mod tests {
                         journal_volume: Some(vol.clone()),
                         network: false,
                         last_synced_unix_ms: None,
+                        pending_rescan_dirs: Vec::new(),
                     },
                     checkpoint: Some(super::super::Checkpoint {
                         journal_id: b.cursor.journal_id,

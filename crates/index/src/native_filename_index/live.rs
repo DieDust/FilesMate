@@ -959,18 +959,13 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
                 }
                 continue;
             }
-            // When privileged/service NTFS USN streaming is active for this drive — or when a
-            // whole NTFS drive is awaiting NTFS service authorization — do not keep a legacy
-            // ReadDirectoryChangesW handle open.
+            // Whole NTFS drives exclusively use the fast MFT + USN watcher (`ntfs_usn.rs`),
+            // never legacy `ReadDirectoryChangesW` handles — avoid polling the Named Pipe every 80ms!
             let (ntfs_usn_active, ntfs_volume) = {
                 let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 (guard[index].overlay.active, guard[index].status.ntfs_volume)
             };
-            if ntfs_usn_active
-                || (scope.is_whole_drive()
-                    && ntfs_volume
-                    && mft_baseline::ntfs_fast_available(scope).is_none())
-            {
+            if ntfs_usn_active || (scope.is_whole_drive() && ntfs_volume) {
                 if watch.is_some() {
                     *watch = None;
                 }
@@ -1287,6 +1282,7 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
         .map(|_| journal::Recovery::default())
         .collect::<Vec<_>>();
     let mut scan_skips = vec![0u64; scopes.len()];
+    let mut ntfs_fast_retry_at = vec![Instant::now(); scopes.len()];
     let mut activity = None;
     let mut storage_available = Instant::now();
     let mut first_source = 0;
@@ -1362,17 +1358,26 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 let first_local_build = !mail.status.ready && !scope.is_network();
                 // Whole NTFS volumes exclusively use the fast MFT + USN engine — never fall back
                 // to slow unprivileged ReadDir crawling when the NTFS service is awaiting authorization.
-                if scope.is_whole_drive()
+                // Skip probing the Named Pipe completely once the real-time overlay is active, and
+                // throttle authorization wait probes to once per 10s instead of every 250ms!
+                if !mail.overlay.active
+                    && scope.is_whole_drive()
                     && mail.status.ntfs_volume
-                    && mft_baseline::ntfs_fast_available(scope).is_none()
+                    && (mail.wants_reconcile(continuing, &schedules[index], now) || !mail.status.ready)
                 {
-                    if !mail.status.ready {
-                        mail.status.scanning = false;
-                        mail.status.phase = LivePhase::Retrying;
-                        mail.status.detail =
-                            Some("需要授权启用 NTFS 极速索引服务以建立全盘索引".into());
+                    if now < ntfs_fast_retry_at[index] {
+                        return None;
                     }
-                    return None;
+                    if mft_baseline::ntfs_fast_available(scope).is_none() {
+                        ntfs_fast_retry_at[index] = now + Duration::from_secs(10);
+                        if !mail.status.ready {
+                            mail.status.scanning = false;
+                            mail.status.phase = LivePhase::Retrying;
+                            mail.status.detail =
+                                Some("需要授权启用 NTFS 极速索引服务以建立全盘索引".into());
+                        }
+                        return None;
+                    }
                 }
                 if mail.wants_reconcile(continuing, &schedules[index], now) {
                     if defer_full && recovery[index].waiting_for_full() {
@@ -1481,19 +1486,46 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 }
                 Work::Update(batch, false) => store::update(scope, Job::Changes(batch), index, shared.clone()),
                 Work::FlushOverlay(flush) => {
+                    if flush.rescan_overflow {
+                        shared.edit(|mailboxes| {
+                            let mail = &mut mailboxes[index];
+                            mail.in_flight_overlay = None;
+                            mail.overlay.reset();
+                            mail.overlay_pressure = false;
+                            mail.force_full = true;
+                            mail.require_rescan();
+                            mail.immediate = true;
+                        });
+                        return None;
+                    }
                     let result = store::flush_overlay(scope, index, shared, &flush);
                     let interrupted = shared.interrupted();
                     let finished_at = Instant::now();
                     shared.edit(|mailboxes| {
                         let mail = &mut mailboxes[index];
                         mail.in_flight_overlay = None;
-                        if result.is_ok() {
-                            mail.overlay.commit_flush(flush.cursor.clone(), finished_at);
-                            mail.overlay_pressure = false;
-                        } else if !interrupted {
-                            mail.overlay.reset();
-                            mail.overlay_pressure = false;
-                            mail.require_rescan();
+                        match result {
+                            Ok(outcome) => {
+                                mail.overlay.commit_flush(
+                                    flush.cursor.clone(),
+                                    finished_at,
+                                    outcome.changed,
+                                );
+                                if !outcome.failed_rescan_dirs.is_empty() {
+                                    mail.overlay.requeue_failed_rescan_dirs(
+                                        scope,
+                                        outcome.failed_rescan_dirs,
+                                        finished_at,
+                                    );
+                                }
+                                mail.overlay_pressure = false;
+                            }
+                            Err(_) if !interrupted => {
+                                mail.overlay.reset();
+                                mail.overlay_pressure = false;
+                                mail.require_rescan();
+                            }
+                            Err(_) => {}
                         }
                     });
                     return None;
@@ -1739,10 +1771,16 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 mailboxes[index].overlay.take_flush().map(Arc::new)
             });
             if let Some(flush) = pending_flush {
-                if store::flush_overlay(&scopes[index], index, &shutdown_shared, &flush).is_ok() {
+                if let Ok(outcome) =
+                    store::flush_overlay(&scopes[index], index, &shutdown_shared, &flush)
+                {
                     let now = Instant::now();
                     shared.edit(|mailboxes| {
-                        mailboxes[index].overlay.commit_flush(flush.cursor.clone(), now);
+                        mailboxes[index].overlay.commit_flush(
+                            flush.cursor.clone(),
+                            now,
+                            outcome.changed,
+                        );
                     });
                 }
             } else {

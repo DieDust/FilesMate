@@ -7,16 +7,16 @@
 //! the service stops or is unavailable.
 
 use super::{
-    LivePhase, NtfsIndexMode, Result, Scope, Shared, Snapshot,
+    LivePhase, NtfsIndexMode, Result, Scope, Shared, Snapshot, State,
     mft_baseline::{source_mode, whole_drive_letter},
-    overlay::REALTIME_USN_MASK,
-    packed, store,
+    overlay::{REALTIME_USN_MASK, USN_REASON_FILE_CREATE},
+    packed, physical_directory, store,
 };
-use fm_platform_windows::ntfs_service::NtfsSource;
+use fm_platform_windows::ntfs_service::{NtfsSource, UsnStreamBatch};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -24,13 +24,227 @@ use std::{
 const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const READ_WAIT_MS: u32 = 2_000;
 const BURST_COALESCE_DELAY: Duration = Duration::from_millis(150);
-const FRN_CACHE_LIMIT: usize = 4_096;
+const INDEX_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_CONSECUTIVE_INDEX_ERRORS: usize = 10;
+const FRN_CACHE_LIMIT: usize = 1_024;
 const CAPACITY_POLL_DIRTY_INTERVAL: Duration = Duration::from_secs(30);
 const CAPACITY_POLL_IDLE_INTERVAL: Duration = Duration::from_secs(300);
 const IDLE_CACHE_RELEASE: Duration = Duration::from_secs(20);
 const IDLE_SNAPSHOT_CLOSE: Duration = Duration::from_secs(60);
 const ERROR_JOURNAL_NOT_ACTIVE: i32 = 1179;
 const ERROR_JOURNAL_ENTRY_DELETED: i32 = 1181;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApplyOutcome {
+    Inactive,
+    RetryNeeded,
+    EmptyIdle,
+    EmptyAdvanced { wake_writer: bool },
+    Applied { applied: usize, wake_writer: bool },
+}
+
+/// Atomically pre-resolve every durable parent FRN required by `batch` BEFORE mutating
+/// `LiveOverlay` or advancing `*next_usn`:
+/// - Empty USN batches (`batch.records.is_empty()`) advance the in-memory cursor directly
+///   without ever opening SQLite or resolving FRNs.
+/// - Any `open_snapshot` or `resolve_missing` error returns `Err(...)` BEFORE touching
+///   `LiveOverlay` and WITHOUT advancing `*next_usn`, eliminating partial-batch mutations
+///   and silent cursor skipping on index read errors.
+/// - If a concurrent `FlushOverlay` commits (`flush_generation` changes) between pre-resolve
+///   and overlay apply, returns `ApplyOutcome::RetryNeeded` without mutation or cursor advance.
+#[allow(clippy::too_many_arguments)]
+fn apply_usn_batch_atomic<S>(
+    index: usize,
+    scope: &Scope,
+    shared: &Shared,
+    batch: &UsnStreamBatch,
+    next_usn: &mut i64,
+    now: Instant,
+    reader_state: &mut Option<S>,
+    frn_path_cache: &mut HashMap<u64, Option<PathBuf>>,
+    cached_flush_gen: &mut u64,
+    mut open_snapshot: impl FnMut(&Path) -> Result<S>,
+    mut resolve_missing: impl FnMut(&S, &[u64]) -> Result<Vec<(u64, Option<PathBuf>)>>,
+) -> Result<ApplyOutcome> {
+    if batch.records.is_empty() {
+        if batch.next_usn > *next_usn {
+            let advance = batch.next_usn;
+            let (active, wake_writer) = {
+                let mut mailboxes = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mail = &mut mailboxes[index];
+                if mail.overlay.active {
+                    mail.overlay.advance_cursor_only(advance, now);
+                    (true, mail.overlay.should_flush(now, mail.overlay_pressure))
+                } else {
+                    (false, false)
+                }
+            };
+            if !active {
+                return Ok(ApplyOutcome::Inactive);
+            }
+            *next_usn = advance;
+            return Ok(ApplyOutcome::EmptyAdvanced { wake_writer });
+        }
+        return Ok(ApplyOutcome::EmptyIdle);
+    }
+
+    // Phase A (read-only lock, zero mutation):
+    // 1. Defer the entire batch if a structural `in_flight_overlay` is currently committing!
+    //    `take_flush()` already drained `live_dir_frns` before SQLite committed, so reading
+    //    SQLite right now would return `Ok(None)` for newly created directories and lose files!
+    // 2. Otherwise collect every durable parent FRN missing from RAM caches.
+    enum PhaseA {
+        Inactive,
+        DeferForFlush,
+        Ready { flush_gen: u64, missing: Vec<u64> },
+    }
+    let phase_a = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mail = &state[index];
+        if !mail.overlay.active {
+            PhaseA::Inactive
+        } else if mail
+            .in_flight_overlay
+            .as_ref()
+            .is_some_and(|f| f.has_structural_changes())
+        {
+            PhaseA::DeferForFlush
+        } else {
+            let flush_gen = mail.overlay.flush_generation;
+            let flush_invalidated = flush_gen != *cached_flush_gen;
+            let mut batch_created_dirs = HashSet::new();
+            let mut missing_set = HashSet::new();
+            let mut missing = Vec::new();
+            for rec in &batch.records {
+                if rec.frn & 0x0000_ffff_ffff_ffff < 16 || rec.name.is_empty() {
+                    continue;
+                }
+                let pfrn = rec.parent_frn;
+                let known_in_ram = !flush_invalidated && frn_path_cache.contains_key(&pfrn)
+                    || mail.overlay.live_dir_frns.contains_key(&pfrn)
+                    || mail.overlay.deleted_dir_frns.contains(&pfrn)
+                    || batch_created_dirs.contains(&pfrn);
+                if !known_in_ram && missing_set.insert(pfrn) {
+                    missing.push(pfrn);
+                }
+                if rec.reason & USN_REASON_FILE_CREATE != 0 && physical_directory(rec.attributes) {
+                    batch_created_dirs.insert(rec.frn);
+                }
+            }
+            PhaseA::Ready { flush_gen, missing }
+        }
+    };
+    let (cur_flush_gen, missing_frns) = match phase_a {
+        PhaseA::Inactive => return Ok(ApplyOutcome::Inactive),
+        PhaseA::DeferForFlush => return Ok(ApplyOutcome::RetryNeeded),
+        PhaseA::Ready { flush_gen, missing } => (flush_gen, missing),
+    };
+    if cur_flush_gen != *cached_flush_gen {
+        frn_path_cache.clear();
+        *reader_state = None;
+        *cached_flush_gen = cur_flush_gen;
+    }
+
+    // Phase B (outside mutex): resolve ALL missing FRNs into `batch_resolved` BEFORE mutating
+    // `LiveOverlay` or evicting `frn_path_cache`!
+    // - Any open/read error aborts here cleanly with ZERO overlay mutations & ZERO cursor advance.
+    // - Existing `frn_path_cache` entries judged as hits in Phase A remain intact through Phase C!
+    let mut batch_resolved = HashMap::<u64, Option<PathBuf>>::new();
+    if !missing_frns.is_empty() {
+        if reader_state.is_none() {
+            let opened = open_snapshot(&scope.root.storage)?;
+            *reader_state = Some(opened);
+        }
+        let resolved = match resolve_missing(
+            reader_state.as_ref().expect("reader_state opened"),
+            &missing_frns,
+        ) {
+            Ok(pairs) => pairs,
+            Err(err) => {
+                // Drop possibly stale/broken reader so the retry reopens cleanly.
+                *reader_state = None;
+                return Err(err);
+            }
+        };
+        for (frn, path) in resolved {
+            batch_resolved.insert(frn, path);
+        }
+    }
+
+    // Phase C (single atomic in-RAM mutation): apply records using pure in-memory lookups.
+    let advance = batch.next_usn.max(*next_usn);
+    let outcome = {
+        let mut mailboxes = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mail = &mut mailboxes[index];
+        if !mail.overlay.active {
+            ApplyOutcome::Inactive
+        } else if mail.overlay.flush_generation != cur_flush_gen
+            || mail
+                .in_flight_overlay
+                .as_ref()
+                .is_some_and(|f| f.has_structural_changes())
+        {
+            // A structural overlay flush started or committed while we resolved outside the mutex:
+            // retry cleanly once it commits, with ZERO partial mutation and ZERO cache pollution!
+            ApplyOutcome::RetryNeeded
+        } else {
+            let applied = mail.overlay.apply_records(
+                scope,
+                &batch.records,
+                advance,
+                now,
+                |frn| {
+                    if let Some(found) = batch_resolved.get(&frn) {
+                        return Ok(found.clone());
+                    }
+                    Ok(frn_path_cache.get(&frn).cloned().flatten())
+                },
+            )?;
+            if applied > 0 {
+                mail.revision = mail.revision.saturating_add(1);
+            }
+            let wake_writer = mail.overlay.should_flush(now, mail.overlay_pressure);
+            ApplyOutcome::Applied {
+                applied,
+                wake_writer,
+            }
+        }
+    };
+    if matches!(outcome, ApplyOutcome::Applied { .. }) {
+        *next_usn = advance;
+        // Evict/merge `frn_path_cache` ONLY AFTER the entire batch has been applied, so Phase-A
+        // cache hits are never dropped mid-batch!
+        if !batch_resolved.is_empty() {
+            if frn_path_cache.len().saturating_add(batch_resolved.len()) > FRN_CACHE_LIMIT {
+                frn_path_cache.clear();
+            }
+            for (frn, path) in batch_resolved.into_iter().take(FRN_CACHE_LIMIT) {
+                frn_path_cache.insert(frn, path);
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn open_reader_state(storage: &Path) -> Result<(Snapshot, State, HashSet<u64>)> {
+    let snap = Snapshot::open(storage)?;
+    let st = super::state(&snap.0)?;
+    let tb = packed::load_tombstones(&snap.0)?;
+    Ok((snap, st, tb))
+}
+
+fn resolve_frns_from_snapshot(
+    reader: &(Snapshot, State, HashSet<u64>),
+    missing: &[u64],
+) -> Result<Vec<(u64, Option<PathBuf>)>> {
+    let (snap, st, tb) = reader;
+    let mut resolver = packed::DirFrnPathResolver::new(&snap.0, st, tb)?;
+    let mut out = Vec::with_capacity(missing.len());
+    for &frn in missing {
+        out.push((frn, resolver.resolve_dir_path(frn)?));
+    }
+    Ok(out)
+}
 
 fn is_journal_gap(err: &io::Error) -> bool {
     matches!(
@@ -122,10 +336,17 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             continue;
         }
 
-        // Activate real-time overlay mode!
+        // Activate real-time overlay mode and re-queue any persisted pending rescan dirs!
+        let persisted_rescans = store::saved_pending_rescan_dirs(&saved_state);
+        let activate_now = Instant::now();
         let (mut next_usn, mut cached_flush_gen) = shared.edit(|mailboxes| {
             let mail = &mut mailboxes[index];
             mail.overlay.activate(durable_cursor.clone());
+            for dir in persisted_rescans {
+                if dir.is_dir() && !scope.excluded(&dir) {
+                    mail.overlay.queue_rescan_dir(scope, dir, 0, activate_now);
+                }
+            }
             mail.status.ntfs_mode = mode;
             mail.watching = Some(true);
             mail.status.watching = true;
@@ -142,6 +363,7 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
         let mut last_activity = Instant::now();
         let mut next_capacity_check = Instant::now() + CAPACITY_POLL_IDLE_INTERVAL;
         let mut cache_released = false;
+        let mut consecutive_index_errors = 0usize;
 
         while !shared.stopped() {
             let rescan_requested = {
@@ -164,137 +386,86 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             match read_res {
                 Ok(batch) => {
                     let now = Instant::now();
-                    if !batch.records.is_empty() {
-                        last_activity = now;
-                        cache_released = false;
-                        let (active, cur_flush_gen) = {
-                            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            let mail = &state[index];
-                            (mail.overlay.active, mail.overlay.flush_generation)
-                        };
-                        if !active {
-                            break;
+                    match apply_usn_batch_atomic(
+                        index,
+                        scope,
+                        shared,
+                        &batch,
+                        &mut next_usn,
+                        now,
+                        &mut reader_state,
+                        &mut frn_path_cache,
+                        &mut cached_flush_gen,
+                        open_reader_state,
+                        resolve_frns_from_snapshot,
+                    ) {
+                        Ok(ApplyOutcome::Inactive) => break,
+                        Ok(ApplyOutcome::RetryNeeded) => {
+                            // Structural flush in flight or just committed; wait briefly and retry
+                            // the exact same `next_usn` batch once the transaction finishes!
+                            sleep_interruptible(shared, Duration::from_millis(25));
+                            continue;
                         }
-                        if cur_flush_gen != cached_flush_gen {
-                            frn_path_cache.clear();
-                            reader_state = None;
-                            cached_flush_gen = cur_flush_gen;
-                        }
-                        let needs_snapshot = reader_state.is_none()
-                            && batch
-                                .records
-                                .iter()
-                                .any(|r| !frn_path_cache.contains_key(&r.parent_frn));
-                        if needs_snapshot
-                            && let Ok(snap) = Snapshot::open(&scope.root.storage)
-                            && let Ok(st) = super::state(&snap.0)
-                            && let Ok(tb) = packed::load_tombstones(&snap.0)
-                        {
-                            reader_state = Some((snap, st, tb));
-                        }
-
-                        let advance = batch.next_usn.max(next_usn);
-                        let (apply_res, wake_writer) = {
-                            let mut mailboxes =
-                                shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            let mail = &mut mailboxes[index];
-                            if !mail.overlay.active {
-                                (Ok(0), false)
-                            } else {
-                                // Build DirFrnPathResolver lazily ONLY on an FRN cache miss!
-                                // 99.5%+ of batches hit RAM and run ZERO SQLite queries / LZ4 decodes.
-                                let mut lazy_resolver: Option<packed::DirFrnPathResolver<'_, '_>> =
-                                    None;
-                                let res = mail.overlay.apply_records(
-                                    scope,
-                                    &batch.records,
-                                    advance,
-                                    now,
-                                    |frn| {
-                                        if let Some(cached) = frn_path_cache.get(&frn) {
-                                            return Ok(cached.clone());
-                                        }
-                                        let Some((snap, st, tb)) = &reader_state else {
-                                            return Ok(None);
-                                        };
-                                        let resolver = match &mut lazy_resolver {
-                                            Some(r) => r,
-                                            None => lazy_resolver.insert(
-                                                packed::DirFrnPathResolver::new(&snap.0, st, tb)?,
-                                            ),
-                                        };
-                                        let resolved = resolver.resolve_dir_path(frn)?;
-                                        if frn_path_cache.len() >= FRN_CACHE_LIMIT {
-                                            frn_path_cache.clear();
-                                        }
-                                        frn_path_cache.insert(frn, resolved.clone());
-                                        Ok(resolved)
-                                    },
-                                );
-                                if let Ok(applied) = &res
-                                    && *applied > 0
-                                {
-                                    mail.revision = mail.revision.saturating_add(1);
-                                }
-                                let wake =
-                                    mail.overlay.should_flush(now, mail.overlay_pressure);
-                                (res, wake)
-                            }
-                        };
-                        if wake_writer {
-                            shared.wake.notify_all();
-                        }
-                        if apply_res.is_ok() {
-                            next_usn = advance;
-                        }
-                        // Coalesce high-rate file bursts into ~6 kernel RPCs/sec instead of
-                        // waking per-file during large downloads, builds, or archive extracts.
-                        sleep_interruptible(shared, BURST_COALESCE_DELAY);
-                    } else {
-                        let advanced = batch.next_usn > next_usn;
-                        if advanced {
-                            // Pure non-filename journal traffic (DATA_OVERWRITE, BASIC_INFO_CHANGE,
-                            // CLOSE): advance cursor in RAM with ZERO SQLite reads or wake storms!
-                            let advance = batch.next_usn;
-                            let wake_writer = {
-                                let mut mailboxes =
-                                    shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                                let mail = &mut mailboxes[index];
-                                if mail.overlay.active {
-                                    mail.overlay.advance_cursor_only(advance, now);
-                                    mail.overlay.should_flush(now, mail.overlay_pressure)
-                                } else {
-                                    false
-                                }
-                            };
-                            next_usn = advance;
+                        Ok(ApplyOutcome::Applied { wake_writer, .. }) => {
+                            consecutive_index_errors = 0;
+                            last_activity = now;
+                            cache_released = false;
                             if wake_writer {
                                 shared.wake.notify_all();
                             }
-                        }
-
-                        if reader_state.is_some()
-                            && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
-                        {
-                            // Drop idle SQLite reader and FRN cache completely after 60s of zero
-                            // filename traffic so zero file handles or caches stay resident.
-                            reader_state = None;
-                            frn_path_cache.clear();
-                            frn_path_cache.shrink_to_fit();
-                            cache_released = true;
-                        } else if !cache_released
-                            && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE
-                        {
-                            if let Some((snap, _, _)) = &reader_state {
-                                let _ = snap.release_read_cache();
-                            }
-                            cache_released = true;
-                        }
-
-                        if advanced {
-                            // Throttle empty non-filename journal ticks during continuous disk I/O
-                            // by other apps (games, browsers, downloads) to ~6 RPCs/sec, 0% CPU.
                             sleep_interruptible(shared, BURST_COALESCE_DELAY);
+                        }
+                        Ok(ApplyOutcome::EmptyAdvanced { wake_writer }) => {
+                            consecutive_index_errors = 0;
+                            if wake_writer {
+                                shared.wake.notify_all();
+                            }
+                            if reader_state.is_some()
+                                && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
+                            {
+                                reader_state = None;
+                                frn_path_cache.clear();
+                                frn_path_cache.shrink_to_fit();
+                                cache_released = true;
+                            } else if !cache_released
+                                && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE
+                            {
+                                if let Some((snap, _, _)) = &reader_state {
+                                    let _ = snap.release_read_cache();
+                                }
+                                cache_released = true;
+                            }
+                            sleep_interruptible(shared, BURST_COALESCE_DELAY);
+                        }
+                        Ok(ApplyOutcome::EmptyIdle) => {
+                            consecutive_index_errors = 0;
+                            if reader_state.is_some()
+                                && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
+                            {
+                                reader_state = None;
+                                frn_path_cache.clear();
+                                frn_path_cache.shrink_to_fit();
+                                cache_released = true;
+                            } else if !cache_released
+                                && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE
+                            {
+                                if let Some((snap, _, _)) = &reader_state {
+                                    let _ = snap.release_read_cache();
+                                }
+                                cache_released = true;
+                            }
+                        }
+                        Err(_) => {
+                            // Index open/read failed BEFORE mutating LiveOverlay or advancing
+                            // `next_usn`: retry the EXACT SAME batch after a short backoff, or
+                            // escalate to a clean MFT rebuild if the store remains unreadable.
+                            consecutive_index_errors += 1;
+                            if consecutive_index_errors >= MAX_CONSECUTIVE_INDEX_ERRORS {
+                                request_mft_rebuild(shared, index);
+                                break;
+                            }
+                            sleep_interruptible(shared, INDEX_RETRY_DELAY);
+                            continue;
                         }
                     }
 
@@ -398,5 +569,467 @@ fn sleep_interruptible(shared: &Shared, duration: Duration) {
         }
         let step = (deadline - now).min(Duration::from_millis(200));
         thread::park_timeout(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        native_filename_index::{LiveRoot, live::Mailbox},
+        ntfs_backend::Cursor,
+    };
+    use fm_platform_windows::{ntfs::Volume, ntfs_service::UsnStreamRecord};
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    fn test_scope() -> Scope {
+        Scope::new(
+            LiveRoot::local(PathBuf::from(r"C:\"), PathBuf::from(r"Z:\store"), Vec::new()),
+            &HashSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn test_cursor(usn: i64) -> Cursor {
+        Cursor {
+            volume: Volume {
+                mount: PathBuf::from(r"C:\"),
+                guid: r"\\?\Volume{00000000-0000-0000-0000-000000000001}\".into(),
+                serial: 99,
+                filesystem: "NTFS".into(),
+            },
+            journal_id: 555,
+            next_usn: usn,
+        }
+    }
+
+    fn test_shared(scope: &Scope, start_usn: i64) -> Shared {
+        let mut mail = Mailbox::new(scope);
+        mail.overlay.activate(test_cursor(start_usn));
+        Shared {
+            stop: AtomicBool::new(false),
+            state: Mutex::new(vec![mail]),
+            wake: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn empty_usn_batches_never_reopen_sqlite_and_index_errors_retry_same_batch_atomically() {
+        let scope = test_scope();
+        let shared = test_shared(&scope, 1000);
+        let mut next_usn = 1000i64;
+        let mut reader_state: Option<u32> = None;
+        let mut frn_cache = HashMap::new();
+        let mut flush_gen = 0u64;
+        let now = Instant::now();
+
+        // 1. Empty USN batches with advancing cursor must NEVER call open_snapshot or resolve_missing.
+        let opens = AtomicUsize::new(0);
+        let resolves = AtomicUsize::new(0);
+        for step in 1..=50i64 {
+            let empty_batch = UsnStreamBatch {
+                next_usn: 1000 + step * 64,
+                records: Vec::new(),
+            };
+            let outcome = apply_usn_batch_atomic(
+                0,
+                &scope,
+                &shared,
+                &empty_batch,
+                &mut next_usn,
+                now,
+                &mut reader_state,
+                &mut frn_cache,
+                &mut flush_gen,
+                |_| {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(1u32)
+                },
+                |_, _| {
+                    resolves.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome, ApplyOutcome::EmptyAdvanced { wake_writer: false });
+            assert_eq!(next_usn, 1000 + step * 64);
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "empty USN batches must not reopen SQLite");
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert!(reader_state.is_none());
+
+        // 2. Snapshot open failure on non-empty batch must NOT advance `next_usn` or mutate overlay!
+        let dir_a = 0x100u64;
+        let dir_b = 0x200u64;
+        let batch = UsnStreamBatch {
+            next_usn: next_usn + 512,
+            records: vec![
+                UsnStreamRecord {
+                    frn: 0x1001,
+                    parent_frn: dir_a,
+                    usn: next_usn + 64,
+                    reason: USN_REASON_FILE_CREATE,
+                    attributes: 0x20,
+                    name: b"alpha.txt".to_vec(),
+                },
+                UsnStreamRecord {
+                    frn: 0x1002,
+                    parent_frn: dir_b,
+                    usn: next_usn + 128,
+                    reason: USN_REASON_FILE_CREATE,
+                    attributes: 0x20,
+                    name: b"beta.txt".to_vec(),
+                },
+            ],
+        };
+        let usn_before_err = next_usn;
+        let err_res = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| Err("simulated SQLite open busy".into()),
+            |_, _| Ok(Vec::new()),
+        );
+        assert!(err_res.is_err());
+        assert_eq!(next_usn, usn_before_err, "next_usn must NOT advance when Snapshot::open fails");
+        {
+            let guard = shared.state.lock().unwrap();
+            assert!(guard[0].overlay.paths.is_empty(), "overlay must have ZERO partial mutations");
+            assert_eq!(guard[0].revision, 0);
+        }
+
+        // 3. Mid-batch resolver failure (succeeds opening snapshot, fails resolving dir_b) must
+        //    also leave ZERO partial-batch mutations, drop broken reader_state, and keep next_usn!
+        let mid_err = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| Ok(2u32),
+            |_, missing| {
+                assert_eq!(missing.len(), 2);
+                Err("simulated mid-batch SQLite read error".into())
+            },
+        );
+        assert!(mid_err.is_err());
+        assert!(reader_state.is_none(), "broken reader_state must be dropped for clean retry");
+        assert_eq!(next_usn, usn_before_err, "next_usn must NOT advance on mid-batch resolve error");
+        assert!(frn_cache.is_empty(), "failed pre-resolve must not pollute frn_cache");
+        {
+            let guard = shared.state.lock().unwrap();
+            assert!(guard[0].overlay.paths.is_empty(), "no half-batch apply allowed");
+            assert_eq!(guard[0].revision, 0);
+        }
+
+        // 4. Retrying the exact same batch once SQLite is readable applies BOTH records atomically!
+        let ok_res = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| Ok(3u32),
+            |_, missing| {
+                let mut pairs = Vec::new();
+                for &frn in missing {
+                    let p = match frn {
+                        0x100 => Some(PathBuf::from(r"C:\DirA")),
+                        0x200 => Some(PathBuf::from(r"C:\DirB")),
+                        _ => None,
+                    };
+                    pairs.push((frn, p));
+                }
+                Ok(pairs)
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_res, ApplyOutcome::Applied { applied: 2, wake_writer: false });
+        assert_eq!(next_usn, batch.next_usn);
+        {
+            let guard = shared.state.lock().unwrap();
+            assert!(guard[0].overlay.paths.contains_key(Path::new(r"C:\DirA\alpha.txt")));
+            assert!(guard[0].overlay.paths.contains_key(Path::new(r"C:\DirB\beta.txt")));
+            assert_eq!(guard[0].revision, 1);
+        }
+
+        // 5. Concurrent structural flush changing `flush_generation` mid-batch returns RetryNeeded
+        //    without mutating overlay or advancing next_usn!
+        let batch2 = UsnStreamBatch {
+            next_usn: next_usn + 256,
+            records: vec![UsnStreamRecord {
+                frn: 0x1003,
+                parent_frn: 0x300,
+                usn: next_usn + 64,
+                reason: USN_REASON_FILE_CREATE,
+                attributes: 0x20,
+                name: b"gamma.txt".to_vec(),
+            }],
+        };
+        let usn_before_race = next_usn;
+        let race_res = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &batch2,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| Ok(4u32),
+            |_, _| {
+                // Simulate concurrent structural flush committing while resolving outside mutex!
+                shared.state.lock().unwrap()[0]
+                    .overlay
+                    .commit_flush(test_cursor(usn_before_race), now, true);
+                Ok(vec![(0x300, Some(PathBuf::from(r"C:\DirC")))])
+            },
+        )
+        .unwrap();
+        assert_eq!(race_res, ApplyOutcome::RetryNeeded);
+        assert_eq!(next_usn, usn_before_race);
+        assert!(!shared.state.lock().unwrap()[0].overlay.paths.contains_key(Path::new(r"C:\DirC\gamma.txt")));
+    }
+
+    #[test]
+    fn structural_in_flight_overlay_defers_batch_until_commit_without_missing_new_dir_children() {
+        use std::sync::Arc;
+
+        let scope = test_scope();
+        let shared = test_shared(&scope, 2000);
+        let now = Instant::now();
+        let new_dir_frn = 0x500u64;
+
+        // 1. Create `C:\NewDir` in LiveOverlay, then start a structural flush:
+        //    `take_flush()` drains `live_dir_frns` and places the flush in `in_flight_overlay`
+        //    BEFORE SQLite commits!
+        {
+            let mut guard = shared.state.lock().unwrap();
+            let mail = &mut guard[0];
+            let root_frn = 5u64;
+            mail.overlay
+                .apply_records(
+                    &scope,
+                    &[UsnStreamRecord {
+                        frn: new_dir_frn,
+                        parent_frn: root_frn,
+                        usn: 2064,
+                        reason: USN_REASON_FILE_CREATE,
+                        attributes: super::super::DIRECTORY,
+                        name: b"NewDir".to_vec(),
+                    }],
+                    2100,
+                    now,
+                    |frn| Ok((frn == root_frn).then(|| PathBuf::from(r"C:\"))),
+                )
+                .unwrap();
+            let flush = mail.overlay.take_flush().unwrap();
+            assert!(flush.has_structural_changes());
+            assert!(mail.overlay.live_dir_frns.is_empty());
+            mail.in_flight_overlay = Some(Arc::new(flush));
+        }
+
+        // 2. While SQLite flush is still in flight, a USN record arrives for `NewDir\child.txt`!
+        let mut next_usn = 2100i64;
+        let mut reader_state: Option<u32> = None;
+        let mut frn_cache = HashMap::new();
+        let mut flush_gen = 0u64;
+        let child_batch = UsnStreamBatch {
+            next_usn: 2200,
+            records: vec![UsnStreamRecord {
+                frn: 0x501,
+                parent_frn: new_dir_frn,
+                usn: 2164,
+                reason: USN_REASON_FILE_CREATE,
+                attributes: 0x20,
+                name: b"child.txt".to_vec(),
+            }],
+        };
+
+        let opens = AtomicUsize::new(0);
+        let resolves = AtomicUsize::new(0);
+        let deferred = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &child_batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| {
+                opens.fetch_add(1, Ordering::SeqCst);
+                Ok(1u32)
+            },
+            |_, _| {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![(new_dir_frn, None)])
+            },
+        )
+        .unwrap();
+        assert_eq!(deferred, ApplyOutcome::RetryNeeded);
+        assert_eq!(next_usn, 2100, "cursor must stay at 2100 while structural flush is in flight");
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "must not query uncommitted SQLite snapshot");
+        assert_eq!(resolves.load(Ordering::SeqCst), 0);
+        assert!(frn_cache.is_empty(), "must not cache false None for in-flight directory FRN");
+
+        // 3. Flush finishes committing to SQLite (`in_flight_overlay = None`, `flush_generation += 1`).
+        {
+            let mut guard = shared.state.lock().unwrap();
+            let mail = &mut guard[0];
+            let finished = mail.in_flight_overlay.take().unwrap();
+            mail.overlay.commit_flush(finished.cursor.clone(), now, true);
+        }
+
+        // 4. Retrying the exact same batch now resolves `0x500 -> C:\NewDir` from committed SQLite
+        //    and applies `C:\NewDir\child.txt` with ZERO lost entries!
+        let applied = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &child_batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| Ok(2u32),
+            |_, missing| {
+                assert_eq!(missing, &[new_dir_frn]);
+                Ok(vec![(new_dir_frn, Some(PathBuf::from(r"C:\NewDir")))])
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, ApplyOutcome::Applied { applied: 1, wake_writer: false });
+        assert_eq!(next_usn, 2200);
+        assert!(
+            shared.state.lock().unwrap()[0]
+                .overlay
+                .paths
+                .contains_key(Path::new(r"C:\NewDir\child.txt"))
+        );
+    }
+
+    #[test]
+    fn frn_cache_eviction_at_capacity_boundary_preserves_phase_a_hits_during_batch_apply() {
+        let scope = test_scope();
+        let shared = test_shared(&scope, 3000);
+        let now = Instant::now();
+        let mut next_usn = 3000i64;
+        let mut reader_state: Option<u32> = Some(1u32);
+        let mut flush_gen = 0u64;
+
+        // Pre-fill `frn_cache` to EXACT capacity (`FRN_CACHE_LIMIT`), including `hit_frn`.
+        let hit_frn = 0x1000u64;
+        let miss_frn = 0x9999u64;
+        let mut frn_cache = HashMap::with_capacity(FRN_CACHE_LIMIT);
+        frn_cache.insert(hit_frn, Some(PathBuf::from(r"C:\HitDir")));
+        for i in 1..FRN_CACHE_LIMIT {
+            frn_cache.insert(0x2000 + i as u64, Some(PathBuf::from(format!(r"C:\Filler{i}"))));
+        }
+        assert_eq!(frn_cache.len(), FRN_CACHE_LIMIT);
+
+        // Batch mixes ONE record under `hit_frn` (Phase-A cache hit) and ONE under `miss_frn`
+        // (pushes cache over `FRN_CACHE_LIMIT`!). Eviction MUST occur AFTER Phase C apply!
+        let batch = UsnStreamBatch {
+            next_usn: 3256,
+            records: vec![
+                UsnStreamRecord {
+                    frn: 0x1001,
+                    parent_frn: hit_frn,
+                    usn: 3064,
+                    reason: USN_REASON_FILE_CREATE,
+                    attributes: 0x20,
+                    name: b"from-cache-hit.txt".to_vec(),
+                },
+                UsnStreamRecord {
+                    frn: 0x1002,
+                    parent_frn: miss_frn,
+                    usn: 3128,
+                    reason: USN_REASON_FILE_CREATE,
+                    attributes: 0x20,
+                    name: b"from-cache-miss.txt".to_vec(),
+                },
+            ],
+        };
+        let outcome = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| unreachable!("reader_state already open"),
+            |_, missing| {
+                assert_eq!(missing, &[miss_frn], "hit_frn must be served from frn_cache");
+                Ok(vec![(miss_frn, Some(PathBuf::from(r"C:\MissDir")))])
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ApplyOutcome::Applied { applied: 2, wake_writer: false });
+        assert_eq!(next_usn, 3256);
+        assert!(frn_cache.len() <= FRN_CACHE_LIMIT);
+        let guard = shared.state.lock().unwrap();
+        assert!(
+            guard[0].overlay.paths.contains_key(Path::new(r"C:\HitDir\from-cache-hit.txt")),
+            "Phase-A cache hit MUST NOT be dropped by capacity eviction!"
+        );
+        assert!(
+            guard[0].overlay.paths.contains_key(Path::new(r"C:\MissDir\from-cache-miss.txt"))
+        );
+    }
+
+    #[test]
+    fn pending_rescan_dirs_persists_in_snapshot_state_json_across_restart() {
+        let dir_a = PathBuf::from(r"C:\MovedIn\PendingA");
+        let dir_b = PathBuf::from(r"C:\MovedIn\PendingB");
+        let state = State {
+            root: PathBuf::from(r"C:\"),
+            root_id: 1,
+            source: super::super::Source::Live {
+                directory: fm_contracts::FileId { volume: 1, object: 5 },
+                excluded: Vec::new(),
+                journal_volume: None,
+                network: false,
+                last_synced_unix_ms: None,
+                pending_rescan_dirs: vec![dir_a.clone(), dir_b.clone()],
+            },
+            checkpoint: Some(super::super::Checkpoint {
+                journal_id: 77,
+                next_usn: 4096,
+            }),
+            revision: 3,
+            indexed_entries: Some(100),
+        };
+        let encoded = serde_json::to_string(&state).unwrap();
+        let decoded: State = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(store::saved_pending_rescan_dirs(&decoded), vec![dir_a, dir_b]);
+
+        // Legacy v9 JSON without `pending_rescan_dirs` must deserialize cleanly with empty Vec.
+        let legacy_json = r#"{"root":"C:\\","root_id":1,"source":{"Live":{"directory":{"volume":1,"object":5},"excluded":[],"journal_volume":null,"network":false}},"checkpoint":null,"revision":1,"indexed_entries":10}"#;
+        let legacy: State = serde_json::from_str(legacy_json).unwrap();
+        assert!(store::saved_pending_rescan_dirs(&legacy).is_empty());
     }
 }
