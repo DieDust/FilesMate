@@ -2,7 +2,7 @@
 mod bookmark_folders;
 
 use bookmark_folders::{BookmarkKey, Folders, Item};
-use fm_settings::{Pin, Preferences, bookmarks::Surface};
+use fm_settings::{BookmarkTarget, Pin, Preferences, bookmarks::Surface};
 
 fn example() -> (Preferences, u64, u64) {
     let preferences = serde_json::from_value(serde_json::json!({
@@ -43,6 +43,34 @@ fn bookmark_can_stay_between_two_folders_and_survive_reload() {
 }
 
 #[test]
+fn inserting_after_the_last_visible_item_preserves_the_hidden_tail() {
+    use BookmarkKey::{Bookmark, Folder};
+    let (mut preferences, left, right) = example();
+    let mut folders = Folders::read(&preferences);
+    let mut source = preferences.navigation.bookmarks.as_ref().unwrap()[0].clone();
+    // An existing mixed order puts the first bookmark before the right folder.
+    assert!(folders.place_item(None, preferences.navigation.references(Surface::Bar),
+        Bookmark(1), Some((Folder(left), true))));
+    for id in 2..=5 {
+        source.id = id;
+        let mut directory = source.location().unwrap().clone();
+        directory.id.object = id;
+        directory.path = format!(r"C:\Demo\Entry{id}").into();
+        source.target = BookmarkTarget::Local { directory };
+        preferences.navigation.bookmarks.as_mut().unwrap().push(source.clone());
+    }
+    let bar = preferences.navigation.references(Surface::Bar);
+    let original = [Folder(left), Bookmark(1), Folder(right), Bookmark(2), Bookmark(3), Bookmark(4), Bookmark(5)];
+    assert_eq!(keys(&folders, None, bar), original);
+    assert!(!folders.place_items(None, bar, &[Bookmark(4)], Some((Folder(999), false))));
+    assert_eq!(keys(&folders, None, bar), original);
+    assert!(folders.place_items(None, bar, &[Bookmark(4), Bookmark(5)], Some((Bookmark(1), true))));
+    folders.write(&mut preferences);
+    assert_eq!(keys(&Folders::read(&preferences), None, preferences.navigation.references(Surface::Bar)),
+        [Folder(left), Bookmark(1), Bookmark(4), Bookmark(5), Folder(right), Bookmark(2), Bookmark(3)]);
+}
+
+#[test]
 fn folder_edges_and_into_are_distinct_in_nested_groups() {
     use BookmarkKey::{Bookmark, Folder};
     let (preferences, left, right) = example();
@@ -68,8 +96,10 @@ fn deleting_a_folder_cascades_and_preserves_legacy_sidebar_references() {
     folders.assign(1, Some(child)).unwrap();
     let mut other = preferences.navigation.bookmarks.as_ref().unwrap()[0].clone();
     other.id = 2;
-    other.directory.id.object += 1;
-    other.directory.path = "C:\\Demo\\Other".into();
+    let mut directory = other.location().unwrap().clone();
+    directory.id.object += 1;
+    directory.path = "C:\\Demo\\Other".into();
+    other.target = BookmarkTarget::Local { directory };
     preferences.navigation.pins = preferences.navigation.bookmarks.take().unwrap();
     preferences.navigation.pins.push(other);
     assert!(folders.place_item(None, preferences.navigation.references(Surface::Bar),

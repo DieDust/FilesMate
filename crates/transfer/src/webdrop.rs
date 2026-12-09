@@ -17,13 +17,14 @@ use crate::{
 use fm_contracts::{Skin, ThemeSnapshot};
 use http::StatusCode;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     fs::File,
@@ -49,12 +50,15 @@ struct SharedFileItem {
     download_name: String,
     path: PathBuf,
     size: u64,
+    modified: Option<SystemTime>,
     mime: String,
 }
 
 pub trait WebDropCallbacks: Send + Sync + 'static {
-    fn on_upload_received(&self, file_name: String, bytes: u64, dest_dir: PathBuf);
-    fn on_download_served(&self, file_name: String);
+    fn on_upload_started(&self, _id: &str, _file_name: &str, _bytes: u64, _dest_dir: &Path) {}
+    fn on_upload_progress(&self, _id: &str, _file_name: &str, _bytes: u64) {}
+    fn on_upload_finished(&self, _id: &str, _saved: Result<(&str, u64), &str>) {}
+    fn on_download_served(&self, file_name: String, bytes: u64, files: usize);
     fn on_text_received(&self, item: WebDropTextItem) {
         let _ = item;
     }
@@ -114,8 +118,16 @@ impl ActiveWebDrop {
     /// Replace the shared downloadable file list in-place without restarting the HTTP listener
     /// or changing the session URL / QR code. Mobile clients pick up changes automatically.
     pub fn replace_shared_files(&self, files: Vec<PathBuf>) -> Result<WebDropSessionSnapshot, String> {
-        let next = collect_shared_items(&files)?;
+        let mut next = collect_shared_items(&files)?;
         if let Ok(mut guard) = self.shared.write() {
+            let previous: HashMap<_, _> = guard.iter().map(|file| (&file.path, file)).collect();
+            for item in &mut next {
+                if let Some(old) = previous.get(&item.path)
+                    && old.size == item.size && old.modified == item.modified
+                {
+                    item.id.clone_from(&old.id);
+                }
+            }
             *guard = next;
         }
         Ok(self.snapshot())
@@ -294,7 +306,7 @@ fn push_single_shared_file(
         Err(_) => return Ok(()),
     };
     let unique_name = deduplicate_display_name(display_rel, seen_names);
-    let id = format!("{}", out.len());
+    let id = Uuid::new_v4().simple().to_string();
     out.push(SharedFileItem {
         id,
         mime: crate::localsend::guess_mime(leaf_name),
@@ -302,6 +314,7 @@ fn push_single_shared_file(
         download_name: leaf_name.to_owned(),
         path: key_path,
         size: meta.len(),
+        modified: meta.modified().ok(),
     });
     Ok(())
 }
@@ -361,7 +374,8 @@ pub(crate) async fn start_web_drop_with_texts(
         .await
         .map_err(|e| format!("无法准备上传接收目录: {e}"))?;
 
-    let shared_vec = collect_shared_items(&files)?;
+    let shared_vec = tokio::task::spawn_blocking(move || collect_shared_items(&files))
+        .await.map_err(|e| e.to_string())??;
 
     let listen_ip = bind_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let listener = TcpListener::bind(SocketAddr::new(listen_ip, 0))
@@ -394,6 +408,9 @@ pub(crate) async fn start_web_drop_with_texts(
         uploaded: uploaded.clone(),
         downloaded: downloaded.clone(),
         callbacks,
+        downloads: Mutex::default(),
+        active_uploads: Mutex::default(),
+        upload_commit: tokio::sync::Mutex::default(),
     });
 
     tokio::spawn(async move {
@@ -401,7 +418,10 @@ pub(crate) async fn start_web_drop_with_texts(
             tokio::select! {
                 _ = &mut stop_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((mut stream, _)) = accepted else { break; };
+                    let Ok((mut stream, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let state = state.clone();
                     tokio::spawn(async move {
@@ -436,6 +456,60 @@ struct WebDropState {
     uploaded: Arc<AtomicUsize>,
     downloaded: Arc<AtomicUsize>,
     callbacks: Arc<dyn WebDropCallbacks>,
+    downloads: Mutex<VecDeque<DownloadReceipt>>,
+    active_uploads: Mutex<HashSet<String>>,
+    upload_commit: tokio::sync::Mutex<()>,
+}
+
+struct DownloadReceipt {
+    request: String,
+    file: String,
+    ranges: Vec<(u64, u64)>,
+    complete: bool,
+}
+
+impl WebDropState {
+    // An attachment may be requested in several HTTP ranges by the browser.
+    // Count it once, after the successfully written ranges cover the file.
+    fn finish_download(&self, request: Option<&str>, file: &str, start: u64, end: u64, total: u64) -> bool {
+        let Some(request) = request else { return start == 0 && end == total; };
+        let Ok(mut receipts) = self.downloads.lock() else { return false; };
+        let mut receipt = receipts.iter().position(|receipt| receipt.request == request && receipt.file == file)
+            .and_then(|index| receipts.remove(index))
+            .unwrap_or_else(|| DownloadReceipt {
+                request: request.to_owned(), file: file.to_owned(), ranges: Vec::new(), complete: false,
+            });
+        let was_complete = receipt.complete;
+        if !was_complete {
+            receipt.ranges.push((start, end));
+            receipt.ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(receipt.ranges.len());
+            for (first, last) in receipt.ranges.drain(..) {
+                if let Some(tail) = merged.last_mut() && first <= tail.1 {
+                    tail.1 = tail.1.max(last);
+                } else {
+                    merged.push((first, last));
+                }
+            }
+            receipt.complete = merged.first() == Some(&(0, total));
+            merged.truncate(64);
+            receipt.ranges = merged;
+        }
+        let completed = !was_complete && receipt.complete;
+        receipts.push_front(receipt);
+        receipts.truncate(256);
+        completed
+    }
+}
+
+fn browser_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn browser_request(query: &str, key: &str) -> Option<String> {
+    query_param(query, key).filter(|request| request.split_once('.').is_some_and(|(client, task)| {
+        browser_id(client) && browser_id(task)
+    }))
 }
 
 async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
@@ -463,7 +537,7 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
             )
             .await
         }
-        ("GET", "/api/files" | "/api/state") => handle_api_state(stream, &state).await,
+        ("GET", "/api/files" | "/api/state") => handle_api_state(stream, &head, &state).await,
         ("POST", "/api/text") => handle_post_text(stream, &head, state).await,
         ("DELETE", sub) if sub.starts_with("/api/text/") => {
             let id = &sub["/api/text/".len()..];
@@ -481,7 +555,7 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
             let id = &sub["/preview/".len()..];
             serve_shared_file(stream, &head, &state, id, false).await
         }
-        ("GET", "/download-all.zip") => serve_download_all_zip(stream, &state).await,
+        ("GET", "/download-all.zip") => serve_download_all_zip(stream, &head, &state).await,
         ("POST", "/upload") => handle_web_upload(stream, &head, state).await,
         _ => write_text(stream, StatusCode::NOT_FOUND, "Not Found").await,
     }
@@ -489,8 +563,12 @@ async fn handle_webdrop_conn<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn handle_api_state<S: AsyncWrite + Unpin>(
     stream: &mut S,
+    head: &ParsedRequestHead,
     state: &WebDropState,
 ) -> Result<(), String> {
+    let client = query_param(&head.query, "client").filter(|value| browser_id(value));
+    let is_my_request = |request: &str| request.split_once('.')
+        .is_some_and(|(owner, _)| client.as_deref() == Some(owner));
     let mut total_bytes: u64 = 0;
     let items: Vec<serde_json::Value> = state
         .shared
@@ -538,14 +616,19 @@ async fn handle_api_state<S: AsyncWrite + Unpin>(
                         "size": u.size,
                         "sizeLabel": format_bytes(u.size),
                         "createdAtMs": u.created_at_ms,
+                        "request": u.request.as_deref().filter(|id| is_my_request(id)),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
 
+    let completed_downloads: Vec<_> = state.downloads.lock().map(|downloads| downloads.iter()
+        .filter(|receipt| receipt.complete && is_my_request(&receipt.request))
+        .map(|receipt| receipt.request.clone()).collect()).unwrap_or_default();
     let payload = serde_json::json!({
         "host": state.host_alias,
+        "completedDownloads": completed_downloads,
         "themeCss": state.theme.read().map(|theme| theme.clone()).unwrap_or_default(),
         "files": items,
         "texts": texts,
@@ -659,11 +742,6 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
     let head_only = head.method == "HEAD";
     let range = head.header("range");
 
-    if as_attachment && !head_only && (range.is_none() || range.is_some_and(|r| r.starts_with("bytes=0-"))) {
-        state.downloaded.fetch_add(1, Ordering::Relaxed);
-        state.callbacks.on_download_served(item.name.clone());
-    }
-
     let encoded = percent_encoding::utf8_percent_encode(
         &item.download_name,
         percent_encoding::NON_ALPHANUMERIC,
@@ -685,13 +763,28 @@ async fn serve_shared_file<S: AsyncWrite + Unpin>(
         range,
         head_only,
     )
-    .await
+    .await?;
+    if as_attachment && !head_only {
+        let bounds = match range {
+            None => Some((0, actual_len)),
+            Some(_) if actual_len == 0 => Some((0, 0)),
+            Some(header) => http_srv::parse_single_byte_range(header, actual_len).map(|(start, end)| (start, end + 1)),
+        };
+        if let Some((start, end)) = bounds
+            && state.finish_download(browser_request(&head.query, "download").as_deref(), id, start, end, actual_len)
+        {
+            state.downloaded.fetch_add(1, Ordering::Relaxed);
+            state.callbacks.on_download_served(item.name, actual_len, 1);
+        }
+    }
+    Ok(())
 }
 
 /// Stream all shared files as a standard Stored-mode ZIP archive (`FilesMate-Share.zip`)
 /// with UTF-8 filenames and Data Descriptor (bit 3 + bit 11) in constant 256 KiB RAM.
 async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     stream: &mut S,
+    head: &ParsedRequestHead,
     state: &WebDropState,
 ) -> Result<(), String> {
     let items: Vec<SharedFileItem> = state
@@ -834,10 +927,11 @@ async fn serve_download_all_zip<S: AsyncWrite + Unpin>(
     http_srv::write_chunk(stream, &cd_buf).await?;
     http_srv::finish_chunked(stream).await?;
 
-    state.downloaded.fetch_add(cd_entries.len().max(1), Ordering::Relaxed);
-    state
-        .callbacks
-        .on_download_served(format!("FilesMate-Share.zip ({} 项)", cd_entries.len()));
+    let size = offset + u64::from(cd_size);
+    if state.finish_download(browser_request(&head.query, "download").as_deref(), "zip", 0, size, size) {
+        state.downloaded.fetch_add(cd_entries.len(), Ordering::Relaxed);
+        state.callbacks.on_download_served("FilesMate-Share.zip".into(), size, cd_entries.len());
+    }
     Ok(())
 }
 
@@ -878,96 +972,125 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         })
 }
 
+struct UploadClaim<'a> {
+    active: &'a Mutex<HashSet<String>>,
+    request: &'a str,
+}
+
+impl Drop for UploadClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(self.request);
+        }
+    }
+}
+
 async fn handle_web_upload<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head: &ParsedRequestHead,
     state: Arc<WebDropState>,
 ) -> Result<(), String> {
     let raw_name = query_param(&head.query, "name").unwrap_or_else(|| "upload.bin".to_owned());
-
     let clean_name = match validate_single_name(&raw_name) {
-        Ok(n) => n,
-        Err(e) => {
-            return write_text(stream, StatusCode::BAD_REQUEST, &format!("非法文件名: {e}")).await;
+        Ok(name) => name,
+        Err(error) => return write_text(stream, StatusCode::BAD_REQUEST, &format!("非法文件名: {error}")).await,
+    };
+    let request = browser_request(&head.query, "upload");
+    let _claim = if let Some(id) = request.as_deref() {
+        let claim = {
+            let mut active = state.active_uploads.lock().map_err(|error| error.to_string())?;
+            active.insert(id.to_owned())
+        };
+        if !claim {
+            return write_text(stream, StatusCode::CONFLICT, "电脑仍在接收此文件，请稍后查看结果").await;
         }
+        Some(UploadClaim { active: &state.active_uploads, request: id })
+    } else {
+        None
     };
-    let final_path = match unique_destination_path(&state.upload_target_dir, Path::new(&clean_name)) {
-        Ok(p) => p,
-        Err(e) => return write_text(stream, StatusCode::INTERNAL_SERVER_ERROR, &e).await,
-    };
-    let part_path = state
-        .upload_target_dir
-        .join(format!(".fm-webdrop-{}.part", Uuid::new_v4().simple()));
+    let saved = state.recent_uploads.read().ok().and_then(|uploads| {
+        let request = request.as_ref()?;
+        uploads.iter().find(|upload| upload.request.as_ref() == Some(request)).cloned()
+    });
+    if let Some(saved) = saved {
+        return write_text(stream, StatusCode::OK, &format!("OK: {}", saved.name)).await;
+    }
+    if head.content_length().is_none() && !head.is_chunked() {
+        return write_text(stream, StatusCode::LENGTH_REQUIRED, "缺少上传长度").await;
+    }
 
-    let out = match File::create(&part_path).await {
-        Ok(f) => Arc::new(tokio::sync::Mutex::new(f)),
-        Err(e) => {
-            return write_text(
-                stream,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("创建文件失败: {e}"),
-            )
-            .await;
+    let task = format!("wd-{}", Uuid::new_v4().simple());
+    let part_path = state.upload_target_dir.join(format!(".fm-{task}.part"));
+    state.callbacks.on_upload_started(&task, &clean_name, head.content_length().unwrap_or(0), &state.upload_target_dir);
+    let result = save_web_upload(stream, head, &state, &task, &clean_name, &part_path).await;
+    match result {
+        Ok((name, bytes)) => {
+            state.uploaded.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut uploads) = state.recent_uploads.write() {
+                uploads.insert(0, WebDropUploadedItem {
+                    name: name.clone(), size: bytes, created_at_ms: now_ms(), request: request.clone(),
+                });
+                uploads.truncate(MAX_RECENT_UPLOADS);
+            }
+            state.callbacks.on_upload_finished(&task, Ok((&name, bytes)));
+            write_text(stream, StatusCode::OK, &format!("OK: {name}")).await
         }
-    };
-    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let stream_res = http_srv::stream_body_async(stream, head, |chunk| {
+        Err((status, error)) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            state.callbacks.on_upload_finished(&task, Err(&error));
+            write_text(stream, status, &error).await
+        }
+    }
+}
+
+async fn save_web_upload<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    head: &ParsedRequestHead,
+    state: &WebDropState,
+    task: &str,
+    name: &str,
+    part_path: &Path,
+) -> Result<(String, u64), (StatusCode, String)> {
+    let storage_error = |error: String| (StatusCode::INTERNAL_SERVER_ERROR, error);
+    let out = Arc::new(tokio::sync::Mutex::new(File::create(part_path).await
+        .map_err(|error| storage_error(format!("创建文件失败: {error}")))?));
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let mut last_progress = Instant::now();
+    let mut reported = 0;
+    http_srv::stream_body_async(stream, head, |chunk| {
         let out = out.clone();
-        let written = written.clone();
+        let written = &written;
+        let progress = last_progress.elapsed() >= Duration::from_millis(230);
+        let previous = reported;
+        if progress {
+            last_progress = Instant::now();
+            reported = written.load(Ordering::Relaxed) + chunk.len() as u64;
+        }
         async move {
-            let mut f = out.lock().await;
-            f.write_all(&chunk)
-                .await
-                .map_err(|e| format!("写入失败: {e}"))?;
-            written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            out.lock().await.write_all(&chunk).await
+                .map_err(|error| format!("写入失败: {error}"))?;
+            let bytes = chunk.len() as u64;
+            let total = written.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if progress {
+                state.callbacks.on_upload_progress(task, name, total.saturating_sub(previous));
+            }
             Ok(())
         }
     })
-    .await;
-
-    if let Err(e) = stream_res {
-        drop(out);
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return write_text(stream, StatusCode::BAD_REQUEST, &format!("上传中断: {e}")).await;
-    }
-    {
-        let mut f = out.lock().await;
-        let _ = f.flush().await;
-    }
+    .await.map_err(|error| (StatusCode::BAD_REQUEST, format!("上传未完成: {error}")))?;
+    out.lock().await.flush().await
+        .map_err(|error| storage_error(format!("保存失败: {error}")))?;
     drop(out);
-    if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return write_text(
-            stream,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("保存失败: {e}"),
-        )
-        .await;
-    }
 
-    let final_name = final_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or(clean_name);
-    let total_written = written.load(Ordering::Relaxed);
-    state.uploaded.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut guard) = state.recent_uploads.write() {
-        guard.insert(
-            0,
-            WebDropUploadedItem {
-                name: final_name.clone(),
-                size: total_written,
-                created_at_ms: now_ms(),
-            },
-        );
-        guard.truncate(MAX_RECENT_UPLOADS);
-    }
-    state.callbacks.on_upload_received(
-        final_name.clone(),
-        total_written,
-        state.upload_target_dir.clone(),
-    );
-    write_text(stream, StatusCode::OK, &format!("OK: {final_name}")).await
+    // Resolve a free filename at commit time so concurrent uploads of the same
+    // name cannot replace one another within this share.
+    let _commit = state.upload_commit.lock().await;
+    let final_path = unique_destination_path(&state.upload_target_dir, Path::new(name)).map_err(storage_error)?;
+    tokio::fs::rename(part_path, &final_path).await
+        .map_err(|error| storage_error(format!("保存失败: {error}")))?;
+    let final_name = final_path.file_name().map(|leaf| leaf.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_owned());
+    Ok((final_name, written.load(Ordering::Relaxed)))
 }
 
 async fn write_text<S: AsyncWrite + Unpin>(
@@ -1403,15 +1526,24 @@ body{
 .lb-stage audio{width:min(360px, 92%);}
 .lb-foot{display:flex;justify-content:center;gap:10px;padding-top:12px;}
 
-/* Toast */
+/* Inline status and download controls */
 .toast{
-  position:fixed;left:50%;bottom:max(22px, env(safe-area-inset-bottom));
-  transform:translate(-50%, 16px);opacity:0;pointer-events:none;z-index:100;
-  background:rgba(15,23,42,.92);color:#fff;font-size:13px;font-weight:600;
-  padding:10px 18px;border-radius:999px;box-shadow:0 10px 28px rgba(0,0,0,.28);
-  transition:opacity .2s,transform .2s;max-width:90vw;text-align:center;
+  display:none;padding:8px 12px;border-radius:10px;border:1px solid var(--border);
+  background:var(--surface-solid);color:var(--text-2);font-size:12px;line-height:1.4;
 }
-.toast.show{opacity:1;transform:translate(-50%, 0);}
+.toast.show{display:block;}
+[data-download-key]{white-space:nowrap;}
+[data-download-key][data-state="pending"]{background:var(--surface-soft);color:var(--text-2);box-shadow:none;}
+[data-download-key][data-state="done"]{background:var(--ok-soft);color:var(--ok);box-shadow:none;}
+.lb-foot [data-download-key][data-state="done"]{color:#fff;background:#16654e;}
+
+@media(max-width:560px){
+  body{background-attachment:scroll;}
+  .hero,.card{background:var(--surface-solid);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;}
+  .file-row,.message,.btn-primary,.brand-mark{box-shadow:none;}
+  .app{gap:10px;}
+  .card{padding:13px;}
+}
 
 @media(max-width:360px){
   .pick-grid{grid-template-columns:1fr;}
@@ -1451,6 +1583,7 @@ body{
       <span>传文字</span><span id="badge-text" class="badge">0</span>
     </button>
   </nav>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- Panel 1: Receive from PC -->
   <section id="panel-recv" class="panel active">
@@ -1574,8 +1707,6 @@ body{
   </div>
 </div>
 
-<div id="toast" class="toast" role="status" aria-live="polite"></div>
-
 <script>
 const TOKEN = "__TOKEN__";
 const API_BASE = `/s/${TOKEN}`;
@@ -1627,6 +1758,62 @@ let knownFileIds = new Set();
 let knownTextIds = new Set();
 let toastTimer = null;
 let uploadTasks = [];
+
+function newRequestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+const storageKey = 'filesmate-webdrop-' + TOKEN;
+let saved = {};
+try { saved = JSON.parse(sessionStorage.getItem(storageKey)) || {}; } catch (_) {}
+const browserClient = /^[0-9a-f]{32}$/.test(saved.client || '') ? saved.client : newRequestId();
+const downloadStates = new Map(Array.isArray(saved.downloads) ? saved.downloads : []);
+function saveDownloadStates() {
+  try {
+    sessionStorage.setItem(storageKey, JSON.stringify({
+      client: browserClient, downloads: Array.from(downloadStates).slice(-128),
+    }));
+  } catch (_) {}
+}
+saveDownloadStates();
+
+function updateDownloadButtons() {
+  document.querySelectorAll('[data-download-key]').forEach(button => {
+    const state = downloadStates.get(button.dataset.downloadKey);
+    const pending = state && Date.now() - state.started < 90000;
+    const label = state?.done ? '✓ 已下载'
+      : pending ? '下载中…' : state ? '查看下载 / 重试' : button.dataset.defaultLabel;
+    const status = state?.done ? 'done' : pending ? 'pending' : '';
+    if (button.textContent !== label) button.textContent = label;
+    button.dataset.state = status;
+    button.title = state?.done ? '已传输到浏览器，点击可重新下载'
+      : status === 'pending' ? '正在传输到浏览器'
+      : state ? '可在浏览器下载列表查看，点击可重新下载' : label;
+  });
+}
+
+function setDownloadLink(button, key, href, label) {
+  button.dataset.downloadKey = key;
+  button.dataset.defaultLabel = label;
+  button.href = href;
+  button.onclick = event => {
+    if (downloadStates.get(key)?.done === false && Date.now() - downloadStates.get(key).started < 90000) {
+      event.preventDefault();
+      return;
+    }
+    const request = browserClient + '.' + newRequestId();
+    downloadStates.delete(key);
+    downloadStates.set(key, { request, started: Date.now(), done: false });
+    if (downloadStates.size > 128) downloadStates.delete(downloadStates.keys().next().value);
+    button.href = href + '?download=' + encodeURIComponent(request);
+    saveDownloadStates();
+    updateDownloadButtons();
+    setTimeout(refreshState, 350);
+  };
+}
+
+setDownloadLink(els.btnZip, 'zip', API_BASE + '/download-all.zip', '打包下载');
+updateDownloadButtons();
 
 const hostTheme = document.getElementById('host-theme');
 els.btnTheme.addEventListener('click', () => {
@@ -1733,8 +1920,9 @@ function openLightbox(file) {
   const previewUrl = `${API_BASE}/preview/${encodeURIComponent(file.id)}`;
   const dlUrl = `${API_BASE}/file/${encodeURIComponent(file.id)}`;
   els.lbName.textContent = file.downloadName || file.name;
-  els.lbDl.href = dlUrl;
+  setDownloadLink(els.lbDl, file.id, dlUrl, '下载原文件');
   els.lbDl.download = file.downloadName || file.name;
+  updateDownloadButtons();
   if (isImage(file.mime, file.name)) {
     els.lbStage.innerHTML = `<img src="${previewUrl}" alt="${esc(file.name)}"/>`;
   } else if (isVideo(file.mime, file.name)) {
@@ -1816,13 +2004,11 @@ function renderSharedFiles(files, totalSizeLabel) {
       if (f) openLightbox(f);
     });
   });
-  els.sharedList.querySelectorAll('[data-dl]').forEach(a => {
-    a.addEventListener('click', () => {
-      const orig = a.textContent;
-      a.textContent = '已开始 ✓';
-      setTimeout(() => { a.textContent = orig; }, 1600);
-    });
+  els.sharedList.querySelectorAll('[data-dl]').forEach(button => {
+    const file = files[Number(button.dataset.dl)];
+    setDownloadLink(button, file.id, button.getAttribute('href'), '下载');
   });
+  updateDownloadButtons();
 }
 
 // Render Texts (PC <-> Phone)
@@ -1899,14 +2085,14 @@ function updateUploadSummary() {
   }
   els.uploadCard.style.display = 'flex';
   const done = uploadTasks.filter(t => t.state === 'done').length;
-  const active = uploadTasks.filter(t => t.state === 'uploading' || t.state === 'queued').length;
+  const active = uploadTasks.filter(t => ['uploading', 'queued', 'checking'].includes(t.state)).length;
   const failed = uploadTasks.filter(t => t.state === 'error').length;
   if (active > 0) {
     els.uploadSummary.textContent = `正在发送 · 已完成 ${done}/${uploadTasks.length}`;
   } else if (failed > 0) {
     els.uploadSummary.textContent = `已完成 ${done} 项 · ${failed} 项未完成`;
   } else {
-    els.uploadSummary.textContent = `全部 ${done} 项已无损保存到电脑`;
+    els.uploadSummary.textContent = `全部 ${done} 项已保存到电脑`;
   }
 }
 
@@ -1923,7 +2109,8 @@ function sendTask(task) {
     const startAt = performance.now();
     const xhr = new XMLHttpRequest();
     task.xhr = xhr;
-    xhr.open('POST', `${API_BASE}/upload?name=${encodeURIComponent(task.file.name)}`);
+    xhr.open('POST', API_BASE + '/upload?name=' + encodeURIComponent(task.file.name)
+      + '&upload=' + encodeURIComponent(task.request));
 
     xhr.upload.onprogress = ev => {
       if (!ev.lengthComputable) return;
@@ -1931,44 +2118,52 @@ function sendTask(task) {
       const sec = Math.max(0.05, (performance.now() - startAt) / 1000);
       const bps = ev.loaded / sec;
       task.fill.style.width = pct + '%';
-      task.sub.textContent = `${pct}% · ${fmtBytes(bps)}/s · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
+      task.sub.textContent = ev.loaded === ev.total ? '电脑正在保存…'
+        : `${pct}% · ${fmtBytes(bps)}/s · ${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}`;
     };
-    xhr.onload = () => {
+    const finish = (success, label, detail = '') => {
       task.xhr = null;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        task.state = 'done';
-        task.fill.style.width = '100%';
-        task.fill.classList.add('done');
-        task.sub.innerHTML = `<span class="status-ok">✓ 已保存到电脑</span> · ${fmtBytes(task.file.size)}`;
-        task.actBtn.style.display = 'none';
-      } else {
-        task.state = 'error';
-        task.fill.classList.add('fail');
-        task.sub.innerHTML = `<span class="status-err">✗ 发送失败</span> · ${esc(xhr.responseText || xhr.status)}`;
-        task.actBtn.textContent = '重试';
-      }
+      task.state = success ? 'done' : 'error';
+      task.fill.classList.add(success ? 'done' : 'fail');
+      if (success) task.fill.style.width = '100%';
+      task.sub.innerHTML = '<span class="' + (success ? 'status-ok' : 'status-err') + '">' + esc(label) + '</span>'
+        + (detail ? ' · ' + esc(detail) : '');
+      task.actBtn.textContent = '重试';
+      task.actBtn.style.display = success ? 'none' : 'inline-flex';
       updateUploadSummary();
       refreshState();
       resolve();
     };
-    xhr.onabort = () => {
+    const checkReceipt = async () => {
       task.xhr = null;
-      task.state = 'error';
-      task.fill.classList.add('fail');
-      task.sub.innerHTML = `<span class="status-err">已取消</span> · ${fmtBytes(task.file.size)}`;
-      task.actBtn.textContent = '重试';
+      task.state = 'checking';
+      task.sub.textContent = '正在核对电脑是否已保存…';
+      task.actBtn.style.display = 'none';
       updateUploadSummary();
-      resolve();
+      let connected = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise(done => setTimeout(done, 1200));
+        const data = await refreshState();
+        connected ||= Boolean(data);
+        const receipt = data?.recentUploads?.find(item => item.request === task.request);
+        if (receipt) {
+          finish(true, '✓ 已保存到电脑', receipt.name);
+          return;
+        }
+      }
+      finish(false, '上传结果未确认', connected ? '可重试此文件' : '暂时连不到电脑，请稍后重试');
     };
-    xhr.onerror = () => {
-      task.xhr = null;
-      task.state = 'error';
-      task.fill.classList.add('fail');
-      task.sub.innerHTML = `<span class="status-err">✗ 网络中断</span> · 请确认同一 Wi-Fi`;
-      task.actBtn.textContent = '重试';
-      updateUploadSummary();
-      resolve();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        finish(true, '✓ 已保存到电脑', xhr.responseText.replace(/^OK: /, ''));
+      } else if (xhr.status === 409) {
+        checkReceipt();
+      } else {
+        finish(false, '发送失败', xhr.responseText || String(xhr.status));
+      }
     };
+    xhr.onabort = () => finish(false, '已取消', fmtBytes(task.file.size));
+    xhr.onerror = checkReceipt;
     xhr.send(task.file);
   });
 }
@@ -2007,6 +2202,7 @@ function enqueueFiles(fileList) {
     els.uploadList.prepend(el);
     const task = {
       file,
+      request: browserClient + '.' + newRequestId(),
       el,
       sub: el.querySelector('.fsub'),
       fill: el.querySelector('.pfill'),
@@ -2044,7 +2240,7 @@ els.pickMedia.addEventListener('change', e => { enqueueFiles(e.target.files); e.
 els.pickFiles.addEventListener('change', e => { enqueueFiles(e.target.files); e.target.value = ''; });
 els.btnClearUploads.addEventListener('click', () => {
   uploadTasks.forEach(t => { if (t.thumbUrl) URL.revokeObjectURL(t.thumbUrl); });
-  uploadTasks = uploadTasks.filter(t => t.state === 'uploading' || t.state === 'queued');
+  uploadTasks = uploadTasks.filter(t => ['uploading', 'queued', 'checking'].includes(t.state));
   els.uploadList.innerHTML = '';
   uploadTasks.forEach(t => els.uploadList.appendChild(t.el));
   updateUploadSummary();
@@ -2094,7 +2290,7 @@ async function sendText() {
       showToast('发送失败：' + (await res.text()));
     }
   } catch (_) {
-    showToast('连接断开，请确认在同一 Wi-Fi');
+    showToast('暂时无法确认电脑是否收到文字');
   } finally {
     els.btnSendText.disabled = false;
   }
@@ -2108,17 +2304,44 @@ els.textInput.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendText(); }
 });
 
-// Live Polling
-async function refreshState() {
+// Only one state check runs at a time, including checks triggered by retries.
+let stateInFlight = null;
+let consecutiveFailures = 0;
+function refreshState() {
+  if (!stateInFlight) stateInFlight = loadState().finally(() => { stateInFlight = null; });
+  return stateInFlight;
+}
+
+async function loadState() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
-    const res = await fetch(`${API_BASE}/api/state`, { cache: 'no-store' });
+    const res = await fetch(API_BASE + '/api/state?client=' + encodeURIComponent(browserClient),
+      { cache: 'no-store', signal: controller.signal });
+    if (res.status === 404) {
+      els.connDot.classList.add('offline');
+      els.lanChip.classList.add('offline');
+      els.lanChip.textContent = '扫码链接已失效';
+      els.connText.textContent = '请扫电脑上的最新二维码';
+      return null;
+    }
     if (!res.ok) throw new Error('status ' + res.status);
+    consecutiveFailures = 0;
     const data = await res.json();
     const themeCss = data.themeCss || '';
     if (hostTheme.textContent !== themeCss) hostTheme.textContent = themeCss;
     els.connDot.classList.remove('offline');
     els.lanChip.classList.remove('offline');
     els.lanChip.textContent = '局域网直连';
+    const completed = new Set(data.completedDownloads || []);
+    let changed = false;
+    for (const state of downloadStates.values()) {
+      if (!state.done && completed.has(state.request)) {
+        state.done = true;
+        changed = true;
+      }
+    }
+    if (changed) saveDownloadStates();
 
     const files = data.files || [];
     const texts = data.texts || [];
@@ -2160,21 +2383,29 @@ async function refreshState() {
       lastUploadsSig = uSig;
       renderServerUploads(uploads, data.uploaded);
     }
+    updateDownloadButtons();
+    return data;
   } catch (_) {
-    els.connDot.classList.add('offline');
-    els.lanChip.classList.add('offline');
-    els.lanChip.textContent = '重连中…';
+    if (++consecutiveFailures >= 2) {
+      els.connDot.classList.add('offline');
+      els.lanChip.classList.add('offline');
+      els.lanChip.textContent = '正在重连…';
+    }
+    return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
-els.btnRefresh.addEventListener('click', () => {
-  lastFilesSig = '';
-  refreshState();
-  showToast('已刷新');
+els.btnRefresh.addEventListener('click', async () => {
+  const data = await refreshState();
+  if (data) showToast('已刷新');
 });
 
 refreshState();
-setInterval(refreshState, 2000);
+setInterval(() => { if (!document.hidden) refreshState(); }, 2000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(); });
+window.addEventListener('online', refreshState);
 </script>
 </body>
 </html>
@@ -2187,8 +2418,7 @@ mod tests {
 
     struct NoopCb;
     impl WebDropCallbacks for NoopCb {
-        fn on_upload_received(&self, _: String, _: u64, _: PathBuf) {}
-        fn on_download_served(&self, _: String) {}
+        fn on_download_served(&self, _: String, _: u64, _: usize) {}
     }
 
     async fn http_get(port: u16, path: &str, extra_headers: &str) -> (u16, String, Vec<u8>) {
@@ -2294,14 +2524,37 @@ mod tests {
         assert_eq!(files[1]["name"], "folder/nested.txt");
 
         // 3. Streaming range download works (206 Partial Content)
+        let first_id = files[0]["id"].as_str().unwrap();
+        let second_id = files[1]["id"].as_str().unwrap();
         let (st, head, body) =
-            http_get(port, &format!("{prefix}/file/0"), "Range: bytes=4-9\r\n").await;
+            http_get(port, &format!("{prefix}/file/{first_id}"), "Range: bytes=4-9\r\n").await;
         assert_eq!(st, 206);
         assert!(head.contains("Content-Range: bytes 4-9/16"));
         assert_eq!(body, b"456789");
+        assert_eq!(wd.snapshot().downloaded_count, 0);
+
+        let client = "0123456789abcdef0123456789abcdef";
+        let download = format!("{client}.{}", "a".repeat(32));
+        let state_path = format!("{prefix}/api/state?client={client}");
+        let attachment = format!("{prefix}/file/{first_id}?download={download}");
+        let (st, _, _) = http_get(port, &attachment, "Range: bytes=0-7\r\n").await;
+        assert_eq!(st, 206);
+        assert_eq!(wd.snapshot().downloaded_count, 0);
+        let (_, _, reply) = http_get(port, &state_path, "").await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["completedDownloads"],
+            serde_json::json!([]));
+        let (st, _, _) = http_get(port, &attachment, "Range: bytes=8-\r\n").await;
+        assert_eq!(st, 206);
+        assert_eq!(wd.snapshot().downloaded_count, 1);
+        let (_, _, reply) = http_get(port, &state_path, "").await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["completedDownloads"],
+            serde_json::json!([download]));
+        let (_, _, reply) = http_get(port, &format!("{prefix}/api/state?client={}", "b".repeat(32)), "").await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["completedDownloads"],
+            serde_json::json!([]));
 
         // 4. Inline preview endpoint sets Content-Disposition: inline
-        let (st, head, body) = http_get(port, &format!("{prefix}/preview/1"), "").await;
+        let (st, head, body) = http_get(port, &format!("{prefix}/preview/{second_id}"), "").await;
         assert_eq!(st, 200);
         assert!(head.contains("Content-Disposition: inline"));
         assert_eq!(body, b"Hello Nested Folder!");
@@ -2345,6 +2598,25 @@ mod tests {
         let snap2 = wd.replace_shared_files(vec![f1.clone()]).unwrap();
         assert_eq!(snap2.url, old_url);
         assert_eq!(snap2.shared_files.len(), 1);
+        assert_eq!(snap2.shared_files[0].id, first_id);
+
+        // A repeated upload request reconciles the saved receipt instead of saving a duplicate.
+        let upload = format!("{client}.{}", "c".repeat(32));
+        let request = format!("POST {prefix}/upload?name=phone.txt&upload={upload} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+        for _ in 0..2 {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+        }
+        let snap = wd.snapshot();
+        assert_eq!(snap.uploaded_count, 1);
+        assert_eq!(std::fs::read(snap.upload_target_dir.join("phone.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(&snap.upload_target_dir).unwrap().count(), 1);
+        let (_, _, reply) = http_get(port, &state_path, "").await;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["recentUploads"][0]["request"],
+            serde_json::json!(upload));
 
         drop(wd);
         let _ = std::fs::remove_dir_all(&base);

@@ -37,6 +37,8 @@ pub enum HistoryAction {
     ClearRecords,
     Cancel,
     CancelTransfer(String),
+    SelectTransfer(String),
+    HideTransfer(String),
     OpenTransferFolder(PathBuf),
     Open(LocatedFile),
     Locate(LocatedFile),
@@ -263,7 +265,16 @@ impl HistoryPanel {
                 return;
             }
             HistoryAction::ToggleRecoveryTools => { self.recovery_tools = !self.recovery_tools; cx.notify(); return; }
+            HistoryAction::SelectTransfer(id) => {
+                self.select_transfer_record(id, cx);
+                return;
+            }
+            HistoryAction::HideTransfer(id) => {
+                self.hide_transfer_record(&id, cx);
+                return;
+            }
             HistoryAction::SelectReceipt(key, revision) => {
+                self.transfers.expanded = None;
                 if !self.snapshot.as_ref().is_some_and(|s| self.receipt_selection.toggle_at(&s.recent, key, revision)) {
                     self.feedback = Some(fm_settings::localization::tr("history.card.changed").into());
                 }
@@ -640,7 +651,7 @@ impl HistoryPanel {
         let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.))
             .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
             .when(self.active_operation, |d| d.child(self.running_row(t, cx)))
-            .children(self.render_transfers(t, cx))
+
             .when(!self.picked_records.is_empty(), |panel| panel.child(div().flex().items_center().gap(px(6.))
                 .child(div().flex_1().child(format("history.card.selection_count", &[("count", self.picked_records.len().to_string())])))
                 .child(self.row_action(9_720_011, tr("history.card.clear_selection"), HistoryAction::ClearPickedRecords, true, t, cx))

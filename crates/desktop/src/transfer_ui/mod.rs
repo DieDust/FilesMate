@@ -1226,16 +1226,31 @@ impl Browser {
     }
 
     pub(crate) fn record_transfer_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.history_panel.update(cx, |panel, cx| panel.push_transfer_notice(message, cx));
+        let notify = self.is_primary && self.preferences.read(cx).prefs.operations.notify;
+        self.history_panel.update(cx, |panel, cx| panel.push_transfer_notice(message, notify, cx));
         cx.notify();
     }
 
     pub(crate) fn sync_transfer_history(&self, cx: &mut Context<Self>) {
         let snapshot = &self.transfer_ui.snapshot;
         let pending = snapshot.incoming_transfers.len() + snapshot.incoming_pairings.len();
+        let notify = self.is_primary && self.preferences.read(cx).prefs.operations.notify;
         self.history_panel.update(cx, |panel, cx| {
-            panel.sync_transfer_tasks(&snapshot.tasks, pending, cx);
+            panel.sync_transfer_tasks(&snapshot.tasks, pending, notify, cx);
         });
+    }
+
+    pub(crate) fn open_transfer_record(&mut self, key: Option<&str>, cx: &mut Context<Self>) {
+        if !self.show_history {
+            self.operation_details_from(None, cx);
+        }
+        self.history_panel.update(cx, |panel, cx| {
+            if let Some(key) = key {
+                panel.dismiss_transfer_notification(key, cx);
+            }
+            panel.reveal_transfer_record(key, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn trigger_manual_peer_probe(&mut self, cx: &mut Context<Self>) {

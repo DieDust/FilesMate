@@ -3,10 +3,12 @@
 use crate::*;
 #[path="reference_drag_feedback.rs"] mod feedback;
 use fm_settings::bookmarks::Surface;
-use crate::navigation_drop::{ReferenceDropPreview,reference_incoming_preview,reference_target_open};
+use crate::navigation_drop::{ReferenceDropPreview, ReferenceDropTarget, reference_incoming_preview, reference_target_open};
+use crate::settings_tab::bookmarks::BookmarkKey;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::{Arc, OnceLock}};
 
 pub(crate) const BOOKMARK_SLOT_WIDTH: f32 = 7.;
+pub(crate) const BOOKMARK_FOLDER_EDGE: f32 = 0.25;
 
 pub(crate) type ReferenceKinds = Rc<RefCell<HashMap<(FileId, PathBuf), ReferenceKind>>>;
 
@@ -37,20 +39,71 @@ impl ReferenceKind {
 
 impl Browser {
     pub(crate) fn reference_drop_slot(&self, surface: Surface, before: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
-        self.reference_drop_zone(surface, before, None, false, cx)
+        self.reference_drop_zone(surface, before, None, cx)
     }
     pub(crate) fn reference_drop_item(&self, surface: Surface, before: Option<u64>, item:AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        self.reference_drop_zone(surface, before, Some(item), false, cx)
+        self.reference_drop_zone(surface, before, Some(item), cx)
     }
 
-    pub(crate) fn bookmark_overflow_drop(&self, control: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        self.reference_drop_zone(Surface::Bar, None, Some(control), true, cx)
+    pub(crate) fn bookmark_insert_edges(&self, key: BookmarkKey, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let portion = match key {
+            BookmarkKey::Bookmark(_) => 0.5,
+            BookmarkKey::Folder(_) => BOOKMARK_FOLDER_EDGE,
+        };
+        div().relative().flex_none().child(content)
+            .children([false, true].map(|after| {
+                let area = div().absolute().top_0().bottom_0().w(relative(portion))
+                    .when(after, |d| d.right_0())
+                    .when(!after, |d| d.left_0());
+                self.bookmark_insert_target(area, Some((key, after)), after, cx)
+            }))
+            .into_any_element()
+    }
+
+    pub(crate) fn bookmark_insert_target(&self, area: Div, anchor: Option<(BookmarkKey, bool)>,
+        right_edge: bool, cx: &mut Context<Self>) -> Div {
+        use crate::host_collection::drag::DropDestination;
+        let target = ReferenceDropTarget::Bar(anchor);
+        let prefs = self.preferences.clone();
+        let owner = cx.weak_entity();
+        let accent = self.theme.read(cx).accent;
+        area.border_color(transparent_black())
+            .when(right_edge, |d| d.border_r_2())
+            .when(!right_edge, |d| d.border_l_2())
+            .can_drop(move |value, _, cx| {
+                let Some(owner) = owner.upgrade() else { return false; };
+                let host = owner.read(cx);
+                let state = prefs.read(cx);
+                if !state.sidebar_writable() || host.session_closing.is_some() || host.collection_busy(cx)
+                    || host.pending_operations.len() >= 4 {
+                    return false;
+                }
+                if let Some(drag) = value.downcast_ref::<FileDrag>() {
+                    return drag.claim.valid() && match &drag.source {
+                        FileDragSource::Collection(reference) => reference.preview_references(&prefs, Surface::Bar, cx)
+                            != ReferenceDropPreview::Rejected,
+                        FileDragSource::Directory { .. } => (1..=DIRECTORY_OPERATION_LIMIT).contains(&drag.count),
+                    };
+                }
+                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
+                    paths.move_transfer().is_none() && (1..=DIRECTORY_OPERATION_LIMIT).contains(&paths.paths().len())
+                })
+            })
+            .drag_over::<FileDrag>(move |style, _, _, _| style.border_color(rgb(accent)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(rgb(accent)))
+            .on_drop(cx.listener(move |host, files: &FileDrag, _, cx| {
+                host.receive_internal_drop(files, DropDestination::References(target), Modifiers::default(), cx);
+            }))
+            .on_drop(cx.listener(move |host, paths: &ExternalPaths, _, cx| {
+                host.receive_external_drop(paths, DropDestination::References(target), Modifiers::default(), cx);
+            }))
     }
 
     fn reference_drop_zone(&self, surface: Surface, before: Option<u64>, item: Option<AnyElement>,
-        overflow: bool, cx: &mut Context<Self>) -> AnyElement {
+        cx: &mut Context<Self>) -> AnyElement {
         let t=self.theme.read(cx).clone();
-        let directory_item = item.is_some() && before.is_some();
+        let horizontal = surface == Surface::Bar;
+        let directory_item = !horizontal && item.is_some() && before.is_some();
         let prefs=self.preferences.clone();
         let owner=cx.entity().downgrade();
         let valid=move |value:&dyn std::any::Any,cx:&App| {
@@ -69,7 +122,7 @@ impl Browser {
                         state.prefs.navigation.references(surface), d.id, before)
                 { ReferenceDropPreview::Ready } else { ReferenceDropPreview::Rejected };
             }
-            if !reference_target_open(&state.prefs,surface,before,state.sidebar_writable(),
+            if horizontal || !reference_target_open(&state.prefs,surface,before,state.sidebar_writable(),
                 browser.session_closing.is_some() || browser.collection_busy(cx) || browser.pending_operations.len()>=4) {
                 return ReferenceDropPreview::Rejected;
             }
@@ -95,8 +148,8 @@ impl Browser {
         let motion_owner=cx.weak_entity();
         let source_window=cx.entity_id();
         let motion_theme=t.clone();
-        let horizontal=surface==Surface::Bar;let accent=t.accent;let muted=t.muted;let slot=item.is_none();
-        let group:SharedString=format!("reference-{surface:?}-{}-{slot}-{overflow}", before.unwrap_or(0)).into();
+        let accent=t.accent;let muted=t.muted;let slot=item.is_none();
+        let group:SharedString=format!("reference-{surface:?}-{}-{slot}", before.unwrap_or(0)).into();
         let code=if horizontal{0}else{1};let zone=crate::insertion_policy::Zone{surface:code,id:before.unwrap_or(0),slot};
         // Fixed hitboxes: the paint marker below is the insertion preview.
         // Expanding flow space under the pointer repeatedly changed the hit target
@@ -137,15 +190,14 @@ impl Browser {
             .group_drag_over::<navigation::PinDrag>(group.clone(),|s|s.opacity(1.))
             .group_drag_over::<FileDrag>(group.clone(),|s|s.opacity(1.))
             .group_drag_over::<ExternalPaths>(group.clone(),|s|s.opacity(1.)).child(line(muted));
-        div().id((match (horizontal,slot,overflow){
-            (_,_,true)=>"bar-overflow-drop",
-            (true,true,_)=>"bar-insert",
-            (true,false,_)=>"bar-target",
-            (false,true,_)=>"side-insert",
-            (false,false,_)=>"side-target",
+        div().id((match (horizontal,slot){
+            (true,true)=>"bar-insert",
+            (true,false)=>"bar-target",
+            (false,true)=>"side-insert",
+            (false,false)=>"side-target",
         },before.unwrap_or(0)))
             .relative().group(group).flex_none().flex().when(!horizontal,|d|d.flex_col()).rounded(px(target_radius)).text_color(transparent_black())
-            .when(horizontal&&!slot&&before.is_none()&&!overflow,|d|d.flex_1().min_w_0())
+            .when(horizontal&&!slot&&before.is_none(),|d|d.flex_1().min_w_0())
             .when(horizontal&&slot,|d|d.w(px(BOOKMARK_SLOT_WIDTH)).h(px(crate::chrome_ui::metrics(&t).control_height)))
             .when(!horizontal&&slot,|d|d.w_full().h(px(crate::navigation_drop::PIN_ROW_GAP)))
             .when(!horizontal&&!slot,|d|d.w_full())
@@ -159,11 +211,17 @@ impl Browser {
                 let local = drag.source == source_window && drag.surface == surface;
                 let admitted = local && event.bounds.contains(&event.event.position)
                     && allowed_order(drag,cx) == ReferenceDropPreview::Ready;
-                let folders = horizontal_folders(surface, &folder_preferences.read(cx).prefs);
-                let mut order = drag.original.iter().filter(|pin|
-                    folders.as_ref().is_none_or(|folders| folders.location(pin.id).is_none()))
-                    .map(|pin| pin.id).collect::<Vec<_>>();
-                if horizontal && !order.contains(&drag.id) { order.push(drag.id); }
+                let mut order = if !admitted {
+                    Vec::new()
+                } else if let Some(folders) = horizontal_folders(surface, &folder_preferences.read(cx).prefs) {
+                    folders.items(None, &drag.original).iter().filter_map(|item| match item.key() {
+                        BookmarkKey::Bookmark(id) => Some(id),
+                        BookmarkKey::Folder(_) => None,
+                    }).collect::<Vec<_>>()
+                } else {
+                    drag.original.iter().map(|pin| pin.id).collect::<Vec<_>>()
+                };
+                if admitted && horizontal && !order.contains(&drag.id) { order.push(drag.id); }
                 let pitch = if horizontal {
                     moving_state.borrow().reference_extent(code, drag.id)
                         .unwrap_or_else(|| chrome_ui::bookmark_chip_width(&drag.label, &motion_theme, window))
@@ -180,7 +238,7 @@ impl Browser {
                 s.drop_reference_pin(surface,d,before,cx);
                 if lifted { s.functionality.pin_drop_motion = None; }
             }))
-            .on_drop(cx.listener(move |s, drag: &FileDrag, window, cx| {
+            .when(!horizontal, |d| d.on_drop(cx.listener(move |s, drag: &FileDrag, window, cx| {
                 cx.stop_propagation();
                 s.functionality.insertion.borrow_mut().commit(code);
                 if directory_item {
@@ -197,7 +255,7 @@ impl Browser {
                         s.drop_directory_external(paths, target.path, Some(target.id), CommandOrigin::Sidebar, None, cx);
                     }
                 } else { s.drop_reference_external(surface, paths, before, cx); }
-            }))
+            })))
             .child(content).when(cx.has_active_drag(),|d|d.child(projection).child(pending_projection)).into_any_element()
     }
     pub(crate) fn reference_drop_directory(&self, surface: Surface, id: u64, cx: &App) -> Option<LocatedFile> {

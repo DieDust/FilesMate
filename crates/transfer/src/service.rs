@@ -18,7 +18,7 @@ use fm_contracts::{Cancel, ThemeSnapshot};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock as StdRwLock},
     time::{Duration, Instant},
 };
@@ -63,6 +63,7 @@ struct ServiceInner {
     identity: DeviceIdentity,
     config: Arc<RwLock<TransferConfig>>,
     web_drop_theme: Arc<StdRwLock<String>>,
+    web_drop_edit: tokio::sync::Mutex<()>,
     state: Arc<StdRwLock<SharedState>>,
     events_tx: async_channel::Sender<TransferEvent>,
     event_listeners: Arc<Mutex<Vec<async_channel::Sender<TransferEvent>>>>,
@@ -433,6 +434,7 @@ impl TransferHandle {
                 identity,
                 config: shared_config,
                 web_drop_theme: Arc::default(),
+                web_drop_edit: tokio::sync::Mutex::default(),
                 state,
                 events_tx,
                 event_listeners,
@@ -990,12 +992,13 @@ impl TransferHandle {
         let inner = self.inner.clone();
         self.inner.runtime_handle.spawn(async move {
             let cfg = inner.config.read().await.clone();
-            let dir = upload_target_dir.unwrap_or(cfg.default_receive_dir.clone());
+            let _edit = inner.web_drop_edit.lock().await;
+            let dir = upload_target_dir.as_ref().unwrap_or(&cfg.default_receive_dir).clone();
             // Reuse active Web Drop session in-place when target directory is unchanged so the
             // mobile QR code and URL stay stable while the user drags/adds more files!
             let updated_existing = if let Ok(mut guard) = inner.state.write() {
                 if let Some(existing) = guard.active_web_drop.as_ref()
-                    && existing.upload_target_dir == dir
+                    && (upload_target_dir.is_none() || existing.upload_target_dir == dir)
                 {
                     match existing.replace_shared_files(shared_files.clone()) {
                         Ok(snap) => {
@@ -1101,6 +1104,7 @@ impl TransferHandle {
         let inner = self.inner.clone();
         self.inner.runtime_handle.spawn(async move {
             let cfg = inner.config.read().await.clone();
+            let _edit = inner.web_drop_edit.lock().await;
             let (dir, prev_texts) = if let Ok(guard) = inner.state.read() {
                 if let Some(existing) = guard.active_web_drop.as_ref() {
                     (existing.upload_target_dir.clone(), existing.shared_texts())
@@ -2242,9 +2246,12 @@ fn finish_task(
                 summary = "已取消传输".to_owned();
             }
         }
-        if g.snapshot.tasks.len() > 64 {
-            g.snapshot.tasks.truncate(64);
-        }
+        let mut finished = 0;
+        g.snapshot.tasks.retain(|entry| {
+            if entry.is_active() { return true; }
+            finished += 1;
+            finished <= 64
+        });
     }
     let _ = events_tx.try_send(TransferEvent::TaskFinished {
         task_id: task_id.to_owned(),
@@ -2471,50 +2478,84 @@ struct WebDropCb {
     events_tx: async_channel::Sender<TransferEvent>,
 }
 
-impl WebDropCallbacks for WebDropCb {
-    fn on_upload_received(&self, file_name: String, bytes: u64, dest_dir: PathBuf) {
-        if let Ok(mut g) = self.state.write() {
-            if let Some(wd) = g.active_web_drop.as_ref() {
-                g.snapshot.web_drop = Some(wd.snapshot());
+impl WebDropCb {
+    fn record(&self, task: TransferTaskSnapshot) {
+        if let Ok(mut guard) = self.state.write() {
+            if let Some(wd) = guard.active_web_drop.as_ref() {
+                guard.snapshot.web_drop = Some(wd.snapshot());
             }
-            g.snapshot.tasks.insert(
-                0,
-                TransferTaskSnapshot {
-                    id: format!("wd-{}", &Uuid::new_v4().simple().to_string()[..8]),
-                    direction: TransferDirection::Receive,
-                    protocol: ProtocolKind::WebDrop,
-                    peer_alias: "网页扫码设备".into(),
-                    target_label: dest_dir.to_string_lossy().into_owned(),
-                    destination_dir: Some(dest_dir),
-                    total_files: 1,
-                    completed_files: 1,
-                    current_file: file_name.clone(),
-                    total_bytes: bytes,
-                    transferred_bytes: bytes,
-                    speed_bps: 0,
-                    status: TransferStatus::Completed,
-                    error: None,
-                    started_ms: now_ms(),
-                    finished_ms: Some(now_ms()),
-                    can_cancel: false,
-                    can_pause: false,
-                    can_retry: false,
-                },
-            );
-            g.snapshot.status_notice = Some(format!("网页快传已接收：{file_name}"));
+            if task.status == TransferStatus::Running {
+                guard.task_controls.insert(task.id.clone(), TaskControl {
+                    cancel: Cancel::default(), last_tick: Instant::now(), bytes_since_tick: 0,
+                });
+            }
+            guard.snapshot.tasks.insert(0, task);
+            let mut finished = 0;
+            guard.snapshot.tasks.retain(|entry| {
+                if entry.is_active() { return true; }
+                finished += 1;
+                finished <= 64
+            });
         }
         let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
     }
 
-    fn on_download_served(&self, file_name: String) {
-        if let Ok(mut g) = self.state.write() {
-            if let Some(wd) = g.active_web_drop.as_ref() {
-                g.snapshot.web_drop = Some(wd.snapshot());
-            }
-            g.snapshot.status_notice = Some(format!("网页端已下载：{file_name}"));
+    fn task(&self, id: String, direction: TransferDirection, file_name: &str, bytes: u64, total_files: usize,
+        destination: Option<&Path>,
+    ) -> TransferTaskSnapshot {
+        let now = now_ms();
+        let sent = direction == TransferDirection::Send;
+        TransferTaskSnapshot {
+            id,
+            direction,
+            protocol: ProtocolKind::WebDrop,
+            peer_alias: "网页扫码设备".into(),
+            target_label: destination.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+            destination_dir: destination.map(Path::to_path_buf),
+            total_files,
+            completed_files: if sent { total_files } else { 0 },
+            current_file: file_name.to_owned(),
+            total_bytes: bytes,
+            transferred_bytes: if sent { bytes } else { 0 },
+            speed_bps: 0,
+            status: if sent { TransferStatus::Completed } else { TransferStatus::Running },
+            error: None,
+            started_ms: now,
+            finished_ms: sent.then_some(now),
+            can_cancel: false,
+            can_pause: false,
+            can_retry: false,
         }
-        let _ = self.events_tx.try_send(TransferEvent::Notice(format!("网页端已下载：{file_name}")));
-        let _ = self.events_tx.try_send(TransferEvent::SnapshotChanged);
+    }
+}
+
+impl WebDropCallbacks for WebDropCb {
+    fn on_upload_started(&self, id: &str, file_name: &str, bytes: u64, dest_dir: &Path) {
+        self.record(self.task(id.to_owned(), TransferDirection::Receive, file_name, bytes, 1, Some(dest_dir)));
+    }
+
+    fn on_upload_progress(&self, id: &str, file_name: &str, bytes: u64) {
+        update_task_progress(&self.state, &self.events_tx, id, file_name, bytes, 0);
+    }
+
+    fn on_upload_finished(&self, id: &str, saved: Result<(&str, u64), &str>) {
+        if let Ok(mut guard) = self.state.write() {
+            if let Some(wd) = guard.active_web_drop.as_ref() {
+                guard.snapshot.web_drop = Some(wd.snapshot());
+            }
+            if let Ok((name, bytes)) = saved
+                && let Some(task) = guard.snapshot.tasks.iter_mut().find(|task| task.id == id)
+            {
+                task.current_file = name.to_owned();
+                task.total_bytes = bytes;
+            }
+        }
+        finish_task(&self.state, &self.events_tx, id, saved.is_ok(), saved.err().map(str::to_owned));
+    }
+
+    fn on_download_served(&self, file_name: String, bytes: u64, files: usize) {
+        self.record(self.task(format!("wd-{}", Uuid::new_v4().simple()), TransferDirection::Send,
+            &file_name, bytes, files, None));
     }
 
     fn on_text_received(&self, _item: WebDropTextItem) {

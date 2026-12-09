@@ -30,6 +30,66 @@ pub(crate) fn reference_target_open(original:&fm_settings::Preferences,surface:f
     before:Option<u64>,writable:bool,busy:bool)->bool {
     writable && !busy && before.is_none_or(|id|original.navigation.references(surface).iter().any(|pin|pin.id==id))
 }
+use crate::settings_tab::bookmarks::{BookmarkKey, Folders};
+use fm_settings::bookmarks::Surface;
+
+/// The bar uses the mixed order of bookmarks and logical folders, including
+/// siblings beyond the visible width. The sidebar only has directory pins.
+#[derive(Clone, Copy)]
+pub(crate) enum ReferenceDropTarget {
+    Sidebar(Option<u64>),
+    Bar(Option<(BookmarkKey, bool)>),
+    Folder(u64),
+}
+
+impl ReferenceDropTarget {
+    pub(crate) fn surface(self) -> Surface {
+        match self {
+            Self::Sidebar(_) => Surface::Sidebar,
+            Self::Bar(_) | Self::Folder(_) => Surface::Bar,
+        }
+    }
+
+    pub(crate) fn exists(self, prefs: &fm_settings::Preferences) -> bool {
+        match self {
+            Self::Sidebar(before) => reference_target_open(prefs, Surface::Sidebar, before, true, false),
+            Self::Bar(None) => true,
+            Self::Bar(Some((key, _))) => Folders::read(prefs)
+                .items(None, prefs.navigation.references(Surface::Bar)).iter().any(|item| item.key() == key),
+            Self::Folder(id) => Folders::read(prefs).names.contains_key(&id),
+        }
+    }
+}
+
+pub(crate) fn prepare_reference_drop(original: &fm_settings::Preferences, target: ReferenceDropTarget,
+    files: &[LocatedFile]) -> Result<(fm_settings::Preferences, Option<u64>), String> {
+    if !target.exists(original) {
+        return Err("书签目标已移除；未添加引用".into());
+    }
+    let before = match target { ReferenceDropTarget::Sidebar(before) => before, _ => None };
+    let (mut candidate, ids) = prepare_reference_batch(original, target.surface(), files, before)?;
+    match target {
+        ReferenceDropTarget::Bar(Some(anchor)) => {
+            let mut folders = Folders::read(&candidate);
+            let sources = ids.iter().copied().filter(|id| folders.location(*id).is_none())
+                .map(BookmarkKey::Bookmark).collect::<Vec<_>>();
+            if !folders.place_items(None, candidate.navigation.references(Surface::Bar), &sources, Some(anchor)) {
+                return Err("书签目标已移除；未添加引用".into());
+            }
+            folders.write(&mut candidate);
+        }
+        ReferenceDropTarget::Folder(folder) => {
+            let mut folders = Folders::read(&candidate);
+            for &id in &ids {
+                folders.assign(id, Some(folder))?;
+            }
+            folders.write(&mut candidate);
+        }
+        _ => {}
+    }
+    Ok((candidate, ids.last().copied()))
+}
+
 /// Known captured identities use the EXACT atomic commit plan for capacity and
 /// deduplication. Path-only/actor-backed payloads are still pending capture and
 /// native identity inspection: accept a validation attempt, never paint Ready.
@@ -52,28 +112,35 @@ pub(crate) fn prepare_pins(original:&fm_settings::Preferences,files:&[LocatedFil
 }
 pub(crate) fn prepare_references(original:&fm_settings::Preferences,surface:fm_settings::bookmarks::Surface,files:&[LocatedFile],before:Option<u64>)
     ->Result<(fm_settings::Preferences,Option<u64>),String> {
+    let (candidate, ids) = prepare_reference_batch(original, surface, files, before)?;
+    Ok((candidate, ids.last().copied()))
+}
+
+fn prepare_reference_batch(original: &fm_settings::Preferences, surface: Surface, files: &[LocatedFile],
+    before: Option<u64>) -> Result<(fm_settings::Preferences, Vec<u64>), String> {
     if files.is_empty() || files.len()>DIRECTORY_OPERATION_LIMIT {
         return Err("拖放需要 1–1024 项；未添加引用".into());
     }
     if before.is_some_and(|id|!original.navigation.references(surface).iter().any(|pin|pin.id==id)) {
         return Err("书签目标已移除；未添加引用".into());
     }
-    let mut candidate=original.clone();let mut selected=None;let mut seen=Vec::new();
+    let mut candidate = original.clone();
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for directory in files {
         fm_contracts::valid_saved_location(directory)?;
-        if seen.contains(&directory.id) {continue;}
-        seen.push(directory.id);
+        if !seen.insert(directory.id) { continue; }
         let label=directory.path.file_name().unwrap_or(directory.path.as_os_str())
             .to_string_lossy().chars().filter(|c|!c.is_control()).take(64).collect();
         if let fm_settings::bookmarks::Changed::Selected(id)=candidate.reference_command(surface,
             fm_settings::bookmarks::Command::Add {directory:directory.clone(),label})? {
-            selected=Some(id);
+            ids.push(id);
             if let Some(before)=before {candidate.reference_command(surface,
                 fm_settings::bookmarks::Command::MoveBefore {id,before})?;}
         }
     }
     candidate.validate()?;
-    Ok((candidate,selected))
+    Ok((candidate, ids))
 }
 fn pin_reorder(original:&fm_settings::Preferences,expected:&[fm_settings::Pin],id:u64,before:Option<u64>)
     ->Result<fm_settings::Preferences,String> {

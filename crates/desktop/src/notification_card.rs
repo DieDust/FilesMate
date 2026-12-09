@@ -18,6 +18,14 @@ pub(crate) fn surface(theme: &ThemeSnapshot, id: &'static str, width: f32) -> St
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
+pub(crate) fn heading(glyph: crate::ui_catalog::Glyph, accent: u32, title: impl IntoElement, close: AnyElement) -> Div {
+    div().flex().items_center().gap(px(10.))
+        .child(div().size(px(32.)).flex_none().rounded_full().flex().items_center().justify_center()
+            .bg(rgba((accent << 8) | 0x1a)).border_1().border_color(rgba((accent << 8) | 0x2c))
+            .child(ui_style::glyph(glyph, 15., accent)))
+        .child(title).child(close)
+}
+
 pub(crate) fn place(window: &Window, position: Position, body: impl IntoElement, priority: usize) -> AnyElement {
     let size = window.viewport_size();
     let inset = px(12.);

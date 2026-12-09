@@ -1,6 +1,7 @@
 //! Reference drag adapters. File mutation always goes through OperationHub.
 use super::*;
 use fm_application::collection::Captured;
+use crate::navigation_drop::{ReferenceDropTarget, prepare_reference_drop};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -55,7 +56,7 @@ impl ReferenceDrag {
 /// Reference insertion and treating a saved filesystem directory as a destination are distinct gestures.
 #[derive(Clone)]
 pub(crate) enum DropDestination {
-    References { surface: fm_settings::bookmarks::Surface, before: Option<u64>, folder: Option<u64> },
+    References(ReferenceDropTarget),
     Tabs,
     PaneTabs(workspace_host::FolderTabTarget),
     Directory { file: LocatedFile, origin: CommandOrigin, row: Option<RowId> },
@@ -63,7 +64,7 @@ pub(crate) enum DropDestination {
 }
 impl DropDestination {
     pub(crate) fn bookmark_group(folder: u64) -> Self {
-        Self::References { surface: fm_settings::bookmarks::Surface::Bar, before: None, folder: Some(folder) }
+        Self::References(ReferenceDropTarget::Folder(folder))
     }
 }
 
@@ -97,7 +98,7 @@ impl Browser {
         if paths.move_transfer().is_some() {
             match destination {
                 DropDestination::Directory{file,origin,row}=>self.receive_native_move(paths,file,origin,row,cx),
-                DropDestination::References{..}|DropDestination::Tabs|DropDestination::PaneTabs(_)|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
+                DropDestination::References(_)|DropDestination::Tabs|DropDestination::PaneTabs(_)|DropDestination::Recycle{..}=>self.navigation_drop_notice("系统移动只能投放到文件目录；未添加导航引用".into(),cx),
             }
             return;
         }
@@ -155,12 +156,11 @@ impl Browser {
             return;
         }
         let original = self.preferences.read(cx).prefs.clone();
-        if matches!(destination, DropDestination::References { .. })
-            && !self.preferences.read(cx).sidebar_writable() {
-            self.navigation_drop_notice("当前配置为只读；未添加书签引用".into(),cx); return;
-        }
-        if let DropDestination::References { surface, before: Some(id), .. } = &destination {
-            if !original.navigation.references(*surface).iter().any(|pin| pin.id == *id) {
+        if let DropDestination::References(target) = &destination {
+            if !self.preferences.read(cx).sidebar_writable() {
+                self.navigation_drop_notice("当前配置为只读；未添加书签引用".into(), cx); return;
+            }
+            if !target.exists(&original) {
                 self.navigation_drop_notice("书签目标已移除；未添加引用".into(), cx); return;
             }
         }
@@ -217,7 +217,7 @@ impl Browser {
             use fm_platform_windows::native_drag as native;
             let kind = match &background_destination {
                 DropDestination::Tabs | DropDestination::PaneTabs(_) => {native::validate_directory_references(&files)?; None},
-                DropDestination::References { .. } => {
+                DropDestination::References(_) => {
                     for file in &files {
                         let entry=fm_platform_windows::inspect(&file.path).map_err(|e|e.to_string())?;
                         if entry.file!=*file || entry.is_link {return Err("引用源已变化或是链接；未添加部分引用".into());}
@@ -280,34 +280,25 @@ impl Browser {
                             workspace_host::open_dropped_folder_tabs(s, target, files, cx);
                         }
                     },
-                    DropDestination::References { surface, before, folder } => {
+                    DropDestination::References(target) => {
                         // Prepare the entire batch against a clone. Capacity, bad
                         // entries and concurrent edits cannot partially add pins.
                         use crate::settings_tab::bookmarks::FOLDERS;
                         let state = s.preferences.read(cx);
                         if !state.sidebar_writable() || state.prefs.navigation != original.navigation
                             || state.prefs.bookmark_next_id != original.bookmark_next_id
-                            || folder.is_some() && state.prefs.extensions.get(FOLDERS) != original.extensions.get(FOLDERS) {
+                            || target.surface() == fm_settings::bookmarks::Surface::Bar
+                                && state.prefs.extensions.get(FOLDERS) != original.extensions.get(FOLDERS) {
                             s.navigation_drop_notice("书签列表已变化；未添加引用".into(),cx); return;
                         }
-                        let result = crate::navigation_drop::prepare_references(&s.preferences.read(cx).prefs,surface,&files,before)
-                            .and_then(|(mut candidate, selected)| {
-                                if let Some(folder) = folder {
-                                    let mut folders = crate::settings_tab::bookmarks::Folders::read(&candidate);
-                                    for pin in candidate.navigation.references(surface) {
-                                        if pin.location().is_some_and(|target| files.iter().any(|file| file.id == target.id)) {
-                                            folders.assign(pin.id, Some(folder))?;
-                                        }
-                                    }
-                                    folders.write(&mut candidate);
-                                }
-                                Ok((candidate, selected))
-                            });
+                        let result = prepare_reference_drop(&state.prefs, target, &files);
                         match result {
                             Ok((candidate,selected)) => {
-                                if s.commit_dropped_pins(surface,candidate,selected,cx) {
-                                    s.navigation_drop_feedback("已添加快捷入口".into(),cx);
-                                    if let Some(folder) = folder { s.refresh_bookmark_drop_folder(folder, cx); }
+                                if s.commit_dropped_pins(target.surface(), candidate, selected, cx) {
+                                    s.navigation_drop_feedback("已添加快捷入口".into(), cx);
+                                    if let ReferenceDropTarget::Folder(folder) = target {
+                                        s.refresh_bookmark_drop_folder(folder, cx);
+                                    }
                                 }
                             }, Err(error) => s.navigation_drop_notice(error,cx),
                         }

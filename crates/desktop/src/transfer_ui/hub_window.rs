@@ -1101,6 +1101,11 @@ impl TransferHubView {
         }
     }
 
+    fn open_operation_history(&self, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |browser, cx| browser.open_transfer_record(None, cx));
+        self.activate_main_window(cx);
+    }
+
     fn open_qr_receive_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |b, cx| {
             b.open_transfer_directory_tab(dir, cx);
@@ -3349,7 +3354,7 @@ impl TransferHubView {
             );
         }
 
-        // ── Compact Active / Recent Transfer Queue ───────────────────────────────
+        // In-progress transfers remain actionable here. History is in the main window.
         let task_cards = self.render_compact_tasks(t, radii, divider_rgba, cx);
 
         div()
@@ -3423,51 +3428,19 @@ impl TransferHubView {
                     })
                     .children(device_rows),
             )
-            .when(!task_cards.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(
-                            div()
-                                .w_full()
-                                .px(px(2.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.muted))
-                                        .child("最近传输"),
-                                )
-                                .child(
-                                    div()
-                                        .id("hub-clear-finished")
-                                        .px(px(6.))
-                                        .py(px(1.5))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(t.muted))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            if let Some(svc) = &v.service {
-                                                svc.clear_finished_tasks();
-                                                v.snapshot = svc.snapshot();
-                                            }
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }))
-                                        .child("清空已完成"),
-                                ),
-                        )
-                        .children(task_cards),
-                )
-            })
+            .child(div().w_full().flex().flex_col().gap(px(5.))
+                .child(div().w_full().flex().items_center().justify_end()
+                    .when(!task_cards.is_empty(), |row| row.child(div().flex_1()
+                        .text_size(px(11.)).text_color(rgb(t.muted)).child("正在传输")))
+                    .child(div().id("hub-open-history").px(px(6.)).py(px(1.5)).rounded(px(4.))
+                        .cursor_pointer().hover(|style| style.bg(ui_style::surface(t, t.hover)))
+                        .text_size(px(10.5)).text_color(rgb(t.accent))
+                        .on_click(cx.listener(|hub, _, _, cx| {
+                            hub.open_operation_history(cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(fm_settings::localization::tr("操作记录"))))
+                .children(task_cards))
             .into_any_element()
     }
 
@@ -4375,17 +4348,15 @@ impl TransferHubView {
         self.snapshot
             .tasks
             .iter()
+            .filter(|task| task.is_active())
             .take(4)
             .enumerate()
             .map(|(idx, task)| {
                 let tid = task.id.clone();
-                let open_dir = task.destination_dir.clone();
                 let pct = (task.progress_ratio() * 100.0).round() as u32;
                 let color = match task.status {
                     TransferStatus::Running => t.accent,
-                    TransferStatus::Completed => 0x10b981,
-                    TransferStatus::Failed => 0xef4444,
-                    TransferStatus::Cancelled => t.muted,
+
                     _ => 0xf59e0b,
                 };
                 let subtitle = match task.status {
@@ -4395,15 +4366,7 @@ impl TransferHubView {
                         task.completed_files,
                         task.total_files
                     ),
-                    TransferStatus::Completed => format!(
-                        "已完成 · {} 项 · {}",
-                        task.total_files,
-                        format_bytes(task.transferred_bytes)
-                    ),
-                    TransferStatus::Failed => {
-                        task.error.clone().unwrap_or_else(|| "传输失败".into())
-                    }
-                    TransferStatus::Cancelled => "已取消".into(),
+                    TransferStatus::Paused => fm_settings::localization::tr("已暂停").into(),
                     _ => "等待对方确认…".into(),
                 };
                 div()
@@ -4470,30 +4433,6 @@ impl TransferHubView {
                                         .child("取消"),
                                 )
                             })
-                            .when_some(
-                                open_dir.filter(|_| task.status == TransferStatus::Completed),
-                                |d, dir| {
-                                    d.child(
-                                        div()
-                                            .id(("hub-task-open", idx))
-                                            .px(px(5.))
-                                            .py(px(1.5))
-                                            .rounded(px(4.))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(ui_style::surface(t, t.hover)))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(t.accent))
-                                            .on_click(cx.listener(move |v, _, _, cx| {
-                                                let _ = v.owner.update(cx, |b, cx| {
-                                                    b.open_transfer_directory_tab(dir.clone(), cx);
-                                                });
-                                                v.activate_main_window(cx);
-                                                cx.stop_propagation();
-                                            }))
-                                            .child("打开"),
-                                    )
-                                },
-                            ),
                     )
                     .child(
                         div()
@@ -4507,11 +4446,7 @@ impl TransferHubView {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .text_color(rgb(if task.status == TransferStatus::Failed {
-                                0xef4444
-                            } else {
-                                t.muted
-                            }))
+                            .text_color(rgb(t.muted))
                             .truncate()
                             .child(subtitle),
                     )
@@ -4621,6 +4556,8 @@ impl TransferHubView {
             .map_or(0, |s| s.shared_files.iter().map(|f| f.size).sum());
         let dl_count = wd.as_ref().map_or(0, |s| s.downloaded_count);
         let ul_count = wd.as_ref().map_or(0, |s| s.uploaded_count);
+        let receiving = self.snapshot.tasks.iter().find(|task| task.protocol == ProtocolKind::WebDrop
+            && task.direction == TransferDirection::Receive && task.status == TransferStatus::Running);
         let shared_texts = wd
             .as_ref()
             .map(|s| s.shared_texts.clone())
@@ -4757,9 +4694,10 @@ impl TransferHubView {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(t.muted))
-                                    .child(format!(
-                                        "同 Wi-Fi 扫码 · 已下载 {dl_count} · 收到上传 {ul_count}"
-                                    )),
+                                    .child(format!("已下载 {dl_count} · 已接收 {ul_count}"))
+                                    .when_some(receiving, |row, task| row.child(div().truncate().child(format!(
+                                        "正在接收 {} · {}", task.current_file, format_bytes(task.transferred_bytes)
+                                    )))),
                             )
                             .child(
                                 div()
@@ -4851,6 +4789,11 @@ impl TransferHubView {
                                             cx.stop_propagation();
                                         })),
                                     )
+                                    .child(small_chip("hub-qr-history", fm_settings::localization::tr("操作记录"),
+                                        Some(Glyph::History), t.accent).on_click(cx.listener(|hub, _, _, cx| {
+                                            hub.open_operation_history(cx);
+                                            cx.stop_propagation();
+                                        })))
                                     .when_some(recv_dir, |d, dir| {
                                         d.child(
                                             small_chip(

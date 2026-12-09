@@ -2,6 +2,47 @@
 use super::*;
 use crate::ui_catalog::Glyph;
 use fm_settings::localization::{format, tr};
+use super::transfers::Record as TransferRecord;
+
+pub(super) fn card_description(title: &str, subject: Option<&str>, subtitle: &str,
+    subtitle_color: u32, t: &ThemeSnapshot) -> Div {
+    div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+        .child(div().min_w_0().flex().items_center().gap(px(6.))
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
+            .when_some(subject, |line, name| line.child(div().flex_1().min_w_0().truncate().child(name.to_owned()))))
+        .when(!subtitle.is_empty() && subtitle != title, |description| description.child(
+            div().w_full().min_w_0().overflow_hidden()
+                .text_size(px(t.details_font_size)).line_height(px((t.details_font_size * 1.25).ceil()))
+                .text_color(rgb(subtitle_color)).child(crate::ui_elided_label::label(
+                    subtitle.to_owned(), t.details_font_size, crate::ui_elided_label::Elide::Tail,
+                ).with_inherited_line_height())))
+}
+
+pub(super) fn card_surface(id: SharedString, expanded: bool, t: &ThemeSnapshot) -> Stateful<Div> {
+    div().id(id).w_full().min_w_0().flex_none()
+        .rounded(px(crate::ui_style::CornerRadii::new(t).surface)).border_1()
+        .border_color(if expanded { rgba((t.accent << 8) | 0x68) } else { rgba((t.border << 8) | 0x58) })
+        .bg(if expanded { Hsla::from(rgba((t.accent << 8) | 0x08)) } else { crate::ui_style::surface(t, t.canvas) })
+        .flex().flex_col()
+}
+
+fn card_badge(glyph: Glyph, color: u32, status: bool) -> Div {
+    div().size(px(if status { 20. } else { 26. })).flex_none().rounded(px(if status { 10. } else { 7. }))
+        .bg(rgba((color << 8) | if status { 0x18 } else { 0x14 }))
+        .flex().items_center().justify_center()
+        .child(crate::ui_style::glyph(glyph, if status { 11. } else { 14. }, color))
+}
+
+pub(super) fn card_header(button: Stateful<Div>, icon: Glyph, description: Div, state: Glyph, color: u32,
+    at: Option<u64>, expanded: bool, t: &ThemeSnapshot) -> Stateful<Div> {
+    button.min_w_0().flex_1().flex().items_center().gap(px(8.)).px(px(6.)).py(px(5.))
+        .rounded(px(crate::ui_style::CornerRadii::new(t).row))
+        .border_0().bg(rgba(0)).hover(|row| row.bg(crate::ui_style::surface(t, t.hover)))
+        .child(card_badge(icon, t.accent, false)).child(description).child(card_badge(state, color, true))
+        .child(div().flex_none().font_family("Consolas").text_size(px(t.details_font_size))
+            .text_color(rgb(t.muted)).child(time_caption(at, false)))
+        .child(crate::ui_style::glyph(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }, 11., t.muted))
+}
 
 pub(super) fn time_caption(at: Option<u64>, full: bool) -> String {
     let time = at.map(crate::columns::format_local_timestamp).unwrap_or_default();
@@ -12,14 +53,14 @@ pub(super) fn time_caption(at: Option<u64>, full: bool) -> String {
     }
 }
 
-fn time_group(at: Option<u64>, today: Option<u32>) -> usize {
+pub(super) fn time_group(at: Option<u64>, today: Option<u32>) -> usize {
     match at.and_then(crate::columns::local_calendar_day) {
         Some(day) if Some(day) == today => 0,
         Some(_) => 1,
         None => 2,
     }
 }
-fn local_today() -> Option<u32> {
+pub(super) fn local_today() -> Option<u32> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -30,6 +71,7 @@ fn local_today() -> Option<u32> {
 enum Entry<'a> {
     File(usize, &'a HistoryEntry),
     Workspace(usize, &'a WorkspaceRecord),
+    Transfer(usize, TransferRecord<'a>),
 }
 
 impl Entry<'_> {
@@ -37,6 +79,7 @@ impl Entry<'_> {
         match self {
             Self::File(_, entry) => entry.recorded_at_ms,
             Self::Workspace(_, entry) => entry.at_ms,
+            Self::Transfer(_, entry) => Some(entry.at()),
         }
     }
 }
@@ -89,7 +132,7 @@ impl HistoryPanel{
         self.active_operation = active;
         self.live_progress = progress;
     }
-    fn disclosure(&self, node: u64, label: &str, action: HistoryAction, expanded: bool,
+    pub(super) fn disclosure(&self, node: u64, label: &str, action: HistoryAction, expanded: bool,
         button: Stateful<Div>, cx: &mut Context<Self>) -> AnyElement {
         if let Some(frame)=&self.semantic_frame{
             let target=cx.entity().downgrade();let run:crate::semantic::Command=std::rc::Rc::new(move|_,cx|{let _=target.update(cx,|s,cx|s.dispatch(action.clone(),cx));});
@@ -148,6 +191,7 @@ impl HistoryPanel{
             .chain(self.workspace_records.iter().enumerate()
                 .filter(|(_, entry)| !self.hidden_workspace.contains(&entry.key))
                 .map(|(i, entry)| Entry::Workspace(i, entry)))
+            .chain(self.transfers.records().enumerate().map(|(i, entry)| Entry::Transfer(i, entry)))
             .collect();
         sorted.sort_by_key(|entry| std::cmp::Reverse(entry.at()));
         for group in 0..3{
@@ -174,6 +218,7 @@ impl HistoryPanel{
                     rows = rows.child(match entry {
                         Entry::File(index, entry) => self.render_compact_row(*index, entry, t, cx),
                         Entry::Workspace(index, entry) => self.render_workspace_row(*index, entry, t, cx),
+                        Entry::Transfer(index, entry) => self.render_transfer_record(*index, *entry, t, cx),
                     });
                 }
             }
@@ -237,42 +282,23 @@ impl HistoryPanel{
         } else {
             0xb77c24
         };
-        let accent = t.accent;
         let icon = operation_glyph(FileOperationKind::for_command(&entry.report.command));
         let subtitle = if complete { summary.transition.as_str() } else { status.as_str() };
-        let description = div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-            .child(div().min_w_0().flex().items_center().gap(px(6.))
-                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(operation))
-                .when(summary.has_filename, |line| line.child(div().flex_1().min_w_0().truncate().child(summary.name.clone()))))
-            .when(!subtitle.is_empty() && subtitle != operation, |description| description.child(
-                div().w_full().min_w_0().overflow_hidden()
-                    .text_size(px(t.details_font_size)).line_height(px((t.details_font_size * 1.25).ceil()))
-                    .text_color(rgb(if complete { t.muted } else { color })).child(crate::ui_elided_label::label(
-                        subtitle.to_owned(), t.details_font_size, crate::ui_elided_label::Elide::Tail,
-                    ).with_inherited_line_height())));
+        let description = card_description(operation, summary.has_filename.then_some(summary.name.as_str()),
+            subtitle, if complete { t.muted } else { color }, t);
         let caption = if summary.has_filename { format!("{operation} · {} · {status}", summary.name) } else { format!("{operation} · {status}") };
         let action = HistoryAction::SelectReceipt(k, self.receipt_selection.snapshot_revision);
         let header_id: SharedString = format!("history-receipt-{}-{}", k.0, k.1).into();
-        let header = self.button(header_id.clone(), "", action.clone(), true, t, cx)
-            .min_w_0().flex_1().flex().items_center().gap(px(8.)).px(px(6.)).py(px(5.))
-            .rounded(px(crate::ui_style::CornerRadii::new(t).row))
-            .border_0().bg(rgba(0)).hover(|row| row.bg(crate::ui_style::surface(t, t.hover)))
-            .child(div().size(px(26.)).flex_none().rounded(px(7.)).bg(rgba((accent<<8)|0x14)).flex().items_center().justify_center().child(crate::ui_style::glyph(icon,14.,accent)))
-            .child(description)
-            .child(div().size(px(20.)).flex_none().rounded_full().bg(rgba((color<<8)|0x18)).flex().items_center().justify_center()
-                .child(crate::ui_style::glyph(if complete { Glyph::Check } else if danger { Glyph::Info } else { Glyph::History },11.,color)))
-            .child(div().flex_none().font_family("Consolas").text_size(px(t.details_font_size)).text_color(rgb(t.muted)).child(time_caption(entry.recorded_at_ms,false)))
-            .child(crate::ui_style::glyph(if expanded { Glyph::ChevronDown } else { Glyph::ChevronRight }, 11., t.muted));
+        let state = if complete { Glyph::Check } else if danger { Glyph::Info } else { Glyph::History };
+        let header = card_header(self.button(header_id.clone(), "", action.clone(), true, t, cx),
+            icon, description, state, color, entry.recorded_at_ms, expanded, t);
         let line = div().w_full().min_w_0().flex().items_center().gap(px(3.)).p(px(3.))
             .child(self.record_selector((k, None), 9_250_000 + index as u64, t, cx))
             .child(self.disclosure(9_200_300 + index as u64, &caption, action, expanded, header, cx));
         let anchor = self.pending_reveal.as_ref()
             .filter(|(target, _)| *target == k)
             .map(|(_, anchor)| anchor.clone());
-        let row=div().id(header_id).w_full().min_w_0().flex_none().rounded(px(crate::ui_style::CornerRadii::new(t).surface)).border_1()
-            .anchor_scroll(anchor)
-            .border_color(if expanded{rgba((accent<<8)|0x68)}else{rgba((t.border<<8)|0x58)})
-            .bg(if expanded{Hsla::from(rgba((accent<<8)|0x08))}else{crate::ui_style::surface(t, t.canvas)}).flex().flex_col().child(line)
+        let row = card_surface(header_id, expanded, t).anchor_scroll(anchor).child(line)
             .when(expanded,|d|d.child(self.render_receipt_details(entry,t,cx)));
         if let Some(frame)=&self.semantic_frame{
             crate::semantic::element(row,9_200_100+index as u64,1,fm_platform_windows::accessibility::Role::Group,

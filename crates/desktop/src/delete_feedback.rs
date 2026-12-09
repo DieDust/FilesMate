@@ -185,11 +185,35 @@ impl Browser {
                 details: String::new(), path: progress.source.as_ref().map(target), explorer: None, error: false,
                 recycled_batch: None, expires: None, retry: false, terminal: false })
         } else { hub.delete_feedback.card.clone() };
-        if previous.is_none() && current.is_none() { return div(); }
+        let transfer_notice = self.preferences.read(cx).prefs.operations.notify
+            .then(|| self.history_panel.read(cx).transfer_notification()).flatten();
+        if previous.is_none() && current.is_none() && transfer_notice.is_none() { return div(); }
         let width = (f32::from(window.viewport_size().width) - 24.).clamp(1., 340.);
         let mut stack = div().flex().flex_col().gap(px(self.theme.read(cx).gap));
         if let Some(previous) = previous {
             stack = stack.child(self.render_file_notice(previous, None, 10, width, frame, cx));
+        }
+        if let Some(notice) = transfer_notice {
+            let theme = self.theme.read(cx).clone();
+            let accent = if notice.error { theme.danger } else { theme.accent };
+            let dismiss_key = notice.key.clone();
+            let close = self.management_action(897642, fm_settings::localization::tr("关闭"), ui_catalog::Glyph::Close,
+                true, move |host, cx| {
+                    host.history_panel.update(cx, |panel, cx| panel.dismiss_transfer_notification(&dismiss_key, cx));
+                    cx.notify();
+                }, cx);
+            let title = semantic::element(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD)
+                .child(notice.title.clone()), 897641, 1, Role::Label, notice.title, None, None, frame);
+            let card = crate::notification_card::surface(&theme, "operation-transfer-notice", width)
+                .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
+                .child(crate::notification_card::heading(notice.icon, accent, title, close))
+                .child(semantic::element(div().pl(px(42.)).min_w_0().truncate().text_color(rgb(theme.muted))
+                    .child(notice.detail.clone()), 897643, 1, Role::Label, notice.detail, None, None, frame))
+                .when(self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
+                    .child(self.settings_button(897644, fm_settings::localization::tr("history.card.view_activity"), true,
+                        { let key = notice.key.clone(); move |host, cx| host.open_transfer_record(Some(&key), cx) }, cx))));
+            let id: SharedString = format!("operation-transfer-notice-{}", notice.key).into();
+            stack = stack.child(ui_style::appear_menu(id, card, &theme, true));
         }
         if let Some(current) = current {
             stack = stack.child(self.render_file_notice(current, transfer.as_ref(), 0, width, frame, cx));
@@ -244,14 +268,9 @@ impl Browser {
             .child(n.title.clone()),897621 + offset,1,Role::Label,n.title,None,None,frame);
         let mut body = crate::notification_card::surface(&theme, "delete-feedback", width)
             .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
-            .child(div().flex().items_center().gap(px(10.))
-                .child(div().size(px(32.)).flex_none().rounded_full().flex().items_center().justify_center()
-                    .bg(rgba((accent << 8) | 0x1a))
-                    .border_1().border_color(rgba((accent << 8) | 0x2c))
-                    .child(ui_style::glyph(if n.error { ui_catalog::Glyph::Info } else {
-                        active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
-                    }, 15., accent)))
-                .child(title).child(close));
+            .child(crate::notification_card::heading(if n.error { ui_catalog::Glyph::Info } else {
+                active.or(record_kind).map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
+            }, accent, title, close));
         if let Some((done, total, ratio, items)) = progress {
             let count = label("已处理 {done}/{total} 项", "已處理 {done}/{total} 項",
                 "{done}/{total} items processed", "{done}/{total} 件処理済み")

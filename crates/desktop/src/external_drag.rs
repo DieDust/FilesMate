@@ -1,6 +1,15 @@
 //! Clear the GPUI gesture before crossing into native OLE; foreign execution is never retried.
 use crate::*;
 
+fn reference_drop_target(surface: fm_settings::bookmarks::Surface, before: Option<u64>) -> crate::navigation_drop::ReferenceDropTarget {
+    use crate::{navigation_drop::ReferenceDropTarget, settings_tab::bookmarks::BookmarkKey};
+    use fm_settings::bookmarks::Surface;
+    match surface {
+        Surface::Sidebar => ReferenceDropTarget::Sidebar(before),
+        Surface::Bar => ReferenceDropTarget::Bar(before.map(|id| (BookmarkKey::Bookmark(id), false))),
+    }
+}
+
 struct TransferDrop(std::collections::BTreeSet<String>);
 impl Global for TransferDrop {}
 
@@ -88,10 +97,10 @@ impl Browser {
         self.drop_reference_external(fm_settings::bookmarks::Surface::Bar,paths,before,cx);
     }
     pub(crate) fn drop_reference_internal(&mut self, surface:fm_settings::bookmarks::Surface, source:&FileDrag, before:Option<u64>, cx:&mut Context<Self>) {
-        self.receive_internal_drop(source,host_collection::drag::DropDestination::References {surface,before,folder:None},Modifiers::default(),cx);
+        self.receive_internal_drop(source,host_collection::drag::DropDestination::References(reference_drop_target(surface, before)),Modifiers::default(),cx);
     }
     pub(crate) fn drop_reference_external(&mut self, surface:fm_settings::bookmarks::Surface, paths:&ExternalPaths, before:Option<u64>, cx:&mut Context<Self>) {
-        self.receive_external_drop(paths,host_collection::drag::DropDestination::References {surface,before,folder:None},Modifiers::default(),cx);
+        self.receive_external_drop(paths,host_collection::drag::DropDestination::References(reference_drop_target(surface, before)),Modifiers::default(),cx);
     }
 
     pub(super) fn external_drag_move(

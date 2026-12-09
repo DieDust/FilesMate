@@ -344,7 +344,7 @@ pub async fn write_stream_file_response<S: AsyncWrite + Unpin>(
             .await
             .map_err(|e| e.to_string())?;
         if n == 0 {
-            break;
+            return Err("File ended before the advertised download length".into());
         }
         stream
             .write_all(&buf[..n])
@@ -402,7 +402,7 @@ pub async fn finish_chunked<S: AsyncWrite + Unpin>(stream: &mut S) -> Result<(),
     stream.flush().await.map_err(|e| e.to_string())
 }
 
-fn parse_single_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_single_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }

@@ -95,17 +95,32 @@ impl Folders {
 
     pub(crate) fn place_item(&mut self, parent: Option<u64>, bar: &[Pin], source: BookmarkKey,
         anchor: Option<(BookmarkKey, bool)>) -> bool {
+        if anchor.is_some_and(|(key, _)| key == source) {
+            return false;
+        }
+        self.place_items(parent, bar, &[source], anchor)
+    }
+
+    pub(crate) fn place_items(&mut self, parent: Option<u64>, bar: &[Pin], sources: &[BookmarkKey],
+        anchor: Option<(BookmarkKey, bool)>) -> bool {
+        if sources.is_empty() {
+            return true;
+        }
         let mut siblings = self.items(parent, bar).iter().map(Item::key).collect::<Vec<_>>();
-        let Some(index) = siblings.iter().position(|key| *key == source) else { return false; };
-        siblings.remove(index);
-        let index = match anchor {
+        let source_keys = sources.iter().copied().collect::<BTreeSet<_>>();
+        if source_keys.len() != sources.len() || !source_keys.iter().all(|key| siblings.contains(key)) {
+            return false;
+        }
+        let boundary = match anchor {
             Some((key, after)) => {
                 let Some(index) = siblings.iter().position(|item| *item == key) else { return false; };
                 index + usize::from(after)
             }
             None => siblings.len(),
         };
-        siblings.insert(index, source);
+        let index = siblings[..boundary].iter().filter(|key| !source_keys.contains(key)).count();
+        siblings.retain(|key| !source_keys.contains(key));
+        siblings.splice(index..index, sources.iter().copied());
         let keys = siblings.iter().copied().collect::<BTreeSet<_>>();
         self.item_order.retain(|key| !keys.contains(key));
         self.item_order.extend(siblings.iter().copied());

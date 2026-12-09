@@ -399,6 +399,8 @@ pub struct WebDropUploadedItem {
     pub name: String,
     pub size: u64,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
