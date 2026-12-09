@@ -13,6 +13,20 @@ pub struct Drive {
     pub path: PathBuf,
     pub reading: Reading,
     pub eject: Option<fm_platform_windows::shell_commands::features::home::eject::Target>,
+    network_path: Option<String>,
+}
+impl Drive {
+    pub fn label(&self, letter: Option<char>) -> String {
+        let root = letter.map(|letter| format!("{letter}:"))
+            .unwrap_or_else(|| self.path.display().to_string());
+        self.network_path.as_deref().and_then(share_name)
+            .map_or_else(|| root.clone(), |share| format!("{share} ({root})"))
+    }
+}
+
+fn share_name(unc: &str) -> Option<&str> {
+    let share = unc.strip_prefix(r"\\")?.split('\\').nth(1)?;
+    (!share.is_empty()).then_some(share)
 }
 #[derive(Default)]
 pub struct Snapshot {
@@ -27,7 +41,7 @@ impl Snapshot {
             .into_iter()
             .map(|path| {
                 previous.iter().find(|drive| drive.path == path && matches!(drive.reading, Reading::Ready(_))).cloned()
-                    .unwrap_or(Drive { path, reading: Reading::Pending, eject: None })
+                    .unwrap_or(Drive { path, reading: Reading::Pending, eject: None, network_path: None })
             })
             .collect();
     }
@@ -42,6 +56,18 @@ impl Snapshot {
             };
         }
     }
+    pub fn apply_network_names(
+        &mut self, generation: u64, mappings: Vec<fm_platform_windows::shell_commands::features::home::NetworkDrive>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        for drive in &mut self.drives {
+            drive.network_path = mappings.iter().find(|mapping| mapping.root == drive.path)
+                .and_then(|mapping| mapping.unc.clone());
+        }
+    }
+
     pub fn finish(&mut self, generation: u64) {
         if self.generation != generation {
             return;

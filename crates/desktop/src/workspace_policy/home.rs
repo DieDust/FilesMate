@@ -26,6 +26,7 @@ pub(crate) struct State {
     capacities: capacity::Snapshot,
     generation: u64,
     load: Option<Task<()>>,
+    network_load: Option<Task<()>>,
     ejecting: bool,
     open: Option<Task<()>>,
     message: String,
@@ -129,6 +130,7 @@ impl Browser {
                 home.capacities.begin(home.generation, paths);
                 home.message.clear();
                 self.probe_home_capacity(cx);
+                self.probe_home_network_names(cx);
             }
             Err(error) => {
                 if home.generation == 0 { home.generation = 1; }
@@ -136,6 +138,28 @@ impl Browser {
             }
         }
         cx.notify();
+    }
+
+    fn probe_home_network_names(&mut self, cx: &mut Context<Self>) {
+        let home = &mut self.workspace_policy.home;
+        if home.network_load.is_some() {
+            return;
+        }
+        let generation = home.generation;
+        let probe = cx.background_executor().spawn(async { locations::network_drives() });
+        home.network_load = Some(cx.spawn(async move |host, cx| {
+            let mappings = probe.await;
+            let _ = host.update(cx, |host, cx| {
+                let home = &mut host.workspace_policy.home;
+                home.network_load = None;
+                if home.generation != generation {
+                    host.probe_home_network_names(cx);
+                } else if let Ok(mappings) = mappings {
+                    home.capacities.apply_network_names(generation, mappings);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn probe_home_capacity(&mut self, cx: &mut Context<Self>) {
@@ -356,7 +380,7 @@ impl Browser {
     ) -> AnyElement {
         let theme = self.theme.read(cx).clone();
         let letter = crate::chrome_ui::drive_identity::root_letter(&drive.path);
-        let label = letter.map(|letter| format!("{letter}:")).unwrap_or_else(|| drive.path.display().to_string());
+        let label = drive.label(letter);
         let usage = drive.reading.compact_label();
         let (used, total) = drive.reading.bar();
         let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
@@ -428,7 +452,7 @@ impl Browser {
         for (i,drive) in self.workspace_policy.home.capacities.drives.clone().into_iter().enumerate().filter(|_|!collapsed){
             let node=68800+i as u64;
             let letter=crate::chrome_ui::drive_identity::root_letter(&drive.path);
-            let label=letter.map(|letter|format!("{letter}:")).unwrap_or_else(||drive.path.display().to_string());
+            let label = drive.label(letter);
             let selected=self.tabs[self.active].kind==TabKind::Directory && letter.is_some()
                 && crate::sidebar::drive_selection::directory_letter(&self.tabs[self.active].session.directory)==letter;
             let usage=drive.reading.compact_label();

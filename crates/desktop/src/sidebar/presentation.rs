@@ -233,6 +233,7 @@ pub(crate) fn drive(
     let label = label.into();
     let capacity = capacity.into();
     let hint = format!("{label}\n{capacity}");
+    let named_drive = letter.is_some() && label.len() > 2;
     let capacity: SharedString =
         super::capacity_text::compact(&capacity, fm_settings::localization::tr(" · 已用")).into();
     let theme = t.clone();
@@ -263,8 +264,8 @@ pub(crate) fn drive(
                 .gap(px(if letter.is_some() { m.gap * 0.5 } else { m.gap }))
                 .child(div().w(px(m.icon)).flex_none().flex().items_center().justify_center().child(icon))
                 .when(density.sidebar_labels(), |d| d
-                    .child(div().w(px(m.label * if letter.is_some() {1.1} else {4.}))
-                        .max_w(relative(0.32)).min_w_0().flex_shrink_0().child(ui_elided_label::label(
+                    .child(div().w(px(m.label * if named_drive {11.} else if letter.is_some() {1.1} else {4.}))
+                        .max_w(relative(if named_drive {0.56} else {0.32})).min_w_0().flex_shrink_0().child(ui_elided_label::label(
                         label, m.label, ui_elided_label::Elide::Tail)))
                     .child(div().flex_1().min_w_0().text_color(rgb(t.muted))
                         .child(ui_elided_label::label(capacity, m.secondary, ui_elided_label::Elide::Middle).align_right())))
