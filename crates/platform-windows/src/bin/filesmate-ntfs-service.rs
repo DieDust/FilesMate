@@ -6,6 +6,7 @@
 //! - `--install <sid>` : Deploy the service for the Windows account that approved setup.
 //! - `--uninstall` : Stop and remove the Windows Service (requires Administrator).
 //! - `--status`    : Print current service status and exit 0.
+//! - `--check-volume <root>` : Verify that the running service can read a volume's NTFS journal.
 
 #[cfg(windows)]
 fn main() {
@@ -59,8 +60,21 @@ fn main() {
         Some("--status") => {
             println!("{:?}", ntfs_service::probe_status());
         }
+        Some("--check-volume") => {
+            let Some(root) = args.get(1) else {
+                std::process::exit(2);
+            };
+            let result = ntfs_service::NtfsServiceClient::connect().and_then(|mut client| {
+                client.ping()?;
+                client.query_volume(root)
+            });
+            if let Err(err) = result {
+                eprintln!("Unable to read the NTFS volume through the service: {err}");
+                std::process::exit(1);
+            }
+        }
         _ => {
-            eprintln!("Usage: filesmate-ntfs-service.exe [--service <sid> | --install <sid> | --uninstall | --status]");
+            eprintln!("Usage: filesmate-ntfs-service.exe [--service <sid> | --install <sid> | --uninstall | --status | --check-volume <root>]");
             std::process::exit(2);
         }
     }

@@ -122,6 +122,25 @@ jobs:
             $installed = Get-FileHash -LiteralPath (Join-Path $destination $file.path) -Algorithm SHA256
             if ($installed.Hash -ine $file.sha256) { throw "Installed file differs from manifest: $($file.path)" }
           }
+          $service = Join-Path $destination 'filesmate-ntfs-service.exe'
+          $source = 'release-source/crates/platform-windows/src/bin/filesmate-ntfs-service.rs'
+          if ((Test-Path -LiteralPath $service) -and (Select-String -LiteralPath $source -SimpleMatch '"--check-volume"' -Quiet)) {
+            try {
+              $state = Get-Service -Name FilesMateNtfsService
+              $state.WaitForStatus('Running', [TimeSpan]::FromSeconds(12))
+              $check = Start-Process -FilePath $service -ArgumentList '--check-volume', ($env:SystemDrive + '\') -PassThru -WindowStyle Hidden
+              if (!$check.WaitForExit(15000)) {
+                Stop-Process -Id $check.Id
+                throw 'The NTFS service read check timed out.'
+              }
+              if ($check.ExitCode -ne 0) { throw 'The installed service could not read the NTFS journal.' }
+            } finally {
+              $remove = Start-Process -FilePath $service -ArgumentList '--uninstall' -PassThru -Wait -WindowStyle Hidden
+              if ($remove.ExitCode -ne 0 -or (Get-Service -Name FilesMateNtfsService -ErrorAction SilentlyContinue)) {
+                throw 'The installed NTFS test service was not removed.'
+              }
+            }
+          }
       - name: Store both verified packages and their checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
