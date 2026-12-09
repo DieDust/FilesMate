@@ -30,6 +30,7 @@ struct Notice {
     id: u64,
     kind: Option<FileOperationKind>,
     active: bool,
+    complete: bool,
     total: Option<u64>,
     title: String,
     details: String,
@@ -60,6 +61,7 @@ impl Notice {
             id,
             kind: None,
             active: false,
+            complete: false,
             total: None,
             title,
             details: lines(details),
@@ -76,6 +78,7 @@ impl Notice {
 
     fn result(&mut self, title: String, details: String, error: bool) {
         self.active = false;
+        self.complete = false;
         self.title = title;
         self.details = lines(details);
         self.completed_items = None;
@@ -281,6 +284,7 @@ fn finish_operation(card: &mut Notice, report: &FileReport) {
             .and_then(|item| item.source.as_ref()).map(target);
     }
     card.result(title, error.unwrap_or_default().to_owned(), unknown || error.is_some());
+    card.complete = !unknown && completed == total;
     card.completed_items = completed_items;
 }
 
@@ -303,6 +307,7 @@ fn finish_recycle(card: &mut Notice, r: &FileReport, request: &FileRequest) {
                 String::new()
             };
             card.result(successful().into(), detail, false);
+            card.complete = true;
             card.recycled_batch = recycled_batch;
             card.path = (total == 1).then(|| target(&request.captured.sources[0]));
             return;
@@ -413,7 +418,7 @@ impl Browser {
             OperationCard::File(notice) => self.render_file_notice(notice, width, frame, cx),
             OperationCard::Transfer(notice) => self.render_transfer_progress_notice(notice, width, frame, cx),
         };
-        let card = notification_card::animate(body, order, presentation.leaving, &theme);
+        let card = notification_card::animate(body, order, running, presentation.leaving, &theme);
         div().child(Self::anchor_operation_panel(window, card, 90))
     }
 
@@ -433,9 +438,11 @@ impl Browser {
         let accessible = [Some(notice.title), notice.subject.as_deref(), Some(notice.detail.as_str())]
             .into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let title = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
+        let glyph = if notice.complete { ui_catalog::Glyph::Check } else { notice.icon };
+        let badge = notification_card::status_badge(&t, glyph, accent, 32., notice.active.then_some(notice.order));
         crate::notification_card::surface(&t, ("operation-transfer-notice", notice.order), width)
             .gap(px((t.gap * 0.85).max(8.))).p(px((t.gap * 1.4).max(12.)))
-            .child(crate::notification_card::heading(notice.icon, accent, title, close))
+            .child(notification_card::heading(badge, title, close))
             .when(notice.active, |body| body.child(crate::notification_card::progress_meter(notice.order,
                 notice.progress, &t, accent)))
             .when(notice.in_history && self.file_history_visible(cx), |body| body.child(div().w_full().flex().justify_end()
@@ -519,11 +526,13 @@ impl Browser {
         }
         let accessible = if detail.is_empty() { title } else { format!("{title} · {detail}") };
         let heading = semantic::element(description, node + 1, 1, Role::Label, accessible, None, None, frame);
+        let glyph = if n.error { ui_catalog::Glyph::Info } else if n.complete { ui_catalog::Glyph::Check } else {
+            n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
+        };
+        let badge = notification_card::status_badge(&theme, glyph, accent, 32., n.active.then_some(order));
         let mut body = crate::notification_card::surface(&theme, ("operation-file-notice", order), width)
             .gap(px((theme.gap * 0.85).max(8.))).p(px((theme.gap * 1.4).max(12.)))
-            .child(crate::notification_card::heading(if n.error { ui_catalog::Glyph::Info } else {
-                n.kind.map_or(ui_catalog::Glyph::Check, crate::operation_history::operation_glyph)
-            }, accent, heading, close))
+            .child(notification_card::heading(badge, heading, close))
             .when(n.active, |body| body.child(crate::notification_card::progress_meter(order, ratio, &theme, accent)));
         if !n.details.is_empty() {
             let detail = div().whitespace_normal().text_size(px(theme.details_font_size))
@@ -532,8 +541,7 @@ impl Browser {
                 .max_h(px(82.)).overflow_y_scroll().child(
                     semantic::element(detail, node + 4, 1, Role::Label, n.details, None, None, frame)));
         }
-        let mut actions = div().ml_auto().max_w_full().flex().flex_wrap()
-            .items_center().justify_end().gap(px(theme.gap));
+        let mut actions = div().min_w_0().flex().items_center().justify_end().gap(px(theme.gap));
         let show_explorer = n.explorer.is_some();
         if let Some(file) = n.explorer {
             actions = actions.child(operation_dialog::button(self, Action { key: "file-notice-locate", node: node + 7 },
@@ -567,17 +575,19 @@ impl Browser {
                 tr("history.card.view_activity"), Tone::Neutral, true,
                 move |host, cx| host.request_operation_details(operation, cx), frame, cx));
         }
-        if n.completed_items.is_some() || can_retry || view_history || show_explorer {
-            let footer = div().w_full().min_w_0().flex().flex_wrap().items_center()
-                .justify_between().gap(px(theme.gap))
-                .when_some(n.completed_items, |row, summary| {
-                    row.child(semantic::element(
-                        div().max_w_full().text_size(px(theme.details_font_size))
-                            .text_color(rgb(theme.muted)).child(summary.clone()),
-                        node + 3, 1, Role::Label, summary, None, None, frame))
-                })
-                .when(can_retry || view_history || show_explorer, |row| row.child(actions));
-            body = body.child(footer);
+        if let Some(summary) = n.completed_items {
+            let text = div().flex_1().min_w_0().overflow_hidden()
+                .text_size(px(theme.details_font_size))
+                .line_height(px((theme.details_font_size * 1.25).ceil()))
+                .text_color(rgb(theme.muted))
+                .child(crate::ui_elided_label::label(summary.clone(), theme.details_font_size,
+                    crate::ui_elided_label::Elide::Tail).with_inherited_line_height());
+            let text = semantic::element(text, node + 3, 1, Role::Label, summary, None, None, frame);
+            body = body.child(div().w_full().min_w_0().flex().items_center().gap(px(theme.gap))
+                .child(text)
+                .when(view_history, |row| row.child(actions.flex_none())));
+        } else if can_retry || view_history || show_explorer {
+            body = body.child(actions.w_full().flex_wrap());
         }
         body
     }

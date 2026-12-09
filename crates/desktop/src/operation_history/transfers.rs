@@ -144,6 +144,7 @@ pub(crate) struct TransferNotification {
     pub icon: Glyph,
     pub error: bool,
     pub active: bool,
+    pub complete: bool,
     pub progress: Option<f32>,
     pub in_history: bool,
 }
@@ -226,6 +227,7 @@ impl Records {
             icon: record.icon(),
             error: record.error(),
             active: record.active(),
+            complete: record.status() == Some(TransferStatus::Completed),
             progress: record.progress(),
             in_history,
         }

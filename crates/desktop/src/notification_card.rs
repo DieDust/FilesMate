@@ -1,5 +1,5 @@
 //! Shared chrome for transient feedback and operation history.
-use crate::ui_style;
+use crate::{host_recycle_page::empty_motion, ui_catalog::Glyph, ui_style};
 use fm_contracts::ThemeSnapshot;
 use gpui::{prelude::*, *};
 use std::time::Duration;
@@ -30,39 +30,71 @@ pub(crate) fn exit_duration(theme: &ThemeSnapshot) -> Duration {
     ui_style::motion_duration(theme, ui_style::MotionRole::Popup).min(Duration::from_millis(120))
 }
 
-pub(crate) fn animate(body: Stateful<Div>, order: u64, leaving: bool, theme: &ThemeSnapshot) -> AnyElement {
-    if !leaving {
+pub(crate) fn animate(body: Stateful<Div>, order: u64, running: bool, leaving: bool, theme: &ThemeSnapshot) -> AnyElement {
+    if leaving {
+        return body.with_animation(("operation-notice-exit", order), Animation::new(exit_duration(theme)),
+            |body, progress| body.opacity(1. - progress).top(px(7. * progress.powi(2))))
+            .into_any_element();
+    }
+    if running {
         return ui_style::appear_menu(("operation-notice-entry", order), body, theme, true);
     }
-    body.with_animation(("operation-notice-exit", order), Animation::new(exit_duration(theme)),
-        |body, progress| body.opacity(1. - progress).top(px(7. * progress.powi(2))))
+    reveal_result(("operation-notice-result", order), body, theme)
+}
+
+pub(crate) fn reveal_result(id: impl Into<ElementId>, body: Stateful<Div>, theme: &ThemeSnapshot) -> AnyElement {
+    if !empty_motion::motion_enabled(theme) {
+        return body.into_any_element();
+    }
+    body.with_animation(id, Animation::new(Duration::from_millis(200))
+        .with_easing(ui_style::motion::ease_out),
+        |body, progress| body.opacity(0.35 + 0.65 * progress).top(px((1. - progress) * 6.)))
         .into_any_element()
 }
 
-pub(crate) fn heading(glyph: crate::ui_catalog::Glyph, accent: u32, title: impl IntoElement, close: AnyElement) -> Div {
-    div().flex().items_center().gap(px(10.))
-        .child(div().size(px(32.)).flex_none().rounded_full().flex().items_center().justify_center()
-            .bg(rgba((accent << 8) | 0x1a)).border_1().border_color(rgba((accent << 8) | 0x2c))
-            .child(ui_style::glyph(glyph, 15., accent)))
-        .child(title).child(close)
+pub(crate) fn status_badge(theme: &ThemeSnapshot, glyph: Glyph, accent: u32, size: f32,
+    running: Option<u64>) -> AnyElement {
+    let badge = div().size(px(size)).flex_none().rounded_full().flex()
+        .items_center().justify_center()
+        .bg(rgba((accent << 8) | 0x18)).border_1().border_color(rgba((accent << 8) | 0x36))
+        .child(ui_style::glyph(glyph, (size * 0.45).round(), accent));
+    if let Some(order) = running.filter(|_| empty_motion::motion_enabled(theme)) {
+        return badge.with_animation(("operation-progress-badge", order),
+            Animation::new(Duration::from_millis(1400)).repeat(), move |badge, phase| {
+                let alpha = empty_motion::halo_alpha(phase);
+                badge.bg(rgba((accent << 8) | (0x0c + alpha / 2)))
+                    .border_color(rgba((accent << 8) | alpha))
+            }).into_any_element();
+    }
+    badge.into_any_element()
+}
+
+pub(crate) fn heading(badge: AnyElement, title: impl IntoElement, close: AnyElement) -> Div {
+    div().w_full().min_w_0().flex().items_center().gap(px(10.))
+        .child(badge).child(title).child(close)
 }
 
 pub(crate) fn progress_meter(order: u64, ratio: Option<f32>, theme: &ThemeSnapshot, accent: u32) -> Div {
+    let track = div().relative().w_full().h(px(5.)).rounded_full().overflow_hidden()
+        .bg(rgba((theme.border << 8) | 0x85));
     let fill = div().h_full().rounded_full().bg(rgb(accent));
+    let animate = empty_motion::motion_enabled(theme);
     let fill = match ratio {
-        Some(ratio) => fill.w(relative(ratio.clamp(0., 1.))).into_any_element(),
-        None if theme.reduce_motion || theme.animation_ms == 0 =>
-            fill.w(relative(0.28)).opacity(0.65).into_any_element(),
-        None => fill.absolute().top_0().w(relative(0.28))
-            .with_animation(("operation-progress-pulse", order),
-                Animation::new(std::time::Duration::from_millis(1350)).repeat(),
-                |fill, phase| {
-                    let (left, width) = crate::host_recycle_page::empty_motion::indeterminate_capsule(phase);
-                    fill.left(relative(left)).w(relative(width))
-                }).into_any_element(),
+        Some(ratio) => fill.relative().w(relative(ratio.clamp(0., 1.))).overflow_hidden()
+            .when(animate, |fill| fill.child(div().absolute().top_0().bottom_0()
+                .w(relative(0.32)).rounded_full().bg(rgba((theme.on_accent << 8) | 0x42))
+                .with_animation(("operation-progress-sheen", order),
+                    Animation::new(Duration::from_millis(1150)).repeat(),
+                    |shine, phase| shine.left(relative(-0.35 + 1.4 * phase)))))
+            .into_any_element(),
+        None if animate => fill.absolute().top_0().with_animation(("operation-progress-pulse", order),
+            Animation::new(Duration::from_millis(1350)).repeat(), |fill, phase| {
+                let (left, width) = empty_motion::indeterminate_capsule(phase);
+                fill.left(relative(left)).w(relative(width))
+            }).into_any_element(),
+        None => fill.w(relative(0.28)).opacity(0.65).into_any_element(),
     };
-    div().relative().w_full().h(px(5.)).rounded_full().overflow_hidden()
-        .bg(rgba((theme.border << 8) | 0x85)).child(fill)
+    track.child(fill)
 }
 
 pub(crate) fn place(window: &Window, position: Position, body: impl IntoElement, priority: usize) -> AnyElement {

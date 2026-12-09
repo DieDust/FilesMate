@@ -488,129 +488,8 @@ impl Browser {
             None => format!("{title_str} · {subtitle}"),
         };
 
-        let icon_core = div()
-            .size(px(36.))
-            .flex_none()
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba((accent << 8) | 0x1a))
-            .border_1()
-            .border_color(rgba((accent << 8) | 0x38))
-            .child(ui_style::glyph(ui_catalog::Glyph::Recycle, 16., accent));
-
-        let badge = if animate {
-            let halo = div()
-                .size(px(44.))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .child(icon_core);
-            halo.with_animation(
-                ("recycle-empty-halo", op),
-                Animation::new(std::time::Duration::from_millis(1400)).repeat(),
-                move |el, delta| {
-                    let alpha = empty_motion::halo_alpha(delta);
-                    el.bg(rgba((accent << 8) | (alpha / 2)))
-                        .border_color(rgba((accent << 8) | alpha))
-                },
-            )
-            .into_any_element()
-        } else {
-            div()
-                .size(px(44.))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba((accent << 8) | 0x0e))
-                .border_1()
-                .border_color(rgba((accent << 8) | 0x24))
-                .child(icon_core)
-                .into_any_element()
-        };
-
-        let track_bg = rgba((theme.border << 8) | 0x7a);
-        let bar = if let Some(fill_ratio) = ratio {
-            let fill = div()
-                .relative()
-                .h_full()
-                .w(relative(fill_ratio))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(rgb(accent));
-            let fill = if animate {
-                let on_accent = theme.on_accent;
-                fill.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(0.32))
-                        .rounded_full()
-                        .bg(rgba((on_accent << 8) | 0x42))
-                        .with_animation(
-                            ("recycle-empty-sheen", op),
-                            Animation::new(std::time::Duration::from_millis(1150)).repeat(),
-                            |el, delta| {
-                                let left = -0.35 + 1.4 * delta;
-                                el.left(relative(left))
-                            },
-                        ),
-                )
-                .into_any_element()
-            } else {
-                fill.into_any_element()
-            };
-            div()
-                .id("recycle-empty-progress-track")
-                .w_full()
-                .h(px(6.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(track_bg)
-                .child(fill)
-        } else {
-            let capsule = if animate {
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .rounded_full()
-                    .bg(rgb(accent))
-                    .with_animation(
-                        ("recycle-empty-indeterminate", op),
-                        Animation::new(std::time::Duration::from_millis(1350)).repeat(),
-                        |el, delta| {
-                            let (left, width) = empty_motion::indeterminate_capsule(delta);
-                            el.left(relative(left)).w(relative(width))
-                        },
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .h_full()
-                    .w(relative(0.38))
-                    .rounded_full()
-                    .opacity(0.68)
-                    .bg(rgb(accent))
-                    .into_any_element()
-            };
-            div()
-                .id("recycle-empty-progress-track")
-                .relative()
-                .w_full()
-                .h(px(6.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(track_bg)
-                .child(capsule)
-        };
+        let badge = crate::notification_card::status_badge(theme, ui_catalog::Glyph::Recycle, accent, 44., Some(op));
+        let bar = crate::notification_card::progress_meter(op, ratio, theme, accent).h(px(6.));
 
         let percent_tag = ratio.map(|r| format!("{}%", (r * 100.0).round() as u32));
         let card = crate::notification_card::surface(theme, "recycle-empty-progress-card", 360.)
@@ -721,7 +600,6 @@ impl Browser {
             return div().into_any_element();
         };
         let op = *operation;
-        let animate = empty_motion::motion_enabled(theme);
         let accent = theme.accent;
         let title_str = fm_settings::localization::tr("回收站已清空");
         let subtitle_str = empty_motion::completed_subtitle(
@@ -741,18 +619,7 @@ impl Browser {
             .gap(px(8.))
             .px(px(18.))
             .py(px(14.))
-            .child(
-                div()
-                    .size(px(44.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgba((accent << 8) | 0x18))
-                    .border_1()
-                    .border_color(rgba((accent << 8) | 0x36))
-                    .child(ui_style::glyph(ui_catalog::Glyph::Check, 19., accent)),
-            )
+            .child(crate::notification_card::status_badge(theme, ui_catalog::Glyph::Check, accent, 44., None))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -766,18 +633,7 @@ impl Browser {
                     .child(subtitle_str),
             );
 
-        let animated = if animate {
-            content
-                .with_animation(
-                    ("recycle-empty-complete-enter", op),
-                    Animation::new(std::time::Duration::from_millis(200))
-                        .with_easing(ui_style::motion::ease_out),
-                    |el, delta| el.opacity(0.35 + 0.65 * delta).mt(px((1.0 - delta) * 6.0)),
-                )
-                .into_any_element()
-        } else {
-            content.into_any_element()
-        };
+        let animated = crate::notification_card::reveal_result(("recycle-empty-complete-enter", op), content, theme);
 
         let container = div()
             .id("recycle-empty-completed-overlay")
