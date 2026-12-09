@@ -385,3 +385,31 @@ fn fixture_non_unicode_path_roundtrip_uses_existing_contract_encoding() {
     assert_eq!(s.find(t.id, None, 1).unwrap().files, [captured]);
     assert_eq!(fs::read(odd).unwrap(), b"owned non-unicode name");
 }
+
+#[test]
+fn catalog_reopens_after_storage_is_available_and_keeps_existing_labels() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    let label = create(&mut store, "Existing label");
+    let path = store.path().to_owned();
+    drop(store);
+
+    let denied = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let err = Store::open(root.path()).err().expect("tag database was locked");
+    assert!(storage_access_failed(&err), "{err}");
+    assert!(err.contains("SQLite"), "{err}");
+    drop(denied);
+
+    let recovered = Store::open(root.path()).unwrap();
+    assert_eq!(recovered.snapshot().unwrap().tags, [label]);
+}
+
+#[test]
+fn staged_tag_catalog_never_replaces_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tags.sqlite3");
+    fs::write(&path, b"unrelated file").unwrap();
+    initialize_catalog(root.path(), &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"unrelated file");
+}

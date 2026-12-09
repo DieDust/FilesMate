@@ -94,7 +94,10 @@ impl Browser {
 
     pub(super) fn render_tag_groups(&self, settings: Option<(f32, &Window)>, frame: &semantic::Frame, cx: &mut Context<Self>) -> AnyElement {
         let selection = settings.is_none();
-        let Some(catalog) = self.tags.catalog.as_ref() else { return div().child(tr("正在读取标签")).into_any_element(); };
+        let Some(catalog) = self.tags.catalog.as_ref() else {
+            return div().when(self.tags.error.is_empty(), |body| body.child(tr("正在读取标签")))
+                .into_any_element();
+        };
         let t = self.theme.read(cx).clone();
         let m = ui_style::Metrics::new(&t);
         let design = self.settings_design(cx);

@@ -292,7 +292,9 @@ impl Browser {
         use fm_settings::localization::tr;
         let restoring = self.tags.mutation == Some("restore-deletion");
         self.tags.notice.clear();
-        self.tags.error = if error == "A tag with the same name already exists" {
+        self.tags.error = if metadata::storage_access_failed(&error) {
+            tr("tag.storage_unavailable_refresh").into()
+        } else if error == "A tag with the same name already exists" {
             tr("history.workspace.tag_name_taken").into()
         } else if error == "Restoring these tags would exceed the tag limits" {
             tr("history.workspace.tag_limit").into()
@@ -308,7 +310,7 @@ impl Browser {
         self.tags.mutation = None; self.tags.assign_created_tag = None; self.tags.search_pending = false;
         self.tags.preview_order = None;
         if restoring { self.operation_error(self.tags.error.clone(), cx); }
-        record(serde_json::json!({"event":"tag_error","message":self.tags.error}));
+        record(serde_json::json!({"event":"tag_error","message":self.tags.error,"detail":error}));
         cx.notify();
     }
     pub(crate) fn tag_column_label(&self, row: &fm_contracts::DirectoryRow) -> (String,Option<u32>) {

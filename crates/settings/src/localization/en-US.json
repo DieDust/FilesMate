@@ -1142,6 +1142,7 @@
   "标签已达上限，请先关闭一个标签。": "Tab limit reached. Close a tab first.",
   "标签操作未完成：{error}": "Tag operation incomplete: {error}",
   "标签文件结果": "Tagged file results",
+  "tag.storage_unavailable_refresh": "The tag database is temporarily unavailable. Refresh when storage is available.",
   "标签暂不可用": "Tags unavailable",
   "标签最多8个，关闭历史仍保留": "Up to 8 tabs; closed history is retained",
   "标签最多8个，未替换搜索页": "Up to 8 tabs; search page was not replaced",

@@ -19,6 +19,8 @@ serde_json.workspace = true
 serde.workspace = true
 sha2 = "=0.10.9"
 
+tempfile = "=3.27.0"
+
 [features]
 experimental-native-filename-index = ["experimental-compact-index", "fm-index/experimental-native-filename-index"]
 default = []

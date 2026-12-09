@@ -85,7 +85,28 @@ pub struct Store {
     path: PathBuf,
 }
 type Result<T> = std::result::Result<T, String>;
-fn error(e: impl std::fmt::Display) -> String {
+const STORAGE_ACCESS: &str = "Tag database access failed";
+
+pub fn storage_access_failed(message: &str) -> bool {
+    message.starts_with(STORAGE_ACCESS)
+}
+
+fn file_error(stage: &str, error: std::io::Error) -> String {
+    format!("{STORAGE_ACCESS} ({stage}): {error}")
+}
+
+fn error(e: impl std::error::Error + 'static) -> String {
+    if let Some(rusqlite::Error::SqliteFailure(code, _)) =
+        (&e as &dyn std::error::Error).downcast_ref::<rusqlite::Error>()
+        && matches!(code.code,
+            rusqlite::ErrorCode::SystemIoFailure
+            | rusqlite::ErrorCode::CannotOpen
+            | rusqlite::ErrorCode::DiskFull
+            | rusqlite::ErrorCode::ReadOnly
+        )
+    {
+        return format!("{STORAGE_ACCESS} (SQLite {}): {e}", code.extended_code);
+    }
     e.to_string()
 }
 fn cancelled(cancel: &Cancel) -> Result<()> {
@@ -166,6 +187,39 @@ fn verify_files(files: &[LocatedFile], cancel: &Cancel) -> Result<()> {
     }
     cancelled(cancel)
 }
+fn initialize_catalog(directory: &Path, path: &Path) -> Result<()> {
+    // Publish only after SQLite has committed and closed the new database.
+    // A failed initialization must leave the live name available for retry.
+    let staging = tempfile::Builder::new().prefix(".tags-init-").tempdir_in(directory)
+        .map_err(|error| file_error("create staging directory", error))?;
+    let candidate = staging.path().join("tags.sqlite3");
+    let mut db = Connection::open(&candidate).map_err(error)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+    tx.execute_batch("CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0));
+                INSERT INTO state VALUES(1,0);
+                CREATE TABLE tag(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),position INTEGER NOT NULL CHECK(position>=0));
+                CREATE TABLE file(identity TEXT PRIMARY KEY,located TEXT NOT NULL);
+                CREATE TABLE assignment(file_key TEXT NOT NULL REFERENCES file(identity) ON DELETE CASCADE,tag_id INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,PRIMARY KEY(file_key,tag_id));
+                CREATE INDEX assignment_tag ON assignment(tag_id,file_key);
+                PRAGMA application_id=1179472967; PRAGMA user_version=1;").map_err(error)?;
+    tx.commit().map_err(error)?;
+    drop(db);
+    match fm_platform_windows::publish_no_replace(&candidate, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(file_error("publish catalog", error)),
+    }
+}
+
+fn verify_catalog(db: &Connection) -> Result<()> {
+    let app: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(error)?;
+    let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(error)?;
+    if app != APPLICATION_ID || schema != 1 {
+        return Err("Unknown tag database; no migration or reset was attempted".into());
+    }
+    Ok(())
+}
+
 impl Store {
     /// Explicit data root only. Never opens, imports or mutates metadata.db.
     pub fn open(data_root: &Path) -> Result<Self> { Self::open_inner(data_root,true) }
@@ -176,48 +230,26 @@ impl Store {
             return Err("Tag data root must be absolute".into());
         }
         let directory = data_root.join("metadata-v1");
-        if create { fs::create_dir_all(&directory).map_err(error)?; }
         let path = directory.join("tags.sqlite3");
-        let created = if !create { false } else { match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => return Err(error(e)),
-        }};
-        if !created {
-            // Refuse unknown stores before writable SQLite setup or WAL changes.
-            let check = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(error)?;
-            let app: i64 = check
-                .pragma_query_value(None, "application_id", |r| r.get(0))
-                .map_err(error)?;
-            let schema: i64 = check
-                .pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(error)?;
-            if app != APPLICATION_ID || schema != 1 {
-                return Err("Unknown tag database; no migration or reset was attempted".into());
+        if create {
+            fs::create_dir_all(&directory).map_err(|error| file_error("create catalog directory", error))?;
+            if !path.try_exists().map_err(|error| file_error("inspect catalog", error))? {
+                initialize_catalog(&directory, &path)?;
             }
         }
+        {
+            let read = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(error)?;
+            read.busy_timeout(Duration::from_millis(250)).map_err(error)?;
+            verify_catalog(&read)?;
+        }
+        // Validate the owned catalog before applying any writable pragmas.
+        // This happens on the same connection used for subsequent writes.
         let mut db =
             Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
         db.busy_timeout(Duration::from_millis(250)).map_err(error)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=65536; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;").map_err(error)?;
-        if created {
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(error)?;
-            tx.execute_batch("CREATE TABLE state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL CHECK(revision>=0));
-                INSERT INTO state VALUES(1,0);
-                CREATE TABLE tag(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,name_key TEXT NOT NULL UNIQUE,color INTEGER NOT NULL CHECK(color BETWEEN 0 AND 16777215),position INTEGER NOT NULL CHECK(position>=0));
-                CREATE TABLE file(identity TEXT PRIMARY KEY,located TEXT NOT NULL);
-                CREATE TABLE assignment(file_key TEXT NOT NULL REFERENCES file(identity) ON DELETE CASCADE,tag_id INTEGER NOT NULL REFERENCES tag(id) ON DELETE CASCADE,PRIMARY KEY(file_key,tag_id));
-                CREATE INDEX assignment_tag ON assignment(tag_id,file_key);
-                PRAGMA application_id=1179472967; PRAGMA user_version=1;").map_err(error)?;
-            tx.commit().map_err(error)?;
-        }
+        verify_catalog(&db)?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=65536; PRAGMA cache_size=-512;").map_err(error)?;
         // Also validate required tables/revision before exposing a store.
         revision(&db)?;
         db.prepare("SELECT t.id,t.name,t.color,t.position,f.located FROM assignment a JOIN tag t ON t.id=a.tag_id JOIN file f ON f.identity=a.file_key LIMIT 0").map_err(error)?;

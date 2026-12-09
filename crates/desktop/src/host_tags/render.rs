@@ -161,7 +161,9 @@ impl Browser {
         let table_width = layout.content_width.max(content_width);
         let rows = self.render_tag_detail_rows(geometry, layout, frame, cx);
         let empty = available + unavailable == 0;
-        let hint = if self.tags.search_pending || self.tags.search_needed || !self.tags.ready() {
+        let hint = if !self.tags.error.is_empty() {
+            tr("标签暂不可用")
+        } else if self.tags.search_pending || self.tags.search_needed || !self.tags.ready() {
             tr("正在读取标签")
         } else { tr("暂无匹配项。可在文件或文件夹的右键菜单中添加标签。") };
         let table = div().id("tag-file-table").flex_1().min_h_0().min_w_0().overflow_x_scroll()

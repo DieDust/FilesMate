@@ -171,7 +171,7 @@ impl Backend for Native {
             return Err("Tag command cancelled".into());
         }
         let store = self.store.as_mut().expect("store initialized");
-        match command {
+        let result = (|| match command {
             Command::Search { request } => crate::tag_search::search(store, request, revision, cancel).map(Reply::Search),
             Command::Snapshot => store.snapshot().map(Reply::Snapshot),
             Command::Revision => store.revision().map(Reply::Revision),
@@ -213,7 +213,13 @@ impl Backend for Native {
                 }
                 Ok(Reply::Tags { revision, items })
             }
+        })();
+        if result.as_ref().is_err_and(|error| metadata::storage_access_failed(error)) {
+            // Refresh will reopen the catalog. A failed mutation is reported
+            // once because its commit result might not be known.
+            self.store = None;
         }
+        result
     }
 }
 fn validate(command: &Command) -> Result<(), String> {
