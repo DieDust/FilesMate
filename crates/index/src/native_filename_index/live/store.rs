@@ -54,14 +54,21 @@ pub(super) fn checkpoint_wal(scope: &Scope, shared: &Shared) -> Result<bool> {
     if busy != 0 || copied < log {
         return Ok(false);
     }
+    // Reclaim a bounded slice of freelist pages BEFORE TRUNCATE so incremental_vacuum
+    // never re-dirties the WAL right after TRUNCATE (which caused 15s retry loops).
+    let freelist: i64 = db
+        .pragma_query_value(None, "freelist_count", |row| row.get(0))
+        .unwrap_or(0);
+    if freelist > 256 {
+        let _ = db.execute_batch("PRAGMA incremental_vacuum(256);");
+    }
     // Truncate the WAL file back to 0 bytes so idle stores do not retain
-    // tens or hundreds of megabytes of dead WAL frames on disk. Because
-    // busy_timeout is 0 on this connection, TRUNCATE never waits on readers.
+    // dead WAL frames on disk. Because busy_timeout is 0 on this connection,
+    // TRUNCATE never waits on readers.
     let (trunc_busy, trunc_log, trunc_copied): (i32, i32, i32) =
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    let _ = db.execute_batch("PRAGMA incremental_vacuum;");
     Ok(trunc_busy == 0 && trunc_copied >= trunc_log && !has_wal(scope))
 }
 
@@ -332,6 +339,9 @@ pub(super) fn publish(
                     tx.execute_batch("RELEASE mft_replace_all")?;
                     mft_replaced_all = true;
                     mft_mode_used = Some(mode);
+                    if let Some(p) = &progress {
+                        p.build_method(LiveBuildMethod::NtfsVolume);
+                    }
                     Some(build)
                 }
                 None => {
@@ -343,6 +353,9 @@ pub(super) fn publish(
             match mft_baseline::try_build(&tx, scope, directory, &shared, progress.as_mut())? {
                 Some((build, mode)) => {
                     mft_mode_used = Some(mode);
+                    if let Some(p) = &progress {
+                        p.build_method(LiveBuildMethod::NtfsVolume);
+                    }
                     Some(build)
                 }
                 None => {
@@ -568,6 +581,10 @@ pub(super) fn flush_overlay(
     if fresh {
         return Ok(());
     }
+    // Keep incremental overlay reconciliation strictly in RAM (zero %TEMP%\etilqs_* disk churn)
+    // and avoid per-commit full disk fsyncs in WAL mode (crash-safe: USN cursor rolls back
+    // atomically with the WAL transaction and replays cleanly on next start).
+    db.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(mut saved) = persisted(&tx)? else {
         return Ok(());
@@ -662,7 +679,7 @@ impl ScanProgress<'_> {
         }
     }
 
-    fn build_method(&self, method: LiveBuildMethod) {
+    pub(super) fn build_method(&self, method: LiveBuildMethod) {
         self.shared.edit(|mail| mail[self.index].status.build_method = Some(method));
     }
 
