@@ -951,3 +951,137 @@ fn network_snapshot_answers_queries_offline_without_touching_source() {
     assert_eq!(hits[0].file.path, media.join("Interstellar-NAS.mkv"));
     let _ = fs::remove_dir_all(&fixture);
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn directory_index_on_demand_search_refresh_verifies_hidden_and_system_attributes() {
+    use fm_contracts::{SearchSnapshot, ViewOptions};
+    use fm_index::native_filename_index::{LiveIndex, LiveRoot};
+    use std::{
+        fs,
+        os::windows::ffi::OsStrExt,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(path: *const u16, attrs: u32) -> i32;
+    }
+    fn set_attrs(path: &Path, attrs: u32) {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attrs) };
+        assert_ne!(ok, 0, "SetFileAttributesW failed for {}", path.display());
+    }
+
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    let fixture = std::env::temp_dir().join(format!(
+        "fm-native-hs-refresh-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let root = fixture.join("corpus");
+    let hidden_dir = root.join("HiddenFolder");
+    fs::create_dir_all(&hidden_dir).unwrap();
+    set_attrs(&hidden_dir, FILE_ATTRIBUTE_HIDDEN);
+
+    let f_normal = root.join("hsprobe-normal.txt");
+    let f_hidden = root.join("hsprobe-hidden.txt");
+    let f_system = root.join("hsprobe-system-only.txt");
+    let f_hs = root.join("hsprobe-hidden-system.txt");
+    let f_in_hidden_dir = hidden_dir.join("hsprobe-inside-hidden-dir.txt");
+
+    for f in [&f_normal, &f_hidden, &f_system, &f_hs, &f_in_hidden_dir] {
+        fs::write(f, b"probe").unwrap();
+    }
+    set_attrs(&f_hidden, FILE_ATTRIBUTE_HIDDEN);
+    set_attrs(&f_system, FILE_ATTRIBUTE_SYSTEM);
+    set_attrs(&f_hs, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+    let storage = fixture.join("store");
+    let live = LiveIndex::start(vec![LiveRoot::local(root.clone(), storage.clone(), Vec::new())]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let s = live.status().pop().unwrap();
+        if s.ready && !s.scanning {
+            break;
+        }
+        assert!(Instant::now() < deadline, "index did not finish: {s:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(live);
+
+    // Open static durable index (simulates zero BASIC_INFO_CHANGE index rewrite after attr toggle).
+    let (_config, source) = Source::open(&storage, 51, None).unwrap();
+    let active = Cancel::default();
+    let run_query = |term: &str, show_hidden: bool| -> Vec<(String, Option<u32>)> {
+        let mut q = wire::Query::filename(term.into(), 50, None);
+        q.native_options = Some(ViewOptions {
+            show_hidden,
+            search: Some(SearchSnapshot::default()),
+            ..ViewOptions::default()
+        });
+        let (_, hits, _) = source.query(&q, &active, &active).unwrap();
+        let mut out: Vec<(String, Option<u32>)> = hits
+            .into_iter()
+            .map(|e| (e.name, e.details.attributes))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+
+    // 1. Initial on-demand query:
+    //    - show_hidden=false filters leaf FILE_ATTRIBUTE_HIDDEN (0x2), including Hidden+System (0x6),
+    //      but retains System-only (0x4) and non-hidden children inside a Hidden ancestor folder!
+    let names_no_hidden: Vec<String> = run_query("hsprobe-", false).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names_no_hidden,
+        vec![
+            "hsprobe-inside-hidden-dir.txt",
+            "hsprobe-normal.txt",
+            "hsprobe-system-only.txt",
+        ]
+    );
+    let hidden_dir_no_hidden: Vec<String> = run_query("HiddenFolder", false).into_iter().map(|(n, _)| n).collect();
+    assert!(hidden_dir_no_hidden.is_empty(), "Hidden directory itself is filtered when show_hidden=false");
+
+    //    - show_hidden=true returns ALL 5 files plus HiddenFolder with exact attributes!
+    let all_with_hidden = run_query("hsprobe-", true);
+    assert_eq!(all_with_hidden.len(), 5);
+    assert_eq!(run_query("HiddenFolder", true).len(), 1);
+
+    // 2. Dynamically flip Hidden/System attributes on disk WITHOUT updating SQLite (verifies
+    //    on-demand search refresh reads LIVE NTFS attributes via fm_platform_windows::inspect!):
+    set_attrs(&f_normal, FILE_ATTRIBUTE_HIDDEN);
+    set_attrs(&f_hidden, FILE_ATTRIBUTE_NORMAL);
+    set_attrs(&f_system, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+    let after_flip_no_hidden: Vec<String> = run_query("hsprobe-", false).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        after_flip_no_hidden,
+        vec![
+            "hsprobe-hidden.txt",            // now visible after -H!
+            "hsprobe-inside-hidden-dir.txt",
+        ],
+        "on-demand refresh must reflect live +H/-H/+H+S flips without rewriting SQLite"
+    );
+    let after_flip_with_hidden = run_query("hsprobe-", true);
+    assert_eq!(after_flip_with_hidden.len(), 5);
+    let sys_entry = after_flip_with_hidden
+        .iter()
+        .find(|(n, _)| n == "hsprobe-system-only.txt")
+        .unwrap();
+    assert_eq!(
+        sys_entry.1.unwrap_or(0) & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+    );
+
+    // Clean attributes before removal
+    set_attrs(&hidden_dir, FILE_ATTRIBUTE_NORMAL);
+    for f in [&f_normal, &f_hidden, &f_system, &f_hs] {
+        set_attrs(f, FILE_ATTRIBUTE_NORMAL);
+    }
+    let _ = fs::remove_dir_all(&fixture);
+}

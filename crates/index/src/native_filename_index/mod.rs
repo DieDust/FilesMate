@@ -70,6 +70,8 @@ enum Source {
         network: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_synced_unix_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_rescan_dirs: Vec<PathBuf>,
     },
 }
 

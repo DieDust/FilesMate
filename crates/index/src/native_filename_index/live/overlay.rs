@@ -10,7 +10,7 @@ use super::{DIRECTORY, PostingLayout, Result, Scope, physical_directory, validat
 use crate::ntfs_backend::Cursor;
 use fm_platform_windows::ntfs_service::UsnStreamRecord;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -49,6 +49,7 @@ pub(super) const OVERLAY_FLUSH_EMERGENCY_INTERVAL: Duration = Duration::from_sec
 /// (most short-lived temp/staging renames vanish within seconds and need zero disk I/O).
 pub(super) const OVERLAY_RESCAN_DEBOUNCE: Duration = Duration::from_secs(60);
 const MAX_RESCAN_DIRS: usize = 256;
+const MAX_RESCAN_RETRIES: u8 = 3;
 const MAX_PENDING_RENAMES: usize = 2_048;
 
 #[derive(Clone, Debug)]
@@ -94,7 +95,11 @@ struct PendingRename {
 pub(super) struct OverlayFlush {
     pub paths: BTreeMap<PathBuf, OverlayOp>,
     pub moved_dirs: Vec<DirMove>,
-    pub rescan_dirs: Vec<PathBuf>,
+    /// Directories moved into scope from excluded/unknown parents `(path, retry_attempt)`.
+    pub rescan_dirs: Vec<(PathBuf, u8)>,
+    /// True when rescan directories overflowed bounded tracking or exhausted retries and require
+    /// a clean MFT+USN rescan rather than silently dropping any directory.
+    pub rescan_overflow: bool,
     pub new_dir_frns: Vec<(u64, PathBuf)>,
     pub deleted_dir_frns: Vec<u64>,
     pub cursor: Cursor,
@@ -105,6 +110,7 @@ impl OverlayFlush {
         !self.paths.is_empty()
             || !self.moved_dirs.is_empty()
             || !self.rescan_dirs.is_empty()
+            || self.rescan_overflow
             || !self.new_dir_frns.is_empty()
             || !self.deleted_dir_frns.is_empty()
     }
@@ -119,8 +125,11 @@ pub(super) struct LiveOverlay {
     pub paths: BTreeMap<PathBuf, OverlayOp>,
     /// Ordered O(1) directory moves `(from -> to)` not yet flushed to SQLite.
     pub moved_dirs: Vec<DirMove>,
-    /// Directories moved into scope from an excluded or unknown parent needing one walk on flush.
-    pub rescan_dirs: BTreeSet<PathBuf>,
+    /// Directories moved into scope from excluded/unknown parents -> retry attempt count.
+    pub rescan_dirs: BTreeMap<PathBuf, u8>,
+    /// True when rescan tracking exceeded bounded capacity even after parent rollup or exhausted
+    /// retries; forces a full MFT catch-up on flush so no directory is ever silently dropped.
+    pub rescan_overflow: bool,
     /// Earliest timestamp a pending `rescan_dirs` entry was queued (debounced before flush).
     pub rescan_dir_since: Option<Instant>,
     /// Newly created or renamed directory FRNs -> current live path (checked before SQLite FRN table).
@@ -164,6 +173,7 @@ impl LiveOverlay {
     pub(super) fn is_dirty(&self) -> bool {
         self.dirty_ops > 0
             || !self.rescan_dirs.is_empty()
+            || self.rescan_overflow
             || self.memory_cursor.as_ref().map(|c| c.next_usn)
                 != self.durable_cursor.as_ref().map(|c| c.next_usn)
     }
@@ -179,9 +189,12 @@ impl LiveOverlay {
             .is_some_and(|(mem, dur)| {
                 mem.next_usn.saturating_sub(dur.next_usn) >= OVERLAY_FLUSH_MAX_USN_DELTA
             });
+        let rescan_batch_pressure =
+            self.rescan_overflow || self.rescan_dirs.len() >= MAX_RESCAN_DIRS / 2;
         // Hard cooldown: never hammer SQLite with back-to-back overlay flushes.
         if let Some(last) = self.last_flush_at {
             let urgent = near_journal_limit
+                || rescan_batch_pressure
                 || (cursor_delta_due && self.dirty_ops == 0 && self.rescan_dirs.is_empty());
             let min_gap = if urgent {
                 OVERLAY_FLUSH_EMERGENCY_INTERVAL
@@ -194,6 +207,7 @@ impl LiveOverlay {
         }
         if near_journal_limit
             || cursor_delta_due
+            || rescan_batch_pressure
             || self.dirty_ops >= OVERLAY_FLUSH_MAX_OPS
             || self.approx_bytes >= OVERLAY_FLUSH_MAX_BYTES
         {
@@ -362,7 +376,7 @@ impl LiveOverlay {
                         // Moved INTO indexed scope from an excluded/untracked folder!
                         self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir, false);
                         if is_phys_dir {
-                            self.queue_rescan_dir(new_path, now);
+                            self.queue_rescan_dir(scope, new_path, 0, now);
                         }
                         applied += 1;
                     }
@@ -370,7 +384,7 @@ impl LiveOverlay {
                         // Standalone RENAME_NEW_NAME without prior RENAME_OLD_NAME in window.
                         self.record_upsert(new_path.clone(), rec.frn, rec.attributes, is_dir, false);
                         if is_phys_dir {
-                            self.queue_rescan_dir(new_path, now);
+                            self.queue_rescan_dir(scope, new_path, 0, now);
                         }
                         applied += 1;
                     }
@@ -421,14 +435,106 @@ impl LiveOverlay {
         Ok(applied)
     }
 
-    fn queue_rescan_dir(&mut self, dir: PathBuf, now: Instant) {
-        if self.rescan_dirs.iter().any(|existing| dir.starts_with(existing)) {
+    /// Queue a directory for bounded walk reconciliation on flush without EVER silently dropping
+    /// directories when `MAX_RESCAN_DIRS` is reached:
+    /// 1. Deduplicates against existing ancestors/descendants.
+    /// 2. When exceeding `MAX_RESCAN_DIRS`, rolls up sibling directories into their shared
+    ///    non-root parent inside `scope.root.root` so coverage stays 100% lossless and bounded.
+    /// 3. If > `MAX_RESCAN_DIRS` distinct top-level roots exist even after rollup, sets
+    ///    `rescan_overflow = true` so the next flush triggers a complete MFT+USN reconciliation.
+    pub(super) fn queue_rescan_dir(&mut self, scope: &Scope, dir: PathBuf, attempt: u8, now: Instant) {
+        if self.rescan_overflow {
             return;
         }
-        self.rescan_dirs.retain(|existing| !existing.starts_with(&dir));
-        if self.rescan_dirs.len() < MAX_RESCAN_DIRS {
-            self.rescan_dirs.insert(dir);
-            self.rescan_dir_since.get_or_insert(now);
+        if self.rescan_dirs.keys().any(|existing| dir.starts_with(existing)) {
+            return;
+        }
+        self.rescan_dirs.retain(|existing, _| !existing.starts_with(&dir));
+        self.rescan_dirs.insert(dir, attempt);
+        self.rescan_dir_since.get_or_insert(now);
+
+        while self.rescan_dirs.len() > MAX_RESCAN_DIRS {
+            // Find the non-root parent inside `scope.root.root` covering the most queued dirs.
+            let mut parent_counts: HashMap<PathBuf, usize> = HashMap::new();
+            for path in self.rescan_dirs.keys() {
+                if let Some(parent) = path.parent()
+                    && parent != scope.root.root
+                    && parent.starts_with(&scope.root.root)
+                {
+                    *parent_counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+                }
+            }
+            if let Some((best_parent, count)) = parent_counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+                && count >= 2
+            {
+                let max_attempt = self
+                    .rescan_dirs
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(&best_parent))
+                    .map(|(_, &a)| a)
+                    .max()
+                    .unwrap_or(0);
+                self.rescan_dirs
+                    .retain(|existing, _| !existing.starts_with(&best_parent));
+                self.rescan_dirs.insert(best_parent, max_attempt);
+                continue;
+            }
+            // Fallback rollup: lift the deepest non-top-level directory up one level so future
+            // sibling merges can collapse it, without dropping anything.
+            let deepest_lift = self
+                .rescan_dirs
+                .keys()
+                .filter_map(|p| {
+                    let parent = p.parent()?;
+                    (parent != scope.root.root && parent.starts_with(&scope.root.root))
+                        .then(|| (p.components().count(), parent.to_path_buf()))
+                })
+                .max_by_key(|(depth, _)| *depth)
+                .map(|(_, parent)| parent);
+            if let Some(parent) = deepest_lift {
+                let max_attempt = self
+                    .rescan_dirs
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(&parent))
+                    .map(|(_, &a)| a)
+                    .max()
+                    .unwrap_or(0);
+                self.rescan_dirs
+                    .retain(|existing, _| !existing.starts_with(&parent));
+                self.rescan_dirs.insert(parent, max_attempt);
+                continue;
+            }
+            // More than MAX_RESCAN_DIRS distinct top-level roots directly under volume root:
+            // promote to explicit overflow rescan so ZERO directories are silently dropped!
+            self.rescan_dirs.clear();
+            self.rescan_overflow = true;
+            break;
+        }
+    }
+
+    /// Re-queue directories that transiently failed to walk during an overlay flush (e.g. due to
+    /// temporary file locks) for bounded retry, promoting to `rescan_overflow` if retries exhaust.
+    pub(super) fn requeue_failed_rescan_dirs(
+        &mut self,
+        scope: &Scope,
+        failed: Vec<(PathBuf, u8)>,
+        now: Instant,
+    ) {
+        for (dir, attempts) in failed {
+            if !dir.is_dir() || scope.excluded(&dir) {
+                continue;
+            }
+            let next_attempt = attempts.saturating_add(1);
+            if next_attempt > MAX_RESCAN_RETRIES {
+                self.rescan_dirs.clear();
+                self.rescan_overflow = true;
+                self.dirty_since.get_or_insert(now);
+                break;
+            }
+            self.queue_rescan_dir(scope, dir, next_attempt, now);
+            self.dirty_since.get_or_insert(now);
         }
     }
 
@@ -508,7 +614,7 @@ impl LiveOverlay {
                 self.remove_path_op(&child);
             }
             // Cancel any pending rescan inside the deleted directory!
-            self.rescan_dirs.retain(|p| !p.starts_with(&path));
+            self.rescan_dirs.retain(|p, _| !p.starts_with(&path));
             if self.rescan_dirs.is_empty() {
                 self.rescan_dir_since = None;
             }
@@ -581,13 +687,13 @@ impl LiveOverlay {
 
         // Rewrite any pending `rescan_dirs` under `old_path`.
         if !self.rescan_dirs.is_empty() {
-            let moved_rescans: Vec<PathBuf> = self
+            let moved_rescans: Vec<(PathBuf, u8)> = self
                 .rescan_dirs
                 .iter()
-                .filter(|p| p.starts_with(&old_path))
-                .cloned()
+                .filter(|(p, _)| p.starts_with(&old_path))
+                .map(|(p, &a)| (p.clone(), a))
                 .collect();
-            for old_dir in moved_rescans {
+            for (old_dir, attempt) in moved_rescans {
                 self.rescan_dirs.remove(&old_dir);
                 if let Ok(rel) = old_dir.strip_prefix(&old_path) {
                     let target = if rel.as_os_str().is_empty() {
@@ -595,7 +701,7 @@ impl LiveOverlay {
                     } else {
                         new_path.join(rel)
                     };
-                    self.rescan_dirs.insert(target);
+                    self.rescan_dirs.insert(target, attempt);
                 }
             }
         }
@@ -672,7 +778,9 @@ impl LiveOverlay {
         let cursor = self.memory_cursor.clone()?;
         let paths = std::mem::take(&mut self.paths);
         let moved_dirs = std::mem::take(&mut self.moved_dirs);
-        let rescan_dirs: Vec<PathBuf> = std::mem::take(&mut self.rescan_dirs).into_iter().collect();
+        let rescan_dirs: Vec<(PathBuf, u8)> =
+            std::mem::take(&mut self.rescan_dirs).into_iter().collect();
+        let rescan_overflow = std::mem::take(&mut self.rescan_overflow);
         self.rescan_dir_since = None;
         let new_dir_frns: Vec<(u64, PathBuf)> = self
             .live_dir_frns
@@ -687,6 +795,7 @@ impl LiveOverlay {
             paths,
             moved_dirs,
             rescan_dirs,
+            rescan_overflow,
             new_dir_frns,
             deleted_dir_frns,
             cursor,
@@ -694,10 +803,19 @@ impl LiveOverlay {
     }
 
     /// Record that a flush transaction succeeded durably at `committed_cursor`.
-    pub(super) fn commit_flush(&mut self, committed_cursor: Cursor, now: Instant) {
+    /// Only increments `flush_generation` when durable structure changed so cursor-only flushes
+    /// never needlessly invalidate the USN watcher's FRN cache or reopen SQLite.
+    pub(super) fn commit_flush(
+        &mut self,
+        committed_cursor: Cursor,
+        now: Instant,
+        structural_changed: bool,
+    ) {
         self.durable_cursor = Some(committed_cursor);
         self.last_flush_at = Some(now);
-        self.flush_generation = self.flush_generation.wrapping_add(1);
+        if structural_changed {
+            self.flush_generation = self.flush_generation.wrapping_add(1);
+        }
     }
 
     /// Apply a list of `(old_prefix, new_prefix)` directory moves to a candidate path
@@ -858,13 +976,18 @@ mod tests {
         ov.export_view(&mut view_paths, &mut view_moves);
         assert!(!view_paths.contains_key(Path::new(r"C:\Docs\new-note.md")));
 
-        // 4. Take flush & commit
+        // 4. Take flush & commit (structural change increments flush_generation; cursor-only does not)
         let flush = ov.take_flush().unwrap();
         assert_eq!(flush.cursor.next_usn, 1600);
         assert_eq!(flush.moved_dirs.len(), 1);
-        ov.commit_flush(flush.cursor, t0 + Duration::from_secs(4));
+        ov.commit_flush(flush.cursor, t0 + Duration::from_secs(4), true);
         assert!(!ov.is_dirty());
         assert_eq!(ov.flush_generation, 1);
+        ov.advance_cursor_only(1610, t0 + Duration::from_secs(4));
+        let cur_flush = ov.take_flush().unwrap();
+        assert!(!cur_flush.has_structural_changes());
+        ov.commit_flush(cur_flush.cursor, t0 + Duration::from_secs(4), false);
+        assert_eq!(ov.flush_generation, 1, "cursor-only flush must not bump flush_generation");
 
         // 5. Verify rescan_dirs debounce + cooldown + temp-dir deletion cancellation (zero disk storm!)
         let t1 = t0 + Duration::from_secs(5);
@@ -943,5 +1066,49 @@ mod tests {
         .unwrap();
         assert_eq!(ov.paths.len(), paths_before_ephemeral);
         assert_eq!(ov.dirty_ops, paths_before_ephemeral);
+    }
+
+    #[test]
+    fn rescan_dirs_overflow_rolls_up_parents_and_never_silently_drops_directories() {
+        let scope = dummy_scope(r"C:\", vec![r"C:\Excluded"]);
+        let t0 = Instant::now();
+        let mut ov = LiveOverlay::default();
+        ov.activate(dummy_cursor(1000));
+
+        // 1. Queue 320 nested moved-in directories (> MAX_RESCAN_DIRS = 256) under 4 shared parents.
+        //    Rollup must collapse children into their parent folders with ZERO dropped coverage!
+        let mut queued_paths = Vec::new();
+        for g in 0..4 {
+            for i in 0..80 {
+                let p = PathBuf::from(format!(r"C:\Projects\Group{g}\Sub{i:03}"));
+                ov.queue_rescan_dir(&scope, p.clone(), 0, t0);
+                queued_paths.push(p);
+            }
+        }
+        assert!(ov.rescan_dirs.len() <= MAX_RESCAN_DIRS);
+        assert!(!ov.rescan_overflow, "nested sibling rollup should stay bounded without full overflow");
+        // Every single one of the 320 directories MUST be covered by an entry in `rescan_dirs`!
+        for p in &queued_paths {
+            assert!(
+                ov.rescan_dirs.keys().any(|covered| p.starts_with(covered)),
+                "directory {} was silently dropped!",
+                p.display()
+            );
+        }
+        // Bounded batch flush becomes due on emergency pressure before unbounded growth.
+        assert!(ov.should_flush(t0 + OVERLAY_FLUSH_EMERGENCY_INTERVAL, false));
+
+        // 2. Queue > MAX_RESCAN_DIRS distinct top-level directories directly under C:\:
+        //    cannot roll up to C:\ as a regular dir, so it must explicitly set `rescan_overflow = true`
+        //    instead of silently dropping directories 257..300!
+        let mut ov2 = LiveOverlay::default();
+        ov2.activate(dummy_cursor(2000));
+        for i in 0..(MAX_RESCAN_DIRS + 40) {
+            ov2.queue_rescan_dir(&scope, PathBuf::from(format!(r"C:\TopDir{i:04}")), 0, t0);
+        }
+        assert!(ov2.rescan_overflow, "top-level overflow must promote to explicit full rescan");
+        assert!(ov2.should_flush(t0 + OVERLAY_FLUSH_EMERGENCY_INTERVAL, false));
+        let flush = ov2.take_flush().unwrap();
+        assert!(flush.rescan_overflow);
     }
 }
