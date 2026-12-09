@@ -305,7 +305,7 @@ impl Browser {
         } else if error.contains("UNIQUE constraint failed: tag_type.name_key") {
             "已有同名类型。".into()
         } else {
-            fm_settings::localization::format("标签操作未完成：{error}", &[("error", error)])
+            fm_settings::localization::format("标签操作未完成：{error}", &[("error", error.clone())])
         };
         self.tags.mutation = None; self.tags.assign_created_tag = None; self.tags.search_pending = false;
         self.tags.preview_order = None;
