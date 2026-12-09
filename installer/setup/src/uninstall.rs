@@ -54,9 +54,9 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
 
     let ntfs_service_exe = target.join("filesmate-ntfs-service.exe");
     if env.fixture.is_none() && ntfs_service_exe.is_file() {
-        // Best-effort stop & remove the optional read-only NTFS metadata service if installed.
+        // Only prompts UAC if the optional NTFS metadata service is actually installed.
         let _ = Command::new(&ntfs_service_exe)
-            .arg("--uninstall")
+            .arg("--uninstall-if-installed")
             .creation_flags(CREATE_NO_WINDOW.0)
             .status();
     }

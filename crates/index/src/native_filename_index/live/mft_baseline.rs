@@ -702,11 +702,12 @@ mod tests {
         db.execute_batch(
             "PRAGMA page_size = 8192;
              PRAGMA application_id = 1179471433;
-             PRAGMA user_version = 7;",
+             PRAGMA user_version = 9;",
         )
         .unwrap();
         db.execute_batch(include_str!("schema_v7.sql")).unwrap();
-        db.execute("INSERT INTO live_format (id) VALUES (7)", []).unwrap();
+        db.execute("INSERT INTO live_format (id) VALUES (?1)", [super::super::LIVE_FORMAT_VERSION])
+            .unwrap();
 
         let scope = Scope::new(
             LiveRoot::local(

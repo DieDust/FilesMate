@@ -959,15 +959,18 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
                 }
                 continue;
             }
-            // When privileged/service NTFS USN streaming is active for this drive,
-            // release any redundant ReadDirectoryChangesW handle (0 duplicate events).
-            let ntfs_usn_active = shared
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())[index]
-                .overlay
-                .active;
-            if ntfs_usn_active {
+            // When privileged/service NTFS USN streaming is active for this drive — or when a
+            // whole NTFS drive is awaiting NTFS service authorization — do not keep a legacy
+            // ReadDirectoryChangesW handle open.
+            let (ntfs_usn_active, ntfs_volume) = {
+                let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                (guard[index].overlay.active, guard[index].status.ntfs_volume)
+            };
+            if ntfs_usn_active
+                || (scope.is_whole_drive()
+                    && ntfs_volume
+                    && mft_baseline::ntfs_fast_available(scope).is_none())
+            {
                 if watch.is_some() {
                     *watch = None;
                 }
@@ -1293,8 +1296,14 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
         if now >= storage_available {
             // A volume can fill its USN journal even when there are no
             // filename notifications or while its next replay is scheduled later.
-            for &index in indices {
-                if let Some(_volume) = scopes[index].volume_work() {
+            // Skip redundant unprivileged volume handle opens when privileged
+            // real-time USN overlay is already monitoring this drive!
+            let active_overlays: Vec<bool> = {
+                let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                indices.iter().map(|&idx| state[idx].overlay.active).collect()
+            };
+            for (&index, &overlay_active) in indices.iter().zip(&active_overlays) {
+                if !overlay_active && let Some(_volume) = scopes[index].volume_work() {
                     recovery[index].refresh_pressure(&scopes[index], now);
                 }
             }
@@ -1351,6 +1360,20 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                 let continuing = recovery[index].pending() && !mail.force_full;
                 let watcher_initialized = mail.watching.is_some();
                 let first_local_build = !mail.status.ready && !scope.is_network();
+                // Whole NTFS volumes exclusively use the fast MFT + USN engine — never fall back
+                // to slow unprivileged ReadDir crawling when the NTFS service is awaiting authorization.
+                if scope.is_whole_drive()
+                    && mail.status.ntfs_volume
+                    && mft_baseline::ntfs_fast_available(scope).is_none()
+                {
+                    if !mail.status.ready {
+                        mail.status.scanning = false;
+                        mail.status.phase = LivePhase::Retrying;
+                        mail.status.detail =
+                            Some("需要授权启用 NTFS 极速索引服务以建立全盘索引".into());
+                    }
+                    return None;
+                }
                 if mail.wants_reconcile(continuing, &schedules[index], now) {
                     if defer_full && recovery[index].waiting_for_full() {
                         return None;

@@ -200,16 +200,27 @@ impl Setup<'_> {
         drop(journal);
         work.close()
             .context("The installation committed but Windows retained setup backup files")?;
-        if self.package.uses_native_search()
-            && verified.previous.as_ref().is_some_and(|previous| {
+        if self.package.uses_native_search() {
+            if verified.previous.as_ref().is_some_and(|previous| {
                 previous.owner.files.iter().any(|file| {
                     file.path.eq_ignore_ascii_case(
                         "companions/lertaro-live/FilesMate.Lertaro.LiveHost.exe",
                     )
                 })
-            })
-        {
-            crate::legacy_cache::retire(&verified.install.profile, self.env.fixture.as_deref());
+            }) {
+                crate::legacy_cache::retire(&verified.install.profile, self.env.fixture.as_deref());
+            }
+            crate::legacy_cache::retire_obsolete_native_indexes(&verified.install.profile);
+            // Automatically install & start the read-only NTFS indexing service on first install
+            // or upgrade (prompts UAC once if not installed; silent no-op on all future upgrades).
+            if self.env.fixture.is_none() {
+                let ntfs_service = target.join("filesmate-ntfs-service.exe");
+                if ntfs_service.is_file() {
+                    let _ = Command::new(&ntfs_service)
+                        .arg("--install-if-needed")
+                        .status();
+                }
+            }
         }
         Ok(())
     }

@@ -27,10 +27,30 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("--install-if-needed") => {
+            let Ok(exe) = std::env::current_exe() else {
+                std::process::exit(2);
+            };
+            if !ntfs_service::service_needs_install_or_update(&exe) {
+                return;
+            }
+            if let Err(err) = ntfs_service::install_and_start_elevated(0) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
         Some("--uninstall") => {
             if let Err(err) = ntfs_service::uninstall_service() {
                 eprintln!("{err}");
                 std::process::exit(1);
+            }
+        }
+        Some("--uninstall-if-installed") => {
+            if matches!(
+                ntfs_service::probe_status(),
+                ntfs_service::ServiceStatus::Running { .. } | ntfs_service::ServiceStatus::Stopped
+            ) {
+                let _ = ntfs_service::uninstall_elevated(0);
             }
         }
         Some("--status") => {

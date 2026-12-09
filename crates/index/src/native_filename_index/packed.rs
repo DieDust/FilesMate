@@ -3192,7 +3192,7 @@ mod tests {
                  PRAGMA temp_store = FILE;
                  PRAGMA cache_size = -16384;
                  PRAGMA application_id = 1179471433;
-                 PRAGMA user_version = 7;",
+                 PRAGMA user_version = 9;",
             )
             .unwrap();
         dst_conn

@@ -35,8 +35,8 @@ const NETWORK_ROOTS_PREFERENCE: &str = "native_network_roots_v1";
 const MAX_TOTAL_ROOTS: usize = 64;
 const QUICK_LIMIT: u32 = crate::search_ui::QUICK_FILE_LIMIT as u32 + 1;
 const STORAGE_USAGE_INTERVAL: Duration = Duration::from_secs(3);
-const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(30);
-const NTFS_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(300);
+const NTFS_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const RETIRED_INDEX_DIRECTORIES: [&str; 3] = ["compact-product-v1", "search-v4", "search-v4-fresh-r08"];
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -496,8 +496,17 @@ fn run(
             publish_view(view.clone());
         }
         if NTFS_PROBE_NOW.swap(false, Ordering::AcqRel) || Instant::now() >= next_ntfs_probe {
+            let prev_mode = cached_ntfs_view.mode;
             cached_ntfs_view = current_ntfs_service_view();
             next_ntfs_probe = Instant::now() + NTFS_PROBE_INTERVAL;
+            if !matches!(prev_mode, NtfsServiceMode::Running | NtfsServiceMode::DirectAdmin)
+                && matches!(
+                    cached_ntfs_view.mode,
+                    NtfsServiceMode::Running | NtfsServiceMode::DirectAdmin
+                )
+            {
+                apply = true;
+            }
         } else {
             cached_ntfs_view.busy = NTFS_CTL_BUSY.load(Ordering::Acquire);
             cached_ntfs_view.error = NTFS_CTL_ERROR
@@ -553,6 +562,9 @@ fn run(
                 sources.extend(net_sources);
                 missing.extend(net_missing);
                 unavailable = missing;
+                // Delete any obsolete pre-v8 native filename stores immediately before starting
+                // so upgrading users reclaim hundreds of MB right away and build fresh v8 cleanly.
+                remove_obsolete_native_stores(&location);
                 let index = LiveIndex::start(sources).map_err(|error| error.to_string())?;
                 live = Some(index);
                 if !retired_cleanup_started {
@@ -681,6 +693,91 @@ fn run(
             }
         }
         thread::park_timeout(Duration::from_millis(200));
+    }
+}
+
+const NATIVE_INDEX_APP_ID: i32 = 0x464d_4e49; // "FMNI"
+const CURRENT_NATIVE_FORMAT_VERSION: i32 = 9;
+
+/// Immediately delete any obsolete (`user_version < 8`) FilesMate filename index databases
+/// and their WAL/SHM/journal sidecars inside `location` before starting `LiveIndex`.
+fn remove_obsolete_native_stores(location: &Path) {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    if check_storage(location).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(location) else {
+        return;
+    };
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    const COMPANIONS: [&str; 3] = [
+        "filenames.sqlite-wal",
+        "filenames.sqlite-shm",
+        "filenames.sqlite-journal",
+    ];
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !fs::symlink_metadata(&dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.file_attributes() & 0x400 == 0)
+            || check_storage(&dir).is_err()
+        {
+            continue;
+        }
+        let db_path = dir.join("filenames.sqlite");
+        let Ok(meta) = fs::symlink_metadata(&db_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        // Open exclusively (share_mode = 0) so we never touch a DB currently in use.
+        let Ok(mut file) = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(&db_path)
+        else {
+            continue;
+        };
+        let mut header = [0u8; 100];
+        let is_obsolete = if file.read_exact(&mut header).is_ok() {
+            let magic_ok = &header[0..16] == SQLITE_MAGIC;
+            let user_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+            let app_id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+            magic_ok && app_id == NATIVE_INDEX_APP_ID && user_version < CURRENT_NATIVE_FORMAT_VERSION
+        } else {
+            false
+        };
+        drop(file);
+        if !is_obsolete {
+            continue;
+        }
+        let mut removed_all = true;
+        for name in COMPANIONS {
+            let sidecar = dir.join(name);
+            if let Ok(sm) = fs::symlink_metadata(&sidecar)
+                && sm.is_file()
+                && sm.file_attributes() & 0x400 == 0
+                && let Err(err) = fs::remove_file(&sidecar)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                removed_all = false;
+            }
+        }
+        if let Err(err) = fs::remove_file(&db_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            removed_all = false;
+            crate::diagnostics::append(
+                crate::diagnostics::Log::Index,
+                &format!("Could not remove obsolete index {}: {err}", db_path.display()),
+            );
+        }
+        if removed_all {
+            let _ = fs::remove_dir(&dir);
+        }
     }
 }
 

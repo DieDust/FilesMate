@@ -158,6 +158,7 @@ fn obsolete_live_format(version: i32) -> bool {
             | PREVIOUS_LIVE_FORMAT_VERSION
             | COMPACT_V6_LIVE_FORMAT_VERSION
             | PACKED_V7_LIVE_FORMAT_VERSION
+            | PACKED_V8_LIVE_FORMAT_VERSION
     )
 }
 
@@ -866,13 +867,23 @@ fn open(storage: &Path, write: bool) -> Result<(Connection, PostingLayout)> {
         (APPLICATION_ID, PREVIOUS_LIVE_FORMAT_VERSION | COMPACT_V6_LIVE_FORMAT_VERSION, false) => {
             PostingLayout::Compact
         }
-        (APPLICATION_ID, PACKED_V7_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION, false) => PostingLayout::Packed,
+        (
+            APPLICATION_ID,
+            PACKED_V7_LIVE_FORMAT_VERSION | PACKED_V8_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION,
+            false,
+        ) => PostingLayout::Packed,
         _ => return Err("The directory is not a supported FilesMate filename snapshot".into()),
     };
     if write {
         db.execute_batch("PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;")?;
     }
-    if matches!(version, COMPACT_V6_LIVE_FORMAT_VERSION | PACKED_V7_LIVE_FORMAT_VERSION | LIVE_FORMAT_VERSION) {
+    if matches!(
+        version,
+        COMPACT_V6_LIVE_FORMAT_VERSION
+            | PACKED_V7_LIVE_FORMAT_VERSION
+            | PACKED_V8_LIVE_FORMAT_VERSION
+            | LIVE_FORMAT_VERSION
+    ) {
         db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     }
     let saved = state(&db)?;

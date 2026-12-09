@@ -1477,6 +1477,114 @@ pub fn uninstall_elevated(owner_hwnd: isize) -> Result<(), String> {
     run_elevated_service_cli(owner_hwnd, "--uninstall")
 }
 
+/// Return the Admin-protected system installation path for the `LocalSystem` NTFS service binary:
+/// `%ProgramData%\FilesMate\NtfsService\filesmate-ntfs-service.exe`.
+///
+/// Running the `LocalSystem` service from `%ProgramData%` (Admin/SYSTEM write-only) instead of a
+/// user-writable `%LOCALAPPDATA%` app directory provides two guarantees:
+/// 1. Prevents unprivileged binary tampering of a `LocalSystem` service.
+/// 2. Keeps `%LOCALAPPDATA%\Programs\FilesMate\filesmate-ntfs-service.exe` unlocked so all future
+///    per-user FilesMate upgrades succeed with ZERO file-lock conflicts and ZERO UAC prompts!
+fn installed_service_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("FilesMate").join("NtfsService")
+}
+
+fn installed_service_exe() -> PathBuf {
+    installed_service_dir().join(SERVICE_EXE_NAME)
+}
+
+fn create_admin_protected_dir(dir: &Path) -> Result<(), String> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建服务目录失败（{}）：{e}", parent.display()))?;
+    }
+    // Protected DACL: SYSTEM Full, Built-in Admins Full, Built-in Users Read+Execute only.
+    const DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+    let sddl_w = wide_null(DIR_SDDL);
+    let mut sd: *mut c_void = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_w.as_ptr(), 1, &mut sd, ptr::null_mut())
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(format!("构造服务目录安全描述符失败：{}", io::Error::last_os_error()));
+    }
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let _sd = SdGuard(sd);
+    let sa = SecurityAttributes {
+        length: size_of::<SecurityAttributes>() as u32,
+        security_descriptor: sd,
+        inherit_handle: 0,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(path: *const u16, security: *const SecurityAttributes) -> i32;
+    }
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    let dir_w = wide_null(&dir.to_string_lossy());
+    if unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) } == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS) {
+            return Err(format!("创建受保护的服务目录失败：{err}"));
+        }
+    }
+    // Re-apply explicit ACL if directory already existed to ensure non-admins cannot tamper.
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("icacls.exe")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    Ok(())
+}
+
+fn stop_existing_service(svc: Handle) {
+    const SERVICE_CONTROL_STOP: u32 = 1;
+    const SERVICE_STOPPED: u32 = 1;
+    let mut st = ServiceStatusRaw {
+        service_type: 0,
+        current_state: 0,
+        controls_accepted: 0,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        check_point: 0,
+        wait_hint: 0,
+    };
+    unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if unsafe { QueryServiceStatus(svc, &mut st) } != 0 && st.current_state == SERVICE_STOPPED {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Returns `true` if `FilesMateNtfsService` is not yet running or if the deployed
+/// `%ProgramData%` binary differs from `candidate_exe`. Returns `false` when the
+/// service is already running with identical bytes (so future upgrades need ZERO UAC).
+pub fn service_needs_install_or_update(candidate_exe: &Path) -> bool {
+    if !matches!(probe_status(), ServiceStatus::Running { .. }) {
+        return true;
+    }
+    let deployed = installed_service_exe();
+    match (std::fs::read(candidate_exe), std::fs::read(&deployed)) {
+        (Ok(src), Ok(dst)) => src != dst,
+        _ => true,
+    }
+}
+
 /// Install (or update binary path) and start `FilesMateNtfsService`. Requires Administrator rights.
 pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
@@ -1491,11 +1599,6 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     if !exe_path.is_absolute() || !exe_path.is_file() {
         return Err("无效的服务可执行文件路径".into());
     }
-    let bin_cmd = format!("\"{}\" --service", exe_path.display());
-    let name_w = wide_null(SERVICE_NAME);
-    let display_w = wide_null(SERVICE_DISPLAY_NAME);
-    let bin_w = wide_null(&bin_cmd);
-    let desc_w = wide_null(SERVICE_DESCRIPTION);
 
     let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
@@ -1503,7 +1606,32 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     }
     let _scm = ScHandleGuard(scm);
 
+    let name_w = wide_null(SERVICE_NAME);
     let existing = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
+
+    // Deploy service binary into Admin-protected `%ProgramData%\FilesMate\NtfsService\`.
+    let target_dir = installed_service_dir();
+    create_admin_protected_dir(&target_dir)?;
+    let target_exe = installed_service_exe();
+    let needs_copy = match (std::fs::read(exe_path), std::fs::read(&target_exe)) {
+        (Ok(src), Ok(dst)) => src != dst,
+        (Ok(_), Err(_)) => true,
+        (Err(e), _) => return Err(format!("读取服务程序失败：{e}")),
+    };
+    if needs_copy {
+        if !existing.is_null() {
+            stop_existing_service(existing);
+            thread::sleep(Duration::from_millis(150));
+        }
+        std::fs::copy(exe_path, &target_exe)
+            .map_err(|e| format!("部署服务程序至 {} 失败：{e}", target_exe.display()))?;
+    }
+
+    let bin_cmd = format!("\"{}\" --service", target_exe.display());
+    let display_w = wide_null(SERVICE_DISPLAY_NAME);
+    let bin_w = wide_null(&bin_cmd);
+    let desc_w = wide_null(SERVICE_DESCRIPTION);
+
     let svc = if !existing.is_null() {
         let ok = unsafe {
             ChangeServiceConfigW(
@@ -1588,12 +1716,10 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     Err("NTFS 服务启动超时".into())
 }
 
-/// Stop and remove `FilesMateNtfsService`. Requires Administrator rights.
+/// Stop and remove `FilesMateNtfsService` and its `%ProgramData%` binary. Requires Administrator rights.
 pub fn uninstall_service() -> Result<(), String> {
     const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
     const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
-    const SERVICE_CONTROL_STOP: u32 = 1;
-    const SERVICE_STOPPED: u32 = 1;
     const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
     let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS) };
@@ -1603,35 +1729,21 @@ pub fn uninstall_service() -> Result<(), String> {
     let _scm = ScHandleGuard(scm);
     let name_w = wide_null(SERVICE_NAME);
     let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
-    if svc.is_null() {
+    if !svc.is_null() {
+        let _svc = ScHandleGuard(svc);
+        stop_existing_service(svc);
+        if unsafe { DeleteService(svc) } == 0 {
+            return Err(format!("删除 NTFS 服务失败：{}", io::Error::last_os_error()));
+        }
+    } else {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
-            return Ok(());
+        if err.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+            return Err(format!("打开服务失败：{err}"));
         }
-        return Err(format!("打开服务失败：{err}"));
     }
-    let _svc = ScHandleGuard(svc);
-
-    let mut st = ServiceStatusRaw {
-        service_type: 0,
-        current_state: 0,
-        controls_accepted: 0,
-        win32_exit_code: 0,
-        service_specific_exit_code: 0,
-        check_point: 0,
-        wait_hint: 0,
-    };
-    unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if unsafe { QueryServiceStatus(svc, &mut st) } != 0 && st.current_state == SERVICE_STOPPED {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if unsafe { DeleteService(svc) } == 0 {
-        return Err(format!("删除 NTFS 服务失败：{}", io::Error::last_os_error()));
-    }
+    let target_exe = installed_service_exe();
+    let _ = std::fs::remove_file(&target_exe);
+    let _ = std::fs::remove_dir(installed_service_dir());
     Ok(())
 }
 

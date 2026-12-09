@@ -527,6 +527,9 @@ pub(super) fn publish(
     }
     tx.commit()
         .map_err(|error| at_path("Could not commit index update in", storage, error))?;
+    if mft_replaced_all {
+        let _ = db.execute_batch("PRAGMA incremental_vacuum;");
+    }
     if fresh {
         // Readers and incremental reconciliation always use WAL after the
         // first complete state is durable.
@@ -561,7 +564,7 @@ pub(super) fn flush_overlay(
     flush: &overlay::OverlayFlush,
 ) -> Result<()> {
     let directory = scope.inspect_root()?;
-    let (mut db, fresh) = writer_connection(scope, directory)?;
+    let (mut db, fresh) = writer_connection(scope, directory, shared)?;
     if fresh {
         return Ok(());
     }

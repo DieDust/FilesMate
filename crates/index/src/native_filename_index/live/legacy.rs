@@ -102,7 +102,7 @@ fn verify_owned(db: &Connection, scope: &Scope, directory: FileId) -> Result<()>
         // populated store with no source binding cannot establish ownership.
         let tables: &[&str] = match version {
             FORMAT_VERSION => &["snapshot", "nodes", "postings", "gram_counts"],
-            PACKED_V7_LIVE_FORMAT_VERSION => &[
+            PACKED_V7_LIVE_FORMAT_VERSION | PACKED_V8_LIVE_FORMAT_VERSION => &[
                 "snapshot", "packed_meta", "node_blocks", "block_grams",
                 "block_bloom", "live_nodes", "live_tombstones",
             ],

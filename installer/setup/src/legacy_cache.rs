@@ -104,6 +104,181 @@ pub(crate) fn retire(profile: &Path, fixture: Option<&Path>) {
     }
 }
 
+const NATIVE_NAMESPACE: &str = "native-filenames-v1";
+const RETIRED_NATIVE_DIRS: [&str; 3] = ["compact-product-v1", "search-v4", "search-v4-fresh-r08"];
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const NATIVE_INDEX_APP_ID: i32 = 0x464d_4e49; // "FMNI"
+const CURRENT_NATIVE_FORMAT_VERSION: i32 = 9;
+const NATIVE_COMPANIONS: [&str; 3] = [
+    "filenames.sqlite-wal",
+    "filenames.sqlite-shm",
+    "filenames.sqlite-journal",
+];
+
+/// Opportunistically delete obsolete pre-v8 native filename indexes and retired
+/// legacy index directories under `<profile>\data` during install/upgrade so
+/// upgraded installs immediately reclaim old index space and rebuild fresh v8.
+pub(crate) fn retire_obsolete_native_indexes(profile: &Path) {
+    let data = profile.join("data");
+    if pin_directories(&data).is_err() {
+        return;
+    }
+    for name in RETIRED_NATIVE_DIRS {
+        let dir = data.join(name);
+        if open(&dir, true, FILE_READ_ATTRIBUTES.0).is_ok() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    let namespace = data.join(NATIVE_NAMESPACE);
+    if open(&namespace, true, FILE_READ_ATTRIBUTES.0).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&namespace) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if open(&dir, true, FILE_READ_ATTRIBUTES.0).is_err() {
+            continue;
+        }
+        if retire_obsolete_store_dir(&dir).is_ok() {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+}
+
+fn retire_obsolete_store_dir(dir: &Path) -> Result<()> {
+    let db_path = dir.join("filenames.sqlite");
+    let mut main = open_exclusive(&db_path, GENERIC_READ.0 | DELETE.0)?;
+    let mut header = [0u8; 100];
+    main.read_exact(&mut header)?;
+    let user_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    let app_id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+    ensure!(
+        &header[0..16] == SQLITE_MAGIC
+            && app_id == NATIVE_INDEX_APP_ID
+            && user_version < CURRENT_NATIVE_FORMAT_VERSION,
+        "Not an obsolete FilesMate native index"
+    );
+    let mut to_delete = Vec::with_capacity(4);
+    for name in NATIVE_COMPANIONS {
+        let sidecar = dir.join(name);
+        if let Ok(file) = open_exclusive(&sidecar, DELETE.0) {
+            to_delete.push(file);
+        }
+    }
+    to_delete.push(main);
+    for file in &to_delete {
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: true.into(),
+        };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn open_exclusive(path: &Path, access: u32) -> Result<File> {
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(0)
+        .open(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        ensure!(
+            GetFileType(handle) == FILE_TYPE_DISK,
+            "The index file is not on disk"
+        );
+        GetFileInformationByHandle(handle, &mut info)?;
+    }
+    ensure!(
+        info.dwFileAttributes & 0x400 == 0
+            && info.dwFileAttributes & 0x10 == 0
+            && info.nNumberOfLinks == 1,
+        "The index file is a link or directory"
+    );
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_sqlite_header(app_id: i32, user_version: i32) -> [u8; 100] {
+        let mut buf = [0u8; 100];
+        buf[0..16].copy_from_slice(SQLITE_MAGIC);
+        buf[60..64].copy_from_slice(&user_version.to_be_bytes());
+        buf[68..72].copy_from_slice(&app_id.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn retires_obsolete_native_stores_and_preserves_current_v9_and_foreign_dbs() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let ns = data.join(NATIVE_NAMESPACE);
+        let v6_dir = ns.join("old-v6");
+        let v7_dir = ns.join("old-v7");
+        let v8_dir = ns.join("old-v8");
+        let v9_dir = ns.join("current-v9");
+        let foreign_dir = ns.join("other-app");
+        let retired_dir = data.join("compact-product-v1");
+        for d in [&v6_dir, &v7_dir, &v8_dir, &v9_dir, &foreign_dir, &retired_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            v6_dir.join("filenames.sqlite"),
+            fake_sqlite_header(NATIVE_INDEX_APP_ID, 6),
+        )
+        .unwrap();
+        fs::write(v6_dir.join("filenames.sqlite-wal"), b"wal").unwrap();
+        fs::write(
+            v7_dir.join("filenames.sqlite"),
+            fake_sqlite_header(NATIVE_INDEX_APP_ID, 7),
+        )
+        .unwrap();
+        fs::write(
+            v8_dir.join("filenames.sqlite"),
+            fake_sqlite_header(NATIVE_INDEX_APP_ID, 8),
+        )
+        .unwrap();
+        fs::write(
+            v9_dir.join("filenames.sqlite"),
+            fake_sqlite_header(NATIVE_INDEX_APP_ID, CURRENT_NATIVE_FORMAT_VERSION),
+        )
+        .unwrap();
+        fs::write(
+            foreign_dir.join("filenames.sqlite"),
+            fake_sqlite_header(0x1234_5678, 3),
+        )
+        .unwrap();
+        fs::write(retired_dir.join("stale.bin"), b"stale").unwrap();
+
+        retire_obsolete_native_indexes(temp.path());
+
+        assert!(!v6_dir.exists(), "v6 store and empty folder must be deleted");
+        assert!(!v7_dir.exists(), "v7 store and empty folder must be deleted");
+        assert!(!v8_dir.exists(), "v8 store and empty folder must be deleted");
+        assert!(!retired_dir.exists(), "retired directory must be deleted");
+        assert!(
+            v9_dir.join("filenames.sqlite").exists(),
+            "current v9 store must be preserved"
+        );
+        assert!(
+            foreign_dir.join("filenames.sqlite").exists(),
+            "non-FilesMate sqlite file must be preserved"
+        );
+    }
+}
+
 fn retire_container(path: &Path, owner: PSID, fixture: Option<&Path>) -> Result<()> {
     let file = open(path, false, GENERIC_READ.0)?;
     let mut bytes = Vec::new();

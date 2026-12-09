@@ -19,7 +19,6 @@ const NAS_PICK_BUTTON: u64 = CONTROL + 301;
 const NAS_MAP_BUTTON: u64 = CONTROL + 302;
 const NAS_DRIVE_BASE: u64 = CONTROL + 320;
 const NAS_POLICY_BASE: u64 = CONTROL + 400;
-const NTFS_AUTHORIZE_BASE: u64 = CONTROL + 512;
 
 #[derive(Clone, Copy)]
 enum FolderChoice {
@@ -349,6 +348,176 @@ impl Browser {
             .into_any_element()
     }
 
+    /// One-time, non-blocking inline banner shown to new or upgrading users when
+    /// whole-drive local indexing is active and the optional read-only NTFS service
+    /// is bundled beside the executable but not yet installed.
+    pub(crate) fn render_ntfs_first_run_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const PROMPTED_KEY: &str = "ntfs_service_prompted_v1";
+        if !self.is_primary || self.is_picker() || !runtime::enabled() {
+            return None;
+        }
+        {
+            let store = self.preferences.read(cx);
+            if !store.sidebar_writable() {
+                return None;
+            }
+            if store
+                .prefs
+                .extensions
+                .get(PROMPTED_KEY)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+        let view = runtime::status();
+        if !view.started {
+            return None;
+        }
+        if !matches!(
+            view.ntfs_service.mode,
+            runtime::NtfsServiceMode::NotInstalled | runtime::NtfsServiceMode::Stopped
+        ) {
+            return None;
+        }
+        // Only offer NTFS MFT/USN acceleration when at least one whole local drive is indexed
+        // (avoids cluttering folder-only setups and automated folder-fixture smoke tests).
+        let indexes_whole_drive = view
+            .roots
+            .iter()
+            .any(|root| view.drives.iter().any(|drive| same_path(root, drive)));
+        if !indexes_whole_drive {
+            return None;
+        }
+        if fm_platform_windows::ntfs_service::locate_service_executable().is_err() {
+            return None;
+        }
+
+        let t = self.theme.read(cx).clone();
+        let radii = ui_style::CornerRadii::new(&t);
+        let busy = view.ntfs_service.busy;
+
+        Some(
+            div()
+                .id("ntfs-first-run-banner")
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .px(px(12.))
+                .pt(px(6.))
+                .pb(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgba((t.accent << 8) | 0x48))
+                        .bg(rgba((t.accent << 8) | 0x12))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(t.accent)))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text))
+                                        .child("需要授权启用 NTFS 极速索引服务"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(200.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(t.muted))
+                                        .child("授权一次即可秒级完成全盘建库并实时增量同步，后续重启与升级均免重复授权。"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("ntfs-banner-enable")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(radii.control))
+                                        .bg(rgb(t.accent))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xffffff))
+                                        .whitespace_nowrap()
+                                        .when(!busy, |el| {
+                                            el.cursor_pointer().on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|host, _, _, cx| {
+                                                    host.mark_ntfs_prompted(cx);
+                                                    let res = runtime::enable_ntfs_service(host.native_handle);
+                                                    host.show_native_index_result(res, cx);
+                                                }),
+                                            )
+                                        })
+                                        .child(if busy { "正在授权安装…" } else { "一键授权并建立索引" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("ntfs-banner-dismiss")
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .rounded(px(radii.control))
+                                        .border_1()
+                                        .border_color(rgb(ui_style::blend(t.border, t.panel, 0.5)))
+                                        .bg(ui_style::surface(&t, t.canvas))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(t.muted))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|host, _, _, cx| {
+                                                host.mark_ntfs_prompted(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("稍后"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn mark_ntfs_prompted(&mut self, cx: &mut Context<Self>) {
+        self.preferences.update(cx, |state, cx| {
+            state.change(
+                |prefs| {
+                    prefs.extensions.insert(
+                        "ntfs_service_prompted_v1".into(),
+                        serde_json::Value::Bool(true),
+                    );
+                },
+                cx,
+            );
+        });
+    }
+
     fn render_ntfs_service_card(
         &self,
         width: f32,
@@ -377,17 +546,17 @@ impl Browser {
                 false,
             ),
             runtime::NtfsServiceMode::Stopped => (
-                "服务已安装（未运行）· 当前为标准模式",
+                "服务已停止 · 请启动以恢复全盘索引",
                 0xc88a1e_u32,
                 0xc88a1e_u32,
                 Some("启动极速服务"),
                 true,
             ),
             runtime::NtfsServiceMode::NotInstalled => (
-                "标准兼容模式 · 可启用 NTFS 极速服务",
-                theme.muted,
-                theme.muted,
-                Some("启用 NTFS 极速服务"),
+                "等待授权启用 · 全盘 MFT 秒建 + USN 实时同步",
+                0xc88a1e_u32,
+                0xc88a1e_u32,
+                Some("一键授权并建立索引"),
                 true,
             ),
         };
@@ -680,12 +849,9 @@ impl Browser {
             })
         };
         let remove_label = tr("移除");
-        let offer_ntfs = source.ntfs_volume && !fm_platform_windows::elevation::is_elevated();
-        let ntfs_label = tr("授权 NTFS 快速索引");
         let policy_label = source.network.then(|| network_policy_label(source.refresh_policy));
         let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
         let action_width = button_width(action)
-            + if offer_ntfs { button_width(ntfs_label) + d.card_gap / 2. } else { 0. }
             + if let Some(pl) = policy_label { button_width(pl) + d.card_gap / 2. } else { 0. }
             + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
         let label = if source.network {
@@ -867,18 +1033,6 @@ impl Browser {
             move |host, cx| {
                 host.show_native_index_result(runtime::request_scan(root.clone(), retry), cx);
             }, cx);
-        let fast_rebuild = offer_ntfs.then(|| {
-            let root = source.root.clone();
-            self.settings_management_button(
-                NTFS_AUTHORIZE_BASE + index as u64, ntfs_label, Action::Secondary,
-                writable && source.can_rebuild && !source.ntfs_requested,
-                move |host, cx| {
-                    let result = runtime::request_ntfs_scan(root.clone(), host.native_handle);
-                    host.show_native_index_result(result, cx);
-                },
-                cx,
-            )
-        });
         let is_net = source.network;
         let remove = custom.then(|| {
             let root = source.root.clone();
@@ -904,7 +1058,7 @@ impl Browser {
             .child(div().w(px(card_layout.action)).min_w_0().max_w_full().flex_none()
                 .flex().flex_wrap().items_center().gap(px(d.card_gap / 2.))
                 .when(!card_layout.stacked, |actions| actions.justify_end())
-                .children(policy_btn).children(remove).child(rebuild).children(fast_rebuild))
+                .children(policy_btn).children(remove).child(rebuild))
             .into_any_element()
     }
 

@@ -18,10 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
-const READ_WAIT_MS: u32 = 500;
-const CAPACITY_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const READ_WAIT_MS: u32 = 1_500;
+const CAPACITY_POLL_DIRTY_INTERVAL: Duration = Duration::from_secs(30);
+const CAPACITY_POLL_IDLE_INTERVAL: Duration = Duration::from_secs(300);
 const IDLE_CACHE_RELEASE: Duration = Duration::from_secs(20);
+const IDLE_SNAPSHOT_CLOSE: Duration = Duration::from_secs(60);
 const ERROR_JOURNAL_NOT_ACTIVE: i32 = 1179;
 const ERROR_JOURNAL_ENTRY_DELETED: i32 = 1181;
 
@@ -131,7 +133,7 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
         let mut loaded_rev = saved_state.revision;
         let mut reader_state = Some((snapshot, saved_state, tombstones));
         let mut last_activity = Instant::now();
-        let mut next_capacity_check = Instant::now() + CAPACITY_POLL_INTERVAL;
+        let mut next_capacity_check = Instant::now() + CAPACITY_POLL_IDLE_INTERVAL;
         let mut cache_released = false;
 
         while !shared.stopped() {
@@ -196,6 +198,13 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                                 next_usn = advance;
                             }
                         }
+                    } else if reader_state.is_some()
+                        && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
+                    {
+                        // Drop idle SQLite reader completely after 60s of zero USN traffic
+                        // so zero file handles or page caches stay resident while idle.
+                        reader_state = None;
+                        cache_released = true;
                     } else if !cache_released && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE {
                         if let Some((snap, _, _)) = &reader_state {
                             let _ = snap.release_read_cache();
@@ -203,9 +212,19 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                         cache_released = true;
                     }
 
-                    // Periodically check USN journal capacity pressure (so we flush before wrap).
+                    // Check USN journal capacity pressure infrequently (30s when dirty, 5 min when clean)
+                    // so completely idle systems perform virtually zero background RPCs.
                     if now >= next_capacity_check {
-                        next_capacity_check = now + CAPACITY_POLL_INTERVAL;
+                        let is_dirty = {
+                            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state[index].overlay.is_dirty()
+                        };
+                        next_capacity_check = now
+                            + if is_dirty {
+                                CAPACITY_POLL_DIRTY_INTERVAL
+                            } else {
+                                CAPACITY_POLL_IDLE_INTERVAL
+                            };
                         match source.query_volume() {
                             Ok(info) => {
                                 if info.journal.id != durable_cursor.journal_id

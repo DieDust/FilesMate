@@ -6603,8 +6603,10 @@ impl Render for Browser {
         }
         if self.tabs[self.active].kind == TabKind::Home {
             let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
+            let ntfs_banner = self.render_ntfs_first_run_banner(cx);
             let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
+                .children(ntfs_banner)
                 .child(div().flex_1().min_h_0().child(self.render_home_page(div().h(px(0.)), &frame, w, cx)))
                 .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
@@ -6783,26 +6785,35 @@ impl Render for Browser {
                 .child(scrollbar)
                 .children(alphabet_overlay))
             .child(self.render_horizontal_scrollbar(self.tabs[self.active].geometry, width, &frame, cx));
+        let ntfs_banner = self.render_ntfs_first_run_banner(cx);
         let body = div()
             .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .children(ntfs_banner)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
-                    .bg(crate::ui_style::surface(&t, t.panel))
-                    .when(self.is_primary && self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |d| {
-                        let local_dual_active = self.remote_drawer_visible(cx) && !self.transfer_ui.remote_drawer.active;
-                        views::presentation::details_surface(d, &t)
-                            .when(local_dual_active, |s| s.border_color(rgba((t.accent << 8) | 0x55)))
-                    })
-                    .child(table)
-                    .children(alphabet_lane)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .bg(crate::ui_style::surface(&t, t.panel))
+                            .when(self.is_primary && self.tabs[self.active].geometry.kind == views::LayoutKind::Details, |d| {
+                                let local_dual_active = self.remote_drawer_visible(cx) && !self.transfer_ui.remote_drawer.active;
+                                views::presentation::details_surface(d, &t)
+                                    .when(local_dual_active, |s| s.border_color(rgba((t.accent << 8) | 0x55)))
+                            })
+                            .child(table)
+                            .children(alphabet_lane)
                     .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                         if !page_search && s.open_directory_background_shell(e.position,w,cx) {
                             cx.stop_propagation();
@@ -6871,8 +6882,8 @@ impl Render for Browser {
                             s.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx)
                         }
                     }))),
-            )
-            ;
+            ),
+            );
         // Local search belongs to this Browser's pane, including while another
         // pane contributes the shared window chrome. Keep its existing editor entity.
         let pane_local_search=local_search && workspace_host::panel_mode(self);
