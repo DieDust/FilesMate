@@ -9,6 +9,7 @@
 use super::{RemoteFileDrag, RemoteInlineAction, RemotePreviewContent, RemoteSortCol, l10n, permission_label};
 use crate::{
     Browser, FileDrag, chrome_context::Menu, chrome_ui as chrome, columns,
+    drag_visuals::{self, FileIcon},
     ui_catalog::Glyph,
     ui_icons, ui_style,
     views::{
@@ -23,23 +24,19 @@ use gpui::{prelude::*, *};
 use std::{cell::Cell, path::Path, rc::Rc};
 
 struct RemoteDragPreview {
-    first: RemoteEntry,
+    icons: Vec<FileIcon>,
     count: usize,
+    source_offset: Point<Pixels>,
+    destination: crate::drag_destination::Hint,
     theme: fm_contracts::ThemeSnapshot,
 }
 
 impl Render for RemoteDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(5.))
-            .max_w(px(280.)).rounded(px(ui_style::CornerRadii::new(t).control))
-            .border_1().border_color(rgb(t.border)).bg(ui_style::surface(t, t.panel))
-            .text_color(rgb(t.text)).text_size(px(t.font_size)).font(ui_style::font(t))
-            .child(ui_icons::file_icon(&self.first.name, self.first.is_dir, 16.))
-            .child(div().min_w_0().truncate().child(self.first.name.clone()))
-            .when(self.count > 1, |badge| badge.child(
-                div().flex_none().text_color(rgb(t.accent)).child(format!("+{}", self.count - 1)),
-            ))
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        drag_visuals::stack_drag_ghost(
+            &self.icons, self.count, self.source_offset,
+            self.destination.label(self.count, window), &self.theme,
+        )
     }
 }
 
@@ -1073,8 +1070,16 @@ impl Browser {
                     .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
                         s.remote_pick_row(request, &rel_click, &order_click, e, e.click_count() >= 2, window, cx);
                     }))
-                    .when_some(row_drag, |row, payload| row.on_drag(payload, move |drag: &RemoteFileDrag, _, _, cx| {
-                        cx.new(|_| RemoteDragPreview { first: drag.entries[0].clone(), count: drag.entries.len(), theme: drag_theme.clone() })
+                    .when_some(row_drag, |row, payload| row.on_drag(payload, move |drag: &RemoteFileDrag, source_offset, _, cx| {
+                        cx.new(|_| RemoteDragPreview {
+                            icons: drag.entries.iter().take(3)
+                                .map(|entry| FileIcon { name: entry.name.clone(), directory: entry.is_dir })
+                                .collect(),
+                            count: drag.entries.len(),
+                            source_offset,
+                            destination: drag.destination.clone(),
+                            theme: drag_theme.clone(),
+                        })
                     }))
                     .child(
                         table_parts::cell(Column::Name, name_w, &dt).child(

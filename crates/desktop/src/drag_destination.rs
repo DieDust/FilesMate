@@ -20,8 +20,8 @@ struct Offer {
     target: StoredTarget,
 }
 
-enum Target<'a> { Folder(&'a LocatedFile), Recycle, Transfer(String) }
-enum StoredTarget { Folder(LocatedFile), Recycle, Transfer(String) }
+enum Target<'a> { Folder(&'a LocatedFile), CopyTo(&'a LocatedFile), Recycle, Transfer(String) }
+enum StoredTarget { Folder(LocatedFile), CopyTo(LocatedFile), Recycle, Transfer(String) }
 
 const INVALID: &str = "drag.destination.invalid";
 
@@ -40,13 +40,19 @@ impl Hint {
         {
             return None;
         }
-        let modifiers = window.modifiers();
-        match &offer.target {
+        Self::target_label(&state, &offer.target, count, window.modifiers())
+    }
+
+    fn target_label(state: &State, target: &StoredTarget, count: usize, modifiers: Modifiers) -> Option<String> {
+        let folder_label = |message, folder: &LocatedFile| {
+            tr(message).replace("{folder}", &crate::known_folder_labels::caption(&folder.path))
+        };
+        match target {
             StoredTarget::Folder(folder) => {
                 let message = operation(&state.sources, count, folder, modifiers);
-                let name = crate::known_folder_labels::caption(&folder.path);
-                Some(tr(message).replace("{folder}", &name))
+                Some(folder_label(message, folder))
             }
+            StoredTarget::CopyTo(folder) => (count > 0).then(|| folder_label("drag.destination.copy", folder)),
             StoredTarget::Recycle => Some(tr(if recycle_allowed(modifiers) && count > 0 {
                 "移到回收站"
             } else { INVALID }).to_owned()),
@@ -137,18 +143,32 @@ pub(crate) fn offer_transfer(
 ) {
     offer_target(event, window, cx, Target::Transfer(label), priority, bounds);
 }
+pub(crate) fn offer_remote(
+    event: &DragMoveEvent<crate::transfer_ui::RemoteFileDrag>,
+    window: &Window,
+    cx: &App,
+    folder: &LocatedFile,
+    priority: u8,
+    bounds: Bounds<Pixels>,
+) {
+    set_offer(&event.drag(cx).destination, window, event.event.position, Target::CopyTo(folder), priority, bounds);
+}
+
 fn offer_target(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App, target: Target<'_>,
     priority: u8, bounds: Bounds<Pixels>) {
-    let position = event.event.position;
+    let drag = event.drag(cx);
+    if drag.claim.valid() {
+        set_offer(&drag.destination, window, event.event.position, target, priority, bounds);
+    }
+}
+
+fn set_offer(hint: &Hint, window: &Window, position: Point<Pixels>, target: Target<'_>,
+    priority: u8, bounds: Bounds<Pixels>) {
     if !bounds.contains(&position) {
         return;
     }
-    let drag = event.drag(cx);
-    if !drag.claim.valid() {
-        return;
-    }
     let window = window.window_handle().window_id();
-    let mut state = drag.destination.0.borrow_mut();
+    let mut state = hint.0.borrow_mut();
     if state.offer.as_ref().is_some_and(|old| {
         old.position == position && old.window == window && old.priority > priority
     }) {
@@ -160,6 +180,7 @@ fn offer_target(event: &DragMoveEvent<FileDrag>, window: &Window, cx: &App, targ
         priority,
         target: match target {
             Target::Folder(folder) => StoredTarget::Folder(folder.clone()),
+            Target::CopyTo(folder) => StoredTarget::CopyTo(folder.clone()),
             Target::Recycle => StoredTarget::Recycle,
             Target::Transfer(label) => StoredTarget::Transfer(label),
         },
@@ -251,6 +272,18 @@ mod tests {
             operation(&files, 2, &local, Modifiers::default()),
             "drag.destination.drop"
         );
+    }
+
+    #[test]
+    fn remote_preview_shows_copy_even_with_move_modifier() {
+        let folder = file(2, 3, r"D:\reports");
+        let label = Hint::target_label(
+            &State::default(), &StoredTarget::CopyTo(folder.clone()), 2,
+            Modifiers { shift: true, ..Default::default() },
+        );
+        assert_eq!(label, Some(tr("drag.destination.copy").replace(
+            "{folder}", &crate::known_folder_labels::caption(&folder.path),
+        )));
     }
 
     #[test]

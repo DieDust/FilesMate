@@ -140,11 +140,22 @@ impl Render for FileDragGhost {
                 img(image.clone()).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).flex_none())
                 .children(target.map(|label| destination_chip(label, x, y+h+4., theme)));
         }
-        let (x,y)=hotspot::translation(offset);let extent=(stack_layers(self.drag.count).saturating_sub(1) as f32)*4.;
-        div().relative().w(px(160.+extent)).h(px(32.+extent)).flex_none()
-            .child(file_icon_stack(&self.drag.icons,self.drag.count,theme).absolute().left(px(x)).top(px(y)))
-            .children(target.map(|label| destination_chip(label, x, y+36.+extent, theme)))
+        stack_drag_ghost(&self.drag.icons, self.drag.count, self.source_offset, target, theme)
     }
+}
+
+pub(crate) fn stack_drag_ghost(
+    icons: &[FileIcon],
+    count: usize,
+    source_offset: Point<Pixels>,
+    target: Option<String>,
+    theme: &ThemeSnapshot,
+) -> Div {
+    let (x, y) = hotspot::translation((f32::from(source_offset.x), f32::from(source_offset.y)));
+    let extent = stack_layers(count).saturating_sub(1) as f32 * 4.;
+    div().relative().w(px(160. + extent)).h(px(32. + extent)).flex_none()
+        .child(file_icon_stack(icons, count, theme).absolute().left(px(x)).top(px(y)))
+        .children(target.map(|label| destination_chip(label, x, y + 36. + extent, theme)))
 }
 
 fn destination_chip(label: String, x: f32, y: f32, theme: &ThemeSnapshot) -> Div {

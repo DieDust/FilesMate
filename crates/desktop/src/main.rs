@@ -6731,6 +6731,8 @@ impl Render for Browser {
         let drop_root_remote = drop_root_external.clone();
         let drop_root_attachments = drop_root_external.clone();
         let drop_root_hint = drop_root_external.clone();
+        let drop_root_remote_hint = drop_root_remote.clone();
+        let drop_root_owner = cx.weak_entity();
         let (view_epoch, view_dir) = {
             let tab = &self.tabs[self.active];
             let session = tab.session.id;
@@ -6804,6 +6806,15 @@ impl Render for Browser {
                     .when(!page_search, |surface| surface.on_drag_move(move |e: &DragMoveEvent<FileDrag>, w, cx| {
                         if let Some(folder) = &drop_root_hint {
                             drag_destination::offer(e, w, cx, folder, 0, e.bounds);
+                        }
+                    })
+                    .on_drag_move(move |e: &DragMoveEvent<transfer_ui::RemoteFileDrag>, w, cx| {
+                        if let Some(folder) = &drop_root_remote_hint
+                            && drop_root_owner.upgrade().is_some_and(|owner| {
+                                owner.read(cx).can_hint_remote_drop(e.drag(cx), folder, cx)
+                            })
+                        {
+                            drag_destination::offer_remote(e, w, cx, folder, 0, e.bounds);
                         }
                     })
                     .on_drop(cx.listener(move |s, files: &ExternalAttachments, _, cx| {

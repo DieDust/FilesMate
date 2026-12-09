@@ -333,6 +333,7 @@ pub(crate) struct RemoteFileDrag {
     source: RemoteSource,
     root_id: String,
     entries: Vec<RemoteEntry>,
+    pub(crate) destination: crate::drag_destination::Hint,
 }
 
 struct RemoteClipboard {
@@ -369,6 +370,7 @@ impl RemoteDrawerState {
             source,
             root_id: self.current_root_id.clone(),
             entries,
+            destination: Default::default(),
         })
     }
 
@@ -2108,19 +2110,42 @@ impl Browser {
         self.start_remote_pull(&selection, target.clone(), owner, target, cx);
     }
 
+    fn remote_drop_root(&self, target: &LocatedFile, cx: &App) -> Option<LocatedFile> {
+        let (root, _) = self.ready_paste_target(cx)?;
+        if target == &root {
+            return Some(root);
+        }
+        let relative = target.path.strip_prefix(&root.path).ok()?;
+        let is_child = relative.components().next().is_some()
+            && relative.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        is_child.then_some(root)
+    }
+
+    pub(crate) fn can_hint_remote_drop(&self, drag: &RemoteFileDrag, target: &LocatedFile, cx: &App) -> bool {
+        self.remote_drop_root(target, cx).is_some() && match crate::workspace_host::remote_drawer_owner(self) {
+            Some(owner) => owner.upgrade().is_some_and(|owner| owner.read(cx).can_start_remote_pull(drag)),
+            None => self.can_start_remote_pull(drag),
+        }
+    }
+
+    fn can_start_remote_pull(&self, drag: &RemoteFileDrag) -> bool {
+        let drawer = &self.transfer_ui.remote_drawer;
+        drawer.open && !drawer.loading && drawer.browse_request == drag.request
+            && drawer.source.as_ref() == Some(&drag.source) && drawer.current_root_id == drag.root_id
+            && !drawer.needs_pairing && drawer.permission.can_browse()
+            && self.transfer_ui.service.is_some()
+    }
+
     pub(crate) fn remote_drop_into_local(
         &mut self,
         drag: &RemoteFileDrag,
         target: LocatedFile,
         cx: &mut Context<Self>,
     ) {
-        let Some((root, _)) = self.ready_paste_target(cx) else {
+        let Some(root) = self.remote_drop_root(&target, cx) else {
             self.operation_error(fm_settings::localization::tr("目录目标尚未就绪，未投放文件").into(), cx);
             return;
         };
-        if target != root && target.path.parent() != Some(root.path.as_path()) {
-            return;
-        }
         let owner = cx.weak_entity();
         self.with_remote_drawer_owner(cx, |browser, cx| browser.start_remote_pull(drag, target, owner, root, cx));
     }
@@ -2133,13 +2158,10 @@ impl Browser {
         local_root: LocatedFile,
         cx: &mut Context<Self>,
     ) {
-        let drawer = &self.transfer_ui.remote_drawer;
-        if !drawer.open || drawer.loading || drawer.browse_request != drag.request
-            || drawer.needs_pairing || !drawer.permission.can_browse()
-        {
+        if !self.can_start_remote_pull(drag) {
             return;
         }
-        let Some(service) = self.transfer_ui.service.clone() else { return; };
+        let Some(service) = &self.transfer_ui.service else { return; };
         let response = service.remote_download_entries(drag.source.clone(), drag.root_id.clone(), drag.entries.clone(), target);
         Self::refresh_remote_copy(response, local_owner, local_root, cx);
     }

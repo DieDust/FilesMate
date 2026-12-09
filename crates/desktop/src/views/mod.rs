@@ -1017,6 +1017,11 @@ impl Browser {
             let viewport = self.directory_marquee.viewport.clone();
             let folder = e.file.clone();
             let hint = folder.clone();
+            let remote_folder = folder.clone();
+            let remote_hint = folder.clone();
+            let remote_viewport = viewport.clone();
+            let remote_move_owner = cx.weak_entity();
+            let remote_highlight_owner = remote_move_owner.clone();
             let accent = t.accent;
             let radius = presentation::file_row_radius(&t, g.highlight_height);
             let highlight = move |style: StyleRefinement| {
@@ -1031,6 +1036,23 @@ impl Browser {
                 })
                 .drag_over::<FileDrag>(move |style, drag, window, _| {
                     if crate::drag_destination::folder_highlight_allowed(drag, &folder, window.modifiers()) {
+                        highlight(style)
+                    } else {
+                        style
+                    }
+                })
+                .on_drag_move(move |event: &DragMoveEvent<crate::transfer_ui::RemoteFileDrag>, window, cx| {
+                    let Some(viewport) = remote_viewport.get() else { return; };
+                    if remote_move_owner.upgrade().is_some_and(|owner| {
+                        owner.read(cx).can_hint_remote_drop(event.drag(cx), &remote_hint, cx)
+                    }) {
+                        crate::drag_destination::offer_remote(event, window, cx, &remote_hint, 2, event.bounds.intersect(&viewport));
+                    }
+                })
+                .drag_over::<crate::transfer_ui::RemoteFileDrag>(move |style, drag, _, cx| {
+                    if remote_highlight_owner.upgrade().is_some_and(|owner| {
+                        owner.read(cx).can_hint_remote_drop(drag, &remote_folder, cx)
+                    }) {
                         highlight(style)
                     } else {
                         style
