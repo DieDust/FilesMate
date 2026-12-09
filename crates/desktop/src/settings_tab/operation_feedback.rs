@@ -99,10 +99,10 @@ impl Browser {
     }
     pub(crate) fn cancel_settings_delete(&self, cx: &mut App) {
         self.operations.update(cx, |hub, cx| {
-            if hub.operation_policy.pending_delete().is_some() {
-                let deletes_network = hub.operation_policy.pending_delete().is_some_and(|pending| pending.network_count > 0);
+            if let Some(pending) = hub.operation_policy.pending_delete() {
                 hub.operation_policy.cancel_delete();
-                hub.message = fm_settings::localization::tr(if deletes_network { "operation.network_delete_cancelled" }
+                hub.message = fm_settings::localization::tr(if pending.permanent { "operation.permanent_delete_cancelled" }
+                    else if pending.network_count > 0 { "operation.network_delete_cancelled" }
                     else { "已取消待确认的回收操作。" }).into();
                 cx.notify();
             }
@@ -127,8 +127,10 @@ impl Browser {
         let allowed = hub.settings_delete_available();
         let count = pending.files.len();
         let network = pending.network_count;
+        let permanent = pending.permanent;
         let t = self.theme.read(cx).clone();
-        let heading = format(if network > 0 { "operation.network_delete_confirm" }
+        let heading = format(if permanent { "operation.permanent_delete_confirm" }
+            else if network > 0 { "operation.network_delete_confirm" }
             else { "将这 {} 个项目移入回收站？" }, &[("0", count.to_string())]);
         let header = dialog::heading(heading, crate::ui_catalog::Glyph::Recycle, &t);
         let row_height = (t.details_font_size * 1.25 + 9.).ceil().max(26.);
@@ -144,7 +146,9 @@ impl Browser {
                 semantic::element(row, 80000 + i as u64, 1, Role::Label, label, None, None, &row_frame)
             }).collect::<Vec<_>>()
         }).w_full().h(px(count.min(6) as f32 * row_height));
-        let explanation = if network == 0 {
+        let explanation = if permanent {
+            tr("operation.permanent_delete_no_bin").to_owned()
+        } else if network == 0 {
             tr("operation.recycle_restore").to_owned()
         } else if network == count {
             tr("operation.network_delete_no_bin").to_owned()
@@ -159,8 +163,9 @@ impl Browser {
         let cancel = dialog::button(self, dialog::CANCEL_RECYCLE, tr("取消"), Tone::Quiet, true,
             move |host, cx| host.cancel_recycle_decision(operation, cx), frame, cx);
         let confirm = dialog::button(self, dialog::RECYCLE,
-            tr(if network > 0 { "operation.network_delete_button" } else { "确认移入回收站" }),
-            if network > 0 { Tone::Danger } else { Tone::Primary }, allowed,
+            tr(if permanent { "operation.permanent_delete" }
+                else if network > 0 { "operation.network_delete_button" } else { "确认移入回收站" }),
+            if permanent || network > 0 { Tone::Danger } else { Tone::Primary }, allowed,
             move |host, cx| {
                 let submitted = host.operations.update(cx, |hub, cx| {
                     if hub.operation_policy.pending_delete_operation() != Some(operation) { return false; }

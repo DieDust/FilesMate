@@ -38,7 +38,7 @@ fn sink(cancel:&Cancel,progress_only:bool,receipt:Arc<Mutex<Option<Result<(Strin
     ->IFileOperationProgressSink {
     Sink { source:LocatedFile {id:fm_contracts::FileId {volume:1,object:1},
         path:PathBuf::from(r"C:\mock-not-opened")}, cancel:cancel.clone(),
-        recycle:true,progress_only,receipt,refusal:Default::default() }.into()
+        recycle:true,progress_only,receipt,refusal:Default::default(),delete_result:None }.into()
 }
 
 #[test]

@@ -19,7 +19,58 @@ use crate::{
 use fm_settings::Column;
 use fm_transfer::{RemoteEntry, RemoteRootKind, format_bytes};
 use gpui::{prelude::*, *};
-use std::path::Path;
+use std::{cell::Cell, path::Path, rc::Rc};
+
+const SPLITTER_WIDTH: f32 = crate::sidebar::splitter::geometry::HIT_WIDTH;
+
+#[derive(Clone)]
+enum ResizeTarget {
+    Split { available: f32, minimum: f32, width: f32 },
+    Column { column: Column, widths: Vec<(Column, f32)>, width: f32 },
+}
+
+impl ResizeTarget {
+    fn apply(&self, drawer: &mut super::RemoteDrawerState, delta: f32) {
+        use crate::workspace_host::column_layout::{resized, with_target_width};
+        match self {
+            Self::Split { available, minimum, width } => {
+                let next = resized(0., *width, -delta, *minimum, available - minimum);
+                drawer.split_fraction = Some(next / available);
+            }
+            Self::Column { column, widths, width } => {
+                let next = resized(0., *width, delta, fm_settings::view_preferences::minimum_width(*column), 1200.);
+                drawer.column_widths = Some(with_target_width(widths, *column, next));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DrawerResize {
+    owner: WeakEntity<Browser>,
+    origin: Rc<Cell<Option<Pixels>>>,
+    target: ResizeTarget,
+}
+
+impl DrawerResize {
+    fn update(&self, pointer: Pixels, cx: &mut App) {
+        let Some(origin) = self.origin.get() else { return; };
+        let delta = f32::from(pointer - origin);
+        let _ = self.owner.update(cx, |host, cx| {
+            let drawer = &mut host.transfer_ui.remote_drawer;
+            if drawer.open {
+                self.target.apply(drawer, delta);
+                cx.notify();
+            }
+        });
+    }
+}
+
+impl Render for DrawerResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 fn remote_type_badge_label(entry: &RemoteEntry) -> String {
     if entry.is_dir {
@@ -78,6 +129,54 @@ fn slim_header_icon_btn(
 }
 
 impl Browser {
+    fn remote_resize_handle(
+        &self,
+        id: u64,
+        label: String,
+        target: ResizeTarget,
+        grip: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.semantic_focus(id, cx).tab_stop(true);
+        let mouse_focus = focus.clone();
+        let key_focus = focus.clone();
+        // Focus and hover repaint the grip during a drag, so share the press
+        // position across renders just like the main pane dividers.
+        let origin = self.transfer_ui.remote_drawer.resize_origin.clone();
+        let release = origin.clone();
+        let release_outside = origin.clone();
+        let drag = DrawerResize { owner: cx.weak_entity(), origin: origin.clone(), target: target.clone() };
+        let grip = grip
+            .track_focus(&focus)
+            .occlude()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                origin.set(Some(event.position.x));
+                window.focus(&mouse_focus);
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(None))
+            .on_mouse_up_out(MouseButton::Left, move |_, _, _| release_outside.set(None))
+            .on_drag(drag, |drag, _, window, cx| {
+                drag.update(window.mouse_position().x, cx);
+                cx.new(|_| drag.clone())
+            })
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |host, event: &KeyDownEvent, window, cx| {
+                if !key_focus.is_focused(window) || event.keystroke.modifiers.modified() { return; }
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => -16.,
+                    "right" => 16.,
+                    _ => return,
+                };
+                target.apply(&mut host.transfer_ui.remote_drawer, delta);
+                cx.notify();
+                cx.stop_propagation();
+            }));
+        crate::semantic::element(grip, id, 1, fm_platform_windows::accessibility::Role::Splitter,
+            label, None, Some(focus), self.accessibility_frame.as_ref().expect("drawer frame"))
+            .into_any_element()
+    }
+
     pub(crate) fn render_remote_drawer_or_inspector(
         &mut self,
         inspector: Option<AnyElement>,
@@ -102,29 +201,22 @@ impl Browser {
         let reveal = self.remote_drawer_reveal();
 
         // Responsive split width that protects local pane(s) in both single-pane and multi-pane modes.
-        let vp_w = f32::from(w.viewport_size().width).max(760.);
+        let vp_w = f32::from(w.viewport_size().width);
         let density = chrome::Density::for_width(vp_w);
         let sidebar_w = self.main_sidebar_width(vp_w, density, cx);
-        let avail_w = (vp_w - sidebar_w).max(520.);
+        let avail_w = (vp_w - sidebar_w - t.gap * 2. - SPLITTER_WIDTH).max(1.);
+        let minimum = (avail_w * 0.33).clamp(180., 280.).min(avail_w / 2.);
 
         let rd = &self.transfer_ui.remote_drawer;
-        let expanded_wide = rd.expanded_wide;
+        let can_upload = rd.upload_destination().is_ok();
         let remote_active = rd.active;
         let root_picker_open = rd.root_picker_open;
         let address_editing = rd.address_editing;
         let address_input = rd.address_input.clone();
-        let width = if in_panel_mode {
-            if expanded_wide {
-                (avail_w * 0.44).clamp(360., 560.).min((avail_w - 320.).max(280.)).round()
-            } else {
-                (avail_w * 0.36).clamp(300., 460.).min((avail_w - 360.).max(260.)).round()
-            }
-        } else if expanded_wide {
-            (avail_w * 0.56).clamp(400., 700.).min((avail_w - 260.).max(280.)).round()
-        } else {
-            (avail_w * 0.49).clamp(340., 560.).min((avail_w - 280.).max(260.)).round()
-        };
+        let fraction = rd.split_fraction.unwrap_or(if in_panel_mode { 0.36 } else { 0.49 });
+        let width = (avail_w * fraction).clamp(minimum, avail_w - minimum).round();
         let animated_width = (width * reveal).round().max(1.);
+        let saved_columns = rd.column_widths.clone();
 
         let title = if rd.title.is_empty() {
             l10n("远端设备", "遠端裝置", "Remote Device", "リモートデバイス").to_owned()
@@ -132,6 +224,7 @@ impl Browser {
             rd.title.clone()
         };
         let proto = rd.protocol_badge.clone();
+        let copy_hint = format!("{} · {title}", l10n("复制到远端", "複製到遠端", "Copy to remote", "リモートにコピー"));
         let perm = rd.permission;
         let roots = rd.roots.clone();
         let current_root_id = rd.current_root_id.clone();
@@ -523,31 +616,6 @@ impl Browser {
                         }),
                 )
             })
-            // Compact width toggle + close button (22×22)
-            .child(
-                slim_header_icon_btn(
-                    "remote-drawer-wide",
-                    if expanded_wide {
-                        Glyph::ClosePane
-                    } else {
-                        Glyph::OpenPane
-                    },
-                    if expanded_wide {
-                        l10n("恢复标准双栏宽度", "恢復標準雙欄寬度", "Standard split width", "標準幅に戻す")
-                    } else {
-                        l10n("加宽远端分栏", "加寬遠端分欄", "Wider remote split", "幅を広げる")
-                    },
-                    true,
-                    expanded_wide,
-                    &t,
-                )
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.transfer_ui.remote_drawer.expanded_wide =
-                        !s.transfer_ui.remote_drawer.expanded_wide;
-                    cx.notify();
-                    cx.stop_propagation();
-                })),
-            )
             .child(
                 slim_header_icon_btn(
                     "remote-drawer-close",
@@ -602,33 +670,26 @@ impl Browser {
             .into_any_element()
         } else {
             // Exact `columns::Layout` outer insets matching `columns.rs:283-284` (`gap*1.5` / `gap*2.0`)
-            let inner_w = (width - t.gap - 2.).max(240.);
+            let inner_w = (width - t.gap - 2.).max(1.);
             let left_pad = dt.gap * 1.5;
             let right_pad = dt.gap * 2.0;
-            let type_w = 78.;
-            let show_size = inner_w >= 330.;
-            let size_w = if show_size { 68. } else { 0. };
-            let show_modified = inner_w >= 430.;
-            let mod_w = if show_modified {
-                if expanded_wide { 148. } else { 134. }
-            } else {
-                0.
-            };
-            let name_w = (inner_w - left_pad - right_pad - type_w - size_w - mod_w).max(120.);
-            let mut cells = vec![(Column::Name, name_w), (Column::Type, type_w)];
-            if show_size {
-                cells.push((Column::Size, size_w));
-            }
-            if show_modified {
-                cells.push((Column::Modified, mod_w));
-            }
+            let cells = saved_columns.unwrap_or_else(|| vec![
+                (Column::Name, (inner_w - left_pad - right_pad - 78. - 68. - 134.).max(120.)),
+                (Column::Type, 78.),
+                (Column::Size, 68.),
+                (Column::Modified, 134.),
+            ]);
             let layout = columns::Layout {
+                content_width: left_pad + cells.iter().map(|(_, width)| width).sum::<f32>() + right_pad,
                 cells,
-                content_width: left_pad + name_w + type_w + size_w + mod_w + right_pad,
                 gap: 0.,
                 left: left_pad,
                 right: right_pad,
             };
+            let name_w = layout.cells[0].1;
+            let type_w = layout.cells[1].1;
+            let size_w = layout.cells[2].1;
+            let mod_w = layout.cells[3].1;
             let name_leading = presentation::name_leading_with(&layout, &dt, &details);
             let name_inset = table_parts::name_inset(&layout, &dt, &details);
             // EXACT same DPI-snapped row height as Left Pane (`views/mod.rs:194`)!
@@ -653,8 +714,17 @@ impl Browser {
                     } else {
                         details.cell_padding
                     };
-                    let is_last = cidx + 1 == layout.cells.len();
                     let heading = presentation::column_heading(col);
+                    let grip = div().id(("remote-column-divider", cidx)).absolute()
+                        .right_0().top_0().h_full().w(px(9.))
+                        .child(div().absolute().right_0().top(px(6.)).bottom(px(6.)).w(px(1.))
+                            .bg(rgba((dt.border << 8) | 0x68)));
+                    let resize = self.remote_resize_handle(
+                        7_101_001 + cidx as u64,
+                        format!("{} · {heading}", l10n("调整列宽", "調整欄寬", "Resize column", "列幅を調整")),
+                        ResizeTarget::Column { column: col, widths: layout.cells.clone(), width: col_w },
+                        grip, cx,
+                    );
                     div()
                         .id(("remote-col-hdr", cidx))
                         .relative()
@@ -702,17 +772,7 @@ impl Browser {
                                 dt.muted,
                             ))
                         })
-                        .when(!is_last, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .right_0()
-                                    .top(px(6.))
-                                    .bottom(px(6.))
-                                    .w(px(1.))
-                                    .bg(rgba((dt.border << 8) | 0x45)),
-                            )
-                        })
+                        .child(resize)
                 }));
 
             // Native FilesMate Details Rows built with `table_parts` + `ui_icons::file_icon` + `type_badge`
@@ -823,32 +883,27 @@ impl Browser {
                                 &details,
                             )),
                     )
-                    // Column 3: Size (responsive)
-                    .when(show_size, |row| {
-                        row.child(table_parts::metadata_cell(
+                    .child(table_parts::metadata_cell(
                             table_parts::cell(Column::Size, size_w, &dt),
                             Column::Size,
                             size_text,
                             &dt,
                             &details,
-                        ))
-                    })
-                    // Column 4: Modified (responsive)
-                    .when(show_modified, |row| {
-                        row.child(table_parts::metadata_cell(
+                    ))
+                    .child(table_parts::metadata_cell(
                             table_parts::cell(Column::Modified, mod_w, &dt),
                             Column::Modified,
                             mod_text,
                             &dt,
                             &details,
-                        ))
-                    })
+                    ))
             });
 
             let table_inner = div()
-                .flex_1()
+                .h_full()
                 .min_h_0()
-                .w_full()
+                .w(px(layout.content_width))
+                .min_w_full()
                 .flex()
                 .flex_col()
                 .child(col_header)
@@ -925,7 +980,9 @@ impl Browser {
                         .children(rows),
                 );
 
-            presentation::details_surface(table_inner, &t)
+            let viewport = div().id("remote-drawer-table-width").w_full().flex_1().min_h_0()
+                .overflow_x_scroll().child(table_inner);
+            presentation::details_surface(div().w_full().flex_1().min_h_0().flex().flex_col().child(viewport), &t)
                 .ml(px(0.))
                 .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
                 .flex_1()
@@ -1298,11 +1355,15 @@ impl Browser {
                     _ => {}
                 }
             }))
-            .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+            .when(can_upload, |pane| {
+                pane.drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+                    .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
+                        crate::drag_destination::offer_transfer(event, window, cx, copy_hint.clone(), 5, event.bounds);
+                    })
+            })
             .on_drop(cx.listener(|s, drag: &FileDrag, _, cx| {
-                let paths = s.drag_source_paths(drag);
-                s.remote_drawer_upload_local_paths(paths, cx);
+                s.remote_drawer_upload_drag(drag, cx);
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
@@ -1315,7 +1376,21 @@ impl Browser {
             .children(root_picker_overlay)
             .children(preview_card);
 
+        let grip = crate::sidebar::splitter::hit(self, 7_101_000, true, false, false, &t, cx)
+            .w(px(SPLITTER_WIDTH)).h_full().flex_none();
+        let divider = self.remote_resize_handle(
+            7_101_000, fm_settings::localization::tr("调整分栏大小").to_owned(),
+            ResizeTarget::Split { available: avail_w, minimum, width },
+            grip, cx,
+        );
         div()
+            .h_full().min_h_0().flex_none().flex()
+            .on_drag_move(|event: &DragMoveEvent<DrawerResize>, _, cx| {
+                let drag = event.drag(cx).clone();
+                drag.update(event.event.position.x, cx);
+            })
+            .child(divider)
+            .child(div()
             .id("remote-device-drawer-motion")
             .w(px(animated_width))
             .h_full()
@@ -1323,7 +1398,7 @@ impl Browser {
             .flex_none()
             .overflow_hidden()
             .opacity(reveal)
-            .child(inner_panel)
+            .child(inner_panel))
             .into_any_element()
     }
 

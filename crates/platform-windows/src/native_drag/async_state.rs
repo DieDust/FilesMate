@@ -4,6 +4,8 @@
 pub enum Completion {
     Synchronous,
     Ended { result: i32, effect: u32 },
+    DesktopMoveVerified,
+    CopyEffectsVerified,
     TimedOut,
     WaitingCancelled,
     ProtocolError,

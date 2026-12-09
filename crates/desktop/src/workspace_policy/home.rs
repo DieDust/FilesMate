@@ -28,11 +28,19 @@ pub(crate) struct State {
     load: Option<Task<()>>,
     network_load: Option<Task<()>>,
     ejecting: bool,
-    open: Option<Task<()>>,
+    open: Option<DriveOpen>,
     message: String,
     customize_pending: bool,
     recent_closed: bool,
     recent_scroll: recent::State,
+}
+
+struct DriveOpen {
+    path: PathBuf,
+    owner: u64,
+    request: u64,
+    _read: Task<()>,
+    _deadline: Task<()>,
 }
 
 pub(crate) fn route(host: &mut Browser, cx: &mut Context<Browser>) -> Result<(), String> {
@@ -245,57 +253,82 @@ impl Browser {
             });
         }).detach();
     }
-    fn home_current(&self, owner: u64, generation: u64) -> bool {
+    fn home_owner_current(&self, owner: u64) -> bool {
         self.tabs
             .get(self.active)
             .is_some_and(|tab| tab.kind == TabKind::Home && tab.session.id == owner)
-            && self.workspace_policy.home.generation == generation
+    }
+
+    fn home_current(&self, owner: u64, generation: u64) -> bool {
+        self.home_owner_current(owner) && self.workspace_policy.home.generation == generation
     }
     fn open_home_drive(
         &mut self,
         owner: u64,
-        generation: u64,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if !self.home_current(owner, generation) || self.workspace_policy.home.open.is_some() {
+        let home = &self.workspace_policy.home;
+        if self.session_closing.is_some() || !self.home_owner_current(owner)
+            || home.open.as_ref().is_some_and(|open| {
+                open.path == path && self.operations.read(cx).navigation_intents.current(owner, open.request)
+            })
+            || !home.capacities.drives.iter().any(|drive| drive.path == path)
+        {
             return;
         }
+        let request = next();
+        self.operations.update(cx, |hub, _| hub.navigation_intents.begin(owner, request));
         self.workspace_policy.home.message = fm_settings::localization::format("正在打开 {}", &[("0", format!("{}", path.display()))]);
+        let read_path = path.clone();
         let probe = cx
             .background_executor()
-            .spawn(async move { locations::capture_directory(&path) });
-        // Keep one probe slot until completion, including when the user switches pages.
-        self.workspace_policy.home.open = Some(cx.spawn(async move |host, cx| {
+            .spawn(async move { locations::capture_directory(&read_path) });
+        let read = cx.spawn(async move |host, cx| {
             let result = probe.await;
             let _ = host.update(cx, |host, cx| {
-                host.workspace_policy.home.open = None;
-                host.workspace_policy.home.message.clear();
-                if !host.home_current(owner, generation) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(file) => {
-                        let request = SystemRequest {
-                            schema: SYSTEM_COMMAND_SCHEMA,
-                            id: next(),
-                            origin: CommandOrigin::Sidebar,
-                            session: owner,
-                            command: SystemCommand::Open,
-                            files: vec![file],
-                        };
-                        host.operations
-                            .update(cx, |hub, cx| hub.system(request, host.native_handle, cx));
-                    }
-                    Err(error) => {
-                        host.workspace_policy.home.message = fm_settings::localization::format("无法打开驱动器：{error}", &[("error", format!("{}", error))])
-                    }
-                }
-                cx.notify();
+                host.finish_home_drive(owner, request, result.map_err(|error| error.to_string()), cx);
             });
-        }));
+        });
+        let timer = cx.background_executor().timer(Duration::from_secs(8));
+        let deadline = cx.spawn(async move |host, cx| {
+            timer.await;
+            let _ = host.update(cx, |host, cx| {
+                let error = fm_settings::localization::tr("home.drive_read_timeout");
+                host.finish_home_drive(owner, request, Err(error.to_owned()), cx);
+            });
+        });
+        self.workspace_policy.home.open = Some(DriveOpen { path, owner, request, _read: read, _deadline: deadline });
         cx.notify();
+    }
+
+    fn finish_home_drive(&mut self, owner: u64, request: u64, result: Result<LocatedFile, String>, cx: &mut Context<Self>) {
+        let home = &mut self.workspace_policy.home;
+        let Some(open) = home.open.as_ref().filter(|open| open.request == request) else { return; };
+        let available = home.capacities.drives.iter().any(|drive| drive.path == open.path);
+        home.open = None;
+        home.message.clear();
+        let current = self.operations.update(cx, |hub, _| {
+            let current = hub.navigation_intents.current(owner, request);
+            hub.navigation_intents.submitted(owner, request);
+            current
+        });
+        if current && self.home_owner_current(owner) && available && self.session_closing.is_none() {
+            match result {
+                Ok(file) => self.route_verified_directory(self.active, file, None, cx),
+                Err(error) => {
+                    self.workspace_policy.home.message = fm_settings::localization::format("无法打开驱动器：{error}", &[("error", error)]);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_home_open(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.workspace_policy.home.open.take() {
+            self.workspace_policy.home.message.clear();
+            self.operations.update(cx, |hub, _| hub.navigation_intents.submitted(open.owner, open.request));
+        }
     }
     fn home_control(
         &self,
@@ -373,7 +406,6 @@ impl Browser {
         &self,
         node: u64,
         owner: u64,
-        generation: u64,
         drive: capacity::Drive,
         frame: &semantic::Frame,
         cx: &mut Context<Self>,
@@ -384,7 +416,7 @@ impl Browser {
         let usage = drive.reading.compact_label();
         let (used, total) = drive.reading.bar();
         let run: semantic::Command = std::rc::Rc::new(move |host, cx| {
-            host.open_home_drive(owner, generation, drive.path.clone(), cx);
+            host.open_home_drive(owner, drive.path.clone(), cx);
         });
         let focus = self.semantic_focus(node, cx);
         let keyboard_focus = focus.clone();
@@ -553,6 +585,9 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.workspace_policy.home.generation == 0 {
+            self.refresh_home(cx);
+        }
         let theme = self.theme.read(cx).clone();
         let owner = self.tabs[self.active].session.id;
         let generation = self.workspace_policy.home.generation;
@@ -580,7 +615,6 @@ impl Browser {
             drives = drives.child(div().w(px(tile_width)).min_w_0().flex_shrink_0().child(self.home_drive_card(
                 DRIVE_NODE + index as u64,
                 owner,
-                generation,
                 drive,
                 frame,
                 cx,

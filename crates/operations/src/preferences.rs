@@ -31,6 +31,7 @@ impl Preferences {
                     return Err("Invalid network deletion capture".into());
                 }
             }
+            FileCommand::DeletePermanent => {}
             FileCommand::Recycle if self.operations.delete == DeletePolicy::ConfirmRecycle => {}
             _ => return Ok(None),
         }

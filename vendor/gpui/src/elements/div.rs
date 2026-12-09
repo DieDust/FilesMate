@@ -2188,12 +2188,14 @@ impl Interactivity {
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     move |event: &MouseDownEvent, phase, window, _cx| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button == MouseButton::Left
-                            && hitbox.is_hovered(window)
-                        {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                        if event.button == MouseButton::Left {
+                            if phase == DispatchPhase::Capture {
+                                #[cfg(target_os = "windows")]
+                                { pending_mouse_down.borrow_mut().take(); }
+                            } else if hitbox.is_hovered(window) {
+                                *pending_mouse_down.borrow_mut() = Some(event.clone());
+                                window.refresh();
+                            }
                         }
                     }
                 });

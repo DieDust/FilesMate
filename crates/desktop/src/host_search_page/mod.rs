@@ -118,6 +118,7 @@ impl Browser {
             .unwrap_or_else(|| self.search_panel.clone())
     }
     pub(super) fn before_page_activation(&mut self, cx: &mut Context<Self>) {
+        self.cancel_home_open(cx);
         if let Some(page) = self.active_settings_presentation().filter(|page| page.read(cx).wallpaper_editor.is_some()) {
             self.finish_wallpaper_edit(&page, false, cx);
         }

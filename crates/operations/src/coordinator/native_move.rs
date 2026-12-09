@@ -51,6 +51,8 @@ impl Prepared {
 enum Completion {
     Synchronous,
     Ended { result: i32, effect: u32 },
+    DesktopMoveVerified,
+    CopyEffectsVerified,
     TimedOut,
     WaitingCancelled,
     ProtocolError,
@@ -85,6 +87,8 @@ impl Receipt {
             completion: match outcome.completion {
                 C::Synchronous => Completion::Synchronous,
                 C::Ended { result, effect } => Completion::Ended { result, effect },
+                C::DesktopMoveVerified => Completion::DesktopMoveVerified,
+                C::CopyEffectsVerified => Completion::CopyEffectsVerified,
                 C::TimedOut => Completion::TimedOut,
                 C::WaitingCancelled => Completion::WaitingCancelled,
                 C::ProtocolError => Completion::ProtocolError,

@@ -47,7 +47,7 @@ impl ReferenceDrag {
         self.preview.set(previews);
         result
     }
-    fn current(&self,cx:&App)->bool {
+    pub(crate) fn current(&self,cx:&App)->bool {
         &self.preferences.read(cx).prefs.collection==self.original.as_ref()
             && bridge::unchanged_capture(&self.original,&self.captured)
     }

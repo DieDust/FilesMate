@@ -42,14 +42,16 @@ fn outcome(effects: &Effects, completion: Completion, files: Vec<LocatedFile>, e
         source_cleanup_rejected: effects.source_cleanup_rejected.get(), sources: observe_sources(files) }
 }
 fn wait(effects: &Effects) -> Completion {
-    wait_completion(effects, &Cancel::default(), None, Instant::now() + Duration::from_secs(2))
+    wait_completion(effects, &Cancel::default(), None, Instant::now() + Duration::from_secs(2), || None)
 }
 struct Fixture { root: PathBuf, parent: PathBuf }
 impl Fixture {
     fn new() -> Self {
+        static NEXT_FIXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let parent = std::env::temp_dir().canonicalize().unwrap();
-        let root = parent.join(format!("fm-v45-async-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = parent.join(format!("fm-v45-async-{}-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::create_dir(&root).unwrap();
         let fixture = Self { root, parent };
         std::fs::write(fixture.path("a"), b"original A").unwrap();
@@ -106,7 +108,7 @@ fn v45_end_before_drop_returns_is_not_lost_and_is_one_shot() {
     receipt(&object, "Performed DropEffect", 1).unwrap();
     unsafe { asynchronous.EndOperation(S_OK_, None, 1).unwrap(); }
     assert!(!unsafe { asynchronous.InOperation().unwrap() }.as_bool());
-    assert_eq!(wait_completion(&effects, &Cancel::default(), None, Instant::now()),
+    assert_eq!(wait_completion(&effects, &Cancel::default(), None, Instant::now(), || None),
         Completion::Ended { result: 0, effect: 1 });
     assert!(unsafe { asynchronous.EndOperation(HRESULT(-1), None, 2) }.is_err());
     assert!(unsafe { asynchronous.StartOperation(None) }.is_err());
@@ -208,7 +210,7 @@ fn v45_timeout_local_cancel_owner_close_and_late_callbacks_are_unconfirmed() {
         if scenario == 1 { cancel.cancel(); }
         let started = Instant::now();
         let completion = wait_completion(&effects, &cancel,
-            if scenario == 2 { Some(0) } else { None }, started + Duration::from_millis(35));
+            if scenario == 2 { Some(0) } else { None }, started + Duration::from_millis(35), || None);
         assert_eq!(completion, if scenario == 0 { Completion::TimedOut } else { Completion::WaitingCancelled });
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(unsafe { asynchronous.EndOperation(S_OK_, None, 2) }.is_err());
@@ -218,6 +220,46 @@ fn v45_timeout_local_cancel_owner_close_and_late_callbacks_are_unconfirmed() {
         assert_eq!(outcome(&effects, completion, fixture.files(), 2).confirmed_effect(), None);
         fixture.unchanged();
     }
+}
+
+#[test]
+fn desktop_copy_does_not_confirm_a_move_but_same_identity_relocation_does() {
+    let _ole = Ole::new();
+    let fixture = Fixture::new();
+    let desktop_path = fixture.root.join("Desktop");
+    std::fs::create_dir(&desktop_path).unwrap();
+    struct TestDesktop(PathBuf);
+    impl Drop for TestDesktop {
+        fn drop(&mut self) {
+            for name in ["a", "b"] {
+                let _ = std::fs::remove_file(self.0.join(name));
+            }
+            std::fs::remove_dir(&self.0).unwrap();
+        }
+    }
+    let _cleanup = TestDesktop(desktop_path.clone());
+    let desktop = locate(&desktop_path).unwrap();
+    let items = fixture.files();
+    let (_object, asynchronous, effects) = object();
+    start(&asynchronous);
+    for item in &items {
+        let destination = desktop.path.join(item.path.file_name().unwrap());
+        std::fs::copy(&item.path, destination).unwrap();
+    }
+    assert!(!moved_to_desktop(&items, &desktop));
+    let pending = outcome(&effects, Completion::TimedOut, items.clone(), 1);
+    assert_eq!(pending.confirmed_effect(), None);
+    for item in &items {
+        let destination = desktop.path.join(item.path.file_name().unwrap());
+        std::fs::remove_file(&destination).unwrap();
+        std::fs::rename(&item.path, destination).unwrap();
+    }
+    let completed = wait_completion(&effects, &Cancel::default(), None, Instant::now(),
+        || moved_to_desktop(&items, &desktop).then_some(Completion::DesktopMoveVerified));
+    assert_eq!(completed, Completion::DesktopMoveVerified);
+    let verified = outcome(&effects, completed, items, 1).assessment();
+    assert_eq!(verified.confirmed_effect, Some(2));
+    assert!(!verified.target_end_received && !verified.source_cleanup_supported);
 }
 
 #[test]

@@ -32,6 +32,8 @@ pub enum FileCommand {
     EmptyRecycleBin,
     Undo,
     Redo,
+    /// A separately confirmed request to delete the captured items without recycling.
+    DeletePermanent,
 }
 impl FileCommand {
     pub fn is_recycle_receipt(&self) -> bool {

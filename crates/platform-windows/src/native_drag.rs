@@ -27,6 +27,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
+        Graphics::Gdi::ScreenToClient,
         System::{Com::*, Ole::*, SystemServices::MODIFIERKEYS_FLAGS},
         UI::{WindowsAndMessaging::*, Shell::{IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl}},
     },
@@ -227,12 +228,28 @@ pub fn validate_directory_references(files: &[LocatedFile]) -> Result<(), String
     Ok(())
 }
 
+fn copy_effects_match(effect: u32, performed: Option<u32>, logical: Option<u32>, paste: Option<u32>) -> bool {
+    effect == 1 && performed == Some(1) && logical == Some(1) && matches!(paste, None | Some(1))
+}
+
 impl Outcome {
     /// A MOVE effect can ask the source to delete. We never do that on a foreign
     /// receipt. Only an observed disappearance confirms a target-owned move.
     pub fn confirmed_effect(&self) -> Option<u32> {
         if self.returned != 0x40100 || self.sources.is_empty() {
             return None;
+        }
+        if self.completion == Completion::DesktopMoveVerified {
+            return (!self.feedback_conflict && !self.source_cleanup_rejected
+                && !matches!(self.performed, Some(1 | 2 | 4))
+                && !matches!(self.logical, Some(1 | 4))
+                && self.paste_succeeded.is_none()
+                && self.sources.iter().all(|(_, state)| state == "Missing")).then_some(2);
+        }
+        if self.completion == Completion::CopyEffectsVerified {
+            return (!self.feedback_conflict && !self.source_cleanup_rejected
+                && copy_effects_match(self.effect, self.performed, self.logical, self.paste_succeeded)
+                && self.sources.iter().all(|(_, state)| state == "Unchanged")).then_some(1);
         }
         let completed = match self.completion {
             Completion::Synchronous => None,
@@ -299,6 +316,18 @@ impl Drop for Handoff {
 }
 pub fn left_button_down() -> bool {
     unsafe { GetAsyncKeyState(1) as u16 & 0x8000 != 0 }
+}
+pub fn cursor_outside_client(owner: isize) -> bool {
+    let handle = HWND(owner as Raw);
+    let mut cursor = POINT::default();
+    let mut client = RECT::default();
+    unsafe {
+        GetCursorPos(&mut cursor).is_ok()
+            && GetClientRect(handle, &mut client).is_ok()
+            && ScreenToClient(handle, &mut cursor).as_bool()
+            && (cursor.x < client.left || cursor.x >= client.right
+                || cursor.y < client.top || cursor.y >= client.bottom)
+    }
 }
 pub fn owns_capture(owner: isize) -> bool {
     owner != 0 && unsafe { GetCapture() == owner as Raw }
@@ -668,7 +697,13 @@ impl IDataObjectAsyncCapability_Impl for PathsData_Impl {
 
 /// Run on the source STA after Drop. Pump COM callbacks without keeping input
 /// queues attached or blocking GPUI. The deadline never authorizes file cleanup.
-fn wait_completion(effects: &Effects, cancel: &Cancel, owner: Option<isize>, deadline: Instant) -> Completion {
+fn wait_completion(
+    effects: &Effects,
+    cancel: &Cancel,
+    owner: Option<isize>,
+    deadline: Instant,
+    mut verified_effect: impl FnMut() -> Option<Completion>,
+) -> Completion {
     loop {
         let mut state = effects.asynchronous.get();
         if let Some(terminal) = state.terminal() { return terminal; }
@@ -676,8 +711,9 @@ fn wait_completion(effects: &Effects, cancel: &Cancel, owner: Option<isize>, dea
             else if cancel.is_cancelled()
                 || owner.is_some_and(|h| !unsafe { IsWindow(Some(HWND(h as Raw))) }.as_bool()) {
                 Some(Completion::WaitingCancelled)
-            } else if Instant::now() >= deadline { Some(Completion::TimedOut) }
-            else { None };
+            } else {
+                verified_effect().or_else(|| (Instant::now() >= deadline).then_some(Completion::TimedOut))
+            };
         if let Some(stop) = stop {
             let terminal = state.seal(stop);
             effects.asynchronous.set(state);
@@ -702,6 +738,18 @@ fn wait_completion(effects: &Effects, cancel: &Cancel, owner: Option<isize>, dea
             unsafe { MsgWaitForMultipleObjectsEx(None, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE); }
         }
     }
+}
+
+/// Explorer's optimized move keeps the file IDs. A matching file name alone is
+/// never sufficient, and a copy or a cross-volume move cannot satisfy this check.
+fn moved_to_desktop(files: &[LocatedFile], desktop: &LocatedFile) -> bool {
+    !files.is_empty() && files.iter().all(|source| {
+        source.id.volume == desktop.id.volume
+            && source.path.file_name().is_some_and(|name| {
+                locate(&desktop.path.join(name)).is_ok_and(|target| target.id == source.id)
+            })
+            && locate(&source.path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 fn observe_sources(files: Vec<LocatedFile>) -> Vec<(LocatedFile, String)> {
@@ -948,8 +996,39 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 drop(_input);
                 let in_operation = unsafe { asynchronous.InOperation() }.map_err(|e| e.to_string())?;
                 if in_operation.as_bool() { progress.store(1, Ordering::Release); }
+                let desktop = if in_operation.as_bool() && returned.0 == 0x40100 && matches!(effect.0, 0 | 1 | 2) {
+                    crate::shell_commands::features::home::desktop_directory().ok()
+                        .and_then(|path| locate(&path).ok())
+                        .filter(|desktop| files.iter().all(|file| file.id.volume == desktop.id.volume))
+                } else { None };
+                let mut next_desktop_check = Instant::now();
+                let mut copy_receipts_at = None;
                 let completion = wait_completion(&effects, &task, Some(owner),
-                    Instant::now() + Duration::from_secs(30));
+                    Instant::now() + Duration::from_secs(30), || {
+                        if effects.feedback_conflict.get() || effects.source_cleanup_rejected.get() {
+                            return None;
+                        }
+                        // Some Explorer targets supply both performed COPY receipts
+                        // and omit EndOperation. Give an explicit completion a chance
+                        // to arrive before settling on those consistent receipts.
+                        if returned.0 == 0x40100 && copy_effects_match(
+                            effect.0, effects.performed.get(), effects.logical.get(), effects.paste.get(),
+                        ) {
+                            let received = copy_receipts_at.get_or_insert_with(Instant::now);
+                            return (received.elapsed() >= Duration::from_millis(300))
+                                .then_some(Completion::CopyEffectsVerified);
+                        }
+                        let desktop = desktop.as_ref()?;
+                        if Instant::now() < next_desktop_check
+                            || matches!(effects.performed.get(), Some(1 | 2 | 4))
+                            || matches!(effects.logical.get(), Some(1 | 4))
+                            || effects.paste.get().is_some()
+                        {
+                            return None;
+                        }
+                        next_desktop_check = Instant::now() + Duration::from_millis(300);
+                        moved_to_desktop(&files, desktop).then_some(Completion::DesktopMoveVerified)
+                    });
                 progress.store(2, Ordering::Release);
                 let states = observe_sources(files);
                 Ok(Outcome {
@@ -1008,6 +1087,7 @@ mod tests {
         outcome.returned=0x40101;
         assert_eq!(outcome.confirmed_effect(),None);
     }
+
     #[test]
     fn p0_drop_admission_rejects_cycles_and_replaced_sources_without_writes() {
         let parent=std::env::temp_dir().canonicalize().unwrap();

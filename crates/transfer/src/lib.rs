@@ -253,6 +253,22 @@ mod integration_tests {
             .expect("rename");
         assert!(b_inbox.join("RenamedRemote").is_dir());
 
+        let batch = ["report.txt", "notes.md", "sample.bin"];
+        let paths = batch.map(|name| {
+            let path = a_src.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            path
+        });
+        peer_a.remote_upload_files(src_b.clone(), "inbox".into(), "RenamedRemote".into(), paths.to_vec())
+            .blocking_recv().unwrap().expect("upload batch to remote directory");
+        let listed = peer_a.remote_list_dir(src_b.clone(), "inbox".into(), "RenamedRemote".into())
+            .blocking_recv().unwrap().expect("list completed batch");
+        for (name, source) in batch.iter().zip(&paths) {
+            assert!(listed.iter().any(|entry| entry.name == *name));
+            assert_eq!(fs::read(b_inbox.join("RenamedRemote").join(name)).unwrap(), fs::read(source).unwrap());
+            assert!(!b_inbox.join(name).exists());
+        }
+
         let preview_bytes = peer_a
             .remote_read_preview(src_b.clone(), "inbox".into(), "hello.txt".into(), 1024)
             .blocking_recv()

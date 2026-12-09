@@ -381,6 +381,34 @@ fn preference_ordinary_delete_and_history_keep_recycle_contract_without_extra_fi
     assert_eq!(fs::read(f.root.join("src/a")).unwrap(), b"fixture-delete");
 }
 #[test]
+fn permanent_delete_requires_confirmation_and_records_no_undo() {
+    let mut fixture = Fixture::new();
+    let path = fixture.root.join("src/retained.txt");
+    fs::write(&path, b"owned test fixture").unwrap();
+    let preferences = Preferences::default();
+    let request = fixture.request(FileCommand::DeletePermanent, &["src/retained.txt"], "src");
+
+    let denied = fixture.run(&request, &preferences);
+    assert!(matches!(denied.report.items[0].state, ItemState::Failed(_)));
+    assert!(path.is_file());
+
+    let request = fixture.request(FileCommand::DeletePermanent, &["src/retained.txt"], "src");
+    let approval = preferences.deletion_prompt(&request).unwrap().unwrap().confirm();
+    let completed = fixture.coordinator.as_mut().unwrap().run_with_preferences(
+        &request,
+        &preferences,
+        Some(&approval),
+        &Cancel::default(),
+        |_| {},
+        |_| panic!("unexpected conflict"),
+    );
+    complete(&completed);
+    assert!(completed.report.items[0].source_removed);
+    assert!(!completed.report.items[0].undoable);
+    assert!(!path.exists());
+}
+
+#[test]
 fn preference_backup_replacement_preserves_old_bytes_and_is_undoable() {
     let mut f = Fixture::new();
     fs::write(f.root.join("src/a"), b"new").unwrap();

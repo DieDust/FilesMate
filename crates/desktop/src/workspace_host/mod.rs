@@ -51,7 +51,7 @@ pub(crate) use shared_inspector::{sync as sync_inspector, toggle as toggle_inspe
     render as render_inspector, footprint as inspector_footprint,
     render_launcher as render_launcher_inspector, set_launcher_open as set_launcher_inspector,
     sync_launcher as sync_launcher_inspector};
-mod column_layout;
+pub(crate) mod column_layout;
 mod column_reorder_motion;
 mod pane_controls;
 mod pane_content_geometry;

@@ -8,6 +8,7 @@ pub struct PendingDelete {
     pub operation: u64,
     pub files: Vec<LocatedFile>,
     pub network_count: usize,
+    pub permanent: bool,
 }
 pub struct Admitted {
     pub request: FileRequest,
@@ -73,6 +74,7 @@ impl Gate {
                 FileCommand::DeleteNetwork { permanent } => permanent.len(),
                 _ => 0,
             },
+            permanent: matches!(p.request.command, FileCommand::DeletePermanent),
         })
     }
     pub fn pending_delete_operation(&self) -> Option<u64> {

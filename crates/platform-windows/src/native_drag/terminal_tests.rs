@@ -53,6 +53,35 @@ fn v66_terminal_cancel_is_clean_only_without_target_receipts_and_with_sources() 
 }
 
 #[test]
+fn dropping_without_an_effect_or_source_changes_is_unchanged() {
+    let mut value = outcome(&["Unchanged"]);
+    value.effect = 0;
+    value.completion = Completion::Synchronous;
+    value.performed = None;
+    assert_eq!(value.assessment().status, TransferStatus::CancelledUnchanged);
+
+    value.sources[0].1 = "Missing".into();
+    assert_ne!(value.assessment().status, TransferStatus::CancelledUnchanged);
+}
+
+#[test]
+fn agreeing_copy_receipts_confirm_only_copy_without_source_cleanup() {
+    let mut value = outcome(&["Unchanged"]);
+    value.completion = Completion::CopyEffectsVerified;
+    value.logical = Some(1);
+    let verified = value.assessment();
+    assert_eq!(verified.status, TransferStatus::ConfirmedCopy);
+    assert_eq!(verified.confirmed_effect, Some(1));
+    assert!(!verified.target_end_received && !verified.source_cleanup_supported);
+
+    value.logical = None;
+    assert_eq!(value.confirmed_effect(), None);
+    value.logical = Some(1);
+    value.sources[0].1 = "Missing".into();
+    assert_eq!(value.confirmed_effect(), None);
+}
+
+#[test]
 fn v66_terminal_copy_and_target_owned_move_preserve_existing_evidence_rules() {
     assert_eq!(outcome(&["Unchanged"]).assessment().confirmed_effect,Some(1));
     let mut value=outcome(&["Missing","Missing"]);

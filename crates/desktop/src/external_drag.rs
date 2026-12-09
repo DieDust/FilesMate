@@ -1,6 +1,45 @@
 //! Clear the GPUI gesture before crossing into native OLE; foreign execution is never retried.
 use crate::*;
 
+const WAITING_FOR_DROP: &str = "外部目标仍在处理；正在等待完成确认";
+
+pub(crate) fn watch_drag_boundary(
+    source: FileDrag,
+    owner: WeakEntity<Browser>,
+    window: &Window,
+    cx: &mut App,
+) {
+    if source.native_press.borrow().is_none() {
+        return;
+    }
+    let handle = window.window_handle();
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| probe_drag_boundary(source, owner, window, cx));
+    });
+}
+
+fn probe_drag_boundary(
+    source: FileDrag,
+    owner: WeakEntity<Browser>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use fm_platform_windows::native_drag;
+    if !cx.has_active_drag() || !source.claim.available() || !native_drag::left_button_down() {
+        return;
+    }
+    let Some(host) = owner.upgrade() else { return; };
+    let Some(press) = source.native_press.borrow().clone() else { return; };
+    let browser = host.read(cx);
+    if press.press_for(host.entity_id().as_u64(), press.ticket, &browser.item_interaction).is_none() {
+        return;
+    }
+    if native_drag::cursor_outside_client(browser.native_handle) {
+        host.update(cx, |host, cx| host.begin_external_drag_handoff(source.clone(), window, cx));
+    }
+    window.on_next_frame(move |window, cx| probe_drag_boundary(source, owner, window, cx));
+}
+
 fn reference_drop_target(surface: fm_settings::bookmarks::Surface, before: Option<u64>) -> crate::navigation_drop::ReferenceDropTarget {
     use crate::{navigation_drop::ReferenceDropTarget, settings_tab::bookmarks::BookmarkKey};
     use fm_settings::bookmarks::Surface;
@@ -44,6 +83,7 @@ pub(crate) struct CaptureBinding {
     expected_count: usize,
     preview: Option<std::sync::Arc<fm_platform_windows::native_drag::preview::Preview>>,
     pub press: crate::item_interaction::DragPress,
+    window: AnyWindowHandle,
     source_cancel: Cancel,
     source_claim:host_collection::bridge::DropClaim,
 }
@@ -119,21 +159,6 @@ impl Browser {
         let source = event.drag(cx).clone();
         self.begin_external_drag_handoff(source, window, cx);
     }
-    pub(crate) fn try_handoff_drag_outside(
-        &mut self,
-        source: FileDrag,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !cx.has_active_drag() {
-            return;
-        }
-        let client = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
-        if client.contains(&window.mouse_position()) {
-            return;
-        }
-        self.begin_external_drag_handoff(source, window, cx);
-    }
     fn begin_external_drag_handoff(
         &mut self,
         source: FileDrag,
@@ -145,7 +170,7 @@ impl Browser {
             // window. A release over desktop space naturally ends the drag.
             return;
         };
-        if source.count == 0 || !fm_platform_windows::native_drag::left_button_down() {
+        if source.count == 0 || !source.claim.available() || !fm_platform_windows::native_drag::left_button_down() {
             return;
         }
         if self.session_closing.is_some()
@@ -165,13 +190,11 @@ impl Browser {
         let Some(view) = tab.view.as_ref().filter(|view| view.ticket == *ticket && view.revision == *revision && view.selection_revision == *selection_revision) else { return; };
         let binding = CaptureBinding { ticket: *ticket, revision: *revision,
             query_generation: view.query_generation, selection_revision: *selection_revision,
-            expected_count: source.count, preview:source.preview.borrow().upgrade(), press, source_cancel: tab.task.clone(), source_claim:source.claim.clone() };
-        // Verify OS capture BEFORE consuming the drop claim or stopping GPUI's drag card.
-        // During a fast drag out of an unfocused window, Windows may transiently release
-        // capture while activation settles; reclaim it if the physical left button is held.
+            expected_count: source.count, preview:source.preview.borrow().upgrade(), press,
+            window: window.window_handle(), source_cancel: tab.task.clone(), source_claim:source.claim.clone() };
+        // Keep receiving pointer events while the actor resolves the selection.
         if !binding.accepts(self, *ticket)
             || !fm_platform_windows::native_drag::ensure_capture(self.native_handle)
-            || !source.claim.take()
         {
             return;
         }
@@ -185,9 +208,6 @@ impl Browser {
             reply: self.directories.reply.clone(),
         }) {
             Ok(()) => {
-                // Stop only the GPUI visual now that capture is verified and
-                // identity resolution is queued. Retain OS capture until OLE starts.
-                let _ = cx.stop_active_drag(window);
                 self.pending_operations
                     .insert(request, CapturedAction::NativeDrag(binding));
                 record(
@@ -202,12 +222,14 @@ impl Browser {
         self.pending_operations.retain(|_, action| !matches!(action, CapturedAction::NativeDrag(_)));
     }
     pub(super) fn begin_native_drag(&mut self, reply: Ticket, binding: CaptureBinding, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        use fm_platform_windows::native_drag;
         if !binding.accepts(self, reply) || files.len() != binding.expected_count {
-            binding.press.cancel.cancel();
             record(serde_json::json!({"event":"native_drag_capture_discarded","ticket":reply,"reason":"press_owner_or_selection_changed"}));
             return;
         }
-        if self.session_closing.is_some() {
+        if self.session_closing.is_some() || !cx.has_active_drag()
+            || !native_drag::cursor_outside_client(self.native_handle)
+            || !native_drag::ensure_capture(self.native_handle) {
             return;
         }
         let h = self.operations.read(cx);
@@ -216,7 +238,11 @@ impl Browser {
             return;
         }
         let roots = h.roots.clone();
+        if !binding.source_claim.take() {
+            return;
+        }
         let count = files.len();
+        let press = binding.press.clone();
         let handoff = if h.user_operations {
             fm_platform_windows::native_drag::start_captured_guarded_with_preview(self.native_handle, files, binding.press.cancel, binding.source_cancel, binding.preview)
         } else {
@@ -228,6 +254,13 @@ impl Browser {
                     cx.remove_global::<TransferDrop>();
                 }
                 self.native_drag = Some(task);
+                let owner = cx.weak_entity();
+                let window = binding.window;
+                cx.defer(move |cx| {
+                    if owner.upgrade().is_some_and(|owner| owner.read(cx).item_interaction.accepts_drag_press(&press)) {
+                        let _ = window.update(cx, |_, window, cx| cx.stop_active_drag(window));
+                    }
+                });
                 record(
                     serde_json::json!({"event":"native_drag_started","hwnd":self.native_handle,"count":count,"allowed":7,
                         "source_cleanup_supported":false,"move_mode":"target_owned_only"}),
@@ -245,8 +278,7 @@ impl Browser {
         let waiting = self.native_drag.as_ref().is_some_and(|d| d.take_waiting_notice());
         if waiting {
             self.operations.update(cx, |h, cx| {
-                h.message = fm_settings::localization::tr("外部目标仍在处理；正在等待完成确认").into();
-                h.revision = h.revision.saturating_add(1);
+                h.message = fm_settings::localization::tr(WAITING_FOR_DROP).into();
                 cx.notify();
             });
         }
@@ -277,30 +309,27 @@ impl Browser {
             match result {
                 Ok(outcome) => {
                     let assessment=outcome.assessment();
-                    h.message = if let Some(effect) = assessment.confirmed_effect {
-                        fm_settings::localization::format("已交给外部目标 · {} · 外部操作无法在此撤销", &[("0", format!("{}", match effect {
-                                1 => fm_settings::localization::tr("复制"),
-                                2 => fm_settings::localization::tr("移动"),
-                                4 => fm_settings::localization::tr("链接"),
-                                _ => fm_settings::localization::tr("效果需核验"),
-                            }))])
-                    } else if assessment.status==fm_platform_windows::native_drag::TransferStatus::CancelledUnchanged {
-                        fm_settings::localization::tr("外部拖放已取消").into()
+                    if assessment.confirmed_effect.is_some()
+                        || assessment.status == fm_platform_windows::native_drag::TransferStatus::CancelledUnchanged
+                    {
+                        if fm_settings::localization::is_text(WAITING_FOR_DROP, &h.message) {
+                            h.message.clear();
+                        }
                     } else {
-                        fm_settings::localization::tr(assessment.message().unwrap_or(
-                            "外部拖放结果待核验；请检查来源和目标")).into()
-                    };
-                    h.changed_paths = outcome
-                        .sources
-                        .iter()
-                        .map(|(f, _)| f.path.clone())
-                        .collect();
+                        h.message = fm_settings::localization::tr(assessment.message().unwrap_or(
+                            "外部拖放结果待核验；请检查来源和目标")).into();
+                    }
+                    let changed: Vec<_> = outcome.sources.iter()
+                        .filter(|(_, state)| state != "Unchanged")
+                        .map(|(file, _)| file.path.clone()).collect();
+                    if !changed.is_empty() {
+                        h.changed_paths = changed;
+                        h.resync_required = true;
+                        h.revision = h.revision.saturating_add(1);
+                    }
                 }
                 Err(error) => h.message = error,
             }
-            // No synthetic FileOperation/Undo receipt. The ordinary root refresh revalidates identity.
-            h.resync_required = true;
-            h.revision = h.revision.saturating_add(1);
             cx.notify();
         });
         true

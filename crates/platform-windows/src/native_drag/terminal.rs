@@ -74,12 +74,12 @@ impl Outcome {
             Completion::Ended {result,..} if result<0 => TargetFailed,
             Completion::Ended {result,..} if result!=0 => NonFinalSuccessCode,
             _ if self.feedback_conflict => InvalidFeedback,
-            _ if self.returned!=0x40100 => {
-                if self.returned==0x40101 && sources.all_present()
-                    && self.completion==Completion::Synchronous && !cleanup
-                    && self.performed.is_none() && self.logical.is_none() && self.paste_succeeded.is_none() {
-                    CancelledUnchanged
-                } else if self.returned<0 {HandoffFailed} else {HandoffUnconfirmed}
+            _ if (self.returned == 0x40101 || (self.returned == 0x40100 && self.effect == 0))
+                && sources.all_present() && self.completion == Completion::Synchronous && !cleanup
+                && self.performed.is_none() && self.logical.is_none() && self.paste_succeeded.is_none() =>
+                CancelledUnchanged,
+            _ if self.returned != 0x40100 => {
+                if self.returned < 0 { HandoffFailed } else { HandoffUnconfirmed }
             },
             _ if cleanup => SourceCleanupUnsupported,
             _ if self.paste_succeeded==Some(0) => TargetFailed,
@@ -106,7 +106,8 @@ impl TransferAssessment {
         use TransferStatus::*;
         Some(match self.status {
             ConfirmedCopy|ConfirmedTargetMove|ConfirmedLink|CancelledUnchanged => return None,
-            CompletionTimedOut => "外部目标完成确认超时；结果待核验，请勿自动重试",
+            CompletionTimedOut if self.sources.all_present() => "Windows 未回传拖放完成结果，源文件仍在原位置",
+            CompletionTimedOut => "Windows 未回传拖放完成结果，请核对目标位置",
             WaitStopped => "已停止等待外部目标；目标可能仍在处理，请核验结果",
             InvalidFeedback => "外部目标完成回执无效；请检查来源和目标，勿自动重试",
             TargetFailed if self.source_cleanup_rejected && self.sources.all_present() =>

@@ -1186,28 +1186,11 @@ impl Browser {
                 }))
                 .when(expected.is_some() && !editing_name && crate::directory_marquee::feedback::drag_ready(self.directory_selection_is_fresh(index),self.directory_marquee.selection_pending()), |element| element
                     .on_drag(drag, move |d: &FileDrag, offset, w, cx| {
-                        let started_outside = !Bounds::new(point(px(0.), px(0.)), w.viewport_size()).contains(&w.mouse_position());
                         if let Some(owner)=drag_owner.upgrade(){
                             owner.read(cx).bind_native_drag_press(d,owner.entity_id().as_u64());
                         }
                         let ghost = crate::drag_visuals::file_drag_view(d,offset,w,cx);
-                        if started_outside {
-                            // A fast flick from an exposed/unfocused window can cross the
-                            // viewport on the exact move that exceeds DRAG_THRESHOLD (which
-                            // stops propagation before Capture-phase external_drag_move).
-                            // Trigger native OLE handoff immediately without waiting for
-                            // another WM_MOUSEMOVE.
-                            let drag_clone = d.clone();
-                            let handle = w.window_handle();
-                            let owner_weak = drag_owner.clone();
-                            cx.defer(move |cx| {
-                                let _ = handle.update(cx, |_, window, cx| {
-                                    let _ = owner_weak.update(cx, |host, cx| {
-                                        host.try_handoff_drag_outside(drag_clone, window, cx);
-                                    });
-                                });
-                            });
-                        }
+                        crate::external_drag::watch_drag_boundary(d.clone(), drag_owner.clone(), w, cx);
                         ghost
                     }))
                 .when(drop_directory, |element| {

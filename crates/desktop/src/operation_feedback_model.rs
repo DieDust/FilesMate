@@ -103,6 +103,37 @@ pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
     ))
 }
 
+pub(crate) fn permanent_delete_alternative(
+    request: &fm_contracts::FileRequest,
+    report: &fm_contracts::FileReport,
+) -> Option<fm_contracts::FileRequest> {
+    use fm_contracts::{FileCommand, ItemState};
+    use fm_platform_windows::mutations::RECYCLE_UNAVAILABLE;
+    if !matches!(request.command, FileCommand::Recycle)
+        || !matches!(report.command, FileCommand::Recycle)
+        || report.operation != request.captured.id
+        || report.items.len() != request.captured.sources.len()
+    {
+        return None;
+    }
+    let mut retry = request.clone();
+    retry.command = FileCommand::DeletePermanent;
+    retry.captured.sources.clear();
+    for (index, (item, captured)) in report.items.iter().zip(&request.captured.sources).enumerate() {
+        if item.item != index || item.source.as_ref() != Some(captured)
+            || matches!(item.state, ItemState::OutcomeUnknown(_) | ItemState::Cancelled)
+        {
+            return None;
+        }
+        if !item.source_removed && item.destination.is_none() && captured.id.object != 0
+            && matches!(&item.state, ItemState::Failed(error) if error == RECYCLE_UNAVAILABLE)
+        {
+            retry.captured.sources.push(captured.clone());
+        }
+    }
+    (!retry.captured.sources.is_empty()).then_some(retry)
+}
+
 pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<String> {
     use fm_contracts::ItemState;
     let mut details = Vec::new();

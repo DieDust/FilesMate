@@ -409,8 +409,8 @@ impl OperationHub {
             #[cfg(windows)]
             if !fm_platform_windows::elevation::is_elevated()
                 && fm_platform_windows::elevation::is_access_denied_error(&errors)
-                && let Some(req) = submitted_request
-                && let Some(op) = elevated_op_from_request(&req, Some(&report))
+                && let Some(req) = &submitted_request
+                && let Some(op) = elevated_op_from_request(req, Some(&report))
             {
                 self.pending_elevation = Some(PendingElevation {
                     id: report.operation,
@@ -421,6 +421,14 @@ impl OperationHub {
         }
         self.delete_feedback.finish(&report);
         self.history = Some(history);
+        if self.settings_delete_available()
+            && self.operation_policy.pending_delete_operation().is_none()
+            && let Some(request) = &submitted_request
+            && let Some(mut alternative) = operation_feedback_model::permanent_delete_alternative(request, &report)
+        {
+            alternative.captured.id = next();
+            self.request(alternative, cx);
+        }
     }
 
     pub(crate) fn start_elevation_retry(&mut self, id: u64, owner_hwnd: isize, cx: &mut Context<Self>) {

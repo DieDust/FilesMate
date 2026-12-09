@@ -60,6 +60,7 @@ impl OperationHub {
     fn start_preference_request(&mut self, admitted: Admitted, content: Option<Vec<u8>>) -> Result<(), String> {
         let recycle = matches!(admitted.request.command, FileCommand::Recycle);
         let deletes_network = matches!(admitted.request.command, FileCommand::DeleteNetwork { .. });
+        let deletes_permanently = matches!(admitted.request.command, FileCommand::DeletePermanent);
         let submitted_copy = admitted.request.clone();
         let tracked=recycle.then(||admitted.request.clone());
         self.runtime.operate_request_with_content(
@@ -78,6 +79,7 @@ impl OperationHub {
         self.operation_effects = None;
         self.message = if recycle { fm_settings::localization::tr("正在移到回收站").into() }
             else if deletes_network { fm_settings::localization::tr("operation.network_deleting").into() }
+            else if deletes_permanently { fm_settings::localization::tr("operation.permanent_deleting").into() }
             else { String::new() };
         Ok(())
     }

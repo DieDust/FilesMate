@@ -134,7 +134,7 @@ impl Browser {
                 item.mouse_activate_once = true;
                 item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
                 let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
-                    if s.home_current(owner, generation) && pin.unavailable.is_none()
+                    if s.home_owner_current(owner) && pin.unavailable.is_none()
                         && s.preferences.read(cx).prefs.navigation.pins.iter().any(|current| current == &pin) {s.open_pin(pin.id, cx);}
                 });
                 items.push(self.home_location(item, run, frame, window, cx));

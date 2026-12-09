@@ -901,25 +901,12 @@ impl Coordinator {
                 Ok((Some(file), false, ItemState::Complete))
             }
             FileCommand::DeleteNetwork { permanent } if permanent.binary_search(&item).is_ok() => {
-                let source = &intent.sources[item];
-                self.sample(source)?;
-                let parent = platform::locate(source.path.parent().ok_or_else(|| error("Cannot delete a volume root"))?)?;
-                let _lease = self.target(&parent)?;
-                check(cancel)?;
-                self.log(serde_json::json!({"event":"before_network_delete","operation":intent.id,"source":source}))?;
-                let result = mutations::delete_network(source, cancel);
-                match platform::locate(&source.path) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound && platform::verify(&parent).is_ok() && result.is_ok() =>
-                        Ok((None, true, ItemState::Complete)),
-                    Ok(file) if file.id == source.id => {
-                        result?;
-                        Err(error("The network item remains at its original location"))
-                    }
-                    _ => {
-                        self.uncertain = true;
-                        Err(error("Network deletion outcome could not be verified; check the share before retrying"))
-                    }
-                }
+                self.remove_confirmed(intent, item, true, cancel)?;
+                Ok((None, true, ItemState::Complete))
+            }
+            FileCommand::DeletePermanent => {
+                self.remove_confirmed(intent, item, false, cancel)?;
+                Ok((None, true, ItemState::Complete))
             }
             FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => {
                 let source = &intent.sources[item];
@@ -1174,6 +1161,32 @@ impl Coordinator {
             }
         }
     }
+    fn remove_confirmed(&mut self, intent: &OperationIntent, item: usize, network_only: bool, cancel: &Cancel) -> io::Result<()> {
+        let source = &intent.sources[item];
+        self.sample(source)?;
+        let parent = platform::locate(source.path.parent().ok_or_else(|| error("Cannot delete a volume root"))?)?;
+        let _lease = self.target(&parent)?;
+        check(cancel)?;
+        let event = if network_only { "before_network_delete" } else { "before_permanent_delete" };
+        self.log(serde_json::json!({"event":event,"operation":intent.id,"source":source}))?;
+        let result = if network_only {
+            mutations::delete_network(source, cancel)
+        } else {
+            mutations::delete_permanently(source, cancel)
+        };
+        match platform::locate(&source.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && platform::verify(&parent).is_ok() && result.is_ok() => Ok(()),
+            Ok(file) if file.id == source.id => {
+                result?;
+                Err(error("The item remains at its original location"))
+            }
+            _ => {
+                self.uncertain = true;
+                Err(error("Permanent deletion outcome could not be verified; check the original location before retrying"))
+            }
+        }
+    }
+
     fn cleanup_stage(&self, stage: &LocatedFile) -> io::Result<()> {
         platform::verify(stage)?;
         let parent = stage

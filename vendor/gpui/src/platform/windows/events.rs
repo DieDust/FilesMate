@@ -85,7 +85,8 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE => self.handle_client_mouse_leave(handle),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -346,7 +347,10 @@ impl WindowsWindowInner {
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
+        self.dispatch_mouse_move(lparam, wparam)
+    }
 
+    fn dispatch_mouse_move(&self, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
         let Some(mut func) = lock.callbacks.input.take() else {
             return Some(1);
@@ -377,6 +381,26 @@ impl WindowsWindowInner {
         self.state.borrow_mut().callbacks.input = Some(func);
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    fn handle_client_mouse_leave(&self, handle: HWND) -> Option<isize> {
+        // A fast pointer move can leave the client before it delivers a final
+        // WM_MOUSEMOVE. Give the captured press its actual boundary position.
+        let mut cursor = POINT::default();
+        let mut bounds = RECT::default();
+        let captured_move = unsafe {
+            GetCapture() == handle && GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                && GetCursorPos(&mut cursor).is_ok()
+                && ScreenToClient(handle, &mut cursor).as_bool()
+                && GetClientRect(handle, &mut bounds).is_ok()
+                && (cursor.x < bounds.left || cursor.x >= bounds.right
+                    || cursor.y < bounds.top || cursor.y >= bounds.bottom)
+        };
+        if captured_move {
+            let point = LPARAM(((cursor.y as u16 as usize) << 16 | cursor.x as u16 as usize) as isize);
+            self.dispatch_mouse_move(point, WPARAM(MK_LBUTTON.0 as usize));
+        }
+        self.handle_mouse_leave_msg()
     }
 
     fn handle_mouse_leave_msg(&self) -> Option<isize> {

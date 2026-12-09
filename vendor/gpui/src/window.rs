@@ -4045,6 +4045,15 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        #[cfg(target_os = "windows")]
+        if cx.has_active_drag()
+            && (event.downcast_ref::<crate::MouseDownEvent>().is_some_and(|event| event.button == MouseButton::Left)
+                || event.downcast_ref::<MouseMoveEvent>().is_some_and(|event| event.pressed_button.is_none()))
+        {
+            // A new press or a button-free move settles a release lost when
+            // native capture moved elsewhere. External OLE moves carry Left.
+            cx.stop_active_drag(self);
+        }
         let hit_test = self.rendered_frame.hit_test(self.mouse_position());
         let hit_changed = hit_test != self.mouse_hit_test;
         if hit_changed {

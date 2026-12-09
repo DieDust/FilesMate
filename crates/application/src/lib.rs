@@ -753,7 +753,7 @@ pub fn location_changes(report: &FileReport) -> Vec<LocationChange> {
                     source,
                     destination: i.destination.clone(),
                 }),
-                FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => Some(LocationChange {
+                FileCommand::Recycle | FileCommand::DeleteNetwork { .. } | FileCommand::DeletePermanent => Some(LocationChange {
                     source,
                     destination: None,
                 }),

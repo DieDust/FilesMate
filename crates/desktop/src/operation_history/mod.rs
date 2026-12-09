@@ -563,6 +563,7 @@ fn command_label(command: &FileCommand) -> &'static str {
         FileCommand::CreateFromTemplate { format, .. } => fm_settings::localization::tr(format.label()),
         FileCommand::Recycle => fm_settings::localization::tr("移到回收站"),
         FileCommand::DeleteNetwork { .. } => fm_settings::localization::tr("operation.network_delete"),
+        FileCommand::DeletePermanent => fm_settings::localization::tr("operation.permanent_delete"),
         FileCommand::RestoreRecycleBin => fm_settings::localization::tr("恢复所选"),
         FileCommand::EmptyRecycleBin => fm_settings::localization::tr("清空回收站"),
         FileCommand::Undo => fm_settings::localization::tr("撤销"),

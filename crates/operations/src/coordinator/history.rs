@@ -813,8 +813,8 @@ impl Coordinator {
         progress: impl FnMut(OperationProgress),
         conflict: impl FnMut(FileConflict) -> ConflictChoice,
     ) -> FileReport {
-        if matches!(request.command, FileCommand::DeleteNetwork { .. }) {
-            return self.admission_failure(request, error("Network deletion requires explicit confirmation"));
+        if matches!(request.command, FileCommand::DeleteNetwork { .. } | FileCommand::DeletePermanent) {
+            return self.admission_failure(request, error("Permanent deletion requires explicit confirmation"));
         }
         self.run_admitted(request, content, cancel, progress, conflict)
     }

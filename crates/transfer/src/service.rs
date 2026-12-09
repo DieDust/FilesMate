@@ -714,6 +714,16 @@ impl TransferHandle {
         target_root: Option<(String, String, String)>, // (root_id, rel_path, label)
         pin: Option<String>,
     ) -> Result<String, String> {
+        self.enqueue_send(peer_id, sources, target_root, pin).map(|(id, _)| id)
+    }
+
+    fn enqueue_send(
+        &self,
+        peer_id: String,
+        sources: Vec<PathBuf>,
+        target_root: Option<(String, String, String)>,
+        pin: Option<String>,
+    ) -> Result<(String, oneshot::Receiver<Result<(), String>>), String> {
         let peer = self
             .snapshot()
             .peers
@@ -721,6 +731,9 @@ impl TransferHandle {
             .find(|p| p.id == peer_id || p.fingerprint.eq_ignore_ascii_case(&peer_id))
             .ok_or_else(|| "未找到目标设备".to_owned())?;
 
+        if target_root.is_some() && !peer.supports_fmlink() {
+            return Err("该设备不支持向指定远端目录发送文件".into());
+        }
         let items = collect_outbound_files(&sources)?;
         let total_files = items.len();
         let total_bytes: u64 = items.iter().map(|i| i.size).sum();
@@ -731,7 +744,7 @@ impl TransferHandle {
             .map(|(_, _, l)| l.clone())
             .unwrap_or_else(|| "默认接收目录".into());
 
-        let use_fmlink = peer.supports_fmlink() && peer.trusted && target_root.is_some();
+        let use_fmlink = target_root.is_some();
         let protocol = if use_fmlink {
             ProtocolKind::FilesMateLan
         } else {
@@ -779,9 +792,9 @@ impl TransferHandle {
 
         let inner = self.inner.clone();
         let tid = task_id.clone();
+        let (finished, completion) = oneshot::channel();
         self.inner.runtime_handle.spawn(async move {
-            let result = if use_fmlink {
-                let (root_id, dest_rel, _) = target_root.unwrap();
+            let result = if let Some((root_id, dest_rel, _)) = target_root {
                 match peer.fmlink_socket() {
                     Some(addr) => {
                         let mut done_files = 0usize;
@@ -857,13 +870,11 @@ impl TransferHandle {
                 .await
             };
 
-            match result {
-                Ok(()) => finish_task(&inner.state, &inner.events_tx, &tid, true, None),
-                Err(e) => finish_task(&inner.state, &inner.events_tx, &tid, false, Some(e)),
-            }
+            finish_task(&inner.state, &inner.events_tx, &tid, result.is_ok(), result.as_ref().err().cloned());
+            let _ = finished.send(result);
         });
 
-        Ok(task_id)
+        Ok((task_id, completion))
     }
 
     pub fn respond_incoming_transfer(
@@ -1769,20 +1780,19 @@ impl TransferHandle {
         let (tx, rx) = oneshot::channel();
         match source {
             RemoteSource::FmLink { peer_id } => {
-                match self.send_files(
-                    peer_id,
-                    local_paths,
-                    Some((root_id.clone(), dest_rel_path.clone(), root_id)),
-                    None,
-                ) {
-                    Ok(_) => {
-                        let _ = tx.send(Ok(()));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
-                return rx;
+                let service = self.clone();
+                self.inner.runtime_handle.spawn(async move {
+                    let send = tokio::task::spawn_blocking(move || {
+                        let label = if dest_rel_path.is_empty() { root_id.clone() } else { dest_rel_path.clone() };
+                        service.enqueue_send(peer_id, local_paths, Some((root_id, dest_rel_path, label)), None)
+                    }).await;
+                    let result = match send {
+                        Ok(Ok((_, finished))) => finished.await.unwrap_or_else(|_| Err("远端传输结果未收到".into())),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err("准备上传文件失败".into()),
+                    };
+                    let _ = tx.send(result);
+                });
             }
             RemoteSource::WebDav { server_id } => {
                 let inner = self.inner.clone();

@@ -433,13 +433,18 @@ pub fn recycle_observed(source: &LocatedFile, cancel: &Cancel) -> io::Result<She
     shell_operation_observed(source, &path, None, cancel)
 }
 
-/// Called after the explicit confirmation for a captured network item.
-/// Local delete requests must continue through the recycle-only Shell sink.
+/// Called after explicit confirmation for a captured network item.
 pub fn delete_network(source: &LocatedFile, cancel: &Cancel) -> io::Result<()> {
-    if source.path.file_name().is_none()
-        || !crate::shell_commands::features::home::is_network_path(&source.path)
-    {
+    if !crate::shell_commands::features::home::is_network_path(&source.path) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "The captured item is no longer on a network share"));
+    }
+    delete_permanently(source, cancel)
+}
+
+/// Delete a captured item after confirmation to bypass recycling.
+pub fn delete_permanently(source: &LocatedFile, cancel: &Cancel) -> io::Result<()> {
+    if source.path.parent().is_none() || source.path.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Cannot delete a volume root"));
     }
     let path = shell_file_path(&source.path)?;
     if locate(Path::new(&path))?.id != source.id {
