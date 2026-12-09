@@ -8,11 +8,11 @@ const DIRECTORY_WORKERS: usize = 8;
 const DIRECTORY_PATH_BUDGET: usize = 16 * 1024 * 1024;
 const DIRECTORY_LAYOUT_BUDGET: usize = 96 * 1024 * 1024;
 
-pub(super) struct Build {
-    pub(super) entries: i64,
-    pub(super) changed: bool,
-    pub(super) skipped: u64,
-    pub(super) cursor: Cursor,
+pub(in crate::native_filename_index::live) struct Build {
+    pub(in crate::native_filename_index::live) entries: i64,
+    pub(in crate::native_filename_index::live) changed: bool,
+    pub(in crate::native_filename_index::live) skipped: u64,
+    pub(in crate::native_filename_index::live) cursor: Cursor,
 }
 
 pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &Shared,

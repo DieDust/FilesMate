@@ -7,7 +7,7 @@ use std::{
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) fn batch_due(age: Duration, names: bool, disk_busy: bool) -> bool {
-    let minimum = Duration::from_secs(if names { 20 } else { 30 });
+    let minimum = Duration::from_secs(if names { 25 } else { 35 });
     age >= minimum && (!disk_busy || age >= Duration::from_secs(40))
 }
 
@@ -174,8 +174,8 @@ mod tests {
     #[test]
     fn background_reconciliation_and_watcher_batches_yield_to_a_busy_disk() {
         assert!(!batch_due(Duration::from_secs(10), true, false));
-        assert!(batch_due(Duration::from_secs(20), true, false));
-        assert!(!batch_due(Duration::from_secs(20), true, true));
+        assert!(batch_due(Duration::from_secs(25), true, false));
+        assert!(!batch_due(Duration::from_secs(25), true, true));
         assert!(batch_due(Duration::from_secs(40), false, true));
         assert!(!reconcile_due(true, true, false, Duration::from_secs(10)));
         assert!(reconcile_due(true, true, false, Duration::from_secs(60)));

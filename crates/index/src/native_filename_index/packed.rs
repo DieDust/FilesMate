@@ -35,7 +35,8 @@ const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 const GRAM_ENC_GAPS: u8 = 0;
 const GRAM_ENC_BITMAP: u8 = 1;
 const GRAM3_FLAG: i64 = 0x0100_0000;
-const PACK_INMEM_FILE_BYTES: usize = 48 * 1024 * 1024;
+const PACK_INMEM_FILE_BYTES: usize = 384 * 1024 * 1024;
+const DIR_FRN_BLOCK_ENTRIES: usize = 4096;
 const BLOCK_CACHE_SLOTS: usize = 96;
 const PARENT_PATH_CACHE_LIMIT: usize = 16_384;
 const MAX_INTERSECT_GRAMS: usize = 8;
@@ -232,6 +233,16 @@ pub(super) fn load_meta(db: &Connection) -> Result<PackedMeta> {
 pub(super) fn load_tombstones(db: &Connection) -> Result<HashSet<u64>> {
     let mut stmt = db.prepare("SELECT id FROM live_tombstones")?;
     let mut rows = stmt.query([])?;
+    let mut set = HashSet::new();
+    while let Some(row) = rows.next()? {
+        set.insert(row.get::<_, i64>(0)? as u64);
+    }
+    Ok(set)
+}
+
+pub(super) fn load_overridden_ids(db: &Connection, max_packed_id: u64) -> Result<HashSet<u64>> {
+    let mut stmt = db.prepare("SELECT id FROM live_nodes WHERE id <= ?1")?;
+    let mut rows = stmt.query([max_packed_id as i64])?;
     let mut set = HashSet::new();
     while let Some(row) = rows.next()? {
         set.insert(row.get::<_, i64>(0)? as u64);
@@ -1578,6 +1589,22 @@ impl GramIndexBuilder {
         Ok(())
     }
 
+    fn record_precomputed_block(&mut self, block_id: u32, grams: &[i64]) {
+        let next = block_id + 1;
+        for &gram in grams {
+            let entry = self.grams.entry(gram).or_insert_with(|| GramAcc {
+                last_plus_1: 0,
+                count: 0,
+                gaps: Vec::new(),
+            });
+            let gap = next - entry.last_plus_1;
+            debug_assert!(gap > 0);
+            put_uvarint(&mut entry.gaps, u64::from(gap));
+            entry.last_plus_1 = next;
+            entry.count += 1;
+        }
+    }
+
     fn write_to(self, db: &Connection, total_blocks: u32, mut checkpoint: impl FnMut() -> Result<()>) -> Result<()> {
         let mut items: Vec<(i64, GramAcc)> = self.grams.into_iter().collect();
         items.sort_unstable_by_key(|(g, _)| *g);
@@ -1713,6 +1740,32 @@ impl<'db> BlockEmitter<'db> {
         Ok(())
     }
 
+    fn write_preencoded_block(
+        &mut self,
+        block: &PreencodedFileBlock,
+    ) -> Result<()> {
+        debug_assert_eq!(self.pending_count, 0);
+        debug_assert!(self.is_file);
+        self.insert.execute(params![
+            i64::from(block.block_id),
+            1i64,
+            block.first_id as i64,
+            block.last_id as i64,
+            block.first_parent as i64,
+            block.last_parent as i64,
+            &block.compressed,
+        ])?;
+        if let Some(bloom) = &block.bloom {
+            self.bloom_insert
+                .execute(params![i64::from(block.block_id), bloom.as_slice()])?;
+        }
+        self.grams
+            .record_precomputed_block(block.block_id, &block.grams);
+        self.block_id = block.block_id + 1;
+        self.next_id = block.last_id + 1;
+        Ok(())
+    }
+
     fn finish(mut self, db: &Connection, checkpoint: impl FnMut() -> Result<()>) -> Result<PackedMeta> {
         self.flush()?;
         let total_blocks = self.block_id;
@@ -1732,6 +1785,328 @@ impl<'db> BlockEmitter<'db> {
     }
 }
 
+struct PreencodedFileBlock {
+    block_id: u32,
+    first_id: u64,
+    last_id: u64,
+    first_parent: u64,
+    last_parent: u64,
+    compressed: Vec<u8>,
+    bloom: Option<Box<[u8; BLOOM_BYTES]>>,
+    grams: Vec<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct OrderedFileEntry {
+    parent: u32,
+    name_off: u32,
+    name_len: u32,
+    attributes: u32,
+}
+
+fn encode_file_block_slice(
+    block_id: u32,
+    first_id: u64,
+    slice: &[OrderedFileEntry],
+    file_names: &[u8],
+    raw_entries: &mut Vec<u8>,
+    block_buf: &mut Vec<u8>,
+    prev_name: &mut Vec<u8>,
+    fold_buf: &mut Vec<u8>,
+    seen_grams: &mut HashSet<i64>,
+) -> Result<PreencodedFileBlock> {
+    raw_entries.clear();
+    prev_name.clear();
+    seen_grams.clear();
+    let count = slice.len();
+    let first_parent = u64::from(slice[0].parent);
+    let last_parent = u64::from(slice[count - 1].parent);
+    let mut prev_parent = 0u64;
+    let use_bloom = count >= BLOOM_MIN_ENTRIES;
+    let mut bloom = use_bloom.then(|| Box::new([0u8; BLOOM_BYTES]));
+    let mut bloom_has_bits = false;
+
+    for entry in slice {
+        let parent = u64::from(entry.parent);
+        let pdelta = parent
+            .checked_sub(prev_parent)
+            .ok_or("Packed emitter received unsorted parent")?;
+        prev_parent = parent;
+        let name = &file_names[entry.name_off as usize..(entry.name_off + entry.name_len) as usize];
+        let max_lcp = prev_name.len().min(name.len()).min(255);
+        let mut lcp = 0usize;
+        while lcp < max_lcp && prev_name[lcp] == name[lcp] {
+            lcp += 1;
+        }
+        let suffix = &name[lcp..];
+        put_uvarint(raw_entries, pdelta);
+        raw_entries.push(lcp as u8);
+        put_uvarint(raw_entries, suffix.len() as u64);
+        raw_entries.extend_from_slice(suffix);
+        put_uvarint(raw_entries, u64::from(entry.attributes));
+        prev_name.truncate(lcp);
+        prev_name.extend_from_slice(suffix);
+
+        fold_raw_into(name, fold_buf)?;
+        let bytes = fold_buf.as_slice();
+        for w in bytes.windows(2) {
+            seen_grams.insert(i64::from(u16::from_be_bytes([w[0], w[1]])));
+        }
+        for w in bytes.windows(3) {
+            let g3 = GRAM3_FLAG
+                | (i64::from(w[0]) << 16)
+                | (i64::from(w[1]) << 8)
+                | i64::from(w[2]);
+            seen_grams.insert(g3);
+        }
+        if let Some(b) = bloom.as_deref_mut()
+            && bytes.len() >= 4
+        {
+            bloom_set_4grams(b, bytes);
+            bloom_has_bits = true;
+        }
+    }
+
+    block_buf.clear();
+    put_uvarint(block_buf, count as u64);
+    block_buf.extend_from_slice(raw_entries);
+    let mut compressed = Vec::with_capacity(block_buf.len() / 2 + 64);
+    compress_block_bytes(block_buf, &mut compressed)?;
+    let grams: Vec<i64> = seen_grams.drain().collect();
+    Ok(PreencodedFileBlock {
+        block_id,
+        first_id,
+        last_id: first_id + count as u64 - 1,
+        first_parent,
+        last_parent,
+        compressed,
+        bloom: bloom.filter(|_| bloom_has_bits),
+        grams,
+    })
+}
+
+/// Write compressed `(frn -> packed_dir_id)` lookup blocks (`dir_frn_blocks`) for O(1)
+/// USN parent-FRN resolution with zero `OpenFileById` syscalls.
+pub(super) fn write_dir_frn_blocks(
+    db: &Connection,
+    pairs: &mut [(u64, u64)],
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS dir_frn_blocks (
+            first_frn INTEGER PRIMARY KEY,
+            data BLOB NOT NULL
+         ) STRICT;
+         DELETE FROM dir_frn_blocks;",
+    )?;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    pairs.sort_unstable_by_key(|&(frn, _)| frn);
+    let mut insert = db.prepare("INSERT INTO dir_frn_blocks (first_frn, data) VALUES (?1, ?2)")?;
+    let mut raw = Vec::with_capacity(32 * 1024);
+    let mut compressed = Vec::with_capacity(16 * 1024);
+    for (idx, chunk) in pairs.chunks(DIR_FRN_BLOCK_ENTRIES).enumerate() {
+        if idx.is_multiple_of(16) {
+            checkpoint()?;
+        }
+        raw.clear();
+        let first_frn = chunk[0].0;
+        put_uvarint(&mut raw, chunk.len() as u64);
+        let mut prev_frn = first_frn;
+        for (i, &(frn, node_id)) in chunk.iter().enumerate() {
+            let delta = if i == 0 { 0 } else { frn - prev_frn };
+            prev_frn = frn;
+            put_uvarint(&mut raw, delta);
+            put_uvarint(&mut raw, node_id);
+        }
+        compress_block_bytes(&raw, &mut compressed)?;
+        insert.execute(params![first_frn as i64, &compressed])?;
+    }
+    Ok(())
+}
+
+fn decode_dir_frn_block(first_frn: u64, blob: &[u8], scratch: &mut Vec<u8>) -> io::Result<Vec<(u64, u64)>> {
+    decompress_block_bytes(blob, scratch)?;
+    let mut pos = 0usize;
+    let count = get_uvarint(scratch, &mut pos)? as usize;
+    if count > DIR_FRN_BLOCK_ENTRIES * 2 {
+        return Err(invalid("Invalid dir_frn_blocks entry count"));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut cur_frn = first_frn;
+    for _ in 0..count {
+        let delta = get_uvarint(scratch, &mut pos)?;
+        cur_frn = cur_frn
+            .checked_add(delta)
+            .ok_or_else(|| invalid("Overflow FRN in dir_frn_blocks"))?;
+        let node_id = get_uvarint(scratch, &mut pos)?;
+        out.push((cur_frn, node_id));
+    }
+    Ok(out)
+}
+
+/// Read all persisted `(packed_dir_id -> frn)` entries before background compaction so
+/// Load all `(packed_node_id -> frn)` pairs from `dir_frn_blocks` and `live_dir_frns` so
+/// directory FRN mappings survive compaction without a full MFT rebuild.
+fn load_dir_frns_by_node(db: &Connection) -> Result<HashMap<u64, u64>> {
+    let mut map = HashMap::new();
+    let has_blocks: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dir_frn_blocks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_blocks {
+        let mut stmt = db.prepare("SELECT first_frn, data FROM dir_frn_blocks ORDER BY first_frn")?;
+        let mut rows = stmt.query([])?;
+        let mut scratch = Vec::with_capacity(32 * 1024);
+        while let Some(row) = rows.next()? {
+            let first_frn = row.get::<_, i64>(0)? as u64;
+            let blob = row.get_ref(1)?.as_blob()?;
+            for (frn, node_id) in decode_dir_frn_block(first_frn, blob, &mut scratch)? {
+                map.insert(node_id, frn);
+            }
+        }
+    }
+    let has_live: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_dir_frns')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_live {
+        let mut stmt = db.prepare("SELECT frn, node_id FROM live_dir_frns")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let frn = row.get::<_, i64>(0)? as u64;
+            let node_id = row.get::<_, i64>(1)? as u64;
+            map.insert(node_id, frn);
+        }
+    }
+    Ok(map)
+}
+
+/// Fast, bounded-memory lookup from NTFS directory `FRN` -> `node_id` -> full `PathBuf`.
+pub(super) struct DirFrnPathResolver<'db, 'state> {
+    has_table: bool,
+    fetch_live_frn: Option<Statement<'db>>,
+    fetch_frn_block: Option<Statement<'db>>,
+    frn_cache: Vec<(u64, u64, Vec<(u64, u64)>)>,
+    frn_clock: u64,
+    scratch: Vec<u8>,
+    paths: PackedParentPaths<'db, 'state>,
+}
+
+impl<'db, 'state> DirFrnPathResolver<'db, 'state> {
+    pub(super) fn new(
+        db: &'db Connection,
+        state: &'state State,
+        tombstones: &'state HashSet<u64>,
+    ) -> Result<Self> {
+        let meta = load_meta(db)?;
+        let has_table: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dir_frn_blocks')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_blocks = has_table
+            && db
+                .query_row("SELECT EXISTS(SELECT 1 FROM dir_frn_blocks)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .unwrap_or(false);
+        let has_live_frns: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_dir_frns')",
+            [],
+            |r| r.get(0),
+        )?;
+        let fetch_live_frn = has_live_frns
+            .then(|| db.prepare("SELECT node_id FROM live_dir_frns WHERE frn = ?1"))
+            .transpose()?;
+        let fetch_frn_block = has_blocks
+            .then(|| {
+                db.prepare(
+                    "SELECT first_frn, data FROM dir_frn_blocks
+                     WHERE first_frn <= ?1 ORDER BY first_frn DESC LIMIT 1",
+                )
+            })
+            .transpose()?;
+        let mut paths = PackedParentPaths::new(db, state, tombstones, meta.dir_blocks_end)?;
+        let live_cnt: i64 = db.query_row("SELECT count(*) FROM live_nodes", [], |r| r.get(0))?;
+        paths.has_live_nodes = live_cnt > 0;
+        Ok(Self {
+            has_table: has_blocks,
+            fetch_live_frn,
+            fetch_frn_block,
+            frn_cache: Vec::with_capacity(16),
+            frn_clock: 0,
+            scratch: Vec::with_capacity(32 * 1024),
+            paths,
+        })
+    }
+
+    pub(super) fn has_frn_index(&self) -> bool {
+        self.has_table
+    }
+
+    pub(super) fn lookup_node_id(&mut self, frn: u64) -> Result<Option<u64>> {
+        if let Some(stmt) = &mut self.fetch_live_frn
+            && let Some(node_id) = stmt
+                .query_row([frn as i64], |r| Ok(r.get::<_, i64>(0)? as u64))
+                .optional()?
+        {
+            return Ok(Some(node_id));
+        }
+        let Some(stmt) = &mut self.fetch_frn_block else {
+            return Ok(None);
+        };
+        for (_, tick, entries) in &mut self.frn_cache {
+            if let (Some(first), Some(last)) = (entries.first(), entries.last())
+                && frn >= first.0
+                && frn <= last.0
+            {
+                self.frn_clock = self.frn_clock.wrapping_add(1);
+                *tick = self.frn_clock;
+                return Ok(entries
+                    .binary_search_by_key(&frn, |&(f, _)| f)
+                    .ok()
+                    .map(|idx| entries[idx].1));
+            }
+        }
+        let Some((first_frn, blob)) = stmt
+            .query_row([frn as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let entries = decode_dir_frn_block(first_frn, &blob, &mut self.scratch)?;
+        let found = entries
+            .binary_search_by_key(&frn, |&(f, _)| f)
+            .ok()
+            .map(|idx| entries[idx].1);
+        self.frn_clock = self.frn_clock.wrapping_add(1);
+        if self.frn_cache.len() < 16 {
+            self.frn_cache.push((first_frn, self.frn_clock, entries));
+        } else if let Some((victim, _)) = self
+            .frn_cache
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, t, _))| *t)
+        {
+            self.frn_cache[victim] = (first_frn, self.frn_clock, entries);
+        }
+        Ok(found)
+    }
+
+    pub(super) fn resolve_dir_path(&mut self, frn: u64) -> Result<Option<PathBuf>> {
+        let Some(node_id) = self.lookup_node_id(frn)? else {
+            return Ok(None);
+        };
+        Ok(self.paths.parent_path(node_id)?.map(|c| c.path))
+    }
+}
+
 struct BuildDir {
     old_id: u64,
     old_parent: u64,
@@ -1740,6 +2115,7 @@ struct BuildDir {
     attributes: u32,
 }
 
+#[derive(Clone, Copy)]
 struct BuildFile {
     parent: u64,
     name_off: u32,
@@ -1747,9 +2123,10 @@ struct BuildFile {
     attributes: u32,
 }
 
-/// Memory-bounded builder for a fresh v7 build or background compaction.
-/// Spills files to a SQLite `TEMP TABLE` automatically once in-memory files
-/// exceed `PACK_INMEM_FILE_BYTES`, keeping peak RAM bounded even on 10M+ files.
+/// High-throughput memory-bounded builder for fresh v7/MFT builds and compaction.
+/// Uses O(N) counting sort + multi-core wave-based LZ4/Bloom/Gram packing in RAM
+/// (up to `PACK_INMEM_FILE_BYTES`), eliminating SQLite temp-table spill on volumes
+/// up to ~10M files while preserving automatic spill safety on extreme volumes.
 pub(super) struct PackedBuilder<'db> {
     db: &'db Connection,
     dirs: Vec<BuildDir>,
@@ -1758,6 +2135,13 @@ pub(super) struct PackedBuilder<'db> {
     file_names: Vec<u8>,
     spilled_insert: Option<Statement<'db>>,
     next_temp_id: u64,
+    root_old_id: u64,
+    track_dir_frns: bool,
+    allow_duplicate_skip: bool,
+    preserved_frns_by_old_id: Option<HashMap<u64, u64>>,
+    root_key: Option<String>,
+    excluded_keys: Vec<String>,
+    sqlite_temp_key: Option<String>,
 }
 
 impl<'db> PackedBuilder<'db> {
@@ -1770,7 +2154,37 @@ impl<'db> PackedBuilder<'db> {
             file_names: Vec::new(),
             spilled_insert: None,
             next_temp_id: ROOT_ID + 1,
+            root_old_id: ROOT_ID,
+            track_dir_frns: false,
+            allow_duplicate_skip: false,
+            preserved_frns_by_old_id: None,
+            root_key: None,
+            excluded_keys: Vec::new(),
+            sqlite_temp_key: None,
         }
+    }
+
+    /// Configure builder for direct NTFS MFT ingestion:
+    /// - `root_frn` is mapped to `ROOT_ID`
+    /// - every BFS-reachable directory's `(frn -> packed_dir_id)` is persisted into `dir_frn_blocks`
+    /// - rare mid-scan duplicate names are safely skipped (USN replay catches up right after).
+    pub(super) fn configure_mft(&mut self, root_frn: u64) {
+        self.root_old_id = root_frn;
+        self.track_dir_frns = true;
+        self.allow_duplicate_skip = true;
+    }
+
+    /// Exclude specified lowercase path prefixes and SQLite temp files (`etilqs_*`)
+    /// directly during BFS with zero overhead on unrelated branches.
+    pub(super) fn set_exclusions(
+        &mut self,
+        root_key: String,
+        excluded_keys: Vec<String>,
+        sqlite_temp_key: Option<String>,
+    ) {
+        self.root_key = Some(root_key);
+        self.excluded_keys = excluded_keys;
+        self.sqlite_temp_key = sqlite_temp_key;
     }
 
     pub(super) fn add(&mut self, parent: u64, raw_name: &[u8], attributes: u32) -> Result<u64> {
@@ -1852,15 +2266,29 @@ impl<'db> PackedBuilder<'db> {
         Ok(())
     }
 
-    /// Pack all collected entries into `node_blocks`, `block_grams`, and `packed_meta`.
-    /// Returns the exact count of packed entries.
+    /// Pack all collected entries into `node_blocks`, `block_grams`, `block_bloom`,
+    /// optional `dir_frn_blocks`, and `packed_meta`. Returns the exact count of packed entries.
     pub(super) fn finish(
         mut self,
         mut checkpoint: impl FnMut() -> Result<()>,
     ) -> Result<u64> {
         let mut emitter = BlockEmitter::new(self.db)?;
         let mut remap = HashMap::<u64, u64>::with_capacity(self.dirs.len() + 1);
-        remap.insert(ROOT_ID, ROOT_ID);
+        remap.insert(self.root_old_id, ROOT_ID);
+
+        let mut dir_frn_pairs: Vec<(u64, u64)> = if self.track_dir_frns || self.preserved_frns_by_old_id.is_some() {
+            let mut v = Vec::with_capacity(self.dirs.len() + 1);
+            if self.track_dir_frns {
+                v.push((self.root_old_id, ROOT_ID));
+            } else if let Some(map) = &self.preserved_frns_by_old_id
+                && let Some(&root_frn) = map.get(&ROOT_ID)
+            {
+                v.push((root_frn, ROOT_ID));
+            }
+            v
+        } else {
+            Vec::new()
+        };
 
         // Track `(new_parent, name_hash)` of emitted directories to detect any
         // file colliding with a sibling directory name in O(1) without extra index.
@@ -1868,24 +2296,67 @@ impl<'db> PackedBuilder<'db> {
         let mut dir_exact = HashMap::<(u64, i32), Vec<Vec<u8>>>::new();
 
         // 1. BFS-order directories so both `id` and `parent` increase monotonically.
-        let mut by_parent: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut by_parent: HashMap<u64, Vec<usize>> = HashMap::with_capacity(self.dirs.len() / 2 + 16);
         for (idx, d) in self.dirs.iter().enumerate() {
+            if d.old_id == self.root_old_id {
+                continue;
+            }
             by_parent.entry(d.old_parent).or_default().push(idx);
         }
+        let path_contains = |parent: &str, candidate: &str| -> bool {
+            candidate == parent
+                || candidate
+                    .strip_prefix(parent)
+                    .is_some_and(|tail| tail.starts_with('\\'))
+        };
+        let has_exclusions_below = |dir_key: &str| -> bool {
+            self.excluded_keys
+                .iter()
+                .any(|ex| path_contains(dir_key, ex))
+                || self
+                    .sqlite_temp_key
+                    .as_deref()
+                    .is_some_and(|tmp| path_contains(dir_key, tmp))
+        };
+        let is_excluded_key = |candidate: &str| -> bool {
+            self.excluded_keys
+                .iter()
+                .any(|ex| path_contains(ex, candidate))
+        };
+        let decode_folded_key = |raw: &[u8]| -> String {
+            if let Ok(s) = std::str::from_utf8(raw) {
+                fold(s)
+            } else {
+                fold(&PostingLayout::Packed.filename(raw).unwrap_or_default().to_string_lossy())
+            }
+        };
+
+        let mut file_excl_parents = HashMap::<u64, String>::new();
+        let root_excl_key = self
+            .root_key
+            .as_deref()
+            .filter(|rk| has_exclusions_below(rk))
+            .map(str::to_owned);
+        if let Some(rk) = &root_excl_key {
+            file_excl_parents.insert(ROOT_ID, rk.clone());
+        }
+
         let mut queue = VecDeque::new();
-        queue.push_back((ROOT_ID, ROOT_ID));
+        queue.push_back((self.root_old_id, ROOT_ID, root_excl_key));
         let mut emitted = 0u64;
-        while let Some((old_parent, new_parent)) = queue.pop_front() {
+        while let Some((old_parent, new_parent, parent_excl_key)) = queue.pop_front() {
             let Some(mut children) = by_parent.remove(&old_parent) else {
                 continue;
             };
-            children.sort_unstable_by(|&a, &b| {
-                let na = &self.dir_names[self.dirs[a].name_off as usize
-                    ..(self.dirs[a].name_off + self.dirs[a].name_len) as usize];
-                let nb = &self.dir_names[self.dirs[b].name_off as usize
-                    ..(self.dirs[b].name_off + self.dirs[b].name_len) as usize];
-                na.cmp(nb)
-            });
+            if children.len() > 1 {
+                children.sort_unstable_by(|&a, &b| {
+                    let na = &self.dir_names[self.dirs[a].name_off as usize
+                        ..(self.dirs[a].name_off + self.dirs[a].name_len) as usize];
+                    let nb = &self.dir_names[self.dirs[b].name_off as usize
+                        ..(self.dirs[b].name_off + self.dirs[b].name_len) as usize];
+                    na.cmp(nb)
+                });
+            }
             let mut prev_name: Option<&[u8]> = None;
             for idx in children {
                 if emitted.is_multiple_of(4096) {
@@ -1894,25 +2365,58 @@ impl<'db> PackedBuilder<'db> {
                 let d = &self.dirs[idx];
                 let name = &self.dir_names[d.name_off as usize..(d.name_off + d.name_len) as usize];
                 if prev_name == Some(name) {
+                    if self.allow_duplicate_skip {
+                        continue;
+                    }
                     return Err("A live filename changed during initial enumeration".into());
                 }
                 prev_name = Some(name);
+                let child_excl_key = if let Some(pk) = &parent_excl_key {
+                    let ck = format!("{pk}\\{}", decode_folded_key(name));
+                    if is_excluded_key(&ck) {
+                        continue;
+                    }
+                    has_exclusions_below(&ck).then_some(ck)
+                } else {
+                    None
+                };
                 let new_id = emitter.push(new_parent, name, d.attributes)?;
                 emitted += 1;
                 remap.insert(d.old_id, new_id);
-                let h = name_hash(name);
-                if !dir_hashes.insert((new_parent, h)) {
-                    // Hash collision among sibling dirs is rare; store exact names only if needed.
+                if let Some(ck) = &child_excl_key {
+                    file_excl_parents.insert(new_id, ck.clone());
                 }
-                if by_parent.contains_key(&d.old_id) {
-                    queue.push_back((d.old_id, new_id));
+                if self.track_dir_frns {
+                    dir_frn_pairs.push((d.old_id, new_id));
+                } else if let Some(map) = &self.preserved_frns_by_old_id
+                    && let Some(&frn) = map.get(&d.old_id)
+                {
+                    dir_frn_pairs.push((frn, new_id));
+                }
+                let h = name_hash(name);
+                let _ = dir_hashes.insert((new_parent, h));
+                let is_physical_dir = d.attributes & (DIRECTORY | REPARSE_POINT) == DIRECTORY;
+                if is_physical_dir && by_parent.contains_key(&d.old_id) {
+                    queue.push_back((d.old_id, new_id, child_excl_key));
                 }
             }
         }
+        drop(by_parent);
+        let max_dir_id = emitter.next_id - 1;
         let dir_blocks_end = emitter.begin_files()?;
 
-        // Check helper for rare file-vs-dir hash collisions: load exact dir names lazily if needed.
-        // For fast common path (zero collision), `dir_hashes.contains(&(parent, hash))` is false.
+        let file_is_excluded = |new_parent: u64, raw_name: &[u8]| -> bool {
+            let Some(pk) = file_excl_parents.get(&new_parent) else {
+                return false;
+            };
+            let fname = decode_folded_key(raw_name);
+            if self.sqlite_temp_key.as_deref() == Some(pk.as_str()) && fname.starts_with("etilqs_") {
+                return true;
+            }
+            let ck = format!("{pk}\\{fname}");
+            is_excluded_key(&ck)
+        };
+
         let mut dirs_for_collision = |parent: u64, h: i32, raw_name: &[u8]| -> bool {
             if !dir_hashes.contains(&(parent, h)) {
                 return false;
@@ -1961,9 +2465,13 @@ impl<'db> PackedBuilder<'db> {
                     let Some(&new_parent) = remap.get(&old_parent) else {
                         continue;
                     };
+                    let name_blob = row.get_ref(1)?.as_blob()?;
+                    if !file_excl_parents.is_empty() && file_is_excluded(new_parent, name_blob) {
+                        continue;
+                    }
                     write.execute(params![
                         new_parent as i64,
-                        row.get_ref(1)?.as_blob()?,
+                        name_blob,
                         row.get::<_, u32>(2)?,
                     ])?;
                 }
@@ -1985,9 +2493,15 @@ impl<'db> PackedBuilder<'db> {
                     let name = row.get_ref(1)?.as_blob()?;
                     let attributes: u32 = row.get(2)?;
                     if has_prev && parent == prev_parent && prev_name.as_slice() == name {
+                        if self.allow_duplicate_skip {
+                            continue;
+                        }
                         return Err("A live filename changed during initial enumeration".into());
                     }
                     if dirs_for_collision(parent, name_hash(name), name) {
+                        if self.allow_duplicate_skip {
+                            continue;
+                        }
                         return Err("A live filename changed during initial enumeration".into());
                     }
                     prev_parent = parent;
@@ -1999,39 +2513,228 @@ impl<'db> PackedBuilder<'db> {
                 }
             }
             self.db.execute_batch("DROP TABLE temp_pack_files_sorted;")?;
-        } else {
-            let mut remapped: Vec<BuildFile> = self
-                .files
-                .into_iter()
-                .filter_map(|mut f| {
-                    f.parent = *remap.get(&f.parent)?;
-                    Some(f)
-                })
-                .collect();
+        } else if !self.files.is_empty() {
+            // Fast in-memory O(N) counting sort by dense `new_parent` (1..=max_dir_id),
+            // followed by per-directory sibling sort and multi-core wave-parallel LZ4 packing!
+            let max_parent = usize::try_from(max_dir_id).map_err(|_| "Directory count overflow")?;
+            let has_file_excls = !file_excl_parents.is_empty();
+            let mut counts = vec![0u32; max_parent + 1];
+            let mut total_valid = 0usize;
+            for f in &self.files {
+                if let Some(&new_parent) = remap.get(&f.parent) {
+                    if has_file_excls {
+                        let name = &self.file_names[f.name_off as usize..(f.name_off + f.name_len) as usize];
+                        if file_is_excluded(new_parent, name) {
+                            continue;
+                        }
+                    }
+                    counts[new_parent as usize] += 1;
+                    total_valid += 1;
+                }
+            }
+            let mut offsets = vec![0u32; max_parent + 2];
+            let mut sum = 0u32;
+            for p in 0..=max_parent {
+                offsets[p] = sum;
+                sum += counts[p];
+            }
+            offsets[max_parent + 1] = sum;
+            let mut write_pos = offsets[..=max_parent].to_vec();
+            let mut ordered = vec![
+                OrderedFileEntry {
+                    parent: 0,
+                    name_off: 0,
+                    name_len: 0,
+                    attributes: 0,
+                };
+                total_valid
+            ];
+            for f in self.files.drain(..) {
+                if let Some(&new_parent) = remap.get(&f.parent) {
+                    if has_file_excls {
+                        let name = &self.file_names[f.name_off as usize..(f.name_off + f.name_len) as usize];
+                        if file_is_excluded(new_parent, name) {
+                            continue;
+                        }
+                    }
+                    let p = new_parent as usize;
+                    let idx = write_pos[p] as usize;
+                    write_pos[p] += 1;
+                    ordered[idx] = OrderedFileEntry {
+                        parent: new_parent as u32,
+                        name_off: f.name_off,
+                        name_len: f.name_len,
+                        attributes: f.attributes,
+                    };
+                }
+            }
+            self.files.shrink_to_fit();
+            drop(write_pos);
+            drop(counts);
+
+            // Sort each directory's small sibling slice and validate/deduplicate.
             let file_names = &self.file_names;
-            remapped.sort_unstable_by(|a, b| {
-                a.parent.cmp(&b.parent).then_with(|| {
-                    let na = &file_names[a.name_off as usize..(a.name_off + a.name_len) as usize];
-                    let nb = &file_names[b.name_off as usize..(b.name_off + b.name_len) as usize];
-                    na.cmp(nb)
-                })
-            });
-            let mut prev: Option<(u64, &[u8])> = None;
-            for f in &remapped {
-                if emitted.is_multiple_of(4096) {
+            let mut skipped_any = false;
+            for p in 1..=max_parent {
+                if p & 4095 == 0 {
                     checkpoint()?;
                 }
-                let name = &file_names[f.name_off as usize..(f.name_off + f.name_len) as usize];
-                if prev == Some((f.parent, name)) {
-                    return Err("A live filename changed during initial enumeration".into());
+                let start = offsets[p] as usize;
+                let end = offsets[p + 1] as usize;
+                if start == end {
+                    continue;
                 }
-                if dirs_for_collision(f.parent, name_hash(name), name) {
-                    return Err("A live filename changed during initial enumeration".into());
+                let slice = &mut ordered[start..end];
+                if slice.len() > 1 {
+                    slice.sort_unstable_by(|a, b| {
+                        let na = &file_names[a.name_off as usize..(a.name_off + a.name_len) as usize];
+                        let nb = &file_names[b.name_off as usize..(b.name_off + b.name_len) as usize];
+                        na.cmp(nb)
+                    });
                 }
-                prev = Some((f.parent, name));
-                emitter.push(f.parent, name, f.attributes)?;
-                emitted += 1;
+                let parent_u64 = p as u64;
+                let mut prev: Option<&[u8]> = None;
+                for entry in slice.iter_mut() {
+                    let name = &file_names[entry.name_off as usize..(entry.name_off + entry.name_len) as usize];
+                    let dup = prev == Some(name);
+                    let col = !dup && dirs_for_collision(parent_u64, name_hash(name), name);
+                    if dup || col {
+                        if self.allow_duplicate_skip {
+                            entry.name_len = u32::MAX;
+                            skipped_any = true;
+                            continue;
+                        }
+                        return Err("A live filename changed during initial enumeration".into());
+                    }
+                    prev = Some(name);
+                }
             }
+            if skipped_any {
+                ordered.retain(|e| e.name_len != u32::MAX);
+            }
+            drop(offsets);
+
+            // Release directory staging buffers early before parallel block encoding.
+            drop(dir_exact);
+            drop(dir_hashes);
+            drop(remap);
+            self.dirs.clear();
+            self.dirs.shrink_to_fit();
+            self.dir_names.clear();
+            self.dir_names.shrink_to_fit();
+
+            let total_files = ordered.len();
+            let block_count = total_files.div_ceil(FILE_BLOCK_ENTRIES);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().clamp(1, 6));
+            let base_block_id = emitter.block_id;
+            let base_file_id = emitter.next_id;
+
+            if workers == 1 || block_count <= 4 {
+                let mut raw_entries = Vec::with_capacity(64 * 1024);
+                let mut block_buf = Vec::with_capacity(64 * 1024);
+                let mut prev_name = Vec::with_capacity(256);
+                let mut fold_buf = Vec::with_capacity(256);
+                let mut seen_grams = HashSet::with_capacity(4096);
+                for b in 0..block_count {
+                    checkpoint()?;
+                    let start = b * FILE_BLOCK_ENTRIES;
+                    let end = (start + FILE_BLOCK_ENTRIES).min(total_files);
+                    let pre = encode_file_block_slice(
+                        base_block_id + b as u32,
+                        base_file_id + start as u64,
+                        &ordered[start..end],
+                        &self.file_names,
+                        &mut raw_entries,
+                        &mut block_buf,
+                        &mut prev_name,
+                        &mut fold_buf,
+                        &mut seen_grams,
+                    )?;
+                    emitter.write_preencoded_block(&pre)?;
+                }
+            } else {
+                // Wave-parallel multi-core encoding bounds temporary RAM to ~4 MiB per wave.
+                let wave_blocks = workers * 16;
+                let mut b = 0usize;
+                while b < block_count {
+                    checkpoint()?;
+                    let wave_end = (b + wave_blocks).min(block_count);
+                    let wave_len = wave_end - b;
+                    let chunk_per_worker = wave_len.div_ceil(workers);
+                    let file_names_ref = self.file_names.as_slice();
+                    let ordered_ref = ordered.as_slice();
+
+                    let mut wave_results: Vec<Result<Vec<PreencodedFileBlock>>> = std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for w in 0..workers {
+                            let w_start = b + w * chunk_per_worker;
+                            if w_start >= wave_end {
+                                break;
+                            }
+                            let w_end = (w_start + chunk_per_worker).min(wave_end);
+                            handles.push(s.spawn(move || -> Result<Vec<PreencodedFileBlock>> {
+                                let mut raw_entries = Vec::with_capacity(64 * 1024);
+                                let mut block_buf = Vec::with_capacity(64 * 1024);
+                                let mut prev_name = Vec::with_capacity(256);
+                                let mut fold_buf = Vec::with_capacity(256);
+                                let mut seen_grams = HashSet::with_capacity(4096);
+                                let mut out = Vec::with_capacity(w_end - w_start);
+                                for blk_idx in w_start..w_end {
+                                    let start = blk_idx * FILE_BLOCK_ENTRIES;
+                                    let end = (start + FILE_BLOCK_ENTRIES).min(total_files);
+                                    out.push(encode_file_block_slice(
+                                        base_block_id + blk_idx as u32,
+                                        base_file_id + start as u64,
+                                        &ordered_ref[start..end],
+                                        file_names_ref,
+                                        &mut raw_entries,
+                                        &mut block_buf,
+                                        &mut prev_name,
+                                        &mut fold_buf,
+                                        &mut seen_grams,
+                                    )?);
+                                }
+                                Ok(out)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|_| Err("Worker thread panicked during block pack".into())))
+                            .collect()
+                    });
+                    for part in wave_results.drain(..) {
+                        for pre in part? {
+                            emitter.write_preencoded_block(&pre)?;
+                        }
+                    }
+                    b = wave_end;
+                }
+            }
+            emitted += total_files as u64;
+            drop(ordered);
+            self.file_names.clear();
+            self.file_names.shrink_to_fit();
+
+            let mut meta = emitter.finish(self.db, &mut checkpoint)?;
+            meta.dir_blocks_end = dir_blocks_end;
+            if !dir_frn_pairs.is_empty() {
+                write_dir_frn_blocks(self.db, &mut dir_frn_pairs, &mut checkpoint)?;
+            }
+            self.db.execute(
+                "INSERT INTO packed_meta (id, dir_blocks_end, max_packed_id, total_blocks)
+                 VALUES (1, ?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dir_blocks_end = excluded.dir_blocks_end,
+                    max_packed_id = excluded.max_packed_id,
+                    total_blocks = excluded.total_blocks",
+                params![
+                    i64::from(meta.dir_blocks_end),
+                    meta.max_packed_id as i64,
+                    i64::from(meta.total_blocks),
+                ],
+            )?;
+            return Ok(emitted);
         }
 
         // Release directory staging buffers before writing block_grams.
@@ -2043,8 +2746,11 @@ impl<'db> PackedBuilder<'db> {
         self.dir_names.clear();
         self.dir_names.shrink_to_fit();
 
-        let mut meta = emitter.finish(self.db, checkpoint)?;
+        let mut meta = emitter.finish(self.db, &mut checkpoint)?;
         meta.dir_blocks_end = dir_blocks_end;
+        if !dir_frn_pairs.is_empty() {
+            write_dir_frn_blocks(self.db, &mut dir_frn_pairs, &mut checkpoint)?;
+        }
         self.db.execute(
             "INSERT INTO packed_meta (id, dir_blocks_end, max_packed_id, total_blocks)
              VALUES (1, ?1, ?2, ?3)
@@ -2063,12 +2769,17 @@ impl<'db> PackedBuilder<'db> {
 }
 
 /// Compact `live_nodes` and `live_tombstones` back into fresh packed `node_blocks`
-/// and `block_grams` inside an open write transaction. Preserves `snapshot.revision`.
+/// and `block_grams` inside an open write transaction. Preserves `snapshot.revision`
+/// and any persisted `dir_frn_blocks` mappings.
 pub(super) fn compact(db: &Connection, mut checkpoint: impl FnMut() -> Result<()>) -> Result<usize> {
     if delta_count(db)? == 0 {
         return Ok(0);
     }
+    let preserved = load_dir_frns_by_node(db)?;
     let mut builder = PackedBuilder::new(db);
+    if !preserved.is_empty() {
+        builder.preserved_frns_by_old_id = Some(preserved);
+    }
     for_each_live_node(
         db,
         || checkpoint(),
@@ -2082,6 +2793,7 @@ pub(super) fn compact(db: &Connection, mut checkpoint: impl FnMut() -> Result<()
          DELETE FROM live_tombstones;
          DELETE FROM packed_meta;",
     )?;
+    let _ = db.execute_batch("DELETE FROM live_dir_frns;");
     builder.finish(checkpoint)?;
     Ok(0)
 }
@@ -2351,6 +3063,90 @@ mod tests {
     }
 
     #[test]
+    fn packed_v7_mft_dir_frn_blocks_exclusions_and_compaction() {
+        let mut db = test_db();
+        let tx = db.transaction().unwrap();
+        let root_frn = 0x0005_0000_0000_0005u64;
+        let mut builder = PackedBuilder::new(&tx);
+        builder.configure_mft(root_frn);
+        builder.set_exclusions(
+            "c:".into(),
+            vec!["c:\\excluded".into(), "c:\\users\\me\\secret.txt".into()],
+            Some("c:\\temp".into()),
+        );
+        // Feed records OUT OF ORDER (child before parent, plus orphan and excluded subtrees)
+        let dir_users = 0x0001_0000_0000_0100u64;
+        let dir_me = 0x0002_0000_0000_0200u64;
+        let dir_excl = 0x0003_0000_0000_0300u64;
+        let dir_temp = 0x0004_0000_0000_0400u64;
+        let dir_orphan = 0x0009_0000_0000_0999u64;
+        builder.add_with_id(0x1111, dir_me, b"hello.txt", 0x20).unwrap();
+        builder.add_with_id(0x1112, dir_me, b"secret.txt", 0x20).unwrap(); // excluded file
+        builder.add_with_id(0x1113, dir_excl, b"ignored.txt", 0x20).unwrap(); // inside excluded dir
+        builder.add_with_id(0x1114, dir_temp, b"etilqs_12345", 0x20).unwrap(); // sqlite temp
+        builder.add_with_id(0x1115, dir_temp, b"keep.tmp", 0x20).unwrap();
+        builder.add_with_id(0x1116, dir_orphan, b"orphan.txt", 0x20).unwrap();
+        builder.add_with_id(dir_me, dir_users, b"Me", DIRECTORY).unwrap();
+        builder.add_with_id(dir_users, root_frn, b"Users", DIRECTORY).unwrap();
+        builder.add_with_id(dir_excl, root_frn, b"Excluded", DIRECTORY).unwrap();
+        builder.add_with_id(dir_temp, root_frn, b"Temp", DIRECTORY).unwrap();
+        // Duplicate filename under same parent skipped safely in MFT mode
+        builder.add_with_id(0x1117, dir_me, b"hello.txt", 0x20).unwrap();
+        let emitted = builder.finish(|| Ok(())).unwrap();
+        // Expect: Users, Temp, Me, hello.txt, keep.tmp = 5 entries
+        assert_eq!(emitted, 5);
+        let state = State {
+            root: PathBuf::from(r"C:\"),
+            root_id: ROOT_ID,
+            source: super::super::Source::Directory,
+            checkpoint: None,
+            revision: 1,
+            indexed_entries: Some(emitted),
+        };
+        super::super::write_state(&tx, &state).unwrap();
+        tx.commit().unwrap();
+
+        // Verify DirFrnPathResolver resolves every retained directory FRN in O(1) without OpenFileById!
+        let empty_tombstones = HashSet::new();
+        {
+            let mut resolver = DirFrnPathResolver::new(&db, &state, &empty_tombstones).unwrap();
+            assert!(resolver.has_frn_index());
+            assert_eq!(resolver.resolve_dir_path(root_frn).unwrap(), Some(PathBuf::from(r"C:\")));
+            assert_eq!(resolver.resolve_dir_path(dir_users).unwrap(), Some(PathBuf::from(r"C:\Users")));
+            assert_eq!(resolver.resolve_dir_path(dir_me).unwrap(), Some(PathBuf::from(r"C:\Users\Me")));
+            assert_eq!(resolver.resolve_dir_path(dir_temp).unwrap(), Some(PathBuf::from(r"C:\Temp")));
+            assert_eq!(resolver.resolve_dir_path(dir_excl).unwrap(), None);
+            assert_eq!(resolver.resolve_dir_path(dir_orphan).unwrap(), None);
+        }
+
+        // Verify compact() preserves dir_frn_blocks + live_dir_frns across re-packing!
+        let new_dir_frn = 0x0007_0000_0000_0777u64;
+        {
+            let tx = db.transaction().unwrap();
+            let meta = load_meta(&tx).unwrap();
+            let new_dir_id = meta.max_packed_id + 1;
+            tx.execute(
+                "INSERT INTO live_nodes VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+                params![new_dir_id as i64, ROOT_ID as i64, b"FreshDir".as_slice(), DIRECTORY, name_hash(b"FreshDir")],
+            ).unwrap();
+            tx.execute(
+                "INSERT INTO live_dir_frns VALUES (?1, ?2)",
+                params![new_dir_frn as i64, new_dir_id as i64],
+            ).unwrap();
+            assert_eq!(compact(&tx, || Ok(())).unwrap(), 0);
+            tx.commit().unwrap();
+        }
+        {
+            let mut resolver = DirFrnPathResolver::new(&db, &state, &empty_tombstones).unwrap();
+            assert!(resolver.has_frn_index());
+            assert_eq!(resolver.resolve_dir_path(root_frn).unwrap(), Some(PathBuf::from(r"C:\")));
+            assert_eq!(resolver.resolve_dir_path(dir_me).unwrap(), Some(PathBuf::from(r"C:\Users\Me")));
+            assert_eq!(resolver.resolve_dir_path(dir_temp).unwrap(), Some(PathBuf::from(r"C:\Temp")));
+            assert_eq!(resolver.resolve_dir_path(new_dir_frn).unwrap(), Some(PathBuf::from(r"C:\FreshDir")));
+        }
+    }
+
+    #[test]
     #[ignore = "real-data local benchmark; requires FM_BENCH_V6_DB and FM_BENCH_OUT_DIR"]
     fn bench_real_v6_vs_v7() {
         use std::time::{Duration, Instant};
@@ -2409,6 +3205,11 @@ mod tests {
         let build_start = Instant::now();
         let tx = dst_conn.transaction().unwrap();
         let mut builder = PackedBuilder::new(&tx);
+        let bench_mft_frn = std::env::var("FM_BENCH_MFT_FRN").is_ok_and(|v| v == "1");
+        if bench_mft_frn {
+            builder.configure_mft(ROOT_ID);
+        }
+        let mut sample_dir_ids = Vec::new();
         {
             let mut stmt = src_conn
                 .prepare("SELECT id, parent, name, attributes FROM nodes WHERE id != ?1")
@@ -2421,6 +3222,9 @@ mod tests {
                 let parent = if parent_raw == v6_state.root_id { ROOT_ID } else { parent_raw };
                 let name = row.get_ref(2).unwrap().as_blob().unwrap();
                 let attributes = row.get::<_, u32>(3).unwrap();
+                if bench_mft_frn && attributes & DIRECTORY != 0 && sample_dir_ids.len() < 1000 && read_count.is_multiple_of(500) {
+                    sample_dir_ids.push(id);
+                }
                 builder.add_with_id(id, parent, name, attributes).unwrap();
                 read_count += 1;
                 if read_count.is_multiple_of(1_000_000) {
@@ -2429,7 +3233,9 @@ mod tests {
             }
         }
         let read_elapsed = build_start.elapsed();
+        let pack_start = Instant::now();
         let emitted = builder.finish(|| Ok(())).unwrap();
+        let pack_elapsed = pack_start.elapsed();
         let v7_state = State {
             root: v6_state.root.clone(),
             root_id: ROOT_ID,
@@ -2448,10 +3254,11 @@ mod tests {
         let dst_wal_path = out_dir.join(format!("{}-wal", super::super::DATABASE));
         let v7_wal_bytes = std::fs::metadata(&dst_wal_path).map(|m| m.len()).unwrap_or(0);
         eprintln!(
-            "V7 PACKED: rows={emitted}, blocks={} (dirs_end={}), read={:.2}s, total_build={:.2}s, db={:.2} MB, wal={:.2} MB, total={:.2} MB ({:.2} B/file, {:.2}x smaller than v6 total, {:.2}x smaller than v6 db-only)",
+            "V7 PACKED (mft_frn={bench_mft_frn}): rows={emitted}, blocks={} (dirs_end={}), read={:.2}s, pack={:.2}s, total_build={:.2}s, db={:.2} MB, wal={:.2} MB, total={:.2} MB ({:.2} B/file, {:.2}x smaller than v6 total, {:.2}x smaller than v6 db-only)",
             meta.total_blocks,
             meta.dir_blocks_end,
             read_elapsed.as_secs_f64(),
+            pack_elapsed.as_secs_f64(),
             build_elapsed.as_secs_f64(),
             v7_db_bytes as f64 / 1_048_576.0,
             v7_wal_bytes as f64 / 1_048_576.0,
@@ -2464,14 +3271,34 @@ mod tests {
         let nb_sum: i64 = dst_conn.query_row("SELECT coalesce(sum(length(data)),0) FROM node_blocks", [], |r| r.get(0)).unwrap();
         let bg_sum: i64 = dst_conn.query_row("SELECT coalesce(sum(length(blocks)),0) FROM block_grams", [], |r| r.get(0)).unwrap();
         let bb_sum: i64 = dst_conn.query_row("SELECT coalesce(sum(length(bloom)),0) FROM block_bloom", [], |r| r.get(0)).unwrap();
+        let df_sum: i64 = dst_conn.query_row("SELECT coalesce(sum(length(data)),0) FROM dir_frn_blocks", [], |r| r.get(0)).unwrap();
         let bg_rows: i64 = dst_conn.query_row("SELECT count(*) FROM block_grams", [], |r| r.get(0)).unwrap();
         let bb_rows: i64 = dst_conn.query_row("SELECT count(*) FROM block_bloom", [], |r| r.get(0)).unwrap();
+        let df_rows: i64 = dst_conn.query_row("SELECT count(*) FROM dir_frn_blocks", [], |r| r.get(0)).unwrap();
         eprintln!(
-            "V7 BREAKDOWN (payload): node_blocks={:.2} MB, block_grams={:.2} MB ({bg_rows} keys), block_bloom={:.2} MB ({bb_rows} blocks)",
+            "V7 BREAKDOWN (payload): node_blocks={:.2} MB, block_grams={:.2} MB ({bg_rows} keys), block_bloom={:.2} MB ({bb_rows} blocks), dir_frn_blocks={:.2} MB ({df_rows} blocks)",
             nb_sum as f64 / 1_048_576.0,
             bg_sum as f64 / 1_048_576.0,
             bb_sum as f64 / 1_048_576.0,
+            df_sum as f64 / 1_048_576.0,
         );
+        if bench_mft_frn && !sample_dir_ids.is_empty() {
+            let empty_tb = HashSet::new();
+            let mut resolver = DirFrnPathResolver::new(&dst_conn, &v7_state, &empty_tb).unwrap();
+            let t_frn = Instant::now();
+            let mut resolved = 0usize;
+            for &frn in &sample_dir_ids {
+                if resolver.resolve_dir_path(frn).unwrap().is_some() {
+                    resolved += 1;
+                }
+            }
+            let us_per = t_frn.elapsed().as_secs_f64() * 1_000_000.0 / sample_dir_ids.len() as f64;
+            eprintln!(
+                "DIR FRN RESOLVER: resolved={resolved}/{} dirs in {:.2} ms ({us_per:.1} us/dir, 0 OpenFileById syscalls)",
+                sample_dir_ids.len(),
+                t_frn.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         drop(dst_conn);
         drop(src_conn);
 

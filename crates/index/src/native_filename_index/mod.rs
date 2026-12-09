@@ -31,7 +31,8 @@ use std::{
 
 pub use live::{
     LiveBuildMethod, LiveChangeView, LiveChanges, LiveCheck, LiveIndex, LiveJournalProgress,
-    LiveJournalStage, LivePhase, LiveRoot, LiveStatus, MemoryBaseline, RefreshPolicy, deterministic_network_root_id,
+    LiveJournalStage, LivePhase, LiveRoot, LiveStatus, MemoryBaseline, NtfsIndexMode,
+    RefreshPolicy, deterministic_network_root_id,
 };
 pub use volume::{FollowVolume, SyncReport, build_volume};
 
@@ -44,9 +45,10 @@ const TRIGRAM_LIVE_FORMAT_VERSION: i32 = 4;
 const PREVIOUS_LIVE_FORMAT_VERSION: i32 = 5;
 const COMPACT_V6_LIVE_FORMAT_VERSION: i32 = 6;
 const PACKED_V7_LIVE_FORMAT_VERSION: i32 = 7;
-// The packed layout stays the same. Version 8 marks indexes rebuilt from
-// the filesystem without the allocations carried over by the v6 conversion.
-const LIVE_FORMAT_VERSION: i32 = 8;
+const PACKED_V8_LIVE_FORMAT_VERSION: i32 = 8;
+// Version 9 marks indexes built cleanly with the Everything-style NTFS MFT/USN
+// engine and persisted directory FRN lookup blocks (`dir_frn_blocks`).
+const LIVE_FORMAT_VERSION: i32 = 9;
 const LIVE_GRAM_BYTES: usize = 2;
 const LIVE_SEARCH_TEXT: &str = "coalesce(folded, lower(cast(name AS TEXT)))";
 const DATABASE: &str = "filenames.sqlite";

@@ -14,6 +14,8 @@ pub mod shell_menu;
 pub mod tray;
 mod media_stream;
 pub mod ntfs;
+#[cfg(windows)]
+pub mod ntfs_service;
 pub mod office_preview;
 pub mod thumbnail_preview;
 pub mod system_icons;

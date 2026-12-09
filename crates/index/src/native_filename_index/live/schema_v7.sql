@@ -31,9 +31,19 @@ CREATE TABLE block_grams (
     blocks BLOB NOT NULL
 ) WITHOUT ROWID, STRICT;
 
-CREATE TABLE block_bloom (
+CREATE TABLE IF NOT EXISTS block_bloom (
     block_id INTEGER PRIMARY KEY,
     bloom BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS dir_frn_blocks (
+    first_frn INTEGER PRIMARY KEY,
+    data BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS live_dir_frns (
+    frn INTEGER PRIMARY KEY,
+    node_id INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE live_nodes (

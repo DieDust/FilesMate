@@ -14,4 +14,8 @@ roxmltree = "=0.20.0"
 accesskit.workspace = true
 accesskit_windows.workspace = true
 
+[[bin]]
+name = "filesmate-ntfs-service"
+path = "src/bin/filesmate-ntfs-service.rs"
+
 

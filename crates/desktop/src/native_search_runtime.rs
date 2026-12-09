@@ -4,9 +4,13 @@ use fm_application::lertaro_query;
 #[path = "live_output_preference.rs"]
 mod output_preference;
 use fm_index::native_filename_index::{
-    LiveBuildMethod, LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot, RefreshPolicy,
+    LiveBuildMethod, LiveCheck, LiveIndex, LiveJournalProgress, LivePhase, LiveRoot,
+    NtfsIndexMode, RefreshPolicy,
 };
-use fm_platform_windows::shell_commands::features::home::NetworkDrive;
+use fm_platform_windows::{
+    ntfs_service::{self, ServiceStatus},
+    shell_commands::features::home::NetworkDrive,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,6 +36,7 @@ const MAX_TOTAL_ROOTS: usize = 64;
 const QUICK_LIMIT: u32 = crate::search_ui::QUICK_FILE_LIMIT as u32 + 1;
 const STORAGE_USAGE_INTERVAL: Duration = Duration::from_secs(3);
 const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+const NTFS_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const RETIRED_INDEX_DIRECTORIES: [&str; 3] = ["compact-product-v1", "search-v4", "search-v4-fresh-r08"];
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -39,6 +44,9 @@ static REFRESH_NETWORK_DRIVES: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<View> = Mutex::new(View::new());
 static COMMANDS: OnceLock<SyncSender<Command>> = OnceLock::new();
 static PREFERENCES_RELOAD: Mutex<Option<IndexPreferences>> = Mutex::new(None);
+static NTFS_CTL_BUSY: AtomicBool = AtomicBool::new(false);
+static NTFS_CTL_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static NTFS_PROBE_NOW: AtomicBool = AtomicBool::new(false);
 
 fn default_network_policy() -> RefreshPolicy {
     RefreshPolicy::NetworkEvery6Hours
@@ -70,6 +78,38 @@ enum Command {
     RebuildNtfs(PathBuf, isize),
     Retry(PathBuf),
     SetLocation(PathBuf),
+    ReloadNtfsService,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NtfsServiceMode {
+    DirectAdmin,
+    Running,
+    Stopped,
+    #[default]
+    NotInstalled,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NtfsServiceView {
+    pub mode: NtfsServiceMode,
+    pub busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl NtfsServiceView {
+    const fn new() -> Self {
+        Self {
+            mode: NtfsServiceMode::NotInstalled,
+            busy: false,
+            service_pid: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +128,8 @@ pub(super) struct View {
     pub storage_parent: Option<PathBuf>,
     pub started: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub ntfs_service: NtfsServiceView,
 }
 
 impl View {
@@ -102,6 +144,7 @@ impl View {
             storage_parent: None,
             started: false,
             error: None,
+            ntfs_service: NtfsServiceView::new(),
         }
     }
 }
@@ -148,6 +191,8 @@ pub(super) struct Source {
     pub last_synced_unix_ms: Option<u64>,
     #[serde(default)]
     pub refresh_policy: RefreshPolicy,
+    #[serde(default)]
+    pub ntfs_mode: NtfsIndexMode,
 }
 
 pub(super) fn enable() {
@@ -269,6 +314,75 @@ pub(super) fn set_location(path: PathBuf) -> Result<(), String> {
     send(Command::SetLocation(path))
 }
 
+/// Trigger one-time UAC elevation to install & start `FilesMateNtfsService` in the background.
+pub(super) fn enable_ntfs_service(owner_hwnd: isize) -> Result<(), String> {
+    run_ntfs_service_control(owner_hwnd, true)
+}
+
+/// Trigger one-time UAC elevation to stop & uninstall `FilesMateNtfsService` in the background.
+pub(super) fn disable_ntfs_service(owner_hwnd: isize) -> Result<(), String> {
+    run_ntfs_service_control(owner_hwnd, false)
+}
+
+fn run_ntfs_service_control(owner_hwnd: isize, enable: bool) -> Result<(), String> {
+    if NTFS_CTL_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("NTFS 服务操作正在进行中，请稍候".into());
+    }
+    *NTFS_CTL_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut cur = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        cur.ntfs_service.busy = true;
+        cur.ntfs_service.error = None;
+    }
+    CHANGED.store(true, Ordering::Release);
+    thread::Builder::new()
+        .name("fm-ntfs-service-ctl".into())
+        .spawn(move || {
+            let outcome = if enable {
+                ntfs_service::install_and_start_elevated(owner_hwnd)
+            } else {
+                ntfs_service::uninstall_elevated(owner_hwnd)
+            };
+            let err = outcome.err();
+            if let Some(msg) = &err {
+                crate::diagnostics::append(crate::diagnostics::Log::Index, msg);
+            }
+            *NTFS_CTL_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = err;
+            NTFS_CTL_BUSY.store(false, Ordering::Release);
+            NTFS_PROBE_NOW.store(true, Ordering::Release);
+            if enable {
+                let _ = send(Command::ReloadNtfsService);
+            }
+        })
+        .map_err(|e| {
+            NTFS_CTL_BUSY.store(false, Ordering::Release);
+            format!("无法启动 NTFS 服务控制线程：{e}")
+        })?;
+    Ok(())
+}
+
+fn current_ntfs_service_view() -> NtfsServiceView {
+    let status = ntfs_service::probe_status();
+    let (mode, service_pid) = match status {
+        ServiceStatus::DirectAdmin => (NtfsServiceMode::DirectAdmin, None),
+        ServiceStatus::Running { pid } => (NtfsServiceMode::Running, (pid != 0).then_some(pid)),
+        ServiceStatus::Stopped => (NtfsServiceMode::Stopped, None),
+        ServiceStatus::NotInstalled => (NtfsServiceMode::NotInstalled, None),
+    };
+    NtfsServiceView {
+        mode,
+        busy: NTFS_CTL_BUSY.load(Ordering::Acquire),
+        service_pid,
+        error: NTFS_CTL_ERROR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    }
+}
+
 fn send(command: Command) -> Result<(), String> {
     COMMANDS
         .get()
@@ -370,6 +484,8 @@ fn run(
     let mut published = Vec::new();
     let mut coverage = false;
     let mut next_usage = Instant::now();
+    let mut next_ntfs_probe = Instant::now();
+    let mut cached_ntfs_view = current_ntfs_service_view();
     let mut retired_cleanup_started = false;
     let mut measured_usage = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
@@ -379,6 +495,17 @@ fn run(
             view.network_drives = drives;
             publish_view(view.clone());
         }
+        if NTFS_PROBE_NOW.swap(false, Ordering::AcqRel) || Instant::now() >= next_ntfs_probe {
+            cached_ntfs_view = current_ntfs_service_view();
+            next_ntfs_probe = Instant::now() + NTFS_PROBE_INTERVAL;
+        } else {
+            cached_ntfs_view.busy = NTFS_CTL_BUSY.load(Ordering::Acquire);
+            cached_ntfs_view.error = NTFS_CTL_ERROR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
+        view.ntfs_service = cached_ntfs_view.clone();
         let changed = PREFERENCES_RELOAD.lock().unwrap_or_else(|error| error.into_inner()).take();
         if let Some(changed) = changed {
             apply |= preferences.roots != changed.roots
@@ -396,7 +523,12 @@ fn run(
             measured_usage.clear();
             next_usage = Instant::now();
             let location = storage_location(parent.as_deref(), settings, data);
-            view = View { location: Some(location.clone()), storage_parent: parent.clone(), ..View::default() };
+            view = View {
+                location: Some(location.clone()),
+                storage_parent: parent.clone(),
+                ntfs_service: cached_ntfs_view.clone(),
+                ..View::default()
+            };
             publish_view(view.clone());
             let result = (|| {
                 view.drives = fm_platform_windows::shell_commands::features::home::local_fixed_drives()?;
@@ -499,6 +631,7 @@ fn run(
                     offline: source.offline,
                     last_synced_unix_ms: source.last_synced_unix_ms,
                     refresh_policy: source.refresh_policy,
+                    ntfs_mode: source.ntfs_mode,
                 }
             }).chain(unavailable.iter().cloned()).collect();
         }
@@ -529,6 +662,18 @@ fn run(
                     parent = Some(path);
                     Ok(())
                 })(),
+                Command::ReloadNtfsService => {
+                    cached_ntfs_view = current_ntfs_service_view();
+                    next_ntfs_probe = Instant::now() + NTFS_PROBE_INTERVAL;
+                    view.ntfs_service = cached_ntfs_view.clone();
+                    if matches!(
+                        cached_ntfs_view.mode,
+                        NtfsServiceMode::Running | NtfsServiceMode::DirectAdmin
+                    ) {
+                        apply = true;
+                    }
+                    Ok(())
+                }
             };
             view.error = result.err();
             if let Some(error) = &view.error {
@@ -676,7 +821,7 @@ fn unavailable_source(root: &Path) -> Source {
         indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
         network: false, offline: false, last_synced_unix_ms: None,
-        refresh_policy: RefreshPolicy::LocalRealtime }
+        refresh_policy: RefreshPolicy::LocalRealtime, ntfs_mode: NtfsIndexMode::Standard }
 }
 
 fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
@@ -686,7 +831,8 @@ fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
         indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
         network: true, offline: true, last_synced_unix_ms: None,
-        refresh_policy: if policy.is_network() { policy } else { RefreshPolicy::NetworkEvery6Hours } }
+        refresh_policy: if policy.is_network() { policy } else { RefreshPolicy::NetworkEvery6Hours },
+        ntfs_mode: NtfsIndexMode::Standard }
 }
 
 fn path_key(path: &Path) -> String {

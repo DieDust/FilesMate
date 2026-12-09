@@ -5,6 +5,122 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const BUFFER_BYTES: usize = 256 * 1024;
+pub const MFT_ENUM_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Encode a UTF-16 filename slice into FilesMate's `PostingLayout::Compact` wire/storage
+/// representation: direct UTF-8 for valid Unicode, or `0xFF` + LE UTF-16 bytes for
+/// filenames containing unpaired surrogates. Returns `false` if empty or invalid path char.
+pub fn encode_utf16_compact(units: &[u16], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if units.is_empty() {
+        return false;
+    }
+    let mut ascii_only = true;
+    for &u in units {
+        if matches!(u, 0 | 47 | 92 | 58) {
+            return false;
+        }
+        if u >= 0x80 {
+            ascii_only = false;
+        }
+    }
+    if ascii_only {
+        out.reserve(units.len());
+        for &u in units {
+            out.push(u as u8);
+        }
+        return true;
+    }
+    let mut buf = [0u8; 4];
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok(ch) => out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes()),
+            Err(_) => {
+                out.clear();
+                out.reserve(1 + units.len() * 2);
+                out.push(0xff);
+                for &u in units {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                return true;
+            }
+        }
+    }
+    !out.is_empty()
+}
+
+/// Zero-allocation parser for `FSCTL_ENUM_USN_DATA` and `FSCTL_READ_USN_JOURNAL` buffers
+/// (up to `MFT_ENUM_BUFFER_BYTES`). Calls `visit(file_frn, parent_frn, usn, reason, attrs, name_utf16)`.
+pub fn parse_raw_records(
+    bytes: &[u8],
+    mut visit: impl FnMut(u64, u64, i64, u32, u32, &[u16]) -> io::Result<()>,
+) -> io::Result<u64> {
+    if bytes.len() < 8 || bytes.len() > MFT_ENUM_BUFFER_BYTES {
+        return Err(invalid("NTFS response buffer outside budget"));
+    }
+    let next = u64_at(bytes, 0);
+    let mut offset = 8;
+    let mut units = [0u16; 260];
+    while offset < bytes.len() {
+        if bytes.len() - offset < 8 {
+            return Err(invalid("truncated USN header"));
+        }
+        let length = u32_at(bytes, offset) as usize;
+        if length < 60 || length % 8 != 0 || length > bytes.len() - offset {
+            return Err(invalid("invalid USN record length"));
+        }
+        let b = &bytes[offset..offset + length];
+        let major = u16_at(b, 4);
+        let (file, parent, usn, reason, attrs, nlen, noff, minimum) = match major {
+            2 => (
+                u64_at(b, 8),
+                u64_at(b, 16),
+                i64_at(b, 24),
+                u32_at(b, 40),
+                u32_at(b, 52),
+                u16_at(b, 56) as usize,
+                u16_at(b, 58) as usize,
+                60,
+            ),
+            3 if length >= 76 && u64_at(b, 16) == 0 && u64_at(b, 32) == 0 => (
+                u64_at(b, 8),
+                u64_at(b, 24),
+                i64_at(b, 40),
+                u32_at(b, 56),
+                u32_at(b, 68),
+                u16_at(b, 72) as usize,
+                u16_at(b, 74) as usize,
+                76,
+            ),
+            _ => {
+                return Err(invalid(
+                    "unsupported USN major version or 128-bit identity; enumeration required",
+                ));
+            }
+        };
+        if nlen == 0 || nlen % 2 != 0 || noff < minimum || noff > length || nlen > length - noff {
+            return Err(invalid("invalid USN filename bounds"));
+        }
+        let char_count = nlen / 2;
+        if char_count <= units.len() {
+            for (dst, chunk) in units[..char_count]
+                .iter_mut()
+                .zip(b[noff..noff + nlen].chunks_exact(2))
+            {
+                *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+            visit(file, parent, usn, reason, attrs, &units[..char_count])?;
+        } else {
+            let mut wide = Vec::with_capacity(char_count);
+            for chunk in b[noff..noff + nlen].chunks_exact(2) {
+                wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            visit(file, parent, usn, reason, attrs, &wide)?;
+        }
+        offset += length;
+    }
+    Ok(next)
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Volume {
     pub mount: PathBuf,
@@ -350,9 +466,49 @@ mod native {
     pub struct Reader {
         pub volume: Volume,
         file: File,
+        overlapped: bool,
     }
+    #[repr(C)]
+    struct RawOverlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut std::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            attrs: *const std::ffi::c_void,
+            manual_reset: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const *mut std::ffi::c_void,
+            wait_all: i32,
+            timeout_ms: u32,
+        ) -> u32;
+        fn GetOverlappedResult(
+            file: *mut std::ffi::c_void,
+            overlapped: *mut RawOverlapped,
+            bytes: *mut u32,
+            wait: i32,
+        ) -> i32;
+        fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *mut RawOverlapped) -> i32;
+    }
+
     impl Reader {
         pub fn open(path: &Path) -> io::Result<Self> {
+            Self::open_inner(path, false)
+        }
+        pub fn open_overlapped(path: &Path) -> io::Result<Self> {
+            Self::open_inner(path, true)
+        }
+        fn open_inner(path: &Path, overlapped: bool) -> io::Result<Self> {
+            const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
             let volume = volume(path)?;
             if volume.filesystem.to_uppercase() != "NTFS" {
                 return Err(io::Error::new(
@@ -360,21 +516,194 @@ mod native {
                     "non-NTFS volume uses enumeration",
                 ));
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .access_mode(0x80000000)
-                .share_mode(7)
-                .open(volume.guid.trim_end_matches('\\'))?;
-            Ok(Self { volume, file })
+            let mut opts = OpenOptions::new();
+            opts.read(true).access_mode(0x80000000).share_mode(7);
+            if overlapped {
+                opts.custom_flags(FILE_FLAG_OVERLAPPED);
+            }
+            let file = opts.open(volume.guid.trim_end_matches('\\'))?;
+            Ok(Self { volume, file, overlapped })
+        }
+        fn ioctl_into(
+            &self,
+            code: u32,
+            input: &[u8],
+            out: &mut [u8],
+            cancel_event: Option<*mut std::ffi::c_void>,
+        ) -> io::Result<usize> {
+            if !self.overlapped {
+                return Ok(control(&self.file, code, input, out)?.len());
+            }
+            const ERROR_IO_PENDING: i32 = 997;
+            const WAIT_OBJECT_0: u32 = 0;
+            let ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if ev.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            struct EventGuard(*mut std::ffi::c_void);
+            impl Drop for EventGuard {
+                fn drop(&mut self) {
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+            let _guard = EventGuard(ev);
+            let mut ov = RawOverlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                event: ev,
+            };
+            let mut size = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.file.as_raw_handle(),
+                    code,
+                    input.as_ptr(),
+                    input.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                    &mut size,
+                    (&mut ov as *mut RawOverlapped).cast(),
+                )
+            };
+            if ok != 0 {
+                return Ok(size as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+                return Err(err);
+            }
+            let wait_res = if let Some(stop) = cancel_event {
+                let handles = [ev, stop];
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) }
+            } else {
+                let handles = [ev];
+                unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, u32::MAX) }
+            };
+            if wait_res == WAIT_OBJECT_0 + 1 {
+                unsafe {
+                    CancelIoEx(self.file.as_raw_handle(), &mut ov);
+                    GetOverlappedResult(self.file.as_raw_handle(), &mut ov, &mut size, 1);
+                }
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "NTFS IO cancelled"));
+            }
+            let done = unsafe {
+                GetOverlappedResult(self.file.as_raw_handle(), &mut ov, &mut size, 1)
+            };
+            if done == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(size as usize)
         }
         fn control(&self, code: u32, input: &[u8]) -> io::Result<Vec<u8>> {
             let mut out = vec![0; BUFFER_BYTES];
-            let size = control(&self.file, code, input, &mut out)?.len();
+            let size = self.ioctl_into(code, input, &mut out, None)?;
             out.truncate(size);
             Ok(out)
         }
         pub fn journal(&self) -> io::Result<Journal> {
-            query_journal(&self.file)
+            self.journal_with_capacity().map(|(j, _)| j)
+        }
+        pub fn journal_with_capacity(&self) -> io::Result<(Journal, u64)> {
+            let mut out = [0u8; 128];
+            let size = self.ioctl_into(QUERY_USN_JOURNAL, &[], &mut out, None)?;
+            let bytes = out.get(..size).ok_or_else(|| invalid("NTFS journal response overflow"))?;
+            Ok((parse_journal(bytes)?, u64_at(bytes, 40)))
+        }
+        pub fn root_frn(&self) -> io::Result<u64> {
+            let dir = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode(7)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(&self.volume.mount)?;
+            let id = crate::identity(&dir)?;
+            if id.volume != self.volume.serial {
+                return Err(invalid("NTFS root directory volume mismatch"));
+            }
+            Ok(id.object)
+        }
+        /// Single-pass high-throughput MFT enumeration via `FSCTL_ENUM_USN_DATA` (2 MiB buffer,
+        /// zero per-record heap allocations). Streams `(frn, parent_frn, attributes, utf16_name)`.
+        pub fn enumerate_raw(
+            &self,
+            high_usn: i64,
+            cancel_event: Option<*mut std::ffi::c_void>,
+            mut on_page: impl FnMut() -> io::Result<()>,
+            mut on_record: impl FnMut(u64, u64, u32, &[u16]) -> io::Result<()>,
+        ) -> io::Result<()> {
+            const FSCTL_ENUM_USN_DATA: u32 = 0x900b3;
+            const ERROR_HANDLE_EOF: i32 = 38;
+            let mut out = vec![0u8; MFT_ENUM_BUFFER_BYTES];
+            let mut start: u64 = 0;
+            let mut input = [0u8; 24];
+            input[8..16].copy_from_slice(&0i64.to_le_bytes());
+            input[16..24].copy_from_slice(&high_usn.to_le_bytes());
+            loop {
+                on_page()?;
+                input[0..8].copy_from_slice(&start.to_le_bytes());
+                let size = match self.ioctl_into(FSCTL_ENUM_USN_DATA, &input, &mut out, cancel_event) {
+                    Ok(sz) => sz,
+                    Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                if size <= 8 {
+                    return Ok(());
+                }
+                let mut count = 0usize;
+                let next = parse_raw_records(&out[..size], |file, parent, _, _, attrs, name| {
+                    count += 1;
+                    on_record(file, parent, attrs, name)
+                })?;
+                if count == 0 {
+                    return Ok(());
+                }
+                if next <= start {
+                    return Err(invalid("MFT cursor did not advance"));
+                }
+                start = next;
+            }
+        }
+        /// Privileged `FSCTL_READ_USN_JOURNAL` with full filenames, optional kernel-pushed wait
+        /// (`wait_ms > 0` sets `BytesToWaitFor = 1` + `Timeout` so NTFS wakes instantly on any change),
+        /// and overlapped cancel support via `cancel_event`.
+        pub fn read_usn_raw(
+            &self,
+            start_usn: i64,
+            journal_id: u64,
+            reason_mask: u32,
+            wait_ms: u32,
+            cancel_event: Option<*mut std::ffi::c_void>,
+            out_buf: &mut Vec<u8>,
+            mut on_record: impl FnMut(u64, u64, i64, u32, u32, &[u16]) -> io::Result<()>,
+        ) -> io::Result<i64> {
+            const FSCTL_READ_USN_JOURNAL: u32 = 0x900bb;
+            if start_usn < 0 {
+                return Err(invalid("negative journal cursor"));
+            }
+            if out_buf.len() < BUFFER_BYTES {
+                out_buf.resize(BUFFER_BYTES, 0);
+            }
+            let timeout_100ns = u64::from(wait_ms).saturating_mul(10_000);
+            let bytes_to_wait: u64 = if wait_ms > 0 { 1 } else { 0 };
+            let mut input = [0u8; 40];
+            input[0..8].copy_from_slice(&start_usn.to_le_bytes());
+            input[8..12].copy_from_slice(&reason_mask.to_le_bytes());
+            input[12..16].copy_from_slice(&0u32.to_le_bytes()); // ReturnOnlyOnClose = 0 (real-time!)
+            input[16..24].copy_from_slice(&timeout_100ns.to_le_bytes());
+            input[24..32].copy_from_slice(&bytes_to_wait.to_le_bytes());
+            input[32..40].copy_from_slice(&journal_id.to_le_bytes());
+            let size = self.ioctl_into(FSCTL_READ_USN_JOURNAL, &input, out_buf, cancel_event)?;
+            if size < 8 {
+                return Err(invalid("truncated USN journal reply"));
+            }
+            let next_u64 = parse_raw_records(&out_buf[..size], |f, p, u, r, a, n| {
+                on_record(f, p, u, r, a, n)
+            })?;
+            if next_u64 > i64::MAX as u64 || (next_u64 as i64) < start_usn {
+                return Err(invalid("journal cursor rolled back"));
+            }
+            Ok(next_u64 as i64)
         }
         pub fn file_layout(&self, include: impl Fn(u32) -> bool,
             mut page: impl FnMut() -> io::Result<()>, mut visit: impl FnMut(LayoutName) -> io::Result<()>) -> io::Result<()>

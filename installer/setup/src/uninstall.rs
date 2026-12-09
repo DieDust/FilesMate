@@ -52,6 +52,15 @@ pub(crate) fn run(env: &Environment, channel: Channel, target: &Path) -> Result<
     let registration = Registration::new(env, channel);
     let snapshot = registration.snapshot(target)?;
 
+    let ntfs_service_exe = target.join("filesmate-ntfs-service.exe");
+    if env.fixture.is_none() && ntfs_service_exe.is_file() {
+        // Best-effort stop & remove the optional read-only NTFS metadata service if installed.
+        let _ = Command::new(&ntfs_service_exe)
+            .arg("--uninstall")
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .status();
+    }
+
     let main_exe = target.join(MAIN);
     if env.fixture.is_none() && executables.iter().any(|image| same_path(image, &main_exe)) {
         let result = Command::new(main_exe)

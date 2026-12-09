@@ -1,6 +1,8 @@
 use super::*;
 use crate::{native_search_runtime as runtime, settings_tab::management::Action, ui_elided_label, ui_style};
-use fm_index::native_filename_index::{LiveBuildMethod, LiveCheck, LiveJournalStage, LivePhase, RefreshPolicy};
+use fm_index::native_filename_index::{
+    LiveBuildMethod, LiveCheck, LiveJournalStage, LivePhase, NtfsIndexMode, RefreshPolicy,
+};
 use fm_platform_windows::accessibility::Role;
 use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
 use std::path::Path;
@@ -10,6 +12,8 @@ const STORAGE_TITLE: u64 = CONTROL + 96;
 const STORAGE_PATH: u64 = CONTROL + 97;
 const STORAGE_USAGE: u64 = CONTROL + 98;
 const REQUEST_NOTICE: u64 = CONTROL + 102;
+const NTFS_SERVICE_BUTTON: u64 = CONTROL + 110;
+const NTFS_SERVICE_STATUS: u64 = CONTROL + 111;
 const NAS_ADD_BUTTON: u64 = CONTROL + 300;
 const NAS_PICK_BUTTON: u64 = CONTROL + 301;
 const NAS_MAP_BUTTON: u64 = CONTROL + 302;
@@ -320,9 +324,11 @@ impl Browser {
                 scope_sub,
                 0x7c5fd4,
             ));
+        let ntfs_card = self.render_ntfs_service_card(width, &view, frame, window, cx);
         let nas_section = self.render_nas_index_section(width, &view, writable, cx);
         div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
             .child(kpi_strip)
+            .child(ntfs_card)
             .child(location)
             .child(self.settings_divider(cx))
             .child(scope)
@@ -340,6 +346,163 @@ impl Browser {
                     || !view.drives.iter().any(|drive| same_path(drive, &source.root));
                 self.render_native_index_source(index, source, custom, writable, width, frame, window, cx)
             }))
+            .into_any_element()
+    }
+
+    fn render_ntfs_service_card(
+        &self,
+        width: f32,
+        view: &runtime::View,
+        frame: &semantic::Frame,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let d = self.settings_design(cx);
+        let theme = self.theme.read(cx).clone();
+        let radii = ui_style::CornerRadii::new(&theme);
+        let svc = &view.ntfs_service;
+        let (badge_text, badge_color, dot_color, btn_label, enable_action) = match svc.mode {
+            runtime::NtfsServiceMode::DirectAdmin => (
+                "管理员直连 · MFT + USN 极速模式",
+                0x16a34a_u32,
+                0x16a34a_u32,
+                None,
+                false,
+            ),
+            runtime::NtfsServiceMode::Running => (
+                "极速服务运行中 · MFT 秒建 + USN 实时同步",
+                0x16a34a_u32,
+                0x16a34a_u32,
+                Some("停用并卸载服务"),
+                false,
+            ),
+            runtime::NtfsServiceMode::Stopped => (
+                "服务已安装（未运行）· 当前为标准模式",
+                0xc88a1e_u32,
+                0xc88a1e_u32,
+                Some("启动极速服务"),
+                true,
+            ),
+            runtime::NtfsServiceMode::NotInstalled => (
+                "标准兼容模式 · 可启用 NTFS 极速服务",
+                theme.muted,
+                theme.muted,
+                Some("启用 NTFS 极速服务"),
+                true,
+            ),
+        };
+        let active_btn_label = if svc.busy {
+            Some("正在配置服务…")
+        } else {
+            btn_label
+        };
+        let action_width = active_btn_label
+            .map(|label| {
+                let kind = if enable_action && !svc.busy {
+                    Action::Primary
+                } else {
+                    Action::Secondary
+                };
+                self.settings_management_button_width(label, kind, window, cx)
+            })
+            .unwrap_or(0.);
+        let card_inner = (width - 26.).max(0.);
+        let layout = d.content_row(card_inner, action_width);
+
+        let desc = "只读 NTFS 元数据服务（与 Everything 同源原理）：全盘 MFT 单遍秒级建索引、USN 日志毫秒级增量同步、内存合并延迟落盘以减少硬盘读写损耗；仅首次启用需一次 UAC 授权。";
+        let header_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot_color)))
+            .child(self.settings_subtitle("NTFS 极速索引引擎", cx).flex_none().whitespace_nowrap())
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px(px(6.5))
+                    .py(px(1.5))
+                    .rounded(px(99.))
+                    .bg(rgba((badge_color << 8) | 0x1c))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(badge_color))
+                    .child(badge_text),
+            );
+        let text_col = div().flex_1().min_w_0().child(semantic::element(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(header_row)
+                .child(self.settings_note(desc, cx).w_full().min_w_0())
+                .children(svc.error.as_ref().map(|err| {
+                    self.settings_note(err, cx)
+                        .w_full()
+                        .min_w_0()
+                        .text_color(rgb(theme.danger))
+                })),
+            NTFS_SERVICE_STATUS,
+            1,
+            Role::Label,
+            format!("NTFS 极速索引引擎 · {badge_text}"),
+            None,
+            None,
+            frame,
+        ));
+        let action_btn = active_btn_label.map(|label| {
+            let kind = if enable_action && !svc.busy {
+                Action::Primary
+            } else {
+                Action::Secondary
+            };
+            self.settings_management_button(
+                NTFS_SERVICE_BUTTON,
+                label,
+                kind,
+                !svc.busy,
+                move |host, cx| {
+                    let hwnd = host.native_handle;
+                    let res = if enable_action {
+                        runtime::enable_ntfs_service(hwnd)
+                    } else {
+                        runtime::disable_ntfs_service(hwnd)
+                    };
+                    host.show_native_index_result(res, cx);
+                },
+                cx,
+            )
+        });
+        div()
+            .id("settings-ntfs-engine-card")
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(radii.control))
+            .border_1()
+            .border_color(rgb(ui_style::blend(theme.border, theme.panel, 0.56)))
+            .bg(ui_style::surface(&theme, theme.canvas))
+            .flex()
+            .gap(px(if layout.stacked { d.card_gap / 2. } else { layout.gap }))
+            .when(layout.stacked, |row| row.flex_col())
+            .when(!layout.stacked, |row| row.items_center())
+            .child(text_col)
+            .when_some(action_btn, |row, btn| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .when(!layout.stacked, |box_| box_.justify_end())
+                        .child(btn),
+                )
+            })
             .into_any_element()
     }
 
@@ -562,6 +725,9 @@ impl Browser {
                 LivePhase::Finalizing if gap_recovery => "可搜索 · 正在核对并保存恢复结果",
                 LivePhase::Finalizing if source.ready => "正在保存校对结果",
                 LivePhase::Finalizing => "正在整理并写入索引",
+                LivePhase::Ready if source.ready && source.ntfs_mode != NtfsIndexMode::Standard => {
+                    "可搜索 · NTFS USN 实时同步"
+                }
                 LivePhase::Ready if source.ready && source.watching => "可搜索 · 实时更新",
                 LivePhase::Ready if source.ready => "可搜索 · 定期检查",
                 LivePhase::Ready => "正在加载索引",
@@ -652,6 +818,20 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0x0ea5e9))
                         .child("NAS"),
+                )
+            })
+            .when(!source.network && source.ntfs_mode != NtfsIndexMode::Standard, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(px(5.5))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(0x16a34a20))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x16a34a))
+                        .child("MFT+USN"),
                 )
             })
             .child(

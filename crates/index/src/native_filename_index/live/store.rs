@@ -310,10 +310,71 @@ pub(super) fn publish(
     let recovered = if recover_gap && let Some(start) = &checkpoint {
         layout_recovery::try_recover(&tx, scope, directory, &shared, start, progress.as_mut())?
     } else { None };
-    let bulk = if fresh && matches!(&job, Job::Full | Job::Rebuild(_))
+    let mut mft_replaced_all = false;
+    let mut mft_mode_used = None;
+    let bulk = if matches!(&job, Job::Full | Job::Rebuild(_) | Job::RecoverJournalGap)
+        && mft_baseline::ntfs_fast_available(scope).is_some()
+    {
+        if !fresh {
+            tx.execute_batch("SAVEPOINT mft_replace_all")?;
+            tx.execute_batch(
+                "DELETE FROM node_blocks;
+                 DELETE FROM block_grams;
+                 DELETE FROM block_bloom;
+                 DELETE FROM dir_frn_blocks;
+                 DELETE FROM live_dir_frns;
+                 DELETE FROM live_nodes;
+                 DELETE FROM live_tombstones;
+                 DELETE FROM packed_meta;",
+            )?;
+            match mft_baseline::try_build(&tx, scope, directory, &shared, progress.as_mut())? {
+                Some((build, mode)) => {
+                    tx.execute_batch("RELEASE mft_replace_all")?;
+                    mft_replaced_all = true;
+                    mft_mode_used = Some(mode);
+                    Some(build)
+                }
+                None => {
+                    tx.execute_batch("ROLLBACK TO mft_replace_all; RELEASE mft_replace_all")?;
+                    recovered
+                }
+            }
+        } else {
+            match mft_baseline::try_build(&tx, scope, directory, &shared, progress.as_mut())? {
+                Some((build, mode)) => {
+                    mft_mode_used = Some(mode);
+                    Some(build)
+                }
+                None => {
+                    if let Some(start) = checkpoint.clone() {
+                        layout_baseline::try_build(
+                            &tx,
+                            scope,
+                            directory,
+                            &shared,
+                            start,
+                            rebuild_layout.as_mut(),
+                            progress.as_mut(),
+                        )?
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    } else if fresh
+        && matches!(&job, Job::Full | Job::Rebuild(_))
         && let Some(start) = checkpoint.clone()
     {
-        layout_baseline::try_build(&tx, scope, directory, &shared, start, rebuild_layout.as_mut(), progress.as_mut())?
+        layout_baseline::try_build(
+            &tx,
+            scope,
+            directory,
+            &shared,
+            start,
+            rebuild_layout.as_mut(),
+            progress.as_mut(),
+        )?
     } else if !scope_changed && let Some(reader) = rebuild_layout.as_mut() {
         layout_recovery::try_rebuild(&tx, scope, directory, &shared, reader, progress.as_mut())?
     } else { recovered };
@@ -410,7 +471,9 @@ pub(super) fn publish(
     };
     let cursor_changed = prior_cursor.as_ref().map(|c| (&c.volume, cursor_key(c)))
         != cursor.as_ref().map(|c| (&c.volume, cursor_key(c)));
-    let indexed_entries = if fresh || previous_entries.is_some() {
+    let indexed_entries = if fresh || mft_replaced_all {
+        node_delta.max(0) as u64
+    } else if previous_entries.is_some() {
         previous_entries.unwrap_or(0).checked_add_signed(node_delta).ok_or("Invalid live index count")?
     } else {
         packed::count_live_entries(&tx)?
@@ -473,6 +536,9 @@ pub(super) fn publish(
     shared.edit(|mail| {
         let mail = &mut mail[index];
         mail.status.indexed_entries = Some(indexed_entries);
+        if let Some(mode) = mft_mode_used {
+            mail.status.ntfs_mode = mode;
+        }
         if let Some(ts) = synced_at {
             mail.status.last_synced_unix_ms = Some(ts);
             mail.status.offline = false;
@@ -487,7 +553,67 @@ pub(super) fn publish(
     Ok(Publication { skipped, checkpoint: cursor, observed_parents })
 }
 
-fn prepare_reconciliation(db: &Connection) -> Result<()> {
+/// Atomically flush an accumulated in-memory `LiveOverlay` into SQLite in one transaction.
+pub(super) fn flush_overlay(
+    scope: &Scope,
+    index: usize,
+    shared: &Shared,
+    flush: &overlay::OverlayFlush,
+) -> Result<()> {
+    let directory = scope.inspect_root()?;
+    let (mut db, fresh) = writer_connection(scope, directory)?;
+    if fresh {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut saved) = persisted(&tx)? else {
+        return Ok(());
+    };
+    if !compatible(&saved, scope, directory) {
+        return Err("Native index source changed before overlay flush".into());
+    }
+    let stats = if flush.has_structural_changes() {
+        mft_baseline::apply_overlay_flush_tx(&tx, scope, shared, &saved, flush)?
+    } else {
+        mft_baseline::OverlayFlushStats {
+            node_delta: 0,
+            changed: false,
+        }
+    };
+    let next_entries = saved
+        .indexed_entries
+        .unwrap_or(0)
+        .saturating_add_signed(stats.node_delta);
+    if stats.changed {
+        saved.revision = saved
+            .revision
+            .checked_add(1)
+            .ok_or("Native index revision overflow")?;
+    }
+    saved.indexed_entries = Some(next_entries);
+    if let Source::Live { journal_volume, .. } = &mut saved.source {
+        *journal_volume = Some(flush.cursor.volume.clone());
+    }
+    saved.checkpoint = Some(Checkpoint {
+        journal_id: flush.cursor.journal_id,
+        next_usn: flush.cursor.next_usn,
+    });
+    write_state(&tx, &saved)?;
+    if scope.inspect_root()? != directory {
+        return Err("Native index source changed during overlay flush".into());
+    }
+    let posting_backlog = packed::delta_count(&tx)?;
+    tx.commit()?;
+    shared.edit(|mail| {
+        if let Some(mail) = mail.get_mut(index) {
+            mail.status.indexed_entries = Some(next_entries);
+            mail.set_posting_backlog(posting_backlog, Instant::now());
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn prepare_reconciliation(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS live_seen (
             parent INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (parent, id)
@@ -498,7 +624,7 @@ fn prepare_reconciliation(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn saved_cursor(state: &State) -> Option<Cursor> {
+pub(super) fn saved_cursor(state: &State) -> Option<Cursor> {
     let Source::Live {
         journal_volume: Some(volume),
         ..
@@ -514,16 +640,16 @@ fn saved_cursor(state: &State) -> Option<Cursor> {
     })
 }
 
-struct ScanProgress<'a> {
+pub(super) struct ScanProgress<'a> {
     shared: &'a Shared,
     index: usize,
-    visited: u64,
+    pub(super) visited: u64,
     skipped_before: u64,
     last_report: Instant,
 }
 
 impl ScanProgress<'_> {
-    fn visit(&mut self, skipped: u64) {
+    pub(super) fn visit(&mut self, skipped: u64) {
         self.visited += 1;
         if self.visited.is_multiple_of(128)
             && self.last_report.elapsed() >= Duration::from_millis(125)
@@ -537,7 +663,7 @@ impl ScanProgress<'_> {
         self.shared.edit(|mail| mail[self.index].status.build_method = Some(method));
     }
 
-    fn publish(&self, phase: LivePhase, skipped: u64) {
+    pub(super) fn publish(&self, phase: LivePhase, skipped: u64) {
         self.shared.edit(|mail| {
             let status = &mut mail[self.index].status;
             status.phase = phase;
@@ -694,7 +820,7 @@ fn journal(db: &Connection, fresh: bool) -> Result<()> {
     Ok(())
 }
 
-fn filename_key(name: &OsStr) -> Cow<'_, [u8]> {
+pub(super) fn filename_key(name: &OsStr) -> Cow<'_, [u8]> {
     if let Some(utf8) = name.to_str() {
         return Cow::Borrowed(utf8.as_bytes());
     }
@@ -715,9 +841,9 @@ fn name_hash(bytes: &[u8]) -> i32 {
 }
 
 #[derive(Clone, Copy)]
-struct Child {
-    id: u64,
-    attributes: u32,
+pub(super) struct Child {
+    pub(super) id: u64,
+    pub(super) attributes: u32,
 }
 
 struct CachedChild {
@@ -726,7 +852,7 @@ struct CachedChild {
     seen: bool,
 }
 
-struct ChildCache {
+pub(super) struct ChildCache {
     // Ordered by the SQLite BLOB key, including case and exact UTF-16 units.
     children: Vec<CachedChild>,
     bytes: usize,
@@ -744,7 +870,7 @@ impl ChildCache {
     }
 }
 
-struct Writer<'db> {
+pub(super) struct Writer<'db> {
     db: &'db Connection,
     builder: Option<packed::PackedBuilder<'db>>,
     live_insert: Statement<'db>,
@@ -754,11 +880,14 @@ struct Writer<'db> {
     reconcile: Option<Reconcile<'db>>,
     packed_lookup: Option<packed::PackedLookup<'db>>,
     tombstones: HashSet<u64>,
+    /// Union of `tombstones` and packed node IDs currently overridden in `live_nodes`
+    /// (e.g. moved/renamed directories), so `PackedLookup` ignores stale packed locations.
+    hidden_packed: HashSet<u64>,
     max_packed_id: u64,
     recovery_catalog: Option<layout_recovery::Catalog>,
     next: u64,
-    node_delta: i64,
-    changed: bool,
+    pub(super) node_delta: i64,
+    pub(super) changed: bool,
     incomplete: bool,
 }
 
@@ -788,6 +917,7 @@ impl<'db> Reconcile<'db> {
         budget: usize,
         packed_lookup: &mut packed::PackedLookup<'db>,
         tombstones: &HashSet<u64>,
+        hidden_packed: &HashSet<u64>,
     ) -> Result<Option<ChildCache>> {
         // Charge for name allocation and spare capacity as well as live rows.
         const ITEM_BYTES: usize = size_of::<CachedChild>();
@@ -825,7 +955,7 @@ impl<'db> Reconcile<'db> {
             }
         }
         let mut exceeded = false;
-        packed_lookup.visit_children(parent, tombstones, |name_bytes, id, attributes| {
+        packed_lookup.visit_children(parent, hidden_packed, |name_bytes, id, attributes| {
             if seen_ids.contains(&id) {
                 return Ok(true);
             }
@@ -851,12 +981,13 @@ impl<'db> Reconcile<'db> {
 }
 
 impl<'db> Writer<'db> {
-    fn new(db: &'db Connection, fresh: bool) -> Result<Self> {
-        let (builder, reconcile, packed_lookup, tombstones, max_packed_id, next) = if fresh {
+    pub(super) fn new(db: &'db Connection, fresh: bool) -> Result<Self> {
+        let (builder, reconcile, packed_lookup, tombstones, hidden_packed, max_packed_id, next) = if fresh {
             (
                 Some(packed::PackedBuilder::new(db)),
                 None,
                 None,
+                HashSet::new(),
                 HashSet::new(),
                 ROOT_ID,
                 ROOT_ID + 1,
@@ -874,11 +1005,14 @@ impl<'db> Writer<'db> {
                 .checked_add(1)
                 .ok_or("Native index has exhausted its node IDs")?;
             let tombstones = packed::load_tombstones(db)?;
+            let mut hidden_packed = tombstones.clone();
+            hidden_packed.extend(packed::load_overridden_ids(db, max_packed_id)?);
             (
                 None,
                 Some(Reconcile::new(db)?),
                 Some(lookup),
                 tombstones,
+                hidden_packed,
                 max_packed_id,
                 next,
             )
@@ -889,7 +1023,12 @@ impl<'db> Writer<'db> {
             live_insert: db.prepare(
                 "INSERT INTO live_nodes (id, parent, name, folded, attributes, name_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET attributes = excluded.attributes",
+                 ON CONFLICT(id) DO UPDATE SET
+                    parent = excluded.parent,
+                    name = excluded.name,
+                    folded = excluded.folded,
+                    attributes = excluded.attributes,
+                    name_hash = excluded.name_hash",
             )?,
             live_child: db.prepare(
                 "SELECT id, attributes FROM live_nodes INDEXED BY live_nodes_children
@@ -900,6 +1039,7 @@ impl<'db> Writer<'db> {
             reconcile,
             packed_lookup,
             tombstones,
+            hidden_packed,
             max_packed_id,
             recovery_catalog: None,
             next,
@@ -909,6 +1049,22 @@ impl<'db> Writer<'db> {
         })
     }
 
+    pub(super) fn move_existing_node(
+        &mut self,
+        id: u64,
+        new_parent: u64,
+        name: &OsStr,
+        raw: &[u8],
+        attributes: u32,
+    ) -> Result<()> {
+        self.upsert_live_node(id, new_parent, name, raw, attributes)?;
+        if id <= self.max_packed_id {
+            self.hidden_packed.insert(id);
+        }
+        self.changed = true;
+        Ok(())
+    }
+
     fn finish_fresh(&mut self, shared: &Shared) -> Result<u64> {
         let Some(builder) = self.builder.take() else {
             return Ok(self.node_delta.max(0) as u64);
@@ -916,7 +1072,7 @@ impl<'db> Writer<'db> {
         builder.finish(|| shared.checkpoint())
     }
 
-    fn child(&mut self, parent: u64, name: &OsStr) -> Result<Option<Child>> {
+    pub(super) fn child(&mut self, parent: u64, name: &OsStr) -> Result<Option<Child>> {
         if self.reconcile.is_none() {
             return Ok(None);
         }
@@ -940,14 +1096,14 @@ impl<'db> Writer<'db> {
             }
         }
         if let Some(lookup) = &mut self.packed_lookup
-            && let Some((id, attributes)) = lookup.find_child(parent, name, &self.tombstones)?
+            && let Some((id, attributes)) = lookup.find_child(parent, name, &self.hidden_packed)?
         {
             return Ok(Some(Child { id, attributes }));
         }
         Ok(None)
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         parent: u64,
         name: &OsStr,
@@ -1032,9 +1188,10 @@ impl<'db> Writer<'db> {
         Ok((known.id, !physical_directory(known.attributes)))
     }
 
-    fn delete_single_node(&mut self, id: u64) -> Result<bool> {
+    pub(super) fn delete_single_node(&mut self, id: u64) -> Result<bool> {
         let deleted_live = self.live_delete.execute([id as i64])? > 0;
         let tombstoned = if id <= self.max_packed_id && self.tombstones.insert(id) {
+            self.hidden_packed.insert(id);
             self.tombstone_insert.execute([id as i64])?;
             true
         } else {
@@ -1273,6 +1430,27 @@ impl<'db> Writer<'db> {
         Ok(())
     }
 
+    pub(super) fn closest_parent_db(&mut self, scope: &Scope, path: &Path) -> Result<(u64, PathBuf)> {
+        let mut id = ROOT_ID;
+        let mut current = scope.root.root.clone();
+        let Ok(relative) = path.strip_prefix(&current) else {
+            return Ok((id, current));
+        };
+        for part in relative.components() {
+            let name = part.as_os_str();
+            let candidate = current.join(name);
+            let Some(child) = self.child(id, name)? else {
+                break;
+            };
+            if !physical_directory(child.attributes) || scope.excluded(&candidate) {
+                break;
+            }
+            id = child.id;
+            current = candidate;
+        }
+        Ok((id, current))
+    }
+
     fn closest_parent(&mut self, scope: &Scope, path: &Path) -> Result<(u64, PathBuf)> {
         let mut id = ROOT_ID;
         let mut current = scope.root.root.clone();
@@ -1297,7 +1475,7 @@ impl<'db> Writer<'db> {
         Ok((id, current))
     }
 
-    fn walk(
+    pub(super) fn walk(
         &mut self,
         scope: &Scope,
         shared: &Shared,
@@ -1402,7 +1580,7 @@ impl<'db> Writer<'db> {
     fn cache_frame(&mut self, frame: &mut Frame, budget: &mut usize) -> Result<()> {
         if self.recovery_catalog.is_none()
             && let (Some(reconcile), Some(packed)) = (&mut self.reconcile, &mut self.packed_lookup)
-            && let Some(cache) = reconcile.cache(frame.id, *budget, packed, &self.tombstones)?
+            && let Some(cache) = reconcile.cache(frame.id, *budget, packed, &self.tombstones, &self.hidden_packed)?
         {
             *budget -= cache.bytes;
             frame.cache = Some(cache);
@@ -1453,7 +1631,7 @@ impl<'db> Writer<'db> {
         }
         if let Some(packed) = &mut self.packed_lookup {
             let mut packed_children = Vec::new();
-            packed.visit_children(parent, &self.tombstones, |_, id, attrs| {
+            packed.visit_children(parent, &self.hidden_packed, |_, id, attrs| {
                 if !seen_ids.contains(&id) {
                     packed_children.push((id, attrs));
                 }
@@ -1478,7 +1656,7 @@ impl<'db> Writer<'db> {
     }
 
     /// Delete the entries a scan proved absent and their unreachable subtrees.
-    fn prune(&mut self, id: u64, all_children: bool, shared: &Shared) -> Result<()> {
+    pub(super) fn prune(&mut self, id: u64, all_children: bool, shared: &Shared) -> Result<()> {
         if self.reconcile.is_none() {
             return Ok(());
         }

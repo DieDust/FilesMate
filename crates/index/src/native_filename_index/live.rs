@@ -4,6 +4,9 @@ mod directory_listing;
 pub(super) mod io_budget;
 mod journal;
 mod legacy;
+mod mft_baseline;
+mod ntfs_usn;
+mod overlay;
 mod pacing;
 mod store;
 #[cfg(test)]
@@ -35,12 +38,12 @@ const MAX_WRITERS: usize = 2;
 const MAX_PENDING_PATHS: usize = 512;
 const MAX_PENDING_UNITS: usize = 64 * 1024;
 const MAX_PENDING_DIRECTORIES: usize = 128;
-const POSTING_MERGE_DELAY: Duration = Duration::from_secs(300);
-const POSTING_MERGE_INTERVAL: Duration = Duration::from_secs(15);
-const POSTING_MERGE_PRESSURE_INTERVAL: Duration = Duration::from_secs(3);
-const POSTING_MERGE_START: usize = 4096;
-const POSTING_MERGE_RETAIN: usize = 512;
-const POSTING_MERGE_PRESSURE: usize = 16384;
+const POSTING_MERGE_DELAY: Duration = Duration::from_secs(6 * 3600);
+const POSTING_MERGE_INTERVAL: Duration = Duration::from_secs(300);
+const POSTING_MERGE_PRESSURE_INTERVAL: Duration = Duration::from_secs(30);
+const POSTING_MERGE_START: usize = 65_536;
+const POSTING_MERGE_RETAIN: usize = 4_096;
+const POSTING_MERGE_PRESSURE: usize = 131_072;
 
 fn physical_directory(attributes: u32) -> bool {
     attributes & (DIRECTORY | REPARSE_POINT) == DIRECTORY
@@ -152,6 +155,15 @@ impl LiveRoot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NtfsIndexMode {
+    #[default]
+    Standard,
+    ServiceUsn,
+    DirectAdminUsn,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveStatus {
     pub root: PathBuf,
@@ -174,6 +186,7 @@ pub struct LiveStatus {
     pub offline: bool,
     pub last_synced_unix_ms: Option<u64>,
     pub refresh_policy: RefreshPolicy,
+    pub ntfs_mode: NtfsIndexMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +302,17 @@ impl LiveIndex {
                         .spawn(move || scan_roots(&scopes, &indices, &shared))?,
                 );
             }
+            for (index, scope) in scopes.iter().enumerate() {
+                if let Some(drive) = mft_baseline::whole_drive_letter(scope) {
+                    let shared = live.shared.clone();
+                    let scopes = scopes.clone();
+                    live.threads.push(
+                        thread::Builder::new()
+                            .name(format!("fm-ntfs-usn-{drive}"))
+                            .spawn(move || ntfs_usn::run_drive_usn_watcher(index, &scopes[index], &shared))?,
+                    );
+                }
+            }
         }
         Ok(live)
     }
@@ -372,6 +396,7 @@ pub struct LiveChanges {
 pub struct LiveChangeView {
     pub revision: u64,
     pub paths: BTreeMap<PathBuf, bool>,
+    pub moved_dirs: Vec<(PathBuf, PathBuf)>,
     pub complete: bool,
     pub memory: Option<Arc<MemoryBaseline>>,
 }
@@ -397,14 +422,26 @@ impl LiveChanges {
             Some(Batch::Paths(paths)) => Some(paths),
             _ => None,
         };
-        let paths = active.into_iter().flatten().chain(&mail.pending)
+        let mut paths: BTreeMap<PathBuf, bool> = active.into_iter().flatten().chain(&mail.pending)
             .filter_map(|(path, change)| change.present.map(|present| (path.clone(), present)))
             .collect();
+        let mut moved_dirs = Vec::new();
+        if let Some(flushing) = &mail.in_flight_overlay {
+            for mv in &flushing.moved_dirs {
+                moved_dirs.push((mv.from.clone(), mv.to.clone()));
+            }
+            for (path, op) in &flushing.paths {
+                paths.insert(path.clone(), op.is_present());
+            }
+        }
+        mail.overlay.export_view(&mut paths, &mut moved_dirs);
         LiveChangeView {
             revision: mail.revision,
             paths,
-            complete: mail.pending_directories.is_none()
-                && !matches!(mail.in_flight.as_deref(), Some(Batch::Directories(_)))
+            moved_dirs,
+            complete: (mail.overlay.active
+                || (mail.pending_directories.is_none()
+                    && !matches!(mail.in_flight.as_deref(), Some(Batch::Directories(_)))))
                 && (!mail.status.memory_ready || !mail.rescan && mail.status.watching),
             memory: mail.bootstrap.memory().cloned(),
         }
@@ -652,6 +689,9 @@ struct Mailbox {
     pending_since: Option<Instant>,
     units: usize,
     in_flight: Option<Arc<Batch>>,
+    overlay: overlay::LiveOverlay,
+    in_flight_overlay: Option<Arc<overlay::OverlayFlush>>,
+    overlay_pressure: bool,
     posting_backlog: usize,
     posting_merge_at: Option<Instant>,
 }
@@ -698,6 +738,7 @@ impl Mailbox {
                 offline: false,
                 last_synced_unix_ms: None,
                 refresh_policy: scope.root.refresh_policy,
+                ntfs_mode: NtfsIndexMode::Standard,
             },
             bootstrap: Bootstrap::Complete,
             watching: None,
@@ -715,6 +756,9 @@ impl Mailbox {
             pending_since: None,
             units: 0,
             in_flight: None,
+            overlay: overlay::LiveOverlay::default(),
+            in_flight_overlay: None,
+            overlay_pressure: false,
             posting_backlog: 0,
             posting_merge_at: None,
         }
@@ -915,6 +959,20 @@ fn watch_roots(scopes: &[Scope], shared: &Shared) {
                 }
                 continue;
             }
+            // When privileged/service NTFS USN streaming is active for this drive,
+            // release any redundant ReadDirectoryChangesW handle (0 duplicate events).
+            let ntfs_usn_active = shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())[index]
+                .overlay
+                .active;
+            if ntfs_usn_active {
+                if watch.is_some() {
+                    *watch = None;
+                }
+                continue;
+            }
             if let Some(active) = watch {
                 if active.read.cancel.is_cancelled() {
                     *watch = None;
@@ -1020,6 +1078,7 @@ enum Batch {
 
 enum Work {
     Update(Arc<Batch>, bool),
+    FlushOverlay(Arc<overlay::OverlayFlush>),
     Reconcile {
         mode: journal::Reconcile,
         watcher_initialized: bool,
@@ -1145,7 +1204,11 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
                 mail.set_posting_backlog(backlog, now);
                 if has_wal { mail.wal.inherit(now); }
             });
-        } else if !scope.is_network() && !scope.is_whole_drive() && store::can_capture(scope) {
+        } else if !scope.is_network()
+            && !scope.is_whole_drive()
+            && store::can_capture(scope)
+            && mft_baseline::ntfs_fast_available(scope).is_none()
+        {
             // A folder can publish a bounded in-memory snapshot quickly.
             // Whole drives stream to storage from the first record.
             cold.push(index);
@@ -1241,7 +1304,9 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             indices.iter().any(|&index| {
                 let mail = &state[index];
                 mail.status.scanning || mail.pending_since.is_some() || mail.merge_due(now)
-                    || mail.wal.due(now) || mail.status.ready && recovery[index].periodic_due(now, false)
+                    || mail.wal.due(now)
+                    || (mail.overlay.active && mail.overlay.should_flush(now, mail.overlay_pressure))
+                    || (!mail.overlay.active && mail.status.ready && recovery[index].periodic_due(now, false))
             })
         };
         let disk_busy = sample_disk
@@ -1313,6 +1378,8 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     mail.status.detail = None;
                     mail.status.journal_progress = None;
                     mail.clear_pending();
+                    mail.overlay.reset();
+                    mail.overlay_pressure = false;
                     let mode = if std::mem::take(&mut mail.force_full) {
                         journal::Reconcile::Forced(mail.ntfs_owner.take())
                     } else {
@@ -1322,6 +1389,19 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                         mail.active_scan = Some(fm_contracts::Cancel::default());
                     }
                     return Some(Work::Reconcile { mode, watcher_initialized, defer_full, first_local_build });
+                }
+                if mail.overlay.active {
+                    if !disk_busy && mail.overlay.should_flush(now, mail.overlay_pressure) {
+                        if let Some(flush) = mail.overlay.take_flush() {
+                            let flush = Arc::new(flush);
+                            mail.in_flight_overlay = Some(flush.clone());
+                            return Some(Work::FlushOverlay(flush));
+                        }
+                    }
+                    if !disk_busy && mail.merge_due(now) {
+                        return Some(Work::MergePostings);
+                    }
+                    return None;
                 }
                 if mail.status.ready && watches && !mail.rescan
                     && recovery[index].periodic_due(now, disk_busy)
@@ -1377,6 +1457,22 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     result
                 }
                 Work::Update(batch, false) => store::update(scope, Job::Changes(batch), index, shared.clone()),
+                Work::FlushOverlay(flush) => {
+                    let result = store::flush_overlay(scope, index, shared, &flush);
+                    shared.edit(|mailboxes| {
+                        let mail = &mut mailboxes[index];
+                        mail.in_flight_overlay = None;
+                        if result.is_ok() {
+                            mail.overlay.commit_flush(flush.cursor.clone());
+                            mail.overlay_pressure = false;
+                        } else {
+                            mail.overlay.reset();
+                            mail.overlay_pressure = false;
+                            mail.require_rescan();
+                        }
+                    });
+                    return None;
+                }
                 Work::Checkpoint => {
                     let done = store::checkpoint_wal(scope, shared).unwrap_or(false);
                     shared.edit(|mail| mail[index].wal.complete(done, Instant::now()));
@@ -1605,11 +1701,31 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
             }
         }
     }
+    // Clean shutdown: persist any dirty real-time overlay + cursor in one single
+    // transaction and truncate the WAL back to 0 bytes so idle disk footprint stays minimal.
+    let shutdown_shared = Shared {
+        stop: AtomicBool::new(false),
+        state: Mutex::new(Vec::new()),
+        wake: Condvar::new(),
+    };
     for &index in indices {
-        // A clean exit preserves any already verified, cursor-only progress.
-        // On a failed save the previous durable cursor is still usable.
         if let Some(_volume) = scopes[index].volume_work() {
-            let _ = recovery[index].save_position(&scopes[index]);
+            let pending_flush = shared.edit(|mailboxes| {
+                mailboxes[index].overlay.take_flush().map(Arc::new)
+            });
+            if let Some(flush) = pending_flush {
+                if store::flush_overlay(&scopes[index], index, &shutdown_shared, &flush).is_ok() {
+                    shared.edit(|mailboxes| {
+                        mailboxes[index].overlay.commit_flush(flush.cursor.clone());
+                    });
+                }
+            } else {
+                // A clean exit preserves any already verified, cursor-only progress.
+                let _ = recovery[index].save_position(&scopes[index]);
+            }
+            if store::has_wal(&scopes[index]) {
+                let _ = store::checkpoint_wal(&scopes[index], &shutdown_shared);
+            }
         }
     }
 }

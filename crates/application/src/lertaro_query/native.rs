@@ -321,6 +321,9 @@ impl Source {
         let mut inspected_all = true;
         let mut offered = HashSet::new();
         let mut removed = HashSet::new();
+        let moved_dirs: &[(PathBuf, PathBuf)] = pending
+            .as_ref()
+            .map_or(&[], |view| view.moved_dirs.as_slice());
         if let Some(view) = &pending {
             let mut readable = HashMap::new();
             for (path, present) in &view.paths {
@@ -366,10 +369,21 @@ impl Source {
                     result => Some(result == Some(true)),
                 }
             },
-            |candidate, name_match_known| {
+            |mut candidate, name_match_known| {
                 if !within_budget() {
                     inspected_all = false;
                     return false;
+                }
+                if !moved_dirs.is_empty() {
+                    for (from, to) in moved_dirs {
+                        if candidate.path == *from {
+                            // The moved directory itself changed name and is already served via `view.paths`.
+                            return true;
+                        }
+                        if let Ok(rel) = candidate.path.strip_prefix(from) {
+                            candidate.path = to.join(rel);
+                        }
+                    }
                 }
                 if !in_scope(&candidate.path)
                     || offered.contains(candidate.path.as_path())
