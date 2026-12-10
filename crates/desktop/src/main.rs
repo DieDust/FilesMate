@@ -3996,16 +3996,10 @@ impl Browser {
                         v.cached_rows.iter().map(|(index,_)|*index),|index|t.cache.contains_key(&index));
                     let applied_rows=v.cached_rows.len();
                     t.scan_progress.view(&v);
-                    #[cfg(windows)]
-                    let prepare_menu = active_session == Some(t.session.id) && selection_epoch_changed;
                     t.view = Some(v);
                     let owner = t.session.id;
                     let cached_after=t.cache.len();
                     self.confirm_search_page_view(owner, cx);
-                    #[cfg(windows)]
-                    if prepare_menu {
-                        self.prepare_file_context_for_selection(cx);
-                    }
                     dirty = true;
                     ui_perf.complete(cached_after,applied_rows);
                 }

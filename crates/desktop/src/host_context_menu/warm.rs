@@ -199,8 +199,8 @@ impl WarmMenu {
                 pending.roots = Some(rx);
             }
         }
-        // Passive hover stops after the filesystem check. Only a confirmed
-        // selection or right click can start third-party Shell handlers.
+        // Only an explicit menu request may run Shell handlers. QueryContextMenu
+        // can show the shared wait cursor during ordinary folder navigation.
         let roots = pending.roots.as_ref().filter(|_| pending.build_inventory && !shell_menu::helper_slot_busy()).and_then(|rx| match rx.try_recv() {
             Ok(roots) => Some(roots),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err("Shell root capture stopped".into())),
@@ -288,18 +288,6 @@ impl Browser {
             self.file_context_warm.hover = Some(HoverTarget {
                 index, key, due: Instant::now() + HOVER_DWELL,
             });
-        }
-    }
-
-    pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
-        let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
-        if view.selected == 0 {
-            if !self.file_context_requested() { self.file_context_warm.clear(); }
-            return;
-        }
-        let Some(index) = view.primary_index else { return; };
-        if let Some(key) = self.interaction_key(index) {
-            self.prepare_file_context_for_item(index, key, true, cx);
         }
     }
 
