@@ -14,6 +14,7 @@ struct Dispatch {
     errors:BTreeMap<PaneId,String>,
     interactive_last:Option<std::time::Instant>,
     interactive_until:Option<std::time::Instant>,
+    fast_poll_active:bool,
 }
 impl Global for Dispatch{}
 impl Dispatch{
@@ -30,7 +31,7 @@ impl Dispatch{
 }
 pub(crate) fn create(owner:WeakEntity<Browser>,handle:Handle,lifetime:fm_contracts::Cancel,cx:&mut App)->Result<PaneId,String>{
     if owner.upgrade().is_none(){return Err("desktop pane owner no longer exists".into())}
-    if cx.try_global::<Dispatch>().is_none(){cx.set_global(Dispatch{registry:PaneRegistry::new(),owners:BTreeMap::new(),closing:BTreeSet::new(),lifetimes:BTreeMap::new(),errors:BTreeMap::new(),interactive_last:None,interactive_until:None});}
+    if cx.try_global::<Dispatch>().is_none(){cx.set_global(Dispatch{registry:PaneRegistry::new(),owners:BTreeMap::new(),closing:BTreeSet::new(),lifetimes:BTreeMap::new(),errors:BTreeMap::new(),interactive_last:None,interactive_until:None,fast_poll_active:false});}
     let mut g=cx.global_mut::<Dispatch>();let id=g.registry.create(handle).map_err(|e|e.to_string())?;g.owners.insert(id,owner);g.lifetimes.insert(id,lifetime);Ok(id)
 }
 pub(crate) fn navigate(id:PaneId,intent:Intent,cx:&mut App)->Result<(),String>{
@@ -75,7 +76,42 @@ pub(crate) fn errors(cx:&App)->Vec<(PaneId,String)>{cx.try_global::<Dispatch>().
 const INTERACTIVE_POLL_FLOOR:std::time::Duration=std::time::Duration::from_millis(16);
 const INTERACTIVE_BURST:std::time::Duration=std::time::Duration::from_secs(2);
 fn arm_interactive(cx:&mut App){
-    cx.global_mut::<Dispatch>().interactive_until=Some(std::time::Instant::now()+INTERACTIVE_BURST);
+    let should_burst = {
+        let g = cx.global_mut::<Dispatch>();
+        g.interactive_until=Some(std::time::Instant::now()+INTERACTIVE_BURST);
+        if g.fast_poll_active {
+            false
+        } else {
+            g.fast_poll_active = true;
+            true
+        }
+    };
+    if should_burst {
+        // Low-latency micro-burst after interactive navigation/commands so fast local
+        // NTFS folders (<3ms I/O) render immediately instead of waiting on a 25ms/100ms poll tick.
+        cx.spawn(async move |cx| {
+            for delay_ms in [1u64, 2, 4, 8, 12] {
+                cx.background_executor().timer(std::time::Duration::from_millis(delay_ms)).await;
+                let keep = cx.update(|cx| {
+                    poll(cx);
+                    is_interactive(cx)
+                }).unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+            let _ = cx.update(|cx| {
+                if cx.try_global::<Dispatch>().is_some() {
+                    cx.global_mut::<Dispatch>().fast_poll_active = false;
+                }
+            });
+        }).detach();
+    }
+}
+pub(crate) fn is_interactive(cx:&App)->bool {
+    cx.try_global::<Dispatch>().is_some_and(|g| {
+        !g.registry.is_empty() && g.interactive_until.is_some_and(|until| std::time::Instant::now() < until)
+    })
 }
 fn interactive_due(last:Option<std::time::Instant>,until:Option<std::time::Instant>,now:std::time::Instant)->bool {
     until.is_some_and(|until|now<until) &&

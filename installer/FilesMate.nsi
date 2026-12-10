@@ -1,7 +1,7 @@
 Unicode True
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+SetCompressorDictSize 64
 ShowInstDetails nevershow
 
 !include "MUI2.nsh"

@@ -860,6 +860,7 @@ struct Tab {
     pending_directory_startup: Option<directory_startup::Pending>,
     pending_tab_admission: Option<tab_admission::Pending>,
     top_pinned: bool,
+    custom_title: Option<String>,
     last_top_activity: Instant,
     panes: workspace_host::PaneState,
     home_pane_return_session: Option<u64>,
@@ -1204,6 +1205,7 @@ struct Browser {
     settings_query: Entity<input::Input>,
     pin_edit: Option<u64>,
     selected_pin: Option<u64>,
+    top_tab_rename: Option<(u64, Entity<input::Input>)>,
     functionality: host_functionality::State,
     collection: host_collection::State,
     lock_owners: Option<host_lock_owners::State>,
@@ -1744,7 +1746,11 @@ impl Browser {
                     .then(std::time::Instant::now);
                 let interval = {
                     let idle = s
-                        .update(cx, |s, _| {
+                        .update(cx, |s, cx| {
+                            #[cfg(feature = "experimental-compact-index")]
+                            if pane_dispatch::is_interactive(cx) {
+                                return false;
+                            }
                             s.native_drag.is_none()
                                 && s.pending_operations.is_empty()
                                 && s.tabs.iter().all(|t| {
@@ -1856,6 +1862,7 @@ impl Browser {
             settings_query,
             pin_edit: None,
             selected_pin: None,
+            top_tab_rename: None,
             functionality: Default::default(),
             collection: host_collection::State::new(cx.focus_handle()),
             lock_owners: None,
@@ -2003,6 +2010,7 @@ impl Browser {
             pending_directory_startup: None,
             pending_tab_admission: None,
             top_pinned: saved.is_some_and(|tab| tab.pinned),
+            custom_title: None,
             last_top_activity: Instant::now(),
             panes: Default::default(),
             home_pane_return_session: None,
@@ -2626,6 +2634,87 @@ impl Browser {
         }
         cx.notify();
     }
+    pub(crate) fn begin_top_tab_rename(&mut self, session: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
+            return;
+        };
+        let caption = self.tabs[index].page_label(cx);
+        let input = cx.new(|cx| {
+            let mut field = input::Input::new(
+                fm_settings::localization::tr("workspace.pane_tab.title"),
+                self.theme.clone(),
+                cx,
+            );
+            field.role = input::InputRole::InlineName;
+            field.inline_name_size = Some(chrome_ui::TAB_TITLE_SIZE);
+            field.buffer.text = caption;
+            field.select_all();
+            field
+        });
+        cx.subscribe(&input, |s, field, _: &input::Submitted, cx| {
+            s.finish_top_tab_rename(field.entity_id(), true, cx);
+        })
+        .detach();
+        cx.subscribe(&input, |s, field, _: &input::Cancelled, cx| {
+            s.finish_top_tab_rename(field.entity_id(), false, cx);
+        })
+        .detach();
+        cx.subscribe(&input, |s, field, _: &input::Blurred, cx| {
+            s.finish_top_tab_rename(field.entity_id(), true, cx);
+        })
+        .detach();
+        let focus = input.read(cx).focus.clone();
+        self.top_tab_rename = Some((session, input));
+        self.restore_list_focus = false;
+        if let Some(handle) = self.session_window {
+            cx.defer(move |cx| {
+                let _ = cx.update_window(handle, |_, window, _| {
+                    window.on_next_frame(move |window, _| window.focus(&focus));
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reset_top_tab_title(&mut self, session: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session.id == session) {
+            tab.custom_title = None;
+            cx.notify();
+        }
+    }
+
+    fn finish_top_tab_rename(&mut self, input_id: EntityId, save: bool, cx: &mut Context<Self>) {
+        let Some((session, field)) = self.top_tab_rename.as_ref().cloned() else {
+            return;
+        };
+        if field.entity_id() != input_id {
+            return;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
+            self.top_tab_rename = None;
+            cx.notify();
+            return;
+        };
+        if save {
+            let original = self.tabs[index].default_page_label(cx);
+            let raw = field.read(cx).buffer.text.clone();
+            match fm_settings::pane_tab_title(&raw) {
+                Ok(title) => {
+                    self.tabs[index].custom_title = title.filter(|t| t != &original);
+                }
+                Err(error) => {
+                    field.update(cx, |f, cx| {
+                        f.validation_error = Some((raw, error.into()));
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        }
+        self.top_tab_rename = None;
+        cx.notify();
+    }
+
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !self.open_pinned_path(self.active, &path, None, cx) {
             self.navigate_at(self.active, path, cx);
@@ -4095,11 +4184,31 @@ impl Browser {
         let selected_source = source.clone();
         let ticket = view.ticket;
         let revision = view.revision;
+        let is_preview_image = |path: &std::path::Path| {
+            fm_preview::thumbnails::is_image(path)
+                || path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("svg"))
+        };
         let playlist_rows = if fm_application::is_media(&file.path) {
             tab.cache.iter()
                 .filter(|(index, row)| **index < view.rows && row.available && fm_application::is_media(&row.entry.file.path))
                 .map(|(&index, row)| (row.entry.file.clone(), index))
                 .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let image_rows = if is_preview_image(&file.path) {
+            let mut rows = tab.cache.iter()
+                .filter(|(row_idx, row)| **row_idx < view.rows && row.available && !row.entry.is_dir && is_preview_image(&row.entry.file.path))
+                .map(|(&row_idx, row)| (row.entry.file.clone(), row_idx))
+                .collect::<Vec<_>>();
+            if !rows.iter().any(|(_, row_idx)| *row_idx == index) {
+                rows.push((file.clone(), index));
+                rows.sort_by_key(|(_, row_idx)| *row_idx);
+            }
+            rows
         } else {
             Vec::new()
         };
@@ -4153,6 +4262,7 @@ impl Browser {
                     index,
                     total: view.rows,
                     playlist_rows: playlist_rows.into(),
+                    image_rows: image_rows.into(),
                     select,
                 },
                 cx,
@@ -6330,7 +6440,10 @@ impl Render for Browser {
             let pane_titles = pane_labels.iter().map(|(name, selected)|
                 (ui_elided_label::limit_tab_title(name, title_limit).into_owned(), *selected)
             ).collect::<Vec<_>>();
-            let width = if pane_titles.is_empty() {
+            let renaming = self.top_tab_rename.as_ref().is_some_and(|(sid, _)| *sid == tab.session.id);
+            let width = if renaming {
+                chrome_ui::tab_caption_width(measure(&display)).max(196.)
+            } else if pane_titles.is_empty() {
                 chrome_ui::tab_caption_width(measure(&display))
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
@@ -6437,9 +6550,78 @@ impl Render for Browser {
                         let decorate = |index, segment| {
                             workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
                         };
-                        let title_hint = label.clone();
+                        let title_hint = if tab.custom_title.is_some() {
+                            let default_label = tab.default_page_label(cx);
+                            if tab.kind == TabKind::Directory && !target.as_os_str().is_empty() {
+                                format!("{label}\n{}", target.display())
+                            } else {
+                                format!("{label}\n{default_label}")
+                            }
+                        } else {
+                            label.clone()
+                        };
                         let hint_theme = t.clone();
                         let hover_progress = self.tab_hover_progress(tab_session);
+                        if let Some((_, rename_input)) = self.top_tab_rename.as_ref().filter(|(sid, _)| *sid == tab_session) {
+                            let input_id = rename_input.entity_id();
+                            let m_tab = chrome_ui::metrics(&t);
+                            let radius = ui_style::CornerRadii::new(&t).control.max(6.);
+                            let hover_ink = t.hover;
+                            let text_ink = t.text;
+                            let editor_face = div()
+                                .id(("tab-rename-box", tab_session))
+                                .w(px(tab_width.max(188.)))
+                                .h(px(m_tab.tab_height))
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .rounded_t(px(radius))
+                                .bg(ui_style::surface(&t, t.panel))
+                                .border_1()
+                                .border_color(rgb(t.accent))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(icon)
+                                .child(div().flex_1().min_w_0().flex().items_center().child(rename_input.clone()))
+                                .child(
+                                    div()
+                                        .id(("tab-rename-save", tab_session))
+                                        .size(px(20.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |d| d.bg(rgb(hover_ink)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, w, cx| { w.prevent_default(); cx.stop_propagation(); })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.finish_top_tab_rename(input_id, true, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(ui_style::glyph(ui_catalog::Glyph::Check, 12., text_ink)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("tab-rename-cancel", tab_session))
+                                        .size(px(20.))
+                                        .flex_none()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |d| d.bg(rgb(hover_ink)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(MouseButton::Left, |_, w, cx| { w.prevent_default(); cx.stop_propagation(); })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.finish_top_tab_rename(input_id, false, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(ui_style::glyph(ui_catalog::Glyph::Close, 11., text_ink)),
+                                );
+                            return self.motion_tab_target(Some(tab_session), editor_face.into_any_element(), w, cx);
+                        }
                         let item=semantic::element(
                             {let face=
                             chrome_ui::tab_on_surface_with_segments(("tab", tab_session), display,

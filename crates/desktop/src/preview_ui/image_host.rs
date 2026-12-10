@@ -159,8 +159,10 @@ impl PreviewWindow {
             .on_scroll_wheel(cx.listener(move|s,event:&ScrollWheelEvent,_,cx|{
                 if s.file!=wheel_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
                 let delta=event.delta.pixel_delta(px(40.));let m=event.modifiers;
-                // Plain wheel without modifiers switches previous/next image when fitted
-                if !m.control && !m.platform && !m.alt && !m.shift && s.image_detail.fit {
+                // Consistent rule:
+                // - Plain wheel (no modifiers): always switch previous/next image (never trapped in zoom mode after Ctrl+wheel).
+                // - Ctrl + wheel: always zoom in/out around the cursor.
+                if !m.control && !m.platform && !m.alt && !m.shift {
                     let y = f32::from(delta.y);
                     if y.abs() >= 1. {
                         let now = Instant::now();
@@ -176,6 +178,7 @@ impl PreviewWindow {
                     }
                     return;
                 }
+                if !m.control { return; }
                 let current=s.image_actual_zoom();
                 let maximum=if s.image_pixel_dimensions().is_some(){16.}else{4.};
                 let Some(zoom)=super::image_wheel::target(current,s.image_min_zoom(),maximum,[f32::from(delta.x),f32::from(delta.y)],super::image_wheel::Modifiers{control:m.control,alt:m.alt,shift:m.shift,platform:m.platform})else{return;};

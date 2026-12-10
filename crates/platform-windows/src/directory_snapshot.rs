@@ -277,7 +277,8 @@ impl Reader {
                 return Ok(None);
             }
             if self.offset.is_none() {
-                self.buffer.fill(0);
+                // Only clear the leading record header (128 bytes) instead of zeroing the full 256 KiB buffer per kernel call.
+                self.buffer[..16].fill(0);
                 let class = if self.stats.calls == 0 { 11 } else { 10 };
                 self.stats.calls += 1;
                 if unsafe {

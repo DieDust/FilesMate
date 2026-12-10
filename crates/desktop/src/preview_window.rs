@@ -81,6 +81,8 @@ pub struct FileNavigation {
     pub index: usize,
     pub total: usize,
     pub playlist_rows: std::rc::Rc<[(LocatedFile, usize)]>,
+    /// When previewing an image, lists only same-type image rows `(file, view_index)` in view order.
+    pub image_rows: std::rc::Rc<[(LocatedFile, usize)]>,
     pub select: std::rc::Rc<dyn Fn(usize, &mut App)>,
 }
 impl FileNavigation {
@@ -88,12 +90,41 @@ impl FileNavigation {
         if &self.file == file {
             return Some(self.index);
         }
-        self.playlist_rows
+        self.image_rows
             .iter()
+            .chain(self.playlist_rows.iter())
             .find_map(|(candidate, index)| (candidate == file).then_some(*index))
     }
 
+    fn image_position(&self, file: &LocatedFile) -> Option<(usize, usize)> {
+        if self.image_rows.is_empty() {
+            return None;
+        }
+        let pos = self
+            .image_rows
+            .iter()
+            .position(|(candidate, idx)| candidate == file || (file == &self.file && *idx == self.index))?;
+        Some((pos, self.image_rows.len()))
+    }
+
+    fn display_total(&self) -> usize {
+        if !self.image_rows.is_empty() {
+            self.image_rows.len()
+        } else {
+            self.total
+        }
+    }
+
     fn neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        if !self.image_rows.is_empty() {
+            let pos = self.image_rows.iter().position(|(_, idx)| *idx == index)?;
+            let next_pos = if forward {
+                pos.checked_add(1).filter(|p| *p < self.image_rows.len())?
+            } else {
+                pos.checked_sub(1)?
+            };
+            return Some(self.image_rows[next_pos].1);
+        }
         if forward {
             index.checked_add(1).filter(|next| *next < self.total)
         } else {
@@ -3135,10 +3166,13 @@ impl PreviewWindow {
         if let Some(pos) = self.gallery.as_ref().and_then(gallery::Gallery::position) {
             return (pos.1 > 1).then_some(pos);
         }
-        self.navigation
-            .as_ref()
-            .filter(|nav| nav.total > 1)
-            .and_then(|nav| nav.index_for(&self.file).map(|index| (index + 1, nav.total)))
+        let nav = self.navigation.as_ref()?;
+        if let Some((pos, total)) = nav.image_position(&self.file) {
+            return (total > 1).then_some((pos + 1, total));
+        }
+        (nav.total > 1)
+            .then(|| nav.index_for(&self.file).map(|index| (index + 1, nav.total)))
+            .flatten()
     }
 
     fn header_zoom_pill(
@@ -4258,7 +4292,7 @@ impl Render for PreviewWindow {
             actions.push(common_header::action_divider(&t));
         }
         if !image_metadata && (self.gallery.as_ref().and_then(gallery::Gallery::position).is_some()
-            || self.navigation.as_ref().is_some_and(|nav| nav.total > 1 && nav.index_for(&self.file).is_some())) {
+            || self.navigation.as_ref().is_some_and(|nav| nav.display_total() > 1 && nav.index_for(&self.file).is_some())) {
             actions.push(self.button(77, tr("上一个文件"), 5, &frame, cx).into_any_element());
             actions.push(self.button(78, tr("下一个文件"), 6, &frame, cx).into_any_element());
         }

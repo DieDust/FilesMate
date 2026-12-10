@@ -36,7 +36,9 @@ incremental = false
 [profile.release]
 opt-level = 2
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
 incremental = false
 
 [patch.crates-io]

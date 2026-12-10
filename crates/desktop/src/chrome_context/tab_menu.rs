@@ -32,6 +32,23 @@ impl Browser {
             };
             let duplicate =
                 self.tabs[index].kind == TabKind::Directory && self.saved_tab(index).is_some();
+            let has_custom_title = self.tabs[index].custom_title.is_some();
+            menu.add(
+                56686,
+                fm_settings::localization::tr("workspace.pane_tab.rename"),
+                Glyph::Rename.into(),
+                idle && self.tabs[index].pending_tab_admission.is_none(),
+                move |s, cx| s.begin_top_tab_rename(session, cx),
+            );
+            if has_custom_title {
+                menu.add(
+                    56687,
+                    crate::transfer_ui::l10n("恢复默认名称", "恢復預設名稱", "Reset Tab Name", "タブ名をリセット"),
+                    Glyph::Refresh.into(),
+                    idle,
+                    move |s, cx| s.reset_top_tab_title(session, cx),
+                );
+            }
             if self.top_tabs_enabled(cx) {
                 let pinned = self.top_tab_is_pinned(session, cx);
                 menu.add(
@@ -41,8 +58,8 @@ impl Browser {
                     idle && self.tabs[index].pending_tab_admission.is_none(),
                     move |s, cx| s.set_top_tab_pinned(session, !pinned, cx),
                 );
-                menu.separator();
             }
+            menu.separator();
             menu.add(
                 56610,
                 fm_settings::localization::tr("关闭标签页"),
