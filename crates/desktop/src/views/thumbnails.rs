@@ -120,7 +120,7 @@ fn retire_on_window(retired: Vec<Picture>, window: Option<AnyWindowHandle>, cx: 
     }
     // An already-destroyed native window releases its own atlas.
 }
-fn reconcile(owner: u64, scope: Scope, visible: Vec<Visible>, cx: &mut App) {
+fn reconcile(owner: u64, scope: Scope, visible: Vec<Visible>, nearby: Vec<Visible>, cx: &mut App) {
     let demand = cx
         .try_global::<Registry>()
         .and_then(|g| g.owners.get(&owner))
@@ -131,7 +131,7 @@ fn reconcile(owner: u64, scope: Scope, visible: Vec<Visible>, cx: &mut App) {
                 .get_mut(&owner)
                 .unwrap()
                 .model
-                .reconcile(scope, visible)
+                .reconcile_viewport(scope, visible, nearby)
         });
     if let Some(demand) = demand {
         dispatch(owner, demand, cx);
@@ -505,13 +505,16 @@ impl Browser {
         let g = tab.geometry;
         let scale = window.scale_factor();
         let base = tab.scroll.0.borrow().base_handle.clone();
-        let indices = super::thumbnail_visibility::sources(
-            g, -f32::from(tab.horizontal.offset().x), -f32::from(base.offset().y),
-            f32::from(bounds.size.width), f32::from(bounds.size.height), self.count(),
-        );
+        let x = -f32::from(tab.horizontal.offset().x);
+        let y = -f32::from(base.offset().y);
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        let rows = self.count();
+        let indices = super::thumbnail_visibility::sources(g, x, y, width, height, rows);
+        let nearby = super::thumbnail_visibility::nearby(g, x, y, width, height, rows, &indices);
         let owner_id = cx.entity_id().as_u64();
         if matches!(tab.kind, TabKind::Directory | TabKind::Search) {
-            let keys = indices.iter().filter_map(|index| tab.cache.get(index))
+            let keys = indices.iter().chain(&nearby).filter_map(|index| tab.cache.get(index))
                 .filter_map(|row| crate::ui_icons::system::viewport_key(row, g.icon_size, scale))
                 .collect();
             let focused = window.is_window_active() && crate::workspace_host::selected_file::is_active(self);
@@ -550,24 +553,24 @@ impl Browser {
         }
         let cover = g.kind == super::LayoutKind::Icons
             && self.preferences.read(cx).prefs.view.thumbnail_fit == ThumbnailFit::Cover;
-        let mut visible = vec![];
-        for index in indices {
+        let request = |index| {
             let row = tab.cache.get(&index);
-            if row.is_some_and(|r| {
-                !r.available || r.entry.is_link
-                    || !self.view_thumbnail_allowed(&r.entry, cx)
+            if row.is_some_and(|row| {
+                !row.available || row.entry.is_link || !self.view_thumbnail_allowed(&row.entry, cx)
             }) {
-                continue;
+                return None;
             }
-            visible.push(Visible {
+            Some(Visible {
                 index,
-                row: row.map(|r| r.id),
-                entry: row.map(|r| r.entry.clone()),
-                physical_edge: decode_edge(g.icon_size, scale, cover || row.is_some_and(|r| r.entry.is_dir)),
-                allow_start: row.is_some_and(|r| !r.entry.is_dir || g.icon_size >= 48.),
-            });
-        }
-        reconcile(cx.entity_id().as_u64(), scope, visible, cx);
+                row: row.map(|row| row.id),
+                entry: row.map(|row| row.entry.clone()),
+                physical_edge: decode_edge(g.icon_size, scale, cover || row.is_some_and(|row| row.entry.is_dir)),
+                allow_start: row.is_some_and(|row| !row.entry.is_dir || g.icon_size >= 48.),
+            })
+        };
+        let visible = indices.into_iter().filter_map(request).collect();
+        let warmed = nearby.into_iter().filter_map(request).collect();
+        reconcile(owner_id, scope, visible, warmed, cx);
         self.flush_view_thumbnail_atlas(window, cx);
     }
     pub(super) fn view_thumbnail_icon(

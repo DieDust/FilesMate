@@ -1,4 +1,4 @@
-//! Exact viewport intersection, without measurement callbacks or overscan demand.
+//! Exact viewport intersection and a bounded band for upcoming icons.
 use super::geometry::{Geometry, LayoutKind};
 pub fn sources(g: Geometry, x: f32, y: f32, width: f32, height: f32, rows: usize) -> Vec<usize> {
     if rows == 0 || !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
@@ -36,6 +36,43 @@ pub fn sources(g: Geometry, x: f32, y: f32, width: f32, height: f32, rows: usize
     result
 }
 
+/// Keep a small band on each side of the scrollable axis warm. The file list
+/// fills down then across, so its upcoming items are in adjacent columns.
+pub(super) fn nearby(
+    g: Geometry,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    rows: usize,
+    visible: &[usize],
+) -> Vec<usize> {
+    const PER_SIDE: usize = 12;
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    let x = x.max(0.);
+    let y = y.max(0.);
+    let (before, after) = if g.kind == LayoutKind::List {
+        let span = g.item_width + g.gap;
+        let left = (x - span).max(0.);
+        (
+            sources(g, left, y, x - left, height, rows),
+            sources(g, x + width, y, span, height, rows),
+        )
+    } else {
+        let span = (height / 3.).clamp(g.band_height, g.band_height * 2.);
+        let top = (y - span).max(0.);
+        (
+            sources(g, x, top, width, y - top, rows),
+            sources(g, x, y + height, width, span, rows),
+        )
+    };
+    after.into_iter().filter(|index| visible.binary_search(index).is_err()).take(PER_SIDE)
+        .chain(before.into_iter().rev().filter(|index| visible.binary_search(index).is_err()).take(PER_SIDE))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +98,31 @@ mod tests {
         );
         let gap = g.item_width + 1.;
         assert!(sources(g, gap, 0., g.gap - 2., 28., 1000).is_empty());
+    }
+    #[test]
+    fn nearby_grid_requests_adjacent_bands_and_never_duplicates_visible_rows() {
+        let g = Geometry::new(LayoutKind::Icons, 600., 28., 13., 8., 48., 100);
+        let start = 4. * g.band_height;
+        let height = 2. * g.band_height;
+        let visible = sources(g, 0., start, 600., height, 10_000);
+        let candidates = nearby(g, 0., start, 600., height, 10_000, &visible);
+        assert_eq!(candidates.first(), Some(&(6 * g.columns)));
+        assert!(candidates.contains(&(4 * g.columns - 1)));
+        assert!(candidates.len() <= 24);
+        assert!(candidates.iter().all(|row| !visible.contains(row)));
+        assert!(nearby(g, 0., start, 600., 0., 10_000, &[]).is_empty());
+    }
+
+    #[test]
+    fn nearby_list_requests_the_horizontal_neighbors() {
+        let g = Geometry::new(LayoutKind::List, 240., 28., 13., 8., 48., 100)
+            .with_list_height(120.);
+        let x = g.horizontal_offset_for(g.list_rows);
+        let visible = sources(g, x, 0., g.item_width, 120., 10_000);
+        let candidates = nearby(g, x, 0., g.item_width, 120., 10_000, &visible);
+        assert!(candidates.contains(&0));
+        assert!(candidates.contains(&(2 * g.list_rows)));
+        assert!(!candidates.contains(&g.list_rows));
     }
     #[test]
     fn thumbnail_last_partial_grid_row_and_partial_cells_are_visible() {

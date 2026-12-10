@@ -305,13 +305,13 @@ impl Broker {
     pub(super) fn prioritize(&self, owner: u64, keys: Vec<IconKey>, focused: bool) {
         let mut s = self.shared.state.lock().unwrap();
         if s.closed || s.stopped { return; }
-        let visible: HashSet<_> = keys.iter().collect();
+        let desired: HashSet<_> = keys.iter().collect();
         let mut other = VecDeque::new();
-        let mut visible_requests = VecDeque::new();
+        let mut queued = HashMap::new();
         while let Some(request) = s.queue.pop_front() {
-            if visible.contains(&request.key) && focused {
-                visible_requests.push_back(request);
-            } else if request.viewport == Some(owner) && !visible.contains(&request.key) {
+            if focused && desired.contains(&request.key) {
+                queued.insert(request.key.clone(), request);
+            } else if request.viewport == Some(owner) && !desired.contains(&request.key) {
                 s.pending.remove(&(request.generation, request.key));
                 s.viewport_discarded += 1;
             } else {
@@ -319,21 +319,22 @@ impl Broker {
             }
         }
         if !focused {
-            std::mem::swap(&mut other, &mut visible_requests);
+            std::mem::swap(&mut s.queue, &mut other);
         }
-        s.queue = visible_requests;
         let now = Instant::now();
+        // Rebuild in view order. A queued item entering the viewport now
+        // precedes nearby work left over from the last scroll position.
         for key in keys {
-            if s.entries.get(&key).is_some_and(|entry| entry.expires > now) {
-                continue;
-            }
-            if s.pending.len() < QUEUE || s.pending.contains(&(s.generation, key.clone())) {
-                // Existing requests moved behind this pane still carry their original owners.
-                if let Some(request) = other.iter_mut().find(|request| request.key == key) {
-                    if request.viewport != Some(owner) { request.viewport = None; }
+            let ready = s.entries.get(&key).is_some_and(|entry| entry.expires > now);
+            if let Some(mut request) = queued.remove(&key) {
+                if ready {
+                    s.pending.remove(&(request.generation, request.key));
                 } else {
-                    s.queue(key, Some(owner));
+                    if request.viewport != Some(owner) { request.viewport = None; }
+                    s.queue.push_back(request);
                 }
+            } else if !ready && (s.pending.len() < QUEUE || s.pending.contains(&(s.generation, key.clone()))) {
+                s.queue(key, Some(owner));
             }
         }
         s.queue.append(&mut other);
@@ -426,6 +427,11 @@ mod tests {
         broker.prioritize(1, vec![key("old"), key("shared")], true);
         broker.lookup(key("shared"), None);
         broker.lookup(key("other"), Some(2));
+        broker.prioritize(1, vec![key("current"), key("old")], true);
+        assert_eq!(
+            broker.shared.state.lock().unwrap().queue.front().unwrap().key,
+            key("current")
+        );
         broker.prioritize(1, vec![key("current")], true);
 
         let state = broker.shared.state.lock().unwrap();

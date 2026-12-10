@@ -25,6 +25,25 @@ fn thumbnail_workers_start_on_demand_and_restart_after_idle() {
 }
 
 #[test]
+fn a_prefetched_thumbnail_entering_view_moves_ahead_of_new_speculative_work() {
+    let fake = Fake::new();
+    fake.block.store(true, Ordering::Release);
+    let (service, _receiver) = setup(fake.clone());
+    assert!(service.submit(vec![request(1, 1)], &[]).is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fake.started.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fake.started.load(Ordering::Acquire));
+
+    let pending = request(2, 2);
+    assert!(service.submit(vec![pending.clone()], &[]).is_empty());
+    assert!(service.submit_prioritized(vec![request(3, 3)], &[], &[pending.token]).is_empty());
+    let state = service.0.shared.state.lock().unwrap();
+    assert_eq!(state.queue.front().copied(), Some(pending.token));
+}
+
+#[test]
 fn lifecycle_partial_discovery_publishes_one_stable_manifest() {
     let backend=paged(8,false);
     let service=Service::start(Arc::new(backend.clone())).unwrap();

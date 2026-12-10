@@ -53,10 +53,11 @@ impl Request {
 pub struct Demand {
     pub start: Vec<Request>,
     pub cancel: Vec<Token>,
+    pub prioritize: Vec<Token>,
 }
 impl Demand {
     pub fn is_empty(&self) -> bool {
-        self.start.is_empty() && self.cancel.is_empty()
+        self.start.is_empty() && self.cancel.is_empty() && self.prioritize.is_empty()
     }
 }
 /// A cache gap may retain an already-bound lease only within the identical scope.
@@ -96,6 +97,7 @@ pub struct Model<I> {
     source_epoch: u64,
     sequence: u64,
     scope: Option<Scope>,
+    visible_tokens: Vec<Token>,
     cells: BTreeMap<usize, Cell<I>>,
     bytes: usize,
     byte_limit: usize,
@@ -118,6 +120,7 @@ impl<I> Model<I> {
             source_epoch,
             sequence: 0,
             scope: None,
+            visible_tokens: Vec::new(),
             cells: BTreeMap::new(),
             bytes: 0,
             byte_limit: MAX_RESIDENT_BYTES,
@@ -148,6 +151,7 @@ impl<I> Model<I> {
             self.remove(index, &mut demand);
         }
         self.scope = None;
+        self.visible_tokens.clear();
         demand
     }
     /// Retired decoded bytes stay charged until the window can release their atlas entries.
@@ -160,7 +164,28 @@ impl<I> Model<I> {
             })
             .collect()
     }
-    pub fn reconcile(&mut self, scope: Scope, mut visible: Vec<Visible>) -> Demand {
+    #[cfg(test)]
+    pub fn reconcile(&mut self, scope: Scope, visible: Vec<Visible>) -> Demand {
+        self.reconcile_viewport(scope, visible, Vec::new())
+    }
+
+    fn reserve_bytes(&self, view: &Visible) -> usize {
+        let edge = view.physical_edge.clamp(1, MAX_PHYSICAL_EDGE) as usize;
+        let image = (edge * edge * 4).min(MAX_IMAGE_BYTES);
+        let entry = view.entry.as_ref().or_else(|| self.cells.get(&view.index).map(|cell| &cell.request.entry));
+        match entry {
+            Some(entry) if entry.is_dir => image * (2 * MAX_IMAGES_PER_FOLDER + 1),
+            Some(_) => image,
+            None => 0,
+        }
+    }
+
+    pub fn reconcile_viewport(
+        &mut self,
+        scope: Scope,
+        mut visible: Vec<Visible>,
+        nearby: Vec<Visible>,
+    ) -> Demand {
         let revision_changed = self.scope.is_some_and(|old| old != scope);
         let mut demand = if self.scope.is_some_and(|old| !old.same_directory(scope)) {
             self.suspend()
@@ -171,7 +196,20 @@ impl<I> Model<I> {
         visible.sort_by_key(|v| v.index);
         visible.dedup_by_key(|v| v.index);
         visible.truncate(MAX_ROWS);
-        let indices: BTreeSet<_> = visible.iter().map(|v| v.index).collect();
+        let visible_indices: Vec<_> = visible.iter().map(|view| view.index).collect();
+        let visible_bytes: usize = visible.iter().map(|view| self.reserve_bytes(view)).sum();
+        let mut warm_bytes = self.byte_limit.saturating_sub(visible_bytes).min(self.byte_limit / 4);
+        let mut indices: BTreeSet<_> = visible_indices.iter().copied().collect();
+        for view in nearby {
+            let bytes = self.reserve_bytes(&view);
+            if visible.len() == MAX_ROWS {
+                break;
+            }
+            if bytes != 0 && bytes <= warm_bytes && indices.insert(view.index) {
+                warm_bytes -= bytes;
+                visible.push(view);
+            }
+        }
         for index in self
             .cells
             .keys()
@@ -239,6 +277,13 @@ impl<I> Model<I> {
                 },
             );
             demand.start.push(request);
+        }
+        let visible_tokens: Vec<_> = visible_indices.into_iter()
+            .filter_map(|index| self.cells.get(&index).map(|cell| cell.request.token))
+            .collect();
+        if visible_tokens != self.visible_tokens || !demand.start.is_empty() {
+            demand.prioritize = visible_tokens.clone();
+            self.visible_tokens = visible_tokens;
         }
         demand
     }
@@ -530,6 +575,49 @@ mod projection_reuse_tests {
     fn shown(m: &Model<u32>, e: &Entry) -> usize {
         m.snapshot(scope(1), 0, RowId(30), e, 128).map(display).map_or(0, |s| s.reserved)
     }
+    #[test]
+    fn adjacent_thumbnail_keeps_its_decoded_image_and_is_promoted_on_scroll() {
+        let mut model = Model::<u32>::new(4);
+        let current = scope(1);
+        let start = model.reconcile_viewport(
+            current,
+            vec![visible(3, 3, 96)],
+            vec![visible(4, 4, 96)],
+        );
+        let upcoming = &start.start[1];
+        assert_eq!(upcoming.token.index, 4);
+        assert_eq!(start.prioritize, [start.start[0].token]);
+        assert!(model.image_for(upcoming.token, &upcoming.entry, Some((27, 128))));
+
+        let scrolled = model.reconcile_viewport(
+            current,
+            vec![visible(4, 4, 96)],
+            vec![visible(3, 3, 96), visible(5, 5, 96)],
+        );
+        assert!(scrolled.cancel.is_empty());
+        assert_eq!(scrolled.prioritize, [upcoming.token]);
+        assert_eq!(scrolled.start[0].token.index, 5);
+        let snapshot = model.snapshot(current, 4, upcoming.token.row, &upcoming.entry, 96).unwrap();
+        assert!(matches!(snapshot.slots[0], Slot::Ready { image: 27, .. }));
+
+        let distant = model.reconcile_viewport(current, vec![visible(100, 100, 96)], Vec::new());
+        assert!(distant.cancel.contains(&upcoming.token));
+    }
+
+    #[test]
+    fn nearby_thumbnails_do_not_take_the_visible_decode_budget() {
+        let mut model = Model::<u32>::new(4);
+        let cost = 96 * 96 * 4;
+        model.byte_limit = cost * 2;
+        let demand = model.reconcile_viewport(
+            scope(1),
+            vec![visible(3, 3, 96)],
+            vec![visible(4, 4, 96)],
+        );
+        assert_eq!(demand.start.len(), 1);
+        assert_eq!(demand.start[0].token.index, 3);
+    }
+
     #[test]
     fn slow_folder_reveals_only_a_settled_nonempty_stack() {
         let mut m = Model::<u32>::new(9);

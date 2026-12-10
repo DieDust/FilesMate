@@ -435,6 +435,11 @@ impl Service {
     /// Nonblocking admission. Caller must fail returned tokens through the view receiver.
     /// `start` is ordered nearest-visible first; this batch takes precedence over old queued work.
     pub fn submit(&self, start: Vec<Request>, cancel: &[Token]) -> Vec<Token> {
+        self.submit_prioritized(start, cancel, &[])
+    }
+
+    /// Promote visible leases even when they were queued as nearby work in an earlier frame.
+    pub fn submit_prioritized(&self, start: Vec<Request>, cancel: &[Token], visible: &[Token]) -> Vec<Token> {
         let shared = &self.0.shared;
         let mut state = shared.state.lock().unwrap();
         for token in cancel {
@@ -514,6 +519,10 @@ impl Service {
             if state.active.contains_key(&token) {
                 state.queue.push_front(token);
             }
+        }
+        if !visible.is_empty() {
+            let visible: HashSet<_> = visible.iter().copied().collect();
+            state.queue.make_contiguous().sort_by_key(|token| !visible.contains(token));
         }
         if !state.active.is_empty() {
             state.idle_since = None;

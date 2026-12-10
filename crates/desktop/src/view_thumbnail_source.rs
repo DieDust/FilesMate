@@ -118,7 +118,8 @@ pub(crate) fn install_once(browser: &mut Browser, cx: &mut Context<Browser>) {
                 limits,
             })
             .collect();
-        for token in sink_actor.submit(start, &cancel) {
+        let visible: Vec<_> = demand.prioritize.into_iter().map(encode).collect();
+        for token in sink_actor.submit_prioritized(start, &cancel, &visible) {
             // Admission may evict another owner's queued lease. Settle that
             // owner's model; a closed target must never fall back to this sink.
             let target = cx
