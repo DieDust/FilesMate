@@ -3,7 +3,7 @@ use crate::context_menu::{Binding, ShellBridge, Unavailable};
 use fm_platform_windows::shell_menu::{self, Event, InvocationOutcome, Request, Session, Snapshot};
 use std::{
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -151,7 +151,17 @@ impl Controller {
         &mut self,
         helper: &Path,
         binding: Binding,
+        request: Request,
+    ) -> Result<(), String> {
+        self.open_notifying(helper, binding, request, Arc::new(|| {}))
+    }
+
+    pub fn open_notifying(
+        &mut self,
+        helper: &Path,
+        binding: Binding,
         mut request: Request,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), String> {
         if self
             .session
@@ -164,7 +174,7 @@ impl Controller {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
             .map_err(|_| "Native menu identity space exhausted")?;
         request.token = token;
-        let session = shell_menu::start(helper, request)?;
+        let session = shell_menu::start_notifying(helper, request, wake)?;
         self.session = Some(session);
         self.started_at = Some(Instant::now());
         self.binding = Some(binding);

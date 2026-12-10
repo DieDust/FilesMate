@@ -310,7 +310,7 @@ impl Browser {
             if already_selected {
                 self.retain_dismissed_inventory(cx);
             }
-            self.prepare_file_context_for_item(index, key, true, cx);
+            self.prepare_file_context_for_item(index, key, warm::Prepare::Menu, cx);
         }
         self.close_file_context(cx);
         self.close_chrome_menu();
@@ -483,10 +483,12 @@ impl Browser {
         let (tx, rx) = mpsc::sync_channel(1);
         let cancel = Cancel::default();
         self.file_context.roots_cancel = Some(cancel.clone());
+        let wake = self.directories.wake_handle();
         match std::thread::Builder::new().name("fm-menu-capture-roots".into()).spawn(move || {
             let result = fm_platform_windows::shell_menu::capture_roots_scoped(
                 &files, &scope, &cancel);
             let _ = tx.send(result);
+            wake.notify();
         }) {
             Ok(_) => self.file_context.roots = Some(rx),
             Err(error) => self.file_context.native_error = Some(error.to_string()),
@@ -518,14 +520,15 @@ impl Browser {
                 return Err(fm_settings::localization::tr("上一个系统菜单正在关闭，请稍后重开").into());
             }
             hub.shell = Hub::default();
-            hub.shell.controller.open(&helper, binding, shell_menu::Request {
+            let wake = hub.runtime.wake_handle();
+            hub.shell.controller.open_notifying(&helper, binding, shell_menu::Request {
                 version: shell_menu::VERSION,
                 token: 1,
                 parent_pid: std::process::id(),
                 owner: self.native_handle as i64,
                 mode, target, roots, extended: false,
                 files: files.clone(),
-            })?;
+            }, std::sync::Arc::new(move || wake.notify()))?;
             hub.shell.files = files;
             hub.shell.owner = Some(owner);
             cx.notify();

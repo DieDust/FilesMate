@@ -4,13 +4,20 @@ use fm_application::native_shell_menu::{Controller, Phase};
 use fm_contracts::{Cancel, ExecutionScope, LocatedFile, item_interaction::ItemKey};
 use fm_platform_windows::shell_menu::{self, Mode, Request, Target};
 use gpui::Context;
-use std::path::{Component, Prefix};
+use std::{path::{Component, Prefix}, sync::Arc};
 
 const HOVER_DWELL: Duration = Duration::from_millis(120);
 const BUILD_BUDGET: Duration = Duration::from_millis(2500);
 const INVENTORY_LIFETIME: Duration = Duration::from_secs(4);
 
 type Roots = mpsc::Receiver<Result<Vec<LocatedFile>, String>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Prepare {
+    Hover,
+    Selection,
+    Menu,
+}
 
 #[derive(Default)]
 pub(crate) struct WarmMenu {
@@ -34,6 +41,7 @@ struct Pending {
     started: Option<Instant>,
     ready_at: Option<Instant>,
     cancel: Cancel,
+    wake: Arc<dyn Fn() + Send + Sync>,
     roots: Option<Roots>,
     controller: Controller,
     exhausted: bool,
@@ -71,6 +79,7 @@ impl WarmMenu {
         owner_hwnd: i64,
         scope: ExecutionScope,
         build_inventory: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) {
         if self.retained.as_ref().is_some_and(|menu| {
             menu.matches(binding) && (!build_inventory || menu.files == files)
@@ -109,6 +118,7 @@ impl WarmMenu {
             started: None,
             ready_at: None,
             cancel: Cancel::default(),
+            wake,
             roots: None,
             controller: Controller::default(),
             exhausted: false,
@@ -189,10 +199,12 @@ impl WarmMenu {
                 pending.cancel.clone(),
             );
             pending.started = Some(now);
+            let wake = pending.wake.clone();
             if std::thread::Builder::new()
                 .name("fm-shell-menu-roots".into())
                 .spawn(move || {
                     let _ = tx.send(shell_menu::capture_roots_scoped(&files, &scope, &cancel));
+                    wake();
                 })
                 .is_ok()
             {
@@ -209,7 +221,7 @@ impl WarmMenu {
         if let Some(roots) = roots {
             pending.roots = None;
             let result = roots.and_then(|roots| {
-                pending.controller.open(
+                pending.controller.open_notifying(
                     &super::helper_path()?,
                     pending.binding,
                     Request {
@@ -223,6 +235,7 @@ impl WarmMenu {
                         roots,
                         extended: false,
                     },
+                    pending.wake.clone(),
                 )
             });
             if result.is_err() {
@@ -295,7 +308,7 @@ impl Browser {
         &mut self,
         index: usize,
         key: ItemKey,
-        build_inventory: bool,
+        prepare: Prepare,
         cx: &Context<Self>,
     ) {
         if self.file_context_requested() {
@@ -368,13 +381,34 @@ impl Browser {
             return;
         }
         binding.menu_generation = 0;
+        let directory_wake = self.directories.wake_handle();
+        let operation_wake = hub.runtime.wake_handle();
         self.file_context_warm.stage(
             binding,
             files,
             self.native_handle as i64,
             hub.runtime.system_scope(hub.roots.clone()),
-            build_inventory,
+            prepare == Prepare::Menu,
+            Arc::new(move || {
+                directory_wake.notify();
+                operation_wake.notify();
+            }),
         );
+        if prepare == Prepare::Selection && let Ok(helper) = super::helper_path() {
+            shell_menu::prewarm_helper(&helper);
+        }
+    }
+
+    pub(crate) fn prepare_file_context_for_selection(&mut self, cx: &Context<Self>) {
+        let Some(view) = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref()) else { return; };
+        if view.selected == 0 {
+            if !self.file_context_requested() { self.file_context_warm.clear(); }
+            return;
+        }
+        let Some(index) = view.primary_index else { return; };
+        if let Some(key) = self.interaction_key(index) {
+            self.prepare_file_context_for_item(index, key, Prepare::Selection, cx);
+        }
     }
 
     pub(super) fn poll_file_context_warmth(&mut self, cx: &Context<Self>) {
@@ -383,7 +417,7 @@ impl Browser {
             && !cx.has_active_drag()
             && !self.directory_marquee.active()
         {
-            self.prepare_file_context_for_item(hover.index, hover.key, false, cx);
+            self.prepare_file_context_for_item(hover.index, hover.key, Prepare::Hover, cx);
         }
         if self.file_context_warm.pending.is_none() && self.file_context_warm.retained.is_none() { return; }
         if self.reading_preview() {

@@ -136,7 +136,11 @@ impl OperationHub {
             self.shell.controller.close();
         }
         let old=self.shell.controller.phase().clone();
-        for event in self.shell.controller.poll(binding) {
+        let events = self.shell.controller.poll(binding);
+        if !events.is_empty() && let Some(owner) = self.shell.owner.as_ref().and_then(WeakEntity::upgrade) {
+            owner.read(cx).directories.wake_handle().notify();
+        }
+        for event in events {
             if matches!(&event,ShellEvent::Expanded{..}|ShellEvent::ExpansionFailed{..}){cx.notify();}
             record(serde_json::json!({"event":"native_shell_event","owner":binding.owner,"message":event}));
             if let ShellEvent::Failed{token,message,..}=event {

@@ -153,9 +153,11 @@ pub(super) fn run() -> i32 {
         .spawn(move || read_inputs(requests, apartment_thread)).is_err() {
         return 125;
     }
+    // Prewarming finishes apartment setup while the helper awaits its first
+    // request. Actual Shell binding still requires a live, verified request.
+    let apartment = Apartment::new();
     let Some(first) = next_request(&input) else { return 125; };
     let mut next = Some(first);
-    let mut apartment = None;
     let mut output = std::io::stdout();
     let mut emit = |event: &Event| write_frame(event, &mut output, RESPONSE_LIMIT);
     while let Some(Incoming { request, control, commands }) = next.take() {
@@ -163,9 +165,7 @@ pub(super) fn run() -> i32 {
         let reusable = request.mode.can_reuse_worker();
         let result = (|| {
             request.validate()?;
-            if apartment.is_none() {
-                apartment = Some(Apartment::new()?);
-            }
+            apartment.as_ref().map_err(Clone::clone)?;
             serve(request, &control, commands, &mut emit)
         })();
         // A new request can enter only after the previous menu, selection,

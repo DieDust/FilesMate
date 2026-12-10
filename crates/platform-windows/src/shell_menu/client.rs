@@ -20,7 +20,8 @@ use windows::Win32::{
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
-static SUPERVISOR: OnceLock<Result<SyncSender<Work>, String>> = OnceLock::new();
+static PREWARM_QUEUED: AtomicBool = AtomicBool::new(false);
+static SUPERVISOR: OnceLock<Result<SyncSender<SupervisorRequest>, String>> = OnceLock::new();
 const IDLE_LIFETIME: Duration = Duration::from_secs(4);
 const WORKER_LIFETIME: Duration = Duration::from_secs(45);
 const WORKER_INVENTORIES: usize = 16;
@@ -85,7 +86,21 @@ struct Work {
     cancel: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
     stopped: Arc<OnceLock<InvocationOutcome>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     _slot: Slot,
+}
+
+impl Work {
+    fn publish(&self, event: Event) -> Result<(), mpsc::TrySendError<Event>> {
+        self.events.try_send(event)?;
+        (self.wake)();
+        Ok(())
+    }
+}
+
+enum SupervisorRequest {
+    Open(Work),
+    Prewarm(PathBuf),
 }
 
 /// Authoritative worker receipt, independent of the bounded menu-event queue.
@@ -143,9 +158,11 @@ mod invocation_tests {
     }
 }
 
-fn supervisor() -> Result<&'static SyncSender<Work>, String> {
+fn supervisor() -> Result<&'static SyncSender<SupervisorRequest>, String> {
     SUPERVISOR.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
+        // Each kind has one outstanding sender. A prewarm can't fill the slot
+        // reserved for a real menu request.
+        let (tx, rx) = mpsc::sync_channel(2);
         std::thread::Builder::new().name("fm-shell-supervisor".into())
             .spawn(move || supervise(rx)).map_err(|e| e.to_string())?;
         Ok(tx)
@@ -246,16 +263,42 @@ impl Drop for Session {
 /// Captured request must come from the existing identity/selection coordinator. This
 /// performs no filesystem/COM work on the caller thread. Pass the deployed helper path.
 pub fn start(executable: &Path, request: Request) -> Result<Session, String> {
+    start_notifying(executable, request, Arc::new(|| {}))
+}
+
+fn valid_helper_path(executable: &Path) -> bool {
+    executable.is_absolute() && executable.file_name().is_some_and(|name| {
+        name.to_string_lossy().eq_ignore_ascii_case("fm-shell-menu-host.exe")
+    })
+}
+
+/// Start only our console helper and its COM apartment, without a selection
+/// or a Shell request. The idle supervisor owns and expires the process.
+pub fn prewarm_helper(executable: &Path) {
+    if !valid_helper_path(executable) || helper_slot_busy()
+        || QUARANTINED.load(Ordering::Acquire)
+        || PREWARM_QUEUED.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let queued = supervisor().and_then(|queue| queue
+        .try_send(SupervisorRequest::Prewarm(executable.to_path_buf()))
+        .map_err(|error| error.to_string()));
+    if queued.is_err() {
+        PREWARM_QUEUED.store(false, Ordering::Release);
+    }
+}
+
+pub fn start_notifying(
+    executable: &Path,
+    request: Request,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Session, String> {
     request.validate()?;
     if request.parent_pid != std::process::id() {
         return Err("Request belongs to a different parent process".into());
     }
-    if !executable.is_absolute()
-        || executable.file_name().is_none_or(|n| {
-            !n.to_string_lossy()
-                .eq_ignore_ascii_case("fm-shell-menu-host.exe")
-        })
-    {
+    if !valid_helper_path(executable) {
         return Err("Expected an absolute deployed fm-shell-menu-host.exe path".into());
     }
     if QUARANTINED.load(Ordering::Acquire) {
@@ -277,7 +320,7 @@ pub fn start(executable: &Path, request: Request) -> Result<Session, String> {
     let stopped = Arc::new(OnceLock::new());
     let token = request.token;
     let mode = request.mode;
-    supervisor()?.try_send(Work {
+    supervisor()?.try_send(SupervisorRequest::Open(Work {
         executable: executable.to_path_buf(),
         request,
         commands,
@@ -285,8 +328,9 @@ pub fn start(executable: &Path, request: Request) -> Result<Session, String> {
         cancel: cancel.clone(),
         pid: pid.clone(),
         stopped: stopped.clone(),
+        wake,
         _slot: slot,
-    }).map_err(|e| e.to_string())?;
+    })).map_err(|e| e.to_string())?;
     Ok(Session {
         token,
         mode,
@@ -366,8 +410,8 @@ impl Worker {
         self.created.elapsed() < WORKER_LIFETIME && self.inventories < WORKER_INVENTORIES
     }
 
-    fn accepts(&mut self, work: &Work) -> bool {
-        self.mode.can_reuse_worker() && self.mode == work.request.mode && self.executable == work.executable
+    fn accepts(&mut self, executable: &Path, mode: Mode) -> bool {
+        self.mode.can_reuse_worker() && self.mode == mode && self.executable == executable
             && self.within_reuse_budget() && matches!(self.child.try_wait(), Ok(None))
     }
 
@@ -376,7 +420,7 @@ impl Worker {
     }
 
     fn transact(&mut self, work: &Work, invocation: &mut InvocationOutcome) -> Result<bool, String> {
-        let Work { request, commands, events, cancel, pid, .. } = work;
+        let Work { request, commands, cancel, pid, .. } = work;
         let token = request.token;
         pid.store(self.child.id(), Ordering::Release);
         self.send(Input::Open(request.clone()))?;
@@ -399,7 +443,7 @@ impl Worker {
                 // A query still inside third-party discovery cannot process Close.
                 // No user verb has been admitted, so release the isolated worker slot now.
                 if request.mode == Mode::Interactive && !ready {
-                    let _ = events.try_send(Event::Closed { token });
+                    let _ = work.publish(Event::Closed { token });
                     return Ok(false);
                 }
                 self.send(Input::Command(Command::Close { token }))?;
@@ -475,13 +519,13 @@ impl Worker {
                     let closed = matches!(event, Event::Closed { .. });
                     if closed && request.mode.can_reuse_worker() {
                         // The receipt comes after the old menu and its identity leases are gone.
-                        let _ = events.try_send(event);
+                        let _ = work.publish(event);
                         let normal_close = closing.is_some()
                             || (request.mode == Mode::PopupOnly && popup_requested);
                         return Ok(normal_close && ready && !classic_only && *invocation == InvocationOutcome::NotSent
                             && selected.is_none() && buffer.is_empty());
                     }
-                    events.try_send(event).map_err(|_| "Native menu result queue is full/closed")?;
+                    work.publish(event).map_err(|_| "Native menu result queue is full/closed")?;
                 }
             }
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
@@ -534,7 +578,7 @@ impl Worker {
                 .is_some_and(|started: Instant| started.elapsed() >= Duration::from_millis(300))
             {
                 if *invocation == InvocationOutcome::NotSent {
-                    let _ = events.try_send(Event::Closed { token });
+                    let _ = work.publish(Event::Closed { token });
                     return Ok(false);
                 }
                 return Err(
@@ -576,7 +620,7 @@ impl Drop for Worker {
     }
 }
 
-fn supervise(queue: Receiver<Work>) {
+fn supervise(queue: Receiver<SupervisorRequest>) {
     let mut worker: Option<Worker> = None;
     loop {
         let work = match queue.recv_timeout(IDLE_LIFETIME) {
@@ -588,15 +632,30 @@ fn supervise(queue: Receiver<Work>) {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let work = match work {
+            SupervisorRequest::Open(work) => work,
+            SupervisorRequest::Prewarm(executable) => {
+                if !helper_slot_busy() && !QUARANTINED.load(Ordering::Acquire)
+                    && !worker.as_mut().is_some_and(|worker| worker.accepts(&executable, Mode::Interactive))
+                {
+                    worker = None;
+                    if !QUARANTINED.load(Ordering::Acquire) {
+                        worker = Worker::launch(&executable, Mode::Interactive).ok();
+                    }
+                }
+                PREWARM_QUEUED.store(false, Ordering::Release);
+                continue;
+            }
+        };
         let token = work.request.token;
         let mut invocation = InvocationOutcome::NotSent;
         let result = (|| {
             if work.cancel.load(Ordering::Acquire) {
-                let _ = work.events.try_send(Event::Closed { token });
+                let _ = work.publish(Event::Closed { token });
                 return Ok(false);
             }
             validate_owner(&work.request)?;
-            if !worker.as_mut().is_some_and(|worker| worker.accepts(&work)) {
+            if !worker.as_mut().is_some_and(|worker| worker.accepts(&work.executable, work.request.mode)) {
                 worker = None;
                 if QUARANTINED.load(Ordering::Acquire) {
                     return Err("Owned helper cleanup was not confirmed; further launches quarantined".into());
@@ -610,15 +669,17 @@ fn supervise(queue: Receiver<Work>) {
         }
         work.pid.store(0, Ordering::Release);
         if let Err(message) = result {
-            let _ = work.events.try_send(Event::Failed { token, message, invocation_may_have_started: invocation != InvocationOutcome::NotSent });
+            let _ = work.publish(Event::Failed { token, message, invocation_may_have_started: invocation != InvocationOutcome::NotSent });
         }
         if QUARANTINED.load(Ordering::Acquire) {
-            let _ = work.events.try_send(Event::Failed { token,
+            let _ = work.publish(Event::Failed { token,
                 message: "Owned helper cleanup was not confirmed; further launches quarantined".into(),
                 invocation_may_have_started: invocation != InvocationOutcome::NotSent });
         }
         let stopped = work.stopped.clone();
+        let wake = work.wake.clone();
         drop(work);
         let _ = stopped.set(invocation);
+        wake();
     }
 }

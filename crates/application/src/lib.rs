@@ -631,6 +631,10 @@ impl DirectoryRuntime {
         self._owner.wake.listener()
     }
 
+    pub fn wake_handle(&self) -> RuntimeWakeHandle {
+        self._owner.wake.clone()
+    }
+
     pub fn new() -> Result<Self, String> {
         let mut client = SHARED_DIRECTORY
             .get_or_init(|| {
