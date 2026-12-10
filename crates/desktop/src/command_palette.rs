@@ -58,6 +58,11 @@ fn frecency_score(entry: &FrecencyEntry, now: u64) -> f64 {
 }
 
 fn store_path_from_prefs(_cx: &App) -> Option<PathBuf> {
+    let dir = fm_application::data_directory();
+    if !dir.as_os_str().is_empty() {
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir.join("frecency-folders.json"));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("FilesMate");
         let _ = std::fs::create_dir_all(&dir);
@@ -77,12 +82,30 @@ fn ensure_loaded(cx: &mut App) {
     let loaded_entries = path
         .as_ref()
         .and_then(|p| std::fs::read(p).ok())
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|l| PathBuf::from(l).join("FilesMate").join("frecency-folders.json"))
+                .and_then(|p| std::fs::read(p).ok())
+        })
         .and_then(|bytes| serde_json::from_slice::<Vec<FrecencyEntry>>(&bytes).ok())
         .unwrap_or_default();
     let store = cx.global_mut::<FrecencyStore>();
     store.storage_path = path;
     store.entries = loaded_entries;
     store.loaded = true;
+}
+
+pub(crate) fn top_frecency_folders(limit: usize, cx: &mut App) -> Vec<PathBuf> {
+    ensure_loaded(cx);
+    let now = now_secs();
+    let mut ranked: Vec<(f64, PathBuf)> = cx
+        .global::<FrecencyStore>()
+        .entries
+        .iter()
+        .map(|e| (frecency_score(e, now), e.path.clone()))
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
 /// Record a directory visit to power Quick Folder Jump (Ctrl+J).

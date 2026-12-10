@@ -461,12 +461,33 @@ pub fn worker() -> i32 {
         DecodeKind::Poster => fm_platform_windows::thumbnail_preview::render(&request.file)
             .map(|bytes| (bytes, 0, None, None)),
         DecodeKind::Pdf(edge) => (|| {
-            let doc=crate::pdf_engine::Document::open(&request.file)?;
-            let frame=doc.raster(request.page,edge,request.pdf_tile)?;
-            fm_platform_windows::pdf_preview::validate_raster(frame.width, frame.height, edge)?;
-            let stats=doc.io_stats();pdf_source_io=Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
-            raster_size = Some((frame.width, frame.height));
-            Ok((frame.bgra, frame.pages, None, Some((frame.width_dip, frame.height_dip))))
+            match crate::pdf_engine::Document::open(&request.file) {
+                Ok(doc) => {
+                    let frame = doc.raster(request.page, edge, request.pdf_tile)?;
+                    fm_platform_windows::pdf_preview::validate_raster(frame.width, frame.height, edge)?;
+                    let stats = doc.io_stats();
+                    pdf_source_io = Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
+                    raster_size = Some((frame.width, frame.height));
+                    Ok((frame.bgra, frame.pages, None, Some((frame.width_dip, frame.height_dip))))
+                }
+                Err(pdfium_err) if request.pdf_tile.is_none() => {
+                    // Graceful WinRT PDF fallback when pdfium.dll is absent or fails to load.
+                    let winrt = fm_platform_windows::pdf_preview::render_sized(&request.file, request.page, edge)
+                        .map_err(|_| pdfium_err)?;
+                    let rgba = image::load_from_memory_with_format(&winrt.png, image::ImageFormat::Png)
+                        .map_err(io::Error::other)?
+                        .into_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    fm_platform_windows::pdf_preview::validate_raster(w, h, edge)?;
+                    let mut bgra = rgba.into_raw();
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    raster_size = Some((w, h));
+                    Ok((bgra, winrt.pages, None, Some((winrt.width_dip, winrt.height_dip))))
+                }
+                Err(err) => Err(err),
+            }
         })(),
     };
     let (body, pages, text, page_size, error) = match result {

@@ -244,6 +244,7 @@ pub(crate) fn open_or_focus_hub(
             ..Default::default()
         },
         move |window, cx| {
+            crate::ui_scale::observe(window, cx);
             cx.new(|cx| {
                 TransferHubView::new(
                     owner,
@@ -313,6 +314,7 @@ pub(crate) struct TransferHubView {
     qr_rotating: bool,
     qr_shared_paths: Vec<PathBuf>,
     qr_text_input: Entity<input::Input>,
+    attachment_stagings: Vec<tempfile::TempDir>,
     _subs: Vec<Subscription>,
 }
 
@@ -444,6 +446,7 @@ impl TransferHubView {
             qr_rotating: false,
             qr_shared_paths,
             qr_text_input,
+            attachment_stagings: Vec::new(),
             _subs: subs,
         };
         view.refresh_service_handle(cx);
@@ -2643,7 +2646,15 @@ impl TransferHubView {
             .border_1()
             .border_color(divider_rgba)
             .bg(rgb(t.panel))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+            .drag_over::<ExternalPaths>(move |s, paths, _, _| {
+                if paths.move_transfer().is_none() {
+                    s.border_color(rgb(accent_drag))
+                        .bg(rgba((accent_drag << 8) | 0x16))
+                } else {
+                    s
+                }
+            })
+            .drag_over::<ExternalAttachments>(move |s, _, _, _| {
                 s.border_color(rgb(accent_drag))
                     .bg(rgba((accent_drag << 8) | 0x16))
             })
@@ -2652,7 +2663,21 @@ impl TransferHubView {
                     .bg(rgba((accent_drag << 8) | 0x16))
             })
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                v.stage_paths_for_send(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                if !staged.is_empty() {
+                    v.stage_paths_for_send(staged, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_drop(cx.listener(|v, files: &ExternalAttachments, _, cx| {
+                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-hub-drop-").tempdir()
+                    && let Ok(paths) = files.materialize(staging.path())
+                    && !paths.is_empty()
+                {
+                    files.accept_copy();
+                    v.attachment_stagings.push(staging);
+                    v.stage_paths_for_send(paths, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {
@@ -4604,10 +4629,27 @@ impl TransferHubView {
             .overflow_y_scroll()
             .px(px(12.))
             .py(px(10.))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
+            .drag_over::<ExternalPaths>(move |s, paths, _, _| {
+                if paths.move_transfer().is_none() { s.bg(rgba((accent << 8) | 0x10)) } else { s }
+            })
+            .drag_over::<ExternalAttachments>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x10)))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-                v.add_qr_share_files(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                if !staged.is_empty() {
+                    v.add_qr_share_files(staged, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_drop(cx.listener(|v, files: &ExternalAttachments, _, cx| {
+                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-qr-drop-").tempdir()
+                    && let Ok(paths) = files.materialize(staging.path())
+                    && !paths.is_empty()
+                {
+                    files.accept_copy();
+                    v.attachment_stagings.push(staging);
+                    v.add_qr_share_files(paths, cx);
+                }
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|v, drag: &FileDrag, _, cx| {

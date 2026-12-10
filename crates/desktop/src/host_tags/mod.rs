@@ -92,6 +92,18 @@ pub struct State {
     epoch: u64,
     focus_pending: bool,
 }
+impl State {
+    pub(crate) fn selected_result_count(&self) -> usize {
+        self.result_selected.len()
+    }
+    pub(crate) fn selected_result_files(&self) -> Vec<LocatedFile> {
+        self.entries
+            .iter()
+            .filter(|e| self.result_selected.contains(&e.file.id))
+            .map(|e| e.file.clone())
+            .collect()
+    }
+}
 impl Default for State {
     fn default() -> Self {
         Self { controller: None, mode: Mode::Closed, inline_definition: false, context: None, capture: None,

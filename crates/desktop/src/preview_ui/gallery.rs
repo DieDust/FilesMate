@@ -9,7 +9,7 @@ pub(super) struct Gallery {
     pub count: usize,
     pub files: Vec<LocatedFile>,
     active: Option<usize>,
-    pictures: Vec<Option<Arc<RenderImage>>>,
+    pub(super) pictures: Vec<Option<Arc<RenderImage>>>,
     pub(super) focus: Vec<FocusHandle>,
     cancel: Cancel,
 }

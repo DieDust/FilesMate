@@ -49,8 +49,20 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    dedicated_large: bool,
     desc: D3D11_TEXTURE2D_DESC,
     shadow: Option<PageShadow>,
+}
+
+fn is_large_ephemeral_tile(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
+    kind == AtlasTextureKind::Polychrome && (size.width.0 > 512 || size.height.0 > 512)
+}
+
+fn no_overwrite_enabled() -> bool {
+    static NO_OVERWRITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_OVERWRITE.get_or_init(|| {
+        std::env::var_os("FILESMATE_ATLAS_NO_OVERWRITE").is_some_and(|value| value == "1")
+    })
 }
 
 impl DirectXAtlas {
@@ -214,9 +226,11 @@ impl PlatformAtlas for DirectXAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
+        let reuse_slots = !no_overwrite_enabled();
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -235,6 +249,12 @@ impl PlatformAtlas for DirectXAtlas {
                     staged.discard_texture(id);
                 }
             } else {
+                // Safely reclaim freed tile slots in shared non-shadow textures
+                // so scrolling through thousands of thumbnails does not grow
+                // GPU VRAM unboundedly.
+                if reuse_slots && !texture.dedicated_large && texture.shadow.is_none() {
+                    texture.allocator.deallocate(tile.tile_id.into());
+                }
                 *texture_slot = Some(texture);
             }
         }
@@ -247,7 +267,8 @@ impl DirectXAtlasState {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
-        {
+        let dedicated = is_large_ephemeral_tile(size, texture_kind);
+        if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
                 AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
@@ -256,13 +277,14 @@ impl DirectXAtlasState {
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.dedicated_large)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
             }
         }
 
-        let texture = self.push_texture(size, texture_kind)?;
+        let texture = self.push_texture(size, texture_kind, dedicated)?;
         texture.allocate(size)
     }
 
@@ -270,6 +292,7 @@ impl DirectXAtlasState {
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        dedicated_large: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
@@ -281,7 +304,11 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = if dedicated_large {
+            min_size.min(&MAX_ATLAS_SIZE)
+        } else {
+            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -352,6 +379,7 @@ impl DirectXAtlasState {
             texture,
             view,
             live_atlas_keys: 0,
+            dedicated_large,
             desc: texture_desc,
             shadow,
         };

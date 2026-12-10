@@ -186,7 +186,17 @@ impl Browser {
                         }
                         cx.stop_propagation();
                     }))
-                    .when_some(drag,|row,drag|row.on_drag(drag,|d:&FileDrag,offset,w,cx|crate::drag_visuals::file_drag_view(d,offset,w,cx)));
+                    .when_some(drag,|row,drag|{
+                        let drag_owner = cx.weak_entity();
+                        row.on_drag(drag,move |d:&FileDrag,offset,w,cx|{
+                            if let Some(owner) = drag_owner.upgrade() {
+                                owner.read(cx).bind_native_drag_press(d, owner.entity_id().as_u64());
+                            }
+                            let ghost = crate::drag_visuals::file_drag_view(d,offset,w,cx);
+                            crate::external_drag::watch_drag_boundary(d.clone(), drag_owner.clone(), w, cx);
+                            ghost
+                        })
+                    });
                 semantic::element(row,semantic::ROW_NODE_BASE+(1u64<<41)+id,57001,
                     fm_platform_windows::accessibility::Role::ListBoxOption,
                     format!("{label} - {} · {size_label}",item.file.path.display()),

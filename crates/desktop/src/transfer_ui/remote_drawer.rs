@@ -1584,7 +1584,10 @@ impl Browser {
             }))
             .when(can_upload, |pane| {
                 pane.drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+                    .drag_over::<ExternalPaths>(move |s, paths, _, _| {
+                        if paths.move_transfer().is_none() { s.bg(rgba((accent << 8) | 0x0a)) } else { s }
+                    })
+                    .drag_over::<ExternalAttachments>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
                     .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
                         crate::drag_destination::offer_transfer(event, window, cx, copy_hint.clone(), 5, event.bounds);
                     })
@@ -1594,7 +1597,21 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.remote_drawer_upload_local_paths(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                if !staged.is_empty() {
+                    s.remote_drawer_upload_local_paths(staged, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_drop(cx.listener(|s, files: &ExternalAttachments, _, cx| {
+                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-remote-drop-").tempdir()
+                    && let Ok(paths) = files.materialize(staging.path())
+                    && !paths.is_empty()
+                {
+                    files.accept_copy();
+                    s.transfer_ui.remote_drawer.attachment_stagings.push(staging);
+                    s.remote_drawer_upload_local_paths(paths, cx);
+                }
                 cx.stop_propagation();
             }))
             .child(pane_header)
@@ -2015,7 +2032,7 @@ impl Browser {
             } else {
                 l10n("从服务器删除…", "從伺服器刪除…", "Delete from server…", "サーバーから削除…")
             };
-            menu.add(62814, remove_label, Glyph::Recycle.into(), selected_one && permission.can_recycle(),
+            menu.add(62814, remove_label, Glyph::Recycle.into(), permission.can_recycle(),
                 bound(Self::remote_drawer_recycle_selected));
             menu.shortcut("Del");
         } else {

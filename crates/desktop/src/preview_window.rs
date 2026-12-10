@@ -1224,8 +1224,8 @@ impl PreviewWindow {
                         snapshot.sample.clone(),
                         cx,
                     );
-                } else if let Some(file) = &selection.read(cx).file {
-                    self.gallery = None;
+                } else if let Some(file) = selection.read(cx).file.clone() {
+                    self.clear_gallery(cx);
                     // The list notification can precede the selected-file controller.
                     if self.shared_data.is_some() && !self.data_selection.as_ref().is_some_and(|bound|
                         bound.file.volume == file.id.volume
@@ -1235,13 +1235,13 @@ impl PreviewWindow {
                         cx.notify();
                         return;
                     }
-                    if self.aggregate || !self.available || *file != self.file
-                        || self.pdf_page_size.is_some() && self.pdf_binding.as_ref() != Some(&self.pdf_file_binding(file, cx)) {
-                        if self.file != *file { self.steady_navigation = true; }
-                        self.capture(file.clone(), cx);
+                    if self.aggregate || !self.available || file != self.file
+                        || self.pdf_page_size.is_some() && self.pdf_binding.as_ref() != Some(&self.pdf_file_binding(&file, cx)) {
+                        if self.file != file { self.steady_navigation = true; }
+                        self.capture(file, cx);
                     }
                 } else {
-                    self.gallery = None;
+                    self.clear_gallery(cx);
                     self.invalidate(UiText::message("当前选择已不可用"), cx);
                     cx.notify();
                 }
@@ -1283,7 +1283,7 @@ impl PreviewWindow {
         self.selection_subscription = Some(cx.observe(&source, |s, selection, cx| s.selection_changed(&selection, cx)));
         self.selection = source.clone();
         self.navigation = None;
-        self.gallery = None;
+        self.clear_gallery(cx);
         self.steady_navigation = false;
         if self.data_selection.is_none() {
             self.invalidate(UiText::message("当前选择已不可用"), cx);
@@ -1803,7 +1803,7 @@ impl PreviewWindow {
         self.cancel_preview();
         self.stop_loading();
         self.clear_preview_payload(cx);
-        self.gallery = None;
+        self.clear_gallery(cx);
         self.clear_image_detail(cx);
         self.reset_pdf(cx);
         self.session.cancel(Lane::Directory);
@@ -1820,6 +1820,13 @@ impl PreviewWindow {
             record(serde_json::json!({"event":"preview_return_focus_skipped","reason":"preview_inactive"}));
         }
     }
+    fn clear_gallery(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut gallery) = self.gallery.take() {
+            for picture in std::mem::take(&mut gallery.pictures).into_iter().flatten() {
+                cx.drop_image(picture, None);
+            }
+        }
+    }
     fn summary(
         &mut self,
         primary: Option<LocatedFile>,
@@ -1828,6 +1835,7 @@ impl PreviewWindow {
         cx: &mut Context<Self>,
     ) {
         self.drain_size_memory(cx);
+        self.clear_gallery(cx);
         self.invalidate(String::new(), cx);
         if let Some(file) = &primary {
             self.file = file.clone();

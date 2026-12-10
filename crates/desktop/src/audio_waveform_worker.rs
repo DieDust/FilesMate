@@ -208,25 +208,21 @@ fn analyze_inner(file: &LocatedFile, cancel: &Cancel, observed: &mut Option<Metr
         Err(err) => Err(err),
     }
 }
-/// Background-only metadata RPC. No host source open, seek or metadata call.
-/// Shares the existing single-child permit and keeps ReadGuard until child exit.
+/// Background-only lightweight in-process metadata check under ReadGuard.
+/// Replaces spawning a full child process every 2 seconds just to stat the audio file.
 pub fn source_version(file:&LocatedFile,cancel:&Cancel)->Result<SourceStamp,String> {
-    let _permit=Permit::acquire(cancel)?;
+    cancelled(cancel)?;
     let read=file_reads().enter(&file.path,false,cancel).map_err(|e| {
         if cancel.is_cancelled() {failure("cancelled",e)} else {failure("read",e)}
     })?;
-    let mut observed=None;
-    let result:Result<SourceStamp,String>=(|| {
-        let (bytes,nonce)=exchange(file,&read.cancel,"metadata",&mut observed)?;
-        let stamp=parse_metadata_response(&bytes,nonce,file.id)?;
-        cancelled(&read.cancel)?;
-        Ok(stamp)
-    })();
-    if let Some(metrics)=observed {
-        crate::record(json!({"event":"audio_source_probe_end","file_id":file.id,
-            "metrics":metrics.json(),"result":result.as_ref().map(|v|v.json()).map_err(|e|e.clone())}));
+    cancelled(&read.cancel)?;
+    let handle = fm_platform_windows::source_lease(&file.path, false).map_err(read_error)?;
+    let version = Version::read(&handle)?;
+    if version.volume != file.id.volume || version.object != file.id.object {
+        return Err(failure("changed", "audio source identity changed"));
     }
-    result
+    cancelled(&read.cancel)?;
+    Ok(version.stamp())
 }
 fn exchange(file:&LocatedFile,cancel:&Cancel,request_type:&str,observed:&mut Option<Metrics>)->Result<(Vec<u8>,u64),String> {
     cancelled(cancel)?;

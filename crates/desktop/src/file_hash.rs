@@ -266,7 +266,10 @@ pub(crate) fn open_dialog(path: PathBuf, theme: Entity<ThemeSnapshot>, cx: &mut 
             window_min_size: Some(size(px(520.), px(480.))),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| HashVerifierView::new(path, theme, window, cx)),
+        move |window, cx| {
+            crate::ui_scale::observe(window, cx);
+            cx.new(|cx| HashVerifierView::new(path, theme, window, cx))
+        },
     );
 }
 

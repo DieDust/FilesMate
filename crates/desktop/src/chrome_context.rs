@@ -1,5 +1,5 @@
 //! Context-specific commands retain captured targets and existing admission paths.
-mod policy;
+pub(crate) mod policy;
 mod tab_menu;
 use crate::*;
 use crate::ui_catalog::Glyph;

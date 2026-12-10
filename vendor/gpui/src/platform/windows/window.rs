@@ -544,6 +544,12 @@ impl WindowsWindow {
         update_application_icons(hwnd);
 
         register_drag_drop(&this)?;
+        // Allow standard drag-drop messages across UIPI when FilesMate runs elevated.
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, None);
+        }
         configure_dwm_dark_mode(hwnd, appearance);
         if clip_composition_corners {
             // The composed client is the entire visible frame. The system's
@@ -1182,10 +1188,15 @@ impl WindowsDragDropHandler {
 impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     fn DragEnter(&self,pdataobj:windows::core::Ref<IDataObject>,keys:MODIFIERKEYS_FLAGS,pt:&POINTL,effect:*mut DROPEFFECT)->windows::core::Result<()> {
         let data=pdataobj.ok()?;self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
-        let mut paths=external_drop_paths(data);let allowed=unsafe{(*effect).0};
+        let allowed=unsafe{(*effect).0};
         self.3.borrow_mut().take();
         self.4.borrow_mut().take();
-        if paths.is_none() && allowed & 1 != 0 && virtual_attachments::offered(data) {
+        // When a drag source advertises FileGroupDescriptor (7-Zip, WinRAR,
+        // Explorer ZIP, Outlook), avoid calling GetData(CF_HDROP) during hover
+        // because delayed-render archive sources extract on GetData(CF_HDROP).
+        let prefer_virtual = allowed & 1 != 0 && virtual_attachments::offered_descriptors(data);
+        let mut paths = if prefer_virtual { None } else { external_drop_paths(data) };
+        if paths.is_none() && allowed & 1 != 0 && (prefer_virtual || virtual_attachments::offered(data)) {
             let source = data.clone();
             *self.3.borrow_mut() = Some(data.clone());
             *self.4.borrow_mut() = Some(ExternalAttachments::new(move |staging| virtual_attachments::materialize(&source, staging)));

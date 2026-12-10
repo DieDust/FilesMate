@@ -532,7 +532,19 @@ impl OperationHub {
         cx.spawn(async move |s,cx| loop {
             let idle_launcher = app_lifecycle::launcher_only()
                 && cx.update(|app| app.windows().is_empty()).unwrap_or(false);
-            let maintenance_ms = if idle_launcher { 250 } else { 40 };
+        let maintenance_ms = if idle_launcher {
+            250
+        } else {
+            let idle_hub = s
+                .update(cx, |hub, _| {
+                    !hub.busy
+                        && hub.active_file_request.is_none()
+                        && hub.system_pending == 0
+                        && hub.elevation_running.is_none()
+                })
+                .unwrap_or(false);
+            if idle_hub { 250 } else { 40 }
+        };
             if operation_wake::wait(&mut operation_events,
                 Timer::after(Duration::from_millis(maintenance_ms))).await == operation_wake::Wake::Closed { break; }
             if s.update(cx,|s,cx| {
@@ -1486,7 +1498,18 @@ impl Browser {
             s.submit_name(cx)
         })
         .detach();
-        cx.observe(&name_input, |_, _, cx| cx.notify()).detach();
+        {
+            let mut seen = (String::new(), 0usize..0usize, false);
+            cx.observe(&name_input, move |_, input, cx| {
+                let i = input.read(cx);
+                let next = (i.buffer.text.clone(), i.buffer.selection.clone(), i.validation_error.is_some());
+                if next != seen {
+                    seen = next;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.subscribe(&name_input, |s, _, _: &input::Cancelled, cx| {
             s.cancel_inline_rename("escape", true, cx);
         }).detach();
@@ -1577,7 +1600,17 @@ impl Browser {
             s.apply_options(cx);
         })
         .detach();
-        cx.observe(&f, |_, _, cx| cx.notify()).detach();
+        {
+            let mut seen = String::new();
+            cx.observe(&f, move |_, input, cx| {
+                let text = &input.read(cx).buffer.text;
+                if *text != seen {
+                    seen.clone_from(text);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let depth = cx.new(|cx| input::Input::new("层数 1–65535", theme.clone(), cx));
         depth.update(cx, |p, _| {
             p.buffer.text = "1".into();
@@ -1585,7 +1618,17 @@ impl Browser {
         });
         cx.subscribe(&depth, |s, _, _: &input::Submitted, cx| s.expand_depth(cx))
             .detach();
-        cx.observe(&depth, |_, _, cx| cx.notify()).detach();
+        {
+            let mut seen = String::from("1");
+            cx.observe(&depth, move |_, input, cx| {
+                let text = &input.read(cx).buffer.text;
+                if *text != seen {
+                    seen.clone_from(text);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.subscribe(&q, |s, _, _: &input::Submitted, cx| {
             if !s.is_primary && s.quick_open_typed_path(cx) {
                 return;
@@ -1620,8 +1663,30 @@ impl Browser {
             }
             record(serde_json::json!({"event":"window_theme","hwnd":s.native_handle,"snapshot":theme.read(cx)}));cx.notify();
         }).detach();
-        cx.observe(&q, |_, _, cx| cx.notify()).detach();
-        cx.observe(&p, |_, _, cx| cx.notify()).detach();
+        {
+            let mut seen_q = (String::new(), 0usize..0usize);
+            cx.observe(&q, move |_, input, cx| {
+                let i = input.read(cx);
+                let next = (i.buffer.text.clone(), i.buffer.selection.clone());
+                if next != seen_q {
+                    seen_q = next;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        {
+            let mut seen_p = (String::new(), 0usize..0usize);
+            cx.observe(&p, move |_, input, cx| {
+                let i = input.read(cx);
+                let next = (i.buffer.text.clone(), i.buffer.selection.clone());
+                if next != seen_p {
+                    seen_p = next;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.observe_global::<app_lifecycle::DrivesChanged>(|s, cx| s.refresh_initialized_drives(cx)).detach();
         cx.observe(&operations, |s, hub, cx| {
             s.poll_operation_focus(cx);
@@ -1677,7 +1742,21 @@ impl Browser {
             loop {
                 let probe = fm_contracts::directory_timing::enabled()
                     .then(std::time::Instant::now);
-                let interval = Duration::from_millis(25);
+                let interval = {
+                    let idle = s
+                        .update(cx, |s, _| {
+                            s.native_drag.is_none()
+                                && s.pending_operations.is_empty()
+                                && s.tabs.iter().all(|t| {
+                                    t.anchor_retry.is_none()
+                                        && t.pending_pages.is_empty()
+                                        && t.click_intent.is_none()
+                                        && t.sibling_restore.is_none()
+                                })
+                        })
+                        .unwrap_or(false);
+                    Duration::from_millis(if idle { 250 } else { 25 })
+                };
                 let mut wake_sample = None;
                 let maintenance = async {
                     let wake_probe = timer_wake_probe::begin(interval);
@@ -6547,7 +6626,7 @@ impl Render for Browser {
                             .bg(rgba(0xF59E0B22))
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if t.skin == Skin::Dark { 0xFCD34D } else { 0xB45309 }))
+                            .text_color(rgb(if crate::ui_style::color_math::dark_surface(t.canvas) { 0xFCD34D } else { 0xB45309 }))
                             .child("管理员"),
                     )
                     .child(win_controls)
@@ -6595,8 +6674,11 @@ impl Render for Browser {
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if matches!(self.tags.mode, host_tags::Mode::Results(_)) {
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
             let filtered = self.render_tag_file_browser(tabs, density, viewport_width, content_width, sidebar_width, &frame, w, cx);
-            return div().size_full().relative().child(filtered)
+            return div().size_full().relative().flex().flex_col()
+                .child(div().flex_1().min_h_0().child(filtered))
+                .children(picker_footer)
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
                 .when_some(chrome_popup, |d, menu| d.child(deferred(menu).with_priority(100))).into_any_element();
@@ -6616,9 +6698,11 @@ impl Render for Browser {
             return workspace_host::mount_panes(self,tabs,page,w,cx);
         }
         if self.tabs[self.active].kind == TabKind::Recycle {
+            let picker_footer = self.is_picker().then(|| self.render_picker_footer(&t, w, cx));
             let page=div().size_full().relative().flex().flex_col()
                 .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))
                 .child(div().flex_1().min_h_0().child(self.render_recycle_page(top,&frame,w,cx)))
+                .children(picker_footer)
                 .child(self.render_settings_operation_feedback(&frame, w, cx))
                 .when_some(lock_owners_popup, |d, panel| d.child(deferred(panel).with_priority(110)))
                 .when_some(transfer_overlays, |d, panel| d.child(deferred(panel).with_priority(122)))
@@ -7896,8 +7980,9 @@ pub(crate) fn open_picker_browser(
     let picker_h = 680.0_f32;
     let bounds = if let Some(h) = handoff {
         let scale = h.target_rect.scale();
-        let left = ((h.target_rect.left + (h.target_rect.width() - (picker_w * scale) as i32) / 2) as f32 / scale).max(20.0);
-        let top = ((h.target_rect.top + (h.target_rect.height() - (picker_h * scale) as i32) / 2) as f32 / scale).max(20.0);
+        // Preserve negative coordinates on left/top secondary monitors instead of clamping to primary!
+        let left = (h.target_rect.left + (h.target_rect.width() - (picker_w * scale) as i32) / 2) as f32 / scale;
+        let top = (h.target_rect.top + (h.target_rect.height() - (picker_h * scale) as i32) / 2) as f32 / scale;
         Bounds::new(point(px(left), px(top)), size(px(picker_w), px(picker_h)))
     } else {
         Bounds::centered(services.display, size(px(picker_w), px(picker_h)), cx)
@@ -7907,8 +7992,10 @@ pub(crate) fn open_picker_browser(
     let init_for_window = init_slot.clone();
     let result = cx.open_window(
         WindowOptions {
+            // Keep DirectComposition enabled on the picker window for smoother drag/resize;
+            // Quick Preview uses its own separate floating window.
             #[cfg(windows)]
-            host_native_children: true,
+            host_native_children: false,
             display_id: services.display,
             kind: WindowKind::Normal,
             is_resizable: true,

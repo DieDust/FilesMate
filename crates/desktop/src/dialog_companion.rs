@@ -183,7 +183,18 @@ fn start_event_loop(generation: u64, async_rx: async_channel::Receiver<Companion
                     if !enabled || cur_gen != generation {
                         return false;
                     }
+                    // Coalesce consecutive Updated events for the same HWND so a burst never replays stale moves.
+                    let mut coalesced: Vec<CompanionEvent> = Vec::with_capacity(batch.len());
                     for ev in batch {
+                        if let CompanionEvent::Updated(ref next) = ev {
+                            if matches!(coalesced.last(), Some(CompanionEvent::Updated(prev)) if prev.hwnd == next.hwnd) {
+                                *coalesced.last_mut().unwrap() = ev;
+                                continue;
+                            }
+                        }
+                        coalesced.push(ev);
+                    }
+                    for ev in coalesced {
                         handle_event(ev, cx);
                     }
                     true
@@ -439,20 +450,49 @@ fn launch_filesmate_handoff(dialog: ExternalDialog, cx: &mut App) {
     .detach();
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CompanionShortcuts {
+    clipboard: Option<(String, PathBuf)>,
     tabs: Vec<(String, PathBuf)>,
     pins: Vec<(String, PathBuf)>,
+    recent: Vec<(String, PathBuf)>,
     using_default_common: bool,
 }
 
-fn collect_companion_shortcuts(cx: &App) -> CompanionShortcuts {
+fn collect_companion_shortcuts(cx: &mut App) -> CompanionShortcuts {
+    // Pure in-RAM shortcut collection (ZERO synchronous is_dir() I/O on the GPUI main thread,
+    // so offline NAS shares or sleeping HDDs can never freeze dialog docking!).
+    let mut seen_all = HashSet::new();
+
+    let clipboard = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .and_then(|text| crate::chrome_context::policy::clipboard_path(&text))
+        .and_then(|path| {
+            // If user copied a file path, jump to its parent directory unless it has no extension/leaf.
+            let target = if path.extension().is_some() {
+                path.parent().map(std::path::Path::to_path_buf).unwrap_or(path)
+            } else {
+                path
+            };
+            let key = target.to_string_lossy().to_ascii_lowercase();
+            seen_all.insert(key).then(|| {
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| target.display().to_string());
+                (name, target)
+            })
+        });
+
     let mut tabs = Vec::new();
     let mut seen_tabs = HashSet::new();
     for dir in file_dialog::open_tab_directories(cx) {
-        if dir.is_dir() {
+        if dir.is_absolute() {
             let key = dir.to_string_lossy().to_ascii_lowercase();
-            if seen_tabs.insert(key) {
+            if seen_tabs.insert(key.clone()) {
+                seen_all.insert(key);
                 let name = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -463,15 +503,16 @@ fn collect_companion_shortcuts(cx: &App) -> CompanionShortcuts {
         }
     }
 
-    // Collect ALL user pinned bookmarks (never silently truncated!)
+    // Collect ALL user pinned bookmarks without blocking on filesystem probes.
     let mut pins = Vec::new();
     let mut seen_pins = HashSet::new();
     if cx.has_global::<crate::shared_preferences::Shared>() {
         let prefs = &crate::shared_preferences::entity(cx).read(cx).prefs;
         for pin in &prefs.navigation.pins {
-            if let Some(file) = pin.location().filter(|file| file.path.is_dir()) {
+            if let Some(file) = pin.location().filter(|file| file.path.is_absolute()) {
                 let key = file.path.to_string_lossy().to_ascii_lowercase();
-                if seen_pins.insert(key) {
+                if seen_pins.insert(key.clone()) {
+                    seen_all.insert(key);
                     let label = crate::known_folder_labels::pin_caption(pin).to_owned();
                     pins.push((label, file.path.clone()));
                 }
@@ -488,33 +529,65 @@ fn collect_companion_shortcuts(cx: &App) -> CompanionShortcuts {
             (fm_settings::DefaultPinnedFolder::Documents, "文档"),
         ] {
             if let Ok(path) = crate::known_folder_labels::current_path(folder) {
-                if path.is_dir() {
-                    let key = path.to_string_lossy().to_ascii_lowercase();
-                    if seen_pins.insert(key) {
-                        pins.push((label.to_owned(), path));
-                    }
+                let key = path.to_string_lossy().to_ascii_lowercase();
+                if seen_pins.insert(key.clone()) {
+                    seen_all.insert(key);
+                    pins.push((label.to_owned(), path));
                 }
             }
         }
     }
 
+    // Surface top Frecency recent folders not already listed in tabs/pins/clipboard.
+    let mut recent = Vec::new();
+    for dir in crate::command_palette::top_frecency_folders(8, cx) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let key = dir.to_string_lossy().to_ascii_lowercase();
+        if seen_all.insert(key) {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dir.display().to_string());
+            recent.push((name, dir));
+            if recent.len() >= 5 {
+                break;
+            }
+        }
+    }
+
     CompanionShortcuts {
+        clipboard,
         tabs,
         pins,
+        recent,
         using_default_common,
     }
 }
 
 fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
-    let shortcuts = collect_companion_shortcuts(cx);
     if let Some(handle) = cx.global::<CompanionRuntime>().popup {
+        let same_dialog = handle
+            .read_with(cx, |view, _| view.dialog.hwnd == dialog.hwnd)
+            .unwrap_or(false);
+        let shortcuts = (!same_dialog).then(|| collect_companion_shortcuts(cx));
         let updated = handle.update(cx, |view, window, cx| {
+            let content_changed = view.dialog.hwnd != dialog.hwnd
+                || view.dialog.kind != dialog.kind
+                || view.dialog.title != dialog.title
+                || shortcuts.as_ref().is_some_and(|s| *s != view.shortcuts);
             view.dialog = dialog.clone();
-            view.shortcuts = shortcuts.clone();
+            if let Some(s) = shortcuts {
+                view.shortcuts = s;
+            }
             let hwnd = host_search::native_window_handle(window);
             win_companion::set_own_companion_hwnd(hwnd);
             win_companion::position_companion_window(hwnd, dialog.rect, BAR_HEIGHT);
-            cx.notify();
+            if content_changed {
+                cx.notify();
+            }
         });
         if updated.is_ok() {
             return;
@@ -522,13 +595,14 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
         cx.global_mut::<CompanionRuntime>().popup = None;
     }
 
+    let shortcuts = collect_companion_shortcuts(cx);
     let theme = if cx.has_global::<crate::shared_preferences::Shared>() {
         crate::shared_preferences::entity(cx).read(cx).theme()
     } else {
         cx.new(|_| ThemeSnapshot::new(fm_contracts::Skin::Light, 0))
     };
     let scale = dialog.rect.scale();
-    let width_logical = ((dialog.rect.width() as f32) / scale).clamp(560.0, 980.0);
+    let width_logical = ((dialog.rect.width() as f32) / scale).clamp(480.0, 920.0);
     let initial_bounds = Bounds {
         origin: point(
             px((dialog.rect.left as f32) / scale),
@@ -552,6 +626,7 @@ fn show_or_update_bar(dialog: ExternalDialog, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
+            crate::ui_scale::observe(window, cx);
             let hwnd = host_search::native_window_handle(window);
             win_companion::set_own_companion_hwnd(hwnd);
             win_companion::make_no_activate_topmost(hwnd);
@@ -683,6 +758,43 @@ impl Render for CompanionBarView {
             .items_center()
             .gap(px(5.));
 
+        if let Some((label, path)) = &self.shortcuts.clipboard {
+            let target = path.clone();
+            let tip_text = format!("点击跳转至剪贴板路径：\n{}", path.display());
+            let tip_theme = t.clone();
+            track = track.child(section_tag("剪贴板", 0)).child(
+                div()
+                    .id("companion-clipboard-chip")
+                    .h(px(28.))
+                    .px(px(9.))
+                    .rounded(px(radii.control))
+                    .border_1()
+                    .border_color(rgba((t.accent << 8) | 0x58))
+                    .bg(rgba((t.accent << 8) | 0x1a))
+                    .cursor_pointer()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(t.accent))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| ui_style::Hint {
+                            text: tip_text.clone(),
+                            theme: tip_theme.clone(),
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_folder(target.clone(), cx);
+                    }))
+                    .child(ui_style::glyph(Glyph::Paste, 11.5, t.accent))
+                    .child(label.clone()),
+            );
+        }
+
         if !self.shortcuts.tabs.is_empty() {
             track = track.child(section_tag("标签", self.shortcuts.tabs.len()));
             for (idx, (label, path)) in self.shortcuts.tabs.iter().enumerate() {
@@ -750,7 +862,7 @@ impl Render for CompanionBarView {
                         .id(("companion-pin-chip", idx))
                         .h(px(28.))
                         .px(px(9.))
-                        .rounded(px(radii.control.max(6.)))
+                        .rounded(px(radii.control))
                         .border_1()
                         .border_color(rgba((t.border << 8) | 0x85))
                         .bg(rgb(t.panel))
@@ -773,6 +885,47 @@ impl Render for CompanionBarView {
                             this.jump_folder(target.clone(), cx);
                         }))
                         .child(ui_style::glyph(Glyph::Pin, 11.5, t.muted))
+                        .child(label.clone()),
+                );
+            }
+        }
+
+        if !self.shortcuts.recent.is_empty() {
+            track = track
+                .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).flex_none().bg(rgba((t.border << 8) | 0x90)))
+                .child(section_tag("最近", self.shortcuts.recent.len()));
+            for (idx, (label, path)) in self.shortcuts.recent.iter().enumerate() {
+                let target = path.clone();
+                let tip_text = format!("点击跳转至高频访问目录：\n{}", path.display());
+                let tip_theme = t.clone();
+                track = track.child(
+                    div()
+                        .id(("companion-recent-chip", idx))
+                        .h(px(28.))
+                        .px(px(9.))
+                        .rounded(px(radii.control))
+                        .border_1()
+                        .border_color(rgba((t.border << 8) | 0x85))
+                        .bg(rgb(t.panel))
+                        .cursor_pointer()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .text_color(rgb(t.text))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| ui_style::Hint {
+                                text: tip_text.clone(),
+                                theme: tip_theme.clone(),
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.jump_folder(target.clone(), cx);
+                        }))
+                        .child(ui_style::glyph(Glyph::History, 11.5, t.muted))
                         .child(label.clone()),
                 );
             }
@@ -827,7 +980,7 @@ impl Render for CompanionBarView {
                         .max_w(px(140.))
                         .truncate()
                         .text_size(px(11.5))
-                        .text_color(rgb(0xd13438))
+                        .text_color(rgb(t.danger))
                         .child(msg),
                 )
             })
@@ -836,9 +989,9 @@ impl Render for CompanionBarView {
                     .id("companion-pick-filesmate")
                     .h(px(30.))
                     .px(px(11.))
-                    .rounded(px(radii.control.max(7.)))
+                    .rounded(px(radii.control))
                     .bg(rgb(t.accent))
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgb(t.on_accent))
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(12.))
                     .cursor_pointer()
@@ -857,7 +1010,7 @@ impl Render for CompanionBarView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_with_filesmate(cx);
                     }))
-                    .child(ui_style::glyph(Glyph::Open, 12., 0xffffff))
+                    .child(ui_style::glyph(Glyph::Open, 12., t.on_accent))
                     .child("切回 FilesMate"),
             )
             .child(

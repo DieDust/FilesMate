@@ -348,7 +348,7 @@ impl Browser {
             .gap(px(10.))
             .child(
                 section(&theme, Some(0xD97706))
-                    .child(section_title("受限目标", if theme.skin == fm_contracts::Skin::Dark { 0xFCD34D } else { 0xB45309 }, &theme))
+                    .child(section_title("受限目标", if crate::ui_style::color_math::dark_surface(theme.canvas) { 0xFCD34D } else { 0xB45309 }, &theme))
                     .child(line("elevation-target-path", target_hint, &theme, ui_elided_label::Elide::Middle))
                     .when(!reason_short.is_empty(), |d| {
                         d.child(

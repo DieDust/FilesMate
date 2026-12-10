@@ -174,7 +174,9 @@ fn parse_central_directory(file: &mut File) -> Result<Vec<CdEntry>, String> {
             return Err("ZIP 条目头部截断".into());
         }
         let raw_name = &cd[pos + 46..pos + 46 + name_len];
-        let name = String::from_utf8_lossy(raw_name).into_owned();
+        let extra_field = &cd[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+        let name = fm_preview::catalog::decode_zip_entry_name(raw_name, flags, extra_field)
+            .unwrap_or_else(|_| String::from_utf8_lossy(raw_name).into_owned());
         let is_dir = name.ends_with('/') || name.ends_with('\\');
         entries.push(CdEntry {
             name,

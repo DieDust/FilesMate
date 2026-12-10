@@ -2002,8 +2002,14 @@ fn run(
                         &&!foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue);
                     let wait_ms=if alphabet_ready {0}else if catalog.foreground_retirement_pending() && !foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue) && reads.waiting.is_empty() && reads.opens.is_empty() && panels.values().all(|p|p.foreground_view_sent && !p.projection_dirty && !p.dirty && p.pending.is_none()){0}else if reads.opens.is_empty() && !reads.resolution.busy() && panels.values().all(|p|!p.running) {
                         // Open commands and read completions unpark the actor directly.
-                        // With no directory owners, only watch maintenance needs a timer.
-                        if panels.is_empty() && reads.waiting.is_empty() {250} else {25}
+                        // When all panels are clean and idle, back off to 250ms.
+                        if reads.waiting.is_empty()
+                            && panels.values().all(|p| !p.dirty && !p.projection_dirty && p.pending.is_none())
+                        {
+                            250
+                        } else {
+                            25
+                        }
                     }else{2};
                     if release_pages_at.is_some_and(|at| Instant::now() >= at)
                         && wait_ms >= 25

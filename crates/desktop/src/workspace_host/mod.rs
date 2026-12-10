@@ -37,7 +37,7 @@ pub(crate) use shared_inspector::Resize as InspectorResize;
 pub(crate)use shared_inspector::set_accessible_width as set_accessible_inspector_width;
 mod inspector_session;
 mod inspector_geometry;
-mod inspector_pdf;
+pub(crate) mod inspector_pdf;
 pub(crate) use inspector_pdf::resume_reading as resume_pdf_reading;
 mod inspector_image;
 mod inspector_animation;

@@ -1059,6 +1059,7 @@ impl Browser {
                         style
                     }
                 })
+                .drag_over::<ExternalAttachments>(move |style, _, _, _| highlight(style))
         });
         semantic::element(
             presentation::row_frame(g, layout)
@@ -1367,7 +1368,7 @@ impl Browser {
                                         .py(px(6.))
                                         .rounded(px(6.))
                                         .bg(rgb(theme.accent))
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(rgb(theme.on_accent))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()

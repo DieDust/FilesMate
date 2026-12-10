@@ -478,7 +478,7 @@ impl Browser {
                                         .bg(rgb(t.accent))
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(rgb(t.on_accent))
                                         .whitespace_nowrap()
                                         .when(!busy, |el| {
                                             el.cursor_pointer().on_mouse_down(

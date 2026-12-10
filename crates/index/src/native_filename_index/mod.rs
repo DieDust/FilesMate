@@ -36,6 +36,18 @@ pub use live::{
 };
 pub use volume::{FollowVolume, SyncReport, build_volume};
 
+static STORAGE_USAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic counter incremented whenever an index rebuild or WAL truncation
+/// changes on-disk SQLite/WAL sizes so the Settings UI refreshes immediately.
+pub fn storage_usage_epoch() -> u64 {
+    STORAGE_USAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn note_storage_usage_changed() {
+    STORAGE_USAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const APPLICATION_ID: i32 = 0x464d4e49;

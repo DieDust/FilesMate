@@ -20,17 +20,17 @@ use windows::Win32::{
     Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-        GetClassNameW, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW, GetParent,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE,
+        GetAncestor, GetClassNameW, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetMessageW,
+        GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
         IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW, PostThreadMessageW,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
-        WM_GETTEXT, WM_GETTEXTLENGTH, WM_NULL, WM_QUIT, WM_SETTEXT, WM_TIMER, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        TranslateMessage, WM_CLOSE, WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_NULL, WM_QUIT,
+        WM_SETTEXT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     },
 };
 
@@ -60,6 +60,14 @@ const CB_GETLBTEXT: u32 = 0x0148;
 const CB_GETLBTEXTLEN: u32 = 0x0149;
 const CB_SETCURSEL: u32 = 0x014E;
 const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const MDT_EFFECTIVE_DPI: u32 = 0;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+const WM_APP_SYNC_HOOKS: u32 = 0x8000 + 77;
+const PROBE_TIMER_MS: u32 = 40;
+const TRACKED_TIMER_MS: u32 = 250;
 
 type WinEventProc = unsafe extern "system" fn(
     hook: *mut c_void,
@@ -96,11 +104,59 @@ unsafe extern "system" {
         pv_attribute: *const c_void,
         cb_attribute: u32,
     ) -> i32;
+    fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *mut c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+#[link(name = "shcore")]
+unsafe extern "system" {
+    fn GetDpiForMonitor(
+        hmonitor: *mut c_void,
+        dpi_type: u32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+    fn GetTokenInformation(
+        token: *mut c_void,
+        info_class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        ret_len: *mut u32,
+    ) -> i32;
+    fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
+    fn GetSidSubAuthority(sid: *mut c_void, sub_authority: u32) -> *mut u32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHGetKnownFolderPath(
+        rfid: *const windows::core::GUID,
+        flags: u32,
+        token: *mut c_void,
+        path: *mut *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLogicalDrives() -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumeInformationW(
@@ -379,6 +435,191 @@ fn control_text_timeout(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..nul]))
 }
 
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+#[repr(C)]
+struct TokenMandatoryLabel {
+    label: SidAndAttributes,
+}
+
+fn token_integrity_rid(process_handle: *mut c_void) -> Option<u32> {
+    let mut token: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return None;
+    }
+    let label = unsafe { &*(buf.as_ptr() as *const TokenMandatoryLabel) };
+    if label.label.sid.is_null() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.label.sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(label.label.sid, (count - 1) as u32) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+fn own_integrity_rid() -> u32 {
+    static OWN_IL: OnceLock<u32> = OnceLock::new();
+    *OWN_IL.get_or_init(|| {
+        token_integrity_rid(unsafe { GetCurrentProcess() }).unwrap_or(0x2000)
+    })
+}
+
+/// UIPI safety guard: skip elevated (higher integrity level) host processes so a medium-IL
+/// FilesMate never attempts to cloak or send Win32 messages that UIPI silently rejects.
+fn can_control_process(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if proc_handle.is_null() {
+        return false;
+    }
+    let target_il = token_integrity_rid(proc_handle);
+    unsafe { CloseHandle(proc_handle) };
+    match target_il {
+        Some(il) => il <= own_integrity_rid(),
+        None => false,
+    }
+}
+
+fn known_folder_path(guid: windows::core::GUID) -> Option<PathBuf> {
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&guid, 0, std::ptr::null_mut(), &mut raw) };
+    if hr != 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+    let path = PathBuf::from(OsString::from_wide(slice));
+    unsafe { CoTaskMemFree(raw as *mut c_void) };
+    path.is_dir().then_some(path)
+}
+
+fn known_folder_display_map() -> &'static HashMap<String, PathBuf> {
+    static MAP: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::new();
+        let entries: [(windows::core::GUID, &[&str]); 6] = [
+            (
+                windows::core::GUID::from_u128(0xB4BFCC3A_DB2C_424C_B029_7FE99A87C641),
+                &["desktop", "桌面", "デスクトップ", "바탕 화면"],
+            ),
+            (
+                windows::core::GUID::from_u128(0x374DE290_123F_4565_9164_39C4925E467B),
+                &["downloads", "下载", "下載", "ダウンロード", "다운로드"],
+            ),
+            (
+                windows::core::GUID::from_u128(0xFDD39AD0_238F_46AF_ADB4_6C85480369C7),
+                &["documents", "文档", "文件", "ドキュメント", "문서"],
+            ),
+            (
+                windows::core::GUID::from_u128(0x33E28130_4E1E_4676_835A_98395C3BC3BB),
+                &["pictures", "图片", "圖片", "ピクチャ", "사진"],
+            ),
+            (
+                windows::core::GUID::from_u128(0x4BD8D571_6D19_48D3_BE97_422220080E43),
+                &["music", "音乐", "音樂", "ミュージック", "음악"],
+            ),
+            (
+                windows::core::GUID::from_u128(0x18989B1D_99B5_455B_841C_AB7C74E4DDFC),
+                &["videos", "视频", "影片", "ビデオ", "동영상"],
+            ),
+        ];
+        for (guid, names) in entries {
+            if let Some(path) = known_folder_path(guid) {
+                if let Some(leaf) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) {
+                    map.entry(leaf).or_insert_with(|| path.clone());
+                }
+                for &alias in names {
+                    map.entry(alias.to_owned()).or_insert_with(|| path.clone());
+                }
+            }
+        }
+        if let Ok(od) = std::env::var("OneDrive") {
+            let p = PathBuf::from(od);
+            if p.is_dir() {
+                map.entry("onedrive".into()).or_insert(p);
+            }
+        }
+        map
+    })
+}
+
+fn dialog_visual_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT) as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr == 0 && rect.right > rect.left && rect.bottom > rect.top {
+        return Some(rect);
+    }
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        return Some(rect);
+    }
+    None
+}
+
+fn monitor_dpi_for(target: DialogRect) -> u32 {
+    let rc = RECT {
+        left: target.left,
+        top: target.top,
+        right: target.right,
+        bottom: target.bottom,
+    };
+    let mon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if !mon.is_invalid() {
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if unsafe { GetDpiForMonitor(mon.0, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0
+            && dpi_x >= 96
+        {
+            return dpi_x;
+        }
+    }
+    target.dpi.max(96)
+}
+
 pub fn parse_address_bar_path(text: &str) -> Option<PathBuf> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -410,6 +651,13 @@ pub fn parse_address_bar_path(text: &str) -> Option<PathBuf> {
             }
         }
     }
+    // Resolve localized known/virtual folders shown in Windows 11 address bars (Desktop, Downloads, OneDrive...).
+    if !candidate.is_empty() && !candidate.contains(['\\', '/']) {
+        let lower = candidate.to_lowercase();
+        if let Some(known) = known_folder_display_map().get(&lower) {
+            return Some(known.clone());
+        }
+    }
     None
 }
 
@@ -430,6 +678,8 @@ pub fn infer_dialog_kind_with_button(
     if btn_clean.contains("选择文件夹")
         || btn_clean.contains("選擇資料夾")
         || btn_clean.contains("选择目录")
+        || btn_clean.contains("フォルダーの選択")
+        || btn_clean.contains("폴더 선택")
         || btn_lower.contains("select folder")
         || btn_lower.contains("choose folder")
     {
@@ -437,6 +687,7 @@ pub fn infer_dialog_kind_with_button(
     }
     if btn_clean.contains("保存")
         || btn_clean.contains("儲存")
+        || btn_clean.contains("저장")
         || btn_lower == "save"
         || btn_lower.contains("save ")
         || btn_lower.contains("export")
@@ -534,7 +785,7 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == 0 || pid == std::process::id() {
+    if !can_control_process(pid) {
         return None;
     }
     if window_class(hwnd) != "#32770" {
@@ -561,14 +812,17 @@ pub fn classify_dialog(raw_hwnd: isize) -> Option<ExternalDialog> {
     if !is_file_dialog && !is_browse_dialog {
         return None;
     }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return None;
-    }
+    let rect = dialog_visual_rect(hwnd)?;
     if rect.right - rect.left < 240 || rect.bottom - rect.top < 160 {
         return None;
     }
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let dpi = monitor_dpi_for(DialogRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
+    });
     let title = window_text(hwnd);
     let kind = infer_dialog_kind_with_button(&title, &probe.ok_button_text, probe.has_browse_tree);
     let initial_filename = find_filename_edit(hwnd)
@@ -644,6 +898,15 @@ pub fn parse_dialog_filter_label(label: &str, native_index: Option<usize>) -> Di
                         pats.push(norm);
                     }
                 }
+            } else if tok.contains('.')
+                && !tok.starts_with('.')
+                && !tok.ends_with('.')
+                && tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                // Exact filename filter inside parens such as `(CMakeLists.txt)` or `(package.json)`.
+                if !pats.contains(&tok) {
+                    pats.push(tok);
+                }
             }
         }
         (all_files, pats)
@@ -691,7 +954,7 @@ fn combo_count(combo: HWND) -> usize {
     if ok.0 == 0 || (res as isize) <= 0 {
         0
     } else {
-        res.min(64)
+        res.min(256)
     }
 }
 
@@ -750,7 +1013,44 @@ fn combo_item_text(combo: HWND, index: usize) -> Option<String> {
 }
 
 struct FilterComboFinder {
-    found: Option<HWND>,
+    best: Option<(u8, HWND)>,
+}
+
+fn score_filter_combo(combo: HWND, ctrl_id: i32) -> u8 {
+    let count = combo_count(combo);
+    if count == 0 {
+        return 0;
+    }
+    if ctrl_id == IDC_COMBO_FILTER {
+        return 100;
+    }
+    let mut has_glob_or_all = false;
+    let mut looks_like_encoding = false;
+    for i in 0..count.min(4) {
+        if let Some(txt) = combo_item_text(combo, i) {
+            let lower = txt.to_ascii_lowercase();
+            if lower.contains("*.")
+                || lower.contains("*.*")
+                || lower.contains("all files")
+                || txt.contains("所有文件")
+                || txt.contains("所有檔案")
+                || txt.contains("すべてのファイル")
+            {
+                has_glob_or_all = true;
+            }
+            if matches!(lower.as_str(), "ansi" | "utf-8" | "utf-8 with bom" | "utf-16 le" | "utf-16 be") {
+                looks_like_encoding = true;
+            }
+        }
+    }
+    if has_glob_or_all {
+        80
+    } else if looks_like_encoding {
+        0
+    } else {
+        // Fallback candidate (e.g. Chrome "Custom Files" without explicit `*.ext`)
+        20
+    }
 }
 
 unsafe extern "system" fn find_filter_combo_child(child: HWND, lparam: LPARAM) -> BOOL {
@@ -778,9 +1078,12 @@ unsafe extern "system" fn find_filter_combo_child(child: HWND, lparam: LPARAM) -
     if edit_check.found.is_some() {
         return BOOL(1);
     }
-    if combo_count(child) > 0 {
-        finder.found = Some(child);
-        return BOOL(0);
+    let score = score_filter_combo(child, ctrl_id);
+    if score > 0 && finder.best.is_none_or(|(best_score, _)| score > best_score) {
+        finder.best = Some((score, child));
+        if score >= 100 {
+            return BOOL(0);
+        }
     }
     BOOL(1)
 }
@@ -791,7 +1094,7 @@ fn find_filter_combobox(dialog: HWND) -> Option<HWND> {
             return Some(combo);
         }
     }
-    let mut finder = FilterComboFinder { found: None };
+    let mut finder = FilterComboFinder { best: None };
     let _ = unsafe {
         EnumChildWindows(
             Some(dialog),
@@ -799,7 +1102,7 @@ fn find_filter_combobox(dialog: HWND) -> Option<HWND> {
             LPARAM((&mut finder as *mut FilterComboFinder) as isize),
         )
     };
-    finder.found
+    finder.best.map(|(_, hwnd)| hwnd)
 }
 
 fn read_dialog_filters(dialog: HWND, kind: ExternalDialogKind) -> (Vec<DialogFileFilter>, usize) {
@@ -1256,13 +1559,27 @@ pub fn submit_paths_to_dialog(raw_hwnd: isize, paths: &[PathBuf]) -> Result<(), 
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_text_to_edit(edit, parent)?;
     trigger_dialog_ok(dialog)?;
-    thread::sleep(Duration::from_millis(240));
+    // Poll until the native dialog finishes navigating (edit clears or dialog closes) instead of blind sleep.
+    let parent_text = parent.to_string_lossy().to_ascii_lowercase();
+    let nav_deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < nav_deadline {
+        thread::sleep(Duration::from_millis(25));
+        if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
+            return Ok(());
+        }
+        if let Some(cur_edit) = find_filename_edit(dialog) {
+            let cur = control_text_timeout(cur_edit).unwrap_or_default();
+            if cur.trim().is_empty() || cur.trim().to_ascii_lowercase() != parent_text {
+                break;
+            }
+        }
+    }
     if !unsafe { IsWindow(Some(dialog)) }.as_bool() {
         return Ok(());
     }
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_str_to_edit(edit, &quoted)?;
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(35));
     trigger_dialog_ok(dialog)?;
     schedule_uncloak_if_still_open(raw_hwnd);
     Ok(())
@@ -1270,7 +1587,7 @@ pub fn submit_paths_to_dialog(raw_hwnd: isize, paths: &[PathBuf]) -> Result<(), 
 
 fn schedule_uncloak_if_still_open(raw_hwnd: isize) {
     let _ = thread::Builder::new().name("fm-dialog-submit-guard".into()).spawn(move || {
-        thread::sleep(Duration::from_millis(650));
+        thread::sleep(Duration::from_millis(450));
         if is_dialog_alive(raw_hwnd) {
             // e.g. overwrite confirmation or extension filter warning — make sure user can see it!
             uncloak_dialog(raw_hwnd);
@@ -1292,16 +1609,31 @@ pub fn submit_path_to_dialog(raw_hwnd: isize, path: &Path) -> Result<(), String>
     }
     let edit = find_filename_edit(dialog).ok_or_else(|| "未找到目标对话框的文件名输入框".to_owned())?;
     send_text_to_edit(edit, path)?;
-    thread::sleep(Duration::from_millis(60));
+    thread::sleep(Duration::from_millis(35));
     trigger_dialog_ok(dialog)?;
     // On Windows 11 IFileOpenDialog(FOS_PICKFOLDERS), the first IDOK navigates into the folder;
-    // if the dialog stays open after 250ms, clear the edit box and send IDOK once more to confirm.
+    // poll until navigation settles (edit box clears or changes) before sending the confirming IDOK.
     if path.is_dir() {
-        thread::sleep(Duration::from_millis(260));
-        if is_dialog_alive(raw_hwnd) {
+        let sent_lower = path.to_string_lossy().to_ascii_lowercase();
+        let nav_deadline = Instant::now() + Duration::from_millis(1200);
+        let mut settled = false;
+        while Instant::now() < nav_deadline {
+            thread::sleep(Duration::from_millis(30));
+            if !is_dialog_alive(raw_hwnd) {
+                break;
+            }
+            if let Some(cur_edit) = find_filename_edit(dialog) {
+                let cur = control_text_timeout(cur_edit).unwrap_or_default();
+                if cur.trim().is_empty() || cur.trim().to_ascii_lowercase() != sent_lower {
+                    settled = true;
+                    break;
+                }
+            }
+        }
+        if settled && is_dialog_alive(raw_hwnd) {
             if let Some(edit2) = find_filename_edit(dialog) {
                 let _ = send_str_to_edit(edit2, "");
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(25));
             }
             let _ = trigger_dialog_ok(dialog);
         }
@@ -1413,18 +1745,26 @@ pub fn compute_dock_rect_in_work(
     (left, top, width, bar_h)
 }
 
+static COMPANION_BAR_HEIGHT_BITS: AtomicU32 = AtomicU32::new(38.0_f32.to_bits());
+static LAST_COMPANION_GEOM: OnceLock<Mutex<(isize, i32, i32, i32, i32)>> = OnceLock::new();
+
+fn last_companion_geom() -> &'static Mutex<(isize, i32, i32, i32, i32)> {
+    LAST_COMPANION_GEOM.get_or_init(|| Mutex::new((0, 0, 0, 0, 0)))
+}
+
 /// Apply WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST and position the companion bar without stealing focus.
 pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_height_logical: f32) {
     if companion_hwnd == 0 {
         return;
     }
+    COMPANION_BAR_HEIGHT_BITS.store(bar_height_logical.to_bits(), Ordering::Release);
     let hwnd = HWND(companion_hwnd as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
     let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
     let effective_target = DialogRect {
-        dpi: unsafe { GetDpiForWindow(hwnd) }.max(target.dpi).max(96),
+        dpi: monitor_dpi_for(target),
         ..target
     };
     let (left, top, width, height) = compute_dock_rect_in_work(
@@ -1435,6 +1775,15 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
         w_right,
         w_bottom,
     );
+    let prev = last_companion_geom().lock().ok().map(|g| *g).unwrap_or((0, 0, 0, 0, 0));
+    if prev == (companion_hwnd, left, top, width, height) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return;
+    }
+    let same_size = prev.0 == companion_hwnd && prev.3 == width && prev.4 == height;
+    let already_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if let Ok(mut g) = last_companion_geom().lock() {
+        *g = (companion_hwnd, left, top, width, height);
+    }
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let desired = ex
@@ -1444,15 +1793,80 @@ pub fn position_companion_window(companion_hwnd: isize, target: DialogRect, bar_
         if desired != ex {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
         }
+        let mut flags = SWP_NOACTIVATE;
+        if already_visible {
+            flags |= SWP_NOZORDER;
+            if same_size {
+                flags |= SWP_NOSIZE | SWP_NOREDRAW;
+            }
+        } else {
+            flags |= SWP_SHOWWINDOW;
+        }
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            if already_visible { None } else { Some(HWND_TOPMOST) },
             left,
             top,
             width,
             height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            flags,
         );
+    }
+}
+
+/// Ultra-fast, zero-IPC geometry sync invoked directly from `EVENT_OBJECT_LOCATIONCHANGE`
+/// on the WinEvent thread. Never calls `classify_dialog`, `EnumChildWindows`, `SendMessageTimeoutW`,
+/// or `cx.notify()`.
+fn sync_companion_geometry_fast(state: &HookState, dialog_hwnd: HWND) {
+    let companion_hwnd = state.own_companion_hwnd.load(Ordering::Acquire);
+    if companion_hwnd == 0 {
+        return;
+    }
+    let Some(rect) = dialog_visual_rect(dialog_hwnd) else {
+        return;
+    };
+    let raw_dpi = unsafe { GetDpiForWindow(dialog_hwnd) }.max(96);
+    let mut target = DialogRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        dpi: raw_dpi,
+    };
+    target.dpi = monitor_dpi_for(target);
+    let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
+    let bar_h = f32::from_bits(COMPANION_BAR_HEIGHT_BITS.load(Ordering::Acquire)).max(32.0);
+    let (left, top, width, height) = compute_dock_rect_in_work(
+        target,
+        bar_h,
+        w_left,
+        w_top,
+        w_right,
+        w_bottom,
+    );
+    let prev = last_companion_geom().lock().ok().map(|g| *g).unwrap_or((0, 0, 0, 0, 0));
+    if prev == (companion_hwnd, left, top, width, height) {
+        return;
+    }
+    let same_size = prev.0 == companion_hwnd && prev.3 == width && prev.4 == height;
+    if let Ok(mut g) = last_companion_geom().lock() {
+        *g = (companion_hwnd, left, top, width, height);
+    }
+    if let Ok(mut meta) = state.tracked_meta.lock() {
+        if let Some(m) = meta.as_mut() {
+            m.rect = target;
+        }
+    }
+    let ch = HWND(companion_hwnd as *mut _);
+    if !unsafe { IsWindow(Some(ch)) }.as_bool() {
+        return;
+    }
+    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS;
+    if same_size {
+        flags |= SWP_NOSIZE | SWP_NOREDRAW;
+    }
+    unsafe {
+        let _ = SetWindowPos(ch, None, left, top, width, height, flags);
     }
 }
 
@@ -1541,9 +1955,8 @@ pub fn center_topmost_over(picker_hwnd: isize, target: DialogRect, logical_w: f3
         return;
     }
     let (w_left, w_top, w_right, w_bottom) = work_area_for(target);
-    // Use the picker window's own Per-Monitor V2 DPI when higher than a legacy
-    // DPI-unaware external dialog's 96 DPI so the picker never shrinks on High-DPI monitors.
-    let scale = (unsafe { GetDpiForWindow(hwnd) }.max(target.dpi).max(96) as f32) / 96.0;
+    // Use the target monitor's actual Per-Monitor V2 DPI so dragging across 150% -> 100% monitors never overshoots.
+    let scale = (monitor_dpi_for(target) as f32) / 96.0;
     let width = ((logical_w * scale).round() as i32).min((w_right - w_left - 24).max(720));
     let height = ((logical_h * scale).round() as i32).min((w_bottom - w_top - 24).max(480));
     let cx = target.left + target.width() / 2;
@@ -1693,6 +2106,10 @@ fn is_system_mode(hwnd: isize) -> bool {
 
 pub fn set_active_picker_hwnd(hwnd: isize) {
     ACTIVE_PICKER_HWND.store(hwnd, Ordering::Release);
+    let tid = WATCHER_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        let _ = unsafe { PostThreadMessageW(tid, WM_APP_SYNC_HOOKS, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 pub fn set_picker_move_size(hwnd: isize, moving: bool) {
@@ -1738,7 +2155,7 @@ fn should_pre_cloak(root: HWND) -> bool {
     }
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-    if pid == 0 || pid == std::process::id() {
+    if !can_control_process(pid) {
         return false;
     }
     window_class(root) == "#32770"
@@ -1777,6 +2194,134 @@ fn expire_unclaimed_provisional_cloaks(state: &HookState) {
     }
 }
 
+std::thread_local! {
+    static LOC_HOOK: std::cell::Cell<(*mut c_void, u32, u32)> = const { std::cell::Cell::new((std::ptr::null_mut(), 0, 0)) };
+    static TIMER_STATE: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    static PROBE_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn arm_probe_window() {
+    PROBE_UNTIL.with(|p| p.set(Some(Instant::now() + Duration::from_millis(1500))));
+    sync_watcher_hooks_and_timer();
+}
+
+fn unhook_location_hook() {
+    LOC_HOOK.with(|slot| {
+        let (h, _, _) = slot.replace((std::ptr::null_mut(), 0, 0));
+        if !h.is_null() {
+            unsafe { let _ = UnhookWinEvent(h); }
+        }
+    });
+}
+
+fn sync_watcher_hooks_and_timer() {
+    let Some(shared) = hook_state() else {
+        unhook_location_hook();
+        TIMER_STATE.with(|slot| {
+            let (id, _) = slot.replace((0, 0));
+            if id != 0 {
+                let _ = unsafe { KillTimer(None, id) };
+            }
+        });
+        return;
+    };
+    let state = shared.as_ref();
+    let tracked = state.tracked_hwnd.load(Ordering::Acquire);
+    let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
+
+    // 1. Dynamic per-PID/TID LOCATIONCHANGE hook ONLY while actively tracking a dialog
+    //    with the Companion Bar (ZERO desktop-wide LOCATIONCHANGE overhead when idle or handed off!).
+    if tracked != 0 && active_picker == 0 && is_dialog_alive(tracked) {
+        let mut pid = 0u32;
+        let tid = unsafe { GetWindowThreadProcessId(HWND(tracked as *mut _), Some(&mut pid)) };
+        LOC_HOOK.with(|slot| {
+            let (cur_h, cur_pid, cur_tid) = slot.get();
+            if cur_h.is_null() || cur_pid != pid || cur_tid != tid {
+                if !cur_h.is_null() {
+                    unsafe { let _ = UnhookWinEvent(cur_h); }
+                }
+                if pid != 0 && tid != 0 {
+                    let h = unsafe {
+                        SetWinEventHook(
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            EVENT_OBJECT_LOCATIONCHANGE,
+                            std::ptr::null_mut(),
+                            win_event_callback,
+                            pid,
+                            tid,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        )
+                    };
+                    slot.set((h, pid, tid));
+                } else {
+                    slot.set((std::ptr::null_mut(), 0, 0));
+                }
+            }
+        });
+    } else {
+        unhook_location_hook();
+    }
+
+    // 2. Smart bounded timer: 40ms ONLY during short candidate probe bursts or provisional cloaks,
+    //    250ms while a dialog is tracked (liveness/handoff metadata), and 0 Hz (KillTimer) when idle!
+    let has_provisional = state
+        .provisional_cloaks
+        .lock()
+        .ok()
+        .is_some_and(|m| !m.is_empty());
+    let probe_active = PROBE_UNTIL.with(|p| {
+        if let Some(until) = p.get() {
+            if Instant::now() < until {
+                true
+            } else {
+                p.set(None);
+                false
+            }
+        } else {
+            false
+        }
+    });
+    let desired_ms = if has_provisional || probe_active {
+        PROBE_TIMER_MS
+    } else if tracked != 0 {
+        TRACKED_TIMER_MS
+    } else {
+        0
+    };
+    TIMER_STATE.with(|slot| {
+        let (cur_id, cur_ms) = slot.get();
+        if desired_ms == cur_ms {
+            return;
+        }
+        if cur_id != 0 {
+            let _ = unsafe { KillTimer(None, cur_id) };
+        }
+        if desired_ms > 0 {
+            let new_id = unsafe { SetTimer(None, 0, desired_ms, None) };
+            slot.set((new_id, desired_ms));
+        } else {
+            slot.set((0, 0));
+        }
+    });
+}
+
+fn maybe_uncloak_owner_on_child_prompt(hwnd: HWND) {
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.unwrap_or_default();
+    if owner.0.is_null() {
+        return;
+    }
+    let owner_raw = owner.0 as isize;
+    let is_cloaked = cloaked_map()
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(&owner_raw));
+    if is_cloaked {
+        // An overwrite confirmation or warning popup spawned by our cloaked dialog:
+        // uncloak immediately (<16ms) instead of waiting for the 450ms fallback timer!
+        uncloak_dialog(owner_raw);
+    }
+}
+
 fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
     if let Ok(mut prov) = state.provisional_cloaks.lock() {
         prov.remove(&dialog.hwnd);
@@ -1808,6 +2353,8 @@ fn emit_attached_or_updated(state: &HookState, dialog: ExternalDialog) {
     if let Some(slot) = meta_guard.as_deref_mut() {
         *slot = Some(new_meta);
     }
+    drop(meta_guard);
+    sync_watcher_hooks_and_timer();
     if prev != dialog.hwnd {
         let _ = state.tx.try_send(CompanionEvent::Attached(dialog));
     } else if changed {
@@ -1828,6 +2375,7 @@ fn emit_detached(state: &HookState, hwnd: isize) {
     if !is_dialog_alive(hwnd) {
         clear_system_mode(hwnd);
     }
+    sync_watcher_hooks_and_timer();
     let _ = state.tx.try_send(CompanionEvent::Detached(hwnd));
 }
 
@@ -1895,24 +2443,25 @@ fn scan_active_dialog() {
     }
     let fg_is_own = fg_pid != 0 && fg_pid == std::process::id();
 
-    // 4. If we already have a tracked dialog, keep it attached while it is alive AND foreground
-    //    is own process, empty, or the dialog's own app (prevents transient Chrome/Edge focus bounce!).
+    // 4. If we already have a tracked dialog, check liveness & foreground ownership cheaply
+    //    (geometry is synced directly by per-PID LOCATIONCHANGE; no repeated classify_dialog IPC!).
     if tracked != 0 {
-        if let Some(dialog) = classify_dialog(tracked) {
-            if fg_is_own || fg_root.0.is_null() || fg_pid == dialog.pid {
-                emit_attached_or_updated(state, dialog);
-                return;
-            }
-            // Foreground moved to another unrelated third-party app: detach cleanly.
-            emit_detached(state, tracked);
-            return;
-        } else {
+        let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
+        if !is_dialog_alive(tracked) || unsafe { IsIconic(HWND(tracked as *mut _)) }.as_bool() {
             emit_detached(state, tracked);
             return;
         }
+        if fg_is_own || fg_root.0.is_null() || (tracked_pid != 0 && fg_pid == tracked_pid) {
+            sync_companion_geometry_fast(state, HWND(tracked as *mut _));
+            sync_watcher_hooks_and_timer();
+            return;
+        }
+        // Foreground moved to another unrelated third-party app: detach cleanly.
+        emit_detached(state, tracked);
+        return;
     }
 
-    // 5. Check provisionally cloaked dialogs first so pre-cloaked dialogs attach in <35ms!
+    // 5. Check provisionally cloaked dialogs first so pre-cloaked dialogs attach in <40ms!
     let provisional_list: Vec<isize> = state
         .provisional_cloaks
         .lock()
@@ -1926,9 +2475,10 @@ fn scan_active_dialog() {
         }
     }
 
-    // 6. Fallback Z-order scan when foreground is empty or an auxiliary/host window:
-    //    catches dialogs whose child controls just finished mounting or whose parent owns them.
-    if fg_root.0.is_null() || !fg_is_own {
+    // 6. Bounded fallback Z-order scan ONLY while a candidate probe burst is active
+    //    (never runs EnumWindows during steady-state idle!).
+    let probe_active = PROBE_UNTIL.with(|p| p.get().is_some_and(|u| Instant::now() < u));
+    if probe_active && (fg_root.0.is_null() || !fg_is_own) {
         let mut scan = TopDialogScan { found: None };
         let _ = unsafe {
             EnumWindows(
@@ -1943,19 +2493,31 @@ fn scan_active_dialog() {
             }
             if fg_root.0.is_null() || fg_pid == dialog.pid {
                 emit_attached_or_updated(state, dialog);
+                return;
             }
         }
     }
+    sync_watcher_hooks_and_timer();
 }
 
 fn handle_win_event(event: u32, hwnd: HWND) {
-    let root = root_hwnd(hwnd);
-    let raw = root.0 as isize;
     let Some(shared) = hook_state() else { return };
     let state = shared.as_ref();
     let tracked = state.tracked_hwnd.load(Ordering::Acquire);
-    let companion = state.own_companion_hwnd.load(Ordering::Acquire);
     let active_picker = ACTIVE_PICKER_HWND.load(Ordering::Acquire);
+
+    // Fast path for LOCATIONCHANGE: ONLY sync the tracked top-level dialog's geometry
+    // (ignore all child window moves/scrolls; zero IPC, zero classify_dialog, zero cx.notify!).
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if active_picker == 0 && tracked != 0 && hwnd.0 as isize == tracked {
+            sync_companion_geometry_fast(state, hwnd);
+        }
+        return;
+    }
+
+    let root = root_hwnd(hwnd);
+    let raw = root.0 as isize;
+    let companion = state.own_companion_hwnd.load(Ordering::Acquire);
     if active_picker != 0 {
         if tracked != 0 && event == EVENT_SYSTEM_FOREGROUND && raw == tracked && !picker_move_size_active(active_picker) {
             focus_topmost_picker(active_picker);
@@ -1969,37 +2531,27 @@ fn handle_win_event(event: u32, hwnd: HWND) {
             if raw == companion && companion != 0 {
                 return;
             }
+            if event == EVENT_SYSTEM_DIALOGSTART && window_class(root) == "#32770" {
+                maybe_uncloak_owner_on_child_prompt(root);
+                arm_probe_window();
+            }
             if let Some(dialog) = classify_dialog(raw) {
                 emit_attached_or_updated(state, dialog);
-            } else if event == EVENT_SYSTEM_FOREGROUND && tracked != 0 {
-                let mut pid = 0u32;
-                unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-                let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
-                if pid != std::process::id() && (tracked_pid == 0 || pid != tracked_pid) {
-                    emit_detached(state, tracked);
+            } else if event == EVENT_SYSTEM_FOREGROUND {
+                if window_class(root) == "#32770" {
+                    arm_probe_window();
+                }
+                if tracked != 0 {
+                    let mut pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+                    let tracked_pid = state.tracked_pid.load(Ordering::Acquire);
+                    if pid != std::process::id() && (tracked_pid == 0 || pid != tracked_pid) {
+                        emit_detached(state, tracked);
+                    }
                 }
             }
         }
-        EVENT_OBJECT_CREATE => {
-            if raw != 0 && raw != companion {
-                // Pre-show stealth cloak: the instant Windows mounts a File Dialog shell container
-                // (`DUIViewWndClassName`, `SHELLDLL_DefView`, or `SHBrowseForFolder`) inside a
-                // third-party `#32770`, cloak the `#32770` BEFORE `ShowWindow` paints a single pixel!
-                let cls = window_class(hwnd);
-                if matches!(
-                    cls.as_str(),
-                    "DUIViewWndClassName"
-                        | "SHELLDLL_DefView"
-                        | "SHBrowseForFolder ShellNameSpace Control"
-                ) {
-                    maybe_pre_cloak_dialog(state, root);
-                }
-                if let Some(dialog) = classify_dialog(raw) {
-                    emit_attached_or_updated(state, dialog);
-                }
-            }
-        }
-        EVENT_OBJECT_SHOW => {
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW => {
             if raw != 0 && raw != companion {
                 let cls = window_class(hwnd);
                 if matches!(
@@ -2009,16 +2561,18 @@ fn handle_win_event(event: u32, hwnd: HWND) {
                         | "SHBrowseForFolder ShellNameSpace Control"
                 ) {
                     maybe_pre_cloak_dialog(state, root);
-                }
-                if let Some(dialog) = classify_dialog(raw) {
-                    emit_attached_or_updated(state, dialog);
-                }
-            }
-        }
-        EVENT_OBJECT_LOCATIONCHANGE => {
-            if raw != 0 && raw == tracked {
-                if let Some(dialog) = classify_dialog(raw) {
-                    emit_attached_or_updated(state, dialog);
+                    arm_probe_window();
+                    if let Some(dialog) = classify_dialog(raw) {
+                        emit_attached_or_updated(state, dialog);
+                    }
+                } else if cls == "#32770" {
+                    if event == EVENT_OBJECT_SHOW {
+                        maybe_uncloak_owner_on_child_prompt(hwnd);
+                    }
+                    arm_probe_window();
+                    if let Some(dialog) = classify_dialog(raw) {
+                        emit_attached_or_updated(state, dialog);
+                    }
                 }
             }
         }
@@ -2080,9 +2634,23 @@ impl Watcher {
                 WATCHER_THREAD_ID.store(tid, Ordering::Release);
                 let _ = tid_tx.send(tid);
                 let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                // Narrow hooks: only FOREGROUND, DIALOGSTART, and OBJECT_CREATE..=OBJECT_HIDE.
+                // Excludes high-frequency unused events (0x8004..=0x800A) and global LOCATIONCHANGE;
+                // LOCATIONCHANGE is hooked dynamically ONLY for the tracked dialog's (pid, tid).
                 let hook_fg = unsafe {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        std::ptr::null_mut(),
+                        win_event_callback,
+                        0,
+                        0,
+                        flags,
+                    )
+                };
+                let hook_dlg = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_DIALOGSTART,
                         EVENT_SYSTEM_DIALOGSTART,
                         std::ptr::null_mut(),
                         win_event_callback,
@@ -2094,7 +2662,7 @@ impl Watcher {
                 let hook_obj = unsafe {
                     SetWinEventHook(
                         EVENT_OBJECT_CREATE,
-                        EVENT_OBJECT_LOCATIONCHANGE,
+                        EVENT_OBJECT_HIDE,
                         std::ptr::null_mut(),
                         win_event_callback,
                         0,
@@ -2102,9 +2670,9 @@ impl Watcher {
                         flags,
                     )
                 };
-                // 35ms fallback timer catches dialogs whose COM controls mount asynchronously
-                // right after pre-show cloaking and expires any unclaimed provisional cloaks.
-                let timer_id = unsafe { SetTimer(None, 0, 35, None) };
+                // Run one initial probe on startup in case a file dialog is already open,
+                // then disarm timer completely while idle (0 Hz idle CPU!).
+                arm_probe_window();
                 scan_active_dialog();
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -2112,15 +2680,28 @@ impl Watcher {
                         scan_active_dialog();
                         continue;
                     }
+                    if msg.message == WM_APP_SYNC_HOOKS {
+                        sync_watcher_hooks_and_timer();
+                        continue;
+                    }
                     let _ = unsafe { TranslateMessage(&msg) };
                     unsafe { DispatchMessageW(&msg) };
                 }
-                if timer_id != 0 {
-                    let _ = unsafe { KillTimer(None, timer_id) };
-                }
+                unhook_location_hook();
+                TIMER_STATE.with(|slot| {
+                    let (id, _) = slot.replace((0, 0));
+                    if id != 0 {
+                        let _ = unsafe { KillTimer(None, id) };
+                    }
+                });
                 if !hook_fg.is_null() {
                     unsafe {
                         let _ = UnhookWinEvent(hook_fg);
+                    }
+                }
+                if !hook_dlg.is_null() {
+                    unsafe {
+                        let _ = UnhookWinEvent(hook_dlg);
                     }
                 }
                 if !hook_obj.is_null() {

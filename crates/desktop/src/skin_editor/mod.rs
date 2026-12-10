@@ -172,7 +172,7 @@ impl SkinEditor {
             .skin_preview_theme(session)
             .expect("active preview session");
         let document = state.prefs.export_skin();
-        let mode = if state.skin_theme().read(cx).skin == Skin::Dark {
+        let mode = if crate::ui_style::color_math::dark_surface(state.skin_theme().read(cx).canvas) {
             Skin::Dark
         } else {
             Skin::Light
