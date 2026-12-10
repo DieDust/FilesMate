@@ -238,6 +238,25 @@ mod tests {
         out.sort(); out
     }
     #[test]
+    fn dialog_companion_settings_have_translations() {
+        let labels_and_details = [
+            "系统文件对话框助手",
+            "在其他软件（如浏览器、办公软件）打开或保存文件时联动 FilesMate，使用完整的文件浏览器视图或快捷跳转辅助栏。",
+            "自动切换 FilesMate 文件选择器",
+            "开启后，第三方软件弹出系统打开/保存框时自动切换为 FilesMate 文件选择器（右上角可随时切回系统框）；关闭后仅在系统对话框边缘停靠快捷跳转栏。",
+        ];
+        for language in Language::ALL {
+            for source in labels_and_details {
+                let translation = lookup(language, source)
+                    .unwrap_or_else(|| panic!("Missing dialog companion setting in {}: {source}", language.tag()));
+                if language != Language::ZhCn {
+                    assert_ne!(translation, source, "{} falls back to Simplified Chinese", language.tag());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn four_catalogs_have_identical_keys_and_format_arguments() {
         let source=&catalogs()[0]; assert!(source.len()>500);
         for language in Language::ALL {
