@@ -60,6 +60,7 @@ pub struct State {
     row_labels: row_labels::RowLabels,
     entries: Vec<fm_contracts::Entry>,
     result_selected: std::collections::HashSet<FileId>,
+    result_anchor: Option<usize>,
     result_edit: Option<Vec<LocatedFile>>,
     result_nodes: std::collections::HashMap<FileId,u64>,
     unavailable: Vec<search::Unavailable>,
@@ -107,7 +108,7 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self { controller: None, mode: Mode::Closed, inline_definition: false, context: None, capture: None,
-            pending_capture: false, catalog: None, row_labels: Default::default(), entries: Vec::new(), result_selected: Default::default(), result_edit: None, result_nodes: Default::default(), unavailable: Vec::new(),
+            pending_capture: false, catalog: None, row_labels: Default::default(), entries: Vec::new(), result_selected: Default::default(), result_anchor: None, result_edit: None, result_nodes: Default::default(), unavailable: Vec::new(),
             cursor: None, search_pending: false, search_needed: false, append: false,
             input: None, editing: None, show_definition: false, definition_type: None, type_editor: None,
             batch: None, marquee: None, collapsed_types: BTreeSet::new(),
@@ -132,6 +133,7 @@ impl State {
         self.inline_definition = false;
         self.capture = None; self.pending_capture = false;
         self.result_selected.clear();
+        self.result_anchor = None;
         self.result_edit = None;
         self.page_session = None; self.page_directory = None;
         self.search_pending = false; self.search_needed = false;
@@ -728,6 +730,7 @@ impl Browser {
     fn search_tag_first(&mut self, cx: &mut Context<Self>) {
         if !self.tags.ready() || self.tags.result_edit.is_some() { return; }
         self.tags.result_selected.clear();
+        self.tags.result_anchor = None;
         self.tags.append = false; self.tags.cursor = None; self.tags.search_needed = true;
         cx.notify();
     }
@@ -740,10 +743,15 @@ impl Browser {
         self.tags.search_pending = true; self.tags.search_needed = false;
         Ok(())
     }
-    fn tag_result_files(&self, file: &LocatedFile) -> Vec<LocatedFile> {
+    pub(crate) fn tag_result_files(&self, file: &LocatedFile) -> Vec<LocatedFile> {
         if !self.tags.result_selected.contains(&file.id) { return vec![file.clone()]; }
         self.tags.entries.iter().filter(|entry| self.tags.result_selected.contains(&entry.file.id))
             .map(|entry| entry.file.clone()).collect()
+    }
+    pub(crate) fn tag_catalog_entries(&self) -> Vec<(i64, String, u32)> {
+        self.tags.catalog.as_ref().map(|c| {
+            c.tags.iter().map(|t| (t.id, t.name.clone(), t.color)).collect()
+        }).unwrap_or_default()
     }
     fn tag_result_capture_current(&self, scope: Scope, revision: u64, files: &[LocatedFile]) -> bool {
         self.tags.mode == Mode::Results(scope) && self.tags.result_edit.is_none() && self.tags.ready()

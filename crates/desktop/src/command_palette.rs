@@ -247,6 +247,12 @@ enum CommandId {
     RefreshDir,
     SwitchToFrecencyJump,
     OpenQuickSearch,
+    OpenQuickTransfer,
+    ToggleCollection,
+    OpenRemoteFiles,
+    OpenTagManager,
+    OpenRecycleBin,
+    BatchRenameSelected,
     OpenSettings,
     RelaunchAsAdmin,
     OpenDiagnosticsConsole,
@@ -360,8 +366,8 @@ impl Browser {
         self.command_palette.mode = mode;
         self.command_palette.selected = 0;
         let placeholder = match mode {
-            PaletteMode::Commands => "输入关键词（如 终端、校验、解压、分栏、管理员）…",
-            PaletteMode::FrecencyJump => "输入文件夹名或路径快速直达…",
+            PaletteMode::Commands => "输入关键词（终端 / 快传 / 收纳 / 校验 / 解压，或 #标签名）…",
+            PaletteMode::FrecencyJump => "输入文件夹名直达，#标签名 跳转标签，@书签名 筛选固定…",
         };
         self.command_palette.input.update(cx, |i, cx| {
             i.set_placeholder(placeholder);
@@ -633,6 +639,72 @@ impl Browser {
                 search_only: false,
             },
             PaletteCommand {
+                id: CommandId::OpenQuickTransfer,
+                group: "导航与工具",
+                title: "打开快速传送窗口",
+                subtitle: "局域网互传、扫码收发或上传至 WebDAV / SFTP".into(),
+                keywords: "transfer send share lan localsend qr webdav sftp 快传 传输 发送 手机 扫码",
+                shortcut: "",
+                state_pill: self.preferences.read(cx).prefs.transfer.enabled.then_some(("已启用", true)),
+                glyph: Glyph::Share,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::ToggleCollection,
+                group: "导航与工具",
+                title: "打开 / 隐藏收纳栏",
+                subtitle: "跨目录暂存常用文件，批量复制、移动或快传".into(),
+                keywords: "collection shelf stash basket 收纳 暂存 收藏",
+                shortcut: "",
+                state_pill: self.collection.open.then_some(("已展开", true)),
+                glyph: Glyph::Files,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::OpenRemoteFiles,
+                group: "导航与工具",
+                title: "打开远端文件分栏",
+                subtitle: "双栏浏览已连接的远端设备、WebDAV 或 SFTP 目录".into(),
+                keywords: "remote sftp webdav fmlink nas 远端 远程 设备 服务器 双栏",
+                shortcut: "",
+                state_pill: self.transfer_ui.remote_drawer.open.then_some(("已展开", true)),
+                glyph: Glyph::DesktopPc,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::OpenTagManager,
+                group: "导航与工具",
+                title: "管理文件标签",
+                subtitle: "新建、编辑或按颜色分类文件标签（也可输入 #标签名 直达）".into(),
+                keywords: "tag label color 标签 管理 颜色 分类",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Tag,
+                search_only: false,
+            },
+            PaletteCommand {
+                id: CommandId::OpenRecycleBin,
+                group: "导航与工具",
+                title: "打开回收站",
+                subtitle: "浏览并还原或清理系统回收站中的项目".into(),
+                keywords: "recycle bin trash delete 回收站 垃圾桶 还原 删除",
+                shortcut: "",
+                state_pill: None,
+                glyph: Glyph::Recycle,
+                search_only: true,
+            },
+            PaletteCommand {
+                id: CommandId::BatchRenameSelected,
+                group: "导航与工具",
+                title: "重命名 / 批量重命名所选",
+                subtitle: "对当前选中的单个或多个项目发起重命名".into(),
+                keywords: "rename batch 批量 重命名 改名",
+                shortcut: "F2",
+                state_pill: None,
+                glyph: Glyph::Rename,
+                search_only: self.tabs[self.active].view.as_ref().is_none_or(|v| v.selected <= 1),
+            },
+            PaletteCommand {
                 id: CommandId::OpenSettings,
                 group: "导航与工具",
                 title: "打开设置",
@@ -712,9 +784,14 @@ impl Browser {
         let mut seen = HashSet::new();
         let mut raw = Vec::new();
 
+        let path_ready = |p: &Path| {
+            // Avoid blocking UI render thread on potentially offline UNC network shares.
+            p.to_string_lossy().starts_with("\\\\") || p.is_dir()
+        };
+
         // 1. Open FilesMate tabs
         for dir in file_dialog::open_tab_directories(cx) {
-            if dir.is_dir() {
+            if path_ready(&dir) {
                 let key = dir.to_string_lossy().to_ascii_lowercase();
                 if seen.insert(key) {
                     let label = dir
@@ -735,7 +812,7 @@ impl Browser {
 
         // 2. Recorded frecency directories
         if let Some(store) = cx.try_global::<FrecencyStore>() {
-            let mut recent: Vec<&FrecencyEntry> = store.entries.iter().filter(|e| e.path.is_dir()).collect();
+            let mut recent: Vec<&FrecencyEntry> = store.entries.iter().filter(|e| path_ready(&e.path)).collect();
             recent.sort_by(|a, b| {
                 frecency_score(b, now)
                     .partial_cmp(&frecency_score(a, now))
@@ -764,7 +841,7 @@ impl Browser {
         // 3. Pinned bookmarks
         let prefs = &self.preferences.read(cx).prefs;
         for pin in &prefs.navigation.pins {
-            if let Some(file) = pin.location().filter(|file| file.path.is_dir()) {
+            if let Some(file) = pin.location().filter(|file| path_ready(&file.path)) {
                 let key = file.path.to_string_lossy().to_ascii_lowercase();
                 if seen.insert(key) {
                     raw.push(JumpCandidate {
@@ -802,7 +879,15 @@ impl Browser {
         }
 
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let (bookmark_only, effective_query) = if let Some(rest) = trimmed.strip_prefix('@') {
+            (true, rest.trim())
+        } else {
+            (false, trimmed)
+        };
+        if bookmark_only {
+            raw.retain(|cand| cand.group == "已固定");
+        }
+        if effective_query.is_empty() {
             // Preserve clean grouped order when query is empty!
             return raw.into_iter().take(36).collect();
         }
@@ -811,7 +896,7 @@ impl Browser {
             .into_iter()
             .filter_map(|cand| {
                 let hay = format!("{} {}", cand.label, cand.path.display());
-                let m = fuzzy_score(trimmed, &hay)?;
+                let m = fuzzy_score(effective_query, &hay)?;
                 Some((m as f64 + cand.score, cand))
             })
             .collect();
@@ -891,6 +976,24 @@ impl Browser {
             }
             CommandId::OpenQuickSearch => {
                 self.open_search(cx);
+            }
+            CommandId::OpenQuickTransfer => {
+                self.open_quick_send_for_selection(cx);
+            }
+            CommandId::ToggleCollection => {
+                self.toggle_collection(cx);
+            }
+            CommandId::OpenRemoteFiles => {
+                self.open_remote_drawer_launcher(cx);
+            }
+            CommandId::OpenTagManager => {
+                self.open_tag_manager(None, cx);
+            }
+            CommandId::OpenRecycleBin => {
+                self.open_recycle_page_local(cx);
+            }
+            CommandId::BatchRenameSelected => {
+                self.request_item_rename(fm_contracts::CommandOrigin::Menu, cx);
             }
             CommandId::ToggleSkinTheme => {
                 let is_dark = self.preferences.read(cx).prefs.skin == fm_contracts::Skin::Dark;
@@ -1009,6 +1112,7 @@ impl Browser {
         enum RowAction {
             Command(CommandId),
             Jump(PathBuf),
+            Tag(i64),
         }
 
         struct DisplayRow {
@@ -1022,6 +1126,30 @@ impl Browser {
         }
 
         let mut rows: Vec<DisplayRow> = Vec::new();
+        let trimmed_query = query.trim();
+        if let Some(tag_filter) = trimmed_query.strip_prefix('#') {
+            let tag_q = tag_filter.trim();
+            let mut matched_tags: Vec<(i32, i64, String)> = self
+                .tag_catalog_entries()
+                .into_iter()
+                .filter_map(|(id, name, _)| {
+                    let score = if tag_q.is_empty() { 1 } else { fuzzy_score(tag_q, &name)? };
+                    Some((score, id, name))
+                })
+                .collect();
+            matched_tags.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+            for (_, id, name) in matched_tags.into_iter().take(36) {
+                rows.push(DisplayRow {
+                    group: "文件标签",
+                    glyph: Glyph::Tag,
+                    title: format!("#{name}"),
+                    subtitle: "打开此标签下的所有文件".into(),
+                    badge: "标签".into(),
+                    state_pill: None,
+                    action: RowAction::Tag(id),
+                });
+            }
+        } else {
         match mode {
             PaletteMode::Commands => {
                 let all = self.palette_commands(cx);
@@ -1073,6 +1201,7 @@ impl Browser {
                     });
                 }
             }
+        }
         }
 
         let total = rows.len();
@@ -1138,7 +1267,7 @@ impl Browser {
                 let is_jump = matches!(row.action, RowAction::Jump(_));
                 let new_tab_path = match &row.action {
                     RowAction::Jump(p) => Some(p.clone()),
-                    RowAction::Command(_) => None,
+                    RowAction::Command(_) | RowAction::Tag(_) => None,
                 };
                 let icon_color = if selected { t.accent } else { t.muted };
                 let row_hover_bg = hover_bg;
@@ -1225,6 +1354,10 @@ impl Browser {
                             let new_tab = event.modifiers().control;
                             host.navigate_jump_dir(dir.clone(), new_tab, window, cx);
                         }
+                        RowAction::Tag(tag_id) => {
+                            host.close_command_palette(window, cx);
+                            host.open_tag_results(*tag_id, cx);
+                        }
                     }))
                     .child(
                         div()
@@ -1292,7 +1425,7 @@ impl Browser {
                                 .rounded(px(5.))
                                 .bg(rgb(keycap_bg))
                                 .text_size(px(11.))
-                                .font_family("Consolas")
+                                .font(ui_style::mono_font(&t))
                                 .text_color(rgb(t.muted))
                                 .child(row.badge),
                         )
@@ -1336,7 +1469,7 @@ impl Browser {
                 .py(px(1.))
                 .rounded(px(4.))
                 .bg(rgb(seg_track))
-                .font_family("Consolas")
+                .font(ui_style::mono_font(&t))
                 .text_size(px(10.5))
                 .text_color(rgb(t.text))
                 .child(k)
@@ -1368,6 +1501,10 @@ impl Browser {
                         Some(RowAction::Command(id)) => host.execute_palette_command(*id, window, cx),
                         Some(RowAction::Jump(path)) => host.navigate_jump_dir(
                             path.clone(), event.keystroke.modifiers.control, window, cx),
+                        Some(RowAction::Tag(tag_id)) => {
+                            host.close_command_palette(window, cx);
+                            host.open_tag_results(*tag_id, cx);
+                        }
                         None => {}
                     }
                 }

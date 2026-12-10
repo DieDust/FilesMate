@@ -2035,6 +2035,21 @@ impl Browser {
             menu.shortcut("Ctrl+C");
             menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
                 Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
+            menu.add(62819, l10n("复制远端路径", "複製遠端路徑", "Copy remote path", "リモートパスをコピー"),
+                Glyph::Link.into(), true, bound(|host, cx| {
+                    let drawer = &host.transfer_ui.remote_drawer;
+                    let selected_paths: Vec<String> = drawer.entries.iter()
+                        .filter(|e| drawer.selection.contains(&e.rel_path))
+                        .map(|e| {
+                            if e.rel_path.starts_with('/') { e.rel_path.clone() } else { format!("/{}", e.rel_path) }
+                        })
+                        .collect();
+                    if !selected_paths.is_empty() {
+                        let text = selected_paths.join("\r\n");
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        host.operation_notice(format!("{}：{text}", l10n("已复制远端路径", "已複製遠端路徑", "Copied remote path", "リモートパスをコピーしました")), cx);
+                    }
+                }));
             menu.separator();
             menu.add(62813, fm_settings::localization::tr("重命名"), Glyph::Rename.into(),
                 selected_one && permission.can_write(), bound(Self::remote_drawer_begin_rename));
@@ -2055,6 +2070,9 @@ impl Browser {
         } else {
             menu.add(62815, fm_settings::localization::tr("新建文件夹"), Glyph::NewFolder.into(),
                 permission.can_write(), bound(Self::remote_drawer_begin_new_folder));
+            menu.add(62820, l10n("粘贴本地文件到此处", "貼上本機檔案到此處", "Paste local files here", "ローカルファイルをここに貼り付け"),
+                Glyph::Paste.into(), permission.can_write(), bound(Self::paste_local_files_into_remote));
+            menu.shortcut("Ctrl+V");
             menu.add(62816, l10n("上传本地选中项", "上傳選取的本機項目", "Upload selected local items", "ローカルで選択した項目をアップロード"),
                 Glyph::Upload.into(), permission.can_write() && selection_available, bound(|host, cx| {
                     host.remote_drawer_upload_local_paths(host.selected_local_paths_for_transfer(), cx);

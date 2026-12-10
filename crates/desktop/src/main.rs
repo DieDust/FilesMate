@@ -4167,7 +4167,9 @@ impl Browser {
         let Some((_, file)) = &self.tabs[self.active].primary else {
             return;
         };
-        let file = file.clone();
+        self.preview_popup_for_file(file.clone(), fullscreen, cx);
+    }
+    pub(crate) fn preview_popup_for_file(&mut self, file: LocatedFile, fullscreen: bool, cx: &mut Context<Self>) {
         self.release_file_context_warmth();
         let preview_handle = *self.quick_preview.borrow();
         let return_focus = preview_return_focus(self.session_window, cx.entity().downgrade());

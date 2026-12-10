@@ -257,6 +257,8 @@ const RESERVED: &[&str] = &[
     "ctrl-space",
     "ctrl-a",
     "ctrl-f",
+    "ctrl-j",
+    "ctrl-k",
     "ctrl-n",
     "ctrl-alt-0",
     "ctrl-alt-2",

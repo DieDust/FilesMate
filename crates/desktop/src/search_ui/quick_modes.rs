@@ -41,6 +41,7 @@ pub(crate) struct Extra {
     pub copy:crate::semantic::Command,
     pub open_with:crate::semantic::Command,
     pub properties:crate::semantic::Command,
+    pub narrow:Option<QuickFolder>,
 }
 #[derive(Default)]
 pub(crate) struct Projection {
@@ -253,6 +254,7 @@ impl SearchPanel {
             let hit=row.hit.clone();let open=row.open.clone();let reveal=row.reveal.clone();let copy=row.copy.clone();
             let open_with = row.open_with.clone();
             let properties = row.properties.clone();
+            let narrow = row.narrow.clone();
             let focus=self.focus_handle(&format!("quick-body-{i}"),false,w,cx);let kf=focus.clone();
             let kb=open.clone();let mouse_focus=focus.clone();
             let key=format!("body:{}-{}",hit.file.id.volume,hit.file.id.object);
@@ -261,7 +263,7 @@ impl SearchPanel {
             let hint = self.register_quick_result(quick_interaction::ResultRow {
                 focus: format!("quick-body-{i}"), key: key.clone(), entry: hit.entry.clone(), slot: start_slot + i,
                 open: Some(open.clone()), reveal: Some(reveal.clone()), copy: Some(copy.clone()),
-                open_with: Some(open_with), properties: Some(properties), narrow: None,
+                open_with: Some(open_with), properties: Some(properties), narrow,
                 select: None, context: None, excerpt: Some(hit.display_lines(8).map(|(text, _)| text)
                     .collect::<Vec<_>>().join("\n")),
             });
