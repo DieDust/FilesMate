@@ -24,6 +24,17 @@ pub fn index_text(source: &str) -> UiText {
         "USN日志区间失效或不连续", "USN读取已取消", "USN游标未前进，需重新同步",
         "USN记录倒退，需重新同步", "USN本轮超过4096项预算，重新枚举而非截断",
         "USN读取期间日志失效",
+        "索引尚未启动", "索引暂不可用", "索引尚未就绪", "索引正忙，请稍后重试",
+        "所选索引位置不可用或正在扫描", "所选位置暂不能使用 NTFS 快速索引",
+        "请选择现有的本地索引保存目录", "请选择其他索引保存位置",
+        "最多选择 26 个索引位置", "最多选择 64 个索引位置",
+        "无效的网络共享路径",
+        "请输入 NAS 共享路径（如 \\\\192.168.1.88\\Media 或 Z:\\）",
+        "请输入完整的网络路径（如 \\\\NAS\\共享名 或映射盘符 Z:\\）",
+        "UNC 路径需包含主机名与共享名（如 \\\\192.168.1.88\\Media）",
+        "不支持的路径前缀，请使用 \\\\主机\\共享 或映射盘符",
+        "NTFS 服务操作正在进行中，请稍候", "已取消管理员授权", "NTFS 服务操作超时",
+        "无法定位程序目录", "不支持的服务控制参数", "Unknown native index source",
     ];
     if let Some(key) = FIXED.iter().find(|key| **key == source) { return UiText::message(key); }
     const WRAPPERS: &[(&str,&str,&str,&str)] = &[
@@ -35,6 +46,12 @@ pub fn index_text(source: &str) -> UiText {
         ("USN游标未提交：", "", "USN游标未提交：{e}", "e"),
         ("索引收尾未提交：", "", "索引收尾未提交：{e}", "e"),
         ("索引位置回执未提交：", "", "索引位置回执未提交：{e}", "e"),
+        ("无法获取当前程序路径：", "", "无法获取当前程序路径：{e}", "e"),
+        ("无法启动 NTFS 服务控制线程：", "", "无法启动 NTFS 服务控制线程：{e}", "e"),
+        ("无法启动 NTFS 服务安装程序：", "", "无法启动 NTFS 服务安装程序：{e}", "e"),
+        ("未找到 ", "，请重新安装或构建 FilesMate 服务组件", "未找到 {path}，请重新安装或构建 FilesMate 服务组件", "path"),
+        ("NTFS 服务配置失败（退出码 ", "）", "NTFS 服务配置失败（退出码 {code}）", "code"),
+        ("索引数据目录无效：", "", "索引数据目录无效：{path}", "path"),
     ];
     for (prefix,suffix,key,name) in WRAPPERS {
         if let Some(value) = source.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) {
@@ -58,6 +75,27 @@ pub fn index_text(source: &str) -> UiText {
 mod tests {
     use super::*;
     use crate::localization::{Language, render_at};
+    #[test]
+    fn ntfs_service_error_localizes_the_message_and_preserves_os_details() {
+        use crate::localization::lookup;
+
+        let detail = r"Access denied: C:\東京\{reason}";
+        let error = index_text(&format!("无法启动 NTFS 服务安装程序：{detail}"));
+        let cancelled = index_text("已取消管理员授权");
+        for language in Language::ALL {
+            let shown = render_at(language, &error);
+            assert!(shown.ends_with(detail));
+            assert!(lookup(language, "无法启动 NTFS 服务安装程序：{e}").is_some());
+            assert!(lookup(language, "已取消管理员授权").is_some());
+            assert_eq!(render_at(language, &cancelled), lookup(language, "已取消管理员授权").unwrap());
+            assert_eq!(render_at(language, &index_text(detail)), detail);
+        }
+        assert_eq!(
+            render_at(Language::En, &index_text("NTFS 服务配置失败（退出码 5）")),
+            "NTFS service setup failed (exit code 5)."
+        );
+    }
+
     #[test]
     fn program_catalog_codes_and_legacy_notices_localize_without_changing_diagnostics() {
         for (code, legacy) in [

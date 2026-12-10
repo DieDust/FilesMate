@@ -179,6 +179,18 @@ mod tests {
     }
 
     #[test]
+    fn polish371_notes_are_available_in_each_supported_language() {
+        let source = include_str!("../../../../release-notes/0.1.0-test-beta.20261210.polish371.md");
+        let notes = update_notes(source);
+        let sections: std::collections::BTreeSet<_> = Language::ALL.into_iter().map(|language| {
+            let section = display_notes(&notes, language);
+            assert!(section.lines().count() >= 5, "{}", language.tag());
+            section
+        }).collect();
+        assert_eq!(sections.len(), Language::ALL.len());
+    }
+
+    #[test]
     fn localized_notes_hide_other_languages_and_the_asset_table() {
         let notes = "# FilesMate\n\n## 简体中文\n- **索引。** 显示数量。\n\n## English\n- Index progress.\n\n## Assets\n| Package |";
         assert_eq!(display_notes(notes, Language::ZhCn), "索引。 显示数量。");

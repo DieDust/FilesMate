@@ -8,7 +8,7 @@ use fm_index::native_filename_index::{
     LiveBuildMethod, LiveCheck, LiveJournalStage, LivePhase, NtfsIndexMode, RefreshPolicy,
 };
 use fm_platform_windows::accessibility::Role;
-use fm_settings::localization::{current, format as localized, is_text, lookup, render, tr};
+use fm_settings::localization::{format as localized, index_text, is_text, render, tr};
 use std::path::Path;
 
 const CONTROL: u64 = (1 << 44) + 77400;
@@ -40,7 +40,7 @@ enum FolderChoice {
     Whitelist,
 }
 
-fn network_policy_label(policy: RefreshPolicy) -> &'static str {
+fn network_policy_key(policy: RefreshPolicy) -> &'static str {
     match policy {
         RefreshPolicy::NetworkManual => "仅手动 (零唤醒)",
         RefreshPolicy::NetworkHourly => "每 1 小时",
@@ -59,13 +59,13 @@ fn format_last_synced(ts_ms: Option<u64>) -> Option<String> {
         .and_then(|d| u64::try_from(d.as_millis()).ok())?;
     let secs = now_ms.saturating_sub(ts) / 1000;
     if secs < 60 {
-        Some("刚刚同步".into())
+        Some(tr("刚刚同步").into())
     } else if secs < 3600 {
-        Some(format!("{} 分钟前同步", secs / 60))
+        Some(localized("{count} 分钟前同步", &[("count", (secs / 60).to_string())]))
     } else if secs < 86_400 {
-        Some(format!("{} 小时前同步", secs / 3600))
+        Some(localized("{count} 小时前同步", &[("count", (secs / 3600).to_string())]))
     } else {
-        Some(format!("{} 天前同步", secs / 86_400))
+        Some(localized("{count} 天前同步", &[("count", (secs / 86_400).to_string())]))
     }
 }
 
@@ -249,7 +249,7 @@ impl Browser {
         let scope_active = view.roots.len() + view.network_roots.len();
         let scope_value = format!("{scope_active} / {scope_total}");
         let scope_sub = if !view.network_roots.is_empty() {
-            "本地实时 + NAS 缓存索引"
+            tr("本地实时 + NAS 缓存索引")
         } else if watching_count > 0 {
             tr("磁盘变更实时同步")
         } else if !view.roots.is_empty() {
@@ -350,7 +350,7 @@ impl Browser {
             .child(self.settings_divider(cx))
             .child(nas_section)
             .when(!status.is_empty() && view.network_roots.is_empty(), |body| body.child(self.settings_note(status, cx)))
-            .children(view.error.as_ref().map(|error| self.settings_note(lookup(current(), error).unwrap_or(error), cx)))
+            .children(view.error.as_deref().map(|error| self.settings_note(&render(&index_text(error)), cx)))
             .when(!view.sources.is_empty(), |body| body.child(self.settings_divider(cx))
                 .child(self.settings_subtitle(tr("索引状态"), cx)))
             .when(!notice.is_empty() && !is_text("读取状态后可管理登记根", &notice),
@@ -452,7 +452,7 @@ impl Browser {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t.text))
-                                        .child("需要授权启用 NTFS 极速索引服务"),
+                                        .child(tr("需要授权启用 NTFS 极速索引服务")),
                                 )
                                 .child(
                                     div()
@@ -460,7 +460,7 @@ impl Browser {
                                         .min_w(px(200.))
                                         .text_size(px(12.))
                                         .text_color(rgb(t.muted))
-                                        .child("授权一次即可秒级完成全盘建库并实时增量同步，后续重启与升级均免重复授权。"),
+                                        .child(tr("授权后可加快全盘索引，并随 NTFS 变更实时更新。")),
                                 ),
                         )
                         .child(
@@ -490,7 +490,7 @@ impl Browser {
                                                 }),
                                             )
                                         })
-                                        .child(if busy { "正在授权安装…" } else { "一键授权并建立索引" }),
+                                        .child(tr(if busy { "正在授权安装…" } else { "一键授权并建立索引" })),
                                 )
                                 .child(
                                     div()
@@ -512,7 +512,7 @@ impl Browser {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child("稍后"),
+                                        .child(tr("稍后")),
                                 ),
                         ),
                 )
@@ -548,36 +548,36 @@ impl Browser {
         let svc = &view.ntfs_service;
         let (badge_text, badge_color, dot_color, btn_label, enable_action) = match svc.mode {
             runtime::NtfsServiceMode::DirectAdmin => (
-                "管理员直连 · MFT + USN 极速模式",
+                tr("管理员直连 · MFT + USN 极速模式"),
                 0x16a34a_u32,
                 0x16a34a_u32,
                 None,
                 false,
             ),
             runtime::NtfsServiceMode::Running => (
-                "极速服务运行中 · MFT 秒建 + USN 实时同步",
+                tr("极速服务运行中 · MFT 快速建库 + USN 实时同步"),
                 0x16a34a_u32,
                 0x16a34a_u32,
-                Some("停用并卸载服务"),
+                Some(tr("停用并卸载服务")),
                 false,
             ),
             runtime::NtfsServiceMode::Stopped => (
-                "服务已停止 · 请启动以恢复全盘索引",
+                tr("服务已停止 · 请启动以恢复全盘索引"),
                 0xc88a1e_u32,
                 0xc88a1e_u32,
-                Some("启动极速服务"),
+                Some(tr("启动极速服务")),
                 true,
             ),
             runtime::NtfsServiceMode::NotInstalled => (
-                "等待授权启用 · 全盘 MFT 秒建 + USN 实时同步",
+                tr("等待授权启用 · 全盘 MFT 快速建库 + USN 实时同步"),
                 0xc88a1e_u32,
                 0xc88a1e_u32,
-                Some("一键授权并建立索引"),
+                Some(tr("一键授权并建立索引")),
                 true,
             ),
         };
         let active_btn_label = if svc.busy {
-            Some("正在配置服务…")
+            Some(tr("正在配置服务…"))
         } else {
             btn_label
         };
@@ -594,15 +594,16 @@ impl Browser {
         let card_inner = (width - 26.).max(0.);
         let layout = d.content_row(card_inner, action_width);
 
-        let desc = "只读 NTFS 元数据服务（与 Everything 同源原理）：全盘 MFT 单遍秒级建索引、USN 日志毫秒级增量同步、内存合并延迟落盘以减少硬盘读写损耗；仅首次启用需一次 UAC 授权。";
+        let desc = tr("通过只读服务从 MFT 建立全盘索引，并用 USN 日志实时更新。文件变更合并后再写入磁盘。");
         let header_row = div()
             .w_full()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot_color)))
-            .child(self.settings_subtitle("NTFS 极速索引引擎", cx).flex_none().whitespace_nowrap())
+            .child(self.settings_subtitle(tr("NTFS 极速索引引擎"), cx).flex_none().whitespace_nowrap())
             .child(
                 div()
                     .flex_none()
@@ -626,7 +627,7 @@ impl Browser {
                 .child(header_row)
                 .child(self.settings_note(desc, cx).w_full().min_w_0())
                 .children(svc.error.as_ref().map(|err| {
-                    self.settings_note(err, cx)
+                    self.settings_note(&render(&index_text(err)), cx)
                         .w_full()
                         .min_w_0()
                         .text_color(rgb(theme.danger))
@@ -634,7 +635,7 @@ impl Browser {
             NTFS_SERVICE_STATUS,
             1,
             Role::Label,
-            format!("NTFS 极速索引引擎 · {badge_text}"),
+            localized("NTFS 极速索引引擎 · {status}", &[("status", badge_text.to_owned())]),
             None,
             None,
             frame,
@@ -720,7 +721,7 @@ impl Browser {
                     .justify_center()
                     .child(ui_style::glyph(crate::ui_catalog::Glyph::Shield, 12.5, 0x16a34a)),
             )
-            .child(self.settings_subtitle("排除目录与高频降噪", cx))
+            .child(self.settings_subtitle(tr("排除目录与高频降噪"), cx))
             .child(
                 div()
                     .px(px(6.))
@@ -730,11 +731,11 @@ impl Browser {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(0x16a34a))
-                    .child("自动防高写入 · 支持白名单"),
+                    .child(tr("自动暂停追踪 · 支持白名单")),
             );
 
         let desc = self.settings_note(
-            "某个子目录连续 60 秒高频改写时会自动暂缓追踪以防高 CPU 与反复写盘，安静 5 分钟后自动恢复并补扫。可自定义永久排除，或加入白名单确保始终实时追踪。",
+            tr("某个子目录连续 60 秒高频改写时会自动暂缓追踪以防高 CPU 与反复写盘，安静 5 分钟后自动恢复并补扫。可自定义永久排除，或加入白名单确保始终实时追踪。"),
             cx,
         );
 
@@ -806,7 +807,7 @@ impl Browser {
                 let rs_dir = dir.clone();
                 let wl_btn = compact_action(
                     AUTO_MUTED_WHITELIST_BASE + idx as u64,
-                    "加入白名单",
+                    tr("加入白名单"),
                     Some(0x16a34a),
                     writable,
                     Box::new(move |host, cx| {
@@ -817,7 +818,7 @@ impl Browser {
                 );
                 let ex_btn = compact_action(
                     AUTO_MUTED_EXCLUDE_BASE + idx as u64,
-                    "永久排除",
+                    tr("永久排除"),
                     Some(0xc88a1e),
                     writable,
                     Box::new(move |host, cx| {
@@ -827,7 +828,7 @@ impl Browser {
                 );
                 let rs_btn = compact_action(
                     AUTO_MUTED_RESUME_BASE + idx as u64,
-                    "恢复追踪",
+                    tr("恢复追踪"),
                     None,
                     writable,
                     Box::new(move |host, cx| {
@@ -895,7 +896,7 @@ impl Browser {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xc88a1e))
-                                    .child(format!("已自动降噪的高频目录 ({})", auto_muted.len())),
+                                    .child(localized("已自动暂停追踪的目录（{count}）", &[("count", auto_muted.len().to_string())])),
                             ),
                     )
                     .child(rows),
@@ -960,7 +961,7 @@ impl Browser {
                 .child(button)
                 .tooltip(move |_, cx| {
                     cx.new(|_| ui_style::Hint {
-                        text: format!("点击移除：{full_tooltip}"),
+                        text: localized("点击移除：{path}", &[("path", full_tooltip.clone())]),
                         theme: hint_theme.clone(),
                     })
                     .into()
@@ -970,7 +971,7 @@ impl Browser {
 
         let add_exclude = self.settings_button(
             EXCLUDE_ADD_BUTTON,
-            "添加排除文件夹…",
+            tr("添加排除文件夹…"),
             writable,
             |host, cx| host.choose_native_index_folder(FolderChoice::Exclude, cx),
             cx,
@@ -982,13 +983,13 @@ impl Browser {
             .flex_wrap()
             .items_center()
             .gap(px(d.card_gap / 2.))
-            .child(self.settings_note("排除目录：", cx).flex_none())
+            .child(self.settings_note(tr("排除目录："), cx).flex_none())
             .children(view.excluded_paths.iter().enumerate().take(128).map(|(idx, path)| {
                 let remove_path = path.clone();
                 render_path_chip(
                     EXCLUDE_ITEM_BASE + idx as u64,
                     path,
-                    "移除排除目录",
+                    tr("移除排除目录"),
                     None,
                     Box::new(move |host, cx| {
                         host.update_native_excluded_path(remove_path.clone(), false, cx);
@@ -1000,7 +1001,7 @@ impl Browser {
 
         let add_whitelist = self.settings_button(
             WHITELIST_ADD_BUTTON,
-            "添加白名单文件夹…",
+            tr("添加白名单文件夹…"),
             writable,
             |host, cx| host.choose_native_index_folder(FolderChoice::Whitelist, cx),
             cx,
@@ -1012,13 +1013,13 @@ impl Browser {
             .flex_wrap()
             .items_center()
             .gap(px(d.card_gap / 2.))
-            .child(self.settings_note("追踪白名单：", cx).flex_none())
+            .child(self.settings_note(tr("追踪白名单："), cx).flex_none())
             .children(view.whitelist_paths.iter().enumerate().take(128).map(|(idx, path)| {
                 let remove_path = path.clone();
                 render_path_chip(
                     WHITELIST_ITEM_BASE + idx as u64,
                     path,
-                    "移除白名单目录",
+                    tr("移除白名单目录"),
                     Some(0x16a34a),
                     Box::new(move |host, cx| {
                         host.update_native_whitelist_path(remove_path.clone(), false, cx);
@@ -1074,7 +1075,7 @@ impl Browser {
                     .justify_center()
                     .child(ui_style::glyph(crate::ui_catalog::Glyph::Globe, 12.5, 0x0ea5e9)),
             )
-            .child(self.settings_subtitle("NAS 与网络共享索引", cx))
+            .child(self.settings_subtitle(tr("NAS 与网络共享索引"), cx))
             .child(
                 div()
                     .px(px(6.))
@@ -1084,11 +1085,11 @@ impl Browser {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(0x0ea5e9))
-                    .child("SMB / 映射盘 · 离线秒搜"),
+                    .child(tr("SMB / 映射盘 · 离线秒搜")),
             );
 
         let desc = self.settings_note(
-            "搜索读取本地索引缓存。支持保留离线快照、定时刷新或手动刷新，减少唤醒 NAS 硬盘的次数。",
+            tr("搜索读取本地索引缓存。支持保留离线快照、定时刷新或手动刷新，减少唤醒 NAS 硬盘的次数。"),
             cx,
         );
 
@@ -1101,7 +1102,7 @@ impl Browser {
                     .flex_wrap()
                     .items_center()
                     .gap(px(d.card_gap / 2.))
-                    .child(self.settings_note("已映射网络盘：", cx).flex_none())
+                    .child(self.settings_note(tr("已映射网络盘："), cx).flex_none())
                     .children(view.network_drives.iter().enumerate().map(|(idx, drive)| {
                         let checked = view
                             .network_roots
@@ -1110,10 +1111,10 @@ impl Browser {
                         let path = drive.root.clone();
                         let label = match &drive.unc {
                             Some(unc) if !drive.connected => {
-                                format!("{} ({unc} · 离线)", display(&drive.root))
+                                format!("{} ({unc} · {})", display(&drive.root), tr("离线"))
                             }
                             Some(unc) => format!("{} ({unc})", display(&drive.root)),
-                            None if !drive.connected => format!("{} (离线)", display(&drive.root)),
+                            None if !drive.connected => format!("{} ({})", display(&drive.root), tr("离线")),
                             None => display(&drive.root),
                         };
                         self.settings_available_choice(
@@ -1132,14 +1133,14 @@ impl Browser {
 
         let add_btn = self.settings_button(
             NAS_ADD_BUTTON,
-            "添加 NAS 路径",
+            tr("添加 NAS 路径"),
             writable,
             |host, cx| host.add_nas_unc_from_input(cx),
             cx,
         );
         let pick_btn = self.settings_button(
             NAS_PICK_BUTTON,
-            "选择网络文件夹…",
+            tr("选择网络文件夹…"),
             writable,
             |host, cx| host.choose_native_index_folder(FolderChoice::NetworkScope, cx),
             cx,
@@ -1203,13 +1204,13 @@ impl Browser {
         let journal = source.journal_progress.filter(|_| scanning && incremental);
         let retry = source.network || matches!(source.phase, LivePhase::Queued | LivePhase::Retrying);
         let action = if source.network {
-            if scanning {
+            tr(if scanning {
                 "同步中…"
             } else if !source.ready {
                 "立即连接并建立"
             } else {
                 "立即同步"
-            }
+            })
         } else {
             tr(match source.phase {
                 LivePhase::Retrying => "重试",
@@ -1219,13 +1220,13 @@ impl Browser {
             })
         };
         let remove_label = tr("移除");
-        let policy_label = source.network.then(|| network_policy_label(source.refresh_policy));
+        let policy_label = source.network.then(|| tr(network_policy_key(source.refresh_policy)));
         let button_width = |label| self.settings_management_button_width(label, Action::Secondary, window, cx);
         let action_width = button_width(action)
             + if let Some(pl) = policy_label { button_width(pl) + d.card_gap / 2. } else { 0. }
             + if custom { button_width(remove_label) + d.card_gap / 2. } else { 0. };
         let label = if source.network {
-            if scanning {
+            tr(if scanning {
                 "正在扫描 NAS 文件名…"
             } else if source.offline && source.ready {
                 "离线 · 使用本地缓存快照"
@@ -1237,7 +1238,7 @@ impl Browser {
                 "NAS 暂不可达 · 等待重试"
             } else {
                 "等待首次扫描 NAS"
-            }
+            })
         } else if source.memory_ready {
             tr("可搜索 · 正在保存索引")
         } else if let Some(progress) = journal {
@@ -1315,13 +1316,14 @@ impl Browser {
             }).to_owned());
         }
         if !source.auto_muted_dirs.is_empty() {
-            details.push(format!("已自动降噪 {} 个高频目录", source.auto_muted_dirs.len()));
+            details.push(localized("已暂停追踪 {count} 个高频目录", &[("count", source.auto_muted_dirs.len().to_string())]));
         }
         details.push(source_usage(source, scanning));
         let detail = details.join(" · ");
-        let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying);
+        let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying)
+            .map(|error| render(&index_text(error)));
         let mut accessible_label = format!("{name} · {status} · {detail}");
-        if let Some(error) = error_detail {
+        if let Some(error) = &error_detail {
             accessible_label.push_str(" · ");
             accessible_label.push_str(error);
         }
@@ -1386,7 +1388,7 @@ impl Browser {
                 .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot_color)))
                 .child(self.settings_note(&status, cx).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.text))))
             .child(self.settings_note(&detail, cx).font_family("Consolas"))
-            .children(error_detail.map(|error| self.settings_note(error, cx).text_color(rgb(theme.danger)))), CONTROL + 128 + index as u64,
+            .children(error_detail.as_deref().map(|error| self.settings_note(error, cx).text_color(rgb(theme.danger)))), CONTROL + 128 + index as u64,
             1, fm_platform_windows::accessibility::Role::Label, accessible_label, None, None, frame);
         let root = source.root.clone();
         let policy_btn = policy_label.map(|label| {
@@ -1438,7 +1440,7 @@ impl Browser {
     fn show_native_index_result(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         self.index_management.notice = match result {
             Ok(()) => UiText::message("已提交"),
-            Err(error) => error.into(),
+            Err(error) => index_text(&error),
         };
         cx.notify();
     }
@@ -1509,7 +1511,7 @@ impl Browser {
                 self.update_network_scope(path, true, cx);
             }
             Err(error) => {
-                self.index_management.notice = error.into();
+                self.index_management.notice = index_text(&error);
                 cx.notify();
             }
         }
@@ -1519,7 +1521,7 @@ impl Browser {
         let clean = match runtime::normalize_network_path(&path.to_string_lossy()) {
             Ok(p) => p,
             Err(error) => {
-                self.index_management.notice = error.into();
+                self.index_management.notice = index_text(&error);
                 cx.notify();
                 return;
             }
@@ -1559,12 +1561,13 @@ impl Browser {
         if let Some(entry) = net_roots.iter_mut().find(|cfg| same_path(&cfg.path, &root)) {
             let next = entry.refresh_policy.cycle_network();
             entry.refresh_policy = next;
-            self.index_management.notice = format!(
-                "已将 {} 的刷新策略切换为：{}",
-                display(&root),
-                network_policy_label(next)
-            )
-            .into();
+            self.index_management.notice = UiText::with(
+                "已将 {path} 的刷新策略切换为：{policy}",
+                &[
+                    ("path", display(&root).into()),
+                    ("policy", UiText::message(network_policy_key(next))),
+                ],
+            );
             self.preferences.update(cx, |state, cx| {
                 state.change(|prefs| runtime::save_network_roots(prefs, &net_roots), cx)
             });
