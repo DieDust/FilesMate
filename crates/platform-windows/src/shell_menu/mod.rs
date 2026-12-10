@@ -20,7 +20,7 @@ mod packaged;
 #[cfg(windows)]
 mod prepare;
 #[cfg(windows)]
-pub use client::{Session, helper_slot_busy, start};
+pub use client::{InvocationOutcome, Session, helper_slot_busy, start};
 
 /// A Shell handler can set the shared Windows wait cursor during discovery.
 /// Ask our client window to restore its own cursor without touching other windows.

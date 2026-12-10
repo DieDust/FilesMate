@@ -21,7 +21,7 @@ pub(crate) fn record_directory_item_hit(hit:crate::item_interaction::NameHit,g:v
         hits.extend(regions.iter().map(|r|Bounds::new(point(px(r.x),px(r.y)),size(px(r.w),px(r.h)))));
     },|_,_,_,_|{}).absolute().top_0().left_0().size_full().into_any_element()
 }
-/// Tooltip, cursor and drop targets use the same clipped regions as item presses.
+/// Tooltip and cursor use the same clipped body regions as item presses.
 pub(crate) fn directory_item_hint(
     geometry: views::Geometry,
     layout: &columns::Layout,

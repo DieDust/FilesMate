@@ -3,7 +3,7 @@ use fm_application::{context_menu::Binding,native_shell_menu::{Controller,Phase}
 use fm_platform_windows::shell_menu::Event as ShellEvent;
 #[path="request_feedback.rs"] mod request_feedback;
 
-#[derive(Clone,Copy,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Reservation { Preparing(u64), Ready(u64), Invoking(u64), Finishing(u64) }
 #[derive(Default)]
 pub struct Hub {
@@ -109,9 +109,13 @@ impl OperationHub {
                 self.message=fm_settings::localization::format("系统菜单历史记录结果不明，文件写入已暂停：{e}", &[("e", format!("{}", e))]);
             }
         }
-        record(serde_json::json!({"event":"shell_external_terminal","id":id,"message":self.message}));
+        let effects = self.shell.controller.effects();
+        let outcome_unknown = self.history.as_ref().is_some_and(|history| history.outcome_unknown);
+        record(serde_json::json!({"event":"shell_external_terminal","id":id,"message":self.message,
+            "command_sent":effects.files_may_have_changed,"invocation_outcome_unknown":effects.outcome_unknown,
+            "history_outcome_unknown":outcome_unknown}));
         crate::debug_console::emit(
-            if self.message.contains("不明") || self.message.contains("失败") {
+            if outcome_unknown {
                 crate::debug_console::Category::Anomaly
             } else {
                 crate::debug_console::Category::Shell

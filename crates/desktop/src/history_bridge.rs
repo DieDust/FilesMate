@@ -137,10 +137,41 @@ impl OperationHub {
             serde_json::json!({"event":"history_review_terminal","generation":generation,"journals":self.journals.len(),"message":self.message}),
         );
     }
+
+    fn can_continue_file_operations(&self) -> bool {
+        !self.busy && self.system_pending == 0 && !self.recycle.is_busy()
+            && !self.operation_ids_exhausted && self.operation_policy.pending_delete().is_none()
+            && self.shell.reservation.is_none() && self.shell.controller.is_stopped()
+            && !fm_platform_windows::native_drag::is_active()
+            && self.history.as_ref().is_some_and(|history| history.outcome_unknown)
+    }
+
+    fn continue_file_operations(&mut self, cx: &mut Context<Self>) {
+        if !self.can_continue_file_operations() {
+            return;
+        }
+        let generation = self.history_generation.wrapping_add(1);
+        match self.runtime.continue_file_operations(generation) {
+            Ok(()) => {
+                self.history_generation = generation;
+                self.history_pending = Some(generation);
+                self.busy = true;
+                self.progress = None;
+                self.message = fm_settings::localization::tr("history.starting_new_record").into();
+            }
+            Err(error) => self.message = fm_settings::localization::format(
+                "history.continue_failed", &[("error", error)],
+            ),
+        }
+        self.history_ui_revision = self.history_ui_revision.wrapping_add(1);
+        cx.notify();
+    }
+
     pub(super) fn accept_history_resume(
         &mut self,
         generation: u64,
         result: Result<std::sync::Arc<std::sync::Mutex<Coordinator>>, String>,
+        continuing: bool,
     ) {
         if self.history_pending != Some(generation) {
             return;
@@ -157,16 +188,26 @@ impl OperationHub {
                 }
                 self.undo_depth = snapshot.undo.len();
                 self.history = Some(snapshot);
-                self.message = "History restored; choose Undo or Redo explicitly".into();
+                if continuing {
+                    self.resync_required = true;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.message = fm_settings::localization::tr("history.file_operations_continued").into();
+                } else {
+                    self.message = "History restored; choose Undo or Redo explicitly".into();
+                }
             }
             Err(e) => {
                 self.runtime.operation_finished();
-                self.message = e;
+                self.message = if continuing {
+                    fm_settings::localization::format("history.continue_failed", &[("error", e)])
+                } else {
+                    e
+                };
             }
         }
         self.busy = false;
         record(
-            serde_json::json!({"event":"history_resume_terminal","generation":generation,"message":self.message}),
+            serde_json::json!({"event":"history_resume_terminal","generation":generation,"continuing":continuing,"message":self.message}),
         );
     }
 }
@@ -239,6 +280,7 @@ impl Browser {
         let busy = !hub.settings_delete_available() || hub.operation_policy.pending_delete().is_some();
         let expanded=self.show_history;
         let active_operation=hub.busy;
+        let can_continue_files = hub.can_continue_file_operations();
         let progress = prefs.operations.show_progress.then(|| hub.progress.clone()).flatten();
         let live_progress = hub.file_progress.as_ref()
             .filter(|progress| prefs.operations.show_progress && !progress.status.terminal()).cloned();
@@ -248,6 +290,7 @@ impl Browser {
             panel.workspace_records = workspace_records;
             panel.settings_activity = settings_activity;
             panel.settings_redo = settings_redo;
+            panel.can_continue_files = can_continue_files;
             panel.configure_popup(expanded,cx);
             panel.active_operation(active_operation, live_progress);
             panel.update(snapshot, busy, progress, journals, cx)
@@ -328,6 +371,9 @@ impl Browser {
             HistoryAction::ResumeJournal(path) => self
                 .operations
                 .update(cx, |h, cx| h.resume_history(path, cx)),
+            HistoryAction::ContinueFileOperations => self.operations.update(cx, |hub, cx| {
+                hub.continue_file_operations(cx);
+            }),
             HistoryAction::JournalFolder(path)=>{
                 if self.operations.read(cx).journals.iter().any(|journal|journal.path==path) {
                     if let Some(parent)=path.parent() {

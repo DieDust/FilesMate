@@ -623,7 +623,7 @@ impl OperationHub {
                         Event::ExternalPrepared {id,result}=>s.shell_prepared(id,result,cx),
                         Event::ExternalFinished {id,result}=>s.shell_finished(id,result,cx),
                         Event::HistoryReviewed { generation, result } => s.accept_history_review(generation, result),
-                        Event::HistoryResumed { generation, result } => s.accept_history_resume(generation, result),
+                        Event::HistoryResumed { generation, result, continuing } => s.accept_history_resume(generation, result, continuing),
                         Event::HistoryChecked { epoch, checks } => {
                             if s.runtime.history_checks_current(epoch) {
                                 if let Some(history)=&mut s.history {
@@ -768,7 +768,25 @@ impl OperationHub {
         }
     }
     fn admit_file_request(&mut self, request: FileRequest, content: Option<Vec<u8>>, cx: &mut Context<Self>) -> bool {
-        if self.busy || !self.shell.controller.is_stopped() || self.history.as_ref().is_some_and(|h|h.outcome_unknown) {self.message=fm_settings::localization::tr("共享操作正在运行或结果尚未确认").into();cx.notify();return false;}
+        let blocked = if self.busy {
+            Some(("running", "请等待当前文件操作结束"))
+        } else if self.history.as_ref().is_some_and(|h| h.outcome_unknown) {
+            Some(("unconfirmed_history", "history.file_operations_paused"))
+        } else if !self.shell.controller.is_stopped() {
+            Some(("shell_menu_active", "operation.waiting_for_shell_menu"))
+        } else {
+            None
+        };
+        if let Some((reason, message)) = blocked {
+            record(serde_json::json!({
+                "event": "file_operation_blocked", "id": request.captured.id, "reason": reason,
+                "shell_phase": format!("{:?}", self.shell.controller.phase()),
+                "shell_reservation": format!("{:?}", self.shell.reservation),
+            }));
+            self.message = fm_settings::localization::tr(message).into();
+            cx.notify();
+            return false;
+        }
         if self.recycle.is_busy() { self.message=fm_settings::localization::tr("回收站任务仍在运行，文件操作未执行").into();cx.notify();return false; }
         if self.operation_ids_exhausted {
             self.message =

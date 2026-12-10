@@ -85,11 +85,7 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
             _ => return,
         };
         if !event.is_held {
-            if host.remote_drawer_is_active(cx) && host.workspace_shortcuts_available(cx) {
-                host.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_history(forward, cx));
-            } else {
-                host.navigate_with_browser_button(forward, cx);
-            }
+            host.navigate_with_browser_button(forward, cx);
         }
         cx.stop_propagation();
     }))
@@ -129,8 +125,16 @@ pub(crate) fn workspace_actions(root: Div, cx: &mut Context<Browser>) -> Div {
 }
 
 impl Browser {
+    pub(crate) fn focused_history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.remote_drawer_is_active(cx) {
+            self.with_remote_drawer_owner(cx, |root, cx| root.remote_drawer_history(forward, cx));
+        } else {
+            self.history(forward, cx);
+        }
+    }
+
     pub(crate) fn navigate_with_browser_button(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if self.is_primary {
+        if self.is_primary && !self.remote_drawer_is_active(cx) {
             let active_pane = self.tabs.get(self.active)
                 .map(|tab| tab.panes.model.active_index())
                 .unwrap_or(0);
@@ -152,7 +156,7 @@ impl Browser {
             && self.tags.mode != host_tags::Mode::Selection
             && !self.tags.inline_definition
         {
-            self.history(forward, cx);
+            self.focused_history(forward, cx);
         }
     }
 
@@ -289,12 +293,14 @@ impl Browser {
 
     fn main_navigation_controls(&self,cx:&mut Context<Self>)->Vec<AnyElement>{
         vec![
-            self.configurable_toolbar_command("back", "", |s,cx| s.history(false,cx),cx),
-            self.configurable_toolbar_command("forward", "", |s,cx| s.history(true,cx),cx),
-            self.configurable_toolbar_command("up", "", |s,cx| {
-                s.navigate_parent(cx);
-            },cx),
-            self.configurable_toolbar_command("refresh", "", |s,cx| s.refresh_active(cx),cx),
+            self.configurable_toolbar_command("back", "", |s, cx| s.focused_history(false, cx), cx),
+            self.configurable_toolbar_command("forward", "", |s, cx| s.focused_history(true, cx), cx),
+            self.configurable_toolbar_command("up", "", |s, cx| {
+                s.toolbar_command(fm_settings::ToolbarAction::Parent, false, cx);
+            }, cx),
+            self.configurable_toolbar_command("refresh", "", |s, cx| {
+                s.toolbar_command(fm_settings::ToolbarAction::Refresh, false, cx);
+            }, cx),
         ]
     }
 

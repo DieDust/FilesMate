@@ -18,6 +18,7 @@ mod hidden_presentation;
 pub(crate) mod item_surface;
 pub(crate) mod item_region;
 mod control_policy;
+mod folder_drop;
 pub mod name_layout;
 pub mod tree_navigation;
 pub mod header_columns;
@@ -964,29 +965,21 @@ impl Browser {
         let focus = self.semantic_focus(node_id, cx);
         let click_focus = focus.clone();
         let keyboard_focus = focus.clone();
-        let name_hit = crate::item_interaction::NameHit::default();
+        let pointer = control_policy::RowPointer::default();
+        let name_hit = pointer.name.clone();
         let expected = self.interaction_key(index);
         let editing_name=self.inline_rename_matches(&e);
-        let item_hit = crate::item_interaction::NameHit::default();
-        let control_hit = crate::item_interaction::NameHit::default();
+        let item_hit = pointer.item.clone();
+        let control_hit = pointer.control.clone();
         let item_regions=presentation::item_regions(g,layout,&t,&self.view_details_metrics(&t,cx),row.depth);
-        let press_name = name_hit.clone(); let press_item = item_hit.clone();
-        let press_control = control_hit.clone();
-        let middle_name = name_hit.clone();
-        let middle_item = item_hit.clone();
-        let middle_control = control_hit.clone();
-        let context_name = name_hit.clone(); let context_item = item_hit.clone();
-        let context_control = control_hit.clone();
+        let press_pointer = pointer.clone();
+        let middle_pointer = pointer.clone();
+        let context_pointer = pointer.clone();
         let context_file = e.file.clone();
         self.register_directory_item_hits(index,expected,name_hit.clone(),item_hit.clone());
         // The row ends at the last Details column. The viewport owns any space after it.
         let content = self.view_row_content(index, &row, g, layout, frame, node_id, name_hit.clone(), item_hit.clone(), control_hit, false, None, None, false, cx);
         let display_selected = self.directory_marquee_selected(index, selected);
-        let icon_view = g.kind == LayoutKind::Icons;
-        let inset_left = if icon_view { 2. } else { layout.left };
-        let inset_right = if icon_view { 2. } else { layout.right };
-        let inset_top = if icon_view { 0. } else { 1. };
-        let theme = t.clone();
         let compare = crate::workspace_host::comparison::row_mark(self, id, cx);
         let compare_label = compare.map(crate::workspace_host::comparison::mark_label);
         let state = if !row.available {
@@ -1007,14 +1000,16 @@ impl Browser {
         if display_selected && self.preferences.read(cx).uses_explorer_dark_colors(&t) {
             t.selected = 0x505050;
         }
-        let drop_feedback = drop_directory.then(|| {
-            self.folder_drop_regions(g, layout, &t, item_regions, e.file.clone(), id, cx)
+        let folder_drop = expected.filter(|_| drop_directory).map(|key| folder_drop::FolderDrop {
+            owner: cx.weak_entity(), index, key, folder: e.file.clone(), row: id, pointer,
         });
         semantic::element(
             presentation::row_frame(g, layout)
                 .id(("row", id.0 as u64)).group("directory-row").track_focus(&focus)
-                .child(presentation::row_highlight_with_region(index, display_selected, false, g, layout, &t,item_regions))
-                .children(drop_feedback)
+                .child(presentation::row_highlight_with_drop(
+                    index, display_selected, false, g, layout, &t, item_regions, folder_drop.clone(),
+                ))
+                .when_some(folder_drop, |row, target| target.bind(row))
                 .child(crate::drag_visuals::directory_item_hint(g,layout,&t,item_regions,hint,
                     !self.directory_marquee.active() && self.file_context.menu.is_none()
                         && !self.operation_decision_open(cx)))
@@ -1036,13 +1031,11 @@ impl Browser {
                 .capture_any_mouse_down(cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                     if e.button!=MouseButton::Left {return;}
                     if editing_name {s.directory_pointer_item(expected);return;}
-                    let name=crate::item_interaction::name_contains(&press_name,Some(e.position));
-                    let item=crate::item_interaction::name_contains(&press_item,Some(e.position));
-                    let control=crate::item_interaction::name_contains(&press_control,Some(e.position));
+                    let (name, item, control) = press_pointer.hits(e.position);
                     crate::record(serde_json::json!({"event":"directory_pointer_origin","row":id,"index":index,"session":session,
                         "mouse":[f32::from(e.position.x),f32::from(e.position.y)],"name":name,"item":item,"control":control,
-                        "name_bounds":press_name.borrow().iter().map(|b|[f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),
-                        "item_bounds":press_item.borrow().iter().map(|b|[f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),
+                        "name_bounds":press_pointer.name.borrow().iter().map(|b|[f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),
+                        "item_bounds":press_pointer.item.borrow().iter().map(|b|[f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),
                         "current":expected.is_some(),"projection_current":s.directory_projection_current(),
                         "query_generation":s.tabs[s.active].query_generation,"view_query_generation":s.tabs[s.active].view.as_ref().map(|v|v.query_generation)}));
                     match control_policy::press_target(name,item,control) {
@@ -1079,11 +1072,7 @@ impl Browser {
                 )
                 .on_mouse_down(MouseButton::Middle, cx.listener(move |host, event: &MouseDownEvent, _, cx| {
                     if editing_name { return; }
-                    let position = Some(event.position);
-                    let name = crate::item_interaction::name_contains(&middle_name, position);
-                    let item = crate::item_interaction::name_contains(&middle_item, position);
-                    let control = crate::item_interaction::name_contains(&middle_control, position);
-                    if matches!(control_policy::press_target(name, item, control), control_policy::PressTarget::Item)
+                    if middle_pointer.target(event.position) == control_policy::PressTarget::Item
                         && let Some(key) = expected
                         && host.open_middle_clicked_folder(index, key, event, cx)
                     {
@@ -1093,9 +1082,7 @@ impl Browser {
                 .on_mouse_down(MouseButton::Right,cx.listener(move |s,e:&MouseDownEvent,w,cx| {
                     // The painted row includes gutters; only actual item/control pixels
                     // own a file menu. Blank space bubbles to the directory menu.
-                    let name=crate::item_interaction::name_contains(&context_name,Some(e.position));
-                    let item=crate::item_interaction::name_contains(&context_item,Some(e.position));
-                    let control=crate::item_interaction::name_contains(&context_control,Some(e.position));
+                    let (name, item, control) = context_pointer.hits(e.position);
                     if !control_policy::context_targets_item(name,item,control) {return;}
                     if let Some(key) = expected
                         && s.open_file_context(index, key, &context_file, e.position, w, cx)
@@ -1171,110 +1158,6 @@ impl Browser {
         .disabled(expected.is_none())
         .description(compare_label.map(str::to_owned))
         .into_any_element()
-    }
-    fn folder_drop_regions(
-        &self, g: Geometry, layout: &columns::Layout, theme: &ThemeSnapshot,
-        spec: item_region::Spec, folder: LocatedFile, row: RowId, cx: &Context<Self>,
-    ) -> AnyElement {
-        let owner = cx.weak_entity();
-        let viewport = self.directory_marquee.viewport.clone();
-        let accent = theme.accent;
-        let radius = presentation::file_row_radius(theme, g.highlight_height);
-        let highlight = move |style: StyleRefinement| {
-            style.rounded(px(radius)).border_1().border_color(rgb(accent))
-                .bg(rgba((accent << 8) | 0x24))
-        };
-        crate::drag_visuals::directory_item_regions(
-            g, layout, theme, spec, "directory-drop-target", move |region| {
-                let internal_hint = folder.clone();
-                let internal_folder = folder.clone();
-                let internal_viewport = viewport.clone();
-                let remote_hint = folder.clone();
-                let remote_folder = folder.clone();
-                let remote_viewport = viewport.clone();
-                let remote_move_owner = owner.clone();
-                let remote_highlight_owner = owner.clone();
-
-                let attach_owner = owner.clone();
-                let attach_target = folder.clone();
-                let remote_drop_owner = owner.clone();
-                let remote_target = folder.clone();
-                let internal_drop_owner = owner.clone();
-                let internal_target = folder.clone();
-                let external_owner = owner.clone();
-                let external_target = folder.clone();
-
-                region
-                    .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
-                        if let Some(viewport) = internal_viewport.get() {
-                            crate::drag_destination::offer(
-                                event, window, cx, &internal_hint, 2, event.bounds.intersect(&viewport),
-                            );
-                        }
-                    })
-                    .drag_over::<FileDrag>(move |style, drag, window, _| {
-                        if crate::drag_destination::folder_highlight_allowed(drag, &internal_folder, window.modifiers()) {
-                            highlight(style)
-                        } else {
-                            style
-                        }
-                    })
-                    .on_drag_move(move |event: &DragMoveEvent<crate::transfer_ui::RemoteFileDrag>, window, cx| {
-                        let Some(viewport) = remote_viewport.get() else { return; };
-                        if remote_move_owner.upgrade().is_some_and(|owner| {
-                            owner.read(cx).can_hint_remote_drop(event.drag(cx), &remote_hint, cx)
-                        }) {
-                            crate::drag_destination::offer_remote(
-                                event, window, cx, &remote_hint, 2, event.bounds.intersect(&viewport),
-                            );
-                        }
-                    })
-                    .drag_over::<crate::transfer_ui::RemoteFileDrag>(move |style, drag, _, cx| {
-                        if remote_highlight_owner.upgrade().is_some_and(|owner| {
-                            owner.read(cx).can_hint_remote_drop(drag, &remote_folder, cx)
-                        }) {
-                            highlight(style)
-                        } else {
-                            style
-                        }
-                    })
-                    .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                        if (1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&paths.paths().len()) {
-                            highlight(style)
-                        } else {
-                            style
-                        }
-                    })
-                    .drag_over::<ExternalAttachments>(move |style, _, _, _| highlight(style))
-                    .on_drop(move |files: &ExternalAttachments, _, cx| {
-                        let _ = attach_owner.update(cx, |browser, cx| {
-                            browser.drop_external_attachments(files, attach_target.clone(), cx);
-                        });
-                    })
-                    .on_drop(move |files: &crate::transfer_ui::RemoteFileDrag, _, cx| {
-                        let _ = remote_drop_owner.update(cx, |browser, cx| {
-                            browser.remote_drop_into_local(files, remote_target.clone(), cx);
-                        });
-                    })
-                    .on_drop(move |files: &FileDrag, window, cx| {
-                        let modifiers = window.modifiers();
-                        let _ = internal_drop_owner.update(cx, |browser, cx| {
-                            browser.drop_directory_internal(
-                                files, internal_target.path.clone(), Some(internal_target.id),
-                                modifiers, CommandOrigin::List, Some(row), cx,
-                            );
-                        });
-                    })
-                    .on_drop(move |files: &ExternalPaths, _, cx| {
-                        let _ = external_owner.update(cx, |browser, cx| {
-                            browser.drop_directory_external(
-                                files, external_target.path.clone(), Some(external_target.id),
-                                CommandOrigin::List, Some(row), cx,
-                            );
-                        });
-                    })
-            },
-        )
     }
     pub(crate) fn scrolled_marquee_hits(
         &self,

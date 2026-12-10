@@ -1957,6 +1957,11 @@ impl App {
         self.active_drag.is_some()
     }
 
+    /// The current drag payload, for custom drop feedback that shares a painted surface.
+    pub fn active_drag_value(&self) -> Option<&dyn Any> {
+        self.active_drag.as_ref().map(|drag| drag.value.as_ref())
+    }
+
     /// Gets the cursor style of the currently active drag operation.
     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)

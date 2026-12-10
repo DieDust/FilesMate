@@ -84,8 +84,63 @@ struct Work {
     events: SyncSender<Event>,
     cancel: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<OnceLock<InvocationOutcome>>,
     _slot: Slot,
+}
+
+/// Authoritative worker receipt, independent of the bounded menu-event queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvocationOutcome {
+    NotSent,
+    MayHaveRun,
+    Submitted,
+}
+
+impl InvocationOutcome {
+    fn note_dispatch(&mut self) {
+        if *self == Self::NotSent {
+            *self = Self::MayHaveRun;
+        }
+    }
+
+    fn note_event(&mut self, event: &Event) {
+        match event {
+            Event::Submitted { .. } => *self = Self::Submitted,
+            Event::InvokeStarted { .. }
+            | Event::Failed { invocation_may_have_started: true, .. } => self.note_dispatch(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod invocation_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_response_before_dispatch_keeps_the_command_unstarted() {
+        let mut outcome = InvocationOutcome::NotSent;
+        outcome.note_event(&Event::Failed {
+            token: 1,
+            message: "Malformed helper frame".into(),
+            invocation_may_have_started: false,
+        });
+        assert_eq!(outcome, InvocationOutcome::NotSent);
+    }
+
+    #[test]
+    fn a_lost_terminal_stays_uncertain_and_a_received_terminal_survives_cleanup_errors() {
+        let mut outcome = InvocationOutcome::NotSent;
+        outcome.note_dispatch();
+        assert_eq!(outcome, InvocationOutcome::MayHaveRun);
+        outcome.note_event(&Event::Submitted { token: 1 });
+        outcome.note_event(&Event::Failed {
+            token: 1,
+            message: "Helper cleanup failed".into(),
+            invocation_may_have_started: true,
+        });
+        assert_eq!(outcome, InvocationOutcome::Submitted);
+    }
 }
 
 fn supervisor() -> Result<&'static SyncSender<Work>, String> {
@@ -103,7 +158,7 @@ pub struct Session {
     rx: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<OnceLock<InvocationOutcome>>,
 }
 impl Session {
     pub fn token(&self) -> u64 {
@@ -113,7 +168,10 @@ impl Session {
         self.mode == Mode::Interactive
     }
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.outcome().is_some()
+    }
+    pub fn outcome(&self) -> Option<InvocationOutcome> {
+        self.stopped.get().copied()
     }
     pub fn try_event(&self) -> Result<Event, mpsc::TryRecvError> {
         self.rx.try_recv()
@@ -216,7 +274,7 @@ pub fn start(executable: &Path, request: Request) -> Result<Session, String> {
     let (events, rx) = mpsc::sync_channel(16);
     let cancel = Arc::new(AtomicBool::new(false));
     let pid = Arc::new(AtomicU32::new(0));
-    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(OnceLock::new());
     let token = request.token;
     let mode = request.mode;
     supervisor()?.try_send(Work {
@@ -317,7 +375,7 @@ impl Worker {
         self.writes.as_ref().ok_or("Helper input is closed")?.try_send(input).map_err(|e| e.to_string())
     }
 
-    fn transact(&mut self, work: &Work, invocation: &mut bool) -> Result<bool, String> {
+    fn transact(&mut self, work: &Work, invocation: &mut InvocationOutcome) -> Result<bool, String> {
         let Work { request, commands, events, cancel, pid, .. } = work;
         let token = request.token;
         pid.store(self.child.id(), Ordering::Release);
@@ -346,37 +404,6 @@ impl Worker {
                 }
                 self.send(Input::Command(Command::Close { token }))?;
                 closing = Some(Instant::now());
-            }
-            if closing.is_none() {
-                while let Ok(command) = commands.try_recv() {
-                    match command {
-                        Command::Show { .. } | Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if !ready || selected.is_some() || request.mode == Mode::Audit => {
-                            return Err("Native menu is not ready for display".into());
-                        }
-                        Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if request.mode != Mode::Interactive => {
-                            return Err("Native menu projection is not enabled".into());
-                        }
-                        Command::Expand {..} => {deadline=Instant::now()+Duration::from_secs(15);}
-                        Command::Show { .. } => {
-                            popup_requested = true;
-                            deadline = Instant::now() + Duration::from_secs(600);
-                        }
-                        Command::Choose { .. } | Command::ChooseNode { .. } => {
-                            deadline = Instant::now() + Duration::from_secs(600)
-                        }
-                        Command::Invoke { offset, .. }
-                            if selected != Some(offset) || request.mode == Mode::Audit =>
-                        {
-                            return Err("No matching user-selected command to authorize".into());
-                        }
-                        Command::Invoke { .. } => {
-                            *invocation = true;
-                            deadline = Instant::now() + Duration::from_secs(600);
-                        }
-                        _ => {}
-                    }
-                    self.send(Input::Command(command))?;
-                }
             }
             let mut available = 0;
             let peek = unsafe {
@@ -417,8 +444,9 @@ impl Worker {
                         ..
                     } = &mut event
                     {
-                        *invocation_may_have_started |= *invocation;
+                        *invocation_may_have_started |= *invocation != InvocationOutcome::NotSent;
                     }
+                    invocation.note_event(&event);
                     match &event {
                         Event::ClassicReady(_) if !ready && request.mode == Mode::Interactive => {
                             classic_only = true;
@@ -438,7 +466,7 @@ impl Worker {
                             selected = Some(*offset);
                             deadline = Instant::now() + Duration::from_secs(30);
                         }
-                        Event::InvokeStarted { .. } => *invocation = true,
+                        Event::InvokeStarted { .. } => {}
                         Event::Closed { .. } | Event::Submitted { .. } | Event::Failed { .. } => {
                             terminal = true;
                             deadline = Instant::now() + Duration::from_secs(2);
@@ -450,7 +478,7 @@ impl Worker {
                         let _ = events.try_send(event);
                         let normal_close = closing.is_some()
                             || (request.mode == Mode::PopupOnly && popup_requested);
-                        return Ok(normal_close && ready && !classic_only && !*invocation
+                        return Ok(normal_close && ready && !classic_only && *invocation == InvocationOutcome::NotSent
                             && selected.is_none() && buffer.is_empty());
                     }
                     events.try_send(event).map_err(|_| "Native menu result queue is full/closed")?;
@@ -470,10 +498,42 @@ impl Worker {
                     "Native menu helper exited without a terminal receipt ({status})"
                 ));
             }
+            if closing.is_none() && !terminal {
+                while let Ok(command) = commands.try_recv() {
+                    match command {
+                        Command::Show { .. } | Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if !ready || selected.is_some() || request.mode == Mode::Audit => {
+                            return Err("Native menu is not ready for display".into());
+                        }
+                        Command::Choose { .. } | Command::Expand { .. } | Command::ChooseNode { .. } if request.mode != Mode::Interactive => {
+                            return Err("Native menu projection is not enabled".into());
+                        }
+                        Command::Expand {..} => {deadline=Instant::now()+Duration::from_secs(15);}
+                        Command::Show { .. } => {
+                            popup_requested = true;
+                            deadline = Instant::now() + Duration::from_secs(600);
+                        }
+                        Command::Choose { .. } | Command::ChooseNode { .. } => {
+                            deadline = Instant::now() + Duration::from_secs(600)
+                        }
+                        Command::Invoke { offset, .. }
+                            if selected != Some(offset) || request.mode == Mode::Audit =>
+                        {
+                            return Err("No matching user-selected command to authorize".into());
+                        }
+                        _ => {}
+                    }
+                    let dispatch = matches!(command, Command::Invoke { .. });
+                    self.send(Input::Command(command))?;
+                    if dispatch {
+                        invocation.note_dispatch();
+                        deadline = Instant::now() + Duration::from_secs(600);
+                    }
+                }
+            }
             if closing
                 .is_some_and(|started: Instant| started.elapsed() >= Duration::from_millis(300))
             {
-                if !*invocation {
+                if *invocation == InvocationOutcome::NotSent {
                     let _ = events.try_send(Event::Closed { token });
                     return Ok(false);
                 }
@@ -483,7 +543,7 @@ impl Worker {
                 );
             }
             if Instant::now() >= deadline {
-                return Err(if *invocation {
+                return Err(if *invocation == InvocationOutcome::MayHaveRun {
                     "Shell invocation timed out; external outcome is unknown"
                 } else {
                     "Native Shell menu timed out"
@@ -529,7 +589,7 @@ fn supervise(queue: Receiver<Work>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let token = work.request.token;
-        let mut invocation = false;
+        let mut invocation = InvocationOutcome::NotSent;
         let result = (|| {
             if work.cancel.load(Ordering::Acquire) {
                 let _ = work.events.try_send(Event::Closed { token });
@@ -550,15 +610,15 @@ fn supervise(queue: Receiver<Work>) {
         }
         work.pid.store(0, Ordering::Release);
         if let Err(message) = result {
-            let _ = work.events.try_send(Event::Failed { token, message, invocation_may_have_started: invocation });
+            let _ = work.events.try_send(Event::Failed { token, message, invocation_may_have_started: invocation != InvocationOutcome::NotSent });
         }
         if QUARANTINED.load(Ordering::Acquire) {
             let _ = work.events.try_send(Event::Failed { token,
                 message: "Owned helper cleanup was not confirmed; further launches quarantined".into(),
-                invocation_may_have_started: invocation });
+                invocation_may_have_started: invocation != InvocationOutcome::NotSent });
         }
         let stopped = work.stopped.clone();
         drop(work);
-        stopped.store(true, Ordering::Release);
+        let _ = stopped.set(invocation);
     }
 }

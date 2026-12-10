@@ -1,12 +1,31 @@
 //! Bounded active history. Retiring receipts never deletes user/recycle/backup objects.
 use super::*;
 impl Coordinator {
-    fn archive_file(&self, prefix: &str) -> io::Result<(PathBuf, File)> {
+    fn segment_path(&self, label: &str) -> io::Result<PathBuf> {
         let parent = self.journal_path.parent().ok_or_else(|| error("Journal parent missing"))?;
-        let path = parent.join(format!("process-{}-{}-{prefix}.jsonl", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?.as_nanos();
+        Ok(parent.join(format!("process-{}-{now}-{label}.jsonl", std::process::id())))
+    }
+    fn archive_file(&self, label: &str) -> io::Result<(PathBuf, File)> {
+        let path = self.segment_path(label)?;
         let file = fs::OpenOptions::new().create_new(true).write(true).share_mode(1).open(&path)?;
         Ok((path, file))
+    }
+
+    /// Start an independent history after a stopped, uncertain operation.
+    /// The previous journal and its recovery objects remain available for review.
+    pub fn continue_with_new_journal(&self) -> io::Result<Self> {
+        if self.provenance.is_some() || !self.uncertain || self.active_operation.is_some() {
+            return Err(error("Only stopped, uncertain file operations can start a new history"));
+        }
+        let path = self.segment_path("continued")?;
+        let mut next = Self::create(self.roots.clone(), self.user_captured, &path)?;
+        if let Some(id) = self.seen.last().copied() {
+            next.seen.insert(id);
+        }
+        next.external_checkpoint()?;
+        Ok(next)
     }
     fn write_checkpoint(&self, file: &mut File, archive: bool) -> io::Result<()> {
         let state = self.durable_state()?;

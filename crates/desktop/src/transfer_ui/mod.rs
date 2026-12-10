@@ -788,8 +788,7 @@ impl Browser {
         if crate::workspace_host::inspector_visible(self) {
             crate::workspace_host::toggle_inspector(self, cx);
         }
-        // If a remote source is already loaded, simply toggle/open it;
-        // otherwise pick the first online FM-Link peer or saved server, or open the launcher list.
+        // Reopen the last source at its current location.
         if self.transfer_ui.remote_drawer.source.is_some() {
             self.transfer_ui.remote_drawer.open = true;
             self.transfer_ui.remote_drawer.active = true;
@@ -844,6 +843,35 @@ impl Browser {
         rd.roots.clear();
         rd.entries.clear();
         cx.notify();
+    }
+
+    fn toggle_remote_drawer_launcher(&mut self, cx: &mut Context<Self>) {
+        self.with_remote_drawer_owner(cx, |host, cx| {
+            if host.transfer_ui.remote_drawer.open {
+                host.close_remote_drawer(cx);
+            } else {
+                host.open_remote_drawer_launcher(cx);
+            }
+        });
+    }
+
+    fn toggle_remote_sidebar_source(&mut self, source: RemoteSource, cx: &mut Context<Self>) {
+        self.with_remote_drawer_owner(cx, |host, cx| {
+            let drawer = &host.transfer_ui.remote_drawer;
+            if drawer.source.as_ref() == Some(&source) {
+                if drawer.open {
+                    host.close_remote_drawer(cx);
+                } else {
+                    host.open_remote_drawer_launcher(cx);
+                }
+                return;
+            }
+            match source {
+                RemoteSource::FmLink { peer_id } => host.open_remote_peer(peer_id, cx),
+                RemoteSource::WebDav { server_id } => host.open_remote_webdav(server_id, cx),
+                RemoteSource::Sftp { server_id } => host.open_remote_sftp(server_id, cx),
+            }
+        });
     }
 
     pub(crate) fn sync_transfer_active_dir(&self) {
@@ -1132,6 +1160,7 @@ impl Browser {
         }
         let rd = &mut self.transfer_ui.remote_drawer;
         if rd.open || rd.active || rd.address_editing || rd.root_picker_open {
+            self.restore_list_focus |= rd.active;
             rd.open = false;
             rd.active = false;
             rd.address_editing = false;

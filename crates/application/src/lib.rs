@@ -965,6 +965,7 @@ pub enum Event {
     HistoryResumed {
         generation: u64,
         result: Result<Arc<std::sync::Mutex<fm_operations::coordinator::Coordinator>>, String>,
+        continuing: bool,
     },
     OperationEffects(fm_operations::preferences::Effects),
     FileOperation {

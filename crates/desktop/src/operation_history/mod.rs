@@ -56,6 +56,7 @@ pub enum HistoryAction {
     FilesPage(bool),
     ReviewJournal(PathBuf),
     ResumeJournal(PathBuf),
+    ContinueFileOperations,
     JournalFolder(PathBuf),
 }
 #[derive(Clone)]
@@ -127,6 +128,7 @@ pub struct HistoryPanel {
     compact: bool,
     popup_rows: usize,
     active_operation:bool,
+    pub(crate) can_continue_files: bool,
     live_progress: Option<FileOperationProgress>,
     recovery_tools:bool,
     popup_open:bool,
@@ -171,6 +173,7 @@ impl HistoryPanel {
             compact: true,
             popup_rows: 1,
             active_operation:false,
+            can_continue_files: false,
             live_progress: None,
             recovery_tools:false,
             popup_open:false,
@@ -343,6 +346,7 @@ impl HistoryPanel {
             HistoryAction::UndoWorkspace(key) => self.workspace_records.iter().any(|row| row.key == *key && row.can_undo),
             HistoryAction::Redo => self.snapshot.as_ref().and_then(|s|redo_target(s,self.busy)).is_some(),
             HistoryAction::Cancel => self.busy,
+            HistoryAction::ContinueFileOperations => self.can_continue_files,
             HistoryAction::ResumeJournal(path) => {
                 !self.busy
                     && self
@@ -617,6 +621,15 @@ fn state_label(entry: &HistoryEntry) -> (&'static str, bool) {
     (fm_settings::localization::tr("已完成"), false)
 }
 impl HistoryPanel {
+    fn interrupted_operations(&self, theme: &ThemeSnapshot, cx: &mut Context<Self>) -> Div {
+        use fm_settings::localization::tr;
+        div().flex().flex_col().gap(px(theme.gap * 0.6))
+            .child(div().child(tr("history.file_operations_paused")))
+            .child(div().text_color(rgb(theme.muted)).child(tr("history.continue_note")))
+            .child(self.row_action(9_720_019, tr("history.continue_file_operations"),
+                HistoryAction::ContinueFileOperations, self.can_continue_files, theme, cx))
+    }
+
     pub(crate) fn open_review_tools(&mut self, cx: &mut Context<Self>) {
         self.recovery_tools = true;
         cx.notify();
@@ -656,6 +669,8 @@ impl HistoryPanel {
         let mut root=div().id("history-popup-panel").w_full().flex_none().min_h_0().flex().flex_col().gap(px(8.))
             .font(crate::ui_style::font(t)).text_size(px(crate::ui_style::Typography::BODY))
             .when(self.active_operation, |d| d.child(self.running_row(t, cx)))
+            .when(!self.active_operation && self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown),
+                |panel| panel.child(self.interrupted_operations(t, cx)))
 
             .when(!self.picked_records.is_empty(), |panel| panel.child(div().flex().items_center().gap(px(6.))
                 .child(div().flex_1().child(format("history.card.selection_count", &[("count", self.picked_records.len().to_string())])))
@@ -749,12 +764,8 @@ impl Render for HistoryPanel {
         }
         if let Some(view) = &view {
             content=content.child(self.recovery_info(0,view,4,&t,cx));
-            if view.outcome_unknown {
-                content = content.child(
-                    div()
-                        .text_color(rgb(t.danger))
-                        .child(fm_settings::localization::tr("操作结果不明，已暂停写入。请核对日志和文件；禁止自动重放。")),
-                );
+            if view.outcome_unknown && !self.active_operation {
+                content = content.child(self.interrupted_operations(&t, cx));
             }
             content = content.child(
                 div()

@@ -215,6 +215,30 @@ pub(crate) fn file_row_hover(theme: &ThemeSnapshot, selected: bool) -> Hsla {
     ui_style::role_surface(theme, if selected { ui_style::SurfaceRole::FileSelectedHover } else { ui_style::SurfaceRole::FileHover })
 }
 pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternating_rows: bool, g: Geometry, layout: &columns::Layout, t: &ThemeSnapshot, item_regions: super::item_region::Spec) -> Div {
+    row_highlight_with_drop(index, selected, alternating_rows, g, layout, t, item_regions, None)
+}
+
+fn paint_folder_drop(
+    target: Option<&super::folder_drop::FolderDrop>, bounds: Bounds<Pixels>,
+    radius: f32, accent: u32, window: &mut Window, cx: &App,
+) -> bool {
+    if let Some(target) = target
+        && let Some(value) = cx.active_drag_value()
+        && target.highlighted(value, window, cx)
+    {
+        window.paint_quad(fill(bounds, rgba((accent << 8) | 0x24))
+            .corner_radii(px(radius)).border_widths(px(1.)).border_color(rgb(accent)));
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn row_highlight_with_drop(
+    index: usize, selected: bool, alternating_rows: bool, g: Geometry,
+    layout: &columns::Layout, t: &ThemeSnapshot, item_regions: super::item_region::Spec,
+    drop_target: Option<super::folder_drop::FolderDrop>,
+) -> Div {
     let icon = g.kind == LayoutKind::Icons;
     let details = g.kind == LayoutKind::Details;
     let theme = t.clone();
@@ -225,6 +249,7 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
     let surface_left=layout.left;
     let surface_right=if details {0.} else {layout.right};
     let selection_radius=file_row_radius(t, g.highlight_height);
+    let accent = t.accent;
     let paint_radius=if details{selection_radius}else{ui_style::Metrics::new(t).control_radius};
     let inset = if details { 0. } else { layout.left };
     if details && selected {
@@ -252,6 +277,9 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
                 },
                 move |_, (visible, hits), window, cx| {
                     if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                        if paint_folder_drop(drop_target.as_ref(), visible, selection_radius, accent, window, cx) {
+                            return;
+                        }
                         window.paint_pointer_quad(&hits,fill(visible,selected_fill).corner_radii(px(selection_radius))
                             .border_widths(px(1.)).border_color(outline),hover_fill,outline,!cx.has_active_drag());
                     }
@@ -287,6 +315,9 @@ pub(crate) fn row_highlight_with_region(index: usize, selected: bool, alternatin
                     f32::from(mask.left()),f32::from(mask.right()),surface_left,surface_right);
                 Bounds::new(point(px(left),bounds.top()+px(1.)),size(px(width),px(g.highlight_height)))
             }else{bounds};
+            if paint_folder_drop(drop_target.as_ref(), paint_bounds, paint_radius, accent, window, cx) {
+                return;
+            }
             let hot=file_row_hover(&hover_theme, selected);
             let normal_border=if selected{rgb(hover_theme.accent).into()}else{transparent_black()};
             let hot_border=if details{transparent_black()}else{rgb(if selected{hover_theme.accent}else{ui_style::ink(&hover_theme,ui_style::SurfaceRole::FileHoverBorder)}).into()};

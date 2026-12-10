@@ -11,9 +11,9 @@ impl Coordinator {
             self.capture = Some(authorization::Capture::external(files)?);
         }
         for file in files { self.sample(file)?; }
+        self.log(serde_json::json!({"event":"external_pending","operation":id,"files":files}))?;
         self.seen.insert(id);
         self.uncertain = true;
-        self.log(serde_json::json!({"event":"external_pending","operation":id,"files":files}))?;
         self.external_checkpoint()?;
         // Only a durably prepared, still-active external operation may finish.
         self.active_operation = Some(id);
@@ -173,6 +173,50 @@ mod tests {
         assert!(c.history_snapshot().outcome_unknown);
         assert!(!c.finish_external(3,false,false).unwrap().outcome_unknown);
         assert!(c.finish_external(3,false,false).is_err());
+    }
+
+    #[test]
+    fn stopped_unconfirmed_shell_command_allows_a_new_history_and_keeps_its_record() {
+        let (root, mut previous, file) = fixture();
+        assert!(previous.continue_with_new_journal().is_err());
+        previous.prepare_external(2, std::slice::from_ref(&file)).unwrap();
+        assert!(previous.continue_with_new_journal().is_err());
+        previous.finish_external(2, true, true).unwrap();
+        let old_journal = root.join("history.jsonl");
+        let old_bytes = fs::read(&old_journal).unwrap();
+
+        let mut continued = previous.continue_with_new_journal().unwrap();
+        drop(previous);
+        assert_eq!(continued.history_snapshot().next_operation_id, Some(3));
+        assert!(!continued.history_snapshot().outcome_unknown);
+        assert!(!continued.history_snapshot().can_undo);
+
+        let target = root.join("after");
+        let create = FileRequest {
+            schema: OPERATION_SCHEMA,
+            captured: OperationIntent {
+                id: 3, origin: CommandOrigin::Menu, kind: OperationKind::Copy,
+                sources: vec![], target: platform::locate(&root).unwrap(),
+            },
+            command: FileCommand::Create { name: "after".into(), directory: true },
+        };
+        let create = continued.run(&create, &Cancel::default(), |_| {}, |_| ConflictChoice::Cancel);
+        assert!(matches!(create.items.as_slice(), [ItemReceipt { state: ItemState::Complete, .. }]));
+
+        let copy = FileRequest {
+            schema: OPERATION_SCHEMA,
+            captured: OperationIntent {
+                id: 4, origin: CommandOrigin::Menu, kind: OperationKind::Copy,
+                sources: vec![file.clone()], target: platform::locate(&target).unwrap(),
+            },
+            command: FileCommand::Transfer(OperationKind::Copy),
+        };
+        let copy = continued.run(&copy, &Cancel::default(), |_| {}, |_| ConflictChoice::Cancel);
+        assert!(matches!(copy.items.as_slice(), [ItemReceipt { state: ItemState::Complete, .. }]));
+        assert_eq!(fs::read(target.join("selected.txt")).unwrap(), fs::read(&file.path).unwrap());
+        assert_eq!(fs::read(&old_journal).unwrap(), old_bytes);
+        assert_eq!(Coordinator::review_journal(&old_journal).unwrap().status, history::RecoveryStatus::OutcomeUnknown);
+        assert!(Coordinator::resume(vec![root], &old_journal).is_err());
     }
 
 }

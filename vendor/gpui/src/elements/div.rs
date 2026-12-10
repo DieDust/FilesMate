@@ -2150,21 +2150,18 @@ impl Interactivity {
                         let drag_state_type = drag.value.as_ref().type_id();
                         for (drop_state_type, listener) in &drop_listeners {
                             if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
-
-                                let mut can_drop = true;
-                                if let Some(predicate) = &can_drop_predicate {
-                                    can_drop = predicate(drag.value.as_ref(), window, cx);
-                                }
-
-                                if can_drop {
+                                let value = Arc::clone(&drag.value);
+                                let can_drop = can_drop_predicate.as_ref().is_none_or(|predicate| {
+                                    predicate(value.as_ref(), window, cx)
+                                });
+                                if can_drop && let Some(drag) = cx.active_drag.take() {
                                     listener(drag.value.as_ref(), window, cx);
                                     window.refresh();
                                     cx.stop_propagation();
                                 }
+                                // An overlapping target can decline without consuming the drag.
+                                // Keep it available for the next target during bubbling.
+                                break;
                             }
                         }
                     }

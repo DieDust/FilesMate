@@ -1,6 +1,6 @@
 //! One controller per originating panel/menu. COM and HWNDs remain in the helper.
 use crate::context_menu::{Binding, ShellBridge, Unavailable};
-use fm_platform_windows::shell_menu::{self, Event, Request, Session, Snapshot};
+use fm_platform_windows::shell_menu::{self, Event, InvocationOutcome, Request, Session, Snapshot};
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -90,7 +90,12 @@ impl Controller {
         self.session.as_ref().ok_or("Missing session")?.choose_node(node)?;self.phase=Phase::Showing;Ok(())
     }
     pub fn effects(&self) -> ExternalEffects {
-        self.effects
+        self.session.as_ref().and_then(Session::outcome).map_or(self.effects, |outcome| {
+            ExternalEffects {
+                files_may_have_changed: outcome != InvocationOutcome::NotSent,
+                outcome_unknown: outcome == InvocationOutcome::MayHaveRun,
+            }
+        })
     }
     pub fn selected_is_new_folder(&self) -> bool {
         self.selected_new_folder
@@ -273,8 +278,14 @@ impl Controller {
             self.accept(&event);
             received.push(event);
         }
-        if self.is_stopped() && self.phase == Phase::Closing {
-            self.phase = Phase::Closed;
+        if let Some(outcome) = self.session.as_ref().and_then(Session::outcome) {
+            if outcome == InvocationOutcome::Submitted {
+                self.phase = Phase::Submitted;
+            } else if self.phase == Phase::Closing
+                || self.phase == Phase::Invoking && outcome == InvocationOutcome::NotSent
+            {
+                self.phase = Phase::Closed;
+            }
         }
         received
     }

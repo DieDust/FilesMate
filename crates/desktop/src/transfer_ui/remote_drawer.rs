@@ -382,8 +382,6 @@ impl Browser {
         let open_preferences = self.preferences.read(cx).prefs.opening.clone();
         let folder_name_click = open_preferences.mode(true) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
         let file_name_click = open_preferences.mode(false) == fm_contracts::item_interaction::ItemOpeningMode::NameClick;
-        let can_back = rd.history_pos > 0;
-        let can_up = !current_rel_path.trim_matches('/').is_empty();
         let has_source = rd.source.is_some();
         let active_root_label = roots
             .iter()
@@ -435,7 +433,7 @@ impl Browser {
         let segment_chrome = 20.;
         let overflow_width = 28.;
         let available =
-            (width - 4. * 22. - 6. * 4. - 2. * (t.gap * 0.65).max(5.) - 8.).max(0.);
+            (width - 22. - 2. * 4. - 2. * (t.gap * 0.65).max(5.) - 8.).max(0.);
         let leading_chrome = 43.
             + if has_multiple_roots {
                 if segments.is_empty() { 12. } else { 26. }
@@ -512,62 +510,6 @@ impl Browser {
             .gap(px(4.))
             .text_size(px(t.font_size))
             .text_color(rgb(if remote_active { t.text } else { t.muted }))
-            // Compact Back / Up / Refresh buttons (22×22)
-            .when(has_source && !needs_pairing, |row| {
-                row.child(
-                    slim_header_icon_btn(
-                        "remote-back",
-                        Glyph::Back,
-                        l10n("后退", "上一頁", "Back", "戻る"),
-                        can_back,
-                        false,
-                        &t,
-                    )
-                    .when(can_back, |b| {
-                        b.on_click(cx.listener(|s, _, window, cx| {
-                            s.set_remote_drawer_active(true, cx);
-                            window.focus(&s.transfer_ui.remote_drawer.focus);
-                            s.remote_drawer_history(false, cx);
-                            cx.stop_propagation();
-                        }))
-                    }),
-                )
-                .child(
-                    slim_header_icon_btn(
-                        "remote-up",
-                        Glyph::Up,
-                        l10n("上一级 (Backspace)", "上一層 (Backspace)", "Up (Backspace)", "上へ"),
-                        can_up,
-                        false,
-                        &t,
-                    )
-                    .when(can_up, |b| {
-                        b.on_click(cx.listener(|s, _, window, cx| {
-                            s.set_remote_drawer_active(true, cx);
-                            window.focus(&s.transfer_ui.remote_drawer.focus);
-                            s.remote_drawer_up(cx);
-                            cx.stop_propagation();
-                        }))
-                    }),
-                )
-                .child(
-                    slim_header_icon_btn(
-                        "remote-refresh",
-                        Glyph::Refresh,
-                        l10n("刷新远端目录", "重新整理遠端目錄", "Refresh remote folder", "更新"),
-                        true,
-                        false,
-                        &t,
-                    )
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        s.set_remote_drawer_active(true, cx);
-                        window.focus(&s.transfer_ui.remote_drawer.focus);
-                        s.remote_drawer_refresh(cx);
-                        cx.stop_propagation();
-                    })),
-                )
-                .child(div().w(px(1.)).h(px(13.)).mx(px(1.)).bg(rgba((t.border << 8) | 0x55)))
-            })
             // Center slot: either live inline address Input OR clickable breadcrumbs + blank edit area!
             .when(address_editing && has_source && !needs_pairing, |row| {
                 row.child(

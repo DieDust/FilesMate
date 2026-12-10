@@ -136,11 +136,38 @@ impl Runtime {
                     }
                     Ok(Arc::new(std::sync::Mutex::new(coordinator)))
                 })();
-                let _ = tx.send(Event::HistoryResumed { generation, result });
+                let _ = tx.send(Event::HistoryResumed { generation, result, continuing: false });
             });
         if let Err(e) = spawned {
             self.operation_finished();
             return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn continue_file_operations(&mut self, generation: u64) -> Result<(), String> {
+        if self.is_shutting_down() || self.operation.is_some() {
+            return Err("Operation gate is busy or shutting down".into());
+        }
+        let current = self.coordinator.clone().ok_or("History coordinator is missing")?;
+        let permit = self.permit().ok_or("History workers are busy")?;
+        let cancel = Cancel::default();
+        self.operation = Some(cancel.clone());
+        let tx = self.tx.clone();
+        if let Err(error) = thread::Builder::new().name("fm-history-continue".into()).spawn(move || {
+            let _permit = permit;
+            let result = (|| {
+                if cancel.is_cancelled() {
+                    return Err("Starting a new operation history was cancelled".into());
+                }
+                let coordinator = current.lock().map_err(|_| "History lock failed")?
+                    .continue_with_new_journal().map_err(|e| e.to_string())?;
+                Ok(Arc::new(std::sync::Mutex::new(coordinator)))
+            })();
+            let _ = tx.send(Event::HistoryResumed { generation, result, continuing: true });
+        }) {
+            self.operation_finished();
+            return Err(error.to_string());
         }
         Ok(())
     }

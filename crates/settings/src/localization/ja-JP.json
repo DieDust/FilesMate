@@ -1,4 +1,11 @@
 {
+  "operation.waiting_for_shell_menu": "システムメニューが閉じてから再試行してください",
+  "history.file_operations_paused": "前回の操作結果を確認できないため、ファイルへの書き込みを一時停止しました",
+  "history.continue_file_operations": "ファイル操作を続ける",
+  "history.continue_note": "続行後の操作は新しい履歴に記録されます。中断された操作は以前の履歴で確認できます。",
+  "history.starting_new_record": "新しい操作履歴を作成しています",
+  "history.file_operations_continued": "ファイル操作を再開しました",
+  "history.continue_failed": "ファイル操作を続行できませんでした：{error}",
   "operation.recycle.history_capacity": "元に戻すための履歴領域が不足しています。対象ファイルは元の場所にあります。",
   "drop.preflight_timeout": "ドロップの準備がタイムアウトしました。ドライブに接続してから再試行してください。",
   "integration.desktop_recycle_bin": "デスクトップのごみ箱",

@@ -1,4 +1,11 @@
 {
+  "operation.waiting_for_shell_menu": "Wait for the system menu to close, then try again",
+  "history.file_operations_paused": "File writes are paused because the result of the last operation is unconfirmed",
+  "history.continue_file_operations": "Continue file operations",
+  "history.continue_note": "New operations will use a new history. You can review the interrupted operation in the previous history.",
+  "history.starting_new_record": "Creating a new operation history",
+  "history.file_operations_continued": "File operations have resumed",
+  "history.continue_failed": "Could not continue file operations: {error}",
   "operation.recycle.history_capacity": "There is not enough room in the undo history. These files remain in their original location.",
   "drop.preflight_timeout": "Timed out while preparing the drop. Try again when the drive is available.",
   "integration.desktop_recycle_bin": "Desktop Recycle Bin",

@@ -1,4 +1,11 @@
 {
+  "operation.waiting_for_shell_menu": "請等系統選單關閉後再試",
+  "history.file_operations_paused": "上一次操作的結果尚未確認，已暫停寫入檔案",
+  "history.continue_file_operations": "繼續檔案操作",
+  "history.continue_note": "繼續後，新操作會寫入新的記錄。中斷的操作可在先前的記錄中核對。",
+  "history.starting_new_record": "正在建立新的操作記錄",
+  "history.file_operations_continued": "已恢復檔案操作",
+  "history.continue_failed": "無法繼續檔案操作：{error}",
   "operation.recycle.history_capacity": "復原記錄空間不足。這些檔案已保留在原位置。",
   "drop.preflight_timeout": "等待拖放檔案回應逾時。請在磁碟恢復存取後重試。",
   "integration.desktop_recycle_bin": "桌面資源回收筒",

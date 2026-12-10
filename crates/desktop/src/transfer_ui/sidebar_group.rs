@@ -211,7 +211,7 @@ impl Browser {
                         cx.stop_propagation();
                     }))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.open_remote_peer(peer_id.clone(), cx);
+                        s.toggle_remote_sidebar_source(RemoteSource::FmLink { peer_id: peer_id.clone() }, cx);
                         cx.stop_propagation();
                     }))
                     .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
@@ -233,7 +233,7 @@ impl Browser {
                         Some(semantic::Route::Button {
                             key: "sidebar-peer",
                             run: std::rc::Rc::new(move |s, cx| {
-                                s.open_remote_peer(peer_id_sem.clone(), cx);
+                                s.toggle_remote_sidebar_source(RemoteSource::FmLink { peer_id: peer_id_sem.clone() }, cx);
                             }),
                         }),
                         None,
@@ -320,7 +320,7 @@ impl Browser {
                             )
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.open_remote_webdav(sid.clone(), cx);
+                            s.toggle_remote_sidebar_source(RemoteSource::WebDav { server_id: sid.clone() }, cx);
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
@@ -413,7 +413,7 @@ impl Browser {
                             )
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.open_remote_sftp(sid.clone(), cx);
+                            s.toggle_remote_sidebar_source(RemoteSource::Sftp { server_id: sid.clone() }, cx);
                             cx.stop_propagation();
                         }))
                         .on_drop(cx.listener(move |s, drag: &FileDrag, _, cx| {
@@ -559,7 +559,7 @@ impl Browser {
                     )
                 })
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.open_remote_drawer_launcher(cx);
+                    s.toggle_remote_drawer_launcher(cx);
                     cx.stop_propagation();
                 }));
             rows.push(
@@ -571,7 +571,7 @@ impl Browser {
                     drawer_label,
                     Some(semantic::Route::Button {
                         key: "sidebar-remote-drawer",
-                        run: std::rc::Rc::new(|s, cx| s.open_remote_drawer_launcher(cx)),
+                        run: std::rc::Rc::new(|s, cx| s.toggle_remote_drawer_launcher(cx)),
                     }),
                     None,
                     frame,
