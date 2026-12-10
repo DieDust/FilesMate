@@ -430,7 +430,10 @@ impl Browser {
                 preferences: None,
             },
         );
-        cx.on_release(move |browser, cx| close(owner, browser.session_window, cx)).detach();
+        cx.on_release(move |browser, cx| {
+            crate::ui_icons::system::clear_viewport(owner);
+            close(owner, browser.session_window, cx);
+        }).detach();
         cx.notify();
         true
     }
@@ -457,6 +460,7 @@ impl Browser {
     pub(crate) fn release_hidden_view_thumbnails(&mut self, cx: &mut Context<Self>) {
         self.suspend_view_thumbnails(cx);
         let owner = cx.entity_id().as_u64();
+        crate::ui_icons::system::clear_viewport(owner);
         if !cx.has_global::<Registry>() { return; }
         let registry = cx.global_mut::<Registry>();
         let Some(model) = registry.owners.get_mut(&owner).map(|state| &mut state.model) else { return; };
@@ -505,16 +509,13 @@ impl Browser {
             g, -f32::from(tab.horizontal.offset().x), -f32::from(base.offset().y),
             f32::from(bounds.size.width), f32::from(bounds.size.height), self.count(),
         );
-        if tab.kind == TabKind::Search
-            && window.is_window_active()
-            && crate::workspace_host::selected_file::is_active(self)
-        {
-            let after = indices.last().map_or(0..0, |&last| last + 1..(last + 9).min(self.count()));
-            let keys = indices.iter().copied().chain(after)
-                .filter_map(|index| self.row(index).filter(|row| row.available))
-                .filter_map(|row| crate::ui_icons::system::entry_resource_key(&row.entry, g.icon_size, scale))
+        let owner_id = cx.entity_id().as_u64();
+        if matches!(tab.kind, TabKind::Directory | TabKind::Search) {
+            let keys = indices.iter().filter_map(|index| tab.cache.get(index))
+                .filter_map(|row| crate::ui_icons::system::viewport_key(row, g.icon_size, scale))
                 .collect();
-            crate::ui_icons::system::prioritize_resources(keys);
+            let focused = window.is_window_active() && crate::workspace_host::selected_file::is_active(self);
+            crate::ui_icons::system::prioritize(owner_id, keys, focused);
         }
         let preferences = self.preferences.read(cx).prefs.view.thumbnails;
         let Some(owner) = cx

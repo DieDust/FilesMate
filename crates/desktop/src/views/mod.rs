@@ -574,7 +574,7 @@ impl Browser {
             ) {
                 face
             } else if read_only {
-                crate::ui_icons::entry_icon(&row.entry,edge).into_any_element()
+                crate::ui_icons::entry_icon_with_viewport(&row.entry, edge, Some(cx.entity_id().as_u64())).into_any_element()
             } else {
                 self.view_thumbnail_icon(index, row, edge, &t, cx).into_any_element()
             };

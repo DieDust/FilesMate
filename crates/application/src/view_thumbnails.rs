@@ -25,11 +25,21 @@ pub const MAX_REQUESTS: usize = 256;
 pub const MAX_EVENTS: usize = 16;
 pub const CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub const CACHE_ITEMS: usize = 96;
+const WORKER_IDLE: Duration = Duration::from_secs(30);
 const CACHE_IDLE_GRACE: Duration = Duration::from_secs(3);
 static PERSIST_THUMBNAILS: AtomicBool = AtomicBool::new(true);
 
 pub fn persist_thumbnails(enabled: bool) {
-    PERSIST_THUMBNAILS.store(enabled, Ordering::Release);
+    if PERSIST_THUMBNAILS.swap(enabled, Ordering::AcqRel) != enabled
+        && let Some(driver) = INSTANCE.get().and_then(|slot| slot.lock().ok()?.upgrade())
+    {
+        let shared = &driver.shared;
+        let mut state = shared.state.lock().unwrap();
+        // The photo worker also applies persistence changes when no view is decoding.
+        state.disk_settings_changed = true;
+        let _ = shared.start(&mut state, false);
+        shared.changed.notify_all();
+    }
 }
 
 /// Lossless mapping of the frozen view Token; all fields participate in identity checks.
@@ -184,6 +194,8 @@ struct Work {
 #[derive(Default)]
 struct State {
     closed: bool,
+    workers: [bool; 2],
+    disk_settings_changed: bool,
     owners: HashSet<u64>,
     active: HashMap<Token, Work>,
     queue: VecDeque<Token>,
@@ -274,6 +286,8 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     disk: Mutex<DiskState>,
+    backend: Arc<dyn Backend>,
+    worker_idle: Duration,
 }
 struct DiskState {
     root: Option<PathBuf>,
@@ -290,6 +304,18 @@ impl DiskState {
 }
 
 impl Shared {
+    fn start(self: &Arc<Self>, state: &mut State, video: bool) -> io::Result<()> {
+        let slot = usize::from(video);
+        if state.closed || state.workers[slot] {
+            return Ok(());
+        }
+        let name = if video { "view-video-thumbnails" } else { "view-photo-thumbnails" };
+        let shared = self.clone();
+        thread::Builder::new().name(name.into()).spawn(move || run(shared, video))?;
+        state.workers[slot] = true;
+        Ok(())
+    }
+
     fn maintain_disk(&self) {
         let enabled = PERSIST_THUMBNAILS.load(Ordering::Acquire);
         let mut disk = self.disk.lock().unwrap();
@@ -377,18 +403,21 @@ impl Service {
         Self::start_worker(backend, None)
     }
     fn start_worker(backend: Arc<dyn Backend>, cache_root: Option<PathBuf>) -> io::Result<Self> {
+        Self::with_idle(backend, cache_root, WORKER_IDLE)
+    }
+
+    fn with_idle(backend: Arc<dyn Backend>, cache_root: Option<PathBuf>, worker_idle: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             disk: Mutex::new(DiskState { root: cache_root, enabled: None, cache: None }),
+            backend,
+            worker_idle,
         });
-        let service = Self(Arc::new(Driver { shared: shared.clone() }));
-        for (name, video) in [("view-photo-thumbnails", false), ("view-video-thumbnails", true)] {
-            let shared = shared.clone();
-            let backend = backend.clone();
-            thread::Builder::new().name(name.into()).spawn(move || run(shared, backend, video))?;
+        if !PERSIST_THUMBNAILS.load(Ordering::Acquire) {
+            shared.start(&mut shared.state.lock().unwrap(), false)?;
         }
-        Ok(service)
+        Ok(Self(Arc::new(Driver { shared })))
     }
     pub fn receiver(&self, owner: u64) -> io::Result<Receiver> {
         let mut state = self.0.shared.state.lock().unwrap();
@@ -469,6 +498,13 @@ impl Service {
                     discovery_done: false,
                 },
             );
+            let entry = &state.active[&token].request.entry;
+            let video = !entry.is_dir && thumbnails::is_video(&entry.file.path);
+            if shared.start(&mut state, video).is_err() {
+                state.remove(token);
+                failed.push(token);
+                continue;
+            }
             state.queue.push_front(token);
             admitted.push(token);
         }
@@ -645,70 +681,79 @@ fn emit(shared: &Shared, event: Event, cancel: &Cancel) -> bool {
         state.prune();
     }
 }
-fn run(shared: Arc<Shared>, backend: Arc<dyn Backend>, video: bool) {
+fn run(shared: Arc<Shared>, video: bool) {
     let _ = fm_platform_windows::thumbnail_preview::lower_background_priority();
     let mut folders = discovery::Store::default();
+    let mut deadline = Instant::now() + shared.worker_idle;
     loop {
-        shared.maintain_disk();
         if !video {
-            let (owners, epoch, retired) = {
-                let mut state = shared.state.lock().unwrap();
-                let retired = state.take_idle_cache(Instant::now(), false);
-                (state.owners.clone(), state.discovery_epoch, retired)
+            shared.state.lock().unwrap().disk_settings_changed = false;
+        }
+        shared.maintain_disk();
+        let (owners, epoch, retired) = {
+            let mut state = shared.state.lock().unwrap();
+            let retired = if !video || !state.workers[0] {
+                state.take_idle_cache(Instant::now(), false)
+            } else {
+                None
             };
-            if let Some(retired) = retired {
-                drop(retired);
-                folders = discovery::Store::default();
-                if let Ok(disk) = shared.disk.lock() {
-                    disk.release_page_cache();
-                }
+            ((!video).then(|| state.owners.clone()), state.discovery_epoch, retired)
+        };
+        if let Some(retired) = retired {
+            drop(retired);
+            folders = discovery::Store::default();
+            if let Ok(disk) = shared.disk.lock() {
+                disk.release_page_cache();
             }
+        }
+        if let Some(owners) = owners {
             folders.maintain(&owners, epoch);
             shared.state.lock().unwrap().discovery_stats = folders.stats();
         }
         let work = {
             let mut state = shared.state.lock().unwrap();
-            loop {
-                state.prune();
-                if state.closed {
+            state.prune();
+            if state.closed {
+                state.workers[usize::from(video)] = false;
+                return;
+            }
+            let next = state.queue.iter().position(|token| {
+                let entry = &state.active[token].request.entry;
+                (!entry.is_dir && thumbnails::is_video(&entry.file.path)) == video
+            });
+            let queued = next.and_then(|index| state.queue.remove(index))
+                .and_then(|token| state.active.get(&token).cloned());
+            let work = queued.or_else(|| {
+                if video { return None; }
+                state.active.values().filter(|work| {
+                    work.request.entry.is_dir && !work.discovery_done
+                        && !work.request.cancel.is_cancelled()
+                }).max_by_key(|work| work.request.token.sequence).cloned()
+            });
+            if work.is_none() {
+                if !video && state.disk_settings_changed {
+                    continue;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    state.workers[usize::from(video)] = false;
+                    if !video { state.discovery_stats = (0, 0, 0); }
                     return;
                 }
-                let next = state.queue.iter().position(|token| {
-                    let entry = &state.active[token].request.entry;
-                    (!entry.is_dir && thumbnails::is_video(&entry.file.path)) == video
-                });
-                if let Some(token) = next.and_then(|index| state.queue.remove(index)) {
-                    break state.active.get(&token).cloned();
+                let mut wait = deadline - now;
+                if (!video || !state.workers[0]) && let Some(idle_since) = state.idle_since {
+                    wait = wait.min((idle_since + CACHE_IDLE_GRACE).saturating_duration_since(now));
                 }
-                if !video {
-                    if let Some(work) = state
-                        .active
-                        .values()
-                        .filter(|w| {
-                            w.request.entry.is_dir
-                                && !w.discovery_done
-                                && !w.request.cancel.is_cancelled()
-                        })
-                        .max_by_key(|w| w.request.token.sequence)
-                        .cloned()
-                    {
-                        break Some(work);
-                    }
-                }
-                drop(
-                    shared
-                        .changed
-                        .wait_timeout(state, Duration::from_millis(100))
-                        .unwrap(),
-                );
-                break None;
+                drop(shared.changed.wait_timeout(state, wait).unwrap());
             }
+            work
         };
         let Some(work) = work else {
             continue;
         };
         let token = work.request.token;
-        let result = process(&shared, backend.as_ref(), &work, &mut folders);
+        let result = process(&shared, shared.backend.as_ref(), &work, &mut folders);
+        deadline = Instant::now() + shared.worker_idle;
         if !video { shared.state.lock().unwrap().discovery_stats = folders.stats(); }
         if result.is_err() {
             settle_failed(&shared, token);

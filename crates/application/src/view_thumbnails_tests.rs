@@ -3,6 +3,28 @@ use fm_contracts::{EntryDetails, Lane, LocatedFile};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[test]
+fn thumbnail_workers_start_on_demand_and_restart_after_idle() {
+    let service = Service::with_idle(Fake::new(), None, Duration::from_millis(25)).unwrap();
+    let receiver = service.receiver(1).unwrap();
+    assert_eq!(service.0.shared.state.lock().unwrap().workers, [false, false]);
+
+    for (id, extension) in [(100, "png"), (101, "mp4"), (102, "png"), (103, "mp4")] {
+        let mut request = request(id, id);
+        request.entry.file.path.set_extension(extension);
+        assert!(service.submit(vec![request], &[]).is_empty());
+        assert!(matches!(receive(&receiver), Event::Image { pixels: Some(_), .. }));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service.0.shared.state.lock().unwrap().workers.iter().any(|running| *running)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(service.0.shared.state.lock().unwrap().workers, [false, false]);
+    }
+}
+
+#[test]
 fn lifecycle_partial_discovery_publishes_one_stable_manifest() {
     let backend=paged(8,false);
     let service=Service::start(Arc::new(backend.clone())).unwrap();

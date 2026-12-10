@@ -79,7 +79,7 @@ impl Element for ThumbnailIcon {
         w: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        if self.row.available && let Some(original)=ui_icons::embedded_entry_icon(&self.row.entry,self.edge) {
+        if self.row.available && let Some(original)=ui_icons::system::embedded_entry_icon(&self.row.entry, self.edge, Some(self.owner)) {
             let mut inner=ui_icons::system::visible_icon(original, self.edge).into_any_element();
             inner.prepaint_as_root(bounds.origin,bounds.size.map(AvailableSpace::Definite),w,cx);
             return inner;
@@ -105,6 +105,7 @@ impl Element for ThumbnailIcon {
             &self.row.entry.name,
             self.row.entry.is_dir,
             self.edge,
+            Some(self.owner),
             &self.theme,
             snapshot,
             super::thumbnails::candidate(self.owner, cx),
@@ -135,10 +136,11 @@ impl Element for ThumbnailIcon {
     }
 }
 
-pub fn icon(
+fn icon(
     name: &str,
     is_dir: bool,
     edge: f32,
+    viewport: Option<u64>,
     theme: &ThemeSnapshot,
     snapshot: Option<Snapshot<Picture>>,
     candidate: folder_cover::Candidate,
@@ -159,7 +161,7 @@ pub fn icon(
     #[cfg(not(feature = "c-folder-cover-v4"))]
     let _ = cover_eligible;
     let metrics = ui_style::Metrics::new(theme);
-    let base = || ui_icons::file_icon(name, is_dir, edge);
+    let base = || ui_icons::file_icon_with_viewport(name, is_dir, edge, viewport);
     let mut body = div().relative().size(px(edge)).flex_shrink_0();
     let Some(snapshot) = snapshot else {
         return body.child(base());

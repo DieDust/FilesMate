@@ -241,18 +241,13 @@ fn resource_extension(entry: &fm_contracts::Entry) -> Option<&str> {
     (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk")).then_some(ext)
 }
 
-pub(crate) fn embedded_entry_icon(entry:&fm_contracts::Entry,side:f32)->Option<Img> {
-    // The worker verifies the snapshot's identity and version before opening resources.
-    let ext = resource_extension(entry)?;
-    if ext.eq_ignore_ascii_case("exe") {
-        Some(system::executable(entry.file.clone(), Some((entry.size, entry.modified_ms)), side,
-            bundled_icon_path(&entry.name, false)))
-    } else {
-        Some(system::application_shortcut(entry, side))
-    }
+pub(crate) fn entry_icon(entry: &fm_contracts::Entry, side: f32) -> Img {
+    entry_icon_with_viewport(entry, side, None)
 }
-pub(crate) fn entry_icon(entry:&fm_contracts::Entry,side:f32)->Img {
-    embedded_entry_icon(entry,side).unwrap_or_else(||file_icon(&entry.name,entry.is_dir,side))
+
+pub(crate) fn entry_icon_with_viewport(entry: &fm_contracts::Entry, side: f32, viewport: Option<u64>) -> Img {
+    system::embedded_entry_icon(entry, side, viewport)
+        .unwrap_or_else(|| file_icon_with_viewport(&entry.name, entry.is_dir, side, viewport))
 }
 
 pub(crate) fn launcher_entry_icon(entry: &fm_contracts::Entry, available: bool, side: f32) -> AnyElement {
@@ -261,8 +256,15 @@ pub(crate) fn launcher_entry_icon(entry: &fm_contracts::Entry, available: bool, 
 }
 
 pub fn file_icon(name: &str, is_dir: bool, side: f32) -> Img {
-    if system::enabled() { system_file_icon(name, is_dir, side) }
-    else { bundled_file_icon(name, is_dir, side) }
+    file_icon_with_viewport(name, is_dir, side, None)
+}
+
+pub(crate) fn file_icon_with_viewport(name: &str, is_dir: bool, side: f32, viewport: Option<u64>) -> Img {
+    if system::enabled() {
+        system::type_icon(name, is_dir, side, bundled_icon_path(name, is_dir), viewport)
+    } else {
+        bundled_file_icon(name, is_dir, side)
+    }
 }
 
 /// Windows system arrow, used by opening-mode illustrations.

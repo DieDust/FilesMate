@@ -6253,6 +6253,9 @@ impl Render for Browser {
         if self.view_thumbnail_scope().is_none() {
             self.suspend_view_thumbnails(cx);
         }
+        if !matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search) {
+            ui_icons::system::clear_viewport(cx.entity_id().as_u64());
+        }
         self.flush_view_thumbnail_atlas(w, cx);
         for (i, tab) in self.tabs.iter().enumerate() {
             if i != self.active {

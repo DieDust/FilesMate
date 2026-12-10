@@ -13,6 +13,8 @@ use std::{
 const NAME: &str = "types.sqlite3";
 const MAX_PAGES: u64 = 2048;
 const MAX_BYTES: u64 = MAX_PAGES * 4096;
+const PRIME_ENTRIES: usize = 64;
+const PRIME_BYTES: usize = 1024 * 1024;
 const KEEP: i64 = 14 * 24 * 60 * 60;
 /// Windows file-type associations rarely change mid-session; a 24-hour TTL avoids
 /// respawning `--fm-system-icon-v1` every 3 minutes for identical extensions.
@@ -139,6 +141,44 @@ pub(super) fn load(profile: &Path, key: &IconKey) -> Option<(Pixels, Duration)> 
     )).ok()?;
     let fresh_for = FRESH.saturating_sub(Duration::from_secs((time - saved) as u64));
     Some((Pixels { edge: key.pixels, bgra }, fresh_for))
+}
+
+/// Read a bounded set of last verified icons before the directory asks for them.
+pub(super) fn recent(profile: &Path) -> Vec<(IconKey, Pixels, Duration)> {
+    let time = now();
+    with_conn(profile, false, |conn| {
+        let mut query = conn.db.prepare(
+            "SELECT folder, extension, edge, saved, bgra FROM icons
+             WHERE saved BETWEEN ?1 AND ?2 AND edge BETWEEN 16 AND ?3
+             AND length(extension) <= 32 AND length(bgra) = edge * edge * 4
+             ORDER BY saved DESC, edge, folder, extension LIMIT ?4",
+        )?;
+        let mut rows = query.query(params![
+            time - KEEP, time, fm_platform_windows::system_icons::MAX_EDGE, PRIME_ENTRIES
+        ])?;
+        let mut result = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let directory: bool = row.get(0)?;
+            let extension: String = row.get(1)?;
+            let edge: u16 = row.get(2)?;
+            let saved: i64 = row.get(3)?;
+            let name = format!("file.{extension}");
+            let key = IconKey::for_name(&name, directory, f32::from(edge), 1.);
+            if key.extension != extension || key.pixels != edge {
+                continue;
+            }
+            let cost = usize::from(edge).pow(2) * 4;
+            if bytes + cost > PRIME_BYTES {
+                continue;
+            }
+            bytes += cost;
+            let bgra = row.get(4)?;
+            let fresh_for = FRESH.saturating_sub(Duration::from_secs((time - saved) as u64));
+            result.push((key, Pixels { edge, bgra }, fresh_for));
+        }
+        Ok(result)
+    }).unwrap_or_default()
 }
 
 pub(super) fn save(profile: &Path, key: &IconKey, pixels: &Pixels) {
