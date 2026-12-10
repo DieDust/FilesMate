@@ -32,7 +32,10 @@ mod storage_usage;
 const NAMESPACE: &str = "native-filenames-v1";
 const ROOTS_PREFERENCE: &str = "native_filename_roots_v1";
 const NETWORK_ROOTS_PREFERENCE: &str = "native_network_roots_v1";
+const EXCLUDED_PATHS_PREFERENCE: &str = "native_excluded_paths_v1";
+const WHITELIST_PATHS_PREFERENCE: &str = "native_whitelist_paths_v1";
 const MAX_TOTAL_ROOTS: usize = 64;
+const MAX_FILTER_PATHS: usize = 128;
 const QUICK_LIMIT: u32 = crate::search_ui::QUICK_FILE_LIMIT as u32 + 1;
 const STORAGE_USAGE_INTERVAL: Duration = Duration::from_secs(3);
 const STORAGE_USAGE_IDLE_INTERVAL: Duration = Duration::from_secs(300);
@@ -62,6 +65,8 @@ pub(super) struct NetworkRootConfig {
 struct IndexPreferences {
     roots: Option<serde_json::Value>,
     network_roots: Option<serde_json::Value>,
+    excluded_paths: Option<serde_json::Value>,
+    whitelist_paths: Option<serde_json::Value>,
 }
 
 impl IndexPreferences {
@@ -69,6 +74,8 @@ impl IndexPreferences {
         Self {
             roots: preferences.extensions.get(ROOTS_PREFERENCE).cloned(),
             network_roots: preferences.extensions.get(NETWORK_ROOTS_PREFERENCE).cloned(),
+            excluded_paths: preferences.extensions.get(EXCLUDED_PATHS_PREFERENCE).cloned(),
+            whitelist_paths: preferences.extensions.get(WHITELIST_PATHS_PREFERENCE).cloned(),
         }
     }
 }
@@ -77,6 +84,7 @@ enum Command {
     Rebuild(PathBuf),
     RebuildNtfs(PathBuf, isize),
     Retry(PathBuf),
+    UnmuteDir(PathBuf, PathBuf),
     SetLocation(PathBuf),
     ReloadNtfsService,
 }
@@ -123,6 +131,10 @@ pub(super) struct View {
     pub network_drives: Vec<NetworkDrive>,
     #[serde(default)]
     pub network_roots: Vec<NetworkRootConfig>,
+    #[serde(default)]
+    pub excluded_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub whitelist_paths: Vec<PathBuf>,
     pub location: Option<PathBuf>,
     #[serde(default)]
     pub storage_parent: Option<PathBuf>,
@@ -140,6 +152,8 @@ impl View {
             roots: Vec::new(),
             network_drives: Vec::new(),
             network_roots: Vec::new(),
+            excluded_paths: Vec::new(),
+            whitelist_paths: Vec::new(),
             location: None,
             storage_parent: None,
             started: false,
@@ -193,6 +207,8 @@ pub(super) struct Source {
     pub refresh_policy: RefreshPolicy,
     #[serde(default)]
     pub ntfs_mode: NtfsIndexMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_muted_dirs: Vec<PathBuf>,
 }
 
 pub(super) fn enable() {
@@ -314,6 +330,10 @@ pub(super) fn set_location(path: PathBuf) -> Result<(), String> {
     send(Command::SetLocation(path))
 }
 
+pub(super) fn unmute_dir(root: PathBuf, dir: PathBuf) -> Result<(), String> {
+    send(Command::UnmuteDir(root, dir))
+}
+
 /// Trigger one-time UAC elevation to install & start `FilesMateNtfsService` in the background.
 pub(super) fn enable_ntfs_service(owner_hwnd: isize) -> Result<(), String> {
     run_ntfs_service_control(owner_hwnd, true)
@@ -429,6 +449,38 @@ pub(super) fn configured_network_roots(
         .unwrap_or_default()
 }
 
+pub(super) fn save_excluded_paths(preferences: &mut fm_settings::Preferences, paths: &[PathBuf]) {
+    if let Ok(value) = serde_json::to_value(paths) {
+        preferences
+            .extensions
+            .insert(EXCLUDED_PATHS_PREFERENCE.into(), value);
+    }
+}
+
+pub(super) fn configured_excluded_paths(preferences: &fm_settings::Preferences) -> Vec<PathBuf> {
+    preferences
+        .extensions
+        .get(EXCLUDED_PATHS_PREFERENCE)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_whitelist_paths(preferences: &mut fm_settings::Preferences, paths: &[PathBuf]) {
+    if let Ok(value) = serde_json::to_value(paths) {
+        preferences
+            .extensions
+            .insert(WHITELIST_PATHS_PREFERENCE.into(), value);
+    }
+}
+
+pub(super) fn configured_whitelist_paths(preferences: &fm_settings::Preferences) -> Vec<PathBuf> {
+    preferences
+        .extensions
+        .get(WHITELIST_PATHS_PREFERENCE)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
 /// Normalize and validate a user-entered NAS / SMB UNC path (`\\192.168.1.88\share`) or mapped network drive (`Z:\`).
 pub(super) fn normalize_network_path(raw: &str) -> Result<PathBuf, String> {
     use std::path::{Component, Prefix};
@@ -518,7 +570,9 @@ fn run(
         let changed = PREFERENCES_RELOAD.lock().unwrap_or_else(|error| error.into_inner()).take();
         if let Some(changed) = changed {
             apply |= preferences.roots != changed.roots
-                || preferences.network_roots != changed.network_roots;
+                || preferences.network_roots != changed.network_roots
+                || preferences.excluded_paths != changed.excluded_paths
+                || preferences.whitelist_paths != changed.whitelist_paths;
             preferences = changed;
         }
         if apply {
@@ -550,11 +604,28 @@ fn run(
                     Some(value) => serde_json::from_value(value).unwrap_or_default(),
                     None => Vec::new(),
                 };
+                view.excluded_paths = match preferences.excluded_paths.clone() {
+                    Some(value) => serde_json::from_value(value).unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                view.whitelist_paths = match preferences.whitelist_paths.clone() {
+                    Some(value) => serde_json::from_value(value).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 output_preference::check(parent.as_deref().unwrap_or(data))?;
-                let (mut sources, mut missing) = prepare_sources(&view.roots, &view.drives, settings, data, &location)?;
+                let (mut sources, mut missing) = prepare_sources(
+                    &view.roots,
+                    &view.drives,
+                    &view.excluded_paths,
+                    &view.whitelist_paths,
+                    settings,
+                    data,
+                    &location,
+                )?;
                 let (net_sources, net_missing) = prepare_network_sources(
                     &view.network_roots,
                     sources.len(),
+                    &view.excluded_paths,
                     settings,
                     data,
                     &location,
@@ -644,6 +715,7 @@ fn run(
                     last_synced_unix_ms: source.last_synced_unix_ms,
                     refresh_policy: source.refresh_policy,
                     ntfs_mode: source.ntfs_mode,
+                    auto_muted_dirs: source.auto_muted_dirs,
                 }
             }).chain(unavailable.iter().cloned()).collect();
         }
@@ -656,6 +728,8 @@ fn run(
                     .and_then(|index| index.rebuild_ntfs(&root, owner).map_err(|error| error.to_string())),
                 Command::Retry(root) => live.as_ref().ok_or_else(|| "索引尚未就绪".to_owned())
                     .and_then(|index| index.retry(&root).map_err(|error| error.to_string())),
+                Command::UnmuteDir(root, dir) => live.as_ref().ok_or_else(|| "索引暂不可用".to_owned())
+                    .and_then(|index| index.unmute_dir(&root, &dir).map_err(|error| error.to_string())),
                 Command::SetLocation(path) => (|| {
                     if !view.drives.iter().any(|drive| contains(drive, &path))
                         || !fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_dir())
@@ -816,6 +890,8 @@ fn create_storage(path: &Path) -> Result<(), String> {
 fn prepare_sources(
     roots: &[PathBuf],
     fixed: &[PathBuf],
+    user_excluded: &[PathBuf],
+    user_whitelist: &[PathBuf],
     settings: &Path,
     data: &Path,
     location: &Path,
@@ -826,7 +902,7 @@ fn prepare_sources(
     // The profile namespace is private to this index; never follow a junction
     // placed where an owned directory is expected.
     create_storage(location)?;
-    let excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
+    let system_excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
     let mut seen = BTreeSet::new();
     let mut sources = Vec::new();
     let mut unavailable = Vec::new();
@@ -836,7 +912,7 @@ fn prepare_sources(
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
             || !fixed.iter().any(|drive| contains(drive, root))
-            || excluded.iter().any(|directory| contains(directory, root))
+            || system_excluded.iter().any(|directory| contains(directory, root))
         {
             unavailable.push(unavailable_source(root));
             continue;
@@ -860,11 +936,30 @@ fn prepare_sources(
             entry.file.id.volume, entry.file.id.object
         ));
         check_storage(&storage)?;
-        sources.push(LiveRoot::local(
-            entry.file.path,
-            storage,
-            excluded.clone(),
-        ));
+        let mut root_excluded = system_excluded.clone();
+        for path in user_excluded.iter().take(MAX_FILTER_PATHS) {
+            if path.is_absolute()
+                && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+                && contains(&entry.file.path, path)
+                && !contains(path, &entry.file.path)
+            {
+                root_excluded.push(path.clone());
+            }
+        }
+        let root_whitelist: Vec<PathBuf> = user_whitelist
+            .iter()
+            .take(MAX_FILTER_PATHS)
+            .filter(|path| {
+                path.is_absolute()
+                    && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+                    && contains(&entry.file.path, path)
+            })
+            .cloned()
+            .collect();
+        sources.push(
+            LiveRoot::local(entry.file.path, storage, root_excluded)
+                .with_auto_mute_whitelist(root_whitelist),
+        );
     }
     Ok((sources, unavailable))
 }
@@ -872,6 +967,7 @@ fn prepare_sources(
 fn prepare_network_sources(
     configs: &[NetworkRootConfig],
     existing_count: usize,
+    user_excluded: &[PathBuf],
     settings: &Path,
     data: &Path,
     location: &Path,
@@ -879,7 +975,7 @@ fn prepare_network_sources(
     if existing_count + configs.len() > MAX_TOTAL_ROOTS {
         return Err(format!("最多选择 {MAX_TOTAL_ROOTS} 个索引位置"));
     }
-    let excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
+    let system_excluded = vec![settings.to_owned(), data.to_owned(), location.to_owned()];
     let mut seen_keys = BTreeSet::new();
     let mut sources = Vec::new();
     let mut unavailable = Vec::new();
@@ -906,7 +1002,17 @@ fn prepare_network_sources(
         } else {
             RefreshPolicy::NetworkEvery6Hours
         };
-        sources.push(LiveRoot::network(clean, storage, excluded.clone(), policy));
+        let mut root_excluded = system_excluded.clone();
+        for path in user_excluded.iter().take(MAX_FILTER_PATHS) {
+            if path.is_absolute()
+                && !path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+                && contains(&clean, path)
+                && !contains(path, &clean)
+            {
+                root_excluded.push(path.clone());
+            }
+        }
+        sources.push(LiveRoot::network(clean, storage, root_excluded, policy));
     }
     Ok((sources, unavailable))
 }
@@ -918,7 +1024,8 @@ fn unavailable_source(root: &Path) -> Source {
         indexed_entries: None, check: None, build_method: None, journal_progress: None,
         storage_bytes: None, storage_allocated_bytes: None,
         network: false, offline: false, last_synced_unix_ms: None,
-        refresh_policy: RefreshPolicy::LocalRealtime, ntfs_mode: NtfsIndexMode::Standard }
+        refresh_policy: RefreshPolicy::LocalRealtime, ntfs_mode: NtfsIndexMode::Standard,
+        auto_muted_dirs: Vec::new() }
 }
 
 fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
@@ -929,7 +1036,8 @@ fn unavailable_network_source(root: &Path, policy: RefreshPolicy) -> Source {
         storage_bytes: None, storage_allocated_bytes: None,
         network: true, offline: true, last_synced_unix_ms: None,
         refresh_policy: if policy.is_network() { policy } else { RefreshPolicy::NetworkEvery6Hours },
-        ntfs_mode: NtfsIndexMode::Standard }
+        ntfs_mode: NtfsIndexMode::Standard,
+        auto_muted_dirs: Vec::new() }
 }
 
 fn path_key(path: &Path) -> String {

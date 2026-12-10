@@ -81,6 +81,10 @@ fn at_path(
 }
 
 pub(super) fn reusable(scope: &Scope) -> Result<Option<State>> {
+    Ok(reusable_with_frn_index(scope)?.map(|(state, _)| state))
+}
+
+pub(super) fn reusable_with_frn_index(scope: &Scope) -> Result<Option<(State, bool)>> {
     let directory = if scope.is_network() {
         deterministic_network_root_id(&scope.root.root)
     } else {
@@ -89,7 +93,30 @@ pub(super) fn reusable(scope: &Scope) -> Result<Option<State>> {
     let Some(db) = open_current_reader(&scope.root.storage)? else {
         return Ok(None);
     };
-    Ok(persisted(&db)?.filter(|saved| compatible(saved, scope, directory)))
+    let Some(saved) = persisted(&db)?.filter(|saved| compatible(saved, scope, directory)) else {
+        return Ok(None);
+    };
+    let has_frn_index = if !scope.is_network()
+        && scope.is_whole_drive()
+        && saved_cursor(&saved).is_some()
+    {
+        let has_table: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dir_frn_blocks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        has_table
+            && db
+                .query_row("SELECT EXISTS(SELECT 1 FROM dir_frn_blocks)", [], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(Some((saved, has_frn_index)))
 }
 
 fn open_current_reader(storage: &Path) -> Result<Option<Connection>> {
@@ -247,9 +274,19 @@ pub(super) fn publish(
     }
     let (mut db, empty_at_open) = writer_connection(scope, directory, &shared)
         .map_err(|error| at_path("Could not open index storage for writing", storage, error))?;
-    // Let Windows schedule the first local build at background priority.
-    // Restoring the budget on exit keeps later updates paced on this writer.
-    let _first_build = (empty_at_open && !scope.is_network()).then(io_budget::suspend_rate_limit);
+    // Full/rebuild/gap-recovery MFT scans rewrite the entire packed index in one shot
+    // (e.g. after updating excluded directories or clicking Rebuild). Suspend the 512 KB/s
+    // incremental write throttle and allow a 16 MB page cache so MFT rebuilds finish in
+    // seconds instead of minutes, just like first builds and layout recovery.
+    let mft_bulk_candidate = matches!(&job, Job::Full | Job::Rebuild(_) | Job::RecoverJournalGap)
+        && mft_baseline::ntfs_fast_available(scope).is_some();
+    if mft_bulk_candidate && !empty_at_open {
+        let _ = db.execute_batch("PRAGMA cache_size = -16384;");
+    }
+    // Let Windows schedule the first local build or MFT full rebuild at background priority.
+    // Restoring the budget on exit keeps later incremental updates paced on this writer.
+    let _first_build = ((empty_at_open || mft_bulk_candidate) && !scope.is_network())
+        .then(io_budget::suspend_rate_limit);
     db.progress_handler(
         4096,
         Some({
@@ -319,9 +356,7 @@ pub(super) fn publish(
     } else { None };
     let mut mft_replaced_all = false;
     let mut mft_mode_used = None;
-    let bulk = if matches!(&job, Job::Full | Job::Rebuild(_) | Job::RecoverJournalGap)
-        && mft_baseline::ntfs_fast_available(scope).is_some()
-    {
+    let bulk = if mft_bulk_candidate {
         if !fresh {
             tx.execute_batch("SAVEPOINT mft_replace_all")?;
             tx.execute_batch(
@@ -398,6 +433,7 @@ pub(super) fn publish(
         Some(journal::initial_cursor(scope).ok_or("NTFS change journal unavailable for index recovery")?)
     } else { checkpoint };
     let mut observed_parents = Vec::new();
+    let bulk_pending_rescans = bulk.as_ref().map(|b| b.pending_rescan_dirs.clone());
     let (skipped, changed, node_delta, incomplete, checkpoint) = if let Some(bulk) = bulk {
         (bulk.skipped, bulk.changed, bulk.entries, false, Some(bulk.cursor))
     } else if cursor_only {
@@ -492,7 +528,25 @@ pub(super) fn publish(
         packed::count_live_entries(&tx)?
     };
     let synced_at = scope.is_network().then(now_unix_ms);
-    if changed || cursor_changed || previous_entries.is_none() || scope.is_network() {
+    let preserved_pending_rescans = if let Some(dirs) = bulk_pending_rescans {
+        dirs
+    } else if full_check || scope_changed || mft_replaced_all {
+        Vec::new()
+    } else {
+        previous
+            .as_ref()
+            .map(saved_pending_rescan_dirs)
+            .unwrap_or_default()
+    };
+    let pending_rescans_changed = previous
+        .as_ref()
+        .is_some_and(|saved| saved_pending_rescan_dirs(saved) != preserved_pending_rescans);
+    if changed
+        || cursor_changed
+        || previous_entries.is_none()
+        || scope.is_network()
+        || pending_rescans_changed
+    {
         let revision = previous
             .as_ref()
             .map_or(Some(1), |saved| {
@@ -510,7 +564,7 @@ pub(super) fn publish(
                     journal_volume: cursor.as_ref().map(|cursor| cursor.volume.clone()),
                     network: scope.is_network(),
                     last_synced_unix_ms: synced_at,
-                    pending_rescan_dirs: Vec::new(),
+                    pending_rescan_dirs: preserved_pending_rescans,
                 },
                 checkpoint: cursor.as_ref().map(cursor_key),
                 revision,
@@ -840,15 +894,27 @@ fn writer_connection(
     // The hook reports the current WAL size and replaces the inline
     // autocheckpoint. The writer queue schedules the actual checkpoint.
     db.wal_hook(Some(note_commit));
-    db.execute_batch(
-        "
-        PRAGMA synchronous = FULL;
-        PRAGMA cache_size = -4096;
-        PRAGMA temp_store = FILE;
-    ",
-    )?;
     if fresh {
-        db.execute_batch("PRAGMA cache_size = -8192; PRAGMA temp.cache_size = -8192;")?;
+        db.execute_batch(
+            "
+            PRAGMA synchronous = FULL;
+            PRAGMA cache_size = -8192;
+            PRAGMA temp_store = FILE;
+            PRAGMA temp.cache_size = -8192;
+        ",
+        )?;
+    } else {
+        // Incremental updates run in WAL mode with crash-safe USN checkpoints: keep SQLite
+        // temp tables (`live_seen`, sort buffers) strictly in RAM (`temp_store = MEMORY`) to
+        // eliminate `%TEMP%\etilqs_*` disk churn, and use `synchronous = NORMAL` to avoid
+        // per-slice fsync storms.
+        db.execute_batch(
+            "
+            PRAGMA synchronous = NORMAL;
+            PRAGMA cache_size = -4096;
+            PRAGMA temp_store = MEMORY;
+        ",
+        )?;
     }
     Ok((db, fresh))
 }

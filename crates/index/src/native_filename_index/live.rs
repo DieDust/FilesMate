@@ -122,6 +122,7 @@ pub struct LiveRoot {
     pub root: PathBuf,
     pub storage: PathBuf,
     pub exclude: Vec<PathBuf>,
+    pub auto_mute_whitelist: Vec<PathBuf>,
     pub refresh_policy: RefreshPolicy,
 }
 
@@ -131,6 +132,7 @@ impl LiveRoot {
             root,
             storage,
             exclude,
+            auto_mute_whitelist: Vec::new(),
             refresh_policy: RefreshPolicy::LocalRealtime,
         }
     }
@@ -150,8 +152,14 @@ impl LiveRoot {
             root,
             storage,
             exclude,
+            auto_mute_whitelist: Vec::new(),
             refresh_policy: policy,
         }
+    }
+
+    pub fn with_auto_mute_whitelist(mut self, paths: Vec<PathBuf>) -> Self {
+        self.auto_mute_whitelist = paths;
+        self
     }
 }
 
@@ -187,6 +195,7 @@ pub struct LiveStatus {
     pub last_synced_unix_ms: Option<u64>,
     pub refresh_policy: RefreshPolicy,
     pub ntfs_mode: NtfsIndexMode,
+    pub auto_muted_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +354,30 @@ impl LiveIndex {
         self.request_check(root, false, None)
     }
 
+    /// Resume real-time tracking for an auto-muted high-churn leaf directory and queue a clean rescan.
+    pub fn unmute_dir(&self, root: &Path, dir: &Path) -> Result<()> {
+        let wanted = key(root);
+        let now = Instant::now();
+        self.shared.edit(|mailboxes| {
+            let mailbox = mailboxes
+                .iter_mut()
+                .find(|mail| key(&mail.status.root) == wanted)
+                .ok_or("Unknown native index source")?;
+            let scope = Scope::new(
+                LiveRoot::local(
+                    mailbox.status.root.clone(),
+                    mailbox.status.storage.clone(),
+                    Vec::new(),
+                ),
+                &HashSet::new(),
+            )?;
+            if mailbox.overlay.unmute_dir(&scope, dir, now) {
+                mailbox.status.auto_muted_dirs = mailbox.overlay.auto_muted_dirs();
+            }
+            Ok(())
+        })
+    }
+
     fn request_check(&self, root: &Path, force_full: bool, ntfs_owner: Option<isize>) -> Result<()> {
         let wanted = key(root);
         self.shared.edit(|mailboxes| {
@@ -490,6 +523,7 @@ struct Scope {
     root: LiveRoot,
     root_key: String,
     excluded: Vec<String>,
+    auto_mute_whitelist: Vec<String>,
     sqlite_temp: Option<String>,
 }
 
@@ -511,14 +545,33 @@ impl Scope {
         excluded.retain(|path| contains(&root_key, path));
         excluded.sort_unstable();
         excluded.dedup();
+        let mut auto_mute_whitelist = root
+            .auto_mute_whitelist
+            .iter()
+            .filter_map(|path| validate_path_shape(path).ok().map(|()| key(path)))
+            .filter(|path| contains(&root_key, path))
+            .collect::<Vec<_>>();
+        auto_mute_whitelist.sort_unstable();
+        auto_mute_whitelist.dedup();
         let temp = key(&std::env::temp_dir());
         let sqlite_temp = contains(&root_key, &temp).then_some(temp);
         Ok(Self {
             root,
             root_key,
             excluded,
+            auto_mute_whitelist,
             sqlite_temp,
         })
+    }
+
+    pub(super) fn auto_mute_whitelisted(&self, path: &Path) -> bool {
+        if self.auto_mute_whitelist.is_empty() {
+            return false;
+        }
+        let path = key(path);
+        self.auto_mute_whitelist
+            .iter()
+            .any(|allowed| contains(allowed, &path))
     }
 
     fn excluded(&self, path: &Path) -> bool {
@@ -739,6 +792,7 @@ impl Mailbox {
                 last_synced_unix_ms: None,
                 refresh_policy: scope.root.refresh_policy,
                 ntfs_mode: NtfsIndexMode::Standard,
+                auto_muted_dirs: Vec::new(),
             },
             bootstrap: Bootstrap::Complete,
             watching: None,
@@ -1165,12 +1219,26 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
             shared.edit(|mail| mail[index].bootstrap = Bootstrap::Complete);
             continue;
         };
-        if let Ok(Some(saved)) = store::reusable(scope) {
+        if let Ok(Some((saved, has_frn_index))) = store::reusable_with_frn_index(scope) {
             let backlog = store::posting_backlog(scope).unwrap_or_default();
             let has_wal = store::has_wal(scope);
             let synced_at = match &saved.source {
                 Source::Live { last_synced_unix_ms, .. } => *last_synced_unix_ms,
                 _ => None,
+            };
+            // When a reusable whole-drive v9 snapshot already has `dir_frn_blocks` + a saved USN
+            // cursor and privileged NTFS access (FilesMateNtfsService / Admin) is available, hand
+            // off startup catch-up directly to `ntfs_usn`! This completely bypasses slow
+            // unprivileged `journal::Recovery` (`BASIC_INFO`/`OpenFileById`/`ReadDir` per folder)
+            // so reopening FilesMate catches up in milliseconds to ~1s instead of minutes.
+            let fast_ntfs_handoff = if !scope.is_network()
+                && scope.is_whole_drive()
+                && has_frn_index
+                && store::saved_cursor(&saved).is_some()
+            {
+                mft_baseline::ntfs_fast_available(scope).map(|(_, mode)| mode)
+            } else {
+                None
             };
             shared.edit(|mail| {
                 let mail = &mut mail[index];
@@ -1179,7 +1247,15 @@ fn collect_baselines(scopes: &[Scope], shared: &Arc<Shared>) {
                 mail.status.indexed_entries = saved.indexed_entries;
                 mail.status.last_synced_unix_ms = synced_at;
                 let now = Instant::now();
-                if scope.is_network() {
+                if let Some(ntfs_mode) = fast_ntfs_handoff {
+                    mail.rescan = false;
+                    mail.immediate = false;
+                    mail.status.scanning = false;
+                    mail.status.phase = LivePhase::Ready;
+                    mail.status.ntfs_mode = ntfs_mode;
+                    mail.watching = Some(true);
+                    mail.status.watching = true;
+                } else if scope.is_network() {
                     let policy = scope.root.refresh_policy;
                     match policy.interval() {
                         None => {
@@ -1430,7 +1506,10 @@ fn scan_roots(scopes: &[Scope], indices: &[usize], shared: &Arc<Shared>) {
                     return Some(Work::Reconcile { mode, watcher_initialized, defer_full, first_local_build });
                 }
                 if mail.overlay.active {
-                    if !disk_busy && mail.overlay.should_flush(now, mail.overlay_pressure) {
+                    let urgent_flush = mail.overlay.is_urgent_flush(mail.overlay_pressure);
+                    if (!disk_busy || urgent_flush)
+                        && mail.overlay.should_flush(now, mail.overlay_pressure)
+                    {
                         if let Some(flush) = mail.overlay.take_flush() {
                             let flush = Arc::new(flush);
                             mail.in_flight_overlay = Some(flush.clone());

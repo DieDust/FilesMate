@@ -7,7 +7,8 @@
 //! the service stops or is unavailable.
 
 use super::{
-    LivePhase, NtfsIndexMode, Result, Scope, Shared, Snapshot, State,
+    LiveJournalProgress, LiveJournalStage, LivePhase, NtfsIndexMode, Result, Scope, Shared,
+    Snapshot, State,
     mft_baseline::{source_mode, whole_drive_letter},
     overlay::{REALTIME_USN_MASK, USN_REASON_FILE_CREATE},
     packed, physical_directory, store,
@@ -24,6 +25,8 @@ use std::{
 const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const READ_WAIT_MS: u32 = 2_000;
 const BURST_COALESCE_DELAY: Duration = Duration::from_millis(150);
+const STARTUP_PROGRESS_MIN_BYTES: u64 = 64 * 1024;
+const STARTUP_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const INDEX_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_CONSECUTIVE_INDEX_ERRORS: usize = 10;
 const FRN_CACHE_LIMIT: usize = 1_024;
@@ -121,6 +124,7 @@ fn apply_usn_batch_atomic<S>(
                 }
                 let pfrn = rec.parent_frn;
                 let known_in_ram = !flush_invalidated && frn_path_cache.contains_key(&pfrn)
+                    || mail.overlay.is_dir_frn_muted(pfrn)
                     || mail.overlay.live_dir_frns.contains_key(&pfrn)
                     || mail.overlay.deleted_dir_frns.contains(&pfrn)
                     || batch_created_dirs.contains(&pfrn);
@@ -188,7 +192,7 @@ fn apply_usn_batch_atomic<S>(
             // retry cleanly once it commits, with ZERO partial mutation and ZERO cache pollution!
             ApplyOutcome::RetryNeeded
         } else {
-            let applied = mail.overlay.apply_records(
+            let stats = mail.overlay.apply_records(
                 scope,
                 &batch.records,
                 advance,
@@ -200,12 +204,15 @@ fn apply_usn_batch_atomic<S>(
                     Ok(frn_path_cache.get(&frn).cloned().flatten())
                 },
             )?;
-            if applied > 0 {
+            if stats.visible_changed {
                 mail.revision = mail.revision.saturating_add(1);
+            }
+            if stats.muted_changed {
+                mail.status.auto_muted_dirs = mail.overlay.auto_muted_dirs();
             }
             let wake_writer = mail.overlay.should_flush(now, mail.overlay_pressure);
             ApplyOutcome::Applied {
-                applied,
+                applied: stats.applied,
                 wake_writer,
             }
         }
@@ -253,6 +260,116 @@ fn is_journal_gap(err: &io::Error) -> bool {
     )
 }
 
+struct StartupCatchup {
+    start_usn: i64,
+    target_usn: i64,
+    active: bool,
+    had_structural_changes: bool,
+    last_progress_at: Instant,
+}
+
+impl StartupCatchup {
+    fn new(start_usn: i64, target_usn: i64, now: Instant) -> Self {
+        Self {
+            start_usn,
+            target_usn,
+            active: target_usn > start_usn,
+            had_structural_changes: false,
+            last_progress_at: now,
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.target_usn.saturating_sub(self.start_usn).max(0) as u64
+    }
+
+    fn publish_initial_progress(&self, index: usize, shared: &Shared) {
+        let total_bytes = self.total_bytes();
+        if self.active && total_bytes >= STARTUP_PROGRESS_MIN_BYTES {
+            shared.edit(|mailboxes| {
+                mailboxes[index].status.journal_progress = Some(LiveJournalProgress {
+                    stage: LiveJournalStage::ReadingJournal,
+                    processed_bytes: 0,
+                    total_bytes,
+                });
+            });
+        }
+    }
+
+    /// Update startup catch-up state after advancing `next_usn`.
+    /// Returns `true` if catch-up just finished and requested a one-shot startup flush.
+    fn advance(&mut self, index: usize, shared: &Shared, next_usn: i64, now: Instant) -> bool {
+        if !self.active {
+            return false;
+        }
+        if next_usn >= self.target_usn {
+            return self.finish(index, shared);
+        }
+        let total_bytes = self.total_bytes();
+        if total_bytes >= STARTUP_PROGRESS_MIN_BYTES
+            && now.saturating_duration_since(self.last_progress_at) >= STARTUP_PROGRESS_INTERVAL
+        {
+            self.last_progress_at = now;
+            let processed_bytes = next_usn
+                .saturating_sub(self.start_usn)
+                .max(0) as u64;
+            shared.edit(|mailboxes| {
+                mailboxes[index].status.journal_progress = Some(LiveJournalProgress {
+                    stage: LiveJournalStage::ReadingJournal,
+                    processed_bytes: processed_bytes.min(total_bytes),
+                    total_bytes,
+                });
+            });
+        }
+        false
+    }
+
+    /// Complete startup catch-up (either reached `target_usn` or journal returned empty idle).
+    /// Clears progress UI and requests a single atomic startup flush if net structural changes
+    /// remain after in-RAM ephemeral temp-file cancellation.
+    fn finish(&mut self, index: usize, shared: &Shared) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        let had_structural = self.had_structural_changes;
+        shared.edit(|mailboxes| {
+            let mail = &mut mailboxes[index];
+            mail.status.journal_progress = None;
+            let net_structural = mail.overlay.dirty_ops > 0
+                || mail.overlay.rescan_overflow
+                || (had_structural && !mail.overlay.rescan_dirs.is_empty());
+            if net_structural && mail.overlay.last_flush_at.is_none() {
+                mail.overlay.request_startup_flush();
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+fn wait_until_ready(shared: &Shared, index: usize) -> bool {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !shared.stopped() {
+        let mail = &state[index];
+        if mail.status.ready && !mail.rescan && mail.status.phase == LivePhase::Ready {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        state = shared
+            .wake
+            .wait_timeout(state, deadline - now)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    false
+}
+
 /// Run the real-time NTFS USN loop for one whole-drive local scope.
 pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared) {
     if whole_drive_letter(scope).is_none() {
@@ -268,14 +385,8 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
         };
         let mode = source_mode(&source);
 
-        // Wait until the baseline snapshot on disk is ready and not mid-rescan.
-        let ready = {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mail = &state[index];
-            mail.status.ready && !mail.rescan && mail.status.phase == LivePhase::Ready
-        };
-        if !ready {
-            sleep_interruptible(shared, Duration::from_millis(250));
+        // Wait on the mailbox condvar until baseline snapshot is ready (wakes in < 1ms).
+        if !wait_until_ready(shared, index) {
             continue;
         }
 
@@ -343,7 +454,7 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             let mail = &mut mailboxes[index];
             mail.overlay.activate(durable_cursor.clone());
             for dir in persisted_rescans {
-                if dir.is_dir() && !scope.excluded(&dir) {
+                if dir.starts_with(&scope.root.root) && !scope.excluded(&dir) {
                     mail.overlay.queue_rescan_dir(scope, dir, 0, activate_now);
                 }
             }
@@ -363,6 +474,11 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
             (usn, mail.overlay.flush_generation)
         });
 
+        // Drain any offline USN backlog back-to-back with `wait_ms = 0` and ZERO coalescing
+        // sleep before entering blocking real-time watch mode.
+        let mut catchup = StartupCatchup::new(next_usn, vol_info.journal.next, activate_now);
+        catchup.publish_initial_progress(index, shared);
+
         let mut reader_state = Some((snapshot, saved_state, tombstones));
         let mut frn_path_cache: HashMap<u64, Option<PathBuf>> = HashMap::with_capacity(128);
         let mut last_activity = Instant::now();
@@ -380,12 +496,14 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                 break;
             }
 
-            // Blocking kernel-pushed USN read (wakes in < 2ms on idle change, 0% CPU idle).
+            // During startup catch-up, drain buffered offline pages immediately (`wait_ms = 0`,
+            // no 150ms sleep). Once at the live head, block in the kernel (`wait_ms = READ_WAIT_MS`).
+            let wait_ms = if catchup.active { 0 } else { READ_WAIT_MS };
             let read_res = source.read_usn(
                 durable_cursor.journal_id,
                 next_usn,
                 REALTIME_USN_MASK,
-                READ_WAIT_MS,
+                wait_ms,
                 None,
             );
             match read_res {
@@ -411,39 +529,65 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                             sleep_interruptible(shared, Duration::from_millis(25));
                             continue;
                         }
-                        Ok(ApplyOutcome::Applied { wake_writer, .. }) => {
+                        Ok(ApplyOutcome::Applied { applied, wake_writer }) => {
                             consecutive_index_errors = 0;
                             last_activity = now;
                             cache_released = false;
-                            if wake_writer {
+                            if catchup.active && applied > 0 {
+                                catchup.had_structural_changes = true;
+                            }
+                            let startup_flush = catchup.advance(index, shared, next_usn, now);
+                            if wake_writer || startup_flush {
                                 shared.wake.notify_all();
                             }
-                            sleep_interruptible(shared, BURST_COALESCE_DELAY);
+                            if !catchup.active {
+                                sleep_interruptible(shared, BURST_COALESCE_DELAY);
+                            }
                         }
                         Ok(ApplyOutcome::EmptyAdvanced { wake_writer }) => {
                             consecutive_index_errors = 0;
-                            if wake_writer {
+                            let startup_flush = catchup.advance(index, shared, next_usn, now);
+                            if wake_writer || startup_flush {
                                 shared.wake.notify_all();
                             }
-                            if reader_state.is_some()
-                                && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
-                            {
-                                reader_state = None;
-                                frn_path_cache.clear();
-                                frn_path_cache.shrink_to_fit();
-                                cache_released = true;
-                            } else if !cache_released
-                                && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE
-                            {
-                                if let Some((snap, _, _)) = &reader_state {
-                                    let _ = snap.release_read_cache();
+                            if !catchup.active {
+                                if reader_state.is_some()
+                                    && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
+                                {
+                                    reader_state = None;
+                                    frn_path_cache.clear();
+                                    frn_path_cache.shrink_to_fit();
+                                    cache_released = true;
+                                } else if !cache_released
+                                    && now.duration_since(last_activity) >= IDLE_CACHE_RELEASE
+                                {
+                                    if let Some((snap, _, _)) = &reader_state {
+                                        let _ = snap.release_read_cache();
+                                    }
+                                    cache_released = true;
                                 }
-                                cache_released = true;
+                                sleep_interruptible(shared, BURST_COALESCE_DELAY);
                             }
-                            sleep_interruptible(shared, BURST_COALESCE_DELAY);
                         }
                         Ok(ApplyOutcome::EmptyIdle) => {
                             consecutive_index_errors = 0;
+                            if catchup.finish(index, shared) {
+                                shared.wake.notify_all();
+                            }
+                            let healed = {
+                                let mut mailboxes =
+                                    shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let mail = &mut mailboxes[index];
+                                if mail.overlay.heal_quiet_muted_dirs(scope, now) {
+                                    mail.status.auto_muted_dirs = mail.overlay.auto_muted_dirs();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if healed {
+                                shared.wake.notify_all();
+                            }
                             if reader_state.is_some()
                                 && now.duration_since(last_activity) >= IDLE_SNAPSHOT_CLOSE
                             {
@@ -534,6 +678,11 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                 }
             }
         }
+        if catchup.active {
+            shared.edit(|mailboxes| {
+                mailboxes[index].status.journal_progress = None;
+            });
+        }
         drop(reader_state);
         if !shared.stopped() {
             sleep_interruptible(shared, Duration::from_secs(2));
@@ -544,10 +693,12 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
 fn mark_inactive(shared: &Shared, index: usize) {
     shared.edit(|mailboxes| {
         let mail = &mut mailboxes[index];
+        mail.status.journal_progress = None;
         if mail.overlay.active || mail.status.ntfs_mode != NtfsIndexMode::Standard {
             mail.overlay.active = false;
             mail.overlay_pressure = false;
             mail.status.ntfs_mode = NtfsIndexMode::Standard;
+            mail.status.auto_muted_dirs.clear();
             mail.watching = None;
             mail.status.watching = false;
         }
@@ -557,6 +708,8 @@ fn mark_inactive(shared: &Shared, index: usize) {
 fn request_mft_rebuild(shared: &Shared, index: usize) {
     shared.edit(|mailboxes| {
         let mail = &mut mailboxes[index];
+        mail.status.journal_progress = None;
+        mail.status.auto_muted_dirs.clear();
         mail.overlay.reset();
         mail.overlay_pressure = false;
         mail.force_full = true;
@@ -1052,5 +1205,136 @@ mod tests {
         // `watching = Some(false)`, unblocking the initial MFT baseline build immediately.
         mail.watching = Some(false);
         assert!(mail.wants_reconcile(false, &sched, now));
+    }
+
+    #[test]
+    fn fast_ntfs_startup_handoff_bypasses_slow_unprivileged_reconcile_and_drains_back_to_back() {
+        let scope = test_scope();
+        let mut mail = Mailbox::new(&scope);
+        let sched = super::super::ReconcileSchedule::new();
+        let now = Instant::now();
+
+        // Simulate `collect_baselines` fast handoff for a reusable v9 MFT+USN volume.
+        mail.bootstrap = super::super::Bootstrap::Complete;
+        mail.status.ready = true;
+        mail.rescan = false;
+        mail.immediate = false;
+        mail.status.scanning = false;
+        mail.status.phase = LivePhase::Ready;
+        mail.status.ntfs_mode = NtfsIndexMode::ServiceUsn;
+        mail.watching = Some(true);
+        mail.status.watching = true;
+        assert!(
+            !mail.wants_reconcile(false, &sched, now),
+            "fast NTFS startup handoff MUST bypass unprivileged journal::Recovery"
+        );
+
+        // 1. Offline catch-up with ephemeral-only create+delete cancels in RAM -> ZERO flush!
+        let shared = test_shared(&scope, 10_000);
+        let mut catchup = StartupCatchup::new(10_000, 10_000 + 200_000, now);
+        assert!(catchup.active);
+        catchup.publish_initial_progress(0, &shared);
+        {
+            let guard = shared.state.lock().unwrap();
+            let prog = guard[0].status.journal_progress.unwrap();
+            assert_eq!(prog.stage, LiveJournalStage::ReadingJournal);
+            assert_eq!(prog.total_bytes, 200_000);
+        }
+
+        let mut next_usn = 10_000i64;
+        let mut reader_state: Option<u32> = Some(1);
+        let mut frn_cache = HashMap::from([(0x100u64, Some(PathBuf::from(r"C:\Temp")))]);
+        let mut flush_gen = 0u64;
+
+        let ephemeral_batch = UsnStreamBatch {
+            next_usn: 210_000,
+            records: vec![
+                UsnStreamRecord {
+                    frn: 0x201,
+                    parent_frn: 0x100,
+                    usn: 10_100,
+                    reason: USN_REASON_FILE_CREATE,
+                    attributes: 0x20,
+                    name: b"ephemeral_offline.tmp".to_vec(),
+                },
+                UsnStreamRecord {
+                    frn: 0x201,
+                    parent_frn: 0x100,
+                    usn: 10_200,
+                    reason: 0x0000_0200, // USN_REASON_FILE_DELETE
+                    attributes: 0x20,
+                    name: b"ephemeral_offline.tmp".to_vec(),
+                },
+            ],
+        };
+        let outcome = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared,
+            &ephemeral_batch,
+            &mut next_usn,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { applied: 2, wake_writer: false }));
+        catchup.had_structural_changes = true;
+        let flush_requested = catchup.advance(0, &shared, next_usn, now + Duration::from_millis(10));
+        assert!(!catchup.active);
+        assert!(!flush_requested, "ephemeral-only offline churn must NOT force SQLite flush");
+        {
+            let guard = shared.state.lock().unwrap();
+            assert!(guard[0].status.journal_progress.is_none());
+            assert!(!guard[0].overlay.should_flush(now, false));
+        }
+
+        // 2. Offline catch-up with real created file triggers ONE startup flush immediately!
+        let shared2 = test_shared(&scope, 10_000);
+        let mut catchup2 = StartupCatchup::new(10_000, 10_000 + 200_000, now);
+        let mut next_usn2 = 10_000i64;
+        let real_batch = UsnStreamBatch {
+            next_usn: 210_000,
+            records: vec![UsnStreamRecord {
+                frn: 0x202,
+                parent_frn: 0x100,
+                usn: 50_000,
+                reason: USN_REASON_FILE_CREATE,
+                attributes: 0x20,
+                name: b"offline_created.txt".to_vec(),
+            }],
+        };
+        let outcome2 = apply_usn_batch_atomic(
+            0,
+            &scope,
+            &shared2,
+            &real_batch,
+            &mut next_usn2,
+            now,
+            &mut reader_state,
+            &mut frn_cache,
+            &mut flush_gen,
+            |_| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(matches!(outcome2, ApplyOutcome::Applied { applied: 1, wake_writer: false }));
+        catchup2.had_structural_changes = true;
+        let flush_requested2 = catchup2.advance(0, &shared2, next_usn2, now + Duration::from_millis(10));
+        assert!(!catchup2.active);
+        assert!(flush_requested2, "real offline changes must trigger one-shot startup flush");
+        {
+            let mut guard = shared2.state.lock().unwrap();
+            assert!(guard[0].status.journal_progress.is_none());
+            assert!(guard[0].overlay.is_urgent_flush(false));
+            assert!(guard[0].overlay.should_flush(now, false));
+            let flush = guard[0].overlay.take_flush().unwrap();
+            assert!(flush.paths.contains_key(Path::new(r"C:\Temp\offline_created.txt")));
+            // After taking the one-shot startup flush, flag is cleared.
+            assert!(!guard[0].overlay.is_urgent_flush(false));
+        }
     }
 }
