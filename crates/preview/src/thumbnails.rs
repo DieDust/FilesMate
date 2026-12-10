@@ -219,8 +219,9 @@ impl DiscoveryCursor {
                 break;
             }
         }
-        if !self.complete && self.scanned >= 2048 {
-            // Bound discovery work on massive non-image folders (e.g. node_modules).
+        if !self.complete && self.scanned >= 8192 {
+            // Bound discovery work on massive non-image folders (e.g. node_modules)
+            // while still reaching late images past 2,048 entries.
             self.complete = true;
         }
         check(cancel)?;
