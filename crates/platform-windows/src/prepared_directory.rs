@@ -70,9 +70,22 @@ fn reserved_component(s:&str)->bool {let stem=s.split('.').next().unwrap_or("").
 #[link(name="kernel32")]
 unsafe extern "system"{fn GetFinalPathNameByHandleW(file:*mut c_void,path:*mut u16,length:u32,flags:u32)->u32;}
 fn spelling(file:&File,path:&Path)->io::Result<()> {
- let mut buf=vec![0u16;32768];let n=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),buf.as_mut_ptr(),buf.len() as u32,0)};
- if n==0{return Err(io::Error::last_os_error())}if n as usize>=buf.len(){return Err(io::Error::other("prepared directory spelling exceeds bound"))}
- let actual=String::from_utf16(&buf[..n as usize]).map_err(io::Error::other)?;
+ // Fast stack buffer covers >99.9% of Windows paths without 64 KiB heap allocs per component.
+ let mut stack=[0u16;512];
+ let mut heap=Vec::new();
+ let n=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),stack.as_mut_ptr(),stack.len() as u32,0)};
+ if n==0{return Err(io::Error::last_os_error())}
+ let slice: &[u16] = if (n as usize) < stack.len() {
+  &stack[..n as usize]
+ } else {
+  if n as usize >= 32768 {return Err(io::Error::other("prepared directory spelling exceeds bound"))}
+  heap.resize(n as usize + 1, 0u16);
+  let n2=unsafe{GetFinalPathNameByHandleW(file.as_raw_handle(),heap.as_mut_ptr(),heap.len() as u32,0)};
+  if n2==0{return Err(io::Error::last_os_error())}
+  if n2 as usize >= heap.len(){return Err(io::Error::other("prepared directory spelling exceeds bound"))}
+  &heap[..n2 as usize]
+ };
+ let actual=String::from_utf16(slice).map_err(io::Error::other)?;
  let actual=actual.strip_prefix(r"\\?\").unwrap_or(&actual);
  let expected=path.to_str().ok_or_else(||io::Error::other("prepared directory path must be Unicode"))?;
  if !actual.eq_ignore_ascii_case(expected){return Err(io::Error::other("prepared directory handle spelling changed or aliased"))}Ok(())

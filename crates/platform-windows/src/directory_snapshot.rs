@@ -262,6 +262,11 @@ impl Reader {
             },
         })
     }
+    /// Duplicate the already-opened, identity-verified directory handle as a lease
+    /// (same `share_mode(3)` and `OPEN_REPARSE_POINT`), avoiding a redundant `CreateFileW`.
+    pub fn duplicate_lease(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
     pub fn next(&mut self) -> io::Result<Option<SnapshotRecord>> {
         Ok(self.next_metadata()?.map(|row| row.into_record(
             &self.name_buffer, &self.root.file.path, self.root.file.id.volume,

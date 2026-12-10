@@ -77,7 +77,7 @@ impl Fixture {
         let reads=Reads{browse_ready:None,alphabet:Default::default(),resolution:Default::default(),pool:IoPool::new(),opens:HashMap::new(),provisional_opens:HashMap::new(),waiting:Default::default(),lease,cache,next_stage:0};
         Self{base,path,catalog,debt,queue,foreground:Arc::new(AtomicU64::new(0)),cap,panels,reads,ready,cancel}
     }
-    fn advance(&mut self){advance_preparations(&self.queue,&self.foreground,&mut self.catalog,&mut self.panels);}
+    fn advance(&mut self){advance_preparations(&self.queue,&self.foreground,&mut self.catalog,&mut self.panels,None);}
     fn ready(&mut self){
         assert!(foreground_retirement_preparations_pending(&self.queue));
         self.advance();let ready=self.ready.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();

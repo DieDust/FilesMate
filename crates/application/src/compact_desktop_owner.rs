@@ -43,10 +43,15 @@ struct Shared{
  // Serializes main/close admission. No native work while this lock is held.
  accepting:Mutex<bool>,preferences:Mutex<Option<SyncSender<Snapshot>>>,preference_sealed:AtomicBool,
  delivered:AtomicU64,ui_lost:AtomicBool,finished:AtomicBool,worker_returned:AtomicBool,ui_lifecycle:Mutex<()>,shutdown_deadline:Mutex<Option<Instant>>,
+ ui_wake:Mutex<Option<Arc<dyn Fn()+Send+Sync>>>,
  #[cfg(test)] hold:Mutex<Option<Arc<TestGate>>>,
  #[cfg(feature="experimental-compact-test-hooks")] saved_revision:AtomicU64,
 }
 impl Shared{
+ fn wake_ui(&self){
+  let wake = self.ui_wake.lock().ok().and_then(|g| g.clone());
+  if let Some(wake) = wake { wake(); }
+ }
  fn status(&self,s:Status){*self.status.lock().expect("supervisor status")=s;}
  fn fail(&self,error:Error){let mut status=self.status.lock().expect("supervisor status");if !matches!(&*status,Status::Failed(Error::ShutdownDeadline{..})|Status::Drained(_)){*status=Status::Failed(error);}}
  fn tighten_deadline(&self,deadline:Option<Instant>){if let Some(deadline)=deadline{let mut current=self.shutdown_deadline.lock().expect("shutdown deadline");*current=Some(current.map_or(deadline,|old|old.min(deadline)));}}
@@ -119,6 +124,11 @@ impl Handle{
  /// Requests eventual producer cutoff and drain, after native Clean. Status::Drained
  /// additionally proves every upstream preference receipt reached the unique UI port.
  pub fn begin_drain(&self)->Result<Pending<()>>{let mut accepting=self.shared.accepting.lock().map_err(|_|Error::Disconnected)?;self.terminal()?;let(tx,rx)=completion();self.control.try_send(Control::Drain(tx)).map_err(queue_error)?;*accepting=false;self.wake.unpark();Ok(rx)}
+ pub fn set_ui_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+  if let Ok(mut slot) = self.shared.ui_wake.lock() {
+   *slot = Some(Arc::new(wake));
+  }
+ }
  pub fn emergency_cancel(&self){self.shared.emergency.store(true,Ordering::Release);self.wake.unpark();}
 }
 struct NumberedReceipt{sequence:u64,receipt:PreferenceReceipt}
@@ -141,7 +151,7 @@ fn start_with_claim(store:Store,config:Option<Config>,claim:&AtomicBool)->std::r
  if let Err(error)=validate_config(&config){return Err(StartRejected{error,store})}
  if claim.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){return Err(StartRejected{error:Error::Invalid("desktop supervisor already started in this process".into()),store})}
  let Some(id)=NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1)).ok()else{claim.store(false,Ordering::Release);return Err(StartRejected{error:Error::Invalid("supervisor instance identity exhausted".into()),store})};
- let shared=Arc::new(Shared{id,status:Mutex::new(Status::Starting),emergency:AtomicBool::new(false),handles:AtomicUsize::new(1),accepting:Mutex::new(true),preferences:Mutex::new(None),preference_sealed:AtomicBool::new(false),delivered:AtomicU64::new(0),ui_lost:AtomicBool::new(false),finished:AtomicBool::new(false),worker_returned:AtomicBool::new(false),ui_lifecycle:Mutex::new(()),shutdown_deadline:Mutex::new(None),#[cfg(test)]hold:Mutex::new(None),#[cfg(feature="experimental-compact-test-hooks")]saved_revision:AtomicU64::new(0)});
+ let shared=Arc::new(Shared{id,status:Mutex::new(Status::Starting),emergency:AtomicBool::new(false),handles:AtomicUsize::new(1),accepting:Mutex::new(true),preferences:Mutex::new(None),preference_sealed:AtomicBool::new(false),delivered:AtomicU64::new(0),ui_lost:AtomicBool::new(false),finished:AtomicBool::new(false),worker_returned:AtomicBool::new(false),ui_lifecycle:Mutex::new(()),shutdown_deadline:Mutex::new(None),ui_wake:Mutex::new(None),#[cfg(test)]hold:Mutex::new(None),#[cfg(feature="experimental-compact-test-hooks")]saved_revision:AtomicU64::new(0)});
  let(main_tx,main_rx)=mpsc::sync_channel(MAIN);let(control_tx,control_rx)=mpsc::sync_channel(CONTROL);let(receipt_tx,receipt_rx)=mpsc::sync_channel(1);
  let holder=Arc::new(Mutex::new(Some((store,config.unwrap()))));let transferred=holder.clone();let worker_shared=shared.clone();
  let worker=match thread::Builder::new().name("fm-compact-desktop-owner".into()).spawn(move||{
@@ -175,13 +185,15 @@ fn check_navigation_deadline(shared:&Shared,clean:bool,main:&Receiver<Main>,cont
  }Ok(())
 }
 fn run(store:Store,config:Config,shared:&Arc<Shared>,main:Receiver<Main>,control:Receiver<Control>,receipts:SyncSender<NumberedReceipt>)->Result<()>{
- let mut runtime=Runtime::new(store,config)?;
+ let owner_thread=thread::current();
+ let mut runtime=Runtime::new_with_wake(store,config,Arc::new(move || owner_thread.unpark()))?;
  *shared.preferences.lock().expect("preferences")=Some(runtime.preferences()?);
  let(mut ready,mut want_close,mut close_started,mut clean,mut want_drain,mut draining)=(false,false,false,false,false,false);
  let mut navigations=std::collections::VecDeque::<PendingNavigation>::new();
  let mut sequence=0u64;let mut pending_receipt=None;let mut idle_ms=2u64;
  loop{
   let mut progressed=false;
+  let mut ui_delivered=false;
   #[cfg(test)] test_hold(shared);
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
   if shared.emergency.load(Ordering::Acquire){return Err(Error::Emergency)}
@@ -193,7 +205,7 @@ fn run(store:Store,config:Config,shared:&Arc<Shared>,main:Receiver<Main>,control
    match command{
     Control::Close(deadline,reply)=>{shared.tighten_deadline(deadline);want_close=true;let _=reply.try_send(Ok(()));},
     Control::Drain(reply)=>{want_drain=true;want_close=true;*shared.accepting.lock().expect("admission")=false;let _=reply.try_send(Ok(()));},
-    Control::ClosePanel(panel,reply)=>{let r=if clean||close_started{Err(Error::Closing)}else if !ready{Err(Error::NotReady)}else{runtime.close_panel(&panel.lease).map_err(Error::from)};let _=reply.try_send(r);},
+    Control::ClosePanel(panel,reply)=>{let r=if clean||close_started{Err(Error::Closing)}else if !ready{Err(Error::NotReady)}else{runtime.close_panel(&panel.lease).map_err(Error::from)};let _=reply.try_send(r);ui_delivered=true;},
    }
   }
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
@@ -207,10 +219,10 @@ fn run(store:Store,config:Config,shared:&Arc<Shared>,main:Receiver<Main>,control
   if let Some(receipt)=pending_receipt.take(){match receipts.try_send(receipt){Ok(())=>{progressed=true;},Err(mpsc::TrySendError::Full(receipt))=>pending_receipt=Some(receipt),Err(mpsc::TrySendError::Disconnected(_))=>return Err(Error::UiReceiptLost)}}
   if ready{
    if want_close{runtime.cancel_navigations();}
-   // Independent of UI mailboxes and main admission. One pass is bounded by32.
-   let count=navigations.len();for _ in 0..count{let mut n=navigations.pop_front().unwrap();if !n.poll(&mut runtime,shared.id)?{navigations.push_back(n);}}
+   // Independent of UI mailboxes and main admission. One pass is bounded by 32.
+   let count=navigations.len();for _ in 0..count{let mut n=navigations.pop_front().unwrap();if n.poll(&mut runtime,shared.id)?{progressed=true;ui_delivered=true;}else{navigations.push_back(n);}}
   }
-  if ready{let cleanup=runtime.poll_cleanup()?;check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;if want_close&&!close_started&&cleanup&&navigations.is_empty(){runtime.begin_close()?;close_started=true;progressed=true;shared.status(Status::Closing)}}
+  if ready{let(cleanup,delivered)=runtime.poll_cleanup_with_activity()?;if delivered{progressed=true;ui_delivered=true;}check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;if want_close&&!close_started&&cleanup&&navigations.is_empty(){runtime.begin_close()?;close_started=true;progressed=true;shared.status(Status::Closing)}}
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
   if close_started&&!clean{clean=runtime.poll_close()?;if clean{progressed=true;shared.status(Status::Clean)}}
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
@@ -231,21 +243,24 @@ fn run(store:Store,config:Config,shared:&Arc<Shared>,main:Receiver<Main>,control
   }
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
   for _ in 0..4{check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;let command=match main.try_recv(){Ok(c)=>{progressed=true;c},Err(TryRecvError::Empty)=>break,Err(TryRecvError::Disconnected)=>return Err(Error::Emergency)};
-   if want_close{refuse(command,Error::Closing);continue}if !ready{refuse(command,Error::NotReady);continue}
+   if want_close{refuse(command,Error::Closing);ui_delivered=true;continue}if !ready{refuse(command,Error::NotReady);ui_delivered=true;continue}
    match command{
     Main::Search(search,reply)=>{
-     if navigations.len()>=MAIN{let _=reply.try_send(Err(Error::Full));continue}
-     match runtime.search(search){Ok(id)=>navigations.push_back(PendingNavigation{id,reply:NavigationReply::Search(reply),result:None}),Err(e)=>{let _=reply.try_send(Err(e.into()));}}
+     if navigations.len()>=MAIN{let _=reply.try_send(Err(Error::Full));ui_delivered=true;continue}
+     match runtime.search(search){Ok(id)=>navigations.push_back(PendingNavigation{id,reply:NavigationReply::Search(reply),result:None}),Err(e)=>{let _=reply.try_send(Err(e.into()));ui_delivered=true;}}
     },
     Main::Open(open,reply)=>{
-     if navigations.len()>=MAIN{let _=reply.try_send(Err(Error::Full));continue}
-     match runtime.open_directory(open.ticket,open.path,open.expected,open.cancel,open.reply,open.query_generation,open.options){Ok(Some(id))=>navigations.push_back(PendingNavigation{id,reply:NavigationReply::Open(reply),result:None}),Ok(None)=>{let _=reply.try_send(Ok(None));},Err(e)=>{let _=reply.try_send(Err(e.into()));}}
+     if navigations.len()>=MAIN{let _=reply.try_send(Err(Error::Full));ui_delivered=true;continue}
+     match runtime.open_directory(open.ticket,open.path,open.expected,open.cancel,open.reply,open.query_generation,open.options){Ok(Some(id))=>navigations.push_back(PendingNavigation{id,reply:NavigationReply::Open(reply),result:None}),Ok(None)=>{let _=reply.try_send(Ok(None));ui_delivered=true;},Err(e)=>{let _=reply.try_send(Err(e.into()));ui_delivered=true;}}
     },
-    Main::Send(panel,command,reply)=>{let _=reply.try_send(runtime.send(&panel.lease,command).map_err(Error::from));},
+    Main::Send(panel,command,reply)=>{let _=reply.try_send(runtime.send(&panel.lease,command).map_err(Error::from));ui_delivered=true;},
    }
   }
+  if ui_delivered { shared.wake_ui(); }
   check_navigation_deadline(shared,clean,&main,&control,&mut navigations)?;
-  idle_ms=if progressed{2}else{(idle_ms*2).min(64)};
+  // Stay responsive (1 ms fallback while unpark handles instant delivery) during in-flight
+  // navigations; back off to 64 ms when idle so background CPU stays near zero.
+  idle_ms=if progressed || !navigations.is_empty(){1}else{(idle_ms*2).min(64)};
   let wait=shared.shutdown_deadline.lock().expect("shutdown deadline").map_or(Duration::from_millis(idle_ms),|deadline|Duration::from_millis(idle_ms).min(deadline.saturating_duration_since(Instant::now())));
   thread::park_timeout(wait);
  }

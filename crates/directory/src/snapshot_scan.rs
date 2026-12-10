@@ -105,12 +105,10 @@ pub(crate) fn prepare_pooled_with_progress(entry:Entry,file:PathBuf,cancel:&Canc
                 serde_json::json!({"workers":1,"backend":"native_directory_records","allow_snapshot":allow_snapshot}),
             );
         }
-        let lease = fm_platform_windows::directory_lease(&entry.file.path)
+        // Duplicate Reader's already-verified handle (share_mode=3, non-reparse, id==entry.file.id)
+        // instead of issuing a redundant CreateFileW + GetFileInformationByHandle round-trip.
+        let lease = reader.duplicate_lease()
             .map_err(|e|read_failure::native("snapshot.directory_lease",&entry.file.path,e))?;
-        if fm_platform_windows::identity(&lease)
-            .map_err(|e|read_failure::native("snapshot.lease_identity",&entry.file.path,e))? != entry.file.id {
-            return Err(read_failure::product("snapshot.lease_identity",&entry.file.path,"directory identity changed before stage"));
-        }
         let mut stage = ScanStage {
             entry,
             file: loan.as_ref().map_or(file,|l|l.path().to_path_buf()),

@@ -73,7 +73,10 @@ fn install(cx: &mut App) {
     .detach();
 }
 pub(crate) fn configure(enabled: bool, cx: &mut App) {
-    if enabled {
+    // Always install the bounded icon broker in production builds even when
+    // `use_system_file_icons` is false: `.exe` and `.lnk` icons in both the
+    // main browser and quick launcher rely on this broker for resource icons.
+    if enabled || cfg!(not(test)) {
         install(cx);
     }
     if USE_SYSTEM.swap(enabled, Ordering::AcqRel) != enabled {

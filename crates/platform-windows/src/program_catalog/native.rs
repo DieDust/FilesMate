@@ -50,14 +50,14 @@ pub(super) fn start_menu_roots() -> Vec<(PathBuf, Source)> {
 }
 
 pub(crate) fn application_shortcut_path(path: &Path) -> bool {
-    use windows::Win32::UI::Shell::FOLDERID_RoamingAppData;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData};
     let under = |root: &Path| {
         let mut parts = path.components();
         local_path(root) && root.components().all(|root_part| parts.next().is_some_and(|part|
             part.as_os_str().as_encoded_bytes().eq_ignore_ascii_case(root_part.as_os_str().as_encoded_bytes())))
             && parts.next().is_some()
     };
-    [FOLDERID_Programs, FOLDERID_CommonPrograms].iter()
+    [FOLDERID_Programs, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_PublicDesktop].iter()
         .any(|id| known(id).is_ok_and(|root| under(&root)))
         || known(&FOLDERID_RoamingAppData).is_ok_and(|root| under(&root.join(
             "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar")))

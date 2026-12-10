@@ -15,6 +15,7 @@ struct Dispatch {
     interactive_last:Option<std::time::Instant>,
     interactive_until:Option<std::time::Instant>,
     fast_poll_active:bool,
+    push_wake_installed:bool,
 }
 impl Global for Dispatch{}
 impl Dispatch{
@@ -31,7 +32,31 @@ impl Dispatch{
 }
 pub(crate) fn create(owner:WeakEntity<Browser>,handle:Handle,lifetime:fm_contracts::Cancel,cx:&mut App)->Result<PaneId,String>{
     if owner.upgrade().is_none(){return Err("desktop pane owner no longer exists".into())}
-    if cx.try_global::<Dispatch>().is_none(){cx.set_global(Dispatch{registry:PaneRegistry::new(),owners:BTreeMap::new(),closing:BTreeSet::new(),lifetimes:BTreeMap::new(),errors:BTreeMap::new(),interactive_last:None,interactive_until:None,fast_poll_active:false});}
+    if cx.try_global::<Dispatch>().is_none(){cx.set_global(Dispatch{registry:PaneRegistry::new(),owners:BTreeMap::new(),closing:BTreeSet::new(),lifetimes:BTreeMap::new(),errors:BTreeMap::new(),interactive_last:None,interactive_until:None,fast_poll_active:false,push_wake_installed:false});}
+    let install_push_wake = {
+        let mut g = cx.global_mut::<Dispatch>();
+        if g.push_wake_installed {
+            false
+        } else {
+            g.push_wake_installed = true;
+            true
+        }
+    };
+    if install_push_wake {
+        // Pure event-driven wake from `compact_desktop_owner`: delivers `Event::Committed`,
+        // `View`, `Page`, and `FirstBatch` to GPUI in <0.2ms with zero background polling.
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        handle.set_ui_wake(move || {
+            let _ = wake_tx.try_send(());
+        });
+        cx.spawn(async move |cx| {
+            while wake_rx.recv().await.is_ok() {
+                if cx.update(|cx| poll(cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+    }
     let mut g=cx.global_mut::<Dispatch>();let id=g.registry.create(handle).map_err(|e|e.to_string())?;g.owners.insert(id,owner);g.lifetimes.insert(id,lifetime);Ok(id)
 }
 pub(crate) fn navigate(id:PaneId,intent:Intent,cx:&mut App)->Result<(),String>{

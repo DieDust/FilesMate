@@ -473,9 +473,14 @@ fn executable_frame(path: &std::path::Path,edge:u16)->io::Result<Pixels> {
     if selection.icon.is_null(){return Err(io::Error::other("Executable contains no usable embedded icon"));}
     let icon=Icon(selection.icon);
     let mut surface=Surface::new(edge)?;
-    let black=surface.draw(&icon,edge,0)?;
-    let white=surface.draw(&icon,edge,255)?;
-    let bgra=recover_alpha(&black,&white)?;
+    let bgra = match surface.color_bitmap(&icon, edge) {
+        Some(pixels) => pixels,
+        None => {
+            let black=surface.draw(&icon,edge,0)?;
+            let white=surface.draw(&icon,edge,255)?;
+            recover_alpha(&black,&white)?
+        }
+    };
     if !bgra.chunks_exact(4).any(|px|px[3]!=0){return Err(io::Error::other("Executable icon is transparent"));}
     Ok(Pixels {edge,bgra})
 }

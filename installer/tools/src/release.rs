@@ -61,9 +61,8 @@ mod windows_release {
     const FEATURES: &str =
         "native-search-default,experimental-compact-hot-display,c-folder-cover-v4";
     const TARGET: &str = "x86_64-pc-windows-msvc";
-    const EXECUTABLES: [&str; 4] = [
+    const EXECUTABLES: [&str; 3] = [
         nsis::HOST,
-        "filesmate-index-worker.exe",
         "fm-shell-menu-host.exe",
         "filesmate-ntfs-service.exe",
     ];
