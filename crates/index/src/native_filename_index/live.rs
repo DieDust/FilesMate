@@ -405,13 +405,36 @@ impl LiveIndex {
         self.shared.stop.store(true, Ordering::Release);
         // Holding the mailbox lock orders the notification against going to sleep.
         self.shared.edit(|_| ());
-        for thread in &self.threads {
+        let mut pending = std::mem::take(&mut self.threads);
+        for thread in &pending {
             thread.thread().unpark();
+            #[cfg(windows)]
+            let _ = fm_platform_windows::cancel_thread_io(thread);
         }
+        // Interrupt threads blocked in synchronous named-pipe `ReadFile` (e.g. quiet NTFS
+        // drives waiting on `OP_READ_USN`) and bound the shutdown wait so app exit and
+        // installer upgrades can never hang indefinitely holding `owner.lock`.
+        let deadline = Instant::now() + Duration::from_secs(3);
         let mut panicked = false;
-        for thread in self.threads.drain(..) {
-            panicked |= thread.join().is_err();
+        while !pending.is_empty() && Instant::now() < deadline {
+            let mut still_running = Vec::new();
+            for thread in pending {
+                if thread.is_finished() {
+                    panicked |= thread.join().is_err();
+                } else {
+                    thread.thread().unpark();
+                    #[cfg(windows)]
+                    let _ = fm_platform_windows::cancel_thread_io(&thread);
+                    still_running.push(thread);
+                }
+            }
+            pending = still_running;
+            if !pending.is_empty() {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
+        // Detach any thread still wedged inside an uninterruptible driver call.
+        drop(pending);
         if panicked {
             return Err("Native index worker stopped unexpectedly".into());
         }
