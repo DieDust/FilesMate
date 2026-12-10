@@ -964,7 +964,21 @@ impl Browser {
                     scroll: list_scroll.clone(), accent: t.accent,
                 }.element()
             });
-            let rows = entries.into_iter().enumerate().map(|(idx, entry)| {
+            // Virtualize visible remote rows by scroll offset so large NAS/SFTP
+            // folders with thousands of entries only construct ~35 DOM rows.
+            let scroll_y = (-f32::from(list_scroll.offset().y)).max(0.);
+            let viewport_h = f32::from(list_scroll.bounds().size.height);
+            let total_entries = entries.len();
+            let (vis_start, vis_end) = if viewport_h > 1. && row_h > 1. {
+                let first = (scroll_y / row_h).floor() as usize;
+                let count = (viewport_h / row_h).ceil() as usize + 12;
+                (first.saturating_sub(6), (first + count).min(total_entries))
+            } else {
+                (0, total_entries.min(80))
+            };
+            let spacer_top = vis_start as f32 * row_h;
+            let spacer_bottom = total_entries.saturating_sub(vis_end) as f32 * row_h;
+            let rows = entries.into_iter().enumerate().skip(vis_start).take(vis_end.saturating_sub(vis_start)).map(|(idx, entry)| {
                 let is_sel = rd.selection.contains(&entry.rel_path);
                 let rel_click = entry.rel_path.clone();
                 let rel_ctx = entry.rel_path.clone();
@@ -1160,15 +1174,16 @@ impl Browser {
                             }),
                         )
                         .when_some(error, |d, err| {
+                            let danger = ui_style::status::danger(&t, t.panel);
                             d.child(
                                 div()
                                     .m(px(8.))
                                     .px(px(10.))
                                     .py(px(7.))
                                     .rounded(px(radii.control))
-                                    .bg(rgba((0xef4444 << 8) | 0x16))
+                                    .bg(rgba((danger << 8) | 0x16))
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0xef4444))
+                                    .text_color(rgb(danger))
                                     .child(err),
                             )
                         })
@@ -1199,7 +1214,9 @@ impl Browser {
                                     )),
                             )
                         })
-                        .children(rows),
+                        .when(spacer_top > 0., |d| d.child(div().w_full().h(px(spacer_top)).flex_none()))
+                        .children(rows)
+                        .when(spacer_bottom > 0., |d| d.child(div().w_full().h(px(spacer_bottom)).flex_none())),
                 ).children(marquee);
 
             let viewport = div().id("remote-drawer-table-width").w_full().flex_1().min_h_0()

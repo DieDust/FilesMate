@@ -124,10 +124,64 @@ pub(super)fn body(s:&mut Browser,frame:&semantic::Frame,cx:&mut Context<Browser>
   }else{let _=w.paint_image(painted,Corners::default(),base.clone(),0,false);}
  }).size_full());
  let muted = preview_window::markdown_view::colors::readable(t.muted, t.raised, 4.5);
+ let zoom_step = |delta_factor: f32, source_z: service::Source| {
+  cx.listener(move |s, _: &ClickEvent, _, cx| {
+   if !live(s, session, ticket, &source_z) { return; }
+   let state = &mut s.tabs[s.active].inspector_pdf.image;
+   if state.epoch != epoch { return; }
+   let Some(layout) = state.plan.borrow().layout else { return; };
+   let Some(minimum) = wheel::minimum([source_z.width, source_z.height], layout.viewport, layout.dpi) else { return; };
+   let next = (layout.zoom * delta_factor).clamp(minimum, 16.);
+   state.pan.borrow_mut().zoom_at(
+    pan::Point { x: layout.viewport[0] * 0.5, y: layout.viewport[1] * 0.5 },
+    next,
+   );
+   state.zoom = Some(next);
+   state.cancel();
+   state.failed = None;
+   state.plan.borrow_mut().wanted = None;
+   cx.notify();
+   cx.stop_propagation();
+  })
+ };
+ let reset_source = source.clone();
+ let zoom_out = div()
+  .id("inspector-image-zoom-out")
+  .size(px(22.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+  .text_color(rgb(t.text)).hover(|s| s.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
+  .on_click(zoom_step(1. / 1.25, source.clone()))
+  .child("−");
+ let zoom_reset = div()
+  .id("inspector-image-zoom-reset")
+  .px(px(6.)).h(px(22.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+  .text_color(rgb(t.text)).hover(|s| s.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
+  .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+   if !live(s, session, ticket, &reset_source) { return; }
+   let state = &mut s.tabs[s.active].inspector_pdf.image;
+   if state.epoch != epoch { return; }
+   state.zoom = if state.zoom.is_some() { None } else { Some(1.0) };
+   state.pan.borrow_mut().cancel_drag();
+   state.cancel();
+   state.failed = None;
+   state.plan.borrow_mut().wanted = None;
+   cx.notify();
+   cx.stop_propagation();
+  }))
+  .child(scale_label.clone());
+ let zoom_in = div()
+  .id("inspector-image-zoom-in")
+  .size(px(22.)).rounded_full().flex().items_center().justify_center().cursor_pointer()
+  .text_color(rgb(t.text)).hover(|s| s.bg(ui_style::role_surface(&t, ui_style::SurfaceRole::ControlHover)))
+  .on_click(zoom_step(1.25, source.clone()))
+  .child("+");
  let pill = preview_window::floating_capsule::horizontal_shell(&t)
-  .h(px(32.)).rounded(px(16.)).px(px(12.)).max_w_full()
-  .font_family("Consolas").text_size(px((t.details_font_size - 0.5).max(11.5))).text_color(rgb(muted))
-  .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(metadata));
+  .h(px(32.)).rounded(px(16.)).px(px(8.)).gap(px(4.)).max_w_full()
+  .font(ui_style::mono_font(&t)).text_size(px((t.details_font_size - 0.5).max(11.5))).text_color(rgb(muted))
+  .child(zoom_out)
+  .child(zoom_reset)
+  .child(zoom_in)
+  .child(div().w(px(1.)).h(px(14.)).bg(rgba((t.border << 8) | 0x66)))
+  .child(div().min_w_0().px(px(4.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("{} × {} · {bytes}{}", source.width, source.height, if error.is_some(){" · 细节受限"}else{""})));
  let body = div().relative().w_full().flex_1().min_w_0().min_h_0().flex().flex_col()
   .bg(rgb(t.canvas))
   .child(semantic::element(content,54024,1,fm_platform_windows::accessibility::Role::Image,picture_label,None,None,frame))

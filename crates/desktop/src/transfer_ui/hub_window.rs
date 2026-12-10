@@ -326,26 +326,6 @@ fn new_hub_input(
     cx.new(|cx| input::Input::preview_find(placeholder, theme, cx))
 }
 
-fn path_visual_icon(path: &std::path::Path) -> (Glyph, u32) {
-    if path.is_dir() {
-        return (Glyph::Folder, 0xd97706);
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" => {
-            (Glyph::Picture, 0x10b981)
-        }
-        "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "flac" | "wav" | "aac" | "m4a" => {
-            (Glyph::Media, 0x8b5cf6)
-        }
-        _ => (Glyph::Document, 0x3b82f6),
-    }
-}
-
 fn set_input_text(inp: &Entity<input::Input>, value: &str, cx: &mut App) {
     inp.update(cx, |i, cx| {
         i.buffer.text = value.to_owned();
@@ -2798,12 +2778,12 @@ impl TransferHubView {
                                 .flex_col()
                                 .gap(px(3.))
                                 .children(self.staged_paths.iter().enumerate().map(|(i, p)| {
-                                    let (glyph, tint) = path_visual_icon(p);
+                                    let is_dir = p.is_dir();
                                     let fname = p
                                         .file_name()
                                         .map(|s| s.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                                    let meta_lbl = if p.is_dir() {
+                                    let meta_lbl = if is_dir {
                                         "文件夹".to_owned()
                                     } else {
                                         std::fs::metadata(p)
@@ -2815,14 +2795,14 @@ impl TransferHubView {
                                         .w_full()
                                         .h(px(24.))
                                         .px(px(7.))
-                                        .rounded(px(6.))
+                                        .rounded(px(radii.control - 1.))
                                         .bg(rgb(t.panel))
                                         .border_1()
                                         .border_color(divider_rgba)
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(ui_style::glyph(glyph, 11.5, tint))
+                                        .child(crate::ui_icons::file_icon(&fname, is_dir, 14.))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -4533,37 +4513,8 @@ impl TransferHubView {
         }
 
         let wd = self.snapshot.web_drop.clone();
-        let qr_widget = wd.as_ref().and_then(|s| encode_qr(&s.url)).map(|matrix| {
-            let cell = (118.0 / matrix.size as f32).floor().max(3.0);
-            let total_px = cell * matrix.size as f32;
-            div()
-                .flex_none()
-                .p(px(8.))
-                .rounded(px(11.))
-                .bg(rgb(0xffffff))
-                .border_1()
-                .border_color(divider_rgba)
-                .shadow_sm()
-                .child(
-                    div()
-                        .size(px(total_px))
-                        .flex()
-                        .flex_col()
-                        .children((0..matrix.size).map(|y| {
-                            div()
-                                .w(px(total_px))
-                                .h(px(cell))
-                                .flex()
-                                .flex_row()
-                                .children((0..matrix.size).map(|x| {
-                                    div().size(px(cell)).bg(rgb(if matrix.get(x, y) {
-                                        0x0f172a
-                                    } else {
-                                        0xffffff
-                                    }))
-                                }))
-                        })),
-                )
+        let qr_widget = wd.as_ref().and_then(|s| {
+            super::render_qr_canvas(&s.url, 118.0, 8.0, radii.surface, 0x0f172a, Some(divider_rgba), t)
         });
 
         let url_text = wd
@@ -5040,12 +4991,12 @@ impl TransferHubView {
                                 .flex_col()
                                 .gap(px(4.))
                                 .children(self.qr_shared_paths.iter().enumerate().map(|(i, p)| {
-                                    let (glyph, tint) = path_visual_icon(p);
+                                    let is_dir = p.is_dir();
                                     let fname = p
                                         .file_name()
                                         .map(|s| s.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                                    let size_lbl = if p.is_dir() {
+                                    let size_lbl = if is_dir {
                                         "文件夹".to_owned()
                                     } else {
                                         std::fs::metadata(p)
@@ -5064,7 +5015,7 @@ impl TransferHubView {
                                         .flex()
                                         .items_center()
                                         .gap(px(7.))
-                                        .child(ui_style::glyph(glyph, 12., tint))
+                                        .child(crate::ui_icons::file_icon(&fname, is_dir, 14.))
                                         .child(
                                             div()
                                                 .flex_1()

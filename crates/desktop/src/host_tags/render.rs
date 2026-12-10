@@ -296,7 +296,7 @@ impl Browser {
         let card_border = ui_style::blend(t.border, t.panel, 0.72);
         let panel=div().id("file-tag-card").w(px(width)).max_w_full().max_h(px(height)).min_w_0().min_h_0()
             .flex().flex_col().gap(px(m.gap)).p(px((m.gap * 1.6).max(14.)))
-            .rounded(px(m.card_radius.max(12.))).border_1().border_color(rgb(card_border))
+            .rounded(px(m.card_radius)).border_1().border_color(rgb(card_border))
             .bg(ui_style::floating_material(&t))
             .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).occlude().key_context("TagPage TagSelectionCard")
             .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))

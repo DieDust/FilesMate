@@ -314,7 +314,7 @@ impl Browser {
                     .border_1()
                     .border_color(rgb(ui_style::blend(t.border, t.panel, 0.7)))
                     .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
+                    .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -859,31 +859,8 @@ impl Browser {
         let wd = self.transfer_ui.snapshot.web_drop.clone();
         let copied = self.transfer_ui.web_drop_copied;
 
-        let qr_widget = wd.as_ref().and_then(|s| encode_qr(&s.url)).map(|matrix| {
-            let cell = (188.0 / matrix.size as f32).floor().max(3.0);
-            let total_px = cell * matrix.size as f32;
-            div()
-                .p(px(12.))
-                .rounded(px(12.))
-                .bg(rgb(0xffffff))
-                .child(
-                    div()
-                        .size(px(total_px))
-                        .flex()
-                        .flex_col()
-                        .children((0..matrix.size).map(|y| {
-                            div()
-                                .w(px(total_px))
-                                .h(px(cell))
-                                .flex()
-                                .flex_row()
-                                .children((0..matrix.size).map(|x| {
-                                    div()
-                                        .size(px(cell))
-                                        .bg(rgb(if matrix.get(x, y) { 0x111827 } else { 0xffffff }))
-                                }))
-                        })),
-                )
+        let qr_widget = wd.as_ref().and_then(|s| {
+            super::render_qr_canvas(&s.url, 188.0, 12.0, radii.surface, 0x111827, None, &t)
         });
 
         let url_text = wd
@@ -922,7 +899,7 @@ impl Browser {
                     .border_1()
                     .border_color(rgb(ui_style::blend(t.border, t.panel, 0.7)))
                     .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
+                    .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1097,7 +1074,7 @@ impl Browser {
                     .border_1()
                     .border_color(rgb(ui_style::blend(t.border, t.panel, 0.7)))
                     .bg(ui_style::surface(&t, t.canvas))
-                    .shadow_lg()
+                    .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal))
                     .flex()
                     .flex_col()
                     .gap(px(10.))

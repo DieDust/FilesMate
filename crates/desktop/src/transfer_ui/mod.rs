@@ -286,6 +286,61 @@ impl RemoteDrawerMotion {
     }
 }
 
+/// Shared GPU-accelerated canvas QR code widget. Replaces ~1,300 nested `div()`
+/// layout nodes with a single `canvas` paint pass while keeping crisp pixel-aligned modules.
+pub(super) fn render_qr_canvas(
+    url: &str,
+    target_edge: f32,
+    padding: f32,
+    radius: f32,
+    dark_module: u32,
+    border: Option<Rgba>,
+    t: &ThemeSnapshot,
+) -> Option<Div> {
+    let matrix = fm_transfer::encode_qr(url)?;
+    let cell = (target_edge / matrix.size as f32).floor().max(3.0);
+    let total_px = cell * matrix.size as f32;
+    let size_n = matrix.size;
+    let mut dark_cells = Vec::with_capacity(size_n * size_n / 2);
+    for y in 0..size_n {
+        for x in 0..size_n {
+            if matrix.get(x, y) {
+                dark_cells.push((x, y));
+            }
+        }
+    }
+    let mut frame = div()
+        .flex_none()
+        .p(px(padding))
+        .rounded(px(radius))
+        .bg(rgb(0xffffff))
+        .shadow(vec![crate::ui_style::elevation::control(t)])
+        .child(
+            div().size(px(total_px)).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let ox = f32::from(bounds.left());
+                        let oy = f32::from(bounds.top());
+                        let ink = rgb(dark_module);
+                        for &(x, y) in &dark_cells {
+                            let rect = Bounds::new(
+                                point(px(ox + x as f32 * cell), px(oy + y as f32 * cell)),
+                                size(px(cell), px(cell)),
+                            );
+                            window.paint_quad(gpui::fill(rect, ink));
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        );
+    if let Some(b) = border {
+        frame = frame.border_1().border_color(b);
+    }
+    Some(frame)
+}
+
 pub(crate) struct RemoteDrawerState {
     pub open: bool,
     pub active: bool,
