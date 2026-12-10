@@ -6,7 +6,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     let version = env::var("FILESMATE_RELEASE_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
     assert!(version.bytes().all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c)), "invalid release version");
-    let notes_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../release-notes").join(format!("{version}.md"));
+    let notes_path = PathBuf::from("../../release-notes").join(format!("{version}.md"));
     println!("cargo:rerun-if-changed={}", notes_path.display());
     let notes = match fs::read_to_string(&notes_path) {
         Ok(text) => text,
