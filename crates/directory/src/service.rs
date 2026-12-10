@@ -464,6 +464,8 @@ pub struct Client {
     foreground:Arc<AtomicU64>,
     page_priority:Arc<crate::page_priority235::Manager>,
     presentations:Arc<std::sync::Mutex<presentation::Presentations>>,
+    shutdown: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 impl Client {
     pub fn start(cache: PathBuf) -> std::result::Result<Self, String> {
@@ -514,6 +516,10 @@ impl Client {
         let foreground=Arc::new(AtomicU64::new(0));let foreground_worker=foreground.clone();
         let page_priority=crate::page_priority235::Manager::new();let page_worker=page_priority.clone();
         let presentations=Arc::new(std::sync::Mutex::new(presentation::Presentations::default()));let presentations_worker=presentations.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = shutdown.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = stopped.clone();
         thread::Builder::new()
             .name("fm-directory".into())
             .spawn(move || {
@@ -561,17 +567,29 @@ impl Client {
                 match result {
                     Ok((lease, catalog)) => {
                         let _ = ready_tx.send(Ok((thread::current(), catalog.folder_size_clock())));
-                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,
+                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,shutdown_worker,
                         #[cfg(feature="experimental-compact-index")] actor_queued);
+                        stopped_worker.store(true, Ordering::Release);
                     }
                     Err(e) => {
+                        stopped_worker.store(true, Ordering::Release);
                         let _ = ready_tx.send(Err(e));
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
         let (wake,size_epoch)=ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens })
+        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens,shutdown,stopped })
+    }
+    /// Cleanly stop the background directory actor so `Catalog` and `CacheLease`
+    /// drop before process exit and delete `directories-v2/process-<pid>`.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake.unpark();
+        let deadline = Instant::now() + timeout;
+        while !self.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::park_timeout(Duration::from_millis(10));
+        }
     }
     /// Actual consumer visibility, never inferred from focus, recent pages, or IO.
     /// Unknown callers retain eager projection; showing a dirty panel wakes and
@@ -810,7 +828,6 @@ impl CacheLease {
             cache: canonical.clone(),
         };
         if let Some(parent) = canonical.parent() {
-            let mut inactive = vec![];
             for item in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
                 let Ok(item) = item else {
                     continue;
@@ -844,13 +861,10 @@ impl CacheLease {
                     continue;
                 }
                 if let Ok(lock) = Self::lock(&p.join(".owner.lock"), false) {
-                    inactive.push((m.modified().ok(), p, lock));
-                    inactive.sort_by(|a, b| b.0.cmp(&a.0));
-                    if inactive.len() > 2 {
-                        let (_, old, lock) = inactive.pop().unwrap();
-                        drop(lock);
-                        let _ = std::fs::remove_dir_all(old);
-                    }
+                    // Any process-* directory whose exclusive lock we can acquire
+                    // belongs to an already-exited process; reclaim it immediately.
+                    drop(lock);
+                    let _ = std::fs::remove_dir_all(p);
                 }
             }
         }
@@ -1514,6 +1528,7 @@ fn run(
     presentations:Arc<std::sync::Mutex<presentation::Presentations>>,
     page_priority:Arc<crate::page_priority235::Manager>,
     browse_ready: Option<BrowseReady>,
+    shutdown: Arc<AtomicBool>,
     #[cfg(feature="experimental-compact-index")] retire_queue:Arc<std::sync::Mutex<QueuedOpens>>,
 ) {
     #[cfg(feature="experimental-compact-index")] let _retire_lifetime=RetireActorLifetime(retire_queue.clone());
@@ -1542,6 +1557,9 @@ fn run(
     let mut foreground_open:Option<(u64,Instant)>=None;
     let mut release_pages_at = None;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         #[cfg(feature="experimental-compact-test-hooks")] test_dispatch_hold(&retire_queue);
         #[cfg(feature="experimental-compact-index")]
         drain_retire(&retire_queue,&foreground_session,&mut foreground_open,&mut catalog,&mut panels,&mut watcher,&mut watched,&mut reads);
@@ -4946,7 +4964,7 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
                 let received=if close {observed.lock().unwrap().contains(&7)}else{matches!(rx.try_recv().map(|item:QueueItem|item.command),Ok(Command::Anchor {..}))};
                 done_tx.send(received).unwrap();
             });
-            let client=Client {queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default()};
+            let client=Client {queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default(),shutdown:Default::default(),stopped:Default::default()};
             armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             client.send(if close {Command::Close(7)}else{Command::Anchor {ticket:Ticket {session:7,lane:Lane::Directory,generation:1},row:None,index:0}}).unwrap();
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).expect("idle actor was not notified"));
@@ -4965,6 +4983,8 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
             tx,
             wake: thread::current(),
             closed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            shutdown: Default::default(),
+            stopped: Default::default(),
         };
         let ticket = Ticket {
             session: 1,

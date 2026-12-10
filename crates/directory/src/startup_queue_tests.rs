@@ -1,5 +1,5 @@
 use super::*;
-fn client()->(Client,Receiver<QueueItem>){let(tx,rx)=mpsc::sync_channel(DIRECTORY_COMMAND_QUEUE);(Client{queued_opens:Default::default(),size_epoch:Default::default(),tx,wake:thread::current(),closed:Default::default(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default()},rx)}
+fn client()->(Client,Receiver<QueueItem>){let(tx,rx)=mpsc::sync_channel(DIRECTORY_COMMAND_QUEUE);(Client{queued_opens:Default::default(),size_epoch:Default::default(),tx,wake:thread::current(),closed:Default::default(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default(),shutdown:Default::default(),stopped:Default::default()},rx)}
 fn ticket(session:u64,generation:u64)->Ticket{Ticket{session,lane:Lane::Directory,generation}}
 fn open(c:&Client,t:Ticket,cancel:Cancel,q:u64)->std::result::Result<bool,String>{let(reply,_)=mpsc::sync_channel(1);let mut options=ViewOptions::default();options.filter=format!("q{q}");c.open_configured(t,"C:/own/root".into(),Some(FileId{volume:1,object:t.session}),cancel,reply,q,options)}
 #[test]fn saturated_legacy_open_options_exhibits_half_admission_control(){

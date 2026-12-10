@@ -3,8 +3,8 @@ use fm_contracts::*;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Cursor, Read, Write},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -266,10 +266,245 @@ fn render_kind(
         else if poster { "Windows thumbnail" } else { "PDFium 157.0.8100.0" }, cancel, observe)?;
     decode_response(bytes, &request, successful_exit)
 }
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct PersistentWorker {
+    child: Child,
+    _job: fm_platform_windows::pdf_preview::DecoderJob,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    last_used: Instant,
+}
+
+// SAFETY: `DecoderJob` wraps an OS Job Object HANDLE that is thread-agnostic
+// and closed with `CloseHandle` on drop; `PersistentWorker` is always guarded by a Mutex.
+unsafe impl Send for PersistentWorker {}
+
+impl PersistentWorker {
+    fn spawn() -> io::Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("--preview-worker-session")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command.spawn()?;
+        use std::os::windows::io::AsRawHandle;
+        let handle = windows_handle(child.as_raw_handle());
+        let job = match fm_platform_windows::pdf_preview::DecoderJob::limit(handle) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let stdin = child.stdin.take().ok_or_else(|| io::Error::other("missing worker stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| io::Error::other("missing worker stdout"))?;
+        Ok(Self {
+            child,
+            _job: job,
+            stdin,
+            stdout,
+            last_used: Instant::now(),
+        })
+    }
+
+    fn alive(&mut self) -> bool {
+        self.last_used.elapsed() < WORKER_IDLE_TIMEOUT
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static PDF_SESSION_WORKER: OnceLock<Mutex<Option<PersistentWorker>>> = OnceLock::new();
+static THUMB_SESSION_WORKER: OnceLock<Mutex<Option<PersistentWorker>>> = OnceLock::new();
+
+pub fn shutdown_workers() {
+    for slot in [PDF_SESSION_WORKER.get(), THUMB_SESSION_WORKER.get()].into_iter().flatten() {
+        if let Ok(mut guard) = slot.lock()
+            && let Some(worker) = guard.take()
+        {
+            worker.terminate();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+}
+
+fn exchange_persistent(
+    slot: &'static OnceLock<Mutex<Option<PersistentWorker>>>,
+    request_bytes: &[u8],
+    frame_limit: u64,
+    label: &'static str,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(Metrics),
+) -> io::Result<(Vec<u8>, bool)> {
+    let lock = slot.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().map_err(|_| io::Error::other("preview worker lock poisoned"))?;
+    if guard.as_mut().is_some_and(|w| !w.alive()) {
+        if let Some(stale) = guard.take() {
+            stale.terminate();
+        }
+    }
+    let mut worker = match guard.take() {
+        Some(w) => w,
+        None => PersistentWorker::spawn()?,
+    };
+    drop(guard);
+
+    let started = Instant::now();
+    let pid = worker.child.id();
+    use std::os::windows::io::AsRawHandle;
+    let raw_handle = worker.child.as_raw_handle() as usize;
+    let handle = windows_handle(worker.child.as_raw_handle());
+    let mut metrics = Metrics {
+        pid,
+        kind: label,
+        elapsed_ms: 0,
+        cpu_ms: 0,
+        observed_private_max: 0,
+        observed_working_set_max: 0,
+        memory_samples: 0,
+        exit: None,
+        cancelled: false,
+        timed_out: false,
+        close_acknowledged: false,
+        forced_termination: false,
+        shutdown_ms: 0,
+        failure: None,
+    };
+
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    let mut forced = false;
+    let mut timed_out = false;
+    let mut cancelled_flag = false;
+
+    let io_result = thread::scope(|scope| {
+        let stdin = &mut worker.stdin;
+        let stdout = &mut worker.stdout;
+        scope.spawn(move || {
+            let res = (|| -> io::Result<Vec<u8>> {
+                let len = u32::try_from(request_bytes.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "request too large"))?;
+                stdin.write_all(&len.to_le_bytes())?;
+                stdin.write_all(request_bytes)?;
+                stdin.flush()?;
+                let mut hdr = [0u8; 4];
+                stdout.read_exact(&mut hdr)?;
+                let resp_len = u32::from_le_bytes(hdr) as u64;
+                if resp_len == 0 || resp_len > frame_limit {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "decoder frame exceeds budget"));
+                }
+                let mut buf = vec![0u8; resp_len as usize];
+                stdout.read_exact(&mut buf)?;
+                Ok(buf)
+            })();
+            let _ = done_tx.send(res);
+        });
+
+        loop {
+            match done_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(res) => break res,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(io::Error::other("preview worker io disconnected"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let (cpu, private, working, available) = fm_platform_windows::pdf_preview::counters(handle);
+                    metrics.cpu_ms = metrics.cpu_ms.max(cpu);
+                    if available {
+                        metrics.memory_samples += 1;
+                        metrics.observed_private_max = metrics.observed_private_max.max(private);
+                        metrics.observed_working_set_max = metrics.observed_working_set_max.max(working);
+                    }
+                    if cancel.is_cancelled() || started.elapsed() > Duration::from_secs(3) {
+                        cancelled_flag = cancel.is_cancelled();
+                        timed_out = !cancelled_flag;
+                        forced = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = TerminateProcess(raw_handle as *mut std::ffi::c_void, 1);
+                        }
+                        break Err(io::Error::new(
+                            if cancelled_flag { io::ErrorKind::Interrupted } else { io::ErrorKind::TimedOut },
+                            if cancelled_flag { "preview cancelled" } else { "预览解码超时" },
+                        ));
+                    }
+                }
+            }
+        }
+    });
+
+    metrics.elapsed_ms = started.elapsed().as_millis() as u64;
+    metrics.cancelled = cancelled_flag;
+    metrics.timed_out = timed_out;
+    metrics.forced_termination = forced;
+
+    match io_result {
+        Ok(bytes) if !forced => {
+            metrics.exit = Some(0);
+            observe(metrics);
+            worker.last_used = Instant::now();
+            if let Ok(mut guard) = lock.lock() {
+                if guard.is_none() {
+                    *guard = Some(worker);
+                } else {
+                    worker.terminate();
+                }
+            } else {
+                worker.terminate();
+            }
+            Ok((bytes, true))
+        }
+        Err(err) => {
+            worker.terminate();
+            metrics.failure = Some(if cancelled_flag { "cancelled" } else if timed_out { "timeout" } else { "io" });
+            observe(metrics);
+            Err(err)
+        }
+        Ok(_) => {
+            worker.terminate();
+            observe(metrics);
+            Err(io::Error::new(io::ErrorKind::Interrupted, "preview cancelled"))
+        }
+    }
+}
+
 /// Shared child boundary for image schema 1 and bounded PDF metadata schema 2.
 pub(crate) fn exchange(request_bytes: Vec<u8>, frame_limit: u64, thumbnail: bool,
     label: &'static str, cancel: &Cancel, observe: &mut impl FnMut(Metrics)) -> io::Result<(Vec<u8>,bool)> {
     let _permit = acquire_kind(cancel, thumbnail)?;
+    // Use the persistent session worker for high-frequency PDF and Thumbnail
+    // workloads so pdfium.dll (7.5 MiB SHA-256) and open PDF documents stay
+    // warm across pages/tiles and folder scrolling.
+    if thumbnail {
+        if let Ok(ok) = exchange_persistent(&THUMB_SESSION_WORKER, &request_bytes, frame_limit, label, cancel, observe) {
+            return Ok(ok);
+        }
+        if cancel.is_cancelled() {
+            return Err(io::Error::other("preview cancelled"));
+        }
+    } else if label == "PDFium 157.0.8100.0" {
+        if let Ok(ok) = exchange_persistent(&PDF_SESSION_WORKER, &request_bytes, frame_limit, label, cancel, observe) {
+            return Ok(ok);
+        }
+        if cancel.is_cancelled() {
+            return Err(io::Error::other("preview cancelled"));
+        }
+    }
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--preview-worker")
@@ -421,6 +656,155 @@ fn windows_handle(
 ) -> fm_platform_windows::pdf_preview::ProcessHandle {
     fm_platform_windows::pdf_preview::process_handle(raw)
 }
+struct CachedPdfDoc {
+    file: LocatedFile,
+    len: u64,
+    mtime: u64,
+    doc: crate::pdf_engine::Document,
+}
+
+fn process_schema1_request(
+    request: &Request,
+    pdf_cache: &mut Option<CachedPdfDoc>,
+) -> io::Result<Vec<u8>> {
+    if request.schema != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad schema"));
+    }
+    let kind = request_kind(request)?;
+    let mut pdf_source_io = None;
+    let mut raster_size = None;
+    let result: io::Result<(Vec<u8>, u32, Option<String>, Option<(f32, f32)>)> = match kind {
+        DecodeKind::Thumbnail => crate::thumbnails::worker_png(&request.file, request.thumbnail_edge.unwrap())
+            .map(|bytes| (bytes, 0, None, None)),
+        DecodeKind::Office => (|| {
+            let mut source = fm_platform_windows::source_lease(&request.file.path, false)?;
+            if fm_platform_windows::identity(&source)? != request.file.id {
+                return Err(io::Error::other("Office identity changed"));
+            }
+            let extension = request.file.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let cancel = Cancel::default();
+            let text = if crate::office::content::supported(&extension) {
+                crate::office::content::worker(&mut source, &extension, &cancel)?
+            } else {
+                crate::office::read_package(&mut source, &extension, &cancel)?
+            };
+            Ok((vec![], 0, Some(text), None))
+        })(),
+        DecodeKind::Poster => fm_platform_windows::thumbnail_preview::render(&request.file)
+            .map(|bytes| (bytes, 0, None, None)),
+        DecodeKind::Pdf(edge) => (|| {
+            use std::os::windows::fs::MetadataExt;
+            let meta = std::fs::metadata(&request.file.path).ok();
+            let cur_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let cur_mtime = meta.as_ref().map(|m| m.last_write_time()).unwrap_or(0);
+            let reuse = pdf_cache.as_ref().is_some_and(|c| {
+                c.file == request.file && c.len == cur_len && c.mtime == cur_mtime
+            });
+            if !reuse {
+                *pdf_cache = None;
+                match crate::pdf_engine::Document::open_for_session(&request.file) {
+                    Ok(doc) => {
+                        *pdf_cache = Some(CachedPdfDoc {
+                            file: request.file.clone(),
+                            len: cur_len,
+                            mtime: cur_mtime,
+                            doc,
+                        });
+                    }
+                    Err(pdfium_err) if request.pdf_tile.is_none() => {
+                        let winrt = fm_platform_windows::pdf_preview::render_sized(&request.file, request.page, edge)
+                            .map_err(|_| pdfium_err)?;
+                        let rgba = image::load_from_memory_with_format(&winrt.png, image::ImageFormat::Png)
+                            .map_err(io::Error::other)?
+                            .into_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        fm_platform_windows::pdf_preview::validate_raster(w, h, edge)?;
+                        let mut bgra = rgba.into_raw();
+                        for px in bgra.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                        raster_size = Some((w, h));
+                        return Ok((bgra, winrt.pages, None, Some((winrt.width_dip, winrt.height_dip))));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let doc = &pdf_cache.as_ref().unwrap().doc;
+            let frame = doc.raster(request.page, edge, request.pdf_tile)?;
+            fm_platform_windows::pdf_preview::validate_raster(frame.width, frame.height, edge)?;
+            let stats = doc.io_stats();
+            pdf_source_io = Some(serde_json::json!({"source_length":stats.source_length,"requests":stats.requests,"disk_bytes":stats.disk_bytes,"cache_hits":stats.cache_hits,"cached_bytes":stats.cached_bytes,"peak_cached_bytes":stats.peak_cached_bytes}));
+            raster_size = Some((frame.width, frame.height));
+            Ok((frame.bgra, frame.pages, None, Some((frame.width_dip, frame.height_dip))))
+        })(),
+    };
+    let (body, pages, text, page_size, error) = match result {
+        Ok((body, pages, text, page_size)) => (body, pages, text, page_size, None),
+        Err(error) => (vec![], 0, None, None, Some(error.to_string().chars().take(512).collect::<String>())),
+    };
+    let header = Header {
+        schema: 1, nonce: request.nonce, page: request.page, pages, length: body.len(), error, text,
+        pdf_edge: request.pdf_edge, page_size, raster_size, pdf_tile: request.pdf_tile,
+    };
+    let mut wire = serde_json::to_value(&header).map_err(io::Error::other)?;
+    if let Some(stats) = pdf_source_io {
+        wire.as_object_mut().unwrap().insert("pdf_source_io".into(), stats);
+    }
+    let bytes = serde_json::to_vec(&wire).map_err(io::Error::other)?;
+    let (frame_limit, header_limit, body_limit) = kind.limits();
+    if bytes.len() > header_limit || body.len() > body_limit
+        || (MAGIC.len() + 4 + bytes.len() + body.len()) as u64 > frame_limit
+    {
+        return Err(io::Error::other("frame limit exceeded"));
+    }
+    let mut frame = Vec::with_capacity(MAGIC.len() + 4 + bytes.len() + body.len());
+    frame.extend_from_slice(MAGIC);
+    frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&bytes);
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Persistent length-framed preview worker loop (`--preview-worker-session`).
+/// Keeps PDFium and the current PDF document warm across page/tile renders.
+pub fn worker_session() -> i32 {
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut pdf_cache: Option<CachedPdfDoc> = None;
+    loop {
+        let mut len_buf = [0u8; 4];
+        match stdin.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return 0,
+            Err(_) => return 2,
+        }
+        let req_len = u32::from_le_bytes(len_buf) as u64;
+        if req_len == 0 || req_len > REQUEST_BYTES {
+            return 2;
+        }
+        let mut input = vec![0u8; req_len as usize];
+        if stdin.read_exact(&mut input).is_err() {
+            return 2;
+        }
+        let Ok(request) = serde_json::from_slice::<Request>(&input) else {
+            return 2;
+        };
+        let Ok(frame) = process_schema1_request(&request, &mut pdf_cache) else {
+            return 3;
+        };
+        let Ok(frame_len) = u32::try_from(frame.len()) else {
+            return 3;
+        };
+        if stdout.write_all(&frame_len.to_le_bytes())
+            .and_then(|_| stdout.write_all(&frame))
+            .and_then(|_| stdout.flush())
+            .is_err()
+        {
+            return 4;
+        }
+    }
+}
+
 pub fn worker() -> i32 {
     let mut input = Vec::new();
     if std::io::stdin().take(REQUEST_BYTES + 1).read_to_end(&mut input).is_err()

@@ -8204,6 +8204,9 @@ fn main() {
     if std::env::args_os().any(|a| a == "--media-worker") {
         std::process::exit(fm_application::media_worker());
     }
+    if std::env::args_os().any(|a| a == "--preview-worker-session") {
+        std::process::exit(fm_application::preview_worker_session());
+    }
     if std::env::args_os().any(|a| a == "--preview-worker") {
         std::process::exit(fm_application::preview_worker());
     }
@@ -8367,9 +8370,6 @@ fn main() {
     if let Err(error) = profile.bind_test_install_owner() {
         startup_error::exit("测试配置归属", &error, &exe);
     }
-    if let Err(error) = profile.admit_startup(direct_legacy.as_deref()) {
-        startup_error::exit("配置检查", &error, &exe);
-    }
     let data_dir = profile.data_directory.clone();
     let update_owner = updates::owner(&exe, &profile);
     diagnostics::set_profile(&data_dir);
@@ -8377,9 +8377,13 @@ fn main() {
     if normal_read_scope && matches!(profile.mode, fm_settings::profile_paths::Mode::Installed | fm_settings::profile_paths::Mode::TestInstalled)
         && fm_platform_windows::system_integration::policy::launch_supported(&args[1..], false)
     {
-        if let Err(error) = fm_platform_windows::system_integration::upgrade_default_folder_integration() {
-            record(serde_json::json!({"event":"default_folder_integration_upgrade","error":error}));
-        }
+        let _ = std::thread::Builder::new()
+            .name("fm-startup-integration".into())
+            .spawn(|| {
+                if let Err(error) = fm_platform_windows::system_integration::upgrade_default_folder_integration() {
+                    record(serde_json::json!({"event":"default_folder_integration_upgrade","error":error}));
+                }
+            });
     }
     // Additional admission applies only to an explicitly prepared compatibility reference.
     if let Ok(bytes)=std::fs::read(profile.settings_directory.join("settings.json")) {

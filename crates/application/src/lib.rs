@@ -172,6 +172,12 @@ fn observe_decoder(metrics: DecoderMetrics) {
 pub fn preview_worker() -> i32 {
     fm_preview::decoder::worker()
 }
+pub fn preview_worker_session() -> i32 {
+    fm_preview::decoder::worker_session()
+}
+pub fn shutdown_preview_workers() {
+    fm_preview::decoder::shutdown_workers();
+}
 pub use fm_query::format_modified;
 
 pub fn reconcile_directory_file_report(report: &FileReport, verified: bool) {
@@ -1538,10 +1544,12 @@ pub fn is_media(path: &std::path::Path) -> bool {
     fm_preview::is_media(path)
 }
 
-/// After GPUI returns, give the own read-only worker a bounded graceful shutdown.
+/// After GPUI returns, give the own read-only worker and directory actor a bounded graceful shutdown.
 pub fn shutdown_index_background() {
+    fm_preview::decoder::shutdown_workers();
     if let Some(Ok(client)) = SHARED_DIRECTORY.get() {
         client.index.shutdown();
+        client.directory.shutdown_and_wait(std::time::Duration::from_secs(3));
         let end = std::time::Instant::now() + std::time::Duration::from_secs(7);
         while client.index_pid() != 0 && std::time::Instant::now() < end {
             std::thread::park_timeout(std::time::Duration::from_millis(10));

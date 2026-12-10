@@ -212,6 +212,16 @@ impl DiscoveryCursor {
                 continue;
             }
             self.candidates.push(candidate);
+            if self.candidates.len() >= COVER_IMAGES && self.scanned >= 256 {
+                // Already found all cover photos; avoid scanning 100k+ entries
+                // in giant image folders just for redundant representative metadata.
+                self.complete = true;
+                break;
+            }
+        }
+        if !self.complete && self.scanned >= 2048 {
+            // Bound discovery work on massive non-image folders (e.g. node_modules).
+            self.complete = true;
         }
         check(cancel)?;
         if !same_entry(

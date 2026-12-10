@@ -60,6 +60,8 @@ fn install(cx: &mut App) {
         let mut revision = 0;
         loop {
             revision = service.changed(revision).await;
+            // Coalesce bursts of arriving icons (e.g. directory open) into a single repaint.
+            Timer::after(std::time::Duration::from_millis(16)).await;
             if cx.update(|cx| {
                 drop_retired(&service, cx);
                 refresh_windows(cx);
@@ -71,9 +73,13 @@ fn install(cx: &mut App) {
     .detach();
 }
 pub(crate) fn configure(enabled: bool, cx: &mut App) {
-    install(cx);
+    if enabled {
+        install(cx);
+    }
     if USE_SYSTEM.swap(enabled, Ordering::AcqRel) != enabled {
-        BROKER.get().unwrap().invalidate();
+        if let Some(broker) = BROKER.get() {
+            broker.invalidate();
+        }
         cx.defer(refresh_windows);
     }
 }
@@ -97,6 +103,7 @@ pub(crate) fn snapshot()->serde_json::Value {BROKER.get().map_or(serde_json::Val
 /// Called after GPUI returns: native extraction/worker waits never block its event loop.
 pub(crate) fn finish_background(){
     stop();let stopped=BROKER.get().is_none_or(|b|b.wait_stopped(std::time::Duration::from_secs(3)));
+    cache::close_connection();
     crate::record(serde_json::json!({"event":"system_icon_shutdown","confirmed":stopped,"status":snapshot()}));
 }
 
