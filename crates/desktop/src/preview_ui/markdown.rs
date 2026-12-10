@@ -318,10 +318,10 @@ fn table_scrollbar(start:usize,handle:ScrollHandle,grab:Rc<Cell<Option<f32>>>,th
             let height=crate::scrollbar::thumb_width(bounds.contains(&window.mouse_position()),paint_grab.get().is_some());
             window.paint_quad(fill(bounds,rgb(theme.raised)));
             window.paint_quad(fill(Bounds::new(point(bounds.left()+px(left),bounds.top()+(bounds.size.height-px(height))/2.),size(px(geometry.thumb),px(height))),rgb(theme.muted)).corner_radii(px(height/2.)));
-            let drag=paint_grab.clone();let scroll=paint_handle.clone();window.on_mouse_event(move|event:&MouseMoveEvent,phase,_,cx|{
+            let drag=paint_grab.clone();let scroll=paint_handle.clone();window.on_mouse_event(move|event:&MouseMoveEvent,phase,window,cx|{
                 if phase!=DispatchPhase::Capture{return;}let Some(offset)=drag.get()else{return;};if event.pressed_button!=Some(MouseButton::Left){drag.set(None);return;}
                 let maximum=f32::from(scroll.max_offset().width).max(0.);let geometry=crate::scrollbar::Geometry::new(width,width+maximum);
-                let x=geometry.scroll_at(f32::from(event.position.x-bounds.left())-offset);scroll.set_offset(point(px(-x),scroll.offset().y));cx.refresh_windows();cx.stop_propagation();
+                let x=geometry.scroll_at(f32::from(event.position.x-bounds.left())-offset);scroll.set_offset(point(px(-x),scroll.offset().y));window.refresh();cx.stop_propagation();
             });
             let drag=paint_grab.clone();window.on_mouse_event(move|_:&MouseUpEvent,phase,_,_|{if phase==DispatchPhase::Capture{drag.set(None);}});
         }).size_full())
@@ -329,7 +329,7 @@ fn table_scrollbar(start:usize,handle:ScrollHandle,grab:Rc<Cell<Option<f32>>>,th
             let bounds=press_bounds.get();let max=f32::from(press_handle.max_offset().width).max(0.);if max<=0.{return;}
             let width=f32::from(bounds.size.width);let geometry=crate::scrollbar::Geometry::new(width,width+max);let position=f32::from(event.position.x-bounds.left());
             let left=geometry.thumb_top(-f32::from(press_handle.offset().x));let offset=if position>=left&&position<=left+geometry.thumb{position-left}else{geometry.thumb/2.};
-            press_grab.set(Some(offset));let x=geometry.scroll_at(position-offset);press_handle.set_offset(point(px(-x),press_handle.offset().y));window.refresh();cx.refresh_windows();cx.stop_propagation();
+            press_grab.set(Some(offset));let x=geometry.scroll_at(position-offset);press_handle.set_offset(point(px(-x),press_handle.offset().y));window.refresh();cx.stop_propagation();
         })
 }
 fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: usize, theme: &ThemeSnapshot, navigation: &BlockNavigation,
@@ -370,7 +370,7 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
     div().min_w_0().w_full().rounded(px(crate::ui_style::CornerRadii::new(theme).control))
         .border_1().border_color(rgb(line)).overflow_hidden()
         .child(div().id(("markdown-table", start)).min_w_0().w_full().overflow_hidden().track_scroll(&horizontal)
-            .on_scroll_wheel(move|event,_,cx|{
+            .on_scroll_wheel(move|event,window,cx|{
                 wheel_probe("callback_before",start,&vertical,&horizontal_wheel,Some(event));
                 let mods=event.modifiers;if mods.control||mods.alt||mods.platform{return;}
                 let delta=event.delta.pixel_delta(px(40.));
@@ -378,15 +378,15 @@ fn table(document: &Document, handles: &[Arc<RenderImage>], start: usize, end: u
                     // Match the source reader: choose one dominant axis, including trackpad noise.
                     Some(super::text_reader::policy::WheelAxis::Vertical)=>{
                         reading_scroll.step(px(-f32::from(delta.y)));
-                        wheel_probe("vertical_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                        wheel_probe("vertical_stop",start,&vertical,&horizontal_wheel,Some(event));window.refresh();cx.stop_propagation();
                     }
                     Some(super::text_reader::policy::WheelAxis::Horizontal) if mods.shift&&delta.x==px(0.)=>{
                         let x=(-f32::from(horizontal_wheel.offset().x)-f32::from(delta.y)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
-                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));window.refresh();cx.stop_propagation();
                     }
                     Some(super::text_reader::policy::WheelAxis::Horizontal) if delta.x!=px(0.)=>{
                         let x=(-f32::from(horizontal_wheel.offset().x)-f32::from(delta.x)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
-                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));cx.refresh_windows();cx.stop_propagation();
+                        horizontal_wheel.set_offset(point(px(-x),horizontal_wheel.offset().y));wheel_probe("horizontal_stop",start,&vertical,&horizontal_wheel,Some(event));window.refresh();cx.stop_propagation();
                     }
                     _=>{}
                 }

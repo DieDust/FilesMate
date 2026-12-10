@@ -266,7 +266,10 @@ pub(crate) fn open_dialog(path: PathBuf, theme: Entity<ThemeSnapshot>, cx: &mut 
             window_min_size: Some(size(px(520.), px(480.))),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| HashVerifierView::new(path, theme, window, cx)),
+        move |window, cx| {
+            crate::ui_scale::observe(window, cx);
+            cx.new(|cx| HashVerifierView::new(path, theme, window, cx))
+        },
     );
 }
 
@@ -488,9 +491,9 @@ impl Render for HashVerifierView {
                                             .px(px(8.))
                                             .rounded(px(5.))
                                             .border_1()
-                                            .border_color(rgb(if copied { 0x107c10 } else { divider }))
+                                            .border_color(rgb(if copied { ui_style::status::success(&t, t.panel) } else { divider }))
                                             .bg(rgb(if copied {
-                                                ui_style::blend(0x107c10, t.panel, 0.14)
+                                                ui_style::blend(ui_style::status::success(&t, t.panel), t.panel, 0.14)
                                             } else {
                                                 t.raised
                                             }))
@@ -499,7 +502,7 @@ impl Render for HashVerifierView {
                                             .items_center()
                                             .gap(px(4.))
                                             .text_size(px(11.5))
-                                            .text_color(rgb(if copied { 0x107c10 } else { t.text }))
+                                            .text_color(rgb(if copied { ui_style::status::success(&t, t.panel) } else { t.text }))
                                             .hover(move |s| s.bg(rgb(hover_bg)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.copy_hash(alg, copy_val.clone(), cx);
@@ -507,7 +510,7 @@ impl Render for HashVerifierView {
                                             .child(ui_style::glyph(
                                                 if copied { Glyph::Check } else { Glyph::Copy },
                                                 11.,
-                                                if copied { 0x107c10 } else { t.muted },
+                                                if copied { ui_style::status::success(&t, t.panel) } else { t.muted },
                                             ))
                                             .child(if copied { "已复制" } else { "复制" }),
                                     ),
@@ -515,7 +518,7 @@ impl Render for HashVerifierView {
                             .child(
                                 div()
                                     .w_full()
-                                    .font_family("Consolas")
+                                    .font(ui_style::mono_font(&t))
                                     .text_size(px(12.))
                                     .text_color(rgb(t.text))
                                     .child(digest),
@@ -526,14 +529,14 @@ impl Render for HashVerifierView {
                 let badge = match status {
                     MatchStatus::Empty => None,
                     MatchStatus::InvalidFormat => Some((
-                        0xc45a00,
+                        ui_style::status::warning(&t, header_bg),
                         "格式未识别（请粘贴完整的 MD5 / SHA-1 / SHA-256 / SHA-512 十六进制值）".to_owned(),
                     )),
                     MatchStatus::Matched(alg) => {
-                        Some((0x107c10, format!("校验一致 · 与 {alg} 完全匹配")))
+                        Some((ui_style::status::success(&t, header_bg), fm_settings::localization::format("校验一致 · 与 {algorithm} 完全匹配", &[("algorithm", alg.to_string())])))
                     }
                     MatchStatus::Mismatch(alg) => {
-                        Some((0xd13438, format!("校验不匹配 · 与 {alg} 结果不同")))
+                        Some((ui_style::status::danger(&t, header_bg), fm_settings::localization::format("校验不匹配 · 与 {algorithm} 结果不同", &[("algorithm", alg.to_string())])))
                     }
                 };
 
@@ -542,7 +545,7 @@ impl Render for HashVerifierView {
                         .w_full()
                         .mt(px(4.))
                         .p(px(10.))
-                        .rounded(px(radii.control.max(8.)))
+                        .rounded(px(radii.control))
                         .border_1()
                         .border_color(rgb(divider))
                         .bg(rgb(header_bg))

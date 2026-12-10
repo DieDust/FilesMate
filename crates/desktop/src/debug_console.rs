@@ -911,7 +911,7 @@ impl DiagnosticsView {
 impl Render for DiagnosticsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.read(cx).clone();
-        let dark = t.skin == fm_contracts::Skin::Dark;
+        let dark = crate::ui_style::color_math::dark_surface(t.canvas);
         let border = rgb(ui_style::blend(t.border, t.panel, 0.72));
         let hover_bg = ui_style::blend(t.raised, t.text, if dark { 0.1 } else { 0.05 });
         let chip_bg = ui_style::blend(t.raised, t.panel, 0.5);
@@ -974,7 +974,7 @@ impl Render for DiagnosticsView {
                 .text_size(px(12.))
                 .when(active, |d| {
                     d.bg(rgb(t.accent))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(t.on_accent))
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!active, |d| {
@@ -1258,7 +1258,7 @@ impl Render for DiagnosticsView {
                                     .px(px(14.))
                                     .rounded(px(7.))
                                     .bg(rgb(t.accent))
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(rgb(t.on_accent))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(px(12.))
                                     .cursor_pointer()

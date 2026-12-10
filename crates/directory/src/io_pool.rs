@@ -6,7 +6,7 @@ use fm_contracts::*;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::mpsc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +45,28 @@ impl Ready {
         self._read.as_ref().is_some_and(|r| r.cancel.is_cancelled())
     }
 }
+type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
+struct PoolWorker {
+    tx: mpsc::SyncSender<WorkerTask>,
+    handle: thread::JoinHandle<()>,
+}
+impl PoolWorker {
+    fn spawn(index: u64) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<WorkerTask>(1);
+        let handle = thread::Builder::new()
+            .name(format!("fm-read-pool-{index}"))
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })?;
+        Ok(Self { tx, handle })
+    }
+    fn shutdown(self) {
+        drop(self.tx);
+        let _ = self.handle.join();
+    }
+}
 struct Active {
     meta: JobMeta,
     slots: usize,
@@ -54,11 +76,19 @@ struct Active {
     expired: bool,
     scan: bool,
     trace: Trace,
-    thread: thread::JoinHandle<()>,
+    worker: PoolWorker,
+    finished: Arc<AtomicBool>,
+}
+impl Active {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire) || self.worker.handle.is_finished()
+    }
 }
 pub struct IoPool {
     next: u64,
+    next_worker: u64,
     active: HashMap<u64, Active>,
+    idle_workers: Vec<PoolWorker>,
     tx: mpsc::SyncSender<Ready>,
     rx: mpsc::Receiver<Ready>,
     // Completed speculative scans still own their IO/stage reservation until
@@ -74,7 +104,9 @@ impl IoPool {
         let (tx, rx) = mpsc::sync_channel(IO_SLOTS);
         Self {
             next: 0,
+            next_worker: 0,
             active: HashMap::new(),
+            idle_workers: Vec::with_capacity(IO_SLOTS),
             tx,
             rx,
             pending: Vec::new(),
@@ -133,44 +165,80 @@ impl IoPool {
         let trace=Trace::new(meta.id,ticket,work,cancel.clone(),scope);
         trace.event("read_requested",serde_json::json!({"slots":slots}));
         let worker_trace=trace.clone();
-        let thread = thread::Builder::new()
-            .name(format!("fm-read-{}", meta.id))
-            .spawn(move || {
-                let _trace=worker_trace.enter();
-                worker_trace.event("read_started",serde_json::json!({}));
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||read(meta)))
-                    .unwrap_or_else(|_| {
-                        Err("directory read worker panicked; private stage discarded".into())
-                    });
-                #[cfg(test)]
-                if matches!(&result,Ok(ReadResult::Scan(_))) {test_scan_result_gate(meta);}
-                worker_trace.event("read_worker_returned",match &result {
-                    Ok(_)=>serde_json::json!({"outcome":"ok","slots":slots}),
-                    Err(message)=>serde_json::json!({"outcome":"error","message":message,"slots":slots}),
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let task: WorkerTask = Box::new(move || {
+            let _trace=worker_trace.enter();
+            worker_trace.event("read_started",serde_json::json!({}));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||read(meta)))
+                .unwrap_or_else(|_| {
+                    Err("directory read worker panicked; private stage discarded".into())
                 });
-                let delivered = tx.send(Ready {
-                    meta,
-                    result,
-                    trace:worker_trace.clone(),
-                    _read: lease,
-                }).is_ok();
-                // A completed foreground root/scan must interrupt an older
-                // projection that began after the Open itself was consumed.
-                // This is only a scheduling hint. Actor ticket/job/generation
-                // validation still decides whether any result can be installed.
-                if delivered {if let Some((epoch,target))=foreground {
-                    if target.load(std::sync::atomic::Ordering::Acquire)==meta.ticket.session {
-                        epoch.fetch_add(1,std::sync::atomic::Ordering::Release);
-                    }
-                }}
-                // Enqueue before notifying. An unpark token survives a completion
-                // that races the actor entering its wait.
-                wake.unpark();
-            })
-            .map_err(|e| {
+            #[cfg(test)]
+            if matches!(&result,Ok(ReadResult::Scan(_))) {test_scan_result_gate(meta);}
+            worker_trace.event("read_worker_returned",match &result {
+                Ok(_)=>serde_json::json!({"outcome":"ok","slots":slots}),
+                Err(message)=>serde_json::json!({"outcome":"error","message":message,"slots":slots}),
+            });
+            let delivered = tx.send(Ready {
+                meta,
+                result,
+                trace:worker_trace.clone(),
+                _read: lease,
+            }).is_ok();
+            // A completed foreground root/scan must interrupt an older
+            // projection that began after the Open itself was consumed.
+            // This is only a scheduling hint. Actor ticket/job/generation
+            // validation still decides whether any result can be installed.
+            if delivered {if let Some((epoch,target))=foreground {
+                if target.load(std::sync::atomic::Ordering::Acquire)==meta.ticket.session {
+                    epoch.fetch_add(1,std::sync::atomic::Ordering::Release);
+                }
+            }}
+            // Enqueue before notifying. An unpark token survives a completion
+            // that races the actor entering its wait.
+            wake.unpark();
+            worker_finished.store(true, Ordering::Release);
+        });
+        let worker = loop {
+            if let Some(candidate) = self.idle_workers.pop() {
+                if !candidate.handle.is_finished() {
+                    break candidate;
+                }
+                candidate.shutdown();
+            } else {
+                self.next_worker += 1;
+                break PoolWorker::spawn(self.next_worker).map_err(|e| {
+                    trace.event("read_spawn_failed",read_failure::io_details(&e));
+                    read_failure::native("read.spawn",&failure_path,e)
+                })?;
+            }
+        };
+        if let Err(mpsc::TrySendError::Disconnected(task) | mpsc::TrySendError::Full(task)) = worker.tx.try_send(task) {
+            worker.shutdown();
+            self.next_worker += 1;
+            let fresh = PoolWorker::spawn(self.next_worker).map_err(|e| {
                 trace.event("read_spawn_failed",read_failure::io_details(&e));
                 read_failure::native("read.spawn",&failure_path,e)
             })?;
+            fresh.tx.send(task).map_err(|_| read_failure::product("read.spawn", &failure_path, "read worker channel closed"))?;
+            self.active.insert(
+                meta.id,
+                Active {
+                    meta,
+                    slots,
+                    cancel,
+                    started: Instant::now(),
+                    interrupted: false,
+                    expired: false,
+                    scan,
+                    trace,
+                    worker: fresh,
+                    finished,
+                },
+            );
+            return Ok(meta.id);
+        }
         self.active.insert(
             meta.id,
             Active {
@@ -182,7 +250,8 @@ impl IoPool {
                 expired: false,
                 scan,
                 trace,
-                thread,
+                worker,
+                finished,
             },
         );
         Ok(meta.id)
@@ -409,14 +478,25 @@ impl IoPool {
                 continue;
             }
             if let Some(job) = self.active.remove(&r.meta.id) {
-                // The result owns any staged native lease. The sender has returned.
-                let _ = job.thread.join();
+                Self::reclaim_worker(&mut self.idle_workers, job);
             }
             #[cfg(test)] test_scan_drained(r.meta);
             ready.push(r);
         }
         self.pending = retained;
         ready
+    }
+    fn reclaim_worker(idle_workers: &mut Vec<PoolWorker>, job: Active) {
+        // Ready was already sent immediately before `finished` is set; wait for the
+        // closure epilogue so the worker is parked on `rx.recv()` before reuse.
+        while !job.is_finished() {
+            thread::yield_now();
+        }
+        if !job.interrupted && !job.expired && !job.worker.handle.is_finished() && idle_workers.len() < IO_SLOTS {
+            idle_workers.push(job.worker);
+        } else {
+            job.worker.shutdown();
+        }
     }
     /// A sort change can move an unread branch ahead of all four reservations.
     /// Discard one completed speculative stage (never publish it out of order),
@@ -425,7 +505,7 @@ impl IoPool {
         let index=self.pending.iter().position(|r|r.meta.ticket==ticket && r.meta.work.is_some_and(|(_,depth)|depth!=0))?;
         let ready=self.pending.remove(index);let meta=ready.meta;
         ready.trace.event("read_result_discarded",serde_json::json!({"reason":"visible frontier reprioritized; work remains queued"}));
-        if let Some(job)=self.active.remove(&meta.id){let _=job.thread.join();}
+        if let Some(job)=self.active.remove(&meta.id){Self::reclaim_worker(&mut self.idle_workers, job);}
         drop(ready);
         Some(meta)
     }
@@ -434,7 +514,7 @@ impl IoPool {
         for job in self.active.values_mut() {
             // A result already enqueued must not expire merely because the actor
             // was busy publishing another view. Its ticket is still validated.
-            if !job.expired && !job.thread.is_finished() && deadline_reached(job.scan,job.started.elapsed(),job.trace.progress_age()) {
+            if !job.expired && !job.is_finished() && deadline_reached(job.scan,job.started.elapsed(),job.trace.progress_age()) {
                 job.expired = true;
                 job.trace.event("read_deadline",serde_json::json!({"idle_limit_ms":IO_DEADLINE.as_millis(),"scan_hard_limit_ms":SCAN_HARD_DEADLINE.as_millis(),"scan":job.scan,"elapsed_ms":job.started.elapsed().as_millis(),"idle_ms":job.trace.progress_age().as_millis()}));
                 job.cancel.cancel();
@@ -443,7 +523,7 @@ impl IoPool {
             if !job.interrupted && job.cancel.is_cancelled() {
                 job.interrupted = true;
                 // No promise that a redirector/driver honors cancellation.
-                let result=fm_platform_windows::cancel_thread_io(&job.thread);
+                let result=fm_platform_windows::cancel_thread_io(&job.worker.handle);
                 job.trace.event("read_cancel_io_returned",serde_json::json!({"error":result.as_ref().err().map(read_failure::io_details)}));
             }
         }
@@ -453,9 +533,12 @@ impl IoPool {
 impl Drop for IoPool {
     fn drop(&mut self) {
         if let Some(s)=&self.stages{s.close();}
+        for worker in self.idle_workers.drain(..) {
+            worker.shutdown();
+        }
         for job in self.active.values() {
             job.cancel.cancel();
-            let _ = fm_platform_windows::cancel_thread_io(&job.thread);
+            let _ = fm_platform_windows::cancel_thread_io(&job.worker.handle);
         }
     }
 }
@@ -601,10 +684,10 @@ mod tests {
             entered.unwrap();
             assert!(earlier_progress.is_empty());
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !pool.active[&id].thread.is_finished() && Instant::now() < deadline {
+            while !pool.active[&id].is_finished() && Instant::now() < deadline {
                 thread::yield_now();
             }
-            assert!(pool.active[&id].thread.is_finished());
+            assert!(pool.active[&id].is_finished());
             assert!(pool.drain().is_empty(), "Ready must wait for its progress");
             assert_eq!(pool.free_slots(), IO_SLOTS - 1);
 
@@ -634,8 +717,8 @@ mod tests {
             pool.submit(ticket,Some((RowId(row),-1)),cancel.clone(),||Err("owned speculative result".into())).unwrap();
         }
         let until=Instant::now()+Duration::from_secs(2);
-        while pool.active.values().any(|j|!j.thread.is_finished()) && Instant::now()<until {thread::yield_now();}
-        assert!(pool.active.values().all(|j|j.thread.is_finished()));
+        while pool.active.values().any(|j|!j.is_finished()) && Instant::now()<until {thread::yield_now();}
+        assert!(pool.active.values().all(|j|j.is_finished()));
         assert!(pool.drain_when(|_|false).is_empty());
         assert_eq!(pool.pending.len(),4);assert!(!pool.available());
         let ready=pool.drain_when(|r|r.meta.work.unwrap().0==RowId(1));
@@ -662,8 +745,8 @@ mod tests {
         let mut pool=IoPool::new();
         let id=pool.submit(Ticket{session:1,lane:Lane::Directory,generation:1},None,Cancel::default(),||Err("ready".into())).unwrap();
         let until=Instant::now()+Duration::from_secs(2);
-        while !pool.active[&id].thread.is_finished() && Instant::now()<until {thread::yield_now();}
-        assert!(pool.active[&id].thread.is_finished());
+        while !pool.active[&id].is_finished() && Instant::now()<until {thread::yield_now();}
+        assert!(pool.active[&id].is_finished());
         pool.active.get_mut(&id).unwrap().started-=Duration::from_secs(61);
         assert!(pool.deadlines().is_empty());
         let ready=pool.drain();assert_eq!(ready.len(),1);assert!(!ready[0].interrupted());
@@ -691,7 +774,7 @@ mod tests {
             let ticket=Ticket {session:1,lane:Lane::Directory,generation:1};
             pool.submit(ticket,None,Cancel::default(),||Err("completed owned read".into())).unwrap();
             // The worker has sent the result and unparked this actor before wait.
-            while pool.active.values().any(|job|!job.thread.is_finished()) {thread::yield_now();}
+            while pool.active.values().any(|job|!job.is_finished()) {thread::yield_now();}
             thread::park_timeout(Duration::from_secs(5));
             tx.send(pool.drain().len()).unwrap();
         });
@@ -761,8 +844,8 @@ mod tests {
             let mut pool=IoPool::new().with_foreground(epoch.clone(),target);
             pool.submit_guard(Ticket{session,lane:Lane::Directory,generation:1},None,Cancel::default(),None,1,Scope{path:"E:/owned/foreground".into(),operation,revision:None,query_generation:None},|_|Err("owned test result".into())).unwrap();
             let until=Instant::now()+Duration::from_secs(2);
-            while pool.active.values().any(|j|!j.thread.is_finished())&&Instant::now()<until {thread::yield_now();}
-            assert!(pool.active.values().all(|j|j.thread.is_finished()));
+            while pool.active.values().any(|j|!j.is_finished())&&Instant::now()<until {thread::yield_now();}
+            assert!(pool.active.values().all(|j|j.is_finished()));
             assert_eq!(epoch.load(Ordering::Acquire),if wanted{5}else{4});
             assert_eq!(pool.drain().len(),1);assert_eq!(pool.free_slots(),IO_SLOTS);
         }

@@ -405,12 +405,26 @@ impl LiveIndex {
         self.shared.stop.store(true, Ordering::Release);
         // Holding the mailbox lock orders the notification against going to sleep.
         self.shared.edit(|_| ());
-        for thread in &self.threads {
-            thread.thread().unpark();
-        }
+        // Index settings can reopen these stores as soon as shutdown returns.
+        // Keep ownership until the writer stops, and interrupt only journal readers.
+        let mut pending = std::mem::take(&mut self.threads);
         let mut panicked = false;
-        for thread in self.threads.drain(..) {
-            panicked |= thread.join().is_err();
+        while !pending.is_empty() {
+            pending = pending.into_iter().filter_map(|worker| {
+                if worker.is_finished() {
+                    panicked |= worker.join().is_err();
+                    return None;
+                }
+                worker.thread().unpark();
+                #[cfg(windows)]
+                if worker.thread().name().is_some_and(|name| name.starts_with("fm-ntfs-usn-")) {
+                    let _ = fm_platform_windows::cancel_thread_io(&worker);
+                }
+                Some(worker)
+            }).collect();
+            if !pending.is_empty() {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         if panicked {
             return Err("Native index worker stopped unexpectedly".into());

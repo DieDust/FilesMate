@@ -108,17 +108,34 @@ impl Browser{
    let multiple=ids.len()>1;
    let available:Vec<_>=self.collection.controller.persisted().items.iter()
        .filter(|i|ids.contains(&i.id)&&i.unavailable.is_none()).map(|i|i.file.clone()).collect();
+   let transfer_enabled = self.preferences.read(cx).prefs.transfer.enabled;
+   let is_single_file = !multiple && item.unavailable.is_none()
+       && self.collection.visual.get(&id).map_or(!item.file.path.is_dir(), |v| !v.directory);
+   let is_single_zip = is_single_file && crate::archive_extract::is_zip(&item.file.path);
    items=Vec::new();
-   if !multiple{items.push(Item::command(57101,"在文件夹中定位").enabled(item.unavailable.is_none()));}
-   items.push(Item::command(57102,"复制路径").enabled(available.len()==ids.len()));
+   if !multiple{
+    items.push(Item::command(57104, fm_settings::localization::tr("预览")).enabled(item.unavailable.is_none()));
+    items.push(Item::command(57101, fm_settings::localization::tr("在文件夹中定位")).enabled(item.unavailable.is_none()));
+   }
+   items.push(Item::command(57102, fm_settings::localization::tr("复制路径")).enabled(available.len()==ids.len()));
    if multiple {
-    items.push(Item::command(57202,"复制到当前目录").enabled(self.chrome_action_enabled("collection-copy",cx)));
-    items.push(Item::command(57203,"移动到当前目录").enabled(self.chrome_action_enabled("collection-move",cx)));
+    items.push(Item::command(57202, fm_settings::localization::tr("复制到当前目录")).enabled(self.chrome_action_enabled("collection-copy",cx)));
+    items.push(Item::command(57203, fm_settings::localization::tr("移动到当前目录")).enabled(self.chrome_action_enabled("collection-move",cx)));
+   }
+   if transfer_enabled && !available.is_empty() {
+    items.push(Item::command(57105, crate::transfer_ui::l10n("快速传送…", "快速傳送…", "Quick Transfer…", "クイック転送…"))
+        .enabled(available.len()==ids.len()));
+   }
+   if is_single_zip {
+    items.push(Item::command(57107, crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開")));
+   }
+   if is_single_file {
+    items.push(Item::command(57106, crate::transfer_ui::l10n("计算校验值…", "計算校驗值…", "Verify Checksum…", "チェックサムを計算…")));
    }
    items.push(Item::separator());
    items.push(Item::command(57103,if multiple{fm_settings::localization::tr("移除所选引用")}else{fm_settings::localization::tr("移除引用")})
        .enabled(self.collection.pending.is_none()));
-   for cmd in [57101,57102,57103,57202,57203]{
+   for cmd in [57101,57102,57103,57104,57105,57106,57107,57202,57203]{
     let binding=binding.clone();let ids=ids.clone();let files=available.clone();
     commands.insert(cmd,Rc::new(move|s,cx|{
      s.sync_collection(cx);
@@ -129,6 +146,19 @@ impl Browser{
      record(serde_json::json!({"event":"collection_row_command","id":binding.id,"command":cmd,"revision":binding.revision}));
      match cmd {
       57103=>s.apply_collection_reference_command(binding.revision,Command::Remove(ids.clone()),cx),
+      57104 if files.len()==1=>{s.preview_popup_for_file(files[0].clone(), false, cx);},
+      57105 if files.len()==ids.len()=>{
+       let paths = files.iter().map(|f| f.path.clone()).collect();
+       s.open_quick_send(paths, cx);
+      },
+      57106 if files.len()==1=>{
+       let path = files[0].path.clone();
+       let theme = s.theme.clone();
+       cx.defer(move |cx| crate::file_hash::open_dialog(path, theme, cx));
+      },
+      57107 if files.len()==1=>{
+       s.run_zip_extract(files[0].path.clone(), crate::archive_extract::ExtractMode::IntoSubfolder, cx);
+      },
       57202|57203=>s.collection_start(if cmd==57202{OperationKind::Copy}else{OperationKind::Move},false,CommandOrigin::Menu,cx),
       _ if files.len()==ids.len()=>{
        let origin=if s.accessibility_dispatch{CommandOrigin::Accessibility}else{CommandOrigin::Menu};
@@ -141,6 +171,8 @@ impl Browser{
    }
    icons.insert(57202,ui_catalog::Glyph::Copy.into());icons.insert(57203,ui_catalog::Glyph::Move.into());
    icons.insert(57101,Icon::Shared(ui_catalog::Glyph::Folder));icons.insert(57102,ui_catalog::Glyph::Copy.into());icons.insert(57103,ui_catalog::Glyph::Close.into());
+   icons.insert(57104,ui_catalog::Glyph::Preview.into());icons.insert(57105,ui_catalog::Glyph::Share.into());
+   icons.insert(57106,ui_catalog::Glyph::Info.into());icons.insert(57107,ui_catalog::Glyph::Files.into());
   }
   self.open_chrome_menu(Model::plain(items),icons,commands,anchor,w,cx);
   let popup=self.current_chrome_menu();self.collection.menu_popup=popup.as_ref().map(|p|p.entity_id());

@@ -9,8 +9,8 @@ use std::{
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -27,7 +27,24 @@ use windows::Win32::{
 const FLAG: &str = "--fm-system-icon-v1";
 pub const MAX_RESOURCE_BATCH: usize = 8;
 const MAX_BATCH_REQUEST: usize = MAX_REQUEST * MAX_RESOURCE_BATCH;
-static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
+const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(15);
+static CIRCUIT_EPOCH: OnceLock<Instant> = OnceLock::new();
+static CIRCUIT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn circuit_now_ms() -> u64 {
+    let base = CIRCUIT_EPOCH.get_or_init(Instant::now);
+    base.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn circuit_open() -> bool {
+    let until = CIRCUIT_UNTIL_MS.load(Ordering::Acquire);
+    until != 0 && circuit_now_ms() < until
+}
+
+fn trip_circuit() {
+    let until = circuit_now_ms().saturating_add(CIRCUIT_COOLDOWN.as_millis() as u64);
+    CIRCUIT_UNTIL_MS.store(until.max(1), Ordering::Release);
+}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn PeekNamedPipe(
@@ -76,12 +93,12 @@ struct Watchdog {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Watchdog {
-    fn start(job: Arc<Job>, query_cancel: Cancel) -> io::Result<Self> {
+    fn start(job: Arc<Job>, query_cancel: Cancel, timeout: Duration) -> io::Result<Self> {
         let (cancel, receive) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("fm-icon-deadline".into())
             .spawn(move || {
-                let deadline=Instant::now()+Duration::from_secs(2);
+                let deadline=Instant::now()+timeout;
                 loop {
                     if query_cancel.is_cancelled()||Instant::now()>=deadline {
                         let _=unsafe {TerminateJobObject(job.0,2)};break;
@@ -164,10 +181,15 @@ fn decode_batch(mut bytes: &[u8], keys: &[IconKey]) -> io::Result<Vec<Option<Pix
 fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, output_limit: usize,
     cancel: &Cancel) -> io::Result<Vec<u8>> {
     if cancel.is_cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"Icon request cancelled"));}
-    if CIRCUIT_OPEN.load(Ordering::Acquire) {
-        return Err(io::Error::other("Icon helper shutdown was not confirmed"));
+    if circuit_open() {
+        return Err(io::Error::other("Icon helper temporarily cooling down after slow termination"));
     }
-    let mut child = Command::new(std::env::current_exe()?)
+    let timeout = if kind == "resource-batch" {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(2)
+    };
+    let mut child = Command::new(crate::process_lifetime::preview_worker_executable()?)
         .arg(FLAG)
         .arg(kind)
         .arg(edge.to_string())
@@ -182,7 +204,7 @@ fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, outp
         Err(error) => {
             let _ = child.kill();
             if !stop_confirmed(&mut child) {
-                CIRCUIT_OPEN.store(true, Ordering::Release);
+                trip_circuit();
             }
             return Err(error);
         }
@@ -190,7 +212,7 @@ fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, outp
     let result = (|| {
         // A separate watchdog enforces the Job deadline even if a synchronous
         // pipe API blocks. At most one watchdog exists per broker worker.
-        let _watchdog = Watchdog::start(job.as_ref().unwrap().clone(),cancel.clone())?;
+        let _watchdog = Watchdog::start(job.as_ref().unwrap().clone(), cancel.clone(), timeout)?;
         if cancel.is_cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"Icon request cancelled before authorization"));}
         // Helper blocks before Shell lookup until it is inside the restrictive Job.
         let mut input=child.stdin.take().ok_or_else(||io::Error::other("Missing icon input"))?;
@@ -204,7 +226,7 @@ fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, outp
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("Missing icon output"))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + timeout;
         let mut frame = Vec::with_capacity(output_limit);
         loop {
             if cancel.is_cancelled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"Icon request cancelled"));}
@@ -249,19 +271,22 @@ fn exchange(kind: &str, edge: u16, extension: &str, request: Option<&[u8]>, outp
     })();
     // Closing the job kills a timed-out handler and denies descendant escape.
     if result.is_err() {
+        if let Some(job_ref) = &job {
+            let _ = unsafe { TerminateJobObject(job_ref.0, 2) };
+        }
         let _ = child.kill();
     }
     drop(job);
     if !stop_confirmed(&mut child) {
-        CIRCUIT_OPEN.store(true, Ordering::Release);
+        trip_circuit();
         return Err(io::Error::other(
-            "Icon helper termination unconfirmed; further launches disabled",
+            "Icon helper termination unconfirmed; cooling down briefly",
         ));
     }
     result
 }
 fn stop_confirmed(child: &mut Child) -> bool {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(2000);
     loop {
         if child.try_wait().ok().flatten().is_some() {
             return true;

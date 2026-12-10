@@ -2,7 +2,7 @@
 //! No forms, document actions, URI handlers, JavaScript or network callbacks are installed.
 use fm_contracts::LocatedFile;
 use serde::{Deserialize,Serialize};
-use std::{ffi::{c_void,c_char},io::{self,Read},os::windows::ffi::OsStrExt,ptr,time::{Duration,Instant}};
+use std::{cell::RefCell, ffi::{c_void,c_char}, io::{self,Read}, os::windows::ffi::OsStrExt, ptr, rc::Rc, time::{Duration,Instant}};
 
 pub const MAX_DOCUMENT_HITS: usize = 256;
 pub const MAX_DOCUMENT_HIT_RECTANGLES: usize = 64;
@@ -101,7 +101,24 @@ unsafe extern "C" fn read_block(param:*mut c_void,position:u32,buffer:*mut u8,co
     match read{Ok(Ok(()))=>1,Ok(Err(error))=>{source.fail(error);0},Err(_)=>{source.fail(bad("PDF source callback panicked"));0}}
 }
 
-pub struct Document {api:Api,doc:H,source:Box<FileSource>,pub pages:u32}
+thread_local! {
+    // Load and SHA-256-verify pdfium.dll at most once per worker process so
+    // persistent PDF preview sessions never re-hash 7.5 MiB on every page/tile.
+    static SHARED_API: RefCell<Option<Rc<Api>>> = const { RefCell::new(None) };
+}
+
+fn shared_api() -> io::Result<Rc<Api>> {
+    SHARED_API.with(|slot| {
+        if let Some(existing) = slot.borrow().as_ref() {
+            return Ok(existing.clone());
+        }
+        let loaded = Rc::new(Api::load()?);
+        *slot.borrow_mut() = Some(loaded.clone());
+        Ok(loaded)
+    })
+}
+
+pub struct Document {api:Rc<Api>,doc:H,source:Box<FileSource>,pub pages:u32}
 impl Drop for Document {fn drop(&mut self){unsafe{(self.api.close)(self.doc);}}}
 struct Page<'a>{doc:&'a Document,page:H}
 impl Drop for Page<'_>{fn drop(&mut self){unsafe{(self.doc.api.close_page)(self.page);}}}
@@ -111,13 +128,19 @@ impl Drop for TextPage<'_> {
 }
 impl Document {
     pub fn open(file:&LocatedFile)->io::Result<Self>{
-
+        Self::open_with_budget(file, Some(Duration::from_millis(2800)))
+    }
+    pub fn open_for_session(file:&LocatedFile)->io::Result<Self>{
+        Self::open_with_budget(file, None)
+    }
+    fn open_with_budget(file:&LocatedFile, budget: Option<Duration>)->io::Result<Self>{
         let lease=fm_platform_windows::source_lease(&file.path,false)?;
         if fm_platform_windows::identity(&lease)?!=file.id{return Err(bad("PDF identity changed"))}
         let length=lease.metadata()?.len();let address_length=crate::pdf_source::file_length(length)?;
-        let source=Box::new(FileSource{reader:std::sync::Mutex::new(crate::pdf_source::Source::new(lease,length,Some(Instant::now()+Duration::from_millis(2800)))?),failure:std::sync::Mutex::new(None)});
+        let deadline = budget.map(|d| Instant::now() + d);
+        let source=Box::new(FileSource{reader:std::sync::Mutex::new(crate::pdf_source::Source::new(lease,length,deadline)?),failure:std::sync::Mutex::new(None)});
         let mut access=FileAccess{length:address_length,get_block:Some(read_block),param:source.as_ref()as*const FileSource as*mut c_void};
-        let api=Api::load()?;let doc=unsafe{(api.load)(&mut access,ptr::null())};
+        let api=shared_api()?;let doc=unsafe{(api.load)(&mut access,ptr::null())};
         if doc.is_null(){source.check()?;return Err(bad("PDFium could not open PDF (encrypted or invalid document)"))}
         if let Err(error)=source.check(){unsafe{(api.close)(doc)};return Err(error);}
         let pages=unsafe{(api.count)(doc)};

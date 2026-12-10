@@ -1182,10 +1182,15 @@ impl WindowsDragDropHandler {
 impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     fn DragEnter(&self,pdataobj:windows::core::Ref<IDataObject>,keys:MODIFIERKEYS_FLAGS,pt:&POINTL,effect:*mut DROPEFFECT)->windows::core::Result<()> {
         let data=pdataobj.ok()?;self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
-        let mut paths=external_drop_paths(data);let allowed=unsafe{(*effect).0};
+        let allowed=unsafe{(*effect).0};
         self.3.borrow_mut().take();
         self.4.borrow_mut().take();
-        if paths.is_none() && allowed & 1 != 0 && virtual_attachments::offered(data) {
+        // When a drag source advertises FileGroupDescriptor (7-Zip, WinRAR,
+        // Explorer ZIP, Outlook), avoid calling GetData(CF_HDROP) during hover
+        // because delayed-render archive sources extract on GetData(CF_HDROP).
+        let prefer_virtual = allowed & 1 != 0 && virtual_attachments::offered_descriptors(data);
+        let mut paths = if prefer_virtual { None } else { external_drop_paths(data) };
+        if paths.is_none() && allowed & 1 != 0 && (prefer_virtual || virtual_attachments::offered(data)) {
             let source = data.clone();
             *self.3.borrow_mut() = Some(data.clone());
             *self.4.borrow_mut() = Some(ExternalAttachments::new(move |staging| virtual_attachments::materialize(&source, staging)));

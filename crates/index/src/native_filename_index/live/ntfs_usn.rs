@@ -668,6 +668,9 @@ pub(super) fn run_drive_usn_watcher(index: usize, scope: &Scope, shared: &Shared
                         }
                     }
                 }
+                Err(_) if shared.stopped() => {
+                    break;
+                }
                 Err(err) if is_journal_gap(&err) => {
                     request_mft_rebuild(shared, index);
                     break;

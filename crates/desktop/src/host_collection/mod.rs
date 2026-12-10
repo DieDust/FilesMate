@@ -61,7 +61,7 @@ pub fn reconcile_receipts(changes:&[fm_application::LocationChange],cx:&mut App)
 }
 impl Browser {
     fn collection_available(&self) -> bool {
-        self.is_primary && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Recycle)
+        self.is_primary && matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search | TabKind::Recycle)
     }
     pub(super) fn sync_collection(&mut self,cx:&App) {
         let latest=&self.preferences.read(cx).prefs.collection;
@@ -91,6 +91,18 @@ impl Browser {
         self.collection.set_open(open, true);
         cx.notify();
     }
+    fn collection_source(&self) -> Option<(Ticket, u64)> {
+        let tab = &self.tabs[self.active];
+        let view = tab.view.as_ref()?;
+        if !matches!(tab.kind, TabKind::Directory | TabKind::Search)
+            || tab.unavailable || tab.sleeping || tab.relocating
+            || tab.directory_ticket != Some(view.ticket)
+            || !tab.session.accepts(view.ticket)
+        {
+            return None;
+        }
+        Some((view.ticket, view.revision))
+    }
     fn collection_target(&self)->Option<Target> {
         let tab=&self.tabs[self.active];let view=tab.view.as_ref()?;
         if tab.kind!=TabKind::Directory || tab.unavailable || tab.sleeping || tab.relocating
@@ -105,11 +117,12 @@ impl Browser {
     }
     pub(super) fn collection_action_state(&self,key:&str,cx:&App)->ui_catalog::CommandState {
         let ready=self.collection_target().is_some();
+        let source_ready=self.collection_source().is_some();
         let selected=!self.collection.controller.selection().selected.is_empty();
         let idle=self.collection.pending.is_none();
         let enabled=match key {
             "collection"=>self.collection_available(),
-            "collection-add"=>ready && idle && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected>0 && v.selected<=fm_settings::collection::ITEM_LIMIT),
+            "collection-add"=>source_ready && idle && self.tabs[self.active].view.as_ref().is_some_and(|v|v.selected>0 && v.selected<=fm_settings::collection::ITEM_LIMIT),
             "collection-remove"=>idle && selected,
             "collection-clear"=>idle && !self.collection.controller.persisted().items.is_empty(),
             "collection-copy"|"collection-move"=>ready && self.collection.controller.has_available_selection()
@@ -129,18 +142,37 @@ impl Browser {
     }
     pub(super) fn collect_selected(&mut self,cx:&mut Context<Self>) {
         if !self.chrome_action_enabled("collection-add",cx){return;}
-        let Some(target)=self.collection_target() else{return;};
+        let Some((ticket, view_revision))=self.collection_source() else{return;};
         let revision=self.preferences.read(cx).prefs.collection.revision;
-        self.capture_action(CapturedAction::Collection{ticket:target.ticket,view_revision:target.revision,revision},cx);
+        self.capture_action(CapturedAction::Collection{ticket,view_revision,revision},cx);
     }
     pub(super) fn finish_collect(&mut self,ticket:Ticket,view_revision:u64,revision:u64,files:Vec<LocatedFile>,cx:&mut Context<Self>) {
-        if !self.collection_target().is_some_and(|t|t.ticket==ticket && t.revision==view_revision) {
+        if !self.collection_source().is_some_and(|(t, rev)| t == ticket && rev == view_revision) {
             self.operation_error(fm_settings::localization::tr("目录选择已变化，未加入收纳").into(),cx);return;
         }
         let mut next=self.preferences.read(cx).prefs.collection.clone();
         match next.command(revision,Command::Add(files)) {
             Ok(_)=>{if self.collection_commit(revision,next,cx){self.collection.set_open(true, true);}}
             Err(error)=>self.operation_error(error,cx),
+        }
+    }
+    pub(crate) fn collect_located_files(&mut self, files: Vec<LocatedFile>, cx: &mut Context<Self>) {
+        if files.is_empty() || self.collection.pending.is_some() { return; }
+        let revision = self.preferences.read(cx).prefs.collection.revision;
+        let mut next = self.preferences.read(cx).prefs.collection.clone();
+        match next.command(revision, Command::Add(files)) {
+            Ok(_) => {
+                if self.collection_commit(revision, next, cx) {
+                    if self.collection_available() {
+                        self.collection.set_open(true, true);
+                    }
+                    self.operation_notice(
+                        crate::transfer_ui::l10n("已加入收纳栏", "已加入收納列", "Added to Collection", "コレクションに追加しました").into(),
+                        cx,
+                    );
+                }
+            }
+            Err(error) => self.operation_error(error, cx),
         }
     }
     fn remove_collection_references(&mut self,revision:u64,cx:&mut Context<Self>) {

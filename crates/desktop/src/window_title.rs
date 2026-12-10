@@ -40,9 +40,14 @@ fn visible_page_label(compat_open: bool, tag_page: Option<&str>, tab_page: &str)
     tag_page.unwrap_or(tab_page).into()
 }
 impl Tab {
-    pub(crate) fn page_label(&self, cx: &App) -> String {
+    pub(crate) fn default_page_label(&self, cx: &App) -> String {
         let search = self.search_page.as_ref().map(|binding| binding.editor.read(cx).title(cx));
         page_label(self.kind, &self.session.directory, search.as_deref())
+    }
+    pub(crate) fn page_label(&self, cx: &App) -> String {
+        self.custom_title
+            .clone()
+            .unwrap_or_else(|| self.default_page_label(cx))
     }
 }
 impl Browser {

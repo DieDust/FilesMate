@@ -3,6 +3,31 @@
 use fm_contracts::Cancel;
 use serde::{Deserialize, Serialize};
 #[path="zip_names.rs"] mod zip_names;
+
+/// Decode a ZIP central-directory entry filename using the same EFS UTF-8,
+/// Info-ZIP Unicode Path Extra Field (`0x7075`), and Windows Chinese GBK/CP936
+/// compatibility rules used by ZIP preview.
+pub fn decode_zip_entry_name(raw_name: &[u8], flags: u16, extra_field: &[u8]) -> std::io::Result<String> {
+    let name_crc = zip_names::crc32(raw_name);
+    let mut unicode_name = None;
+    let mut pos = 0usize;
+    while pos + 4 <= extra_field.len() {
+        let header_id = u16::from_le_bytes([extra_field[pos], extra_field[pos + 1]]);
+        let length = u16::from_le_bytes([extra_field[pos + 2], extra_field[pos + 3]]) as usize;
+        let data_start = pos + 4;
+        if data_start + length > extra_field.len() {
+            break;
+        }
+        if header_id == 0x7075
+            && let Some(name) = zip_names::unicode_field(&extra_field[data_start..data_start + length], name_crc)?
+        {
+            unicode_name = Some(name);
+            break;
+        }
+        pos = data_start + length;
+    }
+    zip_names::decode(raw_name, flags, unicode_name, zip_names::local_code_page())
+}
 use std::{fs, io::{self, Read, Seek, SeekFrom}, path::Path, time::{Duration, Instant}};
 
 pub const ROW_LIMIT: usize = 128;

@@ -81,6 +81,8 @@ pub struct FileNavigation {
     pub index: usize,
     pub total: usize,
     pub playlist_rows: std::rc::Rc<[(LocatedFile, usize)]>,
+    /// When previewing an image, lists only same-type image rows `(file, view_index)` in view order.
+    pub image_rows: std::rc::Rc<[(LocatedFile, usize)]>,
     pub select: std::rc::Rc<dyn Fn(usize, &mut App)>,
 }
 impl FileNavigation {
@@ -88,12 +90,41 @@ impl FileNavigation {
         if &self.file == file {
             return Some(self.index);
         }
-        self.playlist_rows
+        self.image_rows
             .iter()
+            .chain(self.playlist_rows.iter())
             .find_map(|(candidate, index)| (candidate == file).then_some(*index))
     }
 
+    fn image_position(&self, file: &LocatedFile) -> Option<(usize, usize)> {
+        if self.image_rows.is_empty() {
+            return None;
+        }
+        let pos = self
+            .image_rows
+            .iter()
+            .position(|(candidate, idx)| candidate == file || (file == &self.file && *idx == self.index))?;
+        Some((pos, self.image_rows.len()))
+    }
+
+    fn display_total(&self) -> usize {
+        if !self.image_rows.is_empty() {
+            self.image_rows.len()
+        } else {
+            self.total
+        }
+    }
+
     fn neighbor(&self, index: usize, forward: bool) -> Option<usize> {
+        if !self.image_rows.is_empty() {
+            let pos = self.image_rows.iter().position(|(_, idx)| *idx == index)?;
+            let next_pos = if forward {
+                pos.checked_add(1).filter(|p| *p < self.image_rows.len())?
+            } else {
+                pos.checked_sub(1)?
+            };
+            return Some(self.image_rows[next_pos].1);
+        }
         if forward {
             index.checked_add(1).filter(|next| *next < self.total)
         } else {
@@ -1224,8 +1255,8 @@ impl PreviewWindow {
                         snapshot.sample.clone(),
                         cx,
                     );
-                } else if let Some(file) = &selection.read(cx).file {
-                    self.gallery = None;
+                } else if let Some(file) = selection.read(cx).file.clone() {
+                    self.clear_gallery(cx);
                     // The list notification can precede the selected-file controller.
                     if self.shared_data.is_some() && !self.data_selection.as_ref().is_some_and(|bound|
                         bound.file.volume == file.id.volume
@@ -1235,13 +1266,13 @@ impl PreviewWindow {
                         cx.notify();
                         return;
                     }
-                    if self.aggregate || !self.available || *file != self.file
-                        || self.pdf_page_size.is_some() && self.pdf_binding.as_ref() != Some(&self.pdf_file_binding(file, cx)) {
-                        if self.file != *file { self.steady_navigation = true; }
-                        self.capture(file.clone(), cx);
+                    if self.aggregate || !self.available || file != self.file
+                        || self.pdf_page_size.is_some() && self.pdf_binding.as_ref() != Some(&self.pdf_file_binding(&file, cx)) {
+                        if self.file != file { self.steady_navigation = true; }
+                        self.capture(file, cx);
                     }
                 } else {
-                    self.gallery = None;
+                    self.clear_gallery(cx);
                     self.invalidate(UiText::message("当前选择已不可用"), cx);
                     cx.notify();
                 }
@@ -1283,7 +1314,7 @@ impl PreviewWindow {
         self.selection_subscription = Some(cx.observe(&source, |s, selection, cx| s.selection_changed(&selection, cx)));
         self.selection = source.clone();
         self.navigation = None;
-        self.gallery = None;
+        self.clear_gallery(cx);
         self.steady_navigation = false;
         if self.data_selection.is_none() {
             self.invalidate(UiText::message("当前选择已不可用"), cx);
@@ -1803,7 +1834,7 @@ impl PreviewWindow {
         self.cancel_preview();
         self.stop_loading();
         self.clear_preview_payload(cx);
-        self.gallery = None;
+        self.clear_gallery(cx);
         self.clear_image_detail(cx);
         self.reset_pdf(cx);
         self.session.cancel(Lane::Directory);
@@ -1820,6 +1851,13 @@ impl PreviewWindow {
             record(serde_json::json!({"event":"preview_return_focus_skipped","reason":"preview_inactive"}));
         }
     }
+    fn clear_gallery(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut gallery) = self.gallery.take() {
+            for picture in std::mem::take(&mut gallery.pictures).into_iter().flatten() {
+                cx.drop_image(picture, None);
+            }
+        }
+    }
     fn summary(
         &mut self,
         primary: Option<LocatedFile>,
@@ -1828,6 +1866,7 @@ impl PreviewWindow {
         cx: &mut Context<Self>,
     ) {
         self.drain_size_memory(cx);
+        self.clear_gallery(cx);
         self.invalidate(String::new(), cx);
         if let Some(file) = &primary {
             self.file = file.clone();
@@ -3127,10 +3166,13 @@ impl PreviewWindow {
         if let Some(pos) = self.gallery.as_ref().and_then(gallery::Gallery::position) {
             return (pos.1 > 1).then_some(pos);
         }
-        self.navigation
-            .as_ref()
-            .filter(|nav| nav.total > 1)
-            .and_then(|nav| nav.index_for(&self.file).map(|index| (index + 1, nav.total)))
+        let nav = self.navigation.as_ref()?;
+        if let Some((pos, total)) = nav.image_position(&self.file) {
+            return (total > 1).then_some((pos + 1, total));
+        }
+        (nav.total > 1)
+            .then(|| nav.index_for(&self.file).map(|index| (index + 1, nav.total)))
+            .flatten()
     }
 
     fn header_zoom_pill(
@@ -4250,7 +4292,7 @@ impl Render for PreviewWindow {
             actions.push(common_header::action_divider(&t));
         }
         if !image_metadata && (self.gallery.as_ref().and_then(gallery::Gallery::position).is_some()
-            || self.navigation.as_ref().is_some_and(|nav| nav.total > 1 && nav.index_for(&self.file).is_some())) {
+            || self.navigation.as_ref().is_some_and(|nav| nav.display_total() > 1 && nav.index_for(&self.file).is_some())) {
             actions.push(self.button(77, tr("上一个文件"), 5, &frame, cx).into_any_element());
             actions.push(self.button(78, tr("下一个文件"), 6, &frame, cx).into_any_element());
         }

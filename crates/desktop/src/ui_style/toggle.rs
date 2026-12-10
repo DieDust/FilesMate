@@ -27,7 +27,7 @@ pub(crate) fn track(id: u64, checked: bool, enabled: bool, dimensions: [f32; 4],
             let fill = super::blend(theme.accent, theme.raised, if enabled { value } else { 0. });
             let border = if enabled { super::blend(theme.accent, theme.border, value) } else { theme.disabled };
             window.paint_quad(fill_quad(bounds, &theme, fill, border, height));
-            let ink = if enabled { super::blend(theme.panel, theme.muted, value) } else { theme.disabled };
+            let ink = if enabled { super::blend(theme.on_accent, theme.muted, value) } else { theme.disabled };
             let travel = (width - thumb - padding * 2.).max(0.);
             let knob = Bounds::new(point(bounds.left() + px(padding + value * travel),
                 bounds.top() + px((height - thumb) * 0.5)), size(px(thumb), px(thumb)));

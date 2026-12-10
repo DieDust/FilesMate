@@ -36,8 +36,37 @@ incremental = false
 [profile.release]
 opt-level = 2
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
 incremental = false
+
+# Keep maximum throughput on hot indexing, directory enumeration, SQLite, and image codecs
+# while optimizing large UI/protocol crates for smaller `.text` and better i-cache locality.
+[profile.release.package.fm-index]
+opt-level = 3
+[profile.release.package.fm-directory]
+opt-level = 3
+[profile.release.package.fm-platform-windows]
+opt-level = 3
+[profile.release.package.fm-preview]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }

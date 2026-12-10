@@ -35,7 +35,7 @@ impl Browser {
             self.preferences.read(cx).prefs.context_menu.third_party,
             ShellBridge::default(),
             ShellShape::NotQueried,
-        ).with_tag_editor().with_organization(self.tabs[self.active].kind==crate::TabKind::Directory).with_lock_owners())
+        ).with_tag_editor().with_organization(matches!(self.tabs[self.active].kind, crate::TabKind::Directory | crate::TabKind::Search)).with_lock_owners())
     }
     /// Caller rebuilds current from this panel and its pending-selection/menu epochs;
     /// never pass the model's captured context back as the live context. Existing

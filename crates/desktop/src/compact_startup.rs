@@ -17,6 +17,7 @@ pub(crate) fn start(cx:&mut App,ready:impl FnOnce(&mut App)->Result<(),String>+'
   titlebar:Some(TitlebarOptions{title:Some("FilesMate experimental startup".into()),..Default::default()}),
   ..Default::default()
  },move |window,cx|{
+  crate::ui_scale::observe(window, cx);
   window.on_window_should_close(cx,move |_,cx|{close.set(true);crate::compact_owner::emergency_cancel(cx);false});
   cx.new(|_|Starting{message:"Opening the explicitly selected source. Close to cancel.".into()})
  }).map_err(|e|{crate::compact_owner::emergency_cancel(cx);e.to_string()})?;

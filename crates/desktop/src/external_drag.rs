@@ -54,6 +54,9 @@ impl Global for TransferDrop {}
 
 /// Remember an OLE drop that was consumed by our own transfer surface.
 pub(crate) fn transfer_drop_paths(paths: &ExternalPaths, cx: &mut App) -> Vec<PathBuf> {
+    if paths.move_transfer().is_some() {
+        return Vec::new();
+    }
     let paths = paths.paths().to_vec();
     if fm_platform_windows::native_drag::is_active() && !paths.is_empty() {
         cx.set_global(TransferDrop(paths.iter().map(|path| fm_contracts::path_key(path)).collect()));
@@ -117,6 +120,17 @@ impl CaptureBinding {
 impl Browser {
     pub(crate) fn bind_native_drag_press(&self,source:&FileDrag,owner:u64){
         source.native_press.borrow_mut().take();
+        if let FileDragSource::Collection(reference) = &source.source {
+            if !source.claim.valid() { return; }
+            if let Some(press) = self.item_interaction.drag_press() {
+                let files = reference.files().to_vec();
+                if !files.is_empty() {
+                    let ticket = Ticket { session: 0, lane: Lane::Directory, generation: 0 };
+                    *source.native_press.borrow_mut() = Some(BoundPress { owner, ticket, query_generation: 0, press, files });
+                }
+            }
+            return;
+        }
         let FileDragSource::Directory{ticket,revision,selection_revision,one,..}=&source.source else{return;};
         let tab=&self.tabs[self.active];
         if !source.claim.valid()||self.selection_intent_pending()||!tab.directory_projection_current()
@@ -243,9 +257,62 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let FileDragSource::Collection(reference) = &source.source {
+            if source.count == 0
+                || !source.claim.available()
+                || !reference.current(cx)
+                || !fm_platform_windows::native_drag::left_button_down()
+                || self.session_closing.is_some()
+                || self.native_drag.is_some()
+                || !self.operations.read(cx).shell_available()
+            {
+                return;
+            }
+            let capture = source.native_press.borrow();
+            let Some(bound) = capture.as_ref() else { return; };
+            let Some(press) = bound.press_for(cx.entity_id().as_u64(), bound.ticket, &self.item_interaction) else { return; };
+            let files = reference.files().to_vec();
+            if files.is_empty() || !fm_platform_windows::native_drag::ensure_capture(self.native_handle) {
+                return;
+            }
+            let h = self.operations.read(cx);
+            let roots = h.roots.clone();
+            let user_operations = h.user_operations;
+            if !source.claim.take() {
+                return;
+            }
+            let preview = source.preview.borrow().upgrade();
+            let source_cancel = Cancel::default();
+            let press_cancel = press.cancel.clone();
+            let handoff = if user_operations {
+                fm_platform_windows::native_drag::start_captured_guarded_with_preview(
+                    self.native_handle, files, press_cancel, source_cancel, preview,
+                )
+            } else {
+                fm_platform_windows::native_drag::start_guarded_with_preview(
+                    self.native_handle, files, roots, press_cancel, source_cancel, preview,
+                )
+            };
+            drop(capture);
+            match handoff {
+                Ok(task) => {
+                    if cx.has_global::<TransferDrop>() {
+                        cx.remove_global::<TransferDrop>();
+                    }
+                    self.native_drag = Some(task);
+                    let owner = cx.weak_entity();
+                    let wh = window.window_handle();
+                    cx.defer(move |cx| {
+                        if owner.upgrade().is_some_and(|owner| owner.read(cx).item_interaction.accepts_drag_press(&press)) {
+                            let _ = wh.update(cx, |_, window, cx| cx.stop_active_drag(window));
+                        }
+                    });
+                }
+                Err(e) => self.operation_error(e, cx),
+            }
+            return;
+        }
         let FileDragSource::Directory { client, ticket, revision, selection_revision, one } = &source.source else {
-            // Keep the internal gesture for GPUI to forward to another FilesMate
-            // window. A release over desktop space naturally ends the drag.
             return;
         };
         if source.count == 0 || !source.claim.available() || !fm_platform_windows::native_drag::left_button_down() {

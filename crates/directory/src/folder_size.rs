@@ -117,9 +117,10 @@ fn open_frame(directory: &LocatedFile, depth: u16) -> Result<Frame, Failure> {
     if fm_platform_windows::identity(&lease).map_err(|e| Failure::native(Stage::Identity, path, e))? != directory.id {
         return Err(Failure::product(Stage::Identity, path, "目录身份已变化，请刷新后重新统计"));
     }
-    let entry = fm_platform_windows::inspect(&directory.path)
+    let meta = lease
+        .metadata()
         .map_err(|e| Failure::native(Stage::Inspect, path, e))?;
-    if entry.file.id != directory.id || !entry.is_dir || entry.is_link {
+    if !meta.is_dir() || is_reparse_point(&meta) {
         return Err(Failure::product(Stage::Identity, path, "目标不是原目录，或属于不跟随的重解析点"));
     }
     let entries = std::fs::read_dir(&directory.path)
@@ -130,6 +131,27 @@ fn open_frame(directory: &LocatedFile, depth: u16) -> Result<Frame, Failure> {
         depth,
         path: directory.path.clone(),
     })
+}
+fn open_child_frame(path: &std::path::Path, depth: u16) -> Result<Option<Frame>, Failure> {
+    let lease = fm_platform_windows::directory_lease(path)
+        .map_err(|e| Failure::native(Stage::DirectoryLease, Some(path), e))?;
+    let meta = lease
+        .metadata()
+        .map_err(|e| Failure::native(Stage::Inspect, Some(path), e))?;
+    if is_reparse_point(&meta) {
+        return Ok(None);
+    }
+    if !meta.is_dir() {
+        return Err(Failure::product(Stage::Identity, Some(path), "目录身份已变化，请刷新后重新统计"));
+    }
+    let entries = std::fs::read_dir(path)
+        .map_err(|e| Failure::native(Stage::Enumerate, Some(path), e))?;
+    Ok(Some(Frame {
+        _lease: lease,
+        entries,
+        depth,
+        path: path.to_path_buf(),
+    }))
 }
 pub fn measure(directory: &LocatedFile, cancel: &Cancel, limits: Limits) -> Measurement {
     measure_observed(directory,cancel,limits,&[],&mut |_|{})
@@ -192,18 +214,20 @@ fn measure_observed_inner(directory:&LocatedFile,cancel:&Cancel,limits:Limits,ex
     result.directories = 1;
     let mut visited = 0;let mut reported=Instant::now();observe(&result);
     while !stack.is_empty() {
-        let now = Instant::now();
-        if visited > 0 && now.duration_since(reported) >= Duration::from_millis(100) {
-            observe(&result);
-            reported = now;
-        }
-        if cancel.is_cancelled() {
-            result.status = Status::Cancelled;
-            break;
-        }
-        if now.duration_since(started) >= limits.duration {
-            result.issue(Failure::product(Stage::TimeBudget, Some(&directory.path), "已达到统计时间限制，结果尚不完整"));
-            break;
+        if visited & 127 == 0 {
+            let now = Instant::now();
+            if visited > 0 && now.duration_since(reported) >= Duration::from_millis(100) {
+                observe(&result);
+                reported = now;
+            }
+            if cancel.is_cancelled() {
+                result.status = Status::Cancelled;
+                break;
+            }
+            if now.duration_since(started) >= limits.duration {
+                result.issue(Failure::product(Stage::TimeBudget, Some(&directory.path), "已达到统计时间限制，结果尚不完整"));
+                break;
+            }
         }
         if visited >= limits.entries {
             result.issue(Failure::product(Stage::EntryBudget, Some(&directory.path), "已达到条目数量限制，结果尚不完整"));
@@ -250,26 +274,14 @@ fn measure_observed_inner(directory:&LocatedFile,cancel:&Cancel,limits:Limits,ex
                 result.issue(Failure::product(Stage::DepthBudget, Some(&path), "已达到目录深度限制，结果尚不完整"));
                 continue;
             }
-            let entry = match fm_platform_windows::inspect(&path) {
-                Ok(entry) => entry,
-                Err(error) => {
-                    result.issue(Failure::native(Stage::Inspect, Some(&path), error));
-                    continue;
-                }
-            };
-            if entry.is_link {
-                result.skipped_links += 1;
-                result.status = Status::Partial;
-                continue;
-            }
-            if !entry.is_dir {
-                result.issue(Failure::product(Stage::Identity, Some(&path), "目录身份已变化，请刷新后重新统计"));
-                continue;
-            }
-            match open_frame(&entry.file, depth + 1) {
-                Ok(frame) => {
+            match open_child_frame(&path, depth + 1) {
+                Ok(Some(frame)) => {
                     result.directories += 1;
                     stack.push(frame);
+                }
+                Ok(None) => {
+                    result.skipped_links += 1;
+                    result.status = Status::Partial;
                 }
                 Err(error) => result.issue(error),
             }

@@ -26,6 +26,9 @@ const COMPRESS_ID: u64 = 56804;
 const SEND_TO_DEVICE_MENU_ID: u64 = 56805;
 const SEND_QUICK_PANEL_ID: u64 = 56806;
 const SEND_QR_WEB_ID: u64 = 56807;
+const EXTRACT_SUBFOLDER_ID: u64 = 56808;
+const EXTRACT_CURRENT_ID: u64 = 56809;
+const FILE_HASH_ID: u64 = 56810;
 const SEND_TARGET_SLOTS: u64 = 4; // +0 default inbox, +1 recent[0], +2 recent[1], +3 open Hub folder picker
 const SEND_TARGET_MAX: u64 = 16;
 const SEND_PEER_BASE_ID: u64 = 56820; // 56820..56884
@@ -1212,7 +1215,7 @@ impl Browser {
                 // Same actor selection; local routes still recapture current revision before execution.
                 let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,
                     ShellBridge::default(),ShellShape::NeedsNative).with_tag_editor()
-                    .with_organization(self.tabs[self.active].kind==TabKind::Directory).with_lock_owners();
+                    .with_organization(matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search)).with_lock_owners();
                 let result=self.dispatch_file_context_command(&model,command,current,cx);
                 record(serde_json::json!({"event":"file_context_dispatch","key":command.spec().key,"accepted":result.is_ok(),"error":result.as_ref().err().map(|e|format!("{e:?}"))}));
                 self.close_file_context(cx);
@@ -1433,7 +1436,7 @@ impl Browser {
         }
         let shell_snapshot = snapshot.cloned();
         let shell_branches = if shell_snapshot.is_some() { controller.branches().clone() } else { Default::default() };
-        let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,bridge,ShellShape::NeedsNative).with_tag_editor().with_organization(self.tabs[self.active].kind==TabKind::Directory).with_lock_owners();
+        let model=MenuModel::new(current,self.preferences.read(cx).prefs.context_menu.third_party,bridge,ShellShape::NeedsNative).with_tag_editor().with_organization(matches!(self.tabs[self.active].kind, TabKind::Directory | TabKind::Search)).with_lock_owners();
         if let Some(snapshot)=&shell_snapshot {
             use crate::shell_ui::context_menu::editor::{library_sources, library_icons};
             let labels=snapshot.items.iter().filter(|i|!i.separator&&!i.label.trim().is_empty()).map(|i|i.label.clone()).collect::<Vec<_>>();
@@ -1576,20 +1579,43 @@ impl Browser {
             captured_model.items.push(Item::command(COMPRESS_ID, label)
                 .enabled(enabled).disabled_reason((!enabled).then(|| fm_settings::localization::tr(reason).into())));
         }
+        if current.selected == 1 && !current.selection_pending && !current.selected_unavailable && current.selected_directories == 0 {
+            let single_path = self.file_context.files.first().map(|f| &f.path)
+                .or_else(|| self.tabs[self.active].primary.as_ref().map(|(_, f)| &f.path));
+            if let Some(path) = single_path {
+                if crate::archive_extract::is_zip(path) {
+                    captured_model.items.push(Item::command(
+                        EXTRACT_SUBFOLDER_ID,
+                        crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開"),
+                    ));
+                    captured_model.items.push(Item::command(
+                        EXTRACT_CURRENT_ID,
+                        crate::transfer_ui::l10n("解压到当前文件夹", "解壓到目前資料夾", "Extract Here", "ここに展開"),
+                    ));
+                }
+                captured_model.items.push(Item::command(
+                    FILE_HASH_ID,
+                    crate::transfer_ui::l10n("计算校验值 (MD5 / SHA)…", "計算校驗值 (MD5 / SHA)…", "Verify Checksum (MD5 / SHA)…", "チェックサムを計算 (MD5 / SHA)…"),
+                ));
+            }
+        }
         let mut send_extra_icons: Vec<(u64, chrome_ui::Icon)> = Vec::new();
         if current.selected > 0
-            && self.is_primary
             && !self.is_picker()
             && prefs.prefs.transfer.enabled
         {
             let tp = &prefs.prefs.transfer;
             let mut send_children = Vec::new();
+            let shared_peers = if self.transfer_ui.service.is_some() {
+                self.transfer_ui.snapshot.peers.clone()
+            } else {
+                crate::transfer_ui::shared_transfer_handle()
+                    .map(|h| h.snapshot().peers)
+                    .unwrap_or_default()
+            };
 
             // 1. Online / trusted LAN peers (FilesMate peers get nested folder destinations!)
-            for (idx, peer) in self
-                .transfer_ui
-                .snapshot
-                .peers
+            for (idx, peer) in shared_peers
                 .iter()
                 .take(SEND_TARGET_MAX as usize)
                 .enumerate()
@@ -1760,6 +1786,9 @@ impl Browser {
         let mut icons=std::collections::BTreeMap::new();
         icons.insert(SEARCH_MENU_ID, Glyph::Search.into());
         icons.insert(COMPRESS_ID, Glyph::Files.into());
+        icons.insert(EXTRACT_SUBFOLDER_ID, Glyph::Files.into());
+        icons.insert(EXTRACT_CURRENT_ID, Glyph::Folder.into());
+        icons.insert(FILE_HASH_ID, Glyph::Info.into());
         icons.insert(SEND_TO_DEVICE_MENU_ID, Glyph::Share.into());
         icons.insert(SEND_QR_WEB_ID, Glyph::QrCode.into());
         icons.insert(SEND_QUICK_PANEL_ID, Glyph::Share.into());
@@ -1854,15 +1883,40 @@ impl Browser {
                 self.selected_local_paths_for_transfer()
             }
         };
+        if matches!(id, EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID) {
+            let paths = context_paths();
+            self.close_file_context(cx);
+            if let Some(path) = paths.into_iter().next() {
+                if !self.is_primary {
+                    self.quick_dismiss(false, cx);
+                }
+                match id {
+                    EXTRACT_SUBFOLDER_ID => self.run_zip_extract(path, crate::archive_extract::ExtractMode::IntoSubfolder, cx),
+                    EXTRACT_CURRENT_ID => self.run_zip_extract(path, crate::archive_extract::ExtractMode::IntoCurrent, cx),
+                    FILE_HASH_ID => {
+                        let theme = self.theme.clone();
+                        cx.defer(move |cx| crate::file_hash::open_dialog(path, theme, cx));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if id == SEND_QUICK_PANEL_ID {
             let paths = context_paths();
             self.close_file_context(cx);
+            if !self.is_primary {
+                self.quick_dismiss(false, cx);
+            }
             self.open_quick_send(paths, cx);
             return;
         }
         if id == SEND_QR_WEB_ID {
             let paths = context_paths();
             self.close_file_context(cx);
+            if !self.is_primary {
+                self.quick_dismiss(false, cx);
+            }
             self.start_web_drop_with_paths(paths, cx);
             return;
         }
@@ -1870,9 +1924,15 @@ impl Browser {
             let offset = id - SEND_PEER_BASE_ID;
             let idx = (offset / SEND_TARGET_SLOTS) as usize;
             let slot = offset % SEND_TARGET_SLOTS;
-            let peer_id = self.transfer_ui.snapshot.peers.get(idx).map(|p| p.id.clone());
+            let peer_id = self.transfer_ui.snapshot.peers.get(idx).map(|p| p.id.clone()).or_else(|| {
+                crate::transfer_ui::shared_transfer_handle()
+                    .and_then(|h| h.snapshot().peers.get(idx).map(|p| p.id.clone()))
+            });
             let paths = context_paths();
             self.close_file_context(cx);
+            if !self.is_primary {
+                self.quick_dismiss(false, cx);
+            }
             if let Some(pid) = peer_id {
                 match slot {
                     0 => self.send_paths_to_peer(pid, paths, None, cx),
@@ -1909,6 +1969,9 @@ impl Browser {
                 .map(|s| s.id.clone());
             let paths = context_paths();
             self.close_file_context(cx);
+            if !self.is_primary {
+                self.quick_dismiss(false, cx);
+            }
             if let Some(sid) = sid {
                 let key = format!("webdav:{sid}");
                 match slot {
@@ -1945,6 +2008,9 @@ impl Browser {
                 .map(|s| s.id.clone());
             let paths = context_paths();
             self.close_file_context(cx);
+            if !self.is_primary {
+                self.quick_dismiss(false, cx);
+            }
             if let Some(sid) = sid {
                 let key = format!("sftp:{sid}");
                 match slot {
@@ -2115,7 +2181,7 @@ impl Browser {
             m.decorator=Some(Rc::new(move |row,a|{
                 let command = a.id;
                 let built_in = (ID_BASE..ID_BASE + MENU_COMMANDS.len() as u64).contains(&command)
-                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
+                    || matches!(command, REVEAL_ID | PREVIEW_ID | COPY_UNAVAILABLE_PATH_ID | SEARCH_MENU_ID | COMPRESS_ID | EXTRACT_SUBFOLDER_ID | EXTRACT_CURRENT_ID | FILE_HASH_ID | SEND_TO_DEVICE_MENU_ID | SEND_QUICK_PANEL_ID | SEND_QR_WEB_ID)
                     || (SEND_PEER_BASE_ID..SEND_MENU_ID_END).contains(&command);
                 let (node, route) = if built_in {
                     // Directory publications can advance the accessibility epoch while the popup

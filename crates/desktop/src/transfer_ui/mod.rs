@@ -286,6 +286,61 @@ impl RemoteDrawerMotion {
     }
 }
 
+/// Shared GPU-accelerated canvas QR code widget. Replaces ~1,300 nested `div()`
+/// layout nodes with a single `canvas` paint pass while keeping crisp pixel-aligned modules.
+pub(super) fn render_qr_canvas(
+    url: &str,
+    target_edge: f32,
+    padding: f32,
+    radius: f32,
+    dark_module: u32,
+    border: Option<Rgba>,
+    t: &ThemeSnapshot,
+) -> Option<Div> {
+    let matrix = fm_transfer::encode_qr(url)?;
+    let cell = (target_edge / matrix.size as f32).floor().max(3.0);
+    let total_px = cell * matrix.size as f32;
+    let size_n = matrix.size;
+    let mut dark_cells = Vec::with_capacity(size_n * size_n / 2);
+    for y in 0..size_n {
+        for x in 0..size_n {
+            if matrix.get(x, y) {
+                dark_cells.push((x, y));
+            }
+        }
+    }
+    let mut frame = div()
+        .flex_none()
+        .p(px(padding))
+        .rounded(px(radius))
+        .bg(rgb(0xffffff))
+        .shadow(vec![crate::ui_style::elevation::control(t)])
+        .child(
+            div().size(px(total_px)).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let ox = f32::from(bounds.left());
+                        let oy = f32::from(bounds.top());
+                        let ink = rgb(dark_module);
+                        for &(x, y) in &dark_cells {
+                            let rect = Bounds::new(
+                                point(px(ox + x as f32 * cell), px(oy + y as f32 * cell)),
+                                size(px(cell), px(cell)),
+                            );
+                            window.paint_quad(gpui::fill(rect, ink));
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        );
+    if let Some(b) = border {
+        frame = frame.border_1().border_color(b);
+    }
+    Some(frame)
+}
+
 pub(crate) struct RemoteDrawerState {
     pub open: bool,
     pub active: bool,
@@ -325,6 +380,7 @@ pub(crate) struct RemoteDrawerState {
     preview_request_id: u64,
     pub history: Vec<(String, String)>,
     pub history_pos: usize,
+    pub attachment_stagings: Vec<tempfile::TempDir>,
 }
 
 #[derive(Clone)]
@@ -434,6 +490,7 @@ impl RemoteDrawerState {
             preview_request_id: 0,
             history: Vec::new(),
             history_pos: 0,
+            attachment_stagings: Vec::new(),
         }
     }
 }
@@ -1870,26 +1927,59 @@ impl Browser {
             return;
         }
         let Some(source) = drawer.source.clone() else { return };
-        let Some(selected) = drawer.single_selected() else { return };
-        let Some(entry) = drawer.entries.iter().find(|entry| entry.rel_path == selected).cloned() else { return };
+        let entries: Vec<_> = drawer
+            .entries
+            .iter()
+            .filter(|entry| drawer.selection.contains(&entry.rel_path))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
         let root_id = drawer.current_root_id.clone();
         let recycle = matches!(source, RemoteSource::FmLink { .. });
         if recycle {
-            self.remove_remote_item(source, root_id, entry, true, cx);
+            for entry in entries {
+                self.remove_remote_item(source.clone(), root_id.clone(), entry, true, cx);
+            }
             return;
         }
 
         let Some(owner) = self.session_window else { return };
         let browser = cx.weak_entity();
         let title = self.transfer_ui.remote_drawer.title.clone();
+        let count = entries.len();
         cx.defer(move |cx| {
-            let details = format!("{title}\n{}", entry.rel_path);
-            let Ok(response) = owner.update(cx, |_, window, cx| window.prompt(
-                PromptLevel::Warning,
+            let details = if count == 1 {
+                format!("{title}\n{}", entries[0].rel_path)
+            } else {
+                let preview: String = entries
+                    .iter()
+                    .take(5)
+                    .map(|e| e.rel_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if count > 5 {
+                    let total = fm_settings::localization::format("…共 {count} 项", &[("count", count.to_string())]);
+                    format!("{title}\n{preview}\n{total}")
+                } else {
+                    format!("{title}\n{preview}")
+                }
+            };
+            let prompt_title = if count == 1 {
                 l10n(
                     "从服务器删除此项？", "從伺服器刪除此項目？",
                     "Delete this item from the server?", "サーバーからこの項目を削除しますか？",
-                ),
+                )
+            } else {
+                l10n(
+                    "从服务器删除所选项目？", "從伺服器刪除所選項目？",
+                    "Delete selected items from the server?", "サーバーから選択項目を削除しますか？",
+                )
+            };
+            let Ok(response) = owner.update(cx, |_, window, cx| window.prompt(
+                PromptLevel::Warning,
+                prompt_title,
                 Some(&details),
                 &[
                     PromptButton::cancel(fm_settings::localization::tr("取消")),
@@ -1902,12 +1992,23 @@ impl Browser {
                     return;
                 }
                 let _ = browser.update(cx, |host, cx| {
-                    let drawer = &host.transfer_ui.remote_drawer;
-                    if drawer.open && drawer.permission.can_recycle()
-                        && drawer.source.as_ref() == Some(&source) && drawer.current_root_id == root_id
-                        && drawer.entries.iter().any(|item| item.rel_path == entry.rel_path && item.is_dir == entry.is_dir)
-                    {
-                        host.remove_remote_item(source, root_id, entry, false, cx);
+                    let live_entries: Vec<_> = {
+                        let drawer = &host.transfer_ui.remote_drawer;
+                        if !drawer.open || !drawer.permission.can_recycle()
+                            || drawer.source.as_ref() != Some(&source) || drawer.current_root_id != root_id
+                        {
+                            return;
+                        }
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                drawer.entries.iter().any(|item| item.rel_path == entry.rel_path && item.is_dir == entry.is_dir)
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    for entry in live_entries {
+                        host.remove_remote_item(source.clone(), root_id.clone(), entry, false, cx);
                     }
                 });
             }).detach();

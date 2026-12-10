@@ -47,6 +47,8 @@ fn decode_pixels(stored: Vec<u8>, expected_len: usize) -> Option<Vec<u8>> {
 pub(super) struct Cache {
     database: Connection,
     _directory: File,
+    total_bytes: i64,
+    item_count: i64,
 }
 
 pub(super) fn eligible(entry: &Entry) -> bool {
@@ -117,7 +119,19 @@ impl Cache {
         }
         let database = Connection::open(path).map_err(io::Error::other)?;
         Self::configure(&database).map_err(io::Error::other)?;
-        Ok(Self { database, _directory: held })
+        let (total_bytes, item_count): (i64, i64) = database
+            .query_row(
+                "SELECT coalesce(sum(length(pixels)),0),count(*) FROM thumbnail",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            database,
+            _directory: held,
+            total_bytes,
+            item_count,
+        })
     }
 
     fn configure(database: &Connection) -> rusqlite::Result<()> {
@@ -163,27 +177,47 @@ impl Cache {
         let now = time();
         let stored = encode_pixels(&pixels.bgra);
         let transaction = self.database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM thumbnail WHERE key=?2 OR key IN
-             (SELECT key FROM thumbnail WHERE used<?1 ORDER BY used LIMIT 8)",
-            params![now - LIFETIME, id.as_slice()],
-        )?;
-        let (mut bytes, mut items): (i64, i64) = transaction.query_row(
-            "SELECT coalesce(sum(length(pixels)),0),count(*) FROM thumbnail", [], |row| Ok((row.get(0)?, row.get(1)?))
-        )?;
-        while bytes + stored.len() as i64 > PIXEL_BUDGET || items >= MAX_ITEMS {
-            let removed: i64 = transaction.query_row(
-                "DELETE FROM thumbnail WHERE key=(SELECT key FROM thumbnail ORDER BY used,key LIMIT 1)
-                 RETURNING length(pixels)", [], |row| row.get(0),
+        let mut removed_bytes = 0i64;
+        let mut removed_count = 0i64;
+        {
+            let mut stmt = transaction.prepare(
+                "DELETE FROM thumbnail WHERE key=?2 OR key IN
+                 (SELECT key FROM thumbnail WHERE used<?1 ORDER BY used LIMIT 8)
+                 RETURNING length(pixels)",
             )?;
-            bytes -= removed;
-            items -= 1;
+            let mut rows = stmt.query(params![now - LIFETIME, id.as_slice()])?;
+            while let Some(row) = rows.next()? {
+                removed_bytes += row.get::<_, i64>(0)?;
+                removed_count += 1;
+            }
+        }
+        let mut bytes = (self.total_bytes - removed_bytes).max(0);
+        let mut items = (self.item_count - removed_count).max(0);
+        while (bytes + stored.len() as i64 > PIXEL_BUDGET || items >= MAX_ITEMS) && items > 0 {
+            let Some(removed): Option<i64> = transaction
+                .query_row(
+                    "DELETE FROM thumbnail WHERE key=(SELECT key FROM thumbnail ORDER BY used,key LIMIT 1)
+                     RETURNING length(pixels)",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+            else {
+                bytes = 0;
+                items = 0;
+                break;
+            };
+            bytes = (bytes - removed).max(0);
+            items = (items - 1).max(0);
         }
         transaction.execute(
             "INSERT INTO thumbnail (key,width,height,pixels,used) VALUES (?1,?2,?3,?4,?5)",
             params![id.as_slice(), pixels.width, pixels.height, stored, now],
         )?;
-        transaction.commit()
+        transaction.commit()?;
+        self.total_bytes = bytes + stored.len() as i64;
+        self.item_count = items + 1;
+        Ok(())
     }
 }
 

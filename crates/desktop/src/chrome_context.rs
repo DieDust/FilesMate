@@ -1,5 +1,5 @@
 //! Context-specific commands retain captured targets and existing admission paths.
-mod policy;
+pub(crate) mod policy;
 mod tab_menu;
 use crate::*;
 use crate::ui_catalog::Glyph;
@@ -87,15 +87,56 @@ impl Browser {
 
     pub(crate) fn tag_file_context(&mut self, file: LocatedFile, revision: u64,
         anchor: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        let files = self.tag_result_files(&file);
+        let multiple = files.len() > 1;
+        let is_single_file = !multiple && !file.path.is_dir();
+        let is_single_zip = is_single_file && crate::archive_extract::is_zip(&file.path);
+        let transfer_enabled = self.preferences.read(cx).prefs.transfer.enabled;
         let mut menu = Menu::default();
-        for (id, label, glyph, action) in [
-            (56674, "打开", Glyph::Open, SystemCommand::Open),
-            (56675, "打开所在文件夹", Glyph::Folder, SystemCommand::Reveal),
-            (56676, "复制路径", Glyph::Copy, SystemCommand::CopyPath),
-        ] {
-            let target = file.clone();
-            menu.add(id, fm_settings::localization::tr(label), glyph.into(), true,
-                move |host, cx| host.tag_result_action(target.clone(), revision, action.clone(), cx));
+        if !multiple {
+            let preview_file = file.clone();
+            menu.add(56673, fm_settings::localization::tr("预览"), Glyph::Preview.into(), true,
+                move |host, cx| host.preview_popup_for_file(preview_file.clone(), false, cx));
+            for (id, label, glyph, action) in [
+                (56674, "打开", Glyph::Open, SystemCommand::Open),
+                (56675, "打开所在文件夹", Glyph::Folder, SystemCommand::Reveal),
+            ] {
+                let target = file.clone();
+                menu.add(id, fm_settings::localization::tr(label), glyph.into(), true,
+                    move |host, cx| host.tag_result_action(target.clone(), revision, action.clone(), cx));
+            }
+        }
+        let copy_files = files.clone();
+        menu.add(56676, fm_settings::localization::tr("复制路径"), Glyph::Copy.into(), true,
+            move |host, cx| {
+                if copy_files.len() == 1 {
+                    host.tag_result_action(copy_files[0].clone(), revision, SystemCommand::CopyPath, cx);
+                } else {
+                    let joined = copy_files.iter().map(|f| f.path.display().to_string()).collect::<Vec<_>>().join("\r\n");
+                    cx.write_to_clipboard(ClipboardItem::new_string(joined));
+                }
+            });
+        let collect_files = files.clone();
+        menu.add(56677, fm_settings::localization::tr("加入收纳"), Icon::Collection, true,
+            move |host, cx| host.collect_located_files(collect_files.clone(), cx));
+        if transfer_enabled && !files.is_empty() {
+            let send_paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+            menu.add(56678, crate::transfer_ui::l10n("快速传送…", "快速傳送…", "Quick Transfer…", "クイック転送…"), Glyph::Share.into(), true,
+                move |host, cx| host.open_quick_send(send_paths.clone(), cx));
+        }
+        if is_single_zip {
+            let zip_path = file.path.clone();
+            menu.add(56680, crate::transfer_ui::l10n("解压到同名文件夹", "解壓到同名資料夾", "Extract to Subfolder", "同名フォルダーへ展開"), Glyph::Files.into(), true,
+                move |host, cx| host.run_zip_extract(zip_path.clone(), crate::archive_extract::ExtractMode::IntoSubfolder, cx));
+        }
+        if is_single_file {
+            let hash_path = file.path.clone();
+            menu.add(56681, crate::transfer_ui::l10n("计算校验值…", "計算校驗值…", "Verify Checksum…", "チェックサムを計算…"), Glyph::Info.into(), true,
+                move |host, cx| {
+                    let path = hash_path.clone();
+                    let theme = host.theme.clone();
+                    cx.defer(move |cx| crate::file_hash::open_dialog(path, theme, cx));
+                });
         }
         menu.separator();
         menu.add(56679, fm_settings::localization::tr("编辑标签"), Icon::Tag, true,

@@ -78,6 +78,7 @@ impl MediaView {
                     };
                     let accepted=entity.update(cx,|view,cx| {
                         if view.source_poll_generation!=generation || view.source_poll_cancel.is_cancelled() || view.file!=file {return false;}
+                        let mut should_notify = false;
                         match result {
                             Ok(stamp)=> {
                                 let changed=view.source_native_version.is_none_or(|old|old!=stamp) || view.source_poll_needs_reload;
@@ -90,6 +91,7 @@ impl MediaView {
                                         "source_stamp":stamp.json(),
                                         "generation":view.waveform_generation,"old_result_withdrawn":true}));
                                     view.ensure_waveform(cx);
+                                    should_notify = true;
                                 }
                             }
                             Err(error) if error.starts_with("[busy]") || error.starts_with("[cancelled]")=>{},
@@ -103,9 +105,11 @@ impl MediaView {
                                 view.waveform_message=waveform_error(&error);
                                 record(serde_json::json!({"event":"audio_source_probe_failed","file":view.file,
                                     "reason":error,"old_result_withdrawn":true}));
+                                should_notify = true;
                             }
                         }
-                        cx.notify();true
+                        if should_notify { cx.notify(); }
+                        true
                     });
                     if !matches!(accepted,Ok(true)) {return;}
                     break;

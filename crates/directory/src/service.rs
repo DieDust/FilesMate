@@ -464,6 +464,8 @@ pub struct Client {
     foreground:Arc<AtomicU64>,
     page_priority:Arc<crate::page_priority235::Manager>,
     presentations:Arc<std::sync::Mutex<presentation::Presentations>>,
+    shutdown: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 impl Client {
     pub fn start(cache: PathBuf) -> std::result::Result<Self, String> {
@@ -483,7 +485,7 @@ impl Client {
     pub fn start_for_browsing_notifying(
         cache: PathBuf, tag_root: Option<PathBuf>, ready: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let wake = BrowseReady { notify: Arc::new(ready), ongoing: false };
+        let wake = BrowseReady { notify: Arc::new(ready), ongoing: false, notify_all: false };
         Self::start_mode(cache, tag_root, false, true, Some(wake))
     }
     /// Notify an interactive viewport after delivering both its first content
@@ -491,7 +493,7 @@ impl Client {
     pub fn start_for_browsing_with_delivery(
         cache: PathBuf, tag_root: Option<PathBuf>, notify: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let wake = BrowseReady { notify: Arc::new(notify), ongoing: true };
+        let wake = BrowseReady { notify: Arc::new(notify), ongoing: true, notify_all: false };
         Self::start_mode(cache, tag_root, false, true, Some(wake))
     }
     /// Cap-only from creation: there can be no queued legacy panel command when
@@ -500,6 +502,19 @@ impl Client {
     pub fn start_scoped(cache:PathBuf)->std::result::Result<Self,String>{Self::start_scoped_with_tag_catalog(cache,None)}
     #[cfg(feature="experimental-compact-index")]
     pub fn start_scoped_with_tag_catalog(cache:PathBuf,tag_root:Option<PathBuf>)->std::result::Result<Self,String>{Self::start_mode(cache,tag_root,true,false,None)}
+    #[cfg(feature="experimental-compact-index")]
+    pub fn start_scoped_with_wake(
+        cache: PathBuf,
+        tag_root: Option<PathBuf>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::result::Result<Self, String> {
+        let ready = BrowseReady {
+            notify: Arc::new(move |_| wake()),
+            ongoing: true,
+            notify_all: true,
+        };
+        Self::start_mode(cache, tag_root, true, true, Some(ready))
+    }
     fn start_mode(cache:PathBuf,tag_root:Option<PathBuf>,scoped:bool,interactive_browse:bool,
         browse_ready: Option<BrowseReady>) -> Result<Self, String> {
         if tag_root.as_ref().is_some_and(|p| !p.is_absolute()) {
@@ -514,6 +529,10 @@ impl Client {
         let foreground=Arc::new(AtomicU64::new(0));let foreground_worker=foreground.clone();
         let page_priority=crate::page_priority235::Manager::new();let page_worker=page_priority.clone();
         let presentations=Arc::new(std::sync::Mutex::new(presentation::Presentations::default()));let presentations_worker=presentations.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = shutdown.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = stopped.clone();
         thread::Builder::new()
             .name("fm-directory".into())
             .spawn(move || {
@@ -561,17 +580,29 @@ impl Client {
                 match result {
                     Ok((lease, catalog)) => {
                         let _ = ready_tx.send(Ok((thread::current(), catalog.folder_size_clock())));
-                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,
+                        run(catalog, rx, cache.clone(), closed_worker, lease,foreground_worker,presentations_worker,page_worker,browse_ready,shutdown_worker,
                         #[cfg(feature="experimental-compact-index")] actor_queued);
+                        stopped_worker.store(true, Ordering::Release);
                     }
                     Err(e) => {
+                        stopped_worker.store(true, Ordering::Release);
                         let _ = ready_tx.send(Err(e));
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
         let (wake,size_epoch)=ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens })
+        Ok(Self { tx, closed, wake,foreground,presentations,page_priority,size_epoch,queued_opens,shutdown,stopped })
+    }
+    /// Cleanly stop the background directory actor so `Catalog` and `CacheLease`
+    /// drop before process exit and delete `directories-v2/process-<pid>`.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutdown.store(true, Ordering::Release);
+        self.wake.unpark();
+        let deadline = Instant::now() + timeout;
+        while !self.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::park_timeout(Duration::from_millis(10));
+        }
     }
     /// Actual consumer visibility, never inferred from focus, recent pages, or IO.
     /// Unknown callers retain eager projection; showing a dirty panel wakes and
@@ -810,7 +841,6 @@ impl CacheLease {
             cache: canonical.clone(),
         };
         if let Some(parent) = canonical.parent() {
-            let mut inactive = vec![];
             for item in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
                 let Ok(item) = item else {
                     continue;
@@ -844,13 +874,10 @@ impl CacheLease {
                     continue;
                 }
                 if let Ok(lock) = Self::lock(&p.join(".owner.lock"), false) {
-                    inactive.push((m.modified().ok(), p, lock));
-                    inactive.sort_by(|a, b| b.0.cmp(&a.0));
-                    if inactive.len() > 2 {
-                        let (_, old, lock) = inactive.pop().unwrap();
-                        drop(lock);
-                        let _ = std::fs::remove_dir_all(old);
-                    }
+                    // Any process-* directory whose exclusive lock we can acquire
+                    // belongs to an already-exited process; reclaim it immediately.
+                    drop(lock);
+                    let _ = std::fs::remove_dir_all(p);
                 }
             }
         }
@@ -921,6 +948,7 @@ fn suspend_root(reads: &mut Reads, mut open: PendingOpen, reason: &str, message:
 struct BrowseReady {
     notify: Arc<dyn Fn(u64) + Send + Sync>,
     ongoing: bool,
+    notify_all: bool,
 }
 
 struct Reads {
@@ -1248,7 +1276,7 @@ fn output(p: &mut Panel, event: DirectoryUpdate) {
         p.foreground_view_sent=true;
     }
     if result.is_ok() && let Some(wake) = p.browse_ready.as_ref()
-        && (first_content || wake.ongoing && viewport_update && p.presentation_visible)
+        && (wake.notify_all || first_content || wake.ongoing && viewport_update && p.presentation_visible)
     {
         (wake.notify)(p.ticket.session);
         p.first_content_notified |= first_content;
@@ -1443,19 +1471,22 @@ fn drain_retire(queue:&Arc<std::sync::Mutex<QueuedOpens>>,foreground:&Arc<Atomic
  }
 }
 #[cfg(all(windows,feature="experimental-compact-index"))]
-fn fail_preparation(queue:&Arc<std::sync::Mutex<QueuedOpens>>,ticket:Ticket,message:&str){
+fn fail_preparation(queue:&Arc<std::sync::Mutex<QueuedOpens>>,ticket:Ticket,message:&str,wake:Option<&BrowseReady>){
+ let mut sent = false;
  if let Ok(mut q)=queue.lock(){if let Some(p)=q.retire.preparations.values_mut().find(|p|p.cap.ticket==ticket){
-  p.failed=true;p.cancel.cancel();p.native.take();if let Some(reply)=p.ready.take(){let _=reply.try_send(Err(message.to_owned()));}
+  p.failed=true;p.cancel.cancel();p.native.take();if let Some(reply)=p.ready.take(){let _=reply.try_send(Err(message.to_owned())); sent = true;}
  }}
+ if sent && let Some(w) = wake { (w.notify)(ticket.session); }
 }
 #[cfg(all(windows,feature="experimental-compact-index"))]
-fn advance_preparations(queue:&Arc<std::sync::Mutex<QueuedOpens>>,foreground:&Arc<AtomicU64>,catalog:&mut Catalog,panels:&mut HashMap<u64,Panel>){
+fn advance_preparations(queue:&Arc<std::sync::Mutex<QueuedOpens>>,foreground:&Arc<AtomicU64>,catalog:&mut Catalog,panels:&mut HashMap<u64,Panel>,wake:Option<&BrowseReady>){
  // Remove one record while doing native/SQL verification: never hold admission
  // mutex across native work. The actor alone produces Ready/commit receipts.
  let epochs=queue.lock().map(|q|q.retire.preparations.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
  for epoch in epochs{
   let Some(mut p)=queue.lock().ok().and_then(|mut q|q.retire.preparations.remove(&epoch))else{continue};
   let mut ready_delivery=None;
+  let ticket_session = p.cap.ticket.session;
   let failed=if p.failed{None}else if p.cancel.is_cancelled()||p.cap.revoked.load(Ordering::Acquire)||p.cap.superseded.load(Ordering::Acquire)||p.native.as_ref().is_some_and(|n|n.cancelled()){
    Some("prepared directory cancelled before promotion".to_owned())
   }else if !p.signed {if let Some(native)=p.native.as_ref(){
@@ -1474,17 +1505,23 @@ fn advance_preparations(queue:&Arc<std::sync::Mutex<QueuedOpens>>,foreground:&Ar
    match result{Ok(true)=>{let ready=PreparedReady{ticket:p.cap.ticket,epoch,nonce:p.nonce,root:native.entry().file.clone(),_seal:()};
     if let Some(tx)=p.ready.take(){p.signed=true;ready_delivery=Some((tx,ready));None}else{Some("prepared Ready receiver disconnected".into())}},Ok(false)=>None,Err(e)=>Some(e)}
   }else{None}}else{None};
-  if let Some(message)=failed{p.failed=true;p.cancel.cancel();p.native.take();if let Some(reply)=p.ready.take(){let _=reply.try_send(Err(message));}}
+  let mut notify_ready = false;
+  if let Some(message)=failed{p.failed=true;p.cancel.cancel();p.native.take();if let Some(reply)=p.ready.take(){let _=reply.try_send(Err(message)); notify_ready = true;}}
   if let Ok(mut q)=queue.lock(){q.retire.preparations.insert(epoch,p);
    // Record must be visible before the receiver can request commit.
-   if let Some((tx,ready))=ready_delivery{if tx.try_send(Ok(ready)).is_err(){if let Some(p)=q.retire.preparations.get_mut(&epoch){p.failed=true;p.cancel.cancel();p.native.take();}}}
+   if let Some((tx,ready))=ready_delivery{
+    if tx.try_send(Ok(ready)).is_err(){if let Some(p)=q.retire.preparations.get_mut(&epoch){p.failed=true;p.cancel.cancel();p.native.take();}}
+    else { notify_ready = true; }
+   }
   }
+  if notify_ready && let Some(w) = wake { (w.notify)(ticket_session); }
  }
  let commits=queue.lock().map(|mut q|q.retire.commits.drain(..).collect::<Vec<_>>()).unwrap_or_default();
  for request in commits{
   let epoch=request.cap.epoch;
+  let ticket_session=request.cap.ticket.session;
   let p=queue.lock().ok().and_then(|mut q|q.retire.preparations.remove(&epoch));
-  let Some(mut p)=p else{let _=request.reply.try_send(Err("prepared directory no longer exists".into()));continue};
+  let Some(mut p)=p else{let _=request.reply.try_send(Err("prepared directory no longer exists".into())); if let Some(w)=wake{(w.notify)(ticket_session);} continue};
   let result=(||->Result<PreparedCommitAck,String>{
    if !Arc::ptr_eq(&p.cap,&request.cap)||p.nonce!=request.nonce||p.failed||!p.signed||p.cancel.is_cancelled()||p.cap.revoked.load(Ordering::Acquire)||p.cap.superseded.load(Ordering::Acquire){return Err("stale or cancelled prepared directory commit".into())}
    let native=p.native.as_ref().ok_or("missing prepared native directory")?;native.verify().map_err(|e|e.to_string())?;
@@ -1502,6 +1539,7 @@ fn advance_preparations(queue:&Arc<std::sync::Mutex<QueuedOpens>>,foreground:&Ar
    drop(p); // native pins, then read registration, before successful commit ACK
   }
   let _=request.reply.try_send(result);
+  if let Some(w) = wake { (w.notify)(ticket_session); }
  }
 }
 fn run(
@@ -1514,6 +1552,7 @@ fn run(
     presentations:Arc<std::sync::Mutex<presentation::Presentations>>,
     page_priority:Arc<crate::page_priority235::Manager>,
     browse_ready: Option<BrowseReady>,
+    shutdown: Arc<AtomicBool>,
     #[cfg(feature="experimental-compact-index")] retire_queue:Arc<std::sync::Mutex<QueuedOpens>>,
 ) {
     #[cfg(feature="experimental-compact-index")] let _retire_lifetime=RetireActorLifetime(retire_queue.clone());
@@ -1542,11 +1581,14 @@ fn run(
     let mut foreground_open:Option<(u64,Instant)>=None;
     let mut release_pages_at = None;
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         #[cfg(feature="experimental-compact-test-hooks")] test_dispatch_hold(&retire_queue);
         #[cfg(feature="experimental-compact-index")]
         drain_retire(&retire_queue,&foreground_session,&mut foreground_open,&mut catalog,&mut panels,&mut watcher,&mut watched,&mut reads);
         #[cfg(all(windows,feature="experimental-compact-index"))]
-        advance_preparations(&retire_queue,&foreground,&mut catalog,&mut panels);
+        advance_preparations(&retire_queue,&foreground,&mut catalog,&mut panels,reads.browse_ready.as_ref());
         let handled_epoch=foreground.load(Ordering::Acquire);
         reads.alphabet.expire(&panels,Instant::now());
         // A tag revision invalidates ordering only, never directory membership/metadata.
@@ -1923,7 +1965,7 @@ fn run(
                         }
                         Err(message) => {
                             #[cfg(all(windows,feature="experimental-compact-index"))]
-                            fail_preparation(&retire_queue,meta.ticket,&message);
+                            fail_preparation(&retire_queue,meta.ticket,&message,reads.browse_ready.as_ref());
                             suspend_root(&mut reads, open, "failed", Some(message));
                         }
                         _ => {}
@@ -2002,8 +2044,14 @@ fn run(
                         &&!foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue);
                     let wait_ms=if alphabet_ready {0}else if catalog.foreground_retirement_pending() && !foreground_retirement_preparations_pending(#[cfg(all(windows,feature="experimental-compact-index"))] &retire_queue) && reads.waiting.is_empty() && reads.opens.is_empty() && panels.values().all(|p|p.foreground_view_sent && !p.projection_dirty && !p.dirty && p.pending.is_none()){0}else if reads.opens.is_empty() && !reads.resolution.busy() && panels.values().all(|p|!p.running) {
                         // Open commands and read completions unpark the actor directly.
-                        // With no directory owners, only watch maintenance needs a timer.
-                        if panels.is_empty() && reads.waiting.is_empty() {250} else {25}
+                        // When all panels are clean and idle, back off to 250ms.
+                        if reads.waiting.is_empty()
+                            && panels.values().all(|p| !p.dirty && !p.projection_dirty && p.pending.is_none())
+                        {
+                            250
+                        } else {
+                            25
+                        }
                     }else{2};
                     if release_pages_at.is_some_and(|at| Instant::now() >= at)
                         && wait_ms >= 25
@@ -2676,7 +2724,7 @@ fn promote_waiting_roots(reads: &mut Reads,#[cfg(all(windows,feature="experiment
                 reads.opens.insert(session, open);
             }
             Err(message) => {
-                #[cfg(all(windows,feature="experimental-compact-index"))] fail_preparation(queue,open.ticket,&message);
+                #[cfg(all(windows,feature="experimental-compact-index"))] fail_preparation(queue,open.ticket,&message,reads.browse_ready.as_ref());
                 suspend_root(reads, open, "admission_failed", Some(message));
             }
         }
@@ -4940,7 +4988,7 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
                 let received=if close {observed.lock().unwrap().contains(&7)}else{matches!(rx.try_recv().map(|item:QueueItem|item.command),Ok(Command::Anchor {..}))};
                 done_tx.send(received).unwrap();
             });
-            let client=Client {queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default()};
+            let client=Client {queued_opens:Default::default(),size_epoch:Default::default(),tx,closed,wake:actor.thread().clone(),foreground:Arc::new(AtomicU64::new(0)),page_priority:crate::page_priority235::Manager::new(),presentations:Default::default(),shutdown:Default::default(),stopped:Default::default()};
             armed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             client.send(if close {Command::Close(7)}else{Command::Anchor {ticket:Ticket {session:7,lane:Lane::Directory,generation:1},row:None,index:0}}).unwrap();
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).expect("idle actor was not notified"));
@@ -4959,6 +5007,8 @@ fn waiting_root_uses_recycled_slot_before_fifth_tree_scan() {
             tx,
             wake: thread::current(),
             closed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            shutdown: Default::default(),
+            stopped: Default::default(),
         };
         let ticket = Ticket {
             session: 1,

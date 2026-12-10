@@ -1,4 +1,23 @@
 //! Own child lifetime and process memory budget; no elevated token or service.
+
+/// Use the console-subsystem helper shipped beside the desktop. A GUI-subsystem
+/// child can show Windows' startup cursor even when launched with CREATE_NO_WINDOW.
+pub fn preview_worker_executable() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        static EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        if let Some(executable) = EXECUTABLE.get() {
+            return Ok(executable.clone());
+        }
+        let current = std::env::current_exe()?;
+        let worker = current.with_file_name("filesmate-preview-worker.exe");
+        // The desktop also serves these requests in development builds.
+        let executable = if worker.is_file() { worker } else { current };
+        Ok(EXECUTABLE.get_or_init(|| executable).clone())
+    }
+    #[cfg(not(windows))]
+    std::env::current_exe()
+}
 #[cfg(windows)]
 pub struct Lifetime(windows::Win32::Foundation::HANDLE);
 #[cfg(windows)]

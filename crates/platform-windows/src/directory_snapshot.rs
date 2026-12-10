@@ -262,6 +262,11 @@ impl Reader {
             },
         })
     }
+    /// Duplicate the already-opened, identity-verified directory handle as a lease
+    /// (same `share_mode(3)` and `OPEN_REPARSE_POINT`), avoiding a redundant `CreateFileW`.
+    pub fn duplicate_lease(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
     pub fn next(&mut self) -> io::Result<Option<SnapshotRecord>> {
         Ok(self.next_metadata()?.map(|row| row.into_record(
             &self.name_buffer, &self.root.file.path, self.root.file.id.volume,
@@ -277,7 +282,8 @@ impl Reader {
                 return Ok(None);
             }
             if self.offset.is_none() {
-                self.buffer.fill(0);
+                // Only clear the leading record header (128 bytes) instead of zeroing the full 256 KiB buffer per kernel call.
+                self.buffer[..16].fill(0);
                 let class = if self.stats.calls == 0 { 11 } else { 10 };
                 self.stats.calls += 1;
                 if unsafe {

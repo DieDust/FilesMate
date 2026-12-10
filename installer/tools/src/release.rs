@@ -61,9 +61,8 @@ mod windows_release {
     const FEATURES: &str =
         "native-search-default,experimental-compact-hot-display,c-folder-cover-v4";
     const TARGET: &str = "x86_64-pc-windows-msvc";
-    const EXECUTABLES: [&str; 4] = [
+    const EXECUTABLES: [&str; 3] = [
         nsis::HOST,
-        "filesmate-index-worker.exe",
         "fm-shell-menu-host.exe",
         "filesmate-ntfs-service.exe",
     ];
@@ -75,6 +74,7 @@ mod windows_release {
             0x014c,
         ),
     ];
+    const PREVIEW_WORKER: &str = "filesmate-preview-worker.exe";
     const PORTABLE_MARKER: &str = ".filesmate-portable";
     const PORTABLE_CONTENTS: &[u8] = b"FilesMate portable v1\n";
     const PDFIUM_LIMIT: u64 = 16 * 1024 * 1024;
@@ -129,7 +129,12 @@ mod windows_release {
         let spec: PreviewSupport = files::json(&runtime.join("preview-support.json"))?;
         let application = stage.join("application");
         fs::create_dir(&application)?;
-        for filename in EXECUTABLES {
+        let has_preview_worker = source
+            .join("crates/preview/src/bin/filesmate-preview-worker.rs")
+            .is_file();
+        let preview_or_index_worker = if has_preview_worker { PREVIEW_WORKER } else { "filesmate-index-worker.exe" };
+        let executables = EXECUTABLES.into_iter().chain([preview_or_index_worker]);
+        for filename in executables.clone() {
             fs::copy(args.cargo_output.join(filename), application.join(filename))
                 .with_context(|| format!("Staging {filename}"))?;
         }
@@ -165,8 +170,7 @@ mod windows_release {
             args.version
         );
         let payload = payload_files(&application)?;
-        let runtime_roles = EXECUTABLES
-            .into_iter()
+        let runtime_roles = executables
             .chain(spec.files.keys().map(String::as_str))
             .chain(
                 OFFICE_WORKERS

@@ -64,6 +64,7 @@ struct DirectWriteState {
     fonts: Vec<FontInfo>,
     font_selections: HashMap<Font, FontId>,
     font_id_by_identifier: HashMap<FontIdentifier, FontId>,
+    text_formats: HashMap<(FontId, u32), IDWriteTextFormat1>,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -212,6 +213,7 @@ impl DirectWriteTextSystem {
             fonts: Vec::new(),
             font_selections: HashMap::default(),
             font_id_by_identifier: HashMap::default(),
+            text_formats: HashMap::default(),
         })))
     }
 
@@ -295,6 +297,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 
 impl DirectWriteState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        self.text_formats.clear();
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {
@@ -576,28 +579,39 @@ impl DirectWriteState {
             let mut utf16_offset = 0u32;
             let text_layout = {
                 let first_run = &font_runs[0];
-                let font_info = &self.fonts[first_run.font_id.0];
-                let collection = if font_info.is_system_font {
-                    &self.system_font_collection
+                let format_key = (first_run.font_id, font_size.0.to_bits());
+                let format: IDWriteTextFormat1 = if let Some(cached) = self.text_formats.get(&format_key) {
+                    cached.clone()
                 } else {
-                    &self.custom_font_collection
+                    let font_info = &self.fonts[first_run.font_id.0];
+                    let collection = if font_info.is_system_font {
+                        &self.system_font_collection
+                    } else {
+                        &self.custom_font_collection
+                    };
+                    let created: IDWriteTextFormat1 = self
+                        .components
+                        .factory
+                        .CreateTextFormat(
+                            &HSTRING::from(&font_info.font_family),
+                            collection,
+                            font_info.font_face.GetWeight(),
+                            font_info.font_face.GetStyle(),
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size.0,
+                            &HSTRING::from(&self.components.locale),
+                        )?
+                        .cast()?;
+                    if let Some(ref fallbacks) = font_info.fallbacks {
+                        created.SetFontFallback(fallbacks)?;
+                    }
+                    if self.text_formats.len() >= 256 {
+                        self.text_formats.clear();
+                    }
+                    self.text_formats.insert(format_key, created.clone());
+                    created
                 };
-                let format: IDWriteTextFormat1 = self
-                    .components
-                    .factory
-                    .CreateTextFormat(
-                        &HSTRING::from(&font_info.font_family),
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.0,
-                        &HSTRING::from(&self.components.locale),
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
+                let font_info = &self.fonts[first_run.font_id.0];
 
                 let layout = self.components.factory.CreateTextLayout(
                     &text_wide,
@@ -1235,6 +1249,7 @@ impl DirectWriteState {
     }
 
     fn handle_gpu_lost(&mut self, directx_devices: &DirectXDevices) {
+        self.text_formats.clear();
         try_to_recover_from_device_lost(
             || GPUState::new(directx_devices).context("Recreating GPU state for DirectWrite"),
             |gpu_state| self.components.gpu_state = Some(gpu_state),

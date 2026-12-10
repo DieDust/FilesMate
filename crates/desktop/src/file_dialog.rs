@@ -800,6 +800,17 @@ impl Browser {
                 if !multiple {
                     picked.truncate(1);
                 }
+                let is_handoff = self.picker_session.as_ref().is_some_and(|s| s.handoff.is_some());
+                if is_handoff && picked.len() > 1 {
+                    let first_parent = picked[0].parent();
+                    if !picked.iter().all(|p| p.parent() == first_parent) {
+                        if let Some(session) = self.picker_session.as_mut() {
+                            session.notice = Some(fm_settings::localization::tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some(session) = self.picker_session.as_mut() {
                     session.resolve_paths(picked);
                 }
@@ -868,6 +879,17 @@ impl Browser {
                 if !multiple {
                     picked.truncate(1);
                 }
+                let is_handoff = self.picker_session.as_ref().is_some_and(|s| s.handoff.is_some());
+                if is_handoff && picked.len() > 1 {
+                    let first_parent = picked[0].parent();
+                    if !picked.iter().all(|p| p.parent() == first_parent) {
+                        if let Some(session) = self.picker_session.as_mut() {
+                            session.notice = Some(fm_settings::localization::tr("系统文件框一次仅支持多选同一文件夹内的文件，请取消跨目录选择").into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some(session) = self.picker_session.as_mut() {
                     session.resolve_paths(picked);
                 }
@@ -927,6 +949,18 @@ impl Browser {
                 }
             }
             DialogMode::OpenFiles { .. } => {
+                if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) {
+                    let tag_files = self.tags.selected_result_files();
+                    if tag_files.is_empty() {
+                        if let Some(session) = self.picker_session.as_mut() {
+                            session.notice = Some(fm_settings::localization::tr("请先点击选择要打开的文件").into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    self.picker_confirm_captured(tag_files, cx);
+                    return;
+                }
                 let selected_count = self
                     .tabs
                     .get(self.active)
@@ -1386,7 +1420,11 @@ impl Browser {
         let current_key = current_dir.to_string_lossy().to_ascii_lowercase();
         let view = self.tabs.get(self.active).and_then(|tab| tab.view.as_ref());
         let view_revision = view.map_or(0, |view| view.revision);
-        let selected_count = view.map_or(0, |view| view.selected);
+        let selected_count = if matches!(self.tags.mode, crate::host_tags::Mode::Results(_)) {
+            self.tags.selected_result_count()
+        } else {
+            view.map_or(0, |view| view.selected)
+        };
         let primary_name = view.and_then(|view| view.primary.as_ref())
             .map(|(_, entry)| entry.name.clone());
 
@@ -1428,13 +1466,13 @@ impl Browser {
                         .id("picker-confirm-btn")
                         .h(px(32.))
                         .px(px(20.))
-                        .rounded(px(radii.control.max(6.)))
+                        .rounded(px(radii.control))
                         .bg(if confirm_enabled {
                             rgb(t.accent)
                         } else {
                             rgb(ui_style::blend(t.accent, t.panel, 0.35))
                         })
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(t.on_accent))
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.5))
                         .when(confirm_enabled, |d| {
@@ -1539,7 +1577,7 @@ impl Browser {
                                             div()
                                                 .flex_none()
                                                 .text_size(px(11.5))
-                                                .text_color(rgb(0xd13438))
+                                                .text_color(rgb(t.danger))
                                                 .child(msg),
                                         )
                                     }),
@@ -1610,7 +1648,7 @@ impl Browser {
                                     div()
                                         .flex_none()
                                         .text_size(px(11.5))
-                                        .text_color(rgb(0xd13438))
+                                        .text_color(rgb(t.danger))
                                         .child(msg),
                                 )
                             }),
@@ -1655,7 +1693,7 @@ impl Browser {
                                     div()
                                         .flex_none()
                                         .text_size(px(11.5))
-                                        .text_color(rgb(0xd13438))
+                                        .text_color(rgb(t.danger))
                                         .child(msg),
                                 )
                             }),

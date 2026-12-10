@@ -1008,57 +1008,7 @@ impl Browser {
             t.selected = 0x505050;
         }
         let drop_feedback = drop_directory.then(|| {
-            let viewport = self.directory_marquee.viewport.clone();
-            let folder = e.file.clone();
-            let hint = folder.clone();
-            let remote_folder = folder.clone();
-            let remote_hint = folder.clone();
-            let remote_viewport = viewport.clone();
-            let remote_move_owner = cx.weak_entity();
-            let remote_highlight_owner = remote_move_owner.clone();
-            let accent = t.accent;
-            let radius = presentation::file_row_radius(&t, g.highlight_height);
-            let highlight = move |style: StyleRefinement| {
-                style.rounded(px(radius)).border_1().border_color(rgb(accent))
-                    .bg(rgba((accent << 8) | 0x24))
-            };
-            div().absolute().left_0().top_0().size_full()
-                .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
-                    if let Some(viewport) = viewport.get() {
-                        crate::drag_destination::offer(event, window, cx, &hint, 2, event.bounds.intersect(&viewport));
-                    }
-                })
-                .drag_over::<FileDrag>(move |style, drag, window, _| {
-                    if crate::drag_destination::folder_highlight_allowed(drag, &folder, window.modifiers()) {
-                        highlight(style)
-                    } else {
-                        style
-                    }
-                })
-                .on_drag_move(move |event: &DragMoveEvent<crate::transfer_ui::RemoteFileDrag>, window, cx| {
-                    let Some(viewport) = remote_viewport.get() else { return; };
-                    if remote_move_owner.upgrade().is_some_and(|owner| {
-                        owner.read(cx).can_hint_remote_drop(event.drag(cx), &remote_hint, cx)
-                    }) {
-                        crate::drag_destination::offer_remote(event, window, cx, &remote_hint, 2, event.bounds.intersect(&viewport));
-                    }
-                })
-                .drag_over::<crate::transfer_ui::RemoteFileDrag>(move |style, drag, _, cx| {
-                    if remote_highlight_owner.upgrade().is_some_and(|owner| {
-                        owner.read(cx).can_hint_remote_drop(drag, &remote_folder, cx)
-                    }) {
-                        highlight(style)
-                    } else {
-                        style
-                    }
-                })
-                .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                    if (1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&paths.paths().len()) {
-                        highlight(style)
-                    } else {
-                        style
-                    }
-                })
+            self.folder_drop_regions(g, layout, &t, item_regions, e.file.clone(), id, cx)
         });
         semantic::element(
             presentation::row_frame(g, layout)
@@ -1208,36 +1158,7 @@ impl Browser {
                         let ghost = crate::drag_visuals::file_drag_view(d,offset,w,cx);
                         crate::external_drag::watch_drag_boundary(d.clone(), drag_owner.clone(), w, cx);
                         ghost
-                    }))
-                .when(drop_directory, |element| {
-                    let internal_directory = e.file.clone();
-                    let external_directory = e.file.clone();
-                    let remote_directory = e.file.clone();
-                    let attachment_directory = e.file.clone();
-                    element
-                        .on_drop(cx.listener(move |s, files: &ExternalAttachments, _, cx| {
-                            s.drop_external_attachments(files, attachment_directory.clone(), cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_drop(cx.listener(move |s, files: &crate::transfer_ui::RemoteFileDrag, _, cx| {
-                            cx.stop_propagation();
-                            s.remote_drop_into_local(files, remote_directory.clone(), cx);
-                        }))
-                        .on_drop(cx.listener(move |s, files: &FileDrag, w, cx| {
-                            cx.stop_propagation();
-                            s.drop_directory_internal(
-                                files, internal_directory.path.clone(), Some(internal_directory.id),
-                                w.modifiers(), CommandOrigin::List, Some(id), cx,
-                            )
-                        }))
-                        .on_drop(cx.listener(move |s, files: &ExternalPaths, _, cx| {
-                            cx.stop_propagation();
-                            s.drop_directory_external(
-                                files, external_directory.path.clone(), Some(external_directory.id),
-                                CommandOrigin::List, Some(id), cx,
-                            )
-                        }))
-                }),
+                    })),
             node_id,
             2,
             fm_platform_windows::accessibility::Role::ListBoxOption,
@@ -1250,6 +1171,110 @@ impl Browser {
         .disabled(expected.is_none())
         .description(compare_label.map(str::to_owned))
         .into_any_element()
+    }
+    fn folder_drop_regions(
+        &self, g: Geometry, layout: &columns::Layout, theme: &ThemeSnapshot,
+        spec: item_region::Spec, folder: LocatedFile, row: RowId, cx: &Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.weak_entity();
+        let viewport = self.directory_marquee.viewport.clone();
+        let accent = theme.accent;
+        let radius = presentation::file_row_radius(theme, g.highlight_height);
+        let highlight = move |style: StyleRefinement| {
+            style.rounded(px(radius)).border_1().border_color(rgb(accent))
+                .bg(rgba((accent << 8) | 0x24))
+        };
+        crate::drag_visuals::directory_item_regions(
+            g, layout, theme, spec, "directory-drop-target", move |region| {
+                let internal_hint = folder.clone();
+                let internal_folder = folder.clone();
+                let internal_viewport = viewport.clone();
+                let remote_hint = folder.clone();
+                let remote_folder = folder.clone();
+                let remote_viewport = viewport.clone();
+                let remote_move_owner = owner.clone();
+                let remote_highlight_owner = owner.clone();
+
+                let attach_owner = owner.clone();
+                let attach_target = folder.clone();
+                let remote_drop_owner = owner.clone();
+                let remote_target = folder.clone();
+                let internal_drop_owner = owner.clone();
+                let internal_target = folder.clone();
+                let external_owner = owner.clone();
+                let external_target = folder.clone();
+
+                region
+                    .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
+                        if let Some(viewport) = internal_viewport.get() {
+                            crate::drag_destination::offer(
+                                event, window, cx, &internal_hint, 2, event.bounds.intersect(&viewport),
+                            );
+                        }
+                    })
+                    .drag_over::<FileDrag>(move |style, drag, window, _| {
+                        if crate::drag_destination::folder_highlight_allowed(drag, &internal_folder, window.modifiers()) {
+                            highlight(style)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drag_move(move |event: &DragMoveEvent<crate::transfer_ui::RemoteFileDrag>, window, cx| {
+                        let Some(viewport) = remote_viewport.get() else { return; };
+                        if remote_move_owner.upgrade().is_some_and(|owner| {
+                            owner.read(cx).can_hint_remote_drop(event.drag(cx), &remote_hint, cx)
+                        }) {
+                            crate::drag_destination::offer_remote(
+                                event, window, cx, &remote_hint, 2, event.bounds.intersect(&viewport),
+                            );
+                        }
+                    })
+                    .drag_over::<crate::transfer_ui::RemoteFileDrag>(move |style, drag, _, cx| {
+                        if remote_highlight_owner.upgrade().is_some_and(|owner| {
+                            owner.read(cx).can_hint_remote_drop(drag, &remote_folder, cx)
+                        }) {
+                            highlight(style)
+                        } else {
+                            style
+                        }
+                    })
+                    .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                        if (1..=fm_contracts::DIRECTORY_OPERATION_LIMIT).contains(&paths.paths().len()) {
+                            highlight(style)
+                        } else {
+                            style
+                        }
+                    })
+                    .drag_over::<ExternalAttachments>(move |style, _, _, _| highlight(style))
+                    .on_drop(move |files: &ExternalAttachments, _, cx| {
+                        let _ = attach_owner.update(cx, |browser, cx| {
+                            browser.drop_external_attachments(files, attach_target.clone(), cx);
+                        });
+                    })
+                    .on_drop(move |files: &crate::transfer_ui::RemoteFileDrag, _, cx| {
+                        let _ = remote_drop_owner.update(cx, |browser, cx| {
+                            browser.remote_drop_into_local(files, remote_target.clone(), cx);
+                        });
+                    })
+                    .on_drop(move |files: &FileDrag, window, cx| {
+                        let modifiers = window.modifiers();
+                        let _ = internal_drop_owner.update(cx, |browser, cx| {
+                            browser.drop_directory_internal(
+                                files, internal_target.path.clone(), Some(internal_target.id),
+                                modifiers, CommandOrigin::List, Some(row), cx,
+                            );
+                        });
+                    })
+                    .on_drop(move |files: &ExternalPaths, _, cx| {
+                        let _ = external_owner.update(cx, |browser, cx| {
+                            browser.drop_directory_external(
+                                files, external_target.path.clone(), Some(external_target.id),
+                                CommandOrigin::List, Some(row), cx,
+                            );
+                        });
+                    })
+            },
+        )
     }
     pub(crate) fn scrolled_marquee_hits(
         &self,
@@ -1367,7 +1392,7 @@ impl Browser {
                                         .py(px(6.))
                                         .rounded(px(6.))
                                         .bg(rgb(theme.accent))
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(rgb(theme.on_accent))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()

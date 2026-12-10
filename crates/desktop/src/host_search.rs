@@ -212,6 +212,52 @@ impl Browser {
             });
         }).detach();
     }
+    pub(crate) fn quick_folder_capture_content(&mut self, file: LocatedFile, levels_up: usize, cx: &mut Context<Self>) {
+        if self.is_primary || !self.quick_presentation.interactive()
+            || self.search_panel.read(cx).composing(cx) { return; }
+        let Some(saved) = self.quick_committed_query(cx) else { return; };
+        let t = &self.tabs[self.active];
+        let ticket = t.view.as_ref().map(|v| v.ticket).unwrap_or(Ticket {
+            session: t.session.id,
+            lane: Lane::Query,
+            generation: t.query_generation,
+        });
+        let generation = t.query_generation;
+        let revision = t.view.as_ref().map(|v| v.revision).unwrap_or(0);
+        let token = self.quick_folder.next();
+        self.quick_folder.pending = Some(token);
+        self.quick_folder.restore = None;
+        self.close_file_context(cx);
+        cx.notify();
+        let file_clone = file.clone();
+        let task = cx.background_executor().spawn(async move {
+            fm_application::capture_index_ancestor_scope(ticket, generation, revision, &file_clone, levels_up)
+        });
+        cx.spawn(async move |owner, cx| {
+            let result = task.await;
+            let _ = owner.update(cx, |s, cx| {
+                if !s.quick_folder.complete_pending(token) { return; }
+                if s.is_primary || !s.quick_presentation.interactive()
+                    || s.search_panel.read(cx).composing(cx)
+                    || s.quick_committed_query(cx).as_ref() != Some(&saved) { cx.notify(); return; }
+                let scope = match result {
+                    Ok(scope) => scope,
+                    Err(error) => {
+                        s.search_panel.update(cx, |panel, cx| panel.path_error(error, cx));
+                        cx.notify();
+                        return;
+                    }
+                };
+                if s.quick_folder.active.as_ref().is_some_and(|old| old.directory == scope.directory
+                    && old.authority_epoch == scope.authority_epoch) { cx.notify(); return; }
+                if s.quick_folder.active.is_none() {
+                    s.quick_folder.global_pick = Some((saved, file.clone()));
+                }
+                s.quick_folder.active = Some(scope);
+                s.quick_folder_replace_query(cx);
+            });
+        }).detach();
+    }
     fn quick_folder_replace_query(&mut self,cx:&mut Context<Self>) {
         let tab=&mut self.tabs[self.active];
         // Invalidate old row menus and key targets synchronously, before the next paint.
@@ -448,7 +494,7 @@ impl Browser {
         self.quick_dismiss(false,cx);
         self.open_document_search_entry(root,term,cx);
     }
-    fn quick_dismiss(&mut self, restore: bool, cx: &mut Context<Self>) {
+    pub(crate) fn quick_dismiss(&mut self, restore: bool, cx: &mut Context<Self>) {
         let theme = self.theme.read(cx);
         let duration = if theme.reduce_motion { Duration::ZERO } else {
             ui_style::motion_duration(theme, ui_style::MotionRole::Popup).min(Duration::from_millis(84))

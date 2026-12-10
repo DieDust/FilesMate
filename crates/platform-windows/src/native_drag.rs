@@ -903,7 +903,7 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
         return Err("鼠标左键已释放；没有启动原生拖出".into());
     }
     let bytes = payload(&files)?;
-    verify_capture(&files, roots.as_deref())?;
+    check_count(files.len())?;
     if ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -960,7 +960,6 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 if task.is_cancelled() || preflight_cancelled(&guard) || !left_button_down() {
                     return Err("原生拖出交接前已取消".into());
                 }
-                verify_capture(&files, roots.as_deref())?;
                 let source: IDropSource = Source {
                     owner,
                     cancel: task.clone(),
@@ -994,6 +993,10 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 ));
                 drop(_deadline);
                 drop(_input);
+                // Release the global drag gate as soon as DoDragDrop returns so
+                // a long async copy (e.g. Explorer copying large videos) never
+                // blocks the user from starting another drag gesture.
+                drop(_active);
                 let in_operation = unsafe { asynchronous.InOperation() }.map_err(|e| e.to_string())?;
                 if in_operation.as_bool() { progress.store(1, Ordering::Release); }
                 let desktop = if in_operation.as_bool() && returned.0 == 0x40100 && matches!(effect.0, 0 | 1 | 2) {
@@ -1004,7 +1007,7 @@ fn start_with_scope(owner: isize, files: Vec<LocatedFile>, roots: Option<Vec<Pat
                 let mut next_desktop_check = Instant::now();
                 let mut copy_receipts_at = None;
                 let completion = wait_completion(&effects, &task, Some(owner),
-                    Instant::now() + Duration::from_secs(30), || {
+                    Instant::now() + Duration::from_secs(600), || {
                         if effects.feedback_conflict.get() || effects.source_cleanup_rejected.get() {
                             return None;
                         }

@@ -1061,7 +1061,7 @@ fn build_fused_search_wing(
             }
             cx.stop_propagation();
         })
-        .child(vector_glyph(CapsuleIcon::Search, 0xffffff));
+        .child(vector_glyph(CapsuleIcon::Search, theme.on_accent));
 
     let counter_section = has_query.then(|| {
         div()

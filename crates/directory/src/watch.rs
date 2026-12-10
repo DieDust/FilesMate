@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -35,7 +35,7 @@ pub fn register_owned_output_directories(paths:Vec<PathBuf>)->Result<(),&'static
 /// are suppressed to avoid a diagnostic -> refresh -> diagnostic feedback loop.
 pub fn register_diagnostic_file(path:PathBuf)->bool {DIAGNOSTIC_FILE.set(path).is_ok()}
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 struct Request {recursive:bool,generation:u64}
 struct NativeLease {read:ReadGuard,recursive:bool,acknowledged:u64}
 type Registration=(PathBuf,bool,u64);
@@ -49,6 +49,7 @@ fn acknowledge(status:&SyncSender<Registration>,path:&Path,request:Request,ackno
 #[path="watch_lease_gap.rs"]pub(crate) mod lease_gap;
 pub struct WatchManager {
     desired: Arc<Mutex<HashMap<PathBuf, Request>>>,
+    wake: Arc<Condvar>,
     next_request:u64,
     stop: Arc<AtomicBool>,
     status: Receiver<Registration>,
@@ -89,6 +90,8 @@ impl WatchManager {
         let ingress=Arc::new(Mutex::new(interest::State::default()));
         let callback_ingress=ingress.clone();
         let desired = Arc::new(Mutex::new(HashMap::<PathBuf, Request>::new()));
+        let wake = Arc::new(Condvar::new());
+        let wake_worker = wake.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let overflow_roots=Arc::new(Mutex::new(HashSet::new()));
         let unscoped_overflow=Arc::new(AtomicBool::new(false));
@@ -228,12 +231,26 @@ impl WatchManager {
                         if !healthy && status_tx.try_send((path.clone(),false,request.generation)).is_ok(){owner.unpark();}
                     }
                     failed.retain(|p, _| wanted.contains_key(p));
-                    thread::park_timeout(Duration::from_millis(10));
+                    if stop_worker.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let wait = failed
+                        .values()
+                        .map(|(next, _)| next.saturating_duration_since(std::time::Instant::now()))
+                        .min()
+                        .unwrap_or(Duration::from_millis(250))
+                        .clamp(Duration::from_millis(10), Duration::from_millis(250));
+                    if let Ok(guard) = desired_worker.lock() {
+                        if !stop_worker.load(Ordering::Acquire) && *guard == wanted {
+                            let _ = wake_worker.wait_timeout(guard, wait);
+                        }
+                    }
                 }
             })
             .ok()?;
         Some(Self {
             desired,
+            wake,
             next_request:0,
             stop,
             status,
@@ -265,13 +282,17 @@ impl WatchManager {
             desired.insert(path.to_path_buf(),Request {recursive,generation:self.next_request});
             self.health.insert(path.to_path_buf(), false);
             self.pending.insert(path.to_path_buf(), std::time::Instant::now());
+            self.wake.notify_one();
         }
         #[cfg(test)] {TEST_REQUESTED_MODE.get_or_init(Default::default).lock().unwrap().insert(path.to_path_buf(),(recursive,self.registration_status(path)==Some(true)));}
         Ok(())
     }
     pub fn unwatch(&mut self, path: &Path) -> Result<(), String> {
         if let Ok(mut s)=self.ingress.lock(){s.unwatch(path);}
-        self.desired.lock().map_err(|e| e.to_string())?.remove(path);
+        let removed = self.desired.lock().map_err(|e| e.to_string())?.remove(path).is_some();
+        if removed {
+            self.wake.notify_one();
+        }
         self.health.remove(path);
         self.pending.remove(path);
         if let Ok(mut gaps)=self.mode_gaps.lock(){gaps.remove(path);}
@@ -336,6 +357,7 @@ impl Drop for WatchManager {
     fn drop(&mut self) {
         self.report_ingress(true);
         self.stop.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 }
 #[cfg(test)]
@@ -396,7 +418,7 @@ mod tests {
     use super::*;
     #[test] fn pending_registration_is_not_failure_and_confirmed_loss_is_not_hidden() {
         let path=PathBuf::from("C:/owned-watch-state");let(tx,rx)=mpsc::sync_channel(4);
-        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
+        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),wake:Arc::new(Condvar::new()),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
         w.watch(&path,RecursiveMode::Recursive).unwrap();assert_eq!(w.registration_status(&path),None);
         tx.send((path.clone(),false,1)).unwrap();w.poll();assert_eq!(w.registration_status(&path),Some(false));
         tx.send((path.clone(),true,1)).unwrap();w.poll();assert_eq!(w.registration_status(&path),Some(true));
@@ -454,7 +476,7 @@ mod mode_tests {
     #[test]
     fn previous_native_mode_acknowledgement_cannot_verify_a_changed_mode() {
         let path=PathBuf::from("C:/owned-mode-state");let(tx,rx)=mpsc::sync_channel(4);
-        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
+        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),wake:Arc::new(Condvar::new()),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
         w.watch(&path,RecursiveMode::NonRecursive).unwrap();w.watch(&path,RecursiveMode::Recursive).unwrap();
         tx.send((path.clone(),true,1)).unwrap();w.poll();assert_eq!(w.registration_status(&path),None);
         tx.send((path.clone(),true,2)).unwrap();w.poll();assert_eq!(w.registration_status(&path),Some(true));
@@ -467,7 +489,7 @@ mod mode_tests {
     #[test]
     fn recursive_collapse_reopen_aba_receives_a_new_request_ack_without_reopening_native_mode() {
         let path=PathBuf::from("C:/owned-watch-aba");let(tx,rx)=mpsc::sync_channel(8);
-        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
+        let mut w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),wake:Arc::new(Condvar::new()),next_request:0,stop:Arc::new(AtomicBool::new(false)),status:rx,health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::new())),mode_gaps:Arc::new(Mutex::new(HashMap::new())),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
         w.watch(&path,RecursiveMode::Recursive).unwrap();let mut acknowledged=0;
         let first=*w.desired.lock().unwrap().get(&path).unwrap();assert!(acknowledge(&tx,&path,first,&mut acknowledged));w.poll();assert!(w.registered_recursive(&path));
         w.watch(&path,RecursiveMode::NonRecursive).unwrap();w.watch(&path,RecursiveMode::Recursive).unwrap();
@@ -508,7 +530,7 @@ fn test_mode_upgrade_gate(path:&Path) {
     use super::*;
     #[test] fn clean_mode_gap_keeps_legacy_signal_and_real_loss_independent() {
         let path=PathBuf::from("C:/owned-r36-loss");let(_tx,status)=mpsc::sync_channel(1);
-        let w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),next_request:0,stop:Arc::new(AtomicBool::new(false)),status,
+        let w=WatchManager {ingress:Default::default(),desired:Arc::new(Mutex::new(HashMap::new())),wake:Arc::new(Condvar::new()),next_request:0,stop:Arc::new(AtomicBool::new(false)),status,
             health:HashMap::new(),pending:HashMap::new(),overflow_roots:Arc::new(Mutex::new(HashSet::from([path.clone()]))),
             mode_gaps:Arc::new(Mutex::new(HashMap::from([(path.clone(),2)]))),lease_gaps:Default::default(),unscoped_overflow:Arc::new(AtomicBool::new(false))};
         let(roots,gaps,unscoped)=w.take_directory_losses();assert!(roots.contains(&path));assert_eq!(gaps.get(&path),Some(&2));assert!(!unscoped);

@@ -97,8 +97,9 @@ impl DirectReply{
  }
 }
 impl RouteOutput{
- fn poll(&mut self,logical:Ticket,retired:bool){
-  if !self.released&&!retired{return}
+ fn poll(&mut self,logical:Ticket,retired:bool)->bool{
+  if !self.released&&!retired{return false}
+  let mut delivered=false;
   for _ in 0..OUTPUT_STEPS{
    if self.pending.is_none(){match self.rx.try_recv(){
     Ok(mut event)=>{if self.mapping.update(&mut event).is_err(){continue}
@@ -117,11 +118,12 @@ impl RouteOutput{
    if retired&&!matches!(event,DirectoryUpdate::MemoryRestored{..}){continue}
    let restored=match &event{DirectoryUpdate::MemoryRestored{request,..}=>Some(*request),_=>None};
    match self.destination.try_send(event){
-    Ok(())=>{if let Some(request)=restored{if let Some(i)=self.restores.iter().position(|r|*r==request){self.restores.remove(i);}}},
+    Ok(())=>{delivered=true; if let Some(request)=restored{if let Some(i)=self.restores.iter().position(|r|*r==request){self.restores.remove(i);}}},
     Err(TrySendError::Full(event))=>{self.pending=Some(event);break},
     Err(TrySendError::Disconnected(_))=>{self.restores.clear();self.disconnected=true;break},
    }
   }
+  delivered
  }
 }
 enum RetirementReply{
@@ -145,6 +147,12 @@ impl Runtime{
     /// Caller owns this runtime on one application supervisor thread. No clone
     /// can accidentally keep a source, native pin, or settings Store alive.
     pub fn new(store:Store,config:Config)->Result<Self>{
+        Self::new_inner(store, config, None)
+    }
+    pub(crate) fn new_with_wake(store:Store,config:Config,wake:Arc<dyn Fn()+Send+Sync>)->Result<Self>{
+        Self::new_inner(store, config, Some(wake))
+    }
+    fn new_inner(store:Store,config:Config,wake:Option<Arc<dyn Fn()+Send+Sync>>)->Result<Self>{
         if !matches!(&config.authority,ReadBinding::Ordinary){
             return Err(Error::State("restricted source authority cannot be upgraded"))
         }
@@ -156,7 +164,10 @@ impl Runtime{
         // Match normal application authority; Source will narrow its own native reads.
         // Do not retain a Private scope that could make operation pause wait forever.
         let read_scope=ReadScope::from_binding(config.authority.clone()).map_err(backend)?;
-        let directory=fm_directory::service::Client::start_scoped(config.directory_cache.clone()).map_err(backend)?;
+        let directory=match wake {
+            Some(wake)=>fm_directory::service::Client::start_scoped_with_wake(config.directory_cache.clone(),None,move || wake()).map_err(backend)?,
+            None=>fm_directory::service::Client::start_scoped(config.directory_cache.clone()).map_err(backend)?,
+        };
         let owner=handoff::start(store,file_reads().clone()).map_err(backend)?;
         let parent=Cancel::default();
         let admission=Source::start(&owner.registry,config.binding.clone(),file_reads(),&parent,
@@ -339,9 +350,13 @@ impl Runtime{
     /// Fair nonblocking output and retirement progress. Full UI never stops native
     /// retire/cancel admission; retained terminal credits remain charged.
     pub fn poll_cleanup(&mut self)->Result<bool>{
+        self.poll_cleanup_with_activity().map(|(settled, _)| settled)
+    }
+    pub(crate) fn poll_cleanup_with_activity(&mut self)->Result<(bool,bool)>{
         if let Some(e)=&self.failure{return Err(Error::Backend(e.clone()))}
-        let count=self.relays.len();for _ in 0..count{let mut r=self.relays.pop_front().unwrap();if !r.poll(){self.relays.push_back(r);}}
-        for route in self.routes.values_mut(){route.output.poll(route.ticket,false);}
+        let mut delivered=false;
+        let count=self.relays.len();for _ in 0..count{let mut r=self.relays.pop_front().unwrap();if r.poll(){delivered=true;}else{self.relays.push_back(r);}}
+        for route in self.routes.values_mut(){delivered|=route.output.poll(route.ticket,false);}
         let count=self.cleanup_order.len().min(CLEANUP_STEPS);
         for _ in 0..count{
             let id=self.cleanup_order.pop_front().unwrap();let mut pending=self.retiring.remove(&id).unwrap();
@@ -360,10 +375,10 @@ impl Runtime{
                 let epoch=match &pending.route.cap{PanelCapability::Directory(c)=>c.epoch(),PanelCapability::Search(c,_)=>c.epoch()};
                 match result{Ok(Some((ticket,nonce,e)))if ticket==pending.route.wire&&nonce==pending.nonce&&e==epoch=>pending.acked=true,Ok(None)=>{},other=>{self.retiring.insert(id,pending);return self.fail(format!("invalid/failed retirement ACK: {other:?}"))}}
             }
-            pending.route.output.poll(pending.route.ticket,true);
+            delivered|=pending.route.output.poll(pending.route.ticket,true);
             if !pending.acked||!pending.route.output.restores.is_empty()||self.relays.iter().any(|r|r.wire==id){self.retiring.insert(id,pending);self.cleanup_order.push_back(id);}
         }
-        Ok(self.retiring.values().all(|r|r.acked)&&self.navigations.is_empty())
+        Ok((self.retiring.values().all(|r|r.acked)&&self.navigations.is_empty(),delivered))
     }
     pub(crate) fn outputs_settled(&self)->bool{self.relays.is_empty()&&self.routes.values().all(|r|r.output.restores.is_empty())&&self.retiring.values().all(|r|r.route.output.restores.is_empty())}
     /// Preference producers are clones of the ONE settings owner's bounded queue.

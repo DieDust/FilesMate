@@ -69,7 +69,11 @@ pub(super) fn checkpoint_wal(scope: &Scope, shared: &Shared) -> Result<bool> {
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-    Ok(trunc_busy == 0 && trunc_copied >= trunc_log && !has_wal(scope))
+    let truncated = trunc_busy == 0 && trunc_copied >= trunc_log && !has_wal(scope);
+    if truncated {
+        super::super::note_storage_usage_changed();
+    }
+    Ok(truncated)
 }
 
 fn at_path(
@@ -597,6 +601,8 @@ pub(super) fn publish(
         .map_err(|error| at_path("Could not commit index update in", storage, error))?;
     if mft_replaced_all {
         let _ = db.execute_batch("PRAGMA incremental_vacuum;");
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        super::super::note_storage_usage_changed();
     }
     if fresh {
         // Readers and incremental reconciliation always use WAL after the

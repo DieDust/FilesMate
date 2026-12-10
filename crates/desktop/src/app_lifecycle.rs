@@ -27,6 +27,7 @@ struct Coordinator {
     last: Option<isize>,
     exit_started: Option<Instant>,
     observed: Option<(bool, u32, u32)>,
+    last_tray_config: Option<(bool, bool, &'static str)>,
     drives: Option<u32>,
     next_drive_check: Instant,
     #[cfg(feature="experimental-compact-index")] compact_failure_reported:bool,
@@ -52,7 +53,7 @@ pub(super) fn install(operations: Entity<OperationHub>, activation: Option<Arc<f
         Err(error) => { record(serde_json::json!({"event":"tray_start_failed","error":error.to_string()})); None }
     };
     cx.set_global(Coordinator { activation, tray, operations, windows: BTreeMap::new(),
-        registered_window: false, last: None, exit_started: None, observed: None, memory_release_at: None,
+        registered_window: false, last: None, exit_started: None, observed: None, last_tray_config: None, memory_release_at: None,
         next_memory_check: Instant::now() + Duration::from_secs(2),
         was_actively_shown: true,
         last_visible_trim: None,
@@ -276,12 +277,24 @@ fn poll(cx: &mut App) {
         TrayLeftAction::RestoreWindow => tray::LeftAction::RestoreWindow,
         TrayLeftAction::OpenLauncher => tray::LeftAction::OpenLauncher,
     };
+    let tray_restore_label = fm_settings::localization::tr("恢复 FilesMate");
+    let next_tray_config = (
+        show_tray_icon,
+        matches!(left_action, tray::LeftAction::OpenLauncher),
+        tray_restore_label,
+    );
     let (restore_request,search_request,exit_request,available,changed)={
         let c=cx.global_mut::<Coordinator>();
+        let tray_dirty = c.last_tray_config != Some(next_tray_config);
+        if tray_dirty {
+            c.last_tray_config = Some(next_tray_config);
+        }
         let (show,search,exit) = c.tray.as_ref().map_or((false,false,false), |tray| {
-            tray.set_left_action(left_action);
-            tray.set_text(tray_text());
-            tray.set_visible(show_tray_icon);
+            if tray_dirty {
+                tray.set_left_action(left_action);
+                tray.set_text(tray_text());
+                tray.set_visible(show_tray_icon);
+            }
             tray.take_requests()
         });
         let snapshot=c.tray.as_ref().map(|t|t.status().snapshot());

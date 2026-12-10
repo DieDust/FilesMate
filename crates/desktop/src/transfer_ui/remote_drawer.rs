@@ -964,7 +964,21 @@ impl Browser {
                     scroll: list_scroll.clone(), accent: t.accent,
                 }.element()
             });
-            let rows = entries.into_iter().enumerate().map(|(idx, entry)| {
+            // Virtualize visible remote rows by scroll offset so large NAS/SFTP
+            // folders with thousands of entries only construct ~35 DOM rows.
+            let scroll_y = (-f32::from(list_scroll.offset().y)).max(0.);
+            let viewport_h = f32::from(list_scroll.bounds().size.height);
+            let total_entries = entries.len();
+            let (vis_start, vis_end) = if viewport_h > 1. && row_h > 1. {
+                let first = (scroll_y / row_h).floor() as usize;
+                let count = (viewport_h / row_h).ceil() as usize + 12;
+                (first.saturating_sub(6), (first + count).min(total_entries))
+            } else {
+                (0, total_entries.min(80))
+            };
+            let spacer_top = vis_start as f32 * row_h;
+            let spacer_bottom = total_entries.saturating_sub(vis_end) as f32 * row_h;
+            let rows = entries.into_iter().enumerate().skip(vis_start).take(vis_end.saturating_sub(vis_start)).map(|(idx, entry)| {
                 let is_sel = rd.selection.contains(&entry.rel_path);
                 let rel_click = entry.rel_path.clone();
                 let rel_ctx = entry.rel_path.clone();
@@ -1160,15 +1174,16 @@ impl Browser {
                             }),
                         )
                         .when_some(error, |d, err| {
+                            let danger = ui_style::status::danger(&t, t.panel);
                             d.child(
                                 div()
                                     .m(px(8.))
                                     .px(px(10.))
                                     .py(px(7.))
                                     .rounded(px(radii.control))
-                                    .bg(rgba((0xef4444 << 8) | 0x16))
+                                    .bg(rgba((danger << 8) | 0x16))
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0xef4444))
+                                    .text_color(rgb(danger))
                                     .child(err),
                             )
                         })
@@ -1199,7 +1214,9 @@ impl Browser {
                                     )),
                             )
                         })
-                        .children(rows),
+                        .when(spacer_top > 0., |d| d.child(div().w_full().h(px(spacer_top)).flex_none()))
+                        .children(rows)
+                        .when(spacer_bottom > 0., |d| d.child(div().w_full().h(px(spacer_bottom)).flex_none())),
                 ).children(marquee);
 
             let viewport = div().id("remote-drawer-table-width").w_full().flex_1().min_h_0()
@@ -1584,7 +1601,10 @@ impl Browser {
             }))
             .when(can_upload, |pane| {
                 pane.drag_over::<FileDrag>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
+                    .drag_over::<ExternalPaths>(move |s, paths, _, _| {
+                        if paths.move_transfer().is_none() { s.bg(rgba((accent << 8) | 0x0a)) } else { s }
+                    })
+                    .drag_over::<ExternalAttachments>(move |s, _, _, _| s.bg(rgba((accent << 8) | 0x0a)))
                     .on_drag_move(move |event: &DragMoveEvent<FileDrag>, window, cx| {
                         crate::drag_destination::offer_transfer(event, window, cx, copy_hint.clone(), 5, event.bounds);
                     })
@@ -1594,7 +1614,21 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                s.remote_drawer_upload_local_paths(crate::external_drag::transfer_drop_paths(paths, cx), cx);
+                let staged = crate::external_drag::transfer_drop_paths(paths, cx);
+                if !staged.is_empty() {
+                    s.remote_drawer_upload_local_paths(staged, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_drop(cx.listener(|s, files: &ExternalAttachments, _, cx| {
+                if let Ok(staging) = tempfile::Builder::new().prefix("FilesMate-remote-drop-").tempdir()
+                    && let Ok(paths) = files.materialize(staging.path())
+                    && !paths.is_empty()
+                {
+                    files.accept_copy();
+                    s.transfer_ui.remote_drawer.attachment_stagings.push(staging);
+                    s.remote_drawer_upload_local_paths(paths, cx);
+                }
                 cx.stop_propagation();
             }))
             .child(pane_header)
@@ -2001,6 +2035,21 @@ impl Browser {
             menu.shortcut("Ctrl+C");
             menu.add(62812, l10n("复制到当前本地目录", "複製到目前的本機目錄", "Copy to current local folder", "現在のローカルフォルダーへコピー"),
                 Glyph::Download.into(), permission.can_browse(), bound(Self::remote_drawer_download_selected));
+            menu.add(62819, l10n("复制远端路径", "複製遠端路徑", "Copy remote path", "リモートパスをコピー"),
+                Glyph::Link.into(), true, bound(|host, cx| {
+                    let drawer = &host.transfer_ui.remote_drawer;
+                    let selected_paths: Vec<String> = drawer.entries.iter()
+                        .filter(|e| drawer.selection.contains(&e.rel_path))
+                        .map(|e| {
+                            if e.rel_path.starts_with('/') { e.rel_path.clone() } else { format!("/{}", e.rel_path) }
+                        })
+                        .collect();
+                    if !selected_paths.is_empty() {
+                        let text = selected_paths.join("\r\n");
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        host.operation_notice(format!("{}：{text}", l10n("已复制远端路径", "已複製遠端路徑", "Copied remote path", "リモートパスをコピーしました")), cx);
+                    }
+                }));
             menu.separator();
             menu.add(62813, fm_settings::localization::tr("重命名"), Glyph::Rename.into(),
                 selected_one && permission.can_write(), bound(Self::remote_drawer_begin_rename));
@@ -2015,12 +2064,15 @@ impl Browser {
             } else {
                 l10n("从服务器删除…", "從伺服器刪除…", "Delete from server…", "サーバーから削除…")
             };
-            menu.add(62814, remove_label, Glyph::Recycle.into(), selected_one && permission.can_recycle(),
+            menu.add(62814, remove_label, Glyph::Recycle.into(), permission.can_recycle(),
                 bound(Self::remote_drawer_recycle_selected));
             menu.shortcut("Del");
         } else {
             menu.add(62815, fm_settings::localization::tr("新建文件夹"), Glyph::NewFolder.into(),
                 permission.can_write(), bound(Self::remote_drawer_begin_new_folder));
+            menu.add(62820, l10n("粘贴本地文件到此处", "貼上本機檔案到此處", "Paste local files here", "ローカルファイルをここに貼り付け"),
+                Glyph::Paste.into(), permission.can_write(), bound(Self::paste_local_files_into_remote));
+            menu.shortcut("Ctrl+V");
             menu.add(62816, l10n("上传本地选中项", "上傳選取的本機項目", "Upload selected local items", "ローカルで選択した項目をアップロード"),
                 Glyph::Upload.into(), permission.can_write() && selection_available, bound(|host, cx| {
                     host.remote_drawer_upload_local_paths(host.selected_local_paths_for_transfer(), cx);

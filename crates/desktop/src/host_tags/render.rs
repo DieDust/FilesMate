@@ -186,7 +186,24 @@ impl Browser {
         }, w, cx);
         let root = div().size_full().flex().flex_col().bg(ui_style::surface(&t, t.canvas))
             .font(ui_style::font(&t)).text_color(rgb(t.text)).text_size(px(t.font_size)).track_focus(&self.focus)
-            .key_context("TagPage")
+            .key_context("Browser TagPage")
+            .on_key_down(cx.listener(|host, event: &KeyDownEvent, w, cx| {
+                let input_focused = host.tags.input.as_ref().is_some_and(|i| i.read(cx).focus.is_focused(w));
+                if input_focused || host.tag_selection_visible() { return; }
+                let key = event.keystroke.key.as_str();
+                let mods = event.keystroke.modifiers;
+                if mods.control && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("a") && !event.is_held {
+                    host.tags.result_selected = host.tags.entries.iter().map(|e| e.file.id).collect();
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if key == "space" && !mods.modified() && !event.is_held {
+                    if let Some(entry) = host.tags.entries.iter().find(|e| host.tags.result_selected.contains(&e.file.id)) {
+                        let file = entry.file.clone();
+                        host.preview_popup_for_file(file, false, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(|host, _: &CancelTask, _, cx| {
                 if !host.dismiss_context_popup(cx) { host.close_tag_card(cx); }
                 cx.stop_propagation();
@@ -248,12 +265,24 @@ impl Browser {
                         if !event.is_keyboard() {
                             if event.click_count() >= 2 { host.open_tag_result(mouse_file.clone(), revision, cx); }
                             else {
-                                let selected = &mut host.tags.result_selected;
-                                if event.modifiers().control {
-                                    if !selected.remove(&mouse_file.id) { selected.insert(mouse_file.id); }
+                                if event.modifiers().shift {
+                                    let anchor = host.tags.result_anchor.unwrap_or(index).min(host.tags.entries.len().saturating_sub(1));
+                                    let (start, end) = if anchor <= index { (anchor, index) } else { (index, anchor) };
+                                    if !event.modifiers().control {
+                                        host.tags.result_selected.clear();
+                                    }
+                                    for entry in host.tags.entries.get(start..=end).into_iter().flatten() {
+                                        host.tags.result_selected.insert(entry.file.id);
+                                    }
+                                } else if event.modifiers().control {
+                                    if !host.tags.result_selected.remove(&mouse_file.id) {
+                                        host.tags.result_selected.insert(mouse_file.id);
+                                    }
+                                    host.tags.result_anchor = Some(index);
                                 } else {
-                                    selected.clear();
-                                    selected.insert(mouse_file.id);
+                                    host.tags.result_selected.clear();
+                                    host.tags.result_selected.insert(mouse_file.id);
+                                    host.tags.result_anchor = Some(index);
                                 }
                                 w.focus(&host.semantic_focus(node, cx));
                                 cx.notify();
@@ -262,9 +291,17 @@ impl Browser {
                         cx.stop_propagation();
                     }))
                     .on_key_down(cx.listener(move |host, event: &KeyDownEvent, w, cx| {
-                        if keyboard.is_focused(w) && event.keystroke.key == "enter" && !event.is_held {
-                            host.open_tag_result(keyboard_file.clone(), revision, cx);
-                            cx.stop_propagation();
+                        if !keyboard.is_focused(w) || event.is_held || event.keystroke.modifiers.modified() { return; }
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                host.open_tag_result(keyboard_file.clone(), revision, cx);
+                                cx.stop_propagation();
+                            }
+                            "space" => {
+                                host.preview_popup_for_file(keyboard_file.clone(), false, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
                     }));
                 semantic::element(row, node, 70230, Role::Button, name,
@@ -296,7 +333,7 @@ impl Browser {
         let card_border = ui_style::blend(t.border, t.panel, 0.72);
         let panel=div().id("file-tag-card").w(px(width)).max_w_full().max_h(px(height)).min_w_0().min_h_0()
             .flex().flex_col().gap(px(m.gap)).p(px((m.gap * 1.6).max(14.)))
-            .rounded(px(m.card_radius.max(12.))).border_1().border_color(rgb(card_border))
+            .rounded(px(m.card_radius)).border_1().border_color(rgb(card_border))
             .bg(ui_style::floating_material(&t))
             .shadow(ui_style::elevation::shadows(&t, ui_style::elevation::Elevation::Modal)).occlude().key_context("TagPage TagSelectionCard")
             .font(ui_style::font(&t)).text_size(px(t.font_size)).text_color(rgb(t.text))

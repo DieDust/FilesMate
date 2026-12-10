@@ -26,7 +26,7 @@ fn split_item_lead(text: &str) -> Option<(&str, &str)> {
 /// & highlighted key-point cards instead of a flat wall of plain lines.
 pub(crate) fn structured_notes_view(notes: &str, theme: &fm_contracts::ThemeSnapshot) -> Div {
     let radii = ui_style::CornerRadii::new(theme);
-    let dark = theme.canvas < 0x808080;
+    let dark = ui_style::color_math::dark_surface(theme.canvas);
     let item_bg = ui_style::surface(theme, theme.panel);
     let item_border = rgb(ui_style::blend(theme.border, theme.panel, 0.44));
     let summary_bg = rgba((theme.accent << 8) | if dark { 0x24 } else { 0x16 });
@@ -310,7 +310,7 @@ impl Browser {
         }
         let theme = self.theme.read(cx).clone();
         let radii = ui_style::CornerRadii::new(&theme);
-        let dark = theme.canvas < 0x808080;
+        let dark = ui_style::color_math::dark_surface(theme.canvas);
         let has_newer = available_version.is_some();
         let newer_green = if dark { 0x4fd18b } else { 0x18864b };
         let current_pill_ink = if has_newer { theme.danger } else { theme.text };

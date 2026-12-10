@@ -198,6 +198,7 @@ impl Browser {
             media.update(cx, |m, cx| m.deactivate(cx));
         }
         crate::preview_images::replace(&mut t.image, None, cx);
+        crate::workspace_host::inspector_pdf::suspend(t, cx);
         t.preview.clear();
         t.cache.clear();
         t.pending_pages.clear();

@@ -299,27 +299,58 @@ pub fn ink(t: &ThemeSnapshot, role: SurfaceRole) -> u32 {
     }
     match (role, t.skin) {
         (Sidebar, _) => t.sidebar,
-        (SettingsControl, Skin::Light) => 0xf6f4ee,
         (SettingsControl, Skin::Dark) => 0x323232,
-        (SettingsControl, Skin::Forest) => t.raised,
-        (SettingsControlBorder, Skin::Light) => 0xdee1df,
+        (SettingsControl, _) => t.raised,
         (SettingsControlBorder, _) => t.border,
-        (TypographyPreview, Skin::Light) => 0xf4f7f6,
         (TypographyPreview, _) => t.raised,
-        (QuickCanvas | Floating, Skin::Light) => 0xfaf9f5,
-        (QuickCanvas, Skin::Dark) => t.canvas,
         (Floating, Skin::Dark) => 0x2c2c2c,
-        (QuickCanvas | Floating, Skin::Forest) => t.canvas,
+        (QuickCanvas | Floating, _) => t.canvas,
         (QuickResult, _) => t.panel,
-        (QuickSelected, Skin::Light) => 0xe8ebe6,
         (QuickSelected, Skin::Dark) => 0x3a3c40,
-        (QuickSelected, Skin::Forest) => t.selected,
+        (QuickSelected, _) => t.selected,
         (FileStripe, _) => blend(t.muted, t.panel, 0.045),
-        (FileHover, _) => blend(t.text,t.panel,if t.skin==Skin::Light {20./255.} else {24./255.}),
-        (FileSelected, _) => blend(t.accent,t.panel,if t.skin==Skin::Light {53./255.} else {61./255.}),
-        (FileSelectedHover, _) => blend(t.accent,t.panel,if t.skin==Skin::Light {67./255.} else {72./255.}),
-        (FileHoverBorder, _) => blend(t.text,t.panel,if t.skin==Skin::Light {59./255.} else {66./255.}),
+        (FileHover, _) => blend(t.text, t.panel, 24. / 255.),
+        (FileSelected, _) => blend(t.accent, t.panel, 61. / 255.),
+        (FileSelectedHover, _) => blend(t.accent, t.panel, 72. / 255.),
+        (FileHoverBorder, _) => blend(t.text, t.panel, 66. / 255.),
         (ControlHover, _) => blend(t.text, t.panel, control_state::CONTROL_HOVER_ALPHA),
+    }
+}
+
+/// Shared monospace font token used across hash verification, code preview,
+/// and tabular numeric badges so components never hardcode `"Consolas"`.
+pub fn mono_font(t: &ThemeSnapshot) -> Font {
+    let mut f = gpui::font("Consolas");
+    f.weight = FontWeight(t.font_weight as f32);
+    f
+}
+
+/// WCAG-checked semantic status inks adapted to both light and dark surfaces
+/// (including Dark, Forest, and custom user skins).
+pub mod status {
+    use super::color_math;
+    use fm_contracts::ThemeSnapshot;
+
+    pub fn success(t: &ThemeSnapshot, surface: u32) -> u32 {
+        let seed = if color_math::dark_surface(surface) { 0x34d399 } else { 0x107c10 };
+        let _ = t;
+        color_math::readable(seed, surface, 4.5)
+    }
+
+    pub fn warning(t: &ThemeSnapshot, surface: u32) -> u32 {
+        let seed = if color_math::dark_surface(surface) { 0xfbbf24 } else { 0xb45309 };
+        let _ = t;
+        color_math::readable(seed, surface, 4.5)
+    }
+
+    pub fn info(t: &ThemeSnapshot, surface: u32) -> u32 {
+        let seed = if color_math::dark_surface(surface) { 0x60a5fa } else { 0x2563eb };
+        let _ = t;
+        color_math::readable(seed, surface, 4.5)
+    }
+
+    pub fn danger(t: &ThemeSnapshot, surface: u32) -> u32 {
+        color_math::readable(t.danger, surface, 4.5)
     }
 }
 pub(crate) use fm_contracts::skin::blend;

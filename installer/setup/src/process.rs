@@ -126,6 +126,7 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
         .collect::<Vec<_>>();
     let until = Instant::now() + Duration::from_secs(120);
     let mut requested = BTreeSet::new();
+    let mut awaiting_tray = BTreeMap::new();
     let mut unacknowledged = BTreeMap::<_, u8>::new();
     while Instant::now() < until {
         let known = matching_processes(&paths)?
@@ -163,7 +164,10 @@ pub(crate) fn request_exit(target: &Path, previous: &Previous) -> Result<()> {
                         .lines()
                         .any(|sha| sha.eq_ignore_ascii_case(expected));
                 if expects_tray {
-                    continue;
+                    let since = awaiting_tray.entry((entry.pid, entry.started)).or_insert_with(Instant::now);
+                    if since.elapsed() < Duration::from_secs(2) {
+                        continue;
+                    }
                 }
                 let Some(window) = main_window(entry.pid) else {
                     continue;

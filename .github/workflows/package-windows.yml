@@ -90,13 +90,17 @@ jobs:
           $ntfsServiceArg = if (Test-Path -LiteralPath release-source/crates/platform-windows/src/bin/filesmate-ntfs-service.rs) {
             '--bin filesmate-ntfs-service'
           }
+          $previewWorkerArg = if (Test-Path -LiteralPath release-source/crates/preview/src/bin/filesmate-preview-worker.rs) {
+            '-p fm-preview --bin filesmate-preview-worker'
+          }
+          $indexWorkerArg = if (!$previewWorkerArg) { '-p fm-index --bin filesmate-index-worker' }
           @"
           @echo off
           call "$devcmd" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
           cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p filesmate-rust --bin filesmate-rust --features native-search-default,experimental-compact-hot-display,c-folder-cover-v4
           if errorlevel 1 exit /b 1
-          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml -p fm-index -p fm-platform-windows --bin filesmate-index-worker --bin fm-shell-menu-host $ntfsServiceArg
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path release-source/Cargo.toml $indexWorkerArg -p fm-platform-windows --bin fm-shell-menu-host $ntfsServiceArg $previewWorkerArg
           "@ | Set-Content -LiteralPath $build -Encoding ascii
           & cmd.exe /d /c $build
           exit $LASTEXITCODE

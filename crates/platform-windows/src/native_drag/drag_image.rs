@@ -5,8 +5,9 @@ use windows::Win32::{
     Foundation::{COLORREF, POINT, SIZE},
     Graphics::Gdi::HBITMAP,
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-    UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
+    UI::Shell::{CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, IDragSourceHelper, IDragSourceHelper2, SHDRAGIMAGE},
 };
+use windows::core::Interface;
 
 #[repr(C)]
 struct BitmapHeader {
@@ -59,6 +60,9 @@ pub(super) fn initialize_with_preview(owner:isize,files:&[LocatedFile],object:&I
     let helper: IDragSourceHelper = unsafe {
         CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
     }.map_err(|e| e.to_string())?;
+    if let Ok(helper2) = helper.cast::<IDragSourceHelper2>() {
+        let _ = unsafe { helper2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32) };
+    }
     let info = BitmapInfo { header: BitmapHeader {
         size: std::mem::size_of::<BitmapHeader>() as u32,
         width: width as i32, height: -(height as i32), planes: 1, bits: 32,

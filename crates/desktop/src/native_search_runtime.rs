@@ -278,7 +278,14 @@ impl Runtime {
     pub(super) fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
         self.thread.thread().unpark();
-        let _ = self.thread.join();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            self.thread.thread().unpark();
+            thread::sleep(Duration::from_millis(20));
+        }
+        if self.thread.is_finished() {
+            let _ = self.thread.join();
+        }
     }
 }
 
@@ -540,6 +547,8 @@ fn run(
     let mut cached_ntfs_view = current_ntfs_service_view();
     let mut retired_cleanup_started = false;
     let mut measured_usage = BTreeMap::new();
+    let mut was_scanning = false;
+    let mut last_storage_epoch = fm_index::native_filename_index::storage_usage_epoch();
     while !stop.load(Ordering::Acquire) {
         if REFRESH_NETWORK_DRIVES.swap(false, Ordering::AcqRel)
             && let Ok(drives) = fm_platform_windows::shell_commands::features::home::network_drives()
@@ -653,6 +662,13 @@ fn run(
         }
         if let Some(live) = &live {
             let status = live.status();
+            let now_scanning = status.iter().any(|source| source.scanning);
+            let storage_epoch = fm_index::native_filename_index::storage_usage_epoch();
+            if (was_scanning && !now_scanning) || storage_epoch != last_storage_epoch {
+                next_usage = Instant::now();
+                last_storage_epoch = storage_epoch;
+            }
+            was_scanning = now_scanning;
             if Instant::now() >= next_usage {
                 let released = lertaro_query::release_idle_native_readers();
                 if released > 0 {
@@ -663,7 +679,7 @@ fn run(
                 measured_usage = status.iter().map(|source| {
                     (source.storage.clone(), storage_usage::store_bytes(&source.storage))
                 }).collect();
-                next_usage = Instant::now() + if status.iter().any(|source| source.scanning) {
+                next_usage = Instant::now() + if now_scanning {
                     STORAGE_USAGE_INTERVAL
                 } else {
                     STORAGE_USAGE_IDLE_INTERVAL

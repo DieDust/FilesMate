@@ -14,58 +14,130 @@ pub(crate) fn record_hit(hit:crate::item_interaction::NameHit)->AnyElement {
 pub(crate) fn record_directory_item_hit(hit:crate::item_interaction::NameHit,g:views::Geometry,layout:&columns::Layout,t:&ThemeSnapshot,spec:views::item_region::Spec)->AnyElement {
     let right=layout.right;let inset=t.gap*0.75;
     canvas(move |bounds,w,_|{
-        use directory_marquee::input::Rect;
-        let to_rect=|b:Bounds<Pixels>|Rect{x:f32::from(b.origin.x),y:f32::from(b.origin.y),w:f32::from(b.size.width),h:f32::from(b.size.height)};
-        let regions=views::item_region::regions(g,to_rect(bounds),to_rect(w.content_mask().bounds),spec,right,inset);
+        let regions = clipped_item_regions(bounds, w, g, spec, right, inset);
         // This canvas precedes the content/icon canvases and owns the row's
         // complete body set. Later icon records only add uncovered real pixels.
         let mut hits=hit.borrow_mut();hits.clear();
         hits.extend(regions.iter().map(|r|Bounds::new(point(px(r.x),px(r.y)),size(px(r.w),px(r.h)))));
     },|_,_,_,_|{}).absolute().top_0().left_0().size_full().into_any_element()
 }
-/// Tooltip and cursor targets use the same clipped regions as pointer ownership.
-/// This passive child does not own presses or start a drag.
-pub(crate) fn directory_item_hint(g:views::Geometry,layout:&columns::Layout,t:&ThemeSnapshot,spec:views::item_region::Spec,hint:Option<String>,enabled:bool)->AnyElement {
-    if !spec.icon_left.is_finite()||!enabled {return div().into_any_element();}
-    div().absolute().top_0().left_0().size_full().child(DirectoryItemHint {
-        geometry:g,right:layout.right,inset:t.gap*0.75,spec,
-        theme:std::rc::Rc::new(t.clone()),hint:std::rc::Rc::new(hint),
+/// Tooltip, cursor and drop targets use the same clipped regions as item presses.
+pub(crate) fn directory_item_hint(
+    geometry: views::Geometry,
+    layout: &columns::Layout,
+    theme: &ThemeSnapshot,
+    spec: views::item_region::Spec,
+    hint: Option<String>,
+    enabled: bool,
+) -> AnyElement {
+    if !enabled {
+        return div().into_any_element();
+    }
+    let hint_theme = std::rc::Rc::new(theme.clone());
+    directory_item_regions(geometry, layout, theme, spec, "directory-item-hint", move |region| {
+        let theme = hint_theme.clone();
+        region.cursor_pointer().when_some(hint.clone(), |region, text| {
+            region.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                text: text.clone(),
+                theme: (*theme).clone(),
+            }).into())
+        })
+    })
+}
+
+pub(crate) fn directory_item_regions(
+    geometry: views::Geometry,
+    layout: &columns::Layout,
+    theme: &ThemeSnapshot,
+    spec: views::item_region::Spec,
+    region_id: &'static str,
+    configure: impl Fn(Stateful<Div>) -> Stateful<Div> + 'static,
+) -> AnyElement {
+    if !spec.icon_left.is_finite() {
+        return div().into_any_element();
+    }
+    div().absolute().top_0().left_0().size_full().child(DirectoryItemRegions {
+        geometry,
+        right: layout.right,
+        inset: theme.gap * 0.75,
+        spec,
+        region_id,
+        configure: Box::new(configure),
     }).into_any_element()
 }
-struct DirectoryItemHint {
-    geometry:views::Geometry,right:f32,inset:f32,spec:views::item_region::Spec,
-    theme:std::rc::Rc<ThemeSnapshot>,hint:std::rc::Rc<Option<String>>,
+
+struct DirectoryItemRegions {
+    geometry: views::Geometry,
+    right: f32,
+    inset: f32,
+    spec: views::item_region::Spec,
+    region_id: &'static str,
+    configure: Box<dyn Fn(Stateful<Div>) -> Stateful<Div>>,
 }
-impl IntoElement for DirectoryItemHint {type Element=Self;fn into_element(self)->Self{self}}
-impl Element for DirectoryItemHint {
-    type RequestLayoutState=();
-    type PrepaintState=AnyElement;
-    fn id(&self)->Option<ElementId>{None}
-    fn source_location(&self)->Option<&'static std::panic::Location<'static>>{None}
-    fn request_layout(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,w:&mut Window,cx:&mut App)->(LayoutId,()) {
-        let mut style=Style::default();style.size=size(relative(1.).into(),relative(1.).into());
-        (w.request_layout(style,[],cx),())
+
+impl IntoElement for DirectoryItemRegions {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
     }
-    fn prepaint(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,bounds:Bounds<Pixels>,_:&mut (),w:&mut Window,cx:&mut App)->AnyElement {
-        use directory_marquee::input::Rect;
-        let to_rect=|b:Bounds<Pixels>|Rect{x:f32::from(b.origin.x),y:f32::from(b.origin.y),w:f32::from(b.size.width),h:f32::from(b.size.height)};
-        let regions=views::item_region::regions(self.geometry,to_rect(bounds),to_rect(w.content_mask().bounds),self.spec,self.right,self.inset);
-        let mut body=div().relative().size_full();
-        for (index,r) in regions.iter().enumerate() {
-            let hint=self.hint.clone();let theme=self.theme.clone();
-            body=body.child(div().id(("directory-item-hint",index)).absolute()
-                .left(px(r.x)-bounds.left()).top(px(r.y)-bounds.top()).w(px(r.w)).h(px(r.h))
-                .cursor_pointer().when_some(hint.as_ref().clone(), |region, text| {
-                    region.tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
-                        text: text.clone(), theme: (*theme).clone(),
-                    }).into())
-                }));
+}
+
+impl Element for DirectoryItemRegions {
+    type RequestLayoutState = ();
+    type PrepaintState = AnyElement;
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            size: size(relative(1.).into(), relative(1.).into()),
+            ..Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App,
+    ) -> AnyElement {
+        let regions = clipped_item_regions(bounds, window, self.geometry, self.spec, self.right, self.inset);
+        let mut body = div().relative().size_full();
+        for (index, region) in regions.iter().enumerate() {
+            let element = div().id((self.region_id, index)).absolute()
+                .left(px(region.x) - bounds.left()).top(px(region.y) - bounds.top())
+                .w(px(region.w)).h(px(region.h));
+            body = body.child((self.configure)(element));
         }
-        let mut body=body.into_any_element();
-        body.prepaint_as_root(bounds.origin,bounds.size.map(AvailableSpace::Definite),w,cx);
+        let mut body = body.into_any_element();
+        body.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
         body
     }
-    fn paint(&mut self,_:Option<&GlobalElementId>,_:Option<&InspectorElementId>,_:Bounds<Pixels>,_:&mut (),body:&mut AnyElement,w:&mut Window,cx:&mut App){body.paint(w,cx);}
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), body: &mut AnyElement, window: &mut Window, cx: &mut App,
+    ) {
+        body.paint(window, cx);
+    }
+}
+
+fn clipped_item_regions(
+    bounds: Bounds<Pixels>, window: &Window, geometry: views::Geometry,
+    spec: views::item_region::Spec, right: f32, inset: f32,
+) -> views::item_region::Regions {
+    use directory_marquee::input::Rect;
+    let to_rect = |bounds: Bounds<Pixels>| Rect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        w: f32::from(bounds.size.width),
+        h: f32::from(bounds.size.height),
+    };
+    views::item_region::regions(geometry, to_rect(bounds), to_rect(window.content_mask().bounds), spec, right, inset)
 }
 
 /// Drag imagery is derived only from captured rows, never a generic count card.

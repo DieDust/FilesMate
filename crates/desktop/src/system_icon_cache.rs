@@ -1,19 +1,37 @@
 //! The last verified Windows icon for a type and size. No individual file icons are stored.
 use fm_platform_windows::system_icons::{IconKey, Pixels};
 use rusqlite::{Connection, params};
-use std::{fs, io, os::windows::fs::MetadataExt, path::Path, time::{Duration, SystemTime}};
+use std::{
+    fs::{self, File},
+    io,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
+};
 
 const NAME: &str = "types.sqlite3";
 const MAX_PAGES: u64 = 2048;
 const MAX_BYTES: u64 = MAX_PAGES * 4096;
-const KEEP: i64 = 7 * 24 * 60 * 60;
-pub(super) const FRESH: Duration = Duration::from_secs(180);
+const KEEP: i64 = 14 * 24 * 60 * 60;
+/// Windows file-type associations rarely change mid-session; a 24-hour TTL avoids
+/// respawning `--fm-system-icon-v1` every 3 minutes for identical extensions.
+pub(super) const FRESH: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct CachedConn {
+    profile: PathBuf,
+    db: Connection,
+    _lease: File,
+    writes_since_prune: u32,
+}
+
+static CONN: OnceLock<Mutex<Option<CachedConn>>> = OnceLock::new();
 
 fn now() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
 }
 
-fn access<T>(profile: &Path, create: bool, run: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> io::Result<T> {
+fn open_conn(profile: &Path, create: bool) -> io::Result<CachedConn> {
     if !fm_platform_windows::source_snapshot::local_fixed_path(profile) {
         return Err(io::Error::other("Icon cache requires local storage"));
     }
@@ -25,7 +43,7 @@ fn access<T>(profile: &Path, create: bool, run: impl FnOnce(&mut Connection) -> 
             Err(error) => return Err(error),
         }
     }
-    let _lease = fm_platform_windows::directory_lease(&directory)?;
+    let lease = fm_platform_windows::directory_lease(&directory)?;
     fm_platform_windows::private_directory::verify(&directory)?;
     let path = directory.join(NAME);
     match fs::symlink_metadata(&path) {
@@ -34,11 +52,21 @@ fn access<T>(profile: &Path, create: bool, run: impl FnOnce(&mut Connection) -> 
         Err(error) => return Err(error),
         _ => return Err(io::Error::other("Invalid Windows icon cache file")),
     }
-    let access = if create { rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE }
-        else { rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY };
-    let mut db = Connection::open_with_flags(path, access).map_err(io::Error::other)?;
+    let access = if create {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let db = Connection::open_with_flags(&path, access).or_else(|_| {
+        if create {
+            Err(rusqlite::Error::InvalidQuery)
+        } else {
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        }
+    }).map_err(io::Error::other)?;
     db.busy_timeout(Duration::from_millis(20)).map_err(io::Error::other)?;
     db.pragma_update(None, "trusted_schema", false).map_err(io::Error::other)?;
+    let _ = db.execute_batch("PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;");
     if create {
         db.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=2048;
             PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
@@ -48,14 +76,62 @@ fn access<T>(profile: &Path, create: bool, run: impl FnOnce(&mut Connection) -> 
                 PRIMARY KEY (folder, extension, edge)
             ) WITHOUT ROWID;").map_err(io::Error::other)?;
     }
-    run(&mut db).map_err(io::Error::other)
+    Ok(CachedConn {
+        profile: profile.to_path_buf(),
+        db,
+        _lease: lease,
+        writes_since_prune: 0,
+    })
+}
+
+fn with_conn<T>(
+    profile: &Path,
+    create: bool,
+    mut run: impl FnMut(&mut CachedConn) -> rusqlite::Result<T>,
+) -> io::Result<T> {
+    let lock = CONN.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().map_err(|_| io::Error::other("icon cache lock poisoned"))?;
+    let need_open = match guard.as_ref() {
+        Some(existing) => existing.profile != profile,
+        None => true,
+    };
+    if need_open {
+        *guard = Some(open_conn(profile, create)?);
+    }
+    let result = {
+        let conn = guard.as_mut().unwrap();
+        run(conn)
+    };
+    match result {
+        Ok(val) => Ok(val),
+        Err(first_err) => {
+            // Reopen once on transient table-missing/readonly transitions.
+            *guard = None;
+            if create {
+                let mut reopened = open_conn(profile, true)?;
+                let retried = run(&mut reopened).map_err(io::Error::other)?;
+                *guard = Some(reopened);
+                Ok(retried)
+            } else {
+                Err(io::Error::other(first_err))
+            }
+        }
+    }
+}
+
+pub(super) fn close_connection() {
+    if let Some(lock) = CONN.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = None;
+    }
 }
 
 pub(super) fn load(profile: &Path, key: &IconKey) -> Option<(Pixels, Duration)> {
     if key.is_resource() { return None; }
     let time = now();
     let length = i64::from(key.pixels).pow(2) * 4;
-    let (saved, bgra) = access(profile, false, |db| db.query_row(
+    let (saved, bgra) = with_conn(profile, false, |conn| conn.db.query_row(
         "SELECT saved, bgra FROM icons WHERE folder=?1 AND extension=?2 AND edge=?3
          AND saved BETWEEN ?4 AND ?5 AND length(bgra)=?6",
         params![key.directory, key.extension, key.pixels, time - KEEP, time, length],
@@ -67,17 +143,21 @@ pub(super) fn load(profile: &Path, key: &IconKey) -> Option<(Pixels, Duration)> 
 
 pub(super) fn save(profile: &Path, key: &IconKey, pixels: &Pixels) {
     if key.is_resource() || pixels.edge != key.pixels { return; }
-    let _ = access(profile, true, |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let _ = with_conn(profile, true, |conn| {
+        let tx = conn.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let time = now();
-        // Leave room for the new image and bound both the number and total size of saved icons.
-        tx.execute("DELETE FROM icons WHERE (folder, extension, edge) IN (
-            SELECT folder, extension, edge FROM (
-                SELECT folder, extension, edge, saved,
-                    row_number() OVER recent AS number, sum(length(bgra)) OVER recent AS bytes
-                FROM icons WINDOW recent AS (ORDER BY saved DESC, folder, extension, edge)
-            ) WHERE saved < ?1 OR number >= 192 OR bytes > 4194304
-        )", [time - KEEP])?;
+        conn.writes_since_prune = conn.writes_since_prune.saturating_add(1);
+        if conn.writes_since_prune >= 32 {
+            conn.writes_since_prune = 0;
+            // Bound both the number and total size of saved icons periodically.
+            tx.execute("DELETE FROM icons WHERE (folder, extension, edge) IN (
+                SELECT folder, extension, edge FROM (
+                    SELECT folder, extension, edge, saved,
+                        row_number() OVER recent AS number, sum(length(bgra)) OVER recent AS bytes
+                    FROM icons WINDOW recent AS (ORDER BY saved DESC, folder, extension, edge)
+                ) WHERE saved < ?1 OR number >= 192 OR bytes > 4194304
+            )", [time - KEEP])?;
+        }
         tx.execute("INSERT OR REPLACE INTO icons VALUES (?1,?2,?3,?4,?5)",
             params![key.directory, key.extension, key.pixels, time, pixels.bgra])?;
         tx.commit()

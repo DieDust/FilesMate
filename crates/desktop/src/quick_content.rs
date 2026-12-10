@@ -274,12 +274,19 @@ impl Browser {
         }
         for hit in &c.rows {
             if by_id.remove(&hit.file.id).is_none(){continue;}
+            let narrow = (!hit.entry.is_link && hit.file.path.parent().is_some()
+                && fm_application::index_parent_scope_available()).then(|| {
+                let file = hit.file.clone();
+                std::rc::Rc::new(move |levels_up, host: &mut Browser, cx: &mut Context<Browser>|
+                    host.quick_folder_capture_content(file.clone(), levels_up, cx)) as search_ui::QuickFolder
+            });
             out.additional.push(search_ui::quick_modes::Extra{hit:hit.clone(),
                 open:self.quick_content_action(hit,SystemCommand::Open),
                 reveal:self.quick_content_action(hit,SystemCommand::Reveal),
                 copy:self.quick_content_action(hit,SystemCommand::CopyPath),
                  open_with:self.quick_content_action(hit,SystemCommand::OpenWith),
-                 properties:self.quick_content_action(hit,SystemCommand::Properties)});
+                 properties:self.quick_content_action(hit,SystemCommand::Properties),
+                 narrow});
         }
         if c.root.is_none() && self.quick_folder.active.is_none() {
             let ranking = crate::host_search_page::result_ranking(&preferences.search, true, true);

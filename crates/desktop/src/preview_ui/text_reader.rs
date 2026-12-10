@@ -340,9 +340,9 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
                 .on_mouse_down(MouseButton::Left,move|event,w,cx|{
                     w.focus(&down_focus);let byte=policy::clamp_byte(&down_text,down_layout.index_for_position(event.position).unwrap_or_else(|index|index));
                     if event.modifiers.control||event.modifiers.platform{if let Some(range)=row_links.iter().find(|range|range.contains(&byte)){let url=&down_text[range.clone()];if policy::safe_http_url(url){cx.open_url(url);}cx.stop_propagation();return;}}
-                    let absolute=row_start+byte;let mut state=down_state.borrow_mut();state.selection=Some(Selection{anchor:absolute,focus:absolute});state.dragging=true;drop(state);cx.refresh_windows();cx.stop_propagation();
+                    let absolute=row_start+byte;let mut state=down_state.borrow_mut();state.selection=Some(Selection{anchor:absolute,focus:absolute});state.dragging=true;drop(state);w.refresh();cx.stop_propagation();
                 })
-                .on_mouse_move(move|event,_,cx|{if event.pressed_button!=Some(MouseButton::Left)||!move_state.borrow().dragging{return;}let byte=policy::clamp_byte(&move_text,move_layout.index_for_position(event.position).unwrap_or_else(|index|index));if let Some(selection)=move_state.borrow_mut().selection.as_mut(){selection.focus=row_start+byte;}cx.refresh_windows();cx.stop_propagation();})
+                .on_mouse_move(move|event,w,cx|{if event.pressed_button!=Some(MouseButton::Left)||!move_state.borrow().dragging{return;}let byte=policy::clamp_byte(&move_text,move_layout.index_for_position(event.position).unwrap_or_else(|index|index));if let Some(selection)=move_state.borrow_mut().selection.as_mut(){selection.focus=row_start+byte;}w.refresh();cx.stop_propagation();})
                 .on_mouse_up(MouseButton::Left,move|_,_,_|up_state.borrow_mut().dragging=false)
                 .on_mouse_up_out(MouseButton::Left,move|_,_,_|out_state.borrow_mut().dragging=false)
                 .child(text)));
@@ -370,18 +370,18 @@ fn render239(source:&str,tokens:&[CodeToken],theme:&ThemeSnapshot,wrap:bool,shar
             .child(div().id("text-reader-vertical").flex_1().min_w_0().min_h_0().h_full().overflow_y_scroll().overflow_x_hidden().track_scroll(&vertical)
                 .on_mouse_down(MouseButton::Left,move|_,w,_|w.focus(&pointer))
                 .child(div().id("source-reader-horizontal").min_w_0().w_full().overflow_x_scroll().track_scroll(&horizontal)
-                    .on_scroll_wheel(move|event,_,cx|{
+                    .on_scroll_wheel(move|event,w,cx|{
                         let delta=event.delta.pixel_delta(px(40.));let mods=event.modifiers;
                         if mods.control||mods.alt||mods.platform{return;}
                         match policy::wheel_axis(f32::from(delta.x),f32::from(delta.y),mods.shift){
                             Some(policy::WheelAxis::Vertical)=>{
                                 let value=(-f32::from(vertical.offset().y)-f32::from(delta.y)).clamp(0.,f32::from(vertical.max_offset().height).max(0.));
-                                vertical.set_offset(point(px(0.),px(-value)));cx.refresh_windows();cx.stop_propagation();
+                                vertical.set_offset(point(px(0.),px(-value)));w.refresh();cx.stop_propagation();
                             }
                             Some(policy::WheelAxis::Horizontal)=>{
                                 let change=if delta.x==px(0.){delta.y}else{delta.x};
                                 let value=(-f32::from(horizontal_wheel.offset().x)-f32::from(change)).clamp(0.,f32::from(horizontal_wheel.max_offset().width).max(0.));
-                                horizontal_wheel.set_offset(point(px(-value),horizontal_wheel.offset().y));cx.refresh_windows();cx.stop_propagation();
+                                horizontal_wheel.set_offset(point(px(-value),horizontal_wheel.offset().y));w.refresh();cx.stop_propagation();
                             }
                             None=>{}
                         }

@@ -235,7 +235,7 @@ pub fn run(
     {
         return Err(io::Error::other("Media request exceeds budget"));
     }
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(fm_platform_windows::process_lifetime::preview_worker_executable()?);
     command
         .arg("--media-worker")
         .stdin(Stdio::piped())
