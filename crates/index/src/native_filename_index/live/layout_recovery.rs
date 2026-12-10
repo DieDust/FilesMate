@@ -229,6 +229,7 @@ fn recover(
             changed: writer.changed,
             skipped: scanned.saturating_add(repaired),
             cursor,
+            pending_rescan_dirs: Vec::new(),
         })
     })?;
     if recovered.is_none() {

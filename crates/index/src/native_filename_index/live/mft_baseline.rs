@@ -178,6 +178,7 @@ pub(super) fn build_from_source(
         // Catch up any USN changes written during the multi-second MFT scan!
         let mut final_cursor = start_cursor.clone();
         let mut delta_entries = 0i64;
+        let mut pending_rescan_dirs = Vec::new();
         if end_journal.id == start_cursor.journal_id && end_journal.next > start_cursor.next_usn {
             let mut overlay = LiveOverlay::default();
             overlay.activate(start_cursor.clone());
@@ -209,11 +210,22 @@ pub(super) fn build_from_source(
                 pages += 1;
             }
             if let Some(flush) = overlay.take_flush() {
+                if flush.rescan_overflow {
+                    // Mid-scan catch-up overflowed bounded rescan tracking; avoid committing a
+                    // cursor that could skip moved-in directories.
+                    return Ok(None);
+                }
                 final_cursor = flush.cursor.clone();
                 if flush.has_structural_changes() {
                     let applied = apply_overlay_flush_tx(db, scope, shared, &temp_state, &flush)?;
                     delta_entries = applied.node_delta;
-                    temp_state.indexed_entries = Some(emitted.saturating_add(delta_entries).max(0) as u64);
+                    temp_state.indexed_entries =
+                        Some(emitted.saturating_add(delta_entries).max(0) as u64);
+                    pending_rescan_dirs = applied
+                        .failed_rescan_dirs
+                        .into_iter()
+                        .map(|(dir, _)| dir)
+                        .collect();
                 }
             }
         }
@@ -222,6 +234,7 @@ pub(super) fn build_from_source(
             changed: true,
             skipped: 0,
             cursor: final_cursor,
+            pending_rescan_dirs,
         }))
     })();
 
@@ -470,11 +483,14 @@ pub(super) fn apply_overlay_flush_tx(
         }
     }
 
-    // Keep pending work for directories that the current account cannot fully enumerate.
+    // 4. Walk any directories moved into indexed scope from outside (rare).
+    // Never silently drop directories that fail transiently (e.g. sharing locks, AccessDenied,
+    // or partial enumeration with `skipped > 0`): return them in `failed_rescan_dirs` so the
+    // caller persists them in SQLite and re-queues bounded retry across restarts.
     let mut failed_rescan_dirs = Vec::new();
     for (dir, attempts) in extra_rescan_dirs {
         shared.checkpoint()?;
-        if scope.excluded(&dir) {
+        if !dir.starts_with(&scope.root.root) || scope.excluded(&dir) {
             continue;
         }
         match fs::symlink_metadata(&dir) {
@@ -486,10 +502,13 @@ pub(super) fn apply_overlay_flush_tx(
                 continue;
             }
         }
-        let (id, existing) = writer.closest_parent_db(scope, &dir)?;
+        let (mut id, existing) = writer.closest_parent_db(scope, &dir)?;
         if existing != dir {
-            failed_rescan_dirs.push((dir, attempts));
-            continue;
+            let Some(ensured) = ensure_dir_chain(&mut writer, &mut dir_cache, &dir)? else {
+                failed_rescan_dirs.push((dir, attempts));
+                continue;
+            };
+            id = ensured;
         }
         let complete = writer
             .walk(
@@ -504,6 +523,7 @@ pub(super) fn apply_overlay_flush_tx(
             )
             .is_ok_and(|(skipped, _)| skipped == 0);
         if !complete {
+            // Propagate stop/volume-unmount interrupts; otherwise retain for bounded retry!
             shared.checkpoint()?;
             failed_rescan_dirs.push((dir, attempts));
         }
@@ -818,12 +838,12 @@ mod tests {
             let st = super::super::state(&snap.0).unwrap();
             let tb = packed::load_tombstones(&snap.0).unwrap();
             let mut resolver = packed::DirFrnPathResolver::new(&snap.0, &st, &tb).unwrap();
-            let applied = overlay
+            let stats = overlay
                 .apply_records(&scope, &batch.records, batch.next_usn, Instant::now(), |frn| {
                     resolver.resolve_dir_path(frn)
                 })
                 .unwrap();
-            assert_eq!(applied, 5);
+            assert_eq!(stats.applied, 5);
         }
         // Assert ZERO SQLite writes occurred while overlay immediately exposes every change!
         assert_eq!(Snapshot::open(&temp_dir).unwrap().revision().unwrap(), rev_before);
@@ -902,5 +922,148 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = fold("");
+    }
+
+    #[test]
+    fn incremental_journal_publish_preserves_pending_rescan_dirs_and_flush_ensures_missing_parent() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_dir =
+            std::env::temp_dir().join(format!("fm-rescan-persist-root-{}-{nonce}", std::process::id()));
+        let store_dir =
+            std::env::temp_dir().join(format!("fm-rescan-persist-store-{}-{nonce}", std::process::id()));
+        let moved_in = root_dir.join("MovedIn").join("Sub");
+        fs::create_dir_all(&moved_in).unwrap();
+        fs::write(moved_in.join("discovered_after_retry.txt"), b"ok").unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let scope = Scope::new(
+            LiveRoot::local(root_dir.clone(), store_dir.clone(), Vec::new()),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            state: Mutex::new(vec![super::super::Mailbox::new(&scope)]),
+            wake: Condvar::new(),
+        });
+
+        // 1. Build initial baseline store.
+        super::super::store::publish(
+            &scope,
+            super::super::Job::Full,
+            0,
+            shared.clone(),
+            None,
+            true,
+        )
+        .unwrap();
+
+        // 2. Inject a persisted `pending_rescan_dirs` entry into snapshot state (simulating an
+        //    earlier failed rescan walk persisted before shutdown).
+        let pending_dir = root_dir.join("PendingUnwalked");
+        {
+            let db_path = store_dir.join(crate::native_filename_index::DATABASE);
+            let db = Connection::open(&db_path).unwrap();
+            let mut st = super::super::state(&db).unwrap();
+            if let super::super::Source::Live {
+                pending_rescan_dirs,
+                ..
+            } = &mut st.source
+            {
+                *pending_rescan_dirs = vec![pending_dir.clone()];
+            }
+            write_state(&db, &st).unwrap();
+        }
+
+        // 3. Run an incremental `Job::Changes` publish (analogous to restart `Job::Journal`
+        //    incremental publish) and verify `pending_rescan_dirs` is NOT wiped!
+        let extra_file = root_dir.join("incremental_change.txt");
+        fs::write(&extra_file, b"inc").unwrap();
+        let mut changes = std::collections::BTreeMap::new();
+        changes.insert(
+            extra_file,
+            super::super::Change {
+                moved_in: false,
+                metadata: false,
+                structural: true,
+                present: Some(true),
+            },
+        );
+        super::super::store::publish(
+            &scope,
+            super::super::Job::Changes(Arc::new(super::super::Batch::Paths(changes))),
+            0,
+            shared.clone(),
+            None,
+            true,
+        )
+        .unwrap();
+        let saved_after_inc = super::super::store::reusable(&scope).unwrap().unwrap();
+        assert_eq!(
+            super::super::store::saved_pending_rescan_dirs(&saved_after_inc),
+            vec![pending_dir.clone()],
+            "incremental publish must preserve persisted pending_rescan_dirs across restart"
+        );
+
+        // 4. Verify `apply_overlay_flush_tx` ensures missing directory chain for a queued
+        //    rescan dir (e.g. rolled-up or re-seeded after restart) and walks its files!
+        let new_moved = root_dir.join("RolledUpNew").join("Leaf");
+        fs::create_dir_all(&new_moved).unwrap();
+        fs::write(new_moved.join("found_via_rescan.txt"), b"ok").unwrap();
+        let flush = OverlayFlush {
+            paths: std::collections::BTreeMap::new(),
+            moved_dirs: Vec::new(),
+            rescan_dirs: vec![(new_moved.clone(), 0)],
+            deferred_muted_dirs: vec![pending_dir.clone()],
+            rescan_overflow: false,
+            new_dir_frns: Vec::new(),
+            deleted_dir_frns: Vec::new(),
+            cursor: Cursor {
+                volume: Volume {
+                    mount: root_dir.clone(),
+                    guid: "test-vol".into(),
+                    serial: 1,
+                    filesystem: "NTFS".into(),
+                },
+                journal_id: 1,
+                next_usn: 200,
+            },
+        };
+        let outcome = super::super::store::flush_overlay(&scope, 0, &shared, &flush).unwrap();
+        assert!(outcome.failed_rescan_dirs.is_empty());
+        assert!(outcome.changed);
+        let saved_after_flush = super::super::store::reusable(&scope).unwrap().unwrap();
+        assert_eq!(
+            super::super::store::saved_pending_rescan_dirs(&saved_after_flush),
+            vec![pending_dir]
+        );
+        assert_eq!(saved_after_flush.checkpoint.unwrap().next_usn, 200);
+        let snap = Snapshot::open(&store_dir).unwrap();
+        let hits: Vec<PathBuf> = snap
+            .search("found_via_rescan.txt", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        assert_eq!(hits, vec![new_moved.join("found_via_rescan.txt")]);
+
+        // 5. Full rebuild clears `pending_rescan_dirs`.
+        super::super::store::publish(
+            &scope,
+            super::super::Job::Full,
+            0,
+            shared,
+            None,
+            true,
+        )
+        .unwrap();
+        let saved_after_full = super::super::store::reusable(&scope).unwrap().unwrap();
+        assert!(super::super::store::saved_pending_rescan_dirs(&saved_after_full).is_empty());
+
+        let _ = fs::remove_dir_all(&root_dir);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }

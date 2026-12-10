@@ -13,6 +13,7 @@ pub(in crate::native_filename_index::live) struct Build {
     pub(in crate::native_filename_index::live) changed: bool,
     pub(in crate::native_filename_index::live) skipped: u64,
     pub(in crate::native_filename_index::live) cursor: Cursor,
+    pub(in crate::native_filename_index::live) pending_rescan_dirs: Vec<PathBuf>,
 }
 
 pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &Shared,
@@ -62,7 +63,13 @@ pub(super) fn try_build(db: &Connection, scope: &Scope, root: FileId, shared: &S
         let entries = entries.checked_add(repair.node_delta).ok_or("Invalid volume baseline count")?;
         drop(repair);
         db.execute_batch("DROP TABLE IF EXISTS live_seen;")?;
-        Ok(Build { entries, changed: true, skipped: scanned.saturating_add(repaired), cursor })
+        Ok(Build {
+            entries,
+            changed: true,
+            skipped: scanned.saturating_add(repaired),
+            cursor,
+            pending_rescan_dirs: Vec::new(),
+        })
     })();
     match build {
         Ok(build) => {

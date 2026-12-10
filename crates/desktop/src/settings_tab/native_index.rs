@@ -1,5 +1,9 @@
 use super::*;
-use crate::{native_search_runtime as runtime, settings_tab::management::Action, ui_elided_label, ui_style};
+use crate::{
+    native_search_runtime as runtime,
+    settings_tab::{appearance::SettingsActionState, management::Action},
+    ui_elided_label, ui_style,
+};
 use fm_index::native_filename_index::{
     LiveBuildMethod, LiveCheck, LiveJournalStage, LivePhase, NtfsIndexMode, RefreshPolicy,
 };
@@ -19,12 +23,21 @@ const NAS_PICK_BUTTON: u64 = CONTROL + 301;
 const NAS_MAP_BUTTON: u64 = CONTROL + 302;
 const NAS_DRIVE_BASE: u64 = CONTROL + 320;
 const NAS_POLICY_BASE: u64 = CONTROL + 400;
+const EXCLUDE_ADD_BUTTON: u64 = CONTROL + 500;
+const EXCLUDE_ITEM_BASE: u64 = CONTROL + 510;
+const WHITELIST_ADD_BUTTON: u64 = CONTROL + 650;
+const WHITELIST_ITEM_BASE: u64 = CONTROL + 660;
+const AUTO_MUTED_WHITELIST_BASE: u64 = CONTROL + 800;
+const AUTO_MUTED_EXCLUDE_BASE: u64 = CONTROL + 880;
+const AUTO_MUTED_RESUME_BASE: u64 = CONTROL + 960;
 
 #[derive(Clone, Copy)]
 enum FolderChoice {
     Storage,
     Scope,
     NetworkScope,
+    Exclude,
+    Whitelist,
 }
 
 fn network_policy_label(policy: RefreshPolicy) -> &'static str {
@@ -324,6 +337,7 @@ impl Browser {
                 0x7c5fd4,
             ));
         let ntfs_card = self.render_ntfs_service_card(width, &view, frame, window, cx);
+        let noise_section = self.render_noise_control_section(width, &view, writable, cx);
         let nas_section = self.render_nas_index_section(width, &view, writable, cx);
         div().w(px(width)).max_w_full().min_w_0().flex_none().flex().flex_col().gap(px(d.card_gap * 0.75))
             .child(kpi_strip)
@@ -331,6 +345,8 @@ impl Browser {
             .child(location)
             .child(self.settings_divider(cx))
             .child(scope)
+            .child(self.settings_divider(cx))
+            .child(noise_section)
             .child(self.settings_divider(cx))
             .child(nas_section)
             .when(!status.is_empty() && view.network_roots.is_empty(), |body| body.child(self.settings_note(status, cx)))
@@ -675,6 +691,360 @@ impl Browser {
             .into_any_element()
     }
 
+    fn render_noise_control_section(
+        &self,
+        width: f32,
+        view: &runtime::View,
+        writable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let d = self.settings_design(cx);
+        let t = self.theme.read(cx).clone();
+        let radii = ui_style::CornerRadii::new(&t);
+
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(22.))
+                    .flex_none()
+                    .rounded(px(radii.row))
+                    .bg(rgba(0x16a34a20))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(ui_style::glyph(crate::ui_catalog::Glyph::Shield, 12.5, 0x16a34a)),
+            )
+            .child(self.settings_subtitle("排除目录与高频降噪", cx))
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(99.))
+                    .bg(rgba(0x16a34a1c))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x16a34a))
+                    .child("自动防高写入 · 支持白名单"),
+            );
+
+        let desc = self.settings_note(
+            "某个子目录连续 60 秒高频改写时会自动暂缓追踪以防高 CPU 与反复写盘，安静 5 分钟后自动恢复并补扫。可自定义永久排除，或加入白名单确保始终实时追踪。",
+            cx,
+        );
+
+        let auto_muted: Vec<(PathBuf, PathBuf)> = view
+            .sources
+            .iter()
+            .flat_map(|source| {
+                source
+                    .auto_muted_dirs
+                    .iter()
+                    .map(|dir| (source.root.clone(), dir.clone()))
+            })
+            .take(64)
+            .collect();
+
+        let compact_action = |id: u64,
+                              label: &str,
+                              tint: Option<u32>,
+                              enabled: bool,
+                              action: Box<dyn Fn(&mut Self, &mut Context<Self>) + 'static>,
+                              cx: &mut Context<Self>| {
+            let fg = tint.unwrap_or(t.text);
+            let border = tint
+                .map(|c| rgba((c << 8) | 0x48))
+                .unwrap_or_else(|| rgb(ui_style::blend(t.border, t.panel, 0.56)).into());
+            let fill = tint
+                .map(|c| rgba((c << 8) | 0x14))
+                .unwrap_or_else(|| ui_style::surface(&t, t.raised).into());
+            let body = div()
+                .flex_none()
+                .whitespace_nowrap()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(radii.control.min(6.)))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .text_size(px((d.description + 0.5).max(11.5)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fg))
+                .child(label.to_owned());
+            self.settings_visual_action(
+                id,
+                label,
+                Role::Button,
+                SettingsActionState::Checked(false),
+                enabled,
+                body,
+                move |host, cx| action(host, cx),
+                cx,
+            )
+        };
+
+        let auto_muted_card = if auto_muted.is_empty() {
+            None
+        } else {
+            let mut rows = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.));
+            for (idx, (root, dir)) in auto_muted.iter().enumerate() {
+                let path_text = display(dir);
+                let wl_root = root.clone();
+                let wl_dir = dir.clone();
+                let ex_dir = dir.clone();
+                let rs_root = root.clone();
+                let rs_dir = dir.clone();
+                let wl_btn = compact_action(
+                    AUTO_MUTED_WHITELIST_BASE + idx as u64,
+                    "加入白名单",
+                    Some(0x16a34a),
+                    writable,
+                    Box::new(move |host, cx| {
+                        host.update_native_whitelist_path(wl_dir.clone(), true, cx);
+                        let _ = runtime::unmute_dir(wl_root.clone(), wl_dir.clone());
+                    }),
+                    cx,
+                );
+                let ex_btn = compact_action(
+                    AUTO_MUTED_EXCLUDE_BASE + idx as u64,
+                    "永久排除",
+                    Some(0xc88a1e),
+                    writable,
+                    Box::new(move |host, cx| {
+                        host.update_native_excluded_path(ex_dir.clone(), true, cx);
+                    }),
+                    cx,
+                );
+                let rs_btn = compact_action(
+                    AUTO_MUTED_RESUME_BASE + idx as u64,
+                    "恢复追踪",
+                    None,
+                    writable,
+                    Box::new(move |host, cx| {
+                        host.show_native_index_result(
+                            runtime::unmute_dir(rs_root.clone(), rs_dir.clone()),
+                            cx,
+                        );
+                    }),
+                    cx,
+                );
+                rows = rows.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .child(self.native_index_path(
+                                    ("native-auto-muted-dir", idx as u64),
+                                    path_text,
+                                    false,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(wl_btn)
+                                .child(ex_btn)
+                                .child(rs_btn),
+                        ),
+                );
+            }
+            Some(
+                div()
+                    .id("settings-auto-muted-dirs")
+                    .w_full()
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(radii.control))
+                    .border_1()
+                    .border_color(rgba(0xc88a1e44))
+                    .bg(rgba(0xc88a1e10))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(0xc88a1e)))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xc88a1e))
+                                    .child(format!("已自动降噪的高频目录 ({})", auto_muted.len())),
+                            ),
+                    )
+                    .child(rows),
+            )
+        };
+
+        let render_path_chip = |id: u64,
+                                path: &Path,
+                                remove_prefix: &str,
+                                accent_tint: Option<u32>,
+                                action: Box<dyn Fn(&mut Self, &mut Context<Self>) + 'static>,
+                                cx: &mut Context<Self>| {
+            let label_text = display(path);
+            let full_tooltip = label_text.clone();
+            let hint_theme = t.clone();
+            let border = accent_tint
+                .map(|c| rgba((c << 8) | 0x44))
+                .unwrap_or_else(|| rgb(ui_style::blend(t.border, t.panel, 0.56)).into());
+            let fill = accent_tint
+                .map(|c| rgba((c << 8) | 0x12))
+                .unwrap_or_else(|| ui_style::surface(&t, t.canvas).into());
+            let text_color = accent_tint.unwrap_or(t.text);
+            let body = div()
+                .min_h(px((d.control_height - 4.).max(26.)))
+                .max_w_full()
+                .min_w_0()
+                .px(px(9.))
+                .py(px(3.))
+                .rounded(px(radii.control.min(8.)))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when_some(accent_tint, |chip, c| {
+                    chip.child(ui_style::glyph(crate::ui_catalog::Glyph::Shield, 11.5, c))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(d.description.max(12.)))
+                        .text_color(rgb(text_color))
+                        .child(label_text.clone()),
+                )
+                .child(ui_style::glyph(crate::ui_catalog::Glyph::Close, 10.5, t.muted));
+            let accessible = format!("{remove_prefix} {label_text}");
+            let button = self.settings_visual_action(
+                id,
+                &accessible,
+                Role::Button,
+                SettingsActionState::Checked(false),
+                writable,
+                body,
+                move |host, cx| action(host, cx),
+                cx,
+            );
+            div()
+                .id(("native-filter-chip", id))
+                .max_w_full()
+                .min_w_0()
+                .child(button)
+                .tooltip(move |_, cx| {
+                    cx.new(|_| ui_style::Hint {
+                        text: format!("点击移除：{full_tooltip}"),
+                        theme: hint_theme.clone(),
+                    })
+                    .into()
+                })
+                .into_any_element()
+        };
+
+        let add_exclude = self.settings_button(
+            EXCLUDE_ADD_BUTTON,
+            "添加排除文件夹…",
+            writable,
+            |host, cx| host.choose_native_index_folder(FolderChoice::Exclude, cx),
+            cx,
+        );
+        let excluded_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(d.card_gap / 2.))
+            .child(self.settings_note("排除目录：", cx).flex_none())
+            .children(view.excluded_paths.iter().enumerate().take(128).map(|(idx, path)| {
+                let remove_path = path.clone();
+                render_path_chip(
+                    EXCLUDE_ITEM_BASE + idx as u64,
+                    path,
+                    "移除排除目录",
+                    None,
+                    Box::new(move |host, cx| {
+                        host.update_native_excluded_path(remove_path.clone(), false, cx);
+                    }),
+                    cx,
+                )
+            }))
+            .child(add_exclude);
+
+        let add_whitelist = self.settings_button(
+            WHITELIST_ADD_BUTTON,
+            "添加白名单文件夹…",
+            writable,
+            |host, cx| host.choose_native_index_folder(FolderChoice::Whitelist, cx),
+            cx,
+        );
+        let whitelist_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(d.card_gap / 2.))
+            .child(self.settings_note("追踪白名单：", cx).flex_none())
+            .children(view.whitelist_paths.iter().enumerate().take(128).map(|(idx, path)| {
+                let remove_path = path.clone();
+                render_path_chip(
+                    WHITELIST_ITEM_BASE + idx as u64,
+                    path,
+                    "移除白名单目录",
+                    Some(0x16a34a),
+                    Box::new(move |host, cx| {
+                        host.update_native_whitelist_path(remove_path.clone(), false, cx);
+                    }),
+                    cx,
+                )
+            }))
+            .child(add_whitelist);
+
+        div()
+            .id("settings-noise-control")
+            .w(px(width))
+            .max_w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(d.card_gap * 0.55))
+            .child(header)
+            .child(desc)
+            .children(auto_muted_card)
+            .child(excluded_row)
+            .child(whitelist_row)
+            .into_any_element()
+    }
+
     fn render_nas_index_section(
         &self,
         width: f32,
@@ -944,6 +1314,9 @@ impl Browser {
                 LiveBuildMethod::DirectoriesVolumeAccessDenied => "逐目录扫描 · NTFS 卷读取受限",
             }).to_owned());
         }
+        if !source.auto_muted_dirs.is_empty() {
+            details.push(format!("已自动降噪 {} 个高频目录", source.auto_muted_dirs.len()));
+        }
         details.push(source_usage(source, scanning));
         let detail = details.join(" · ");
         let error_detail = source.detail.as_deref().filter(|_| source.phase == LivePhase::Retrying);
@@ -1090,6 +1463,8 @@ impl Browser {
                 FolderChoice::Storage => "选择保存索引的文件夹",
                 FolderChoice::Scope => "选择搜索文件夹",
                 FolderChoice::NetworkScope => "选择 NAS 或网络共享文件夹",
+                FolderChoice::Exclude => "选择要排除索引的文件夹",
+                FolderChoice::Whitelist => "选择要加入白名单的文件夹",
             }).into()),
         }, cx);
         self.index_management.picker = Some(cx.spawn(async move |host, cx| {
@@ -1112,6 +1487,8 @@ impl Browser {
                             }
                         }
                         FolderChoice::NetworkScope => host.update_network_scope(path, true, cx),
+                        FolderChoice::Exclude => host.update_native_excluded_path(path, true, cx),
+                        FolderChoice::Whitelist => host.update_native_whitelist_path(path, true, cx),
                     }
                 }
                 cx.notify();
@@ -1216,6 +1593,126 @@ impl Browser {
         }
         self.index_management.notice = UiText::default();
         self.preferences.update(cx, |state, cx| state.change(|prefs| runtime::save_roots(prefs, &roots), cx));
+        cx.notify();
+    }
+
+    fn update_native_excluded_path(&mut self, path: PathBuf, include: bool, cx: &mut Context<Self>) {
+        if include {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                self.index_management.notice = UiText::message("请选择有效的本地或网络文件夹路径");
+                cx.notify();
+                return;
+            }
+            let view = runtime::status();
+            let covers_root = path.parent().is_none()
+                || view.roots.iter().any(|root| runtime::contains(&path, root))
+                || view
+                    .network_roots
+                    .iter()
+                    .any(|cfg| runtime::contains(&path, &cfg.path));
+            if covers_root {
+                self.index_management.notice =
+                    UiText::message("不能排除整个磁盘或索引根目录，请在“搜索范围”中取消勾选对应位置");
+                cx.notify();
+                return;
+            }
+        }
+        let mut excluded = runtime::configured_excluded_paths(&self.preferences.read(cx).prefs);
+        let mut whitelist = runtime::configured_whitelist_paths(&self.preferences.read(cx).prefs);
+        let mut whitelist_changed = false;
+        if include {
+            if excluded.iter().any(|existing| runtime::contains(existing, &path)) {
+                self.index_management.notice = UiText::message("该文件夹已在排除目录中");
+                cx.notify();
+                return;
+            }
+            excluded.retain(|existing| !runtime::contains(&path, existing));
+            if excluded.len() >= 128 {
+                self.index_management.notice = UiText::message("最多添加 128 个排除目录");
+                cx.notify();
+                return;
+            }
+            excluded.push(path.clone());
+            let prev_wl_len = whitelist.len();
+            whitelist.retain(|existing| !runtime::contains(&path, existing));
+            whitelist_changed = whitelist.len() != prev_wl_len;
+            self.index_management.notice =
+                UiText::message("已添加到排除目录（仅跳过索引，不会删除原文件）");
+        } else {
+            excluded.retain(|existing| !same_path(existing, &path));
+            self.index_management.notice = UiText::message("已从排除目录移除");
+        }
+        self.preferences.update(cx, |state, cx| {
+            state.change(
+                |prefs| {
+                    runtime::save_excluded_paths(prefs, &excluded);
+                    if whitelist_changed {
+                        runtime::save_whitelist_paths(prefs, &whitelist);
+                    }
+                },
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
+    fn update_native_whitelist_path(&mut self, path: PathBuf, include: bool, cx: &mut Context<Self>) {
+        if include
+            && (!path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir)))
+        {
+            self.index_management.notice = UiText::message("请选择有效的文件夹路径");
+            cx.notify();
+            return;
+        }
+        let mut whitelist = runtime::configured_whitelist_paths(&self.preferences.read(cx).prefs);
+        let mut excluded = runtime::configured_excluded_paths(&self.preferences.read(cx).prefs);
+        let mut excluded_changed = false;
+        if include {
+            if whitelist.iter().any(|existing| runtime::contains(existing, &path)) {
+                self.index_management.notice = UiText::message("该文件夹已在追踪白名单中");
+                cx.notify();
+                return;
+            }
+            whitelist.retain(|existing| !runtime::contains(&path, existing));
+            if whitelist.len() >= 128 {
+                self.index_management.notice = UiText::message("最多添加 128 个白名单目录");
+                cx.notify();
+                return;
+            }
+            whitelist.push(path.clone());
+            let prev_ex_len = excluded.len();
+            excluded.retain(|existing| !runtime::contains(&path, existing));
+            excluded_changed = excluded.len() != prev_ex_len;
+            let blocked_by_parent_exclude = excluded
+                .iter()
+                .any(|existing| runtime::contains(existing, &path) && !same_path(existing, &path));
+            self.index_management.notice = if blocked_by_parent_exclude {
+                UiText::message("已加入白名单（注意：其上级目录仍在排除列表中，如需索引请先移除上级排除）")
+            } else {
+                UiText::message("已加入追踪白名单，该目录将始终保持实时索引，不会被自动降噪")
+            };
+        } else {
+            whitelist.retain(|existing| !same_path(existing, &path));
+            self.index_management.notice = UiText::message("已从追踪白名单移除");
+        }
+        self.preferences.update(cx, |state, cx| {
+            state.change(
+                |prefs| {
+                    runtime::save_whitelist_paths(prefs, &whitelist);
+                    if excluded_changed {
+                        runtime::save_excluded_paths(prefs, &excluded);
+                    }
+                },
+                cx,
+            )
+        });
         cx.notify();
     }
 }
