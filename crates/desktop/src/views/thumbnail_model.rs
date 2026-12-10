@@ -98,6 +98,7 @@ pub struct Model<I> {
     sequence: u64,
     scope: Option<Scope>,
     visible_tokens: Vec<Token>,
+    ready_during_scroll: Option<BTreeSet<u64>>,
     cells: BTreeMap<usize, Cell<I>>,
     bytes: usize,
     byte_limit: usize,
@@ -121,6 +122,7 @@ impl<I> Model<I> {
             sequence: 0,
             scope: None,
             visible_tokens: Vec::new(),
+            ready_during_scroll: None,
             cells: BTreeMap::new(),
             bytes: 0,
             byte_limit: MAX_RESIDENT_BYTES,
@@ -145,7 +147,20 @@ impl<I> Model<I> {
             }
         }
     }
+    pub fn start_scrolling(&mut self) {
+        self.ready_during_scroll = Some(self.cells.values().filter_map(|cell| {
+            let reserved = cell.manifest.as_ref().map_or(0, Vec::len);
+            (!cell.slots.iter().take(reserved).any(|slot| matches!(slot, Slot::Pending)))
+                .then_some(cell.request.token.sequence)
+        }).collect());
+    }
+
+    pub fn stop_scrolling(&mut self) {
+        self.ready_during_scroll = None;
+    }
+
     pub fn suspend(&mut self) -> Demand {
+        self.stop_scrolling();
         let mut demand = Demand::default();
         for index in self.cells.keys().copied().collect::<Vec<_>>() {
             self.remove(index, &mut demand);
@@ -489,6 +504,7 @@ impl<I: Clone> Model<I> {
     ) -> Option<Snapshot<I>> {
         let cell = self.cells.get(&index)?;
         if self.scope != Some(scope)
+            || self.ready_during_scroll.as_ref().is_some_and(|ready| !ready.contains(&cell.request.token.sequence))
             || cell.request.cancel.is_cancelled()
             || cell.request.token.row != row
             || cell.request.token.physical_edge != physical_edge.clamp(1, MAX_PHYSICAL_EDGE)
@@ -602,6 +618,24 @@ mod projection_reuse_tests {
 
         let distant = model.reconcile_viewport(current, vec![visible(100, 100, 96)], Vec::new());
         assert!(distant.cancel.contains(&upcoming.token));
+    }
+
+    #[test]
+    fn fast_scroll_keeps_ready_pixels_and_defers_new_replacements() {
+        let mut model = Model::<u32>::new(4);
+        let scope = scope(1);
+        let demand = model.reconcile(scope, vec![visible(0, 3, 96), visible(1, 4, 96)]);
+        let (ready, incoming) = (&demand.start[0], &demand.start[1]);
+        assert!(model.image_for(ready.token, &ready.entry, Some((12, 128))));
+        model.start_scrolling();
+        assert!(model.image_for(incoming.token, &incoming.entry, Some((34, 128))));
+
+        let first = model.snapshot(scope, 0, ready.token.row, &ready.entry, 96).unwrap();
+        assert!(matches!(first.slots[0], Slot::Ready { image: 12, .. }));
+        assert!(model.snapshot(scope, 1, incoming.token.row, &incoming.entry, 96).is_none());
+        model.stop_scrolling();
+        let second = model.snapshot(scope, 1, incoming.token.row, &incoming.entry, 96).unwrap();
+        assert!(matches!(second.slots[0], Slot::Ready { image: 34, .. }));
     }
 
     #[test]

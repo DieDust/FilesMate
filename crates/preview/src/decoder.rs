@@ -326,11 +326,20 @@ impl PersistentWorker {
     }
 }
 
-static PDF_SESSION_WORKER: OnceLock<Mutex<Option<PersistentWorker>>> = OnceLock::new();
-static THUMB_SESSION_WORKER: OnceLock<Mutex<Option<PersistentWorker>>> = OnceLock::new();
+type WorkerSlot = OnceLock<Mutex<Option<PersistentWorker>>>;
+
+static PDF_SESSION_WORKER: WorkerSlot = OnceLock::new();
+static THUMB_SESSION_WORKER: WorkerSlot = OnceLock::new();
+static VIDEO_THUMB_SESSION_WORKER: WorkerSlot = OnceLock::new();
+static IMAGE_SESSION_WORKER: WorkerSlot = OnceLock::new();
 
 pub fn shutdown_workers() {
-    for slot in [PDF_SESSION_WORKER.get(), THUMB_SESSION_WORKER.get()].into_iter().flatten() {
+    for slot in [
+        &PDF_SESSION_WORKER,
+        &THUMB_SESSION_WORKER,
+        &VIDEO_THUMB_SESSION_WORKER,
+        &IMAGE_SESSION_WORKER,
+    ].into_iter().filter_map(OnceLock::get) {
         if let Ok(mut guard) = slot.lock()
             && let Some(worker) = guard.take()
         {
@@ -346,7 +355,7 @@ unsafe extern "system" {
 }
 
 fn exchange_persistent(
-    slot: &'static OnceLock<Mutex<Option<PersistentWorker>>>,
+    slot: &'static WorkerSlot,
     request_bytes: &[u8],
     frame_limit: u64,
     label: &'static str,
@@ -487,22 +496,23 @@ fn exchange_persistent(
 pub(crate) fn exchange(request_bytes: Vec<u8>, frame_limit: u64, thumbnail: bool,
     label: &'static str, cancel: &Cancel, observe: &mut impl FnMut(Metrics)) -> io::Result<(Vec<u8>,bool)> {
     let _permit = acquire_kind(cancel, thumbnail)?;
-    // Use the persistent session worker for high-frequency PDF and Thumbnail
-    // workloads so pdfium.dll (7.5 MiB SHA-256) and open PDF documents stay
-    // warm across pages/tiles and folder scrolling.
-    if thumbnail {
-        if let Ok(ok) = exchange_persistent(&THUMB_SESSION_WORKER, &request_bytes, frame_limit, label, cancel, observe) {
-            return Ok(ok);
-        }
-        if cancel.is_cancelled() {
-            return Err(io::Error::other("preview cancelled"));
-        }
-    } else if label == "PDFium 157.0.8100.0" {
-        if let Ok(ok) = exchange_persistent(&PDF_SESSION_WORKER, &request_bytes, frame_limit, label, cancel, observe) {
-            return Ok(ok);
-        }
-        if cancel.is_cancelled() {
-            return Err(io::Error::other("preview cancelled"));
+    // Keep the independent photo, video and interactive decode queues warm.
+    let slot = match label {
+        "video thumbnail pixels" => Some(&VIDEO_THUMB_SESSION_WORKER),
+        _ if thumbnail => Some(&THUMB_SESSION_WORKER),
+        "PDFium 157.0.8100.0" => Some(&PDF_SESSION_WORKER),
+        "WIC image region" | "WIC display image" => Some(&IMAGE_SESSION_WORKER),
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        match exchange_persistent(slot, &request_bytes, frame_limit, label, cancel, observe) {
+            Ok(response) => return Ok(response),
+            Err(_) if cancel.is_cancelled() => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "preview cancelled"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+            // Older companion builds may only understand the single-request protocol.
+            Err(_) => {}
         }
     }
     let mut command = Command::new(fm_platform_windows::process_lifetime::preview_worker_executable()?);
@@ -765,31 +775,73 @@ fn process_schema1_request(
     Ok(frame)
 }
 
+#[derive(Deserialize)]
+struct Version {
+    schema: u32,
+}
+
+pub(crate) fn pixel_frame(
+    magic: &[u8; 8],
+    header: &impl Serialize,
+    header_limit: usize,
+    pixels: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    let header = serde_json::to_vec(header).map_err(io::Error::other)?;
+    if header.len() > header_limit {
+        return Err(io::Error::other("pixel frame header exceeds budget"));
+    }
+    let pixels = pixels.unwrap_or_default();
+    let mut frame = Vec::with_capacity(magic.len() + 4 + header.len() + pixels.len());
+    frame.extend_from_slice(magic);
+    frame.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(pixels);
+    Ok(frame)
+}
+
+fn write_worker_frame(frame: io::Result<Vec<u8>>) -> i32 {
+    let Ok(frame) = frame else { return 3; };
+    let mut stdout = io::stdout().lock();
+    if stdout.write_all(&frame).and_then(|_| stdout.flush()).is_err() {
+        return 4;
+    }
+    0
+}
+
 /// Persistent length-framed preview worker loop (`--preview-worker-session`).
-/// Keeps PDFium and the current PDF document warm across page/tile renders.
 pub fn worker_session() -> i32 {
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
+    let (requests, input) = std::sync::mpsc::sync_channel(0);
+    // A parked reader owns stdin so an idle child can exit without polling Windows.
+    thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        loop {
+            let request = read_session_request(&mut stdin);
+            let finished = !matches!(request, Ok(Some(_)));
+            if requests.send(request).is_err() || finished {
+                break;
+            }
+        }
+    });
+    let mut stdout = io::stdout().lock();
     let mut pdf_cache: Option<CachedPdfDoc> = None;
     loop {
-        let mut len_buf = [0u8; 4];
-        match stdin.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return 0,
-            Err(_) => return 2,
-        }
-        let req_len = u32::from_le_bytes(len_buf) as u64;
-        if req_len == 0 || req_len > REQUEST_BYTES {
-            return 2;
-        }
-        let mut input = vec![0u8; req_len as usize];
-        if stdin.read_exact(&mut input).is_err() {
-            return 2;
-        }
-        let Ok(request) = serde_json::from_slice::<Request>(&input) else {
-            return 2;
+        let input = match input.recv_timeout(WORKER_IDLE_TIMEOUT) {
+            Ok(Ok(Some(input))) => input,
+            Ok(Err(_)) => return 2,
+            _ => return 0,
         };
-        let Ok(frame) = process_schema1_request(&request, &mut pdf_cache) else {
+        let frame = match serde_json::from_slice::<Version>(&input).map(|version| version.schema) {
+            Ok(1) => {
+                let Ok(request) = serde_json::from_slice::<Request>(&input) else {
+                    return 2;
+                };
+                process_schema1_request(&request, &mut pdf_cache)
+            }
+            Ok(3) => crate::image_decode::worker_frame(&input),
+            Ok(4) => crate::image_region::worker_frame(&input),
+            _ => return 2,
+        };
+        let Ok(frame) = frame else {
             return 3;
         };
         let Ok(frame_len) = u32::try_from(frame.len()) else {
@@ -805,20 +857,33 @@ pub fn worker_session() -> i32 {
     }
 }
 
+fn read_session_request(stdin: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut length = [0; 4];
+    match stdin.read_exact(&mut length) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let length = u32::from_le_bytes(length) as u64;
+    if length == 0 || length > REQUEST_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid preview request length"));
+    }
+    let mut request = vec![0; length as usize];
+    stdin.read_exact(&mut request)?;
+    Ok(Some(request))
+}
+
 pub fn worker() -> i32 {
     let mut input = Vec::new();
     if std::io::stdin().take(REQUEST_BYTES + 1).read_to_end(&mut input).is_err()
         || input.len() as u64 > REQUEST_BYTES { return 2; }
-    #[derive(Deserialize)] struct Version { schema: u32 }
-    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==2) {
-        return crate::pdf_content::worker(&input);
-    }
-    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==4) {return crate::image_region::worker(&input);}
-    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==3) {
-        return crate::image_decode::worker(&input);
-    }
-    if serde_json::from_slice::<Version>(&input).is_ok_and(|v|v.schema==5) {
-        return crate::archive_preview::worker(&input);
+    match serde_json::from_slice::<Version>(&input).map(|version| version.schema) {
+        Ok(1) => {}
+        Ok(2) => return crate::pdf_content::worker(&input),
+        Ok(3) => return write_worker_frame(crate::image_decode::worker_frame(&input)),
+        Ok(4) => return write_worker_frame(crate::image_region::worker_frame(&input)),
+        Ok(5) => return crate::archive_preview::worker(&input),
+        _ => return 2,
     }
     let request: Request = match serde_json::from_slice(&input) { Ok(request) => request, Err(_) => return 2 };
     if request.schema != 1 { return 2; }

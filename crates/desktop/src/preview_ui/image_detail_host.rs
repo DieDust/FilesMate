@@ -6,7 +6,7 @@ use gpui::{prelude::*,*};
 use std::{cell::RefCell,rc::Rc,sync::Arc,time::Duration};
 #[derive(Clone)]pub(super)struct Cached{pub view:service::View,pub image:Arc<RenderImage>,pub bytes:usize}
 #[derive(Default)]pub(super)struct Layer{
- pub ready:Option<Cached>,pub wanted:Option<service::View>,pub viewport:Option<(f32,f32,f32)>,pub plan_error:Option<String>,
+ pub ready:Option<Cached>,pub base_covers_view:bool,pub wanted:Option<service::View>,pub viewport:Option<(f32,f32,f32)>,pub plan_error:Option<String>,
 }
 pub(super)struct Host{
  pub source:Option<service::Source>,pub fit:bool,pub layer:Rc<RefCell<Layer>>,pub force:bool,
@@ -18,7 +18,7 @@ impl Host{
  pub fn cancel(&mut self){self.cancel_pending();self.layer.borrow_mut().wanted=None;}
  pub fn clear(&mut self,cx:&mut App){self.cancel();let old=self.layer.borrow_mut().ready.take();if let Some(old)=old{cx.drop_image(old.image,None);}*self.layer.borrow_mut()=Layer::default();self.source=None;self.fit=true;self.last_failure=None;self.force=false;}
  pub fn bytes(&self)->usize{self.layer.borrow().ready.as_ref().map_or(0,|r|r.bytes)}
- pub fn current(&self)->bool{let layer=self.layer.borrow();layer.wanted.as_ref().is_some_and(|view|layer.ready.as_ref().is_some_and(|r|&r.view==view))}
+ pub fn current(&self)->bool{let layer=self.layer.borrow();layer.base_covers_view || layer.wanted.as_ref().is_some_and(|view|layer.ready.as_ref().is_some_and(|r|&r.view==view))}
  pub fn status(&self)->Option<String>{if let Some(error)=self.layer.borrow().plan_error.clone(){Some(error)}else if let Some((_,error))=&self.last_failure{Some(format!("细节读取失败：{error}"))}else if self.pending.is_some(){Some("正在读取细节".into())}else{None}}
 }
 impl Drop for Host{fn drop(&mut self){self.cancel_pending();}}
@@ -56,6 +56,19 @@ impl PreviewWindow{
  }
  pub(super)fn request_image_detail(&mut self,view:service::View,cx:&mut Context<Self>){
   if self.mode!=PaneMode::Preview||!self.available||self.image_detail.source.as_ref()!=Some(&view.source)||self.file!=view.source.file{return;}
+  let whole_image = view.region.x == 0 && view.region.y == 0
+   && view.region.width == view.source.width && view.region.height == view.source.height;
+  let base_covers_view = whole_image && self.image.as_ref().is_some_and(|image| {
+   let raster = image.size(0);
+   raster.width.0 as u32 >= view.width && raster.height.0 as u32 >= view.height
+  });
+  self.image_detail.layer.borrow_mut().base_covers_view = base_covers_view;
+  if base_covers_view {
+   self.image_detail.cancel_pending();
+   self.image_detail.last_failure = None;
+   self.image_detail.force = false;
+   return;
+  }
   if self.image_detail.pending.as_ref().is_some_and(|(_,old,_)|old==&view){return;}
   if !self.image_detail.force&&(self.image_detail.layer.borrow().ready.as_ref().is_some_and(|r|r.view==view)||self.image_detail.last_failure.as_ref().is_some_and(|(old,_)|old==&view)){return;}
   self.image_detail.cancel_pending();self.image_detail.next=self.image_detail.next.wrapping_add(1);let id=self.image_detail.next;let cancel=Cancel::default();

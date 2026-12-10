@@ -142,7 +142,13 @@ impl PreviewWindow {
         let width = width.max(0.);
         let height = height.max(0.);
         let inset = body_style::inset(&theme).min(width.min(height) * 0.25);
-        let frame_index=if self.image_animated{self.animation_playback.frame().min(image.frame_count().saturating_sub(1))}else{0};
+        let holding = self.held_image.is_some();
+        let held_geometry = self.held_image.as_ref().and_then(|held| held.geometry.map(|geometry| (geometry, held.zoom)));
+        let held_detail = self.held_image.as_ref().and_then(|held| held.detail.clone());
+        let frame_index = self.held_image.as_ref().map_or_else(
+            || if self.image_animated { self.animation_playback.frame().min(image.frame_count().saturating_sub(1)) } else { 0 },
+            |held| held.frame,
+        );
         use super::image_pan::{Point as PanPoint,Size as PanSize};
         let raster=image.size(frame_index);let raster=PanSize{width:raster.width.0 as f32,height:raster.height.0 as f32};
         let native_source=self.image_detail.source.clone();let layout_source=native_source.clone();let paint_source=native_source.clone();
@@ -178,7 +184,7 @@ impl PreviewWindow {
                     }
                     return;
                 }
-                if !m.control { return; }
+                if !m.control || holding { return; }
                 let current=s.image_actual_zoom();
                 let maximum=if s.image_pixel_dimensions().is_some(){16.}else{4.};
                 let Some(zoom)=super::image_wheel::target(current,s.image_min_zoom(),maximum,[f32::from(delta.x),f32::from(delta.y)],super::image_wheel::Modifiers{control:m.control,alt:m.alt,shift:m.shift,platform:m.platform})else{return;};
@@ -189,12 +195,12 @@ impl PreviewWindow {
                 s.image_zoom=zoom;s.image_detail.fit=false;s.image_detail.cancel_pending();s.image_detail.layer.borrow_mut().wanted=None;s.schedule_image_resolution(cx);cx.notify();
             }))
             .on_mouse_down(MouseButton::Left,cx.listener({let down_file=down_file.clone();let down_bounds=down_bounds.clone();move|s,event:&MouseDownEvent,w,cx|{
-                if s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
+                if holding||s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
                 let bounds=down_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
                 if s.image_pan.borrow_mut().begin(local){w.focus(&s.focus);super::record(serde_json::json!({"event":"image_pan_gesture","phase":"begin","file":s.file,"generation":generation,"pointer":[local.x,local.y]}));cx.stop_propagation();}
             }}))
             .on_mouse_down(MouseButton::Middle,cx.listener(move|s,event:&MouseDownEvent,w,cx|{
-                if s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
+                if holding||s.file!=down_file||s.load_generation!=generation||!s.available||s.mode!=PaneMode::Preview{return;}
                 let bounds=down_bounds.get();let local=PanPoint{x:f32::from(event.position.x-bounds.left()),y:f32::from(event.position.y-bounds.top())};
                 if s.image_pan.borrow_mut().begin(local){w.focus(&s.focus);cx.stop_propagation();}
             }))
@@ -204,6 +210,9 @@ impl PreviewWindow {
             }))
             .child(canvas(move|bounds,w,cx|{
                 measure_bounds.set(bounds);let viewport=PanSize{width:f32::from(bounds.size.width),height:f32::from(bounds.size.height)};let dpi=w.scale_factor();
+                if let Some((geometry, zoom)) = held_geometry {
+                    return Some((geometry, zoom, dpi));
+                }
                 let zoom = exact_size.filter(|_| fit_mode).map_or(zoom_field, |source|
                     (viewport.width * dpi / source.width).min(viewport.height * dpi / source.height)
                         .min(1.).max(f32::MIN_POSITIVE));
@@ -250,7 +259,12 @@ impl PreviewWindow {
                 if framed {
                     w.paint_shadows(painted, corners, &[frame_shadow]);
                 }
-                let cached=paint_layer.borrow().ready.clone().filter(|cached|Some(&cached.view.source)==paint_source.as_ref());
+                let cached = held_detail.clone().or_else(|| {
+                    let layer = paint_layer.borrow();
+                    layer.ready.as_ref().filter(|cached|
+                        !layer.base_covers_view && Some(&cached.view.source) == paint_source.as_ref()
+                    ).cloned()
+                });
                 if let Some(cached)=cached{
                     let region=cached.view.region;let scale=zoom/dpi;
                     let mut tile=Bounds::new(point(painted.left()+px(region.x as f32*scale),painted.top()+px(region.y as f32*scale)),size(px(region.width as f32*scale),px(region.height as f32*scale)));

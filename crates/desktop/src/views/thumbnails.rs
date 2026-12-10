@@ -7,7 +7,16 @@ use crate::{Browser, TabKind};
 use fm_contracts::{DIRECTORY_PANELS, DirectoryRow, Entry};
 use fm_settings::view_preferences::ThumbnailFit;
 use gpui::*;
-use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc, time::{Duration, Instant}};
+
+const SCROLL_SETTLE: Duration = Duration::from_millis(120);
+
+struct ScrollPosition {
+    scope: Scope,
+    geometry: super::geometry::Geometry,
+    offset: [f32; 2],
+    moved_at: Option<Instant>,
+}
 
 pub type DemandSink = Rc<dyn Fn(Demand, &mut App)>;
 struct Owner {
@@ -16,6 +25,46 @@ struct Owner {
     sink: DemandSink,
     layout: Candidate,
     preferences: Option<fm_settings::view_preferences::ThumbnailPreferences>,
+    position: Option<ScrollPosition>,
+    resume_at: Option<Instant>,
+    resume_task: Option<Task<()>>,
+}
+
+impl Owner {
+    fn reset_scroll(&mut self) {
+        self.position = None;
+        self.resume_at = None;
+        self.resume_task = None;
+        self.model.stop_scrolling();
+    }
+
+    fn observe_scroll(&mut self, scope: Scope, geometry: super::geometry::Geometry, offset: [f32; 2], now: Instant) {
+        let Some(position) = self.position.as_mut().filter(|old| old.scope.same_directory(scope) && old.geometry == geometry) else {
+            self.reset_scroll();
+            self.position = Some(ScrollPosition { scope, geometry, offset, moved_at: None });
+            return;
+        };
+        let travel = (offset[0] - position.offset[0]).abs().max((offset[1] - position.offset[1]).abs());
+        if travel < 0.5 {
+            return;
+        }
+        position.offset = offset;
+        let previous = position.moved_at.replace(now);
+        if self.resume_at.is_none() {
+            let jump = travel >= geometry.band_height.max(36.);
+            let rapid = previous.is_some_and(|at| now.duration_since(at) <= Duration::from_millis(85));
+            if !jump && !rapid {
+                return;
+            }
+            self.model.start_scrolling();
+        }
+        self.resume_at = Some(now + SCROLL_SETTLE);
+    }
+}
+
+pub(crate) fn scrolling(owner: u64, cx: &App) -> bool {
+    cx.try_global::<Registry>().and_then(|registry| registry.owners.get(&owner))
+        .is_some_and(|owner| owner.resume_at.is_some())
 }
 #[derive(Default)]
 struct Registry {
@@ -86,6 +135,7 @@ pub(crate) fn flush_idle_caches(suspend_all: bool, cx: &mut App) {
         registry.retired.clear();
         for (&owner_id, owner) in registry.owners.iter_mut() {
             if suspend_all {
+                owner.reset_scroll();
                 let demand = owner.model.suspend();
                 if !demand.is_empty() {
                     demands.push((owner_id, demand));
@@ -428,6 +478,9 @@ impl Browser {
                 sink,
                 layout: Candidate::Partition,
                 preferences: None,
+                position: None,
+                resume_at: None,
+                resume_task: None,
             },
         );
         cx.on_release(move |browser, cx| {
@@ -445,12 +498,9 @@ impl Browser {
             .and_then(|g| g.owners.get(&owner))
             .map(|_| ())
             .map(|_| {
-                cx.global_mut::<Registry>()
-                    .owners
-                    .get_mut(&owner)
-                    .unwrap()
-                    .model
-                    .suspend()
+                let view = cx.global_mut::<Registry>().owners.get_mut(&owner).unwrap();
+                view.reset_scroll();
+                view.model.suspend()
             });
         if let Some(demand) = demand {
             dispatch(owner, demand, cx);
@@ -510,9 +560,14 @@ impl Browser {
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         let rows = self.count();
+        let owner_id = cx.entity_id().as_u64();
+        let scope = self.view_thumbnail_scope();
+        if scope.is_some_and(|scope| Self::defer_thumbnails_during_scroll(owner_id, scope, g, [x, y], cx)) {
+            return;
+        }
         let indices = super::thumbnail_visibility::sources(g, x, y, width, height, rows);
         let nearby = super::thumbnail_visibility::nearby(g, x, y, width, height, rows, &indices);
-        let owner_id = cx.entity_id().as_u64();
+        let tab = &self.tabs[self.active];
         if matches!(tab.kind, TabKind::Directory | TabKind::Search) {
             let keys = indices.iter().chain(&nearby).filter_map(|index| tab.cache.get(index))
                 .filter_map(|row| crate::ui_icons::system::viewport_key(row, g.icon_size, scale))
@@ -539,15 +594,14 @@ impl Browser {
             self.flush_view_thumbnail_atlas(window, cx);
         }
         let tab = &self.tabs[self.active];
-        let Some(scope) = self.view_thumbnail_scope() else {
+        let Some(scope) = scope else {
             self.suspend_view_thumbnails(cx);
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         };
-        if !self.is_primary || g.icon_size < 32.
-            || !self.preferences.read(cx).prefs.view.thumbnails.any_enabled()
-        {
-            self.suspend_view_thumbnails(cx);
+        if g.icon_size < 32. || !preferences.any_enabled() {
+            let demand = cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap().model.suspend();
+            dispatch(owner_id, demand, cx);
             self.flush_view_thumbnail_atlas(window, cx);
             return;
         }
@@ -573,6 +627,44 @@ impl Browser {
         reconcile(owner_id, scope, visible, warmed, cx);
         self.flush_view_thumbnail_atlas(window, cx);
     }
+    fn defer_thumbnails_during_scroll(
+        owner_id: u64,
+        scope: Scope,
+        geometry: super::geometry::Geometry,
+        offset: [f32; 2],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cx.try_global::<Registry>().and_then(|registry| registry.owners.get(&owner_id)).is_none() {
+            return false;
+        }
+        let state = cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap();
+        state.observe_scroll(scope, geometry, offset, Instant::now());
+        let Some(mut resume_at) = state.resume_at else { return false; };
+        if state.resume_task.is_none() {
+            let task = cx.spawn(async move |browser, cx| {
+                loop {
+                    Timer::after(resume_at.saturating_duration_since(Instant::now())).await;
+                    let deadline = browser.update(cx, |_, cx| {
+                        let state = cx.global_mut::<Registry>().owners.get_mut(&owner_id)?;
+                        let deadline = state.resume_at?;
+                        if deadline > Instant::now() {
+                            return Some(deadline);
+                        }
+                        state.resume_at = None;
+                        state.resume_task = None;
+                        state.model.stop_scrolling();
+                        cx.notify();
+                        None
+                    }).ok().flatten();
+                    let Some(deadline) = deadline else { break; };
+                    resume_at = deadline;
+                }
+            });
+            cx.global_mut::<Registry>().owners.get_mut(&owner_id).unwrap().resume_task = Some(task);
+        }
+        true
+    }
+
     pub(super) fn view_thumbnail_icon(
         &self,
         index: usize,

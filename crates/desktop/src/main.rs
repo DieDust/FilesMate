@@ -4200,13 +4200,6 @@ impl Browser {
         let selected_source = source.clone();
         let ticket = view.ticket;
         let revision = view.revision;
-        let is_preview_image = |path: &std::path::Path| {
-            fm_preview::thumbnails::is_image(path)
-                || path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("svg"))
-        };
         let playlist_rows = if fm_application::is_media(&file.path) {
             tab.cache.iter()
                 .filter(|(index, row)| **index < view.rows && row.available && fm_application::is_media(&row.entry.file.path))
@@ -4215,9 +4208,9 @@ impl Browser {
         } else {
             Vec::new()
         };
-        let image_rows = if is_preview_image(&file.path) {
+        let image_rows = if preview_window::is_preview_image(&file.path) {
             let mut rows = tab.cache.iter()
-                .filter(|(row_idx, row)| **row_idx < view.rows && row.available && !row.entry.is_dir && is_preview_image(&row.entry.file.path))
+                .filter(|(row_idx, row)| **row_idx < view.rows && row.available && !row.entry.is_dir && preview_window::is_preview_image(&row.entry.file.path))
                 .map(|(&row_idx, row)| (row.entry.file.clone(), row_idx))
                 .collect::<Vec<_>>();
             if !rows.iter().any(|(_, row_idx)| *row_idx == index) {

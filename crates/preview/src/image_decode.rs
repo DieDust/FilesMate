@@ -3,7 +3,7 @@
 use crate::{Pixels, decoder};
 use fm_contracts::{Cancel, LocatedFile};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor};
 
 pub const MAX_EDGE: u32 = 2000;
 const MAX_BYTES: usize = MAX_EDGE as usize * MAX_EDGE as usize * 4;
@@ -48,9 +48,14 @@ fn render_pixels(file: &LocatedFile, edge: u32, thumbnail: bool, cancel: &Cancel
     let request = Request { schema: 3,
         nonce: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,
         file: file.clone(), edge, thumbnail };
+    let label = match thumbnail {
+        true if crate::thumbnails::is_video(&file.path) => "video thumbnail pixels",
+        true => "thumbnail pixels",
+        false => "WIC display image",
+    };
     let (bytes, successful_exit) = decoder::exchange(serde_json::to_vec(&request).map_err(io::Error::other)?,
         (if thumbnail { crate::thumbnails::PIXEL_BYTES } else { MAX_BYTES } + HEADER_BYTES + 12) as u64,
-        thumbnail, if thumbnail { "thumbnail pixels" } else { "WIC display image" }, cancel, observe)?;
+        thumbnail, label, cancel, observe)?;
     response(&bytes, &request, successful_exit)
 }
 fn response(bytes: &[u8], request: &Request, successful: bool) -> io::Result<Pixels> {
@@ -74,10 +79,12 @@ fn response(bytes: &[u8], request: &Request, successful: bool) -> io::Result<Pix
     let mut bgra = vec![0; h.length]; crate::decoder_failure::read_exact(&mut input, &mut bgra, "图像像素")?;
     Ok(Pixels { width: h.width, height: h.height, bgra })
 }
-pub(crate) fn worker(input: &[u8]) -> i32 {
-    let request: Request = match serde_json::from_slice(input) { Ok(r) => r, Err(_) => return 2 };
-    if request.schema != 3 || scaled_size(1, 1, request.edge).is_err() { return 2; }
-    if request.thumbnail && request.edge > crate::DISPLAY_EDGE { return 2; }
+pub(crate) fn worker_frame(input: &[u8]) -> io::Result<Vec<u8>> {
+    let request: Request = serde_json::from_slice(input).map_err(io::Error::other)?;
+    scaled_size(1, 1, request.edge)?;
+    if request.schema != 3 || (request.thumbnail && request.edge > crate::DISPLAY_EDGE) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pixel request"));
+    }
     let decoded = if request.thumbnail {
         crate::thumbnails::worker_pixels(&request.file, request.edge)
     } else if request.file.path.extension().and_then(|ext| ext.to_str())
@@ -93,13 +100,7 @@ pub(crate) fn worker(input: &[u8]) -> i32 {
     let header = Header { schema: 3, nonce: request.nonce,
         width: pixels.as_ref().map_or(0, |p| p.width), height: pixels.as_ref().map_or(0, |p| p.height),
         length: pixels.as_ref().map_or(0, |p| p.bgra.len()), error };
-    let bytes = match serde_json::to_vec(&header) { Ok(b) if b.len() <= HEADER_BYTES => b, _ => return 3 };
-    let mut output = io::stdout();
-    if output.write_all(MAGIC).and_then(|_| output.write_all(&(bytes.len() as u32).to_le_bytes()))
-        .and_then(|_| output.write_all(&bytes)).and_then(|_| {
-            if let Some(p) = pixels { output.write_all(&p.bgra) } else { Ok(()) }
-        }).and_then(|_| output.flush()).is_err() { return 4; }
-    0
+    decoder::pixel_frame(MAGIC, &header, HEADER_BYTES, pixels.as_ref().map(|p| p.bgra.as_slice()))
 }
 pub(crate) fn native(file: &LocatedFile, edge: u32) -> io::Result<Pixels> {
     use std::os::windows::io::AsRawHandle;

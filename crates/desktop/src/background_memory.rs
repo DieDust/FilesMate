@@ -101,6 +101,7 @@ pub(super) fn poll(cx: &mut App) {
     cx.trim_graphics_memory();
     let release = cx.background_executor().spawn(async move {
         fm_application::view_thumbnails::Service::release_idle_cache();
+        fm_application::image_preview::clear_prefetched_fits();
         crate::body_content::clear_idle_cache(!any_visible);
         #[cfg(feature = "experimental-native-filename-index")]
         fm_application::lertaro_query::release_native_readers_now(!any_visible);

@@ -131,13 +131,13 @@ pub(crate) fn icon(name: &str, directory: bool, side: f32, fallback: SharedStrin
 
 pub(crate) fn type_icon(name: &str, directory: bool, side: f32, fallback: SharedString, viewport: Option<u64>) -> Img {
     let name = name.to_owned();
-    icon_source(side, fallback, false, viewport,
+    icon_source(side, fallback, viewport,
         move |w| Some(IconKey::for_name(&name, directory, side, w.scale_factor())))
 }
 
 pub(crate) fn executable(file: fm_contracts::LocatedFile, stamp: Option<(u64, u64)>, side: f32,
     fallback: SharedString) -> Img {
-    icon_source(side, fallback, true, None,
+    icon_source(side, fallback, None,
         move |w| IconKey::for_executable(file.path.clone(), file.id, stamp, side, w.scale_factor()))
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn embedded_entry_icon(entry: &fm_contracts::Entry, side: f32, viewpo
         } else {
             super::bundled_file_icon(&name, false, side).into_any_element()
         }
-    }, true, viewport, move |w| entry_resource_key(&entry, side, w.scale_factor())))
+    }, viewport, move |w| entry_resource_key(&entry, side, w.scale_factor())))
 }
 
 fn entry_resource_key(entry: &fm_contracts::Entry, side: f32, scale: f32) -> Option<IconKey> {
@@ -201,16 +201,18 @@ pub(crate) fn visible_icon(icon: Img, side: f32) -> impl IntoElement {
     ).size(px(side)).flex_shrink_0()
 }
 
-fn icon_source(side:f32,fallback:SharedString, pending_fallback: bool, viewport: Option<u64>, key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
-    icon_source_with_fallback(side, move || super::bundled::icon(fallback.clone(), side).into_any_element(), pending_fallback, viewport, key)
+fn icon_source(side: f32, fallback: SharedString, viewport: Option<u64>, key: impl Fn(&Window) -> Option<IconKey> + 'static) -> Img {
+    icon_source_with_fallback(side, move || super::bundled::icon(fallback.clone(), side).into_any_element(), viewport, key)
 }
 
-fn icon_source_with_fallback(side:f32,fallback:impl Fn()->AnyElement+'static, pending_fallback: bool, viewport: Option<u64>,
-    key:impl Fn(&Window)->Option<IconKey>+'static)->Img {
-    img(move |window: &mut Window, _: &mut App| {
-        match key(window).and_then(|key|BROKER.get().map(|service|service.lookup(key, viewport))) {
+fn icon_source_with_fallback(side: f32, fallback: impl Fn() -> AnyElement + 'static, viewport: Option<u64>,
+    key: impl Fn(&Window) -> Option<IconKey> + 'static) -> Img {
+    img(move |window: &mut Window, cx: &mut App| {
+        let scrolling = viewport.is_some_and(|owner| crate::views::thumbnails::scrolling(owner, cx));
+        match key(window).and_then(|key| BROKER.get().map(|service| {
+            if scrolling { service.cached(&key) } else { service.lookup(key, viewport) }
+        })) {
             Some(Lookup::Ready(image)) => Some(Ok(image)),
-            Some(Lookup::Pending) if !pending_fallback => None,
             _ => Some(Err(ImageCacheError::Asset("system-icon-unavailable".into()))),
         }
     })

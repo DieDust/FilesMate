@@ -282,6 +282,14 @@ impl Broker {
     pub(super) fn available(&self)->bool{
         let s=self.shared.state.lock().unwrap();!s.closed&&!s.stopped
     }
+    pub(super) fn cached(&self, key: &IconKey) -> Lookup {
+        let state = self.shared.state.lock().unwrap();
+        state.entries.get(key)
+            .filter(|entry| !key.is_resource() || entry.expires > Instant::now())
+            .and_then(|entry| entry.image.clone())
+            .map_or(Lookup::Fallback, Lookup::Ready)
+    }
+
     pub(super) fn lookup(&self, key: IconKey, viewport: Option<u64>)->Lookup{
         let mut s=self.shared.state.lock().unwrap();if s.closed||s.stopped{return Lookup::Fallback;}
         s.clock=s.clock.wrapping_add(1);let clock=s.clock;

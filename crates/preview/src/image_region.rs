@@ -2,7 +2,12 @@
 use crate::{Pixels,decoder};
 use fm_contracts::{Cancel,LocatedFile};
 use serde::{Serialize,Deserialize};
-use std::io::{self,Read,Write,Seek,SeekFrom,Cursor};
+use std::io::{self,Read,Seek,SeekFrom,Cursor};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 pub mod model;
 mod png_integrity;
 const MAGIC:&[u8;8]=b"FMREG004";
@@ -28,7 +33,78 @@ pub fn source_changed(error:&io::Error)->bool{error.get_ref().is_some_and(|e|e.i
 fn changed()->io::Error{io::Error::new(io::ErrorKind::Interrupted,SourceChanged)}
 fn invalid(message:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,message)}
 pub fn visible(source:&Source,viewport:[f32;2],origin:[f32;2],zoom:f32,dpi:f32)->io::Result<View>{let p=model::visible(source.width,source.height,viewport,origin,zoom,dpi)?;Ok(View{source:source.clone(),region:p.rect.into(),width:p.width,height:p.height})}
-pub fn fit(file:&LocatedFile,edge:u32,cancel:&Cancel,observe:&mut impl FnMut(decoder::Metrics))->io::Result<Frame>{exchange(file,Operation::Fit{edge},cancel,observe)}
+const PREFETCH_BYTES: usize = 32 * 1024 * 1024;
+const PREFETCH_TTL: Duration = Duration::from_secs(20);
+
+struct PrefetchedFit {
+    edge: u32,
+    prepared_at: Instant,
+    frame: Frame,
+}
+
+impl PrefetchedFit {
+    fn matches(&self, file: &LocatedFile, edge: u32) -> bool {
+        self.edge == edge && &self.frame.source.file == file && self.prepared_at.elapsed() < PREFETCH_TTL
+    }
+}
+
+static PREFETCHED: Mutex<VecDeque<PrefetchedFit>> = Mutex::new(VecDeque::new());
+
+pub fn fit_is_prefetched(file: &LocatedFile, edge: u32) -> bool {
+    PREFETCHED.lock().is_ok_and(|cache| cache.iter().any(|item| item.matches(file, edge)))
+}
+
+pub fn clear_prefetched_fits() {
+    if let Ok(mut cache) = PREFETCHED.lock() {
+        cache.clear();
+    }
+}
+
+pub fn prefetch_fit(
+    file: &LocatedFile,
+    edge: u32,
+    cancel: &Cancel,
+    observe: &mut impl FnMut(decoder::Metrics),
+) -> io::Result<()> {
+    if cancel.is_cancelled() || fit_is_prefetched(file, edge)
+        || !fm_platform_windows::source_snapshot::local_fixed_path(&file.path)
+    {
+        return Ok(());
+    }
+    let frame = exchange(file, Operation::Fit { edge }, cancel, observe)?;
+    let bytes = frame.pixels.bgra.capacity();
+    if bytes > PREFETCH_BYTES || cancel.is_cancelled() {
+        return Ok(());
+    }
+    if let Ok(mut cache) = PREFETCHED.lock() {
+        cache.retain(|item| item.prepared_at.elapsed() < PREFETCH_TTL && item.frame.source.file != *file);
+        while cache.len() >= 2
+            || cache.iter().map(|item| item.frame.pixels.bgra.capacity()).sum::<usize>() + bytes > PREFETCH_BYTES
+        {
+            cache.pop_front();
+        }
+        cache.push_back(PrefetchedFit { edge, prepared_at: Instant::now(), frame });
+    }
+    Ok(())
+}
+
+pub fn fit(file: &LocatedFile, edge: u32, cancel: &Cancel, observe: &mut impl FnMut(decoder::Metrics)) -> io::Result<Frame> {
+    let cached = PREFETCHED.lock().ok().and_then(|mut cache| {
+        let index = cache.iter().position(|item| item.matches(file, edge))?;
+        cache.remove(index)
+    });
+    if let Some(item) = cached {
+        let lease = fm_platform_windows::source_lease(&file.path, false)?;
+        if fm_platform_windows::identity(&lease)? != file.id {
+            return Err(changed());
+        }
+        let source = &item.frame.source;
+        if !cancel.is_cancelled() && describe(file, &lease, source.width, source.height)? == *source {
+            return Ok(item.frame);
+        }
+    }
+    exchange(file, Operation::Fit { edge }, cancel, observe)
+}
 pub fn render(view:&View,cancel:&Cancel,observe:&mut impl FnMut(decoder::Metrics))->io::Result<Frame>{view.validate()?;exchange(&view.source.file,Operation::Region(view.clone()),cancel,observe)}
 fn exchange(file:&LocatedFile,operation:Operation,cancel:&Cancel,observe:&mut impl FnMut(decoder::Metrics))->io::Result<Frame>{
  let request=Request{schema:4,nonce:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()as u64,file:file.clone(),operation};
@@ -114,14 +190,15 @@ fn native(request:&Request)->io::Result<Frame>{
   Ok(Frame{source,region:plan.rect.into(),pixels:Pixels{width:plan.width,height:plan.height,bgra},process_read_bytes:read_bytes().saturating_sub(io_before)})
  }
 }
-pub(crate)fn worker(input:&[u8])->i32{
- let request:Request=match serde_json::from_slice(input){Ok(r)=>r,Err(_)=>return 2};if validate_request(&request).is_err(){return 2;}
+pub(crate) fn worker_frame(input: &[u8]) -> io::Result<Vec<u8>> {
+ let request: Request = serde_json::from_slice(input).map_err(io::Error::other)?;
+ validate_request(&request)?;
  let frame=native(&request);let mut pixels=None;
  let response=match frame{
   Ok(frame)=>{let width=frame.pixels.width;let height=frame.pixels.height;let length=frame.pixels.bgra.len();pixels=Some(frame.pixels.bgra);Response{schema:4,nonce:request.nonce,file:request.file,source:Some(frame.source),region:Some(frame.region),width,height,length,error:None,raw_os_error:None,source_changed:false,process_read_bytes:frame.process_read_bytes}},
   Err(error)=>Response{schema:4,nonce:request.nonce,file:request.file,source:None,region:None,width:0,height:0,length:0,error:Some(error.to_string().chars().take(1024).collect()),raw_os_error:error.raw_os_error(),source_changed:source_changed(&error),process_read_bytes:0},
  };
- let header=match serde_json::to_vec(&response){Ok(v)if v.len()<=HEADER=>v,_=>return 3};let mut out=io::stdout();if out.write_all(MAGIC).and_then(|_|out.write_all(&(header.len()as u32).to_le_bytes())).and_then(|_|out.write_all(&header)).and_then(|_|if let Some(bytes)=pixels{out.write_all(&bytes)}else{Ok(())}).and_then(|_|out.flush()).is_err(){return 4;}0
+ decoder::pixel_frame(MAGIC, &response, HEADER, pixels.as_deref())
 }
 /// APNG acTL must precede IDAT. Skip compressed chunks; never read the whole PNG.
 pub(crate)fn animated_png(source:&mut std::fs::File)->io::Result<bool>{

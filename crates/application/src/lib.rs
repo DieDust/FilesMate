@@ -150,7 +150,13 @@ pub use fm_preview::PdfOptions as PdfPreviewOptions;
 pub use fm_preview::pdf_content::{Content as PdfContent, Operation as PdfContentOperation};
 pub use fm_preview::model as preview_model;
 pub mod image_preview {
-    pub use fm_preview::image_region::{Source,Region,View,Frame,model,visible,source_changed};
+    pub use fm_preview::image_region::{
+        Source, Region, View, Frame, model, visible, source_changed, fit_is_prefetched, clear_prefetched_fits,
+    };
+    pub fn prefetch(file: &fm_contracts::LocatedFile, edge: u32, cancel: &fm_contracts::Cancel) -> std::io::Result<()> {
+        let read = super::file_reads().enter(&file.path, false, cancel).map_err(std::io::Error::other)?;
+        fm_preview::image_region::prefetch_fit(file, edge, &read.cancel, &mut super::observe_decoder)
+    }
     pub fn render(view:&View,cancel:&fm_contracts::Cancel,observe:&mut impl FnMut(fm_preview::decoder::Metrics))->std::io::Result<Frame> {
         let read=super::file_reads().enter(&view.source.file.path,false,cancel).map_err(std::io::Error::other)?;
         let result=fm_preview::image_region::render(view,&read.cancel,observe);
