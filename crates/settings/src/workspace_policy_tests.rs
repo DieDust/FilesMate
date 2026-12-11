@@ -163,6 +163,7 @@ fn workspace_commands_validate_atomically_and_trim_only_history_references() {
     p.navigation = populated();
     p.navigation.closed = (0..8)
         .map(|i| saved(std::env::temp_dir().join(format!("closed-{i}"))))
+        .map(|tab| crate::SavedClosedTab { tab, closed_at_ms: None })
         .collect();
     p.search_navigation.closed = p.navigation.closed.clone();
     let before = serde_json::to_value(&p).unwrap();
@@ -180,7 +181,7 @@ fn workspace_commands_validate_atomically_and_trim_only_history_references() {
     p.workspace_command(WorkspaceCommand::SetRecentClosedLimit(3))
         .unwrap();
     assert_eq!(p.navigation.closed.len(), 3);
-    assert!(p.navigation.closed[0].directory.path.ends_with("closed-5"));
+    assert!(p.navigation.closed[0].tab.directory.path.ends_with("closed-5"));
     assert_eq!(p.navigation.tabs, populated().tabs);
     p.workspace_command(WorkspaceCommand::SetRecentClosedLimit(0))
         .unwrap();

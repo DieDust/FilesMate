@@ -537,7 +537,8 @@ impl Store {
             return match parsed {
                 Ok((mut snapshot, bytes)) => {
                     let legacy_envelope = snapshot.schema < 7;
-                    if snapshot.schema != SCHEMA {
+                    let migrating = snapshot.schema != SCHEMA;
+                    if migrating {
                         let base = store
                             .directory
                             .join(format!("schema{}-original.json", snapshot.schema));
@@ -574,7 +575,8 @@ impl Store {
                     } else {
                         preserved_json_fields(&original, &normalized)
                     }.err();
-                    let budget_error = field_error.or_else(||encode_snapshot(&snapshot).err());
+                    // Preserve the legacy migration contract before granting write access.
+                    let budget_error = field_error.or_else(||encode_profile(&snapshot, !migrating).err());
                     if budget_error.is_some() { store.blocked = true; store.sessions.disable(); }
                     let writable = budget_error.is_none();
                     Ok((
@@ -806,7 +808,7 @@ impl Store {
         (tx, events)
     }
 }
-/// Validate the complete persisted snapshot and its exact pretty-JSON byte budget.
+/// Validate the complete snapshot against its actual on-disk byte budget.
 /// Logical tab admission must use this, not the legacy eight-tab constant.
 pub fn validate_snapshot_bytes(snapshot: &Snapshot) -> Result<usize, String> {
     encode_snapshot(snapshot).map(|bytes| bytes.len())
@@ -821,22 +823,60 @@ fn validate_snapshot_structure(snapshot: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 fn encode_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
+    encode_profile(snapshot, true)
+}
+
+fn encode_profile(snapshot: &Snapshot, allow_compact: bool) -> Result<Vec<u8>, String> {
     validate_snapshot_structure(snapshot)?;
-    struct Bounded(Vec<u8>);
-    impl Write for Bounded {
+    if let Some(bytes) = bounded_json(snapshot, true)? { return Ok(bytes); }
+    if allow_compact && let Some(bytes) = bounded_json(snapshot, false)? { return Ok(bytes); }
+    Err("Settings exceed 1 MiB".into())
+}
+
+/// Prefer readable JSON. A large workspace can use the same schema without indentation.
+fn bounded_json(snapshot: &Snapshot, pretty: bool) -> Result<Option<Vec<u8>>, String> {
+    #[derive(Default)]
+    struct Buffer { bytes: Vec<u8>, exceeded: bool }
+    impl Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > (LIMIT as usize).saturating_sub(self.0.len()) {
+            if bytes.len() > LIMIT as usize - self.bytes.len() {
+                self.exceeded = true;
                 return Err(std::io::Error::other("Settings exceed 1 MiB"));
             }
-            self.0.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
-            self.0.extend_from_slice(bytes);
+            self.bytes.try_reserve(bytes.len()).map_err(std::io::Error::other)?;
+            self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
     }
-    let mut output = Bounded(Vec::new());
-    serde_json::to_writer_pretty(&mut output, snapshot).map_err(|e| e.to_string())?;
-    Ok(output.0)
+    let mut output = Buffer::default();
+    let result = if pretty { serde_json::to_writer_pretty(&mut output, snapshot) }
+                 else { serde_json::to_writer(&mut output, snapshot) };
+    if output.exceeded { Ok(None) } else { result.map(|()| Some(output.bytes)).map_err(|e| e.to_string()) }
+}
+
+/// Open tabs take priority over the oldest entries in the window's reopen history.
+/// Preflight and persistence use the same records. Other preferences and live tabs are preserved.
+pub fn fit_navigation_history(snapshot: &mut Snapshot, primary: bool) -> Result<(), String> {
+    validate_snapshot_structure(snapshot)?;
+    if bounded_json(snapshot, false)?.is_some() { return Ok(()); }
+    let nav = if primary { &mut snapshot.preferences.navigation } else { &mut snapshot.preferences.search_navigation };
+    if nav.closed.is_empty() { return Err("Settings exceed 1 MiB".into()); }
+    let closed = std::mem::take(&mut nav.closed);
+    let size_without_closed = bounded_json(snapshot, false);
+    let nav = if primary { &mut snapshot.preferences.navigation } else { &mut snapshot.preferences.search_navigation };
+    nav.closed = closed;
+    let bytes = size_without_closed?.ok_or("Settings exceed 1 MiB")?;
+    let mut remaining = LIMIT as usize - bytes.len();
+    let mut keep = 0;
+    for tab in nav.closed.iter().rev() {
+        let bytes = serde_json::to_vec(tab).map_err(|e| e.to_string())?.len() + usize::from(keep > 0);
+        if bytes > remaining { break; }
+        remaining -= bytes;
+        keep += 1;
+    }
+    nav.closed.drain(..nav.closed.len() - keep);
+    Ok(())
 }
 
 fn migrate(name: &str, v: &serde_json::Value, p: &mut Preferences) -> Result<(), String> {

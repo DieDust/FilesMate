@@ -26,6 +26,7 @@ impl Pending {
  }
  /// Switching away even briefly must not later steal focus when admission completes.
  pub fn observed_active(&mut self,active:u64){if active!=self.activation_session{self.activate=false;}}
+ fn newer_open_from(&mut self,active:u64){if active==self.activation_session{self.activate=false;}}
  pub fn live(&self,owner:(u64,u64),source_ticket:Option<Ticket>,_now:Instant)->bool {
   !self.terminal&&self.owner==owner&&source_ticket==Some(self.source_ticket)
    &&!self.source_cancel.is_cancelled()&&!self.cancel_requested
@@ -60,6 +61,14 @@ impl Pending {
  #[test]fn old_query_ticket_and_other_request_are_not_admission(){let n=Instant::now();let mut p=pending(n);assert_eq!(p.view(ticket(2,0),0,Some(&root()),(4,5),Some(ticket(1,3)),n),Decision::Ignore);assert_eq!(p.view(ticket(2,1),1,Some(&root()),(4,5),Some(ticket(1,3)),n),Decision::Ignore);assert!(!p.rollback_matches(99,ticket(2,1),&root(),false));}
  #[test]fn full_root_identity_and_path_must_match(){let n=Instant::now();for changed_path in [false,true]{let mut p=pending(n);let mut r=root();if changed_path{r.path="C:/owned/replacement".into();}else{r.id.object+=1;}assert_eq!(p.view(ticket(2,1),0,Some(&r),(4,5),Some(ticket(1,3)),n),Decision::Rollback);}}
  #[test]fn switch_away_and_back_does_not_rearm_autoactivation(){let n=Instant::now();let mut p=pending(n);p.observed_active(3);p.observed_active(1);assert_eq!(p.view(ticket(2,1),0,Some(&root()),(4,5),Some(ticket(1,3)),n),Decision::Commit{activate:false});}
+ #[test]fn slow_tab_can_finish_without_stealing_the_later_click(){
+  let n=Instant::now();let mut slow=pending(n);
+  let source=ticket(1,3);let dest=ticket(3,1);
+  let mut newer=Pending::new(13,source,dest,0,root(),(4,5),Cancel::default(),n);
+  slow.newer_open_from(source.session);
+  assert_eq!(newer.view(dest,0,Some(&root()),(4,5),Some(source),n),Decision::Commit{activate:true});
+  assert_eq!(slow.view(ticket(2,1),0,Some(&root()),(4,5),Some(source),n),Decision::Commit{activate:false});
+ }
  #[test]fn close_or_new_source_navigation_cancels(){let n=Instant::now();for source in [None,Some(ticket(1,4))]{let mut p=pending(n);assert_eq!(p.poll((4,5),source,n),Decision::Rollback);}}
  #[test]fn whole_entity_or_tab_window_transfer_cancels(){let n=Instant::now();for owner in [(4,6),(9,5)]{let mut p=pending(n);assert_eq!(p.poll(owner,Some(ticket(1,3)),n),Decision::Rollback);}}
  #[test]fn queue_wait_does_not_invent_a_shorter_deadline_and_cancel_is_terminal(){let n=Instant::now();let mut p=pending(n);assert_eq!(p.poll((4,5),Some(ticket(1,3)),n+Duration::from_secs(600)),Decision::Wait);assert_eq!(p.error(ticket(2,1)),Decision::Rollback);assert_eq!(p.error(ticket(2,1)),Decision::Ignore);let mut p=pending(n);p.source_cancel.cancel();assert_eq!(p.poll((4,5),Some(ticket(1,3)),n),Decision::Rollback);}
@@ -106,10 +115,9 @@ impl crate::Browser {
   // Final allocation gate also covers clone and late native-verified NewTab.
   // The navigation dispatcher has already released its exact request intent.
   if self.reject_embedded_new_tab(cx){return None;}
-  if self.tabs.iter().any(|tab|tab.pending_tab_admission.is_some()) {
-   self.operation_error(fm_settings::localization::tr("已有新标签正在确认，请等待或取消后重试").into(),cx);return None;
+  if self.tabs.len()>=fm_settings::TAB_LIMIT{
+   self.operation_error(fm_settings::localization::tr("标签已达上限，未替换当前页面。").into(),cx);return None;
   }
-  if self.tabs.len()>=fm_settings::TAB_LIMIT{return None;}
   let source_tab=self.tabs.iter().find(|tab|tab.session.id==source)?;
   let source_ticket=source_tab.directory_ticket?;
   let root=saved.directory.located()?;
@@ -128,6 +136,10 @@ impl crate::Browser {
   };
   let mut pending=Pending::new(crate::next(),source_ticket,ticket,self.tabs[index].query_generation,root,owner,source_cancel,Instant::now());
   pending.activation_session=activation;
+  // The latest accepted request owns focus. A slower request can still finish in its own tab.
+  for earlier in self.tabs.iter_mut().filter_map(|tab| tab.pending_tab_admission.as_mut()) {
+   earlier.newer_open_from(activation);
+  }
   self.tabs[index].pending_tab_admission=Some(pending);
   // No activation or successful persistence until the actor confirms this exact root.
   cx.notify();

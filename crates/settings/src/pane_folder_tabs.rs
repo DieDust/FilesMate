@@ -124,7 +124,7 @@ impl Navigation {
         }
         // Older versions stored pins only in the owning tab's pane snapshot.
         let mut pins = PaneFolderPins::default();
-        let tabs = self.tabs.get(self.active).into_iter().chain(&self.tabs).chain(self.closed.iter().rev());
+        let tabs = self.tabs.get(self.active).into_iter().chain(&self.tabs).chain(self.closed.iter().rev().map(|closed| &closed.tab));
         for tabs in tabs.filter_map(|tab| tab.panes.as_ref()?.folder_tabs.as_ref()) {
             for (index, slot) in tabs.slots.iter().enumerate() {
                 for tab in slot.tabs.iter().take_while(|tab| tab.pinned) {
@@ -620,7 +620,7 @@ mod tests {
         assert!(loaded.pane_folder_pins().slot(2).is_empty());
 
         loaded.pane_folder_pins.as_mut().unwrap().set(3, root.directory, false).unwrap();
-        loaded.closed.push(owner);
+        loaded.closed.push(crate::SavedClosedTab { tab: owner, closed_at_ms: None });
         loaded.preserve_legacy_pane_folder_pins();
         assert!(loaded.pane_folder_pins().slot(3).is_empty());
     }

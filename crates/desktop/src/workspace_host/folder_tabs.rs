@@ -21,6 +21,7 @@ const STRIP_FOCUS: u64 = 64854;
 const NAME_INPUT: u64 = 64859;
 const TAB_MIN_WIDTH: f32 = 46.;
 const TAB_GAP: f32 = 2.;
+const TAB_END_SPACE: f32 = 12.;
 
 #[derive(Clone, Default)]
 pub(super) struct Strip {
@@ -637,32 +638,14 @@ fn apply(
             }
             return false;
         }
-        Action::Rename(id, title) => {
-            let Some(tab) = slot.tab(id).filter(|tab| tab.custom_title != title) else {
-                return false;
-            };
-            if !browser.preferences.read(cx).sidebar_writable() {
+        Action::Rename(id, title) => match rename_folder_tab(browser, slot, target.slot, id, title, cx) {
+            Ok(changed) => changed,
+            Err(error) => {
+                drop(tabs);
+                browser.operation_error(error, cx);
                 return false;
             }
-            if tab.pinned {
-                let directory = &tab.point.directory;
-                let result = browser.preferences.update(cx, |state, cx| {
-                    let mut pins = state.prefs.navigation.pane_folder_pins();
-                    pins.set(target.slot, directory.clone(), true)?;
-                    pins.rename(target.slot, directory, title.clone())?;
-                    state.change(|prefs| prefs.navigation.pane_folder_pins = Some(pins.clone()), cx);
-                    (state.prefs.navigation.pane_folder_pins.as_ref() == Some(&pins))
-                        .then_some(())
-                        .ok_or_else(|| tr("暂时无法修改设置").to_owned())
-                });
-                if let Err(error) = result {
-                    drop(tabs);
-                    browser.operation_error(error, cx);
-                    return false;
-                }
-            }
-            slot.rename(id, title)
-        }
+        },
         Action::Close(id) => {
             let was_active = slot.active == Some(id);
             let changed = slot.close(id);
@@ -806,6 +789,28 @@ fn focus_after_render(browser: &mut Browser, focus: FocusHandle, cx: &mut Contex
             });
         });
     }
+}
+
+pub(super) fn rename_folder_tab(
+    browser: &Browser, slot: &mut SavedPaneFolderSlot, logical: usize, id: u64,
+    title: Option<String>, cx: &mut Context<Browser>,
+) -> Result<bool, String> {
+    let Some(tab) = slot.tab(id).filter(|tab| tab.custom_title != title) else { return Ok(false) };
+    if !browser.preferences.read(cx).sidebar_writable() {
+        return Err(tr("暂时无法修改设置").to_owned());
+    }
+    if tab.pinned {
+        let directory = &tab.point.directory;
+        browser.preferences.update(cx, |state, cx| {
+            let mut pins = state.prefs.navigation.pane_folder_pins();
+            pins.set(logical, directory.clone(), true)?;
+            pins.rename(logical, directory, title.clone())?;
+            state.change(|prefs| prefs.navigation.pane_folder_pins = Some(pins.clone()), cx);
+            (state.prefs.navigation.pane_folder_pins.as_ref() == Some(&pins))
+                .then_some(()).ok_or_else(|| tr("暂时无法修改设置").to_owned())
+        })?;
+    }
+    Ok(slot.rename(id, title))
 }
 
 fn begin_rename(browser: &mut Browser, target: Target, id: u64, caption: String, cx: &mut Context<Browser>) {
@@ -1018,16 +1023,6 @@ fn scroll_folder_tabs(
         w.refresh();
     }
     cx.stop_propagation();
-}
-
-fn maximum_tab_width(available: f32, count: usize) -> f32 {
-    if available <= 0. {
-        return 168.;
-    }
-    let available = (available - 8.).max(TAB_MIN_WIDTH);
-    let visible = count.clamp(1, 3) as f32;
-    let share = (available - TAB_GAP * (visible - 1.)) / visible;
-    available.min(share.floor().max(104.))
 }
 
 struct TabTitle {
@@ -1336,9 +1331,27 @@ pub(super) fn controls(
     if strip.revealed.replace(reveal) != reveal && let Some((_, index)) = reveal {
         strip.scroll.scroll_to_item(index);
     }
-    let maximum_width = maximum_tab_width(f32::from(strip.width.get()), slot.tabs.len());
+    let strip_width = f32::from(strip.width.get());
+    let maximum_width = if strip_width > 0. {
+        (strip_width - TAB_END_SPACE - TAB_GAP).max(TAB_MIN_WIDTH)
+    } else {
+        168.
+    };
+    let prefix_width = if prefix {
+        let text = crate::ui_elided_label::tab_title_width(
+            fallback, theme.details_font_size, ui_style::font(&theme), rgb(theme.muted).into(), w,
+        );
+        (text.ceil() + 6.).min(105.) + TAB_GAP
+    } else {
+        0.
+    };
+    let available = maximum_width - prefix_width - TAB_GAP * slot.tabs.len().saturating_sub(1) as f32;
     let title_limit = browser.preferences.read(cx).prefs.workspace.pane_tab_title_limit;
-    let titles: Vec<_> = slot.tabs.iter().map(|tab| tab_title(tab, maximum_width, title_limit, &theme, w)).collect();
+    let mut titles: Vec<_> = slot.tabs.iter().map(|tab| tab_title(tab, maximum_width, title_limit, &theme, w)).collect();
+    let widths = chrome_ui::fit_tab_widths(titles.iter().map(|title| (title.width.min(104.), title.width)), available);
+    for (title, width) in titles.iter_mut().zip(widths) {
+        title.width = width;
+    }
     let pitches: Vec<_> = slot.tabs.iter().zip(&titles).map(|(tab, title)| (tab.id, title.width + TAB_GAP))
         .chain([(0, 0.)]).collect();
     let (outer_owner, group) = outer_owner_and_group(browser, cx);
@@ -1451,7 +1464,7 @@ pub(super) fn controls(
             cx,
         )
         .flex_1()
-        .min_w(px(12.)),
+        .min_w(px(TAB_END_SPACE)),
     );
     tabs = tabs.child(
         canvas(
@@ -2109,10 +2122,8 @@ pub(crate) fn drop_folder_tab_in_native_target(
                 .panel
                 .update(cx, |dest, cx| {
                     let new_session = open_saved_as_top_tab(dest, saved, None, None, true, cx)?;
-                    if let Some(home_idx) = dest.tabs.iter().position(|t| t.session.id == home_seed) {
-                        dest.close_tab_at(home_idx, cx);
-                    }
                     dest.activate_page_host(new_session, cx);
+                    dest.remove_moved_tab(home_seed, cx);
                     Ok::<_, String>(new_session)
                 })
                 .ok()

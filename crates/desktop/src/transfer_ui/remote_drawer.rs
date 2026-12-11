@@ -22,6 +22,8 @@ use fm_settings::Column;
 use fm_transfer::{RemoteEntry, RemoteRootKind, format_bytes};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, path::Path, rc::Rc};
+#[path = "remote_layout.rs"]
+mod remote_layout;
 
 struct RemoteDragPreview {
     icons: Vec<FileIcon>,
@@ -315,7 +317,6 @@ impl Browser {
         let radii = ui_style::CornerRadii::new(&t);
         let alternating = self.preferences.read(cx).prefs.view.alternating_rows;
         let scale = self.last_scale.unwrap_or(1.);
-        let row_h = geometry::physical_row_height(dt.row_height, scale);
         let in_panel_mode = crate::workspace_host::panel_mode(self);
         let reveal = self.remote_drawer_reveal();
 
@@ -422,13 +423,37 @@ impl Browser {
         };
         let root_for_crumb = current_root_id.clone();
         let has_multiple_roots = roots.len() > 1;
-        let text_width = |value: &str| {
+        let measure_text = |value: &str, font_size: f32| {
             let run = TextRun {
                 len: value.len(), font: ui_style::font(&t), color: rgb(t.text).into(),
                 background_color: None, underline: None, strikethrough: None,
             };
-            f32::from(w.text_system().shape_line(value.to_owned().into(), px(t.font_size), &[run], None).width)
+            f32::from(w.text_system().shape_line(value.to_owned().into(), px(font_size), &[run], None).width).ceil()
         };
+        let text_width = |value: &str| measure_text(value, t.font_size);
+        let inner_w = (width - t.gap - 2.).max(1.);
+        let left_pad = dt.gap * 1.5;
+        let right_pad = dt.gap * 2.;
+        let row_w = (inner_w - left_pad - right_pad).max(1.);
+        let order = [Column::Name, Column::Type, Column::Size, Column::Modified];
+        let headings = order.map(|col| measure_text(presentation::column_heading(col), dt.details_font_size)
+            + details.cell_padding * 2. + dt.gap / 2. + 10.);
+        let mut column_minimum = [
+            details.icon_slot + details.name_gap + dt.font_size * 9.,
+            table_parts::folder_badge_width(fm_settings::localization::tr("文件夹"), &details) + details.cell_padding * 2.,
+            measure_text("999.9 GB", dt.details_font_size) + details.cell_padding * 2.,
+            measure_text("2026/12/30 23:59", dt.details_font_size) + details.cell_padding * 2.,
+        ];
+        for (width, heading) in column_minimum.iter_mut().zip(headings) { *width = width.max(heading); }
+        let saved = saved_columns.as_ref().map(|cells| order.map(|col|
+            cells.iter().find(|(column, _)| *column == col).map_or(0., |(_, width)| *width)));
+        let rows_layout = remote_layout::rows(row_w, column_minimum, saved);
+        let compact = matches!(rows_layout, remote_layout::Rows::Details { .. });
+        let separate_date = matches!(rows_layout, remote_layout::Rows::Details { separate_date: true });
+        let line_h = (dt.details_font_size * 1.5).ceil();
+        let row_h = geometry::physical_row_height(if compact {
+            dt.row_height + line_h * if separate_date { 2. } else { 1. } + 2.
+        } else { dt.row_height }, scale);
         let gap = 2.;
         let segment_chrome = 20.;
         let overflow_width = 28.;
@@ -768,7 +793,7 @@ impl Browser {
         let body: AnyElement = if !has_source {
             let inner = self.render_remote_launcher(&t, radii, cx);
             presentation::details_surface(
-                div().flex_1().min_h_0().w_full().flex().flex_col().child(inner),
+                div().flex_1().min_h_0().min_w_0().flex().flex_col().child(inner),
                 &t,
             )
             .ml(px(0.))
@@ -784,25 +809,25 @@ impl Browser {
                 cx,
             );
             presentation::details_surface(
-                div().flex_1().min_h_0().w_full().flex().flex_col().child(inner),
+                div().flex_1().min_h_0().min_w_0().flex().flex_col().child(inner),
                 &t,
             )
             .ml(px(0.))
             .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
             .into_any_element()
         } else {
-            // Exact `columns::Layout` outer insets matching `columns.rs:283-284` (`gap*1.5` / `gap*2.0`)
-            let inner_w = (width - t.gap - 2.).max(1.);
-            let left_pad = dt.gap * 1.5;
-            let right_pad = dt.gap * 2.0;
-            let cells = saved_columns.unwrap_or_else(|| vec![
-                (Column::Name, (inner_w - left_pad - right_pad - 78. - 68. - 134.).max(120.)),
-                (Column::Type, 78.),
-                (Column::Size, 68.),
-                (Column::Modified, 134.),
-            ]);
+            let widths = match rows_layout {
+                remote_layout::Rows::Table(widths) => widths,
+                remote_layout::Rows::Details { .. } => {
+                    let required: f32 = headings.iter().sum();
+                    headings.map(|label| if required <= row_w {
+                        label + (row_w - required) / 4.
+                    } else { (row_w / 2.).floor() })
+                }
+            };
+            let cells = order.into_iter().zip(widths).collect::<Vec<_>>();
             let layout = columns::Layout {
-                content_width: left_pad + cells.iter().map(|(_, width)| width).sum::<f32>() + right_pad,
+                content_width: inner_w,
                 cells,
                 gap: 0.,
                 left: left_pad,
@@ -820,8 +845,8 @@ impl Browser {
 
             // Native `presentation::header_frame` matching Left Pane's exact typography & sort arrows
             let col_header = presentation::header_frame(&layout, &dt)
-                .w(px(layout.content_width))
-                .min_w_full()
+                .w_full().min_w_0()
+                .when(compact, |d| d.h_auto().flex_wrap())
                 .children(layout.cells.iter().enumerate().map(|(cidx, &(col, col_w))| {
                     let target_sort = match col {
                         Column::Name => RemoteSortCol::Name,
@@ -830,7 +855,7 @@ impl Browser {
                         _ => RemoteSortCol::Modified,
                     };
                     let active = sort_col == target_sort;
-                    let inset_l = if col == Column::Name {
+                    let inset_l = if col == Column::Name && !compact {
                         name_leading
                     } else {
                         details.cell_padding
@@ -840,32 +865,33 @@ impl Browser {
                         .right_0().top_0().h_full().w(px(9.))
                         .child(div().absolute().right_0().top(px(6.)).bottom(px(6.)).w(px(1.))
                             .bg(rgba((dt.border << 8) | 0x68)));
-                    let resize = self.remote_resize_handle(
+                    let resize = (!compact).then(|| self.remote_resize_handle(
                         7_101_001 + cidx as u64,
                         format!("{} · {heading}", l10n("调整列宽", "調整欄寬", "Resize column", "列幅を調整")),
                         ResizeTarget::Column { column: col, widths: layout.cells.clone(), width: col_w },
                         grip, cx,
-                    );
+                    ));
                     div()
                         .id(("remote-col-hdr", cidx))
                         .relative()
-                        .w(px(col_w))
-                        .h_full()
+                        .w(px(col_w)).h(px(presentation::header_height(&dt)))
                         .flex_none()
                         .min_w_0()
                         .overflow_hidden()
                         .pl(px(inset_l))
-                        .pr(px(details.cell_padding))
+                        .pr(px(if compact { 2. } else { details.cell_padding }))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .gap(px(dt.gap / 2.))
-                        .when(col == Column::Size, |d| d.justify_end().text_right())
-                        .when(col == Column::Type && !details.left_align_type, |d| {
+                        .when(compact, |d| d.justify_center())
+                        .when(!compact && col == Column::Size, |d| d.justify_end().text_right())
+                        .when(!compact && col == Column::Type && !details.left_align_type, |d| {
                             d.justify_center()
                         })
                         .text_size(px(dt.details_font_size))
                         .text_color(rgb(dt.muted))
+                        .when(compact && active, |d| d.text_color(rgb(dt.accent)).font_weight(FontWeight::MEDIUM))
                         .hover(|s| s.text_color(rgb(dt.text)))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             s.set_remote_drawer_active(true, cx);
@@ -893,7 +919,7 @@ impl Browser {
                                 dt.muted,
                             ))
                         })
-                        .child(resize)
+                        .children(resize)
                 }));
 
             let row_geometry = Rc::new(entry_order.iter().enumerate().map(|(index, path)| {
@@ -950,6 +976,41 @@ impl Browser {
                     "—".to_owned()
                 } else {
                     columns::format_local_timestamp(entry.modified_ms)
+                };
+                let full_name = entry.name.clone();
+                let hint_theme = dt.clone();
+                let name = div().id(("remote-row-name", idx)).w_full().min_w_0().flex().items_center()
+                    .tooltip(move |_, cx| cx.new(|_| ui_style::Hint {
+                        text: full_name.clone(), theme: hint_theme.clone(),
+                    }).into())
+                    .when(open_on_name, |name| name.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
+                        s.remote_pick_row(request, &rel_name, &order_name, e, true, window, cx);
+                    })))
+                    .child(table_parts::name_content(if compact { row_w } else { name_w },
+                        name_inset, icon, label, &details));
+                let cells = if compact {
+                    let facts = div().min_w_0().flex().items_center().gap(px(dt.gap))
+                        .child(div().min_w_0().truncate().child(badge_label))
+                        .when(!size_text.is_empty(), |d| d.child(div().flex_none().child(size_text)));
+                    let date = div().flex_none().child(mod_text);
+                    let metadata = div().w(px(row_w)).max_w_full().min_w_0().pl(px(name_leading))
+                        .text_size(px(dt.details_font_size)).text_color(rgb(dt.muted)).flex();
+                    let metadata = if separate_date {
+                        metadata.flex_col().child(facts).child(date)
+                    } else {
+                        metadata.items_center().justify_between().gap(px(4.)).child(facts).child(date)
+                    };
+                    div().w(px(row_w)).max_w_full().min_w_0().flex().flex_col().justify_center()
+                        .child(name).child(metadata)
+                } else {
+                    div().w_full().min_w_0().flex().items_center()
+                        .child(table_parts::cell(Column::Name, name_w, &dt).child(name))
+                        .child(table_parts::type_cell(table_parts::cell(Column::Type, type_w, &dt), type_w, &details)
+                            .child(table_parts::type_badge(badge_label, &entry.name, is_dir, is_sel, 1., &dt, &details)))
+                        .child(table_parts::metadata_cell(table_parts::cell(Column::Size, size_w, &dt),
+                            Column::Size, size_text, &dt, &details))
+                        .child(table_parts::metadata_cell(table_parts::cell(Column::Modified, mod_w, &dt),
+                            Column::Modified, mod_text, &dt, &details))
                 };
 
                 let hover_fill = presentation::file_row_hover(&dt, is_sel);
@@ -1037,50 +1098,14 @@ impl Browser {
                             theme: drag_theme.clone(),
                         })
                     }))
-                    .child(
-                        table_parts::cell(Column::Name, name_w, &dt).child(
-                            div().id(("remote-row-name", idx)).flex().items_center().min_w_0()
-                                .when(open_on_name, |name| name.on_click(cx.listener(move |s, e: &ClickEvent, window, cx| {
-                                    s.remote_pick_row(request, &rel_name, &order_name, e, true, window, cx);
-                                })))
-                                .child(table_parts::name_content(name_w, name_inset, icon, label, &details)),
-                        ),
-                    )
-                    // Column 2: Type
-                    .child(
-                        table_parts::type_cell(table_parts::cell(Column::Type, type_w, &dt), type_w, &details)
-                            .child(table_parts::type_badge(
-                                badge_label,
-                                &entry.name,
-                                is_dir,
-                                is_sel,
-                                1.0,
-                                &dt,
-                                &details,
-                            )),
-                    )
-                    .child(table_parts::metadata_cell(
-                            table_parts::cell(Column::Size, size_w, &dt),
-                            Column::Size,
-                            size_text,
-                            &dt,
-                            &details,
-                    ))
-                    .child(table_parts::metadata_cell(
-                            table_parts::cell(Column::Modified, mod_w, &dt),
-                            Column::Modified,
-                            mod_text,
-                            &dt,
-                            &details,
-                    ))
+                    .child(cells)
             });
 
             let table_inner = div()
                 .relative()
                 .h_full()
                 .min_h_0()
-                .w(px(layout.content_width))
-                .min_w_full()
+                .w_full().min_w_0()
                 .flex()
                 .flex_col()
                 .child(col_header)
@@ -1163,7 +1188,7 @@ impl Browser {
 
             let viewport = div().id("remote-drawer-table-width").w_full().flex_1().min_h_0()
                 .overflow_x_scroll().child(table_inner);
-            presentation::details_surface(div().w_full().flex_1().min_h_0().flex().flex_col().child(viewport), &t)
+            presentation::details_surface(div().min_w_0().flex_1().min_h_0().flex().flex_col().child(viewport), &t)
                 .ml(px(0.))
                 .when(remote_active, |d| d.border_color(rgba((t.accent << 8) | 0x55)))
                 .flex_1()

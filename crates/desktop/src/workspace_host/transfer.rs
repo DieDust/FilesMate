@@ -458,10 +458,7 @@ pub(crate) fn tick(s: &mut Browser, cx: &mut Context<Browser>) {
             d.tabs.remove(initial).task.cancel();
             d.active -= usize::from(initial < d.active);
         } else if let Some(initial) = initial_home.filter(|_| !sleeping) {
-            if let Some(index) = d.tabs.iter().position(|tab| tab.session.id == initial) {
-                // Handoff has succeeded and a directory remains. Use normal
-                // teardown so actor sessions, tasks, and media are closed.
-                d.close_tab_at(index, dcx);
+            if d.remove_moved_tab(initial, dcx) {
                 record(serde_json::json!({"event":"workspace_initial_directory_replaced",
                     "initial_session":initial,"moved_session":pending.drag.session,"tabs":d.tabs.len()}));
             }

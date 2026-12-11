@@ -1107,7 +1107,7 @@ impl Browser {
         if crate::workspace_host::panel_mode(self) {
             kind.is_some_and(|k| k != crate::TabKind::Settings)
         } else {
-            matches!(kind, Some(crate::TabKind::Directory | crate::TabKind::Search))
+            matches!(kind, Some(crate::TabKind::Home | crate::TabKind::Directory | crate::TabKind::Search))
         }
     }
 

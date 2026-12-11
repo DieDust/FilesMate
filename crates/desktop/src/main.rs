@@ -1223,7 +1223,7 @@ struct Browser {
     settings_query: Entity<input::Input>,
     pin_edit: Option<u64>,
     selected_pin: Option<u64>,
-    top_tab_rename: Option<(u64, Entity<input::Input>)>,
+    top_tab_rename: Option<(workspace_host::TabNameTarget, Entity<input::Input>)>,
     functionality: host_functionality::State,
     collection: host_collection::State,
     lock_owners: Option<host_lock_owners::State>,
@@ -2006,9 +2006,7 @@ impl Browser {
         let inserted=self.insert_tab_saved_record(path,kind,saved,true,cx);
         // Validate the actual normalized record before Search binding or actor Open.
         if !matches!(kind,TabKind::Directory|TabKind::Search){return Ok(inserted);}
-        let records=self.tabs.iter().enumerate().filter(|(_,t)|matches!(t.kind,TabKind::Directory|TabKind::Search))
-            .map(|(i,_)|self.saved_tab(i)).collect::<Option<Vec<_>>>();
-        let check=records.ok_or_else(||"Another tab admission is pending".to_string()).and_then(|records|self.preflight_tab_snapshot(records,cx));
+        let check=self.preflight_tab_snapshot(self.admission_records(),cx);
         if let Err(error)=check {let tab=self.tabs.pop().expect("new local record");tab.task.cancel();return Err(error);}
         // Bind captured identity before any native Open or experimental prepare.
         if let Some(expected)=expected { self.tabs[inserted].navigation_expected=Some(expected); }
@@ -2194,10 +2192,7 @@ impl Browser {
         };
         self.tabs[index].depth=record.depth;
         self.tabs[index].recursive=record.recursive;
-        let records=self.tabs.iter().enumerate().filter(|(_,t)|matches!(t.kind,TabKind::Directory|TabKind::Search))
-            .map(|(i,_)|self.saved_tab(i)).collect::<Option<Vec<_>>>();
-        let check=records.ok_or_else(||"Another tab admission is pending".to_string())
-            .and_then(|records|self.preflight_tab_snapshot(records,cx));
+        let check=self.preflight_tab_snapshot(self.admission_records(),cx);
         if let Err(error)=check {let tab=self.tabs.pop().expect("new search record");tab.task.cancel();return Err(error);}
         // SearchBinding is constructed by the caller before activation/submission.
         // No actor Open, restored binding or persistence occurs in this factory.
@@ -2652,11 +2647,9 @@ impl Browser {
         }
         cx.notify();
     }
-    pub(crate) fn begin_top_tab_rename(&mut self, session: u64, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
-            return;
-        };
-        let caption = self.tabs[index].page_label(cx);
+    pub(crate) fn begin_top_tab_rename(&mut self, target: workspace_host::TabNameTarget, cx: &mut Context<Self>) {
+        let Some((default, custom)) = target.names(self, cx) else { return };
+        let caption = custom.unwrap_or(default);
         let input = cx.new(|cx| {
             let mut field = input::Input::new(
                 fm_settings::localization::tr("workspace.pane_tab.title"),
@@ -2665,6 +2658,7 @@ impl Browser {
             );
             field.role = input::InputRole::InlineName;
             field.inline_name_size = Some(chrome_ui::TAB_TITLE_SIZE);
+            field.chrome = false;
             field.buffer.text = caption;
             field.select_all();
             field
@@ -2682,7 +2676,7 @@ impl Browser {
         })
         .detach();
         let focus = input.read(cx).focus.clone();
-        self.top_tab_rename = Some((session, input));
+        self.top_tab_rename = Some((target, input));
         self.restore_list_focus = false;
         if let Some(handle) = self.session_window {
             cx.defer(move |cx| {
@@ -2694,31 +2688,23 @@ impl Browser {
         cx.notify();
     }
 
-    pub(crate) fn reset_top_tab_title(&mut self, session: u64, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.session.id == session) {
-            tab.custom_title = None;
-            cx.notify();
-        }
-    }
-
     fn finish_top_tab_rename(&mut self, input_id: EntityId, save: bool, cx: &mut Context<Self>) {
-        let Some((session, field)) = self.top_tab_rename.as_ref().cloned() else {
+        let Some((target, field)) = self.top_tab_rename.as_ref().cloned() else {
             return;
         };
         if field.entity_id() != input_id {
             return;
         }
-        let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
+        let Some((original, _)) = target.names(self, cx) else {
             self.top_tab_rename = None;
             cx.notify();
             return;
         };
         if save {
-            let original = self.tabs[index].default_page_label(cx);
             let raw = field.read(cx).buffer.text.clone();
             match fm_settings::pane_tab_title(&raw) {
                 Ok(title) => {
-                    self.tabs[index].custom_title = title.filter(|t| t != &original);
+                    target.set(self, title.filter(|t| t != &original), cx);
                 }
                 Err(error) => {
                     field.update(cx, |f, cx| {
@@ -6439,8 +6425,14 @@ impl Render for Browser {
         tab_font.weight = FontWeight::MEDIUM;
         let measure = |caption: &str| ui_elided_label::tab_title_width(caption,
             chrome_ui::TAB_TITLE_SIZE, tab_font.clone(), rgb(t.text).into(), w).ceil();
-        let mut presentations = self.tabs.iter().map(|tab| {
-            let pane_labels = workspace_host::group_labels(tab, cx);
+        let editing = self.top_tab_rename.as_ref().and_then(|(target, field)| {
+            let position = target.caption_position(self, cx)?;
+            let index = self.tabs.iter().position(|tab| tab.session.id == target.group)?;
+            let field_width = (measure(&field.read(cx).buffer.text) + 16.).clamp(100., 180.);
+            Some((index, position, field.clone(), field_width))
+        });
+        let mut presentations = self.tabs.iter().enumerate().map(|(index, tab)| {
+            let pane_labels = workspace_host::group_labels(tab, self.preferences.read(cx).prefs.workspace.advanced_tabs, cx);
             let mut label = tab.page_label(cx);
             if tab.pending_tab_admission.is_some() {
                 label = format!("{} · {}", label, fm_settings::localization::tr("正在确认（可关闭取消）"));
@@ -6449,23 +6441,29 @@ impl Render for Browser {
                 label = fm_settings::localization::format("[休眠] {label}", &[("label", label)]);
             }
             let display = ui_elided_label::limit_tab_title(&label, title_limit).into_owned();
-            let pane_titles = pane_labels.iter().map(|(name, selected)|
-                (ui_elided_label::limit_tab_title(name, title_limit).into_owned(), *selected)
-            ).collect::<Vec<_>>();
-            let renaming = self.top_tab_rename.as_ref().is_some_and(|(sid, _)| *sid == tab.session.id);
-            let width = if renaming {
-                chrome_ui::tab_caption_width(measure(&display)).max(196.)
+            let pane_titles = pane_labels.iter().map(|(name, selected)| {
+                let text = ui_elided_label::limit_tab_title(name, title_limit).into_owned();
+                // The same slot fits the caption, its insets and the hover-close button.
+                let width = (measure(&text) + 28.).max(52.);
+                chrome_ui::PaneTabCaption { text, selected: *selected, width }
+            }).collect::<Vec<_>>();
+            let width = if let Some((_, position, _, field_width)) = editing.as_ref().filter(|(at, ..)| *at == index) {
+                let siblings = pane_titles.iter().enumerate().filter(|(pane, _)| pane != position)
+                    .map(|(_, caption)| caption.width).sum::<f32>();
+                chrome_ui::tab_caption_width(*field_width) + 28. + siblings
             } else if pane_titles.is_empty() {
                 chrome_ui::tab_caption_width(measure(&display))
             } else {
                 label = pane_labels.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ");
-                let segments = pane_titles.iter().map(|(name, _)| measure(name) + 10.).sum::<f32>();
+                let segments = pane_titles.iter().map(|caption| caption.width).sum::<f32>();
                 let pin = if tab.top_pinned { chrome_ui::ChromeRoles::TAB_CLOSE_SLOT } else { 0. };
                 segments + 50. + pin + (pane_titles.len().saturating_sub(1) as f32 * 3.)
             };
             (label, display, pane_labels, pane_titles, width)
         }).collect::<Vec<_>>();
-        let fitted = tab_plan.fit(presentations.iter().map(|(_, _, _, panes, width)| (*width, panes.len())));
+        let editor_index = editing.as_ref().map(|(index, ..)| *index);
+        let priority = editor_index.or_else(|| (!presentations[self.active].3.is_empty()).then_some(self.active));
+        let fitted = tab_plan.fit_with_priority(presentations.iter().map(|(_, _, _, panes, width)| (*width, panes.len())), priority);
         for ((_, _, _, _, width), fitted_width) in presentations.iter_mut().zip(fitted) {
             *width = fitted_width;
         }
@@ -6473,8 +6471,9 @@ impl Render for Browser {
             .map(|(tab, (_, _, _, _, width))| (tab.session.id, *width))
             .chain(std::iter::once((0, tab_metrics.control_height + tab_metrics.gap))).collect::<Vec<_>>();
         self.functionality.insertion.borrow_mut().begin_tabs_with_widths(&tab_widths, Instant::now());
-        let reveal_key = (self.tabs[self.active].session.id, self.active, self.tabs.len(), viewport_width.to_bits());
-        let reveal_extent = tab_widths.iter().take(self.active + 1).map(|(_, width)| width).sum::<f32>();
+        let reveal_index = editor_index.unwrap_or(self.active);
+        let reveal_key = (self.tabs[reveal_index].session.id, reveal_index, self.tabs.len(), viewport_width.to_bits());
+        let reveal_extent = tab_widths.iter().take(reveal_index + 1).map(|(_, width)| width).sum::<f32>();
         if self.approved_chrome.tab_strip_reveal != Some(reveal_key)
             || self.approved_chrome.tab_strip_reveal_extent != reveal_extent {
             self.approved_chrome.tab_strip_reveal = Some(reveal_key);
@@ -6489,8 +6488,8 @@ impl Render for Browser {
                 let _ = owner.update(cx, |s, cx| {
                     if workspace_host::pane_chrome_width(s, window).to_bits() == reveal_key.3
                         && s.approved_chrome.tab_strip_reveal_extent == reveal_extent
-                        && s.active == reveal_key.1 && s.tabs.len() == reveal_key.2
-                        && s.tabs.get(s.active).is_some_and(|tab| tab.session.id == reveal_key.0)
+                        && s.tabs.len() == reveal_key.2
+                        && s.tabs.get(reveal_key.1).is_some_and(|tab| tab.session.id == reveal_key.0)
                         && chrome_ui::tab_reveal_is_current(s.approved_chrome.tab_strip_reveal,
                             reveal_key, s.approved_chrome.tab_strip_scroll_epoch, epoch,
                             actual_window_width_bits, window_width_bits) {
@@ -6521,7 +6520,7 @@ impl Render for Browser {
                         let drive_letter = is_directory.then(|| chrome_ui::drive_identity::root_letter(&target)).flatten();
                         let drag_preview = navigation::TabDragPreview {
                             label: if pane_titles.is_empty() { display.clone() } else {
-                                pane_titles.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" · ")
+                                pane_titles.iter().map(|caption| caption.text.as_str()).collect::<Vec<_>>().join(" · ")
                             }, kind: tab.kind, drive_letter, active, width: tab_width,
                             show_separator: i + 1 != self.active, theme: t.clone(),pick_x:0.,
                             #[cfg(windows)]
@@ -6560,7 +6559,7 @@ impl Render for Browser {
                             label.clone()
                         };
                         let decorate = |index, segment| {
-                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, t.clone(), &frame, cx)
+                            workspace_host::segment_handle(tab, index, pane_labels[index].0.clone(), segment, pinned, self.preferences.read(cx).prefs.workspace.advanced_tabs, t.clone(), &frame, cx)
                         };
                         let title_hint = if tab.custom_title.is_some() {
                             let default_label = tab.default_page_label(cx);
@@ -6574,65 +6573,17 @@ impl Render for Browser {
                         };
                         let hint_theme = t.clone();
                         let hover_progress = self.tab_hover_progress(tab_session);
-                        if let Some((_, rename_input)) = self.top_tab_rename.as_ref().filter(|(sid, _)| *sid == tab_session) {
-                            let input_id = rename_input.entity_id();
-                            let m_tab = chrome_ui::metrics(&t);
-                            let radius = ui_style::CornerRadii::new(&t).control.max(6.);
-                            let hover_ink = t.hover;
-                            let text_ink = t.text;
-                            let editor_face = div()
-                                .id(("tab-rename-box", tab_session))
-                                .w(px(tab_width.max(188.)))
-                                .h(px(m_tab.tab_height))
-                                .flex_shrink_0()
-                                .px(px(8.))
-                                .rounded_t(px(radius))
-                                .bg(ui_style::surface(&t, t.panel))
-                                .border_1()
-                                .border_color(rgb(t.accent))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
+                        if let Some((_, position, input, field_width)) = editing.as_ref().filter(|(index, ..)| *index == i) {
+                            let input_id = input.entity_id();
+                            let (field, actions) = self.tab_name_editor(input, &frame, cx);
+                            let face = chrome_ui::editing_tab_in_strip(("tab", tab_session), display, icon, actions,
+                                active, tab_width, &t, face_divider, i + 1 != self.active, &pane_titles, *position, *field_width, field)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(icon)
-                                .child(div().flex_1().min_w_0().flex().items_center().child(rename_input.clone()))
-                                .child(
-                                    div()
-                                        .id(("tab-rename-save", tab_session))
-                                        .size(px(20.))
-                                        .flex_none()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |d| d.bg(rgb(hover_ink)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_mouse_down(MouseButton::Left, |_, w, cx| { w.prevent_default(); cx.stop_propagation(); })
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.finish_top_tab_rename(input_id, true, cx);
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(ui_style::glyph(ui_catalog::Glyph::Check, 12., text_ink)),
-                                )
-                                .child(
-                                    div()
-                                        .id(("tab-rename-cancel", tab_session))
-                                        .size(px(20.))
-                                        .flex_none()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |d| d.bg(rgb(hover_ink)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_mouse_down(MouseButton::Left, |_, w, cx| { w.prevent_default(); cx.stop_propagation(); })
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.finish_top_tab_rename(input_id, false, cx);
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(ui_style::glyph(ui_catalog::Glyph::Close, 11., text_ink)),
-                                );
-                            return self.motion_tab_target(Some(tab_session), editor_face.into_any_element(), w, cx);
+                                .on_action(cx.listener(move |s, _: &CancelTask, _, cx| {
+                                    s.finish_top_tab_rename(input_id, false, cx);
+                                    cx.stop_propagation();
+                                }));
+                            return self.motion_tab_target(Some(tab_session), face.into_any_element(), w, cx);
                         }
                         let item=semantic::element(
                             {let face=
@@ -7623,12 +7574,15 @@ impl Render for Browser {
             && !self.transfer_ui.remote_drawer.needs_pairing
         {
             let rd = &self.transfer_ui.remote_drawer;
-            let count = rd.entries.len();
-            if rd.selection.len() > 0 {
-                state.push_str(&format!(" · 远端 {}：{count} 项 (已选 {})", rd.title, rd.selection.len()));
+            let count = rd.entries.len().to_string();
+            let summary = if rd.selection.len() > 0 {
+                fm_settings::localization::format("{count} 项 · 已选 {selected_count} 项",
+                    &[("count", count), ("selected_count", rd.selection.len().to_string())])
             } else {
-                state.push_str(&format!(" · 远端 {}：{count} 项", rd.title));
-            }
+                fm_settings::localization::format("{count} 项", &[("count", count)])
+            };
+            state.push_str(&format!(" · {} {} · {summary}",
+                fm_settings::localization::tr("远端设备"), rd.title));
         }
         let status_content = div().min_w_0().truncate().child(state.clone()).into_any_element();
         let icon_zoom = self.render_footer_zoom(viewport_width, &t, w, &frame, cx);

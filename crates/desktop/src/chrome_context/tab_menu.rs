@@ -22,23 +22,32 @@ impl Browser {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tab_context_for_target(session.map(workspace_host::TabNameTarget::single), anchor, w, cx);
+    }
+
+    pub(crate) fn tab_context_for_target(
+        &mut self, target: Option<workspace_host::TabNameTarget>, anchor: Point<Pixels>,
+        w: &mut Window, cx: &mut Context<Self>,
+    ) {
         let mut menu = Menu::default();
         let idle = !self.approved_chrome.batch_closing_tabs
             && self.pending_tab_close.is_none()
             && self.session_closing.is_none();
-        if let Some(session) = session {
+        if let Some(target) = target {
+            let session = target.group;
             let Some(index) = self.tabs.iter().position(|tab| tab.session.id == session) else {
                 return;
             };
             let duplicate =
                 self.tabs[index].kind == TabKind::Directory && self.saved_tab(index).is_some();
-            let has_custom_title = self.tabs[index].custom_title.is_some();
+            let names = target.names(self, cx);
+            let has_custom_title = names.as_ref().is_some_and(|(_, custom)| custom.is_some());
             menu.add(
                 56686,
                 fm_settings::localization::tr("workspace.pane_tab.rename"),
                 Glyph::Rename.into(),
-                idle && self.tabs[index].pending_tab_admission.is_none(),
-                move |s, cx| s.begin_top_tab_rename(session, cx),
+                idle && names.is_some() && self.tabs[index].pending_tab_admission.is_none(),
+                move |s, cx| s.begin_top_tab_rename(target, cx),
             );
             if has_custom_title {
                 menu.add(
@@ -46,7 +55,7 @@ impl Browser {
                     crate::transfer_ui::l10n("恢复默认名称", "恢復預設名稱", "Reset Tab Name", "タブ名をリセット"),
                     Glyph::Refresh.into(),
                     idle,
-                    move |s, cx| s.reset_top_tab_title(session, cx),
+                    move |s, cx| target.set(s, None, cx),
                 );
             }
             if self.top_tabs_enabled(cx) {

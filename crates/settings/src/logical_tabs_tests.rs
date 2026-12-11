@@ -60,6 +60,64 @@ fn pane_order_keeps_three_pane_settings_and_accepts_reordered_four_panes() {
     let restored: Snapshot = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(restored.preferences.navigation.tabs[0].panes, Some(panes));
 }
+
+#[test]
+fn closed_tab_time_roundtrips_without_reclassifying_legacy_reopen_entries() {
+    let tab = SavedTab::from_point(point(2));
+    let legacy = serde_json::to_value(&tab).unwrap();
+    let reopened: SavedClosedTab = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(reopened.tab, tab);
+    assert_eq!(reopened.closed_at_ms, None);
+    assert_eq!(serde_json::to_value(&reopened).unwrap(), legacy);
+
+    let closed = SavedClosedTab { tab: tab.clone(), closed_at_ms: Some(1_798_000_000_000) };
+    let saved = serde_json::to_value(&closed).unwrap();
+    assert_eq!(serde_json::from_value::<SavedClosedTab>(saved.clone()).unwrap(), closed);
+    assert_eq!(serde_json::from_value::<SavedTab>(saved).unwrap(), tab);
+}
+
+#[test]
+fn a_full_workspace_roundtrips_without_losing_history_to_indentation() {
+    let mut s = snapshot(3);
+    s.preferences.navigation.closed = (10..26).map(|n| SavedClosedTab { tab: SavedTab::from_point(point(n)), closed_at_ms: Some(n as u64) }).collect();
+    s.preferences.extensions.insert("retained".into(), serde_json::json!(""));
+    let remaining = LIMIT as usize - serde_json::to_vec(&s).unwrap().len();
+    s.preferences.extensions.insert("retained".into(), serde_json::json!("x".repeat(remaining)));
+    assert!(serde_json::to_vec_pretty(&s).unwrap().len() > LIMIT as usize);
+    let before = s.preferences.navigation.clone();
+    fit_navigation_history(&mut s, true).unwrap();
+    let bytes = encode_snapshot(&s).unwrap();
+    assert_eq!(bytes.len(), LIMIT as usize);
+    let recovered: Snapshot = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(recovered.preferences.navigation, before);
+    assert_eq!(recovered.preferences.extensions, s.preferences.extensions);
+}
+
+#[test]
+fn new_directory_makes_room_only_in_its_oldest_reopen_history() {
+    for primary in [true, false] {
+        let mut s = snapshot(2);
+        s.preferences.search_navigation = s.preferences.navigation.clone();
+        let closed: Vec<_> = (10..14).map(|n| SavedClosedTab { tab: SavedTab::from_point(point(n)), closed_at_ms: None }).collect();
+        s.preferences.navigation.closed = closed.clone();
+        s.preferences.search_navigation.closed = closed.clone();
+        s.preferences.extensions.insert("retained".into(), serde_json::json!(""));
+        let remaining = LIMIT as usize - serde_json::to_vec(&s).unwrap().len();
+        s.preferences.extensions.insert("retained".into(), serde_json::json!("x".repeat(remaining + 1)));
+        fit_navigation_history(&mut s, primary).unwrap();
+        let (current, other) = if primary { (&s.preferences.navigation, &s.preferences.search_navigation) }
+                               else { (&s.preferences.search_navigation, &s.preferences.navigation) };
+        assert_eq!(current.closed, closed[1..]);
+        assert_eq!(other.closed, closed);
+        assert_eq!(current.tabs, other.tabs);
+        assert!(validate_snapshot_bytes(&s).is_ok());
+        s.preferences.extensions.insert("retained".into(), serde_json::json!("x".repeat(LIMIT as usize)));
+        let before = s.preferences.clone();
+        assert!(fit_navigation_history(&mut s, primary).is_err());
+        assert_eq!(s.preferences.navigation, before.navigation);
+        assert_eq!(s.preferences.search_navigation, before.search_navigation);
+    }
+}
 #[test]
 fn each_legacy_schema_keeps_eight_tab_rule() {
     for schema in 1..=16 {

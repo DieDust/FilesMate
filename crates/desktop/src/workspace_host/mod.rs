@@ -29,7 +29,7 @@ pub(crate) use tab_panes::{
 pub(crate) use tab_panes::{SidebarDestination, SidebarDrag};
 #[cfg(windows)]
 pub(crate) use tab_panes::{NativeSplit, can_split_drag, drop_native_tab, native_preview, native_split};
-pub(crate) use tab_panes::{PaneDrop, PaneTitleDrag, drop_in_native_target, drop_onto_tabs, group_labels, segment_handle};
+pub(crate) use tab_panes::{PaneDrop, PaneTitleDrag, TabNameTarget, drop_in_native_target, drop_onto_tabs, group_labels, segment_handle};
 pub(crate) mod selected_file;
 mod shared_inspector;
 pub(crate) use shared_inspector::cancel_resize as cancel_inspector_resize;
@@ -56,7 +56,7 @@ mod column_reorder_motion;
 mod pane_controls;
 mod pane_content_geometry;
 pub(crate) use tab_panes::{State as PaneState,request_layout,sidebar_motion,layout as pane_layout,
-    prepare as prepare_panes,viewport_width as pane_viewport_width,mount as mount_panes,
+    prepare as prepare_panes,viewport_width as pane_viewport_width,page_body_width,mount as mount_panes,
     shell as pane_shell,page_shell,panel_mode,chrome_width as pane_chrome_width,activate_focused as activate_focused_pane,restore_focus as restore_active_pane_focus,
     fit_content_geometry,pane_breadcrumb_width,cycle_pane_key,remote_pane_header_insets,remote_drawer_owner,
     native_bridge as pane_native_bridge,idle as panes_idle,can_close_tab as can_close_panes,

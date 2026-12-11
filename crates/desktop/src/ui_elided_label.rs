@@ -25,6 +25,13 @@ mod tab_title_tests {
         assert_eq!(limit_tab_title("资料库", Some(2)), "资料…");
         assert_eq!(limit_tab_title("Video", Some(3)), "Vid…");
     }
+
+    #[test]
+    fn long_tab_title_counts_characters_before_measuring_width() {
+        let caption = "史".repeat(70);
+        assert_eq!(limit_tab_title(&caption, Some(64)), format!("{}…", "史".repeat(64)));
+        assert_eq!(limit_tab_title(&caption, Some(0)), caption);
+    }
 }
 
 pub(crate) fn tab_title_width(caption: &str, size: f32, font: Font, color: Hsla, w: &Window) -> f32 {

@@ -14,6 +14,39 @@ use std::{
 };
 
 impl Browser {
+    pub(crate) fn tab_name_editor(&self, input: &Entity<crate::input::Input>,
+        frame: &semantic::Frame, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        use fm_platform_windows::accessibility::Role;
+        use fm_settings::localization::tr;
+        use crate::ui_catalog::Glyph;
+        let theme = self.theme.read(cx);
+        let accent = theme.accent;
+        let (ink, hover) = (theme.text, theme.hover);
+        let field = input.read(cx);
+        let input_id = input.entity_id();
+        let field = semantic::element(input.clone(), 9_525_010, 1, Role::TextInput, tr("workspace.pane_tab.title"),
+            Some(semantic::Route::InputEntity(input.clone())), Some(field.focus.clone()), frame)
+            .value(field.buffer.text.clone());
+        let field = div().w_full().min_w_0().overflow_hidden().border_1().border_color(rgb(accent))
+            .rounded(px(4.)).child(field).into_any_element();
+        let mut actions = div().flex_none().flex().items_center().gap(px(2.));
+        for (node, key, label, glyph, save) in [
+            (9_525_011, "tab-name-save", tr("保存名称"), Glyph::Check, true),
+            (9_525_012, "tab-name-cancel", tr("取消"), Glyph::Close, false),
+        ] {
+            let run: semantic::Command = std::rc::Rc::new(move |s, cx| s.finish_top_tab_rename(input_id, save, cx));
+            let click = run.clone();
+            let button = div().id(key).size(px(22.)).flex_none().flex().items_center().justify_center()
+                .rounded(px(4.)).cursor_pointer().hover(move |d| d.bg(rgb(hover)))
+                .on_mouse_down(MouseButton::Left, |_, w, cx| { w.prevent_default(); cx.stop_propagation(); })
+                .on_click(cx.listener(move |s, _, _, cx| { click(s, cx); cx.stop_propagation(); }))
+                .child(ui_style::glyph(glyph, 12., ink));
+            actions = actions.child(semantic::element(button, node, 1, Role::Button, label,
+                Some(semantic::Route::Button { key, run }), None, frame));
+        }
+        (field, actions.into_any_element())
+    }
+
     pub(crate) fn cycle_top_tab(&mut self, backward: bool, cx: &mut Context<Self>) {
         if crate::workspace_host::route_outer_page(self, cx, move |owner, cx| {
             owner.cycle_top_tab(backward, cx);
@@ -348,7 +381,7 @@ impl Browser {
             self.after_page_activation(cx);
             self.restore_list_focus = self.tabs[self.active].kind == TabKind::Directory;
         }
-        self.persist_workspace(cx);
+        self.persist_workspace_after_tab_close(cx);
         crate::record(
             serde_json::json!({"event":"session_tab_closed","session":session,"active_session":next}),
         );

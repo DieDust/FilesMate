@@ -278,7 +278,7 @@ impl UpgradePermit {
             &snapshot.preferences.navigation,
             &snapshot.preferences.search_navigation,
         ] {
-            for tab in navigation.tabs.iter().chain(navigation.closed.iter()) {
+            for tab in navigation.tabs.iter().chain(navigation.closed.iter().map(|closed| &closed.tab)) {
                 for point in std::iter::once(tab.point())
                     .chain(tab.back.iter().cloned())
                     .chain(tab.forward.iter().cloned())

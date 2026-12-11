@@ -31,7 +31,7 @@ pub(crate) use folder_tabs::shift_focused as shift_focused_folder_tab;
 pub(crate) fn folder_strip_has_focus(s: &Browser, w: &Window, cx: &App) -> bool {
     folder_tabs::strip_has_focus(s, w, cx)
 }
-pub(crate) use title::{PaneDrop, PaneTitleDrag, drop_in_native_target, drop_onto_tabs, group_labels, segment_handle};
+pub(crate) use title::{PaneDrop, PaneTitleDrag, TabNameTarget, drop_in_native_target, drop_onto_tabs, group_labels, segment_handle};
 
 pub(crate) struct State {
     pub model: super::pane_state::State<Entity<Browser>>,
@@ -1197,6 +1197,17 @@ pub(crate) fn viewport_width(s: &Browser, w: &Window, cx: &App) -> f32 {
     super::pane_geometry::content_width(
         tab.panes.model.geometry.geometry(width, height).panels[0].width, true)
 }
+
+/// Body inside the shared shell, after the sidebar, inspector and remote drawer.
+pub(crate) fn page_body_width(s: &Browser, w: &Window, cx: &App) -> f32 {
+    if !panel_mode(s) {
+        let measured = f32::from(content_bounds(s).get().size.width);
+        if measured > 0. { return measured; }
+        let width = chrome_width(s, w);
+        return (width - s.main_sidebar_width(width, chrome_ui::Density::for_width(width), cx)).max(1.);
+    }
+    viewport_width(s, w, cx)
+}
 #[derive(Clone)]
 struct Resize {
     owner: WeakEntity<Browser>,
@@ -1448,7 +1459,7 @@ fn measured_single_content(s: &Browser, content: AnyElement, w: &Window, cx: &mu
                     .flex_none()
                     .text_size(px(chrome_ui::ChromeRoles::LABEL))
                     .text_color(rgb(t.muted))
-                    .child(fm_settings::localization::tr("本机")),
+                    .child(fm_settings::localization::tr("此电脑")),
             );
         let header = div()
             .h(px(anim_h))
@@ -1659,10 +1670,13 @@ fn pane_close_button(s: &Browser, cx: &mut Context<Browser>) -> AnyElement {
     }
 }
 fn pane_caption(s: &Browser) -> String {
+    let tab = &s.tabs[s.active];
+    if let Some(title) = &tab.custom_title {
+        return title.clone();
+    }
     if s.tag_result_scope().is_some() {
         return s.tag_page_title();
     }
-    let tab = &s.tabs[s.active];
     match tab.kind {
         TabKind::Directory => crate::known_folder_labels::caption(&tab.session.directory),
         TabKind::Home => fm_settings::localization::tr("主页").into(),

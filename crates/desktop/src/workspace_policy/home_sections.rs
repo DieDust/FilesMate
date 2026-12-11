@@ -2,19 +2,20 @@
 use super::*;
 #[path = "home_layout.rs"]
 pub(super) mod layout;
-pub(super) use layout::tile_width;
+pub(super) use layout::tile_columns;
 use layout::LowerLayout;
 use interactions::HOME_ACTION_BASE;
 
 const LOCATION_NODE: u64 = (1 << 43) + 64000;
 
-pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, items: Vec<AnyElement>,
+pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, columns: u16, items: Vec<AnyElement>,
     empty: &str, tools: Option<AnyElement>, t: &ThemeSnapshot) -> Div {
     let is_empty = items.is_empty();
+    let columns = columns.min(items.len().clamp(1, 3) as u16);
     div().w_full().flex().flex_col().flex_shrink_0().gap(px(t.gap * 1.5))
         .border_t_1().border_color(rgb(ui_style::blend(t.border, t.canvas, 0.50))).pt(px(t.gap * 2.))
-        .child(div().w_full().min_w_0().h(px(ui_style::Metrics::new(t).control_height)).flex_none()
-            .flex().items_center().justify_between().gap(px(t.gap))
+        .child(div().w_full().min_w_0().min_h(px(ui_style::Metrics::new(t).control_height)).flex_none()
+            .flex().flex_wrap().items_center().justify_between().gap(px(t.gap))
             .child(div().flex_none().flex().items_center().gap(px(t.gap))
                 .child(div().size(px(28.)).flex_none().rounded(px(7.))
                     .border_1().border_color(rgb(ui_style::blend(t.accent, t.canvas, 0.16)))
@@ -24,7 +25,7 @@ pub(super) fn section(title: &str, icon: crate::chrome_ui::Icon, items: Vec<AnyE
                 .child(div().flex_none().whitespace_nowrap().text_size(px(t.font_size * 1.15))
                     .font_weight(FontWeight::SEMIBOLD).child(fm_settings::localization::placeholder(title).to_owned())))
             .children(tools.map(|tool|div().flex_none().flex().items_center().child(tool))))
-        .child(div().w_full().min_w_0().flex_none().flex().flex_wrap().items_start()
+        .child(div().w_full().min_w_0().flex_none().grid().grid_cols(columns)
             .gap(px(t.gap * 2.)).children(items))
         .when(is_empty && !empty.is_empty(), |d| d.child(div().text_color(rgb(t.muted))
             .child(fm_settings::localization::placeholder(empty).to_owned())))
@@ -79,7 +80,8 @@ impl Browser {
         let row_height = if item.card {(t.font_size.max(t.details_font_size) * 3.).ceil() + t.gap * 3.}
             else {layout::recent_row_height(item.row_layout_width.unwrap_or(item.width), t.font_size, t.details_font_size, t.gap)};
         let row = ui_style::choice_card(&t, ui_style::ChoiceCardState {selected: false, enabled})
-            .id(("home-location", item.node)).w(px(item.width)).min_w_0().overflow_hidden().flex_shrink_0()
+            .id(("home-location", item.node)).map(|d| if item.card { d.w_full() } else { d.w(px(item.width)) })
+            .min_w_0().overflow_hidden().flex_shrink_0()
             .min_h(px(row_height)).when(!item.card, |d| d.h(px(row_height)))
             .px(px(if item.card {t.gap * 2.} else {t.gap})).py(px(if item.card {t.gap} else {layout::recent_row_padding(t.gap)}))
             .bg(ui_style::surface(&t, t.panel))
@@ -120,26 +122,27 @@ impl Browser {
             Some(semantic::Route::Button {key: "home-location", run}), Some(focus), frame).disabled(!enabled).into_any_element()
     }
 
-    pub(super) fn render_home_sections(&self, available: f32, tile_width: f32, owner: u64, generation: u64,
+    pub(super) fn render_home_sections(&self, available: f32, columns: u16, owner: u64, generation: u64,
         frame: &semantic::Frame, window: &Window, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
         let t = self.theme.read(cx).clone();
         let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
         let quick = if prefs.show_quick_access {
             let mut items = Vec::new();
             for (index, pin) in self.preferences.read(cx).prefs.navigation.pins.clone().into_iter().enumerate() {
-                let mut item = Location::card(LOCATION_NODE + index as u64, tile_width, crate::known_folder_labels::pin_caption(&pin).to_owned(),
+                let mut item = Location::card(LOCATION_NODE + index as u64, available, crate::known_folder_labels::pin_caption(&pin).to_owned(),
                     pin.unavailable.clone().map(|e| format!("{} · {e}", pin.address()))
                         .unwrap_or_else(|| pin.address().to_string()), true);
                 item.enabled = pin.unavailable.is_none(); item.trailing = Some(ui_catalog::Glyph::Pin.into());
                 item.mouse_activate_once = true;
-                item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
+                // Warm the type off-thread, but keep the same click handler from press to release.
+                if item.enabled { self.reference_directory_kind(&pin, cx); }
                 let run: semantic::Command = std::rc::Rc::new(move |s, cx| {
                     if s.home_owner_current(owner) && pin.unavailable.is_none()
                         && s.preferences.read(cx).prefs.navigation.pins.iter().any(|current| current == &pin) {s.open_pin(pin.id, cx);}
                 });
                 items.push(self.home_location(item, run, frame, window, cx));
             }
-            Some(section("快速访问", ui_catalog::Glyph::Folder.into(), items,
+            Some(section("快速访问", ui_catalog::Glyph::Folder.into(), columns, items,
                 "尚未固定位置，可从已有侧栏添加。", None, &t).into_any_element())
         } else {None};
         let slots = LowerLayout::new(available, t.font_size.max(t.details_font_size), t.gap * 2., prefs.show_recent_used, prefs.show_bookmarks);
@@ -207,9 +210,9 @@ impl Browser {
                 let mut item=Location::card(LOCATION_NODE+2100+index as u64,(width-inset-layout::RECENT_RAIL_WIDTH).max(1.),crate::known_folder_labels::pin_caption(&pin).to_owned(),detail,true);
                 item.card=false; item.row_layout_width=row_layout_width; item.icon=Some(self.reference_icon(&pin,cx));
                 item.enabled=pin.unavailable.is_none();item.trailing=Some(ui_catalog::Glyph::ChevronRight.into());
-                item.folder_press = item.enabled && self.reference_directory_kind(&pin, cx) == Some(true);
+                item.mouse_activate_once = true;
                 let run:semantic::Command=std::rc::Rc::new(move|s,cx|{
-                    if s.home_current(owner,generation) && s.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).iter().any(|p|p==&pin) {
+                    if s.home_owner_current(owner) && s.preferences.read(cx).prefs.navigation.references(fm_settings::bookmarks::Surface::Bar).iter().any(|p|p==&pin) {
                         s.open_reference(fm_settings::bookmarks::Surface::Bar,pin.id,cx);
                     }
                 });

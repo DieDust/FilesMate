@@ -493,17 +493,22 @@ impl Browser {
         self.install_view_reference(i, saved);
     }
     pub(super) fn saved_tab(&self, i: usize) -> Option<SavedTab> {
-        self.navigation_record(i, true)
+        self.tabs[i].pending_tab_admission.is_none().then(|| self.navigation_record(i, true)).flatten()
     }
 
     pub(crate) fn saved_folder_tab(&self, i: usize) -> Option<SavedTab> {
-        (self.tabs.get(i)?.kind == TabKind::Directory)
+        let tab = self.tabs.get(i)?;
+        (tab.kind == TabKind::Directory && tab.pending_tab_admission.is_none())
             .then(|| self.navigation_record(i, false)).flatten()
+    }
+
+    /// Count unconfirmed directory tabs against the same budget without publishing them.
+    pub(crate) fn admission_records(&self) -> Vec<SavedTab> {
+        (0..self.tabs.len()).filter_map(|i| self.navigation_record(i, true)).collect()
     }
 
     fn navigation_record(&self, i: usize, include_panes: bool) -> Option<SavedTab> {
         let t = &self.tabs[i];
-        if t.pending_tab_admission.is_some(){return None;}
         if !matches!(t.kind,TabKind::Directory|TabKind::Search) {
             return None;
         }
@@ -535,6 +540,14 @@ impl Browser {
         })
     }
     pub(super) fn persist_workspace(&mut self, cx: &mut Context<Self>) {
+        self.persist_workspace_state(false, cx);
+    }
+
+    pub(super) fn persist_workspace_after_tab_close(&mut self, cx: &mut Context<Self>) {
+        self.persist_workspace_state(true, cx);
+    }
+
+    fn persist_workspace_state(&mut self, explicit_close: bool, cx: &mut Context<Self>) {
         let _timing=fm_contracts::directory_timing::Span::new("ui_workspace_snapshot_queue",std::path::Path::new(""));
         if crate::workspace_host::persist_pane_owner(self,cx) { return; }
         // New hosts stay in memory until persistence and GC support keyed windows.
@@ -555,26 +568,20 @@ impl Browser {
         else {
             return;
         };
-        if saved.is_empty() {
+        if saved.is_empty() && (!explicit_close || self.tabs.iter().any(|tab| tab.pending_tab_admission.is_some())) {
             return;
         }
         let session = if matches!(self.tabs[self.active].kind,TabKind::Directory|TabKind::Search) {
             self.tabs[self.active].session.id
         } else {
             self.settings_return_session
-                .unwrap_or(self.tabs[indexes[0]].session.id)
+                .unwrap_or(self.tabs[self.active].session.id)
         };
         let active = indexes
             .iter()
             .position(|i| self.tabs[*i].session.id == session)
             .unwrap_or(0);
-        let closed = self
-            .closed_tabs
-            .iter()
-            .filter_map(|c| c.saved.as_ref())
-            .filter(|saved| saved.options.index_directory.is_none())
-            .cloned()
-            .collect::<Vec<_>>();
+        let closed = self.saved_closed_tabs();
         let primary = self.is_primary;
         let old = if primary {
             &self.preferences.read(cx).prefs.navigation
@@ -585,25 +592,13 @@ impl Browser {
             self.bind_initial_navigation_publications(cx);
             return;
         }
-        self.preferences.update(cx, |s, cx| {
-            s.change(
-                |p| {
-                    if primary {
-                        p.navigation.preserve_legacy_pane_folder_pins();
-                    }
-                    let nav = if primary {
-                        &mut p.navigation
-                    } else {
-                        &mut p.search_navigation
-                    };
-                    nav.initialized = true;
-                    nav.tabs = saved;
-                    nav.active = active;
-                    nav.closed = closed;
-                },
-                cx,
-            )
-        });
+        let nav = match self.fitted_navigation(saved, closed, active, cx) {
+            Ok(nav) => nav,
+            Err(error) => { self.operation_error(error, cx); return; }
+        };
+        self.preferences.update(cx, |s, cx| s.change(|p| {
+            if primary { p.navigation = nav; } else { p.search_navigation = nav; }
+        }, cx));
         record(
             serde_json::json!({"event":"workspace_changed","primary":self.is_primary,"sessions":indexes.iter().map(|i|self.tabs[*i].session.id).collect::<Vec<_>>(),"active":active}),
         );
@@ -910,6 +905,8 @@ impl Browser {
         let Some(expected) = pin.location().cloned() else { return; };
         let available = pin.unavailable.is_none();
         let cached_kind = available.then(|| self.cached_reference_kind(&expected)).flatten();
+        record(serde_json::json!({"event":"directory_reference_clicked","session":self.tabs[self.active].session.id,
+            "reference":id,"surface":format!("{surface:?}"),"available":available,"cached_directory":cached_kind}));
         let default_folder = pin.default_folder.filter(|_| self.is_primary);
         if fm_contracts::directory_timing::enabled() {
             fm_contracts::directory_timing::emit("ui_reference_open", &expected.path,
@@ -956,7 +953,10 @@ impl Browser {
         cx.spawn(async move |host, cx| {
             let (file, redirected, directory) = resolved.await;
             let _ = host.update(cx, |browser, cx| {
-                if !browser.operations.read(cx).navigation_intents.current(session, request) { return; }
+                if !browser.operations.read(cx).navigation_intents.current(session, request) {
+                    record(serde_json::json!({"event":"directory_reference_superseded","session":session,"request":request}));
+                    return;
+                }
                 browser.operations.update(cx, |hub, _| hub.navigation_intents.submitted(session, request));
                 let active = &browser.tabs[browser.active];
                 if browser.session_closing.is_some() || task.is_cancelled()

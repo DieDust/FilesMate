@@ -1,12 +1,23 @@
 //! Approved Home geometry in logical pixels; hidden panels have no reserved slot.
-pub(crate) fn tile_width(available: f32, font_size: f32, gap: f32) -> f32 {
+pub(crate) fn tile_columns(available: f32, font_size: f32, gap: f32) -> u16 {
     let available = sane(available, 900.).max(1.);
     let scale = (sane(font_size, 13.) / 13.).max(1.);
     let gap = sane(gap, 16.).max(0.);
-    let columns = ((available + gap) / (240. * scale + gap)).floor().clamp(1., 3.);
-    ((available - gap * (columns - 1.)) / columns).max(1.)
+    ((available + gap) / (240. * scale + gap)).floor().clamp(1., 3.) as u16
 }
 fn sane(value: f32, fallback: f32) -> f32 { if value.is_finite() { value } else { fallback } }
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+    #[test]
+    fn quick_access_and_drives_fit_the_pane_at_the_current_font_size() {
+        for (width, count) in [(190., 1), (495., 1), (496., 2), (750., 2), (752., 3)] {
+            assert_eq!(tile_columns(width, 13., 16.), count);
+        }
+        assert_eq!(tile_columns(600., 19.5, 16.), 1);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LowerLayout { pub recent: Option<f32>, pub bookmarks: Option<f32>, pub side_by_side: bool }

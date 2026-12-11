@@ -22,13 +22,14 @@ pub(super) struct ClosedTab {
 }
 
 impl ClosedTab {
-    pub fn from_saved(saved: &SavedTab) -> Self {
+    pub fn from_saved(record: &fm_settings::SavedClosedTab) -> Self {
+        let saved = &record.tab;
         Self {
             id: crate::next(),
             title: if saved.page_kind == fm_settings::SavedPageKind::Search {
                 fm_settings::localization::tr("全局搜索").into()
             } else { directory_title(&saved.directory.path) },
-            at_ms: None,
+            at_ms: record.closed_at_ms,
             restored: false,
             kind: if saved.page_kind == fm_settings::SavedPageKind::Search { TabKind::Search } else { TabKind::Directory },
             settings_category: 0,
@@ -41,6 +42,22 @@ impl ClosedTab {
 }
 
 impl Browser {
+    pub(super) fn persist_closed_history_removal(&self, cx: &mut Context<Self>) {
+        if self.workspace.is_some() { return; }
+        let closed = self.saved_closed_tabs();
+        self.preferences.update(cx, |prefs, cx| prefs.change(|p| {
+            let nav = if self.is_primary { &mut p.navigation } else { &mut p.search_navigation };
+            nav.closed = closed;
+        }, cx));
+    }
+
+    pub(super) fn saved_closed_tabs(&self) -> Vec<fm_settings::SavedClosedTab> {
+        self.closed_tabs.iter().filter_map(|closed| {
+            let tab = closed.saved.as_ref().filter(|tab| tab.options.index_directory.is_none())?;
+            Some(fm_settings::SavedClosedTab { tab: tab.clone(), closed_at_ms: closed.at_ms })
+        }).collect()
+    }
+
     pub(super) fn remember_closed_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         let policy = self.preferences.read(cx).prefs.workspace.navigation;
         if policy.recent_closed_limit == 0 { self.closed_tabs.clear(); return; }

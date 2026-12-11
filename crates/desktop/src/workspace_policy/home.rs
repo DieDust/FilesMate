@@ -596,13 +596,10 @@ impl Browser {
         }
         let width = workspace_host::pane_chrome_width(self, window);
         let density = crate::chrome_ui::Density::for_width(width);
-        let sidebar_width = if workspace_host::panel_mode(self) { 0. }
-            else { self.main_sidebar_width(width, density, cx) };
-        let available = (workspace_host::pane_viewport_width(self, window, cx)
-            - sidebar_width - theme.gap * 8.).max(1.);
-        let tile_width = sections::tile_width(available, theme.font_size.max(theme.details_font_size), theme.gap * 2.);
+        let available = (workspace_host::page_body_width(self, window, cx) - theme.gap * 6.).max(1.);
+        let columns = sections::tile_columns(available, theme.font_size.max(theme.details_font_size), theme.gap * 2.);
         let prefs = self.preferences.read(cx).prefs.workspace.home.clone();
-        let mut drives = div().w_full().flex().flex_wrap().gap(px(theme.gap * 2.));
+        let mut drives = Vec::new();
         for (index, drive) in self
             .workspace_policy
             .home
@@ -612,19 +609,15 @@ impl Browser {
             .into_iter()
             .enumerate().filter(|_| prefs.show_drives)
         {
-            drives = drives.child(div().w(px(tile_width)).min_w_0().flex_shrink_0().child(self.home_drive_card(
+            drives.push(div().w_full().min_w_0().child(self.home_drive_card(
                 DRIVE_NODE + index as u64,
                 owner,
                 drive,
                 frame,
                 cx,
-            )));
+            )).into_any_element());
         }
-        if self.workspace_policy.home.capacities.drives.is_empty()
-            && self.workspace_policy.home.load.is_none()
-        {
-            drives = drives.child(div().text_color(rgb(theme.muted)).child(fm_settings::localization::tr("没有可用的驱动器")));
-        }
+        let empty_drives = if self.workspace_policy.home.load.is_none() { "没有可用的驱动器" } else { "" };
         let shared_chrome = workspace_host::panel_mode(self);
         let chrome_sidebar_width = self.main_sidebar_width(width, density, cx);
         let sidebar = self.render_main_sidebar(density, width, frame, cx);
@@ -640,14 +633,14 @@ impl Browser {
         };
         let bookmarks = self.render_bookmark_bar(width, chrome_sidebar_width, window, cx);
         let header = self.render_home_header(owner, generation, frame, cx);
-        let (quick, lower) = self.render_home_sections(available, tile_width, owner, generation, frame, window, cx);
+        let (quick, lower) = self.render_home_sections(available, columns, owner, generation, frame, window, cx);
         let refresh = self.home_action(interactions::HOME_ACTION_BASE + 3, "刷新", ui_catalog::Glyph::Refresh.into(),
             self.workspace_policy.home.load.is_none(), false, std::rc::Rc::new(move |s, cx| {
                 if s.home_current(owner, generation) { s.refresh_home(cx); }
             }), frame, cx);
         let body = div().w_full().min_w_0().flex_none().flex().flex_col().gap(px(theme.gap * 2.)).children(quick)
             .when(prefs.show_drives, |d| d.child(sections::section("驱动器", crate::chrome_ui::Icon::SidebarDrive(None),
-                vec![drives.into_any_element()], "", Some(refresh), &theme)))
+                columns, drives, empty_drives, Some(refresh), &theme)))
             .children(lower);
         let (home_epoch, _) = self
             .approved_chrome

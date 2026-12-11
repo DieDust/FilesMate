@@ -294,6 +294,15 @@ impl SavedTab {
         let mut saved=Self::from_point(self.point());saved.page_kind=self.page_kind;saved
     }
 }
+/// Old profiles contain only the snapshot needed by Reopen Closed Tab.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedClosedTab {
+    #[serde(flatten)]
+    pub tab: SavedTab,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Navigation {
@@ -306,7 +315,7 @@ pub struct Navigation {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     pub restore: bool,
-    pub closed: Vec<SavedTab>,
+    pub closed: Vec<SavedClosedTab>,
     /// Folder locations explicitly pinned to the four logical split-pane slots.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_folder_pins: Option<PaneFolderPins>,
@@ -369,7 +378,7 @@ impl Navigation {
         {
             return Err(crate::localization::tr("关闭历史超过16项/1MiB预算").into());
         }
-        for t in self.tabs.iter().chain(self.closed.iter()) {
+        for t in self.tabs.iter().chain(self.closed.iter().map(|closed| &closed.tab)) {
             validate_point(&t.point())?;
             if t.page_kind==SavedPageKind::Search {
                 if t.options.query.is_none() || t.options.search.is_none() || t.panes.is_some() {
@@ -464,7 +473,7 @@ fn valid_path(file: &LocatedFile) -> Result<(), String> {
 impl Navigation {
     pub fn referenced_views(&self) -> std::collections::HashSet<String> {
         let mut keys = std::collections::HashSet::new();
-        for tab in self.tabs.iter().chain(self.closed.iter()) {
+        for tab in self.tabs.iter().chain(self.closed.iter().map(|closed| &closed.tab)) {
             for point in std::iter::once(tab.point())
                 .chain(tab.back.iter().cloned())
                 .chain(tab.forward.iter().cloned())

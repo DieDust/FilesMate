@@ -285,6 +285,8 @@ impl Browser {
         }
         let policy = self.preferences.read(cx).prefs.workspace.navigation;
         let destination = policy.open_destination(explicit, self.tabs[index].kind == TabKind::Directory);
+        let source = self.tabs[index].session.id;
+        record(serde_json::json!({"event":"directory_open_routed","session":source,"destination":destination}));
         if destination == OpenTarget::CurrentTab
             && let Some(target) = self.pinned_open_destination(index, &file.path, cx)
         {
@@ -294,7 +296,6 @@ impl Browser {
             }, cx);
             return;
         }
-        let source = self.tabs[index].session.id;
         if explicit.is_none() && self.reuse_open_directory(index, &file, destination, cx) {
             // An accepted click on the open directory still supersedes older asynchronous Opens.
             self.operations.update(cx, |hub, _| hub.navigation_intents.navigated(source));
@@ -310,7 +311,18 @@ impl Browser {
                     return;
                 }
                 self.stash_search_draft(cx);
-                match self.add_policy_directory(file,cx){Ok(i)=>{self.activate_page_host(self.tabs[i].session.id,cx);},Err(e)=>self.operation_error(e,cx)}
+                match self.add_policy_directory(file,cx) {
+                    Ok(i) => {
+                        let session = self.tabs[i].session.id;
+                        let activated = self.activate_page_host(session,cx);
+                        record(serde_json::json!({"event":"directory_tab_opened","source":source,"session":session,"activated":activated}));
+                    }
+                    Err(e) => {
+                        record(serde_json::json!({"event":"directory_tab_rejected","session":source,
+                            "reason":if e=="Settings exceed 1 MiB" {"settings_size"} else {"tab_preflight"}}));
+                        self.operation_error(e,cx);
+                    }
+                }
             }
             OpenTarget::NewWindow => {
                 if let Err(error) = crate::workspace_host::open_verified(
