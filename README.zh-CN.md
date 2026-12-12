@@ -1,78 +1,39 @@
-# FilesMate
+<h1 align="center"><img src="crates/desktop/assets/brand.png" width="34" alt=""> FilesMate</h1>
 
-[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-FilesMate 是面向 Windows 11 x64 的开源文件管理器，提供 Windows 文件资源管理器之外的选择。使用 Rust 编写，以 GPUI 实现 GPU 加速界面。
+<p align="center">Windows 11 x64 开源文件管理器，支持独立分栏、全文搜索和远程传输。</p>
 
-## 分栏与文件夹标签页
+<p align="center">
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">下载安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Polish390-Portable-x64.zip">便携版 ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261212.polish390.md#简体中文">更新日志</a> ·
+  <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a>
+</p>
 
-在 **设置 → 常规 → 窗口与标签页** 开启 **高级标签页**，每个分栏就有自己的文件夹标签栏。固定的文件夹标签排在该栏最前面，重新展开分栏时会回到原栏位。从固定标签打开其他文件夹时，会另开一个标签页。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/zh-CN/advanced-tabs-dark.png">
+  <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="项目与资料库并排显示，每栏都有独立的文件夹标签页">
+</picture>
 
-<a href="docs/screenshots/zh-CN/advanced-tabs.png"><img src="docs/screenshots/zh-CN/advanced-tabs.png" alt="左右分栏各有独立的文件夹标签栏，固定标签排在前面" width="702"></a>
+## 并排整理文件
 
-双击分栏标签栏的空白处，可以复制当前文件夹标签。按住 <kbd>Ctrl</kbd>，用平常的点击方式打开文件夹，即可新建标签。普通标签可拖到另一个窗口。
+在 **设置 → 常规 → 窗口与标签页** 开启**高级标签页**。左栏切换项目，右栏就能一直停在资料库。顶部标签和栏内标签可以分别改名，恢复上次会话时会保留名称。
 
-## 全局搜索与启动器
+| 收纳 | 远端文件抽屉 |
+| --- | --- |
+| <a href="docs/screenshots/zh-CN/collection.png"><img src="docs/screenshots/zh-CN/collection.png" width="440" alt="深色模式下，收纳栏列出了来自项目和资料库的三个文件"></a> | <a href="docs/screenshots/zh-CN/remote-drawer.png"><img src="docs/screenshots/zh-CN/remote-drawer.png" width="440" alt="本地项目与 WebDAV 目录并排显示，右键菜单提供复制路径、编辑路径和粘贴并转向"></a> |
+| 把不同目录的文件加入收纳，选好目标后一起复制或移动。移出收纳只移除引用，原文件留在原处。 | 在本地与远端间拖放文件。右键远程地址栏可复制路径、编辑路径或粘贴并转向。 |
 
-可以只搜文件名、只搜文档正文，也可以同时搜索两者。全局搜索会高亮显示受支持文档中的命中片段。文件管理器和启动器共用本地的 NTFS 文件名索引与正文索引，换词或重启后都可以复用已索引的正文。
+## 常用操作
 
-<a href="docs/screenshots/zh-CN/global-search.png"><img src="docs/screenshots/zh-CN/global-search.png" alt="全局搜索同时显示文件名匹配和高亮的正文命中片段" width="702"></a>
+- **搜索和预览**　按 <kbd>Alt</kbd> + <kbd>Space</kbd> 查找文件、文档正文或应用。选中文件后按 <kbd>Space</kbd> 预览支持的格式。
+- **切换和恢复标签**　用 <kbd>Ctrl</kbd> + <kbd>1</kbd> 至 <kbd>8</kbd> 切换顶部标签，<kbd>Ctrl</kbd> + <kbd>9</kbd> 跳到最后一个。误关的标签可在 **主页 → 最近关闭** 重新打开。
+- **核对文件改动**　批量改名前预览新名称，遇到同名文件时并排比较内容。支持撤销的操作可在操作记录中还原。
+- **迁移配置**　在 **设置 → 文件与文件夹 → 备份与安全** 导出配置，换机后可恢复书签、标签、会话、皮肤和历史记录。导入前会自动备份当前配置。
 
-按 <kbd>Alt+Space</kbd> 打开启动器，可以查找文件、文档正文和已安装的应用。按 <kbd>Enter</kbd> 打开首项或当前选中项。文件格式受支持时，按 <kbd>Space</kbd> 可预览首项或当前选中的文件。
+---
 
-<a href="docs/screenshots/zh-CN/launcher-search.png"><img src="docs/screenshots/zh-CN/launcher-search.png" alt="启动器的搜索结果和空格预览提示" width="480"></a>
+使用便携版时，解压到可写目录，运行 <code>filesmate-rust.exe</code>。设置和索引保存在旁边的 <code>FilesMateData</code> 目录。
 
-## 菜单、书签与设置
-
-| 右键菜单编辑 | 标签栏右键菜单 |
-| :--- | :--- |
-| <a href="docs/screenshots/zh-CN/context-menu-editor.png"><img src="docs/screenshots/zh-CN/context-menu-editor.png" alt="显示命令和子菜单的右键菜单编辑器" width="340"></a> | <a href="docs/screenshots/zh-CN/tab-context-menu.png"><img src="docs/screenshots/zh-CN/tab-context-menu.png" alt="顶部标签栏右键菜单中的标签页和窗口操作" width="340"></a> |
-| 调整命令的顺序、可见性和子菜单结构。 | 右键点击标签即可固定。加号右侧也能打开菜单，标签和窗口操作分组显示，可批量关闭闲置至少五分钟的未固定标签。 |
-| **书签** | **常规设置与搜索** |
-| <a href="docs/screenshots/zh-CN/bookmarks.png"><img src="docs/screenshots/zh-CN/bookmarks.png" alt="书签设置中左对齐的一级分类与嵌套文件夹" width="340"></a> | <a href="docs/screenshots/zh-CN/settings-general.png"><img src="docs/screenshots/zh-CN/settings-general.png" alt="常规设置中对齐显示的启动选项和主页开关" width="340"></a> |
-| 用多级文件夹整理书签，把常用位置放到书签栏。管理书签和访问历史时，可以拖拽框选，也可用 <kbd>Alt+A</kbd> 全选筛选后的结果。 | 启动选项和主页开关统一对齐。搜索设置时，结果会显示所属分类，选中后可跳转到对应控件。 |
-
-- 重新排列工具栏分组和按钮，实时预览名称修改。[工具栏布局](docs/screenshots/zh-CN/toolbar-layout.png)
-- 按类别管理标签，并为每类标签选择 Kubai 线条图标。[标签与图标](docs/screenshots/zh-CN/tag-icons.png)
-- 按 <kbd>Ctrl+L</kbd> 编辑完整路径或粘贴要前往的位置。[地址栏](docs/screenshots/zh-CN/address-bar.png)
-
-## 内置皮肤
-
-| 雾蓝 · 浅色 | 暖纸 · 浅色 |
-| :--- | :--- |
-| <a href="docs/screenshots/zh-CN/skin-mist-blue-light.png"><img src="docs/screenshots/zh-CN/skin-mist-blue-light.png" alt="雾蓝浅色皮肤下的 FilesMate" width="340"></a> | <a href="docs/screenshots/zh-CN/skin-warm-paper-light.png"><img src="docs/screenshots/zh-CN/skin-warm-paper-light.png" alt="暖纸浅色皮肤下的 FilesMate" width="340"></a> |
-| **雾蓝 · 深色** | **暖纸 · 深色** |
-| <a href="docs/screenshots/zh-CN/skin-mist-blue-dark.png"><img src="docs/screenshots/zh-CN/skin-mist-blue-dark.png" alt="雾蓝深色皮肤下的 FilesMate" width="340"></a> | <a href="docs/screenshots/zh-CN/skin-warm-paper-dark.png"><img src="docs/screenshots/zh-CN/skin-warm-paper-dark.png" alt="暖纸深色皮肤下的 FilesMate" width="340"></a> |
-
-……更多皮肤和自定义配色可在 **设置 → 外观** 中使用。
-
-## 文件工具
-
-| 快速预览 | 批量重命名 |
-| :--- | :--- |
-| <a href="docs/screenshots/zh-CN/quick-preview.png"><img src="docs/screenshots/zh-CN/quick-preview.png" alt="快速预览中带目录的 Markdown 文档" width="340"></a> | <a href="docs/screenshots/zh-CN/batch-rename.png"><img src="docs/screenshots/zh-CN/batch-rename.png" alt="批量重命名里的原名和编号后的拟定名称" width="340"></a> |
-| 按 **空格** 预览受支持的文档、图片和音频。 | 先预览编号与命名规则的效果，再对选中的文件应用更名。 |
-| **谁在占用** | **文件树** |
-| <a href="docs/screenshots/zh-CN/lock-owners.png"><img src="docs/screenshots/zh-CN/lock-owners.png" alt="展开占用进程后显示的文件路径列表" width="340"></a> | <a href="docs/screenshots/zh-CN/tree-view.png"><img src="docs/screenshots/zh-CN/tree-view.png" alt="带有连续连接线的多层文件树" width="340"></a> |
-| 查看哪些进程正在占用文件或文件夹，并请求解除占用。 | 在当前视图展开文件夹，可在设置里控制是否显示连接线。 |
-
-批量操作时可逐项查看同名冲突，并排对照新旧版本。操作记录保留每一项的结果，符合条件的替换可在这里撤销。
-
-<a href="docs/screenshots/zh-CN/file-conflicts.png"><img src="docs/screenshots/zh-CN/file-conflicts.png" alt="同名项目清单和文本新旧双栏对照" width="600"></a>
-
-## 下载与构建
-
-适用于 **Windows 11 x64**。
-
-- **安装版** · 运行发布页中的 Windows x64 `.exe` 安装程序。
-- **便携版** · 将 `*-Portable-x64.zip` 解压到可写入的文件夹，打开 `filesmate-rust.exe`。设置和搜索索引保存在同目录的 `FilesMateData` 文件夹中。
-
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261206.polish314.md#简体中文)
-
-## 致谢
-
-标签图标选择器内置了 1,285 个 Kubai 线条图标。仓库包含各图标的 SVG 源文件和 MIT 许可证。
-
-[图标源文件与许可证](crates/desktop/assets/kubai-tag-icons/README.md)
-
-[Apache-2.0](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/DieDust/FilesMate/issues)
+[源码构建 (Rust / GPUI)](docs/build.md) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [Kubai 图标许可](crates/desktop/assets/kubai-tag-icons/README.md)
