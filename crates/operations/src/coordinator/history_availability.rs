@@ -43,6 +43,7 @@ struct Item {
     root: LocatedFile,
     stamp: Option<Stamp>,
     recycle: Option<platform::direct_recycle::Receipt>,
+    recycle_leaf: bool,
 }
 fn item_path(root:&Path,relative:&Path)->PathBuf {if relative.as_os_str().is_empty(){root.to_owned()}else{root.join(relative)}}
 struct Plan { key: CheckedTransaction, items: Vec<Item>, targets: Vec<(PathBuf, LocatedFile, Option<FileId>)>, expected: BTreeSet<PathBuf> }
@@ -62,15 +63,21 @@ impl Coordinator {
                     Inverse::Remove{file,stamp}|Inverse::MoveBack{file,stamp,..}=>(file,stamp),
                     Inverse::Restore(s)=>(&s.shell.file,&s.stamp),
                     Inverse::MoveBackIdentity{file,..}|Inverse::RecycleIdentity{file,..}=>{
-                        items.push(Item{root:file.clone(),stamp:None,recycle:None});
+                        items.push(Item{root:file.clone(),stamp:None,recycle:None,recycle_leaf:matches!(action,Inverse::RecycleIdentity{..})});
                         continue;
                     }
                     Inverse::RestoreDirect { record, .. } => {
-                        items.push(Item{root:record.item.clone(),stamp:None,recycle:Some(record.clone())});
+                        items.push(Item{root:record.item.clone(),stamp:None,recycle:Some(record.clone()),recycle_leaf:false});
                         continue;
                     }
                 };
-                for stamp in stamps {expected.insert(item_path(&file.path,&stamp.relative.path));items.push(Item{root:file.clone(),stamp:Some(stamp.clone()),recycle:None});}
+                // Background hints only check the root, like direct recycle.
+                // Execution always rechecks the whole tree before moving it.
+                if tree_manifest::summarized(stamps) {
+                    items.push(Item { root: file.clone(), stamp: None, recycle: None, recycle_leaf: false });
+                    continue;
+                }
+                for stamp in stamps {expected.insert(item_path(&file.path,&stamp.relative.path));items.push(Item{root:file.clone(),stamp:Some(stamp.clone()),recycle:None,recycle_leaf:false});}
             }
             for action in &tx.inverse {
                 let target=match action {Inverse::MoveBack{original,parent,..}|Inverse::MoveBackIdentity{original,parent,..}=>Some((original,parent)),Inverse::Restore(s)=>Some((&s.original,&s.parent)),
@@ -90,7 +97,7 @@ impl Coordinator {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
-struct Token { id: FileId, size: u64, modified: u64, changed: i64, directory: bool }
+struct Token { id: FileId, size: u64, modified: u64, changed: i64, directory: bool, attributes: u32 }
 fn token(file:&File) -> io::Result<Token> {
     #[repr(C)] struct Basic {created:i64,accessed:i64,written:i64,changed:i64,attributes:u32}
     #[link(name="kernel32")] unsafe extern "system" {
@@ -100,7 +107,7 @@ fn token(file:&File) -> io::Result<Token> {
     if reparse(&meta) || !meta.is_dir()&&!meta.is_file() {return Err(error("unsupported metadata"));}
     let mut basic=Basic{created:0,accessed:0,written:0,changed:0,attributes:0};
     if unsafe{GetFileInformationByHandleEx(file.as_raw_handle(),0,&mut basic as *mut _ as *mut _,std::mem::size_of::<Basic>() as u32)}==0 {return Err(io::Error::last_os_error());}
-    Ok(Token{id:platform::identity(file)?,size:if meta.is_file(){meta.len()}else{0},modified:if meta.is_file(){meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos() as u64}else{0},changed:basic.changed,directory:meta.is_dir()})
+    Ok(Token{id:platform::identity(file)?,size:if meta.is_file(){meta.len()}else{0},modified:if meta.is_file(){meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos() as u64}else{0},changed:basic.changed,directory:meta.is_dir(),attributes:basic.attributes})
 }
 fn metadata(path:&Path)->io::Result<File>{fs::OpenOptions::new().access_mode(0x80).share_mode(7).custom_flags(0x02000000|0x00200000).open(path)}
 fn classify(e:io::Error)->Availability {if e.kind()==io::ErrorKind::NotFound {Availability::Missing}else{Availability::Unavailable}}
@@ -126,7 +133,7 @@ impl ProbeCache {
             while scan.target_cursor<plan.targets.len() && Instant::now()<deadline {
                 let (path,parent,alias)=&plan.targets[scan.target_cursor];stats.metadata_reads+=1;
                 match platform::locate(&parent.path) {Ok(f) if f.id==parent.id=>{},Ok(_)=>{blocked=Some(Availability::Replaced);break;},Err(e)=>{blocked=Some(classify(e));break;}}
-                match path.try_exists(){
+                match path_occupied(path){
                     Ok(true) if alias.is_some_and(|id|platform::locate(path).is_ok_and(|f|f.id==id))=>{},
                     Ok(true)=>{blocked=Some(Availability::Occupied);break;},Ok(false)=>{},Err(e)=>{blocked=Some(classify(e));break;}
                 }
@@ -145,7 +152,7 @@ impl ProbeCache {
                     } else {
                         stats.metadata_reads+=1;
                         match platform::inspect(&item.root.path) {
-                            Ok(entry) if entry.file.id==item.root.id && !entry.is_link=>Ok(true),
+                            Ok(entry) if entry.file.id==item.root.id && (!entry.is_link || item.recycle_leaf)=>Ok(true),
                             Ok(_)=>Err(Availability::Replaced),
                             Err(e)=>Err(classify(e)),
                         }
@@ -225,7 +232,11 @@ fn inspect_item(stamp:&Stamp,path:&Path,expected:&BTreeSet<PathBuf>,proofs:&mut 
             let named = &stamp.streams[proof.stream - 1];
             (named.size, named.digest)
         };
-        if proof.offset != expected_size || <[u8; 32]>::from(proof.hash.finalize_reset()) != expected_digest {
+        let digest = proof.hash.finalize_reset().into();
+        let digest = if proof.stream == 0 {
+            tree_manifest::content_digest(digest, observed.attributes)
+        } else { digest };
+        if proof.offset != expected_size || digest != expected_digest {
             return Err(Availability::Changed);
         }
         proof.offset = 0;

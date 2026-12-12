@@ -187,6 +187,13 @@ fn check(cancel: &Cancel) -> io::Result<()> {
         Ok(())
     }
 }
+fn path_occupied(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
 fn reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x400 != 0
@@ -240,6 +247,14 @@ fn manifest_owned(
     owned: Option<&File>,
 ) -> io::Result<Vec<Stamp>> {
     tree_manifest::Reader::default().read(root, cancel, owned, false)
+}
+fn verify_receipt(file: &LocatedFile, expected: &[Stamp], cancel: &Cancel, owned: Option<&File>) -> io::Result<bool> {
+    let reader = if tree_manifest::summarized(expected) {
+        tree_manifest::Reader::for_tree(file, &file.path)
+    } else {
+        tree_manifest::Reader::default()
+    };
+    Ok(same_tree(expected, &reader.reread(file, cancel, owned, expected)?, true))
 }
 fn same_tree(a: &[Stamp], b: &[Stamp], identities: bool) -> bool {
     compare_tree(a, b, identities, 0)
@@ -424,6 +439,15 @@ impl Coordinator {
         }
         result
     }
+    // A link may be dangling or point outside the captured tree. Canonicalizing
+    // its name would resolve the target. Only the no-follow recycle path uses this.
+    fn recycle_sample(&self, file: &LocatedFile) -> io::Result<()> {
+        if !self.user_captured { return self.sample(file); }
+        if !self.capture.as_ref().is_some_and(|capture| capture.selected(file)) {
+            return Err(error("recycle source outside captured authorization"));
+        }
+        platform::verify(file)
+    }
     fn sample(&self, file: &LocatedFile) -> io::Result<()> {
         platform::verify(file)?;
         let path = fs::canonicalize(&file.path)?;
@@ -594,7 +618,11 @@ impl Coordinator {
                 return Err(error("rename requires exactly one captured item"));
             }
             for source in &intent.sources {
-                self.sample(source)?;
+                if matches!(request.command, FileCommand::Recycle) {
+                    self.recycle_sample(source)?;
+                } else {
+                    self.sample(source)?;
+                }
             }
             // Reject duplicate/overlapping captures before the first mutation.
             for (i, a) in intent.sources.iter().enumerate() {
@@ -910,7 +938,7 @@ impl Coordinator {
             }
             FileCommand::Recycle | FileCommand::DeleteNetwork { .. } => {
                 let source = &intent.sources[item];
-                self.sample(source)?;
+                self.recycle_sample(source)?;
                 if self.user_captured
                     && let Some(retired) = self.recycle_direct(request, tx, source, cancel)?
                 {
@@ -929,7 +957,7 @@ impl Coordinator {
                 } else {
                     tree_manifest::Reader::default()
                 };
-                let stamp = reader.read(source, cancel, pinned.as_ref().map(|p| &p.input), true)?;
+                let stamp = reader.recycle(source, cancel, pinned.as_ref().map(|p| &p.input))?;
                 let bytes = tree_bytes(&stamp);
                 let metadata = metadata_bytes(&stamp)?;
                 self.budget(bytes + tx.retained)?;

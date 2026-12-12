@@ -126,6 +126,32 @@ const STREAM_REFUSAL: &str =
 const RECYCLE_HISTORY_REFUSAL: &str =
     "complete Recycle/Undo lifecycle exceeds durable history reservation; no recycling";
 
+// Old checkpoints keep their exact error text. Localize known preflight
+// failures on display only, never inferring a retry from the displayed text.
+const TREE_LIMIT: &str = "tree exceeds 65536-entry safety budget; nothing silently truncated";
+const TREE_PATH_LIMIT: &str = "tree path/metadata budget reached; original retained, no truncation";
+const TREE_RECEIPT_LIMIT: &str = "tree receipt exceeds 2 MiB metadata budget; original retained";
+
+fn retained_key(error: &str) -> Option<&'static str> {
+    Some(match error {
+        TREE_LIMIT => "operation.history.tree_limit",
+        TREE_PATH_LIMIT | TREE_RECEIPT_LIMIT => "operation.history.tree_size",
+        RECYCLE_HISTORY_REFUSAL => "operation.recycle.history_capacity",
+        "encrypted files need security-preserving transfer receipts; original retained" => "operation.history.encrypted",
+        "Reparse paths and ancestors require a separate transfer policy" | "Captured ancestor became a reparse point"
+            | "reparse source/target rejected" => "operation.history.link_path",
+        "unsupported recycle link or volume mount" | "recycle link requires same-volume placement"
+            | "reparse points and special files require a separate explicit policy" => "operation.history.special_link",
+        _ => return None,
+    })
+}
+
+pub(crate) fn retained_message(item: &fm_contracts::ItemReceipt) -> Option<&'static str> {
+    let fm_contracts::ItemState::Failed(error) = &item.state else { return None };
+    if item.source_removed || item.destination.is_some() { return None; }
+    retained_key(error).map(fm_settings::localization::tr)
+}
+
 pub(crate) fn recycle_native_refusal(item: &fm_contracts::ItemReceipt) -> bool {
     !item.source_removed && matches!(&item.state, fm_contracts::ItemState::Failed(error) if matches!(
         error.as_str(), fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED
@@ -175,8 +201,8 @@ pub(crate) fn recycle_error_details(report: &fm_contracts::FileReport) -> Vec<St
             }
             continue;
         }
-        if !item.source_removed && matches!(&item.state, ItemState::Failed(error) if error == RECYCLE_HISTORY_REFUSAL) {
-            let message = fm_settings::localization::tr("operation.recycle.history_capacity").to_owned();
+        if let Some(message) = retained_message(item) {
+            let message = message.to_owned();
             if !details.contains(&message) && details.len() < 3 {
                 details.push(message);
             }
@@ -215,11 +241,11 @@ pub(crate) fn recycle_attention_is_localized(report:&fm_contracts::FileReport, n
     if matches!(notice, fm_platform_windows::mutations::RECYCLE_UNAVAILABLE | fm_platform_windows::mutations::RECYCLE_ABORTED) {
         return report.items.iter().any(recycle_native_refusal);
     }
-    if !matches!(notice, STREAM_REFUSAL | RECYCLE_HISTORY_REFUSAL) { return false; }
+    if notice != STREAM_REFUSAL && retained_key(notice).is_none() { return false; }
     let mut has_proven_retained=false;
     for item in &report.items {
         match &item.state {
-            ItemState::Failed(error) if error==notice && !item.source_removed => {
+            ItemState::Failed(error) if error==notice && !item.source_removed && item.destination.is_none() => {
                 has_proven_retained=true;
             }
             ItemState::Failed(error) | ItemState::OutcomeUnknown(error) if error==notice => {
@@ -247,6 +273,17 @@ mod recycle_feedback_tests {
         let result=feedback(message,None,false,true,"old");
         assert_eq!(result.kind,Kind::Prepared);
         assert!(result.details.is_none());
+    }
+    #[test]
+    fn old_tree_limit_is_localized_only_for_retained_items() {
+        let failed = item(ItemState::Failed(TREE_LIMIT.into()), false);
+        let message = retained_message(&failed).unwrap();
+        assert!(message.contains("65,536"));
+        let report = report(vec![failed]);
+        assert_eq!(recycle_error_details(&report), vec![message]);
+        assert!(recycle_attention_is_localized(&report, TREE_LIMIT));
+        assert!(retained_message(&item(ItemState::Failed(TREE_LIMIT.into()), true)).is_none());
+        assert!(retained_message(&item(ItemState::OutcomeUnknown(TREE_LIMIT.into()), false)).is_none());
     }
     #[test]
     fn stream_failure_collapses_noisy_native_repetitions() {

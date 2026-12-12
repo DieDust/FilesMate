@@ -12,14 +12,16 @@ pub(super) struct Capture {
     _leases: Vec<File>,
 }
 
-fn real_path(path: &Path) -> io::Result<()> {
+fn real_path(path: &Path, recycle_leaf: bool) -> io::Result<()> {
     if !path.is_absolute()
         || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(error("Operation paths must be absolute and cannot contain parent traversal"));
     }
     // A no-follow final handle alone does not protect against ancestor junctions.
-    for ancestor in path.ancestors() {
+    // Only a selected recycling leaf can be a link. All ancestors stay
+    // protected and the leaf must still match its captured no-follow ID.
+    for ancestor in path.ancestors().skip(usize::from(recycle_leaf)) {
         if is_surrogate_reparse(ancestor, &fs::symlink_metadata(ancestor)?) {
             return Err(error("Reparse paths and ancestors require a separate transfer policy"));
         }
@@ -28,7 +30,7 @@ fn real_path(path: &Path) -> io::Result<()> {
 }
 
 impl Capture {
-    fn lease(parents: Vec<LocatedFile>, files: Vec<LocatedFile>, target: Option<LocatedFile>) -> io::Result<Self> {
+    fn lease(parents: Vec<LocatedFile>, files: Vec<LocatedFile>, target: Option<LocatedFile>, recycle_leaf: bool) -> io::Result<Self> {
         if parents.is_empty() || parents.len() > DIRECTORY_OPERATION_LIMIT + 1 {
             return Err(error("Captured parent budget exceeded"));
         }
@@ -37,7 +39,7 @@ impl Capture {
         let mut leased_paths = BTreeSet::new();
         for parent in parents {
             if unique.iter().any(|p| p == &parent) { continue; }
-            real_path(&parent.path)?;
+            real_path(&parent.path, false)?;
             if !fs::symlink_metadata(&parent.path)?.is_dir() {
                 return Err(error("Captured parent is not a real directory"));
             }
@@ -60,7 +62,7 @@ impl Capture {
             platform::verify(&parent)?;
             unique.push(parent);
         }
-        for file in &files { real_path(&file.path)?; platform::verify(file)?; }
+        for file in &files { real_path(&file.path, recycle_leaf)?; platform::verify(file)?; }
         Ok(Self { parents: unique, files, target, _leases: leases })
     }
     pub fn request(request: &FileRequest) -> io::Result<Self> {
@@ -69,7 +71,8 @@ impl Capture {
             let parent = file.path.parent().ok_or_else(|| error("Cannot mutate a volume root"))?;
             parents.push(platform::locate(parent)?);
         }
-        Self::lease(parents, request.captured.sources.clone(), Some(request.captured.target.clone()))
+        Self::lease(parents, request.captured.sources.clone(), Some(request.captured.target.clone()),
+            matches!(request.command, FileCommand::Recycle))
     }
     pub fn history(tx: &Transaction) -> io::Result<Self> {
         if tx.authority.is_empty() { return Err(error("History lacks captured parent authorization")); }
@@ -78,7 +81,7 @@ impl Capture {
                 | Inverse::MoveBackIdentity { file, .. } | Inverse::RecycleIdentity { file, .. } => Some(file.clone()),
             Inverse::Restore(_) | Inverse::RestoreDirect { .. } => None, // Bin receipts have their own lease and identity checks.
         }).collect();
-        Self::lease(tx.authority.clone(), files, None)
+        Self::lease(tx.authority.clone(), files, None, matches!(tx.command, FileCommand::Recycle))
     }
     pub fn external(files: &[LocatedFile]) -> io::Result<Self> {
         let parents = files
@@ -91,10 +94,13 @@ impl Capture {
                 None => Err(error("Cannot authorize a volume root")),
             })
             .collect::<io::Result<Vec<_>>>()?;
-        Self::lease(parents, files.to_vec(), None)
+        Self::lease(parents, files.to_vec(), None, false)
+    }
+    pub fn selected(&self, file: &LocatedFile) -> bool {
+        self.files.iter().any(|f| f.id == file.id && path_key(&f.path) == path_key(&file.path))
     }
     pub fn file(&self, file: &LocatedFile) -> bool {
-        self.files.iter().any(|f| f.id == file.id && path_key(&f.path) == path_key(&file.path))
+        self.selected(file)
             || self.target.as_ref().is_some_and(|target| {
                 file.path.parent().is_some_and(|p| path_key(p) == path_key(&target.path))
             })

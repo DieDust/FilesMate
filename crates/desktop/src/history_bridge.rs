@@ -63,7 +63,7 @@ impl OperationHub {
     }
     pub(super) fn review_history(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.system_pending>0 || self.recycle.is_busy() || fm_platform_windows::native_drag::is_active() {
-            self.message="Shared operation still running; history command not started".into();cx.notify();return;
+            self.message=fm_settings::localization::tr("history.recovery.busy").into();cx.notify();return;
         }
         let generation = self.history_generation.wrapping_add(1);
         match self.runtime.review_owned_history(generation) {
@@ -72,7 +72,7 @@ impl OperationHub {
                 self.history_pending = Some(generation);
                 self.busy = true;
                 self.progress = None;
-                self.message = "Reviewing owned history journals".into();
+                self.message = fm_settings::localization::tr("history.recovery.checking").into();
             }
             Err(e) => self.message = e,
         }
@@ -81,14 +81,14 @@ impl OperationHub {
     }
     pub(super) fn resume_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.busy || self.system_pending>0 || self.recycle.is_busy() || fm_platform_windows::native_drag::is_active() {
-            self.message="Shared operation still running; history command not started".into();cx.notify();return;
+            self.message=fm_settings::localization::tr("history.recovery.busy").into();cx.notify();return;
         }
         if !self
             .journals
             .iter()
             .any(|j| j.path == path && j.review.status == RecoveryStatus::Ready)
         {
-            self.message = "Journal requires a successful read-only review".into();
+            self.message = fm_settings::localization::tr("history.recovery.required").into();
             cx.notify();
             return;
         }
@@ -102,7 +102,7 @@ impl OperationHub {
                 self.history_pending = Some(generation);
                 self.busy = true;
                 self.progress = None;
-                self.message = "Revalidating selected history journal".into();
+                self.message = fm_settings::localization::tr("history.recovery.loading").into();
             }
             Err(e) => self.message = e,
         }
@@ -129,7 +129,9 @@ impl OperationHub {
                     .into_iter()
                     .map(|(path, review)| operation_history::JournalReview { path, review })
                     .collect();
-                self.message = format!("Reviewed {} owned journals", self.journals.len());
+                self.message = fm_settings::localization::format(
+                    "history.recovery.checked", &[("count", self.journals.len().to_string())],
+                );
             }
             Err(e) => self.message = e,
         }
@@ -193,7 +195,7 @@ impl OperationHub {
                     self.revision = self.revision.wrapping_add(1);
                     self.message = fm_settings::localization::tr("history.file_operations_continued").into();
                 } else {
-                    self.message = "History restored; choose Undo or Redo explicitly".into();
+                    self.message = fm_settings::localization::tr("history.recovery.loaded").into();
                 }
             }
             Err(e) => {

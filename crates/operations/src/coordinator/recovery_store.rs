@@ -112,8 +112,10 @@ fn verify_locations(entry:&mut Entry) {
         if let Ok(file)=platform::locate(&path) {
             if file.id==view.source.id && match &entry.direct {
                 Some(record) if file == record.item => record.verify().is_ok(),
-                Some(record) => file == record.source && platform::inspect(&file.path).is_ok_and(|item| !item.is_link && item.file.id == file.id),
-                None => manifest(&file,&Cancel::default()).is_ok_and(|tree|same_tree(&relocate_manifest(&entry.expected,&file),&tree,true)),
+                // locate() already matched the exact no-follow identity, including a
+                // dangling link. Reconciliation is read-only and never replays a rename.
+                Some(record) => file == record.source && record.valid(),
+                None => verify_receipt(&file, &entry.expected, &Cancel::default(), None).unwrap_or(false),
             } {found.push(file);}
         }
     }

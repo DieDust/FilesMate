@@ -1,5 +1,7 @@
 //! Bounded content proofs for file operations, with parallel reads on local SSDs.
 use super::*;
+mod recycle;
+pub(super) use recycle::summarized;
 use std::{
     io::{Seek, SeekFrom},
     os::windows::fs::MetadataExt,
@@ -54,7 +56,7 @@ impl Reader {
             root,
             cancel,
             recycle,
-            budget: &budget,
+            budget: Some(&budget),
         };
         let root_facts = match owned {
             Some(handle) => platform::verify(root).and_then(|()| source_snapshot::read(handle)),
@@ -64,7 +66,7 @@ impl Reader {
         if root_facts.id != root.id {
             return Err(error("source identity changed while reading"));
         }
-        check_attributes(root_facts.attributes)?;
+        check_attributes(root_facts.attributes, recycle)?;
         read.reserve_path(&root.path)?;
         let mut queue = VecDeque::from([Node {
             path: root.path.clone(),
@@ -104,7 +106,7 @@ impl Reader {
                     // cannot build an unbounded queue before its first child is read.
                     read.reserve_path(&path)?;
                     let meta = entry.metadata().map_err(|e| read.named(&path, e))?;
-                    check_attributes(meta.file_attributes())?;
+                    check_attributes(meta.file_attributes(), recycle)?;
                     small_files &= meta.len() <= MAX_PARALLEL_FILE_BYTES || meta.is_dir();
                     queue.push_back(Node {
                         path,
@@ -148,12 +150,14 @@ struct ReadTree<'a> {
     root: &'a LocatedFile,
     cancel: &'a Cancel,
     recycle: bool,
-    budget: &'a AtomicUsize,
+    budget: Option<&'a AtomicUsize>,
 }
 
 impl ReadTree<'_> {
     fn reserve(self, bytes: usize) -> io::Result<()> {
-        self.budget
+        // The streaming reader bounds paths and streams by batch instead.
+        let Some(budget) = self.budget else { return Ok(()) };
+        budget
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|&total| total <= TREE_PATH_MEMORY_LIMIT)
             })
@@ -194,7 +198,7 @@ impl ReadTree<'_> {
 
     fn stamp(self, node: &Node, mut handle: &File, buffer: &mut Vec<u8>) -> io::Result<Stamp> {
         let facts = source_snapshot::read(handle)?;
-        check_attributes(facts.attributes)?;
+        check_attributes(facts.attributes, self.recycle)?;
         if (facts.attributes & DIRECTORY != 0) != node.directory {
             return Err(error("source type changed while reading"));
         }
@@ -251,7 +255,7 @@ impl ReadTree<'_> {
             directory: node.directory,
             size: if node.directory { 0 } else { facts.bytes },
             modified,
-            digest,
+            digest: content_digest(digest, facts.attributes),
             streams,
         })
     }
@@ -304,13 +308,20 @@ impl ReadTree<'_> {
     }
 }
 
-fn check_attributes(attributes: u32) -> io::Result<()> {
+// EFS data is never copied by recycle. Bind the encrypted attribute to
+// the proof so an in-place decryption cannot pass a later history check.
+pub(super) fn content_digest(digest: [u8; 32], attributes: u32) -> [u8; 32] {
+    if attributes & ENCRYPTED == 0 { return digest; }
+    Sha256::new().chain_update(b"FilesMate/recycle-efs/v1").chain_update(digest).finalize().into()
+}
+
+fn check_attributes(attributes: u32, recycle: bool) -> io::Result<()> {
     if attributes & REPARSE_OR_DEVICE != 0 {
         return Err(error(
             "reparse points and special files require a separate explicit policy",
         ));
     }
-    if attributes & ENCRYPTED != 0 {
+    if !recycle && attributes & ENCRYPTED != 0 {
         return Err(error(
             "encrypted files need security-preserving transfer receipts; original retained",
         ));
@@ -321,6 +332,16 @@ fn check_attributes(attributes: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_attribute_is_bound_to_recycle_only() {
+        for attrs in [ENCRYPTED | DIRECTORY, ENCRYPTED | 0x20] {
+            assert!(check_attributes(attrs, false).is_err());
+            assert!(check_attributes(attrs, true).is_ok());
+            assert!(check_attributes(attrs | 0x400, true).is_err());
+            assert_ne!(content_digest([1; 32], attrs), content_digest([1; 32], 0));
+        }
+    }
 
     #[test]
     fn parallel_tree_proof_matches_serial_including_named_streams() {

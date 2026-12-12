@@ -12,7 +12,8 @@ fn missing(path: &Path) -> bool {
 }
 impl Coordinator {
     pub(super) fn saved(&mut self, file: &LocatedFile, stamp: Vec<Stamp>, cancel: &Cancel) -> io::Result<Retired> {
-        self.saved_with_proof(file, stamp, None, Reader::default(), cancel)
+        let reader = if tree_manifest::summarized(&stamp) { Reader::for_tree(file, &file.path) } else { Reader::default() };
+        self.saved_with_proof(file, stamp, None, reader, cancel)
     }
 
     pub(super) fn saved_with_proof(&mut self, file: &LocatedFile, stamp: Vec<Stamp>,
@@ -22,7 +23,7 @@ impl Coordinator {
         check(cancel)?;
         let unchanged = match pinned {
             Some(pinned) => { platform::verify(file)?; pinned.unchanged()? }
-            None => same_tree(&stamp, &reader.read(file, cancel, None, true)?, true),
+            None => same_tree(&stamp, &reader.reread(file, cancel, None, &stamp)?, true),
         };
         if !unchanged {
             return Err(error("object changed immediately before recycling; no mutation performed"));
@@ -33,7 +34,7 @@ impl Coordinator {
         let observation = match observation {
             Ok(value) => value,
             Err(error) => {
-                if !manifest(file, &Cancel::default()).is_ok_and(|now|same_tree(&stamp,&now,true)) {
+                if !verify_receipt(file, &stamp, &Cancel::default(), None).unwrap_or(false) {
                     return Err(self.freeze_recovery(slot, error));
                 }
                 return Err(error);
@@ -57,7 +58,7 @@ impl Coordinator {
                 Err(error) => Err(error),
             }
         } else {
-            reader.read(&shell.file, &Cancel::default(), None, true)
+            reader.reread(&shell.file, &Cancel::default(), None, &stamp)
         };
         let recycled_stamp = match relocated {
             Ok(tree) => tree,
@@ -84,7 +85,7 @@ impl Coordinator {
             // The captured object and its content must still verify in place.
             let retained = match pinned {
                 Some(pinned) => platform::verify(source).is_ok() && pinned.unchanged().unwrap_or(false),
-                None => reader.read(source, &Cancel::default(), None, true)
+                None => reader.reread(source, &Cancel::default(), None, stamp)
                     .is_ok_and(|now| same_tree(stamp, &now, true)),
             };
             if retained {
@@ -125,8 +126,8 @@ impl Coordinator {
             return Err(self.freeze_recovery(slot, failure));
         }
         let lease = mutations::batch_lease(&completed.file.path).map_err(|e| self.freeze_recovery(slot,e))?;
-        let stage_stamp = manifest_owned(&completed.file,&Cancel::default(),Some(&lease)).map_err(|e|self.freeze_recovery(slot,e))?;
-        if !same_tree(&relocate_manifest(&saved.stamp,&completed.file),&stage_stamp,true) {
+        if !verify_receipt(&completed.file, &saved.stamp, &Cancel::default(), Some(&lease))
+            .map_err(|e|self.freeze_recovery(slot,e))? {
             return Err(self.freeze_recovery(slot,"restore staging tree differs"));
         }
         self.log(serde_json::json!({"event":"before_restore_publication","source":completed.file,"destination":saved.original}))
@@ -141,8 +142,10 @@ impl Coordinator {
         self.recovery[slot].view.phase="published by no-replace handle rename; verification pending".into();
         self.record_recovery(slot,2,"restore_publication_observation")?;
         let stamp=relocate_manifest(&saved.stamp,&restored);
-        let actual=manifest_owned(&restored,&Cancel::default(),Some(&lease)).map_err(|e|self.freeze_recovery(slot,e))?;
-        if !same_tree(&stamp,&actual,true) {return Err(self.freeze_recovery(slot,"published restore tree differs"));}
+        if !verify_receipt(&restored, &stamp, &Cancel::default(), Some(&lease))
+            .map_err(|e|self.freeze_recovery(slot,e))? {
+            return Err(self.freeze_recovery(slot,"published restore tree differs"));
+        }
         self.recovery[slot].view.phase="restore publication verified".into();
         Ok((restored,stamp,None))
     }

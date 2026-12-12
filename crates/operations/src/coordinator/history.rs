@@ -932,7 +932,7 @@ impl Coordinator {
         for action in tx.inverse.iter().chain(&tx.completed) {
             let (file, stamp) = current(action);
             if !matches!(action, Inverse::MoveBackIdentity { .. } | Inverse::RecycleIdentity { .. } | Inverse::RestoreDirect { .. })
-                && !same_tree(stamp, &manifest(file, cancel)?, true) {
+                && !verify_receipt(file, stamp, cancel, None)? {
                 return Err(error(
                     "history object changed/replaced; no mutation performed",
                 ));
@@ -953,7 +953,7 @@ impl Coordinator {
                     record.verify()?;
                 }
                 Inverse::RecycleIdentity { file, parent } => {
-                    self.sample(file)?;
+                    self.recycle_sample(file)?;
                     let _ = self.target(parent)?;
                 }
                 Inverse::Remove { file, .. } => self.sample(file)?,
@@ -967,7 +967,7 @@ impl Coordinator {
                 _ => None,
             };
             if let Some(original) = original {
-                if original.try_exists()? && !matches!(action, Inverse::MoveBack {file,..} if case_alias(file,original))
+                if path_occupied(original)? && !matches!(action, Inverse::MoveBack {file,..} if case_alias(file,original))
                     && !tx.inverse.iter().any(|a| matches!(a, Inverse::Remove{file,..} | Inverse::MoveBack{file,..}
                         | Inverse::MoveBackIdentity{file,..} | Inverse::RecycleIdentity { file, .. } if file.path == *original)) {
                     return Err(error("history original path occupied; no overwrite"));
@@ -1047,7 +1047,7 @@ impl Coordinator {
             }
             Inverse::Restore(saved) => {
                 let _target = self.target(&saved.parent)?;
-                if !same_tree(&saved.stamp, &manifest(&saved.shell.file, cancel)?, true)
+                if !verify_receipt(&saved.shell.file, &saved.stamp, cancel, None)?
                     || platform::locate(Path::new(&saved.shell.parsing))?.id != saved.shell.file.id
                 {
                     return Err(error("recycle receipt changed; retained"));
@@ -1058,14 +1058,14 @@ impl Coordinator {
             }
             Inverse::RestoreDirect { record, parent } => self.restore_direct(record, parent, cancel),
             Inverse::RecycleIdentity { file, parent } => {
-                self.sample(file)?;
+                self.recycle_sample(file)?;
                 let _ = self.target(parent)?;
                 if let Some(retired) = self.recycle_direct(request, tx, file, cancel)? {
                     let destination = retired.record.item.clone();
                     return Ok((destination, Inverse::RestoreDirect { record: retired.record, parent: retired.parent }, None));
                 }
                 let reader = tree_manifest::Reader::for_tree(file, &file.path);
-                let stamp = reader.read(file, cancel, None, true)?;
+                let stamp = reader.recycle(file, cancel, None)?;
                 self.recycle_lifecycle_budget(request, tx, metadata_bytes(&stamp)?)?;
                 let retired = self.saved_with_proof(file, stamp, None, reader, cancel)?;
                 Ok((retired.saved.shell.file.clone(), Inverse::Restore(retired.saved), retired.failure))

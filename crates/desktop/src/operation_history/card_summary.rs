@@ -110,7 +110,10 @@ impl<'a> ReceiptView<'a> {
             ItemState::Complete => tr("已完成").into(),
             ItemState::Skipped => tr("已跳过").into(),
             ItemState::Cancelled => tr("已取消").into(),
-            ItemState::Failed(reason) => format!("{} · {reason}", tr("失败")),
+            ItemState::Failed(reason) => {
+                let message = crate::operation_feedback_model::retained_message(item).unwrap_or(reason);
+                format!("{} · {message}", tr("失败"))
+            }
             ItemState::OutcomeUnknown(_) => tr("结果待核对").into(),
         }
     }

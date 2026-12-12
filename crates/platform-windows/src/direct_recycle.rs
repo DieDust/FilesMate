@@ -40,7 +40,9 @@ use windows::{
 
 const FORMAT_VERSION: u64 = 2;
 const EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
-const UNSUPPORTED: u32 = 0x40 | 0x400 | 0x4000 | 0x1000;
+const REPARSE: u32 = 0x400;
+const ENCRYPTED: u32 = 0x4000;
+const UNSUPPORTED: u32 = 0x40 | REPARSE | ENCRYPTED | 0x1000;
 const BACKUP_NOFOLLOW: u32 = 0x0200_0000 | 0x0020_0000;
 const MAX_RECORD: usize = 28 + 32768 * 2;
 #[path = "direct_recycle_usage.rs"]
@@ -107,7 +109,8 @@ impl Candidate {
             if in_bin(&path) {
                 return Err(unsupported());
             }
-            let volume = ntfs::volume(&path)?;
+            // A leaf link belongs to its parent volume, even for an absent target.
+            let volume = ntfs::volume(path.parent().ok_or_else(unsupported)?)?;
             let root = drive_root(&path).ok_or_else(unsupported)?;
             if !source_snapshot::local_fixed_path(&path)
                 || !volume.filesystem.eq_ignore_ascii_case("NTFS")
@@ -128,13 +131,13 @@ impl Candidate {
             let lease = mutations::mutation_lease(&source.path)?;
             let facts = source_snapshot::read(&lease)?;
             if facts.id != source.id
-                || facts.attributes & UNSUPPORTED != 0
+                || !recyclable(&lease, facts.attributes)
                 || !handle_at(&lease, &source.path)
             {
                 return Err(unsupported());
             }
             let directory = facts.attributes & 0x10 != 0;
-            let size = if directory {
+            let size = if directory && facts.attributes & REPARSE == 0 {
                 tree_size(&source.path, remaining, cancel)?
             } else {
                 facts.bytes
@@ -295,7 +298,7 @@ impl Receipt {
         };
         let facts = source_snapshot::read(&item)?;
         if facts.id != self.item.id
-            || facts.attributes & UNSUPPORTED != 0
+            || !recyclable(&item, facts.attributes)
             || (facts.attributes & 0x10 != 0) != self.directory
             || !handle_at(&item, &self.item.path)
         {
@@ -345,8 +348,8 @@ impl Bin {
     fn open(root: &Path) -> io::Result<Self> {
         let global = root.join("$Recycle.Bin");
         let path = global.join(user_sid().ok_or_else(unsupported)?);
-        let parent = directory_lease(&global)?;
-        let user = directory_lease(&path)?;
+        let parent = directory_lease(&global, UNSUPPORTED)?;
+        let user = directory_lease(&path, UNSUPPORTED)?;
         let file = LocatedFile {
             id: crate::identity(&user)?,
             path,
@@ -359,14 +362,61 @@ impl Bin {
     }
 }
 
-fn directory_lease(path: &Path) -> io::Result<File> {
+// Inspect only a no-follow handle. A volume mount and a junction share a tag,
+// but only a junction has a drive-letter substitute path. Never walk either.
+pub fn link_data(handle: &File) -> io::Result<Vec<u8>> {
+    use windows::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_GET_REPARSE_POINT};
+    let mut bytes = vec![0u8; 16 * 1024];
+    let mut written = 0;
+    unsafe {
+        DeviceIoControl(
+            HANDLE(handle.as_raw_handle()), FSCTL_GET_REPARSE_POINT, None, 0,
+            Some(bytes.as_mut_ptr().cast()), bytes.len() as u32, Some(&mut written), None,
+        )
+    }.map_err(io::Error::other)?;
+    bytes.truncate(written as usize);
+    if !supported_link(&bytes) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported recycle link or volume mount"));
+    }
+    Ok(bytes)
+}
+
+fn supported_link(data: &[u8]) -> bool {
+    if data.len() < 16 { return false; }
+    let word = |i| u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+    if word(4) + 8 != data.len() { return false; }
+    let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let base = match tag {
+        0xa000_000c => 20, // IO_REPARSE_TAG_SYMLINK
+        0xa000_0003 => 16, // IO_REPARSE_TAG_MOUNT_POINT
+        _ => return false,
+    };
+    let start = base + word(8);
+    let length = word(10);
+    if start % 2 != 0 || length == 0 || length % 2 != 0 || start + length > data.len() {
+        return false;
+    }
+    if base == 20 { return true; }
+    let path = &data[start..start + length];
+    path.starts_with(b"\\\0?\0?\0\\\0") && path.len() >= 14 && path[8].is_ascii_alphabetic()
+        && &path[9..14] == b"\0:\0\\\0"
+}
+
+// EFS is safe for a same-volume handle rename. The bin and $I metadata
+// keep the stricter checks. Unknown reparse tags never enter this path.
+fn recyclable(handle: &File, attributes: u32) -> bool {
+    attributes & (UNSUPPORTED & !(ENCRYPTED | REPARSE)) == 0
+        && (attributes & REPARSE == 0 || link_data(handle).is_ok())
+}
+
+fn directory_lease(path: &Path, denied: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .share_mode(3)
         .custom_flags(BACKUP_NOFOLLOW)
         .open(path)?;
     let facts = source_snapshot::read(&file)?;
-    if facts.attributes & 0x10 == 0 || facts.attributes & UNSUPPORTED != 0 {
+    if facts.attributes & 0x10 == 0 || facts.attributes & denied != 0 {
         return Err(unsupported());
     }
     Ok(file)
@@ -383,19 +433,26 @@ fn tree_size(root: &Path, remaining: u64, cancel: &Cancel) -> io::Result<u64> {
         };
         let entry = entry?;
         let meta = entry.metadata()?;
-        if meta.file_attributes() & UNSUPPORTED != 0 {
+        let attributes = meta.file_attributes();
+        if attributes & REPARSE != 0 {
+            let link = crate::open_metadata(&entry.path())?;
+            let current = source_snapshot::read(&link)?;
+            if current.attributes & REPARSE == 0 || !recyclable(&link, current.attributes) {
+                return Err(unsupported());
+            }
+            // Count the link itself below. Its target may be another drive or a cycle.
+        } else if attributes & (UNSUPPORTED & !ENCRYPTED) != 0 {
             return Err(unsupported());
-        }
-        if meta.is_dir() {
+        } else if meta.is_dir() {
             let path = entry.path();
-            let lease = directory_lease(&path)?;
+            let lease = directory_lease(&path, UNSUPPORTED & !ENCRYPTED)?;
             stack.push((fs::read_dir(path)?, Some(lease)));
-        } else {
-            total = total
-                .checked_add(meta.len())
-                .filter(|n| *n <= remaining)
-                .ok_or_else(unsupported)?;
+            continue;
         }
+        total = total
+            .checked_add(meta.len())
+            .filter(|n| *n <= remaining)
+            .ok_or_else(unsupported)?;
     }
     Ok(total)
 }

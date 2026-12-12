@@ -271,6 +271,7 @@ impl HistoryPanel {
                 cx.notify();
                 return;
             }
+            HistoryAction::ReviewJournal(_) if self.compact && !self.busy => self.open_review_tools(cx),
             HistoryAction::ToggleRecoveryTools => { self.recovery_tools = !self.recovery_tools; cx.notify(); return; }
             HistoryAction::SelectTransfer(id) => {
                 self.select_transfer_record(id, cx);
@@ -492,7 +493,8 @@ impl HistoryPanel {
             .items
             .iter()
             .filter_map(|i| match &i.state {
-                ItemState::Failed(e) | ItemState::OutcomeUnknown(e) => Some(e.as_str()),
+                ItemState::Failed(e) => Some(crate::operation_feedback_model::retained_message(i).unwrap_or(e)),
+                ItemState::OutcomeUnknown(e) => Some(e.as_str()),
                 _ => None,
             })
             .take(3)
@@ -681,14 +683,22 @@ impl HistoryPanel {
         let interrupted = self.snapshot.as_ref().is_some_and(|s| s.outcome_unknown)
             || self.journals.iter().any(|j| j.review.snapshot.as_ref()
                 .is_some_and(|s| s.outcome_unknown || !s.shell_recovery.is_empty()));
+        // Opening the popup stays cheap. Read old journals only on request,
+        // and leave selection and any subsequent undo to the user.
+        if !self.recovery_tools && !interrupted && !self.active_operation
+            && self.record_count() == 0 && !self.has_hidden_records()
+        {
+            root = root.child(self.row_action(9_720_000, tr("history.recovery.find"),
+                HistoryAction::ReviewJournal(PathBuf::new()), !self.busy, t, cx));
+        }
         if interrupted || self.recovery_tools {
             root = root.child(div().border_t_1().border_color(rgb(t.border)).pt(px(t.gap))
                 .child(self.row_action(9_720_001,
-                    if self.recovery_tools { "收起核对工具" } else { "核对中断的操作…" },
+                    tr(if self.recovery_tools { "history.recovery.collapse" } else { "history.recovery.interrupted" }),
                     HistoryAction::ToggleRecoveryTools, true, t, cx)));
         }
         if self.recovery_tools {
-            root = root.child(self.row_action(9_720_000, "查找以前的操作记录",
+            root = root.child(self.row_action(9_720_000, tr("history.recovery.find"),
                 HistoryAction::ReviewJournal(PathBuf::new()), !self.busy, t, cx));
             for (index, journal) in self.journals.iter().enumerate() {
                 let ready = journal.review.status == RecoveryStatus::Ready;
@@ -697,15 +707,18 @@ impl HistoryPanel {
                     .and_then(|s| s.rsplit('-').next()).and_then(|value| value.parse::<u128>().ok())
                     .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
                     .map(crate::columns::format_local_timestamp).filter(|date| !date.is_empty());
-                let label = date.map_or_else(|| format!("历史操作记录 · {recent} 条"), |date| format!("{date} · {recent} 条"));
+                let label = format("history.recovery.count", &[
+                    ("date", date.unwrap_or_else(|| tr("history.recovery.archive").into())),
+                    ("count", recent.to_string()),
+                ]);
                 root = root.child(div().w_full().min_w_0().flex().flex_col().gap(px(t.gap * 0.5))
                     .p(px(t.gap)).border_1().border_color(rgb(t.border))
                     .rounded(px(crate::ui_style::Metrics::new(t).card_radius))
                     .child(div().text_color(rgb(t.muted)).child(label))
                     .when(ready, |card| card.child(self.row_action(9_730_000 + index as u64,
-                        "载入操作记录", HistoryAction::ResumeJournal(journal.path.clone()), !self.busy, t, cx)))
+                        tr("history.recovery.load"), HistoryAction::ResumeJournal(journal.path.clone()), !self.busy, t, cx)))
                     .when(!ready, |card| card.child(self.row_action(9_710_000 + index as u64,
-                        "打开日志目录", HistoryAction::JournalFolder(journal.path.clone()), !self.busy, t, cx))));
+                        fm_settings::localization::tr("history.recovery.open_folder"), HistoryAction::JournalFolder(journal.path.clone()), !self.busy, t, cx))));
                 if let Some(snapshot) = journal.review.snapshot.as_ref().filter(|snapshot| !snapshot.shell_recovery.is_empty()) {
                     root = root.child(self.recovery_info(index + 1, snapshot, 1, t, cx));
                 }
@@ -762,10 +775,10 @@ impl Render for HistoryPanel {
             .flex()
             .flex_col()
             .gap(px(t.gap));
-        content=content.child(self.row_action(9_720_000,"核对恢复记录",HistoryAction::ReviewJournal(PathBuf::new()),!self.busy,&t,cx));
+        content=content.child(self.row_action(9_720_000,fm_settings::localization::tr("history.recovery.review"),HistoryAction::ReviewJournal(PathBuf::new()),!self.busy,&t,cx));
         let featured=self.journals.iter().enumerate().find(|(_,j)|j.review.status!=RecoveryStatus::Ready&&j.review.snapshot.as_ref().is_some_and(|v|!v.shell_recovery.is_empty()));
         if let Some((index,journal))=featured {
-            content=content.child(self.row_action(9_710_000+index as u64,"打开日志目录",HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
+            content=content.child(self.row_action(9_710_000+index as u64,fm_settings::localization::tr("history.recovery.open_folder"),HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
             if let Some(snapshot)=&journal.review.snapshot {content=content.child(self.recovery_info(index+1,snapshot,1,&t,cx));}
         }
         if let Some(feedback)=&self.feedback {
@@ -937,7 +950,7 @@ impl Render for HistoryPanel {
                     ));
             if featured.is_none_or(|(featured,_)|featured!=index) {
                 if let Some(snapshot)=&journal.review.snapshot {card=card.child(self.recovery_info(index+1,snapshot,4,&t,cx));}
-                card=card.child(self.row_action(9_710_000+index as u64,"打开日志目录",HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
+                card=card.child(self.row_action(9_710_000+index as u64,fm_settings::localization::tr("history.recovery.open_folder"),HistoryAction::JournalFolder(journal.path.clone()),true,&t,cx));
             }
             content=content.child(card);
         }

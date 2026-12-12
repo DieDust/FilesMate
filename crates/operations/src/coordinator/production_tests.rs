@@ -685,3 +685,194 @@ fn production_journal_rollover_seals_old_segment_and_latest_resumes() {
     assert!(Coordinator::resume_for_scope(ExecutionScope::UserCaptured,&old).is_err());
     f.coordinator=Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured,&latest).unwrap()); assert_eq!(f.c().undo_depth(),2);
 }
+
+#[test]
+#[ignore = "Creates 200,000 scratch files and uses the current user's Windows Recycle Bin"]
+fn production_large_shell_recycle_restart_and_undo() {
+    use std::time::Instant;
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    let source = parent.join("测试-200k");
+    fs::create_dir(&source).unwrap();
+    eprintln!(
+        "pid={} exe={} fixture={}",
+        std::process::id(),
+        std::env::current_exe().unwrap().display(),
+        source.display()
+    );
+    let started = Instant::now();
+    for i in 0..200_000u32 {
+        fs::write(source.join(format!("{i:06}.dat")), i.to_le_bytes()).unwrap();
+    }
+    let nested = source.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("last.bin"), b"last").unwrap();
+    fs::write(nested.join("last.bin:details"), b"stream").unwrap();
+    let original = platform::locate(&source).unwrap();
+    let request = f.request(FileCommand::Recycle, std::slice::from_ref(&source), &parent);
+    eprintln!("created_ms={}", started.elapsed().as_millis());
+    let before = Instant::now();
+    // Direct NTFS recycling stays disabled to exercise the reported Shell fallback.
+    let report = f.run(&request);
+    complete(&report);
+    assert!(report.items[0].source_removed && report.items[0].undoable && !source.exists());
+    let journal = f.c().journal_path.clone();
+    match f.c().undo.last().unwrap().inverse.as_slice() {
+        [Inverse::Restore(saved)] => {
+            assert_eq!(saved.shell.file.id, original.id);
+            assert_eq!(tree_bytes(&saved.stamp), 800_010);
+            assert_eq!(saved.stamp.len(), 1);
+            eprintln!(
+                "recycle_ms={} receipt_bytes={} journal_bytes={}",
+                before.elapsed().as_millis(),
+                metadata_bytes(&saved.stamp).unwrap() - 512,
+                fs::metadata(&journal).unwrap().len()
+            );
+        }
+        _ => panic!("missing Shell receipt"),
+    }
+    f.coordinator = None;
+    f.coordinator =
+        Some(Coordinator::resume_for_scope(ExecutionScope::UserCaptured, &journal).unwrap());
+    let (checks, stats) = history_availability::ProbeCache::default().check(f.c().history_probe());
+    assert_eq!(
+        checks.transactions[0].state,
+        history_availability::Availability::Available
+    );
+    assert_eq!(stats.hashed_bytes, 0);
+    let before = Instant::now();
+    complete(&f.history(FileCommand::Undo));
+    eprintln!("restart_undo_ms={}", before.elapsed().as_millis());
+    assert_eq!(platform::locate(&source).unwrap(), original);
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 200_001);
+    assert_eq!(
+        fs::read(nested.join("last.bin:details")).unwrap(),
+        b"stream"
+    );
+    for i in 0..200_000u32 {
+        assert_eq!(
+            fs::read(source.join(format!("{i:06}.dat"))).unwrap(),
+            i.to_le_bytes()
+        );
+    }
+    eprintln!("verified_all_files=200000 nested=true ads=true");
+}
+
+#[test]
+fn shell_summary_recycle_redo_refuses_changed_descendants() {
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    let source = parent.join("folder");
+    let child = source.join("nested");
+    fs::create_dir_all(&child).unwrap();
+    for n in 0..512 {
+        fs::write(child.join(format!("{n}.txt")), b"item").unwrap();
+    }
+    let stream = child.join("511.txt:details");
+    fs::write(&stream, b"old").unwrap();
+    let request = f.request(FileCommand::Recycle, std::slice::from_ref(&source), &parent);
+    complete(&f.run(&request));
+    assert!(!source.exists());
+    complete(&f.history(FileCommand::Undo));
+    complete(&f.history(FileCommand::Redo));
+    complete(&f.history(FileCommand::Undo));
+    let path = child.join("511.txt");
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&stream, b"new").unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let report = f.history(FileCommand::Redo);
+    assert!(matches!(report.items[0].state, ItemState::Failed(_)));
+    assert_eq!(fs::read(stream).unwrap(), b"new");
+    assert_eq!(fs::read_dir(child).unwrap().count(), 512);
+}
+
+#[test]
+fn shell_summary_checks_last_file_identity_bytes_paths_and_cancel() {
+    let f = Fixture::new();
+    let folder = f.root.join("src");
+    let child = folder.join("nested");
+    fs::create_dir(&child).unwrap();
+    for n in 0..512 {
+        fs::write(folder.join(format!("{n}.txt")), b".").unwrap();
+    }
+    let path = child.join("last.bin");
+    fs::write(&path, b"first").unwrap();
+    let root = platform::locate(&folder).unwrap();
+    let cancel = Cancel::default();
+    let reader = tree_manifest::Reader::default();
+    let stamp = reader.recycle(&root, &cancel, None).unwrap();
+    assert!(tree_manifest::summarized(&stamp));
+    assert_eq!(tree_bytes(&stamp), 517);
+    assert!(verify_receipt(&root, &stamp, &cancel, None).unwrap());
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let set = |bytes| {
+        fs::write(&path, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    set(b"other");
+    assert!(!verify_receipt(&root, &stamp, &cancel, None).unwrap());
+    set(b"first");
+    assert!(verify_receipt(&root, &stamp, &cancel, None).unwrap());
+    let moved = child.join("Last-Renamed.bin");
+    fs::rename(&path, &moved).unwrap();
+    assert!(!verify_receipt(&root, &stamp, &cancel, None).unwrap());
+    fs::rename(&moved, f.root.join("dst/old.bin")).unwrap();
+    set(b"first");
+    assert!(!verify_receipt(&root, &stamp, &cancel, None).unwrap());
+    cancel.cancel();
+    assert!(
+        matches!(reader.recycle(&root, &cancel, None), Err(e) if e.kind() == io::ErrorKind::Interrupted)
+    );
+}
+
+#[test]
+fn shell_summary_intent_write_failure_keeps_the_whole_folder() {
+    let mut f = Fixture::new();
+    let parent = f.root.join("src");
+    let folder = parent.join("many");
+    fs::create_dir(&folder).unwrap();
+    for n in 0..512 {
+        fs::write(folder.join(format!("{n}.txt")), b"intact").unwrap();
+    }
+    let request = f.request(FileCommand::Recycle, std::slice::from_ref(&folder), &parent);
+    f.c().recovery_store_probe = Some(Box::new(|path, version| {
+        if version == 0 {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"occupied intent path").unwrap();
+        }
+    }));
+    let report = f.run(&request);
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|i| !matches!(i.state, ItemState::Complete))
+    );
+    assert!(f.c().uncertain);
+    assert!(
+        f.c()
+            .history_snapshot()
+            .shell_recovery
+            .iter()
+            .all(|v| v.observed.is_none())
+    );
+    assert_eq!(
+        platform::locate(&folder).unwrap(),
+        request.captured.sources[0]
+    );
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 512);
+    assert_eq!(fs::read(folder.join("511.txt")).unwrap(), b"intact");
+}
+
+#[path = "recycle_link_tests.rs"]
+mod recycle_link_tests;
