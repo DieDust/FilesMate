@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
-pulldown-cmark = { version = "=0.13.4", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 syntect = { version = "=5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
-flate2 = "=1.1.10"
-encoding_rs = "=0.8.42"
+flate2 = "=1.1.11"
+encoding_rs = "=0.8.44"
 libloading = "=0.8.9"
 resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 roxmltree = "=0.20.0"
