@@ -5,9 +5,9 @@
 <p align="center">Windows 11 x64 开源文件管理器，支持独立分栏、全文搜索、快速预览和跨设备传输。</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">下载安装版</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Polish390-Portable-x64.zip">便携版 ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261212.polish390.md#简体中文">更新日志</a> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish392/FilesMate-Rust-Polish392-Upgrade-x64.exe">下载安装版</a></strong> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish392/FilesMate-Polish392-Portable-x64.zip">便携版 ZIP</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261212.polish392.md#简体中文">更新日志</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">全部版本</a>
 </p>
 
@@ -276,7 +276,7 @@
 
 FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
 
-[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261212.polish390.md#简体中文)
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261212.polish392.md#简体中文)
 
 ## 致谢
 
