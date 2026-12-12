@@ -2,7 +2,7 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <strong>繁體中文</strong> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">適用於 Windows 11 x64 的開源檔案管理員，支援獨立分欄、全文搜尋和遠端傳輸。</p>
+<p align="center">Windows 11 x64 開放原始碼檔案管理員，支援分割窗格、全文搜尋、快速預覽和跨裝置傳輸。</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">下載安裝版</a></strong> ·
@@ -16,9 +16,142 @@
   <img src="docs/screenshots/zh-TW/advanced-tabs.png" width="100%" alt="專案和資料庫並排顯示，各欄都有獨立的資料夾分頁">
 </picture>
 
-## 並排整理檔案
+<p align="center"><a href="#分割窗格與資料夾分頁">分割與分頁</a> · <a href="#全域搜尋與啟動器">搜尋與啟動器</a> · <a href="#內建佈景主題">佈景主題</a> · <a href="#檔案工具">檔案工具</a> · <a href="#收納與遠端傳輸">收納與傳輸</a> · <a href="#選單書籤與標籤">選單與書籤</a> · <a href="#設定與移轉">設定與移轉</a> · <a href="#下載與建置">下載</a></p>
 
-在 **設定 → 一般 → 視窗與分頁** 開啟**進階分頁**。在左欄切換專案時，右欄可以一直顯示參考資料。頂端分頁和欄內分頁可以分別重新命名，下次還原時會保留名稱。
+## 分割窗格與資料夾分頁
+
+在左欄切換專案，右欄仍可顯示參考資料。在 **設定 → 一般 → 視窗與分頁** 開啟 **進階分頁**，分成兩欄或三欄時，每個窗格都有自己的資料夾分頁。頂端分頁與窗格內的分頁可以分別重新命名，還原上次工作階段時會保留名稱。
+
+- **釘選與開啟**　釘選的資料夾會排在各欄最前面，重新展開窗格時會回到原位。從釘選的分頁開啟其他資料夾會另開分頁。按住 <kbd>Ctrl</kbd> 開啟資料夾也能另開分頁。
+- **複製與移動**　在窗格分頁列的空白處按兩下即可複製目前的分頁。一般分頁可以拖到其他窗格或視窗，拖曳時停留在目標分頁上即可切換。
+- **切換與復原**　<kbd>Ctrl+1</kbd> 到 <kbd>Ctrl+8</kbd> 切換頂端分頁，<kbd>Ctrl+9</kbd> 跳到最後一個。首頁可以分別顯示「最近使用」和「最近關閉」，點選已關閉的分頁即可重新開啟。
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**分頁列右鍵選單**
+
+<a href="docs/screenshots/zh-TW/tab-context-menu.png"><img src="docs/screenshots/zh-TW/tab-context-menu.png" alt="頂端分頁列右鍵選單中的分頁與視窗指令" width="100%"></a>
+
+在分頁上按右鍵可釘選、重新命名或還原預設名稱。加號右側的選單將分頁與視窗指令分組顯示，還能一次關閉閒置至少五分鐘的未釘選分頁。
+
+</td>
+<td width="50%" valign="top">
+
+**位址列與導覽**
+
+<a href="docs/screenshots/zh-TW/address-bar.png"><img src="docs/screenshots/zh-TW/address-bar.png" alt="位址列與導覽" width="100%"></a>
+
+按 <kbd>Ctrl+L</kbd> 編輯完整路徑或貼上要前往的位址。滑鼠側鍵可在目前窗格中前進或後退，還能設定在檔案清單空白處按兩下回到上一層。
+
+</td>
+</tr>
+</table>
+
+## 全域搜尋與啟動器
+
+只記得文件中的一句話時，可以直接搜尋內文。也可以只搜尋檔名，或同時搜尋兩者。全域搜尋會醒目標示支援格式中相符的段落，方便開啟前先確認內容。
+
+<a href="docs/screenshots/zh-TW/global-search.png"><img src="docs/screenshots/zh-TW/global-search.png" alt="全域搜尋同時顯示相符檔名與醒目標示的文件內文片段" width="100%"></a>
+
+**本機與 NAS**　檔案管理員與啟動器共用本機的 NTFS 檔名索引與內文索引，變更關鍵字或重新啟動後都能沿用。SMB 共用資料夾與對應的網路磁碟機離線時仍能搜尋已建立索引的檔名，開啟檔案時會核對實際路徑。
+
+**啟動器**　按 <kbd>Alt+Space</kbd> 搜尋檔案、文件內文和已安裝的應用程式。按 <kbd>Enter</kbd> 開啟選取的結果，按 <kbd>Space</kbd> 預覽支援的檔案。未選取時會使用第一筆結果。
+
+<p align="center"><a href="docs/screenshots/zh-TW/launcher-search.png"><img src="docs/screenshots/zh-TW/launcher-search.png" alt="啟動器的搜尋結果與空白鍵預覽提示" width="530"></a></p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**命令面板**
+
+<a href="docs/screenshots/zh-TW/command-palette.png"><img src="docs/screenshots/zh-TW/command-palette.png" alt="命令面板" width="100%"></a>
+
+按 <kbd>Ctrl+K</kbd> 輸入操作名稱，從目前的資料夾開啟終端機、複製完整路徑、切換窗格或計算檔案雜湊值。
+
+</td>
+<td width="50%" valign="top">
+
+**常用資料夾**
+
+<a href="docs/screenshots/zh-TW/quick-jump.png"><img src="docs/screenshots/zh-TW/quick-jump.png" alt="常用資料夾" width="100%"></a>
+
+按 <kbd>Ctrl+J</kbd> 尋找常用資料夾。用 `#標籤名稱` 或 `@書籤名稱` 篩選，按 <kbd>Enter</kbd> 前往，或按 <kbd>Ctrl+Enter</kbd> 在新分頁中開啟。
+
+</td>
+</tr>
+</table>
+
+## 內建佈景主題
+
+從左下往右上，**Windows 11 原版配色**用深灰色襯托藍色重點，**暖紙**搭配米白底色與棕色按鈕，**青林**以薄荷綠標示深綠背景上的選取項目，**霧藍**以淡藍區分分頁與側欄。點選下方名稱可查看完整視窗。
+
+<a href="docs/screenshots/zh-TW/skins.png"><img src="docs/screenshots/zh-TW/skins.png" alt="從左上角沿斜線分區，比較同一個視窗的四種佈景主題" width="100%"></a>
+
+[Windows 11 深色](docs/screenshots/zh-TW/skin-explorer-dark.png) · [暖紙淺色](docs/screenshots/zh-TW/skin-warm-paper-light.png) · [青林深色](docs/screenshots/zh-TW/skin-grove-dark.png) · [霧藍淺色](docs/screenshots/zh-TW/skin-mist-blue-light.png) · [霧藍深色](docs/screenshots/zh-TW/skin-mist-blue-dark.png) · [暖紙深色](docs/screenshots/zh-TW/skin-warm-paper-dark.png)
+
+在 **設定 → 外觀** 選擇更多佈景主題，自訂深淺模式配色、字型、字級與介面縮放。也能選擇視窗材質，調整透明度、背景圖片與模糊程度，單獨開關資料夾切換動畫。
+
+## 檔案工具
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**快速預覽**
+
+<a href="docs/screenshots/zh-TW/quick-preview.png"><img src="docs/screenshots/zh-TW/quick-preview.png" alt="快速預覽中顯示文件大綱與 Markdown 內容" width="100%"></a>
+
+按 <kbd>Space</kbd> 預覽文件、圖片、音訊或影片。閱讀 Markdown 時可從大綱跳轉，PDF 可用縮圖翻頁。按 <kbd>Alt+P</kbd> 顯示右側預覽窗格。
+
+</td>
+<td width="50%" valign="top">
+
+**批次重新命名**
+
+<a href="docs/screenshots/zh-TW/batch-rename.png"><img src="docs/screenshots/zh-TW/batch-rename.png" alt="批次重新命名中顯示原始檔名與加上編號後的名稱" width="100%"></a>
+
+先設定編號與命名規則，比對原始檔名和新名稱，確認後再套用至選取的檔案。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**誰在佔用**
+
+<a href="docs/screenshots/zh-TW/lock-owners.png"><img src="docs/screenshots/zh-TW/lock-owners.png" alt="展開佔用處理程序後顯示的檔案路徑" width="100%"></a>
+
+遇到檔案無法移動或刪除時，查看哪些處理程序正在使用檔案或資料夾。展開清單核對路徑後，可以要求解除佔用。
+
+</td>
+<td width="50%" valign="top">
+
+**資料夾樹狀檢視**
+
+<a href="docs/screenshots/zh-TW/tree-view.png"><img src="docs/screenshots/zh-TW/tree-view.png" alt="帶有連續階層導引線的多層資料夾" width="100%"></a>
+
+直接在清單中逐層展開資料夾，保留目前的位置。可在設定中切換各層之間的導引線。
+
+</td>
+</tr>
+</table>
+
+- **圖片與媒體**　滾動滑鼠滾輪可切換同一資料夾內的圖片，並略過其他檔案。按住 <kbd>Ctrl</kbd> 滾動即可縮放。影音預覽也提供同一資料夾的播放清單。
+- **壓縮檔**　在快速預覽中檢視 ZIP 內容，再選擇解壓縮的位置。
+- **檔案驗證**　計算 MD5、SHA-1、SHA-256 或 SHA-512，貼上發行者提供的雜湊值進行比對。
+
+### 同名檔案比對與復原
+
+批次複製遇到同名檔案時，可逐項查看衝突，並排比對新舊文字，再決定略過、取代或保留兩份。在同一資料夾複製時，會自動產生加上編號的副本。
+
+<p align="center"><a href="docs/screenshots/zh-TW/file-conflicts.png"><img src="docs/screenshots/zh-TW/file-conflicts.png" alt="同名項目清單和文字新舊版本的並排比較" width="710"></a></p>
+
+操作記錄會保留各項結果，支援復原的取代操作可以在這裡還原。關閉視窗時，為下次工作階段保留的分頁不會列為手動關閉。
+
+## 收納與遠端傳輸
 
 <table>
 <tr>
@@ -26,32 +159,116 @@
 
 **收納**
 
-<a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" width="100%" alt="深色模式下的收納列，顯示來自專案和資料庫的三個檔案"></a>
+<a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" alt="深色模式下的收納列，顯示來自專案和資料庫的三個檔案" width="100%"></a>
 
-將不同資料夾的檔案加入收納，再一起複製或移動。從收納移除時會保留原始檔案。
+將不同資料夾的檔案拖入收納列，或直接加入選取的項目。切換到目的地後可全選，一起複製或移動。按兩下開啟項目，移出收納時會保留原始檔案。
 
 </td>
 <td width="50%" valign="top">
 
 **遠端檔案抽屜**
 
-<a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" width="100%" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單"></a>
+<a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單" width="100%"></a>
 
-在本機與遠端之間拖放檔案。在遠端位址列按右鍵，即可複製路徑、編輯路徑或貼上並前往。
+從首頁或資料夾開啟遠端窗格，並排瀏覽本機和已連線的裝置、WebDAV 或 SFTP 目錄。縮窄窗格時，類型、大小和日期會移到檔名下方。
 
 </td>
 </tr>
 </table>
 
-## 常用操作
+- **拖放位置**　拖到醒目提示的資料夾時，檔案會存入該資料夾。拖到清單的空白處則存入目前的資料夾。
+- **跨裝置傳輸**　在「裝置與傳輸」管理連線。支援區域網路互傳、掃碼收發，以及上傳到 WebDAV 或 SFTP。傳輸卡片會顯示進度。
+- **遠端路徑**　在遠端位址列按右鍵，可複製、編輯路徑，或選擇「貼上並前往」。窄欄會省略長路徑的中段，複製時仍會取得完整路徑。
 
-- **搜尋與預覽**　按 <kbd>Alt</kbd> + <kbd>Space</kbd> 尋找檔案、文件內文或應用程式。選取檔案後按 <kbd>Space</kbd> 即可預覽支援的格式。
-- **切換與還原分頁**　用 <kbd>Ctrl</kbd> + <kbd>1</kbd> 到 <kbd>8</kbd> 切換頂端分頁，<kbd>Ctrl</kbd> + <kbd>9</kbd> 跳到最後一個。從 **首頁 → 最近關閉** 重新開啟誤關的分頁。
-- **核對檔案變更**　批次重新命名前可預覽新名稱，遇到同名檔案時可並排比較內容。支援復原的操作可從操作記錄還原。
-- **移轉設定**　在 **設定 → 檔案與資料夾 → 備份與安全** 匯出設定，換電腦後可還原書籤、標籤、分頁、外觀與歷史記錄。匯入前會自動備份目前的設定。
+## 選單、書籤與標籤
 
----
+<table>
+<tr>
+<td width="50%" valign="top">
 
-使用可攜版時，請解壓縮至可寫入的資料夾，再執行 <code>filesmate-rust.exe</code>。設定與索引會存放在同一位置的 <code>FilesMateData</code> 資料夾。
+**右鍵選單編輯**
 
-[從原始碼建置 (Rust / GPUI)](docs/build.md) · [參與貢獻](CONTRIBUTING.md) · [回報問題](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [第三方聲明](THIRD-PARTY-NOTICES.md) · [Kubai 圖示授權](crates/desktop/assets/kubai-tag-icons/README.md)
+<a href="docs/screenshots/zh-TW/context-menu-editor.png"><img src="docs/screenshots/zh-TW/context-menu-editor.png" alt="顯示指令與子選單的右鍵選單編輯器" width="100%"></a>
+
+調整指令順序、顯示方式與子選單，把常用操作排在前面。其他擴充指令可從完整的 Windows 右鍵選單開啟。
+
+</td>
+<td width="50%" valign="top">
+
+**工具列配置**
+
+<a href="docs/screenshots/zh-TW/toolbar-layout.png"><img src="docs/screenshots/zh-TW/toolbar-layout.png" alt="工具列配置" width="100%"></a>
+
+重新排列群組與按鈕，修改按鈕名稱時即時預覽，依習慣安排新增、排序和檢視等指令。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**書籤與瀏覽歷程**
+
+<a href="docs/screenshots/zh-TW/bookmarks.png"><img src="docs/screenshots/zh-TW/bookmarks.png" alt="書籤設定中靠左對齊的群組與巢狀資料夾" width="100%"></a>
+
+用多層資料夾整理書籤，把常用位置加到書籤列。管理書籤和瀏覽歷程時，可拖曳框選，或按 <kbd>Alt+A</kbd> 全選篩選後的項目。
+
+</td>
+<td width="50%" valign="top">
+
+**標籤與圖示**
+
+<a href="docs/screenshots/zh-TW/tag-icons.png"><img src="docs/screenshots/zh-TW/tag-icons.png" alt="標籤與圖示" width="100%"></a>
+
+依顏色與類別整理檔案標籤，為各類選擇 Kubai 線條圖示，方便在側欄辨識專案。
+
+</td>
+</tr>
+</table>
+
+## 設定與移轉
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**一般設定與搜尋**
+
+<a href="docs/screenshots/zh-TW/settings-general.png"><img src="docs/screenshots/zh-TW/settings-general.png" alt="一般設定中對齊的啟動選項與首頁開關" width="100%"></a>
+
+設定啟動位置、還原上次工作階段，或調整首頁顯示的內容。設定搜尋會顯示項目所屬的類別，選取結果即可跳到對應的控制項。
+
+</td>
+<td width="50%" valign="top">
+
+**匯出與匯入設定**
+
+<a href="docs/screenshots/zh-TW/profile-backup.png"><img src="docs/screenshots/zh-TW/profile-backup.png" alt="匯出與匯入設定" width="100%"></a>
+
+從 **設定 → 檔案與資料夾 → 備份與安全** 匯出設定。換電腦後可還原偏好設定、書籤、檔案標籤、分割窗格、佈景主題和歷程記錄。
+
+</td>
+</tr>
+</table>
+
+**系統檔案對話框助手**　開啟後，支援的應用程式可使用 FilesMate 開啟檔案、另存新檔和選擇資料夾。助手會沿用應用程式指定的位置和檔案類型篩選條件，也可以切回 Windows 對話方塊。
+
+**匯入前備份**　FilesMate 會先備份本機的原始設定。登入認證、裝置配對和 Windows 授權由各台電腦分別管理。
+
+## 下載與建置
+
+適用於 **Windows 11 x64**。
+
+- **安裝版** · 執行發行頁面中的 Windows x64 `.exe` 安裝程式。
+- **可攜版** · 將 `*-Portable-x64.zip` 解壓縮到可寫入的資料夾，再開啟 `filesmate-rust.exe`。設定與搜尋索引會儲存在同一位置的 `FilesMateData` 資料夾。
+
+FilesMate 以 Rust 開發，透過 GPUI 提供 GPU 加速介面。
+
+[下載最新版](https://github.com/DieDust/FilesMate/releases/latest) · [從原始碼建置（英文）](docs/build.md) · [版本說明](release-notes/0.1.0-test-beta.20261212.polish390.md#繁體中文)
+
+## 致謝
+
+標籤圖示選擇器收錄 1,285 個 Kubai 線條圖示。儲存庫包含各圖示的 SVG 原始檔及 MIT 授權條款。
+
+[圖示原始檔與授權（英文）](crates/desktop/assets/kubai-tag-icons/README.md)
+
+[Apache-2.0](LICENSE) · [第三方授權聲明（英文）](THIRD-PARTY-NOTICES.md) · [參與貢獻（英文）](CONTRIBUTING.md) · [回報問題](https://github.com/DieDust/FilesMate/issues)

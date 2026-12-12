@@ -2,7 +2,7 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search and remote transfers.</p>
+<p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search, Quick Preview and device transfers.</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">Installer</a></strong> ·
@@ -16,9 +16,142 @@
   <img src="docs/screenshots/en-US/advanced-tabs.png" width="100%" alt="Projects and Library side by side, each with its own pinned folder tab">
 </picture>
 
-## Work in two folders at once
+<p align="center"><a href="#folder-tabs-and-split-panes">Tabs &amp; panes</a> · <a href="#global-search-and-launcher">Search</a> · <a href="#skins">Skins</a> · <a href="#work-with-files">File tools</a> · <a href="#collection-and-remote-transfers">Transfers</a> · <a href="#menus-bookmarks-and-tags">Customization</a> · <a href="#settings-and-migration">Settings</a> · <a href="#download-and-build">Download</a></p>
 
-Turn on **Advanced tabs** in **Settings → General → Windows and tabs**. Switch projects on the left while keeping reference files open on the right. Rename the top tab and each pane’s tabs independently. Your names return when you restore the session.
+## Folder tabs and split panes
+
+Switch projects on the left and keep reference material open on the right. Enable **Advanced tabs** in **Settings → General → Windows and tabs** for separate folder tabs in a two- or three-pane layout. Give the top tab and each pane’s tabs their own names. FilesMate remembers those names when it restores the session.
+
+- **Pin a folder.** Pinned tabs stay first and return to their own pane when you reopen it. Opening another folder from a pinned tab creates a new tab. Hold <kbd>Ctrl</kbd> as you open any folder to do the same.
+- **Duplicate or move a tab.** Double-click a blank spot on a pane’s tab strip to duplicate its current folder tab. Drag ordinary tabs between panes or windows. Hover over a tab while dragging to switch to it.
+- **Switch and reopen tabs.** Use <kbd>Ctrl+1</kbd> through <kbd>Ctrl+8</kbd> for the first eight top tabs and <kbd>Ctrl+9</kbd> for the last. Home has separate switches for **Most recently used** and **Recently closed**. Select a closed tab to reopen it.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Tab strip menu**
+
+<a href="docs/screenshots/en-US/tab-context-menu.png"><img src="docs/screenshots/en-US/tab-context-menu.png" alt="Tab and window commands in the top tab strip context menu" width="100%"></a>
+
+Right-click a tab to pin it, rename it or restore its default name. Right-click beyond the plus button for tab and window commands, including closing unpinned tabs idle for at least five minutes.
+
+</td>
+<td width="50%" valign="top">
+
+**Address bar and navigation**
+
+<a href="docs/screenshots/en-US/address-bar.png"><img src="docs/screenshots/en-US/address-bar.png" alt="Address bar and navigation" width="100%"></a>
+
+Press <kbd>Ctrl+L</kbd> to edit the full path or paste a location. Use the mouse side buttons to go back and forward in the active pane. You can also enable a double-click on empty space to go up one level.
+
+</td>
+</tr>
+</table>
+
+## Global search and launcher
+
+Remember a sentence but forgot the filename? Search document text, filenames or both. Global search highlights matching passages in supported documents so you can pick the right result before opening it.
+
+<a href="docs/screenshots/en-US/global-search.png"><img src="docs/screenshots/en-US/global-search.png" alt="Global search with filename matches and highlighted excerpts from matching documents" width="100%"></a>
+
+**Local drives and NAS.** The file manager and launcher share an NTFS filename index and a local content index. They reuse indexed text across queries and restarts. You can search indexed filenames on SMB shares and mapped drives while offline. FilesMate checks the actual path when you open a result.
+
+**Launcher.** Press <kbd>Alt+Space</kbd> to find files, document text and installed apps. Press <kbd>Enter</kbd> to open the selected result or <kbd>Space</kbd> to preview a supported file. With nothing selected, both keys act on the first result.
+
+<p align="center"><a href="docs/screenshots/en-US/launcher-search.png"><img src="docs/screenshots/en-US/launcher-search.png" alt="Launcher search results with the Space key hint for Quick Preview" width="530"></a></p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Command palette**
+
+<a href="docs/screenshots/en-US/command-palette.png"><img src="docs/screenshots/en-US/command-palette.png" alt="Command palette" width="100%"></a>
+
+Press <kbd>Ctrl+K</kbd> and type an action. Open a terminal in the current folder, copy a full path, switch layouts or calculate a checksum.
+
+</td>
+<td width="50%" valign="top">
+
+**Go to a folder**
+
+<a href="docs/screenshots/en-US/quick-jump.png"><img src="docs/screenshots/en-US/quick-jump.png" alt="Go to a folder" width="100%"></a>
+
+Press <kbd>Ctrl+J</kbd> to find frequent folders. Filter by `#tag` or `@bookmark`. Press <kbd>Enter</kbd> to go there or <kbd>Ctrl+Enter</kbd> to open a new tab.
+
+</td>
+</tr>
+</table>
+
+## Skins
+
+From bottom left to top right, **Windows 11 colors** pairs charcoal with blue, **Warm Paper** uses brown controls on ivory, **Grove** highlights deep green with mint, and **Mist Blue** tints the tabs and sidebar pale blue. Choose a name below to see the full window.
+
+<a href="docs/screenshots/en-US/skins.png"><img src="docs/screenshots/en-US/skins.png" alt="Four skins in a single window, divided diagonally from the top left" width="100%"></a>
+
+[Windows 11 dark](docs/screenshots/en-US/skin-explorer-dark.png) · [Warm Paper light](docs/screenshots/en-US/skin-warm-paper-light.png) · [Grove dark](docs/screenshots/en-US/skin-grove-dark.png) · [Mist Blue light](docs/screenshots/en-US/skin-mist-blue-light.png) · [Mist Blue dark](docs/screenshots/en-US/skin-mist-blue-dark.png) · [Warm Paper dark](docs/screenshots/en-US/skin-warm-paper-dark.png)
+
+In **Settings → Appearance**, choose more skins, edit light and dark colors, select fonts and adjust text size or interface scale. Pick a window material, change the opacity, add a background image or adjust the blur. Folder transitions have their own switch.
+
+## Work with files
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Quick Preview**
+
+<a href="docs/screenshots/en-US/quick-preview.png"><img src="docs/screenshots/en-US/quick-preview.png" alt="A rendered Markdown document with an outline in Quick Preview" width="100%"></a>
+
+Press <kbd>Space</kbd> to preview documents, images, audio and video. Use the outline to navigate Markdown or the thumbnails to move through a PDF. Press <kbd>Alt+P</kbd> for the preview pane.
+
+</td>
+<td width="50%" valign="top">
+
+**Batch rename**
+
+<a href="docs/screenshots/en-US/batch-rename.png"><img src="docs/screenshots/en-US/batch-rename.png" alt="Original filenames and proposed numbered names in the batch rename panel" width="100%"></a>
+
+Set the numbering and naming rules, then compare each original filename with its proposed replacement before applying the changes.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Find locking processes**
+
+<a href="docs/screenshots/en-US/lock-owners.png"><img src="docs/screenshots/en-US/lock-owners.png" alt="An expanded locking process and its open paths" width="100%"></a>
+
+When a file will not move or delete, see which processes have it open. Expand a process to inspect file and folder paths before requesting a lock release.
+
+</td>
+<td width="50%" valign="top">
+
+**Tree view**
+
+<a href="docs/screenshots/en-US/tree-view.png"><img src="docs/screenshots/en-US/tree-view.png" alt="A nested folder tree with continuous guide lines" width="100%"></a>
+
+Expand nested folders in the file list without losing your place. Turn the guide lines between levels on or off in settings.
+
+</td>
+</tr>
+</table>
+
+- **Images and media.** Scroll to switch images in a folder, skipping other file types. Hold <kbd>Ctrl</kbd> and scroll to zoom. Audio and video previews include a playlist for the current folder.
+- **Archives.** Inspect the contents of a ZIP in Quick Preview before choosing where to extract it.
+- **Checksums.** Compute MD5, SHA-1, SHA-256 or SHA-512 and compare the result with a value from the publisher.
+
+### Compare files and undo replacements
+
+When a batch copy encounters a matching filename, inspect each conflict and compare the old and new text side by side. Skip, replace or keep both copies. Copying within the same folder creates a numbered duplicate.
+
+<p align="center"><a href="docs/screenshots/en-US/file-conflicts.png"><img src="docs/screenshots/en-US/file-conflicts.png" alt="A same-name conflict showing a batch list and a side-by-side text comparison" width="710"></a></p>
+
+Operation history shows the outcome for each item and lets you undo supported replacements. Tabs saved when you exit stay out of the list of manual closures.
+
+## Collection and remote transfers
 
 <table>
 <tr>
@@ -26,32 +159,116 @@ Turn on **Advanced tabs** in **Settings → General → Windows and tabs**. Swit
 
 **Collection**
 
-<a href="docs/screenshots/en-US/collection.png"><img src="docs/screenshots/en-US/collection.png" width="100%" alt="Collection in dark mode with files from Projects and Library"></a>
+<a href="docs/screenshots/en-US/collection.png"><img src="docs/screenshots/en-US/collection.png" alt="Collection in dark mode with files from Projects and Library" width="100%"></a>
 
-Collect files from several folders and copy or move them together. Removing a file from Collection leaves the original in place.
+Drag in files from several folders or add the current selection. Go to the destination, select all and copy or move the group. Double-click an item to open it. Removing it from Collection leaves the original in place.
 
 </td>
 <td width="50%" valign="top">
 
 **Remote Drawer**
 
-<a href="docs/screenshots/en-US/remote-drawer.png"><img src="docs/screenshots/en-US/remote-drawer.png" width="100%" alt="Local files next to a WebDAV folder with the remote address menu open"></a>
+<a href="docs/screenshots/en-US/remote-drawer.png"><img src="docs/screenshots/en-US/remote-drawer.png" alt="Local files next to a WebDAV folder with the remote address menu open" width="100%"></a>
 
-Drag files between your PC and a remote folder. Right-click the remote address bar to copy or edit a path, or choose **Paste and go**.
+Open a remote pane from Home or a folder. Browse a connected device, WebDAV or SFTP alongside local files. In a narrow pane, type, size and date move below the filename.
 
 </td>
 </tr>
 </table>
 
-## Everyday tasks
+- **Drop targets.** Drop on a highlighted folder to put files inside it. Drop on empty space to use the current directory.
+- **Device transfers.** Manage connections in **Devices & Transfer**. Send files over the local network, use a QR code to send or receive files, or upload to WebDAV or SFTP. Transfer cards show progress.
+- **Remote paths.** Right-click the address bar to copy or edit a path, or choose **Paste and go**. Narrow panes shorten the middle of long paths on screen. Copy still gives you the full path.
 
-- **Search** filenames, document text and apps with <kbd>Alt</kbd> + <kbd>Space</kbd>. Press <kbd>Space</kbd> to **preview** a supported file.
-- **Switch tabs** with <kbd>Ctrl</kbd> + <kbd>1</kbd> through <kbd>8</kbd> for the first eight tabs and <kbd>Ctrl</kbd> + <kbd>9</kbd> for the last. Reopen a tab from **Home → Recently closed**.
-- **Preview batch renames** and compare files with the same name side by side. You can undo supported actions from the history.
-- **Export your profile** from **Settings → Files and folders → Backup and safety**. Restore bookmarks, tags, tabs, themes and history on the new PC. FilesMate backs up the current profile before importing.
+## Menus, bookmarks, and tags
 
----
+<table>
+<tr>
+<td width="50%" valign="top">
 
-For portable use, extract the ZIP to a writable folder and run <code>filesmate-rust.exe</code>. Settings and search indexes stay in <code>FilesMateData</code> beside the app.
+**Context menu editor**
 
-[Build from source (Rust / GPUI)](docs/build.md) · [Contribute](CONTRIBUTING.md) · [Report an issue](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [Kubai icon license](crates/desktop/assets/kubai-tag-icons/README.md)
+<a href="docs/screenshots/en-US/context-menu-editor.png"><img src="docs/screenshots/en-US/context-menu-editor.png" alt="The context menu editor with commands and submenus" width="100%"></a>
+
+Reorder commands, hide items and group actions in submenus. Open the full Windows context menu for extension commands.
+
+</td>
+<td width="50%" valign="top">
+
+**Toolbar layout**
+
+<a href="docs/screenshots/en-US/toolbar-layout.png"><img src="docs/screenshots/en-US/toolbar-layout.png" alt="Toolbar layout" width="100%"></a>
+
+Reorder groups and individual buttons. Preview changes to button labels as you type and keep your preferred commands within reach.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Bookmarks and history**
+
+<a href="docs/screenshots/en-US/bookmarks.png"><img src="docs/screenshots/en-US/bookmarks.png" alt="Bookmark settings with left-aligned groups and nested folders" width="100%"></a>
+
+Nest bookmark folders and put frequent locations on the bookmark bar. Drag to select a group in bookmarks or access history, or press <kbd>Alt+A</kbd> to select the filtered list.
+
+</td>
+<td width="50%" valign="top">
+
+**Tags and icons**
+
+<a href="docs/screenshots/en-US/tag-icons.png"><img src="docs/screenshots/en-US/tag-icons.png" alt="Tags and icons" width="100%"></a>
+
+Organize file tags by category and color. Assign a Kubai line icon to each category to distinguish projects in the sidebar.
+
+</td>
+</tr>
+</table>
+
+## Settings and migration
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**General settings and search**
+
+<a href="docs/screenshots/en-US/settings-general.png"><img src="docs/screenshots/en-US/settings-general.png" alt="General settings with aligned startup choices and Home switches" width="100%"></a>
+
+Choose where to start, restore a session or change what appears on Home. Settings search shows each match with its category. Select a result to jump straight to the control.
+
+</td>
+<td width="50%" valign="top">
+
+**Export and import a profile**
+
+<a href="docs/screenshots/en-US/profile-backup.png"><img src="docs/screenshots/en-US/profile-backup.png" alt="Export and import a profile" width="100%"></a>
+
+Open **Settings → Files and folders → Backup and safety** to export your profile. Restore preferences, bookmarks, file tags, pane layouts, skins and history on another PC.
+
+</td>
+</tr>
+</table>
+
+**System file dialog helper.** Use FilesMate for Open, Save As and folder selection in supported apps. The helper carries over the starting location and file type filters. You can switch back to the Windows dialog.
+
+**Backup before import.** FilesMate saves a copy of the current profile first. Sign-in credentials, device pairings and Windows permissions stay on each PC.
+
+## Download and build
+
+FilesMate runs on **Windows 11 x64**.
+
+- **Installer** · Run the Windows x64 `.exe` attached to the release.
+- **Portable** · Extract `*-Portable-x64.zip` to a writable folder and open `filesmate-rust.exe`. Settings and the search index stay in the adjacent `FilesMateData` folder.
+
+FilesMate is written in Rust and uses GPUI for GPU-accelerated rendering.
+
+[Download the latest release](https://github.com/DieDust/FilesMate/releases/latest) · [Build from source](docs/build.md) · [Release notes](release-notes/0.1.0-test-beta.20261212.polish390.md#english)
+
+## Credits
+
+The tag picker includes 1,285 Kubai line icons. Their individual SVG sources and MIT license are included in the repository.
+
+[Tag icon sources and license](crates/desktop/assets/kubai-tag-icons/README.md)
+
+[Apache-2.0](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [Contributing](CONTRIBUTING.md) · [Report an issue](https://github.com/DieDust/FilesMate/issues)

@@ -2,7 +2,7 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a></p>
 
-<p align="center">Windows 11 x64 开源文件管理器，支持独立分栏、全文搜索和远程传输。</p>
+<p align="center">Windows 11 x64 开源文件管理器，支持独立分栏、全文搜索、快速预览和跨设备传输。</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">下载安装版</a></strong> ·
@@ -16,9 +16,142 @@
   <img src="docs/screenshots/zh-CN/advanced-tabs.png" width="100%" alt="项目与资料库并排显示，每栏都有独立的文件夹标签页">
 </picture>
 
-## 并排整理文件
+<p align="center"><a href="#分栏与文件夹标签页">分栏与标签页</a> · <a href="#全局搜索与启动器">搜索与启动器</a> · <a href="#内置皮肤">皮肤</a> · <a href="#文件工具">文件工具</a> · <a href="#收纳与远程传输">收纳与传输</a> · <a href="#菜单书签与标签">菜单与书签</a> · <a href="#设置与配置迁移">设置与迁移</a> · <a href="#下载与构建">下载</a></p>
 
-在 **设置 → 常规 → 窗口与标签页** 开启**高级标签页**。在左栏切换项目时，右栏可以一直显示参考资料。顶部标签和栏内标签可以分别改名，恢复上次会话时会保留名称。
+## 分栏与文件夹标签页
+
+左栏切换项目，右栏保留参考资料。在 **设置 → 常规 → 窗口与标签页** 开启 **高级标签页**，双栏、三栏就能各自保留一组文件夹。顶部标签和栏内标签可以独立改名，恢复上次会话时会保留这些名称。
+
+- **固定与新开**　固定的文件夹排在本栏最前，重新展开时回到原栏。从固定标签进入其他文件夹会另开标签。按住 <kbd>Ctrl</kbd> 打开文件夹也能另开标签。
+- **复制与移动**　双击栏内标签栏的空白处，复制当前文件夹标签。普通标签可以拖到其他分栏或窗口，拖动时悬停在目标标签上即可切换。
+- **切换与找回**　<kbd>Ctrl+1</kbd> 至 <kbd>Ctrl+8</kbd> 切换到对应的顶部标签，<kbd>Ctrl+9</kbd> 跳到最后一个。主页的「最近使用」和「最近关闭」可分别开关，点选关闭过的标签即可重新打开。
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**标签栏右键菜单**
+
+<a href="docs/screenshots/zh-CN/tab-context-menu.png"><img src="docs/screenshots/zh-CN/tab-context-menu.png" alt="顶部标签栏右键菜单中的标签页和窗口操作" width="100%"></a>
+
+右键点击标签可以固定、改名或恢复默认名称。在加号右边的空白处打开菜单，还能按组管理标签和窗口，一次关闭闲置至少五分钟的未固定标签。
+
+</td>
+<td width="50%" valign="top">
+
+**地址栏与导航**
+
+<a href="docs/screenshots/zh-CN/address-bar.png"><img src="docs/screenshots/zh-CN/address-bar.png" alt="地址栏与导航" width="100%"></a>
+
+按 <kbd>Ctrl+L</kbd> 编辑完整路径，或粘贴地址直接前往。鼠标侧键在当前分栏的历史中前进、后退，也可设置双击文件列表空白处返回上一级。
+
+</td>
+</tr>
+</table>
+
+## 全局搜索与启动器
+
+只记得文档里的一句话时，可以直接搜正文。也可以只搜文件名，或同时搜索两者。结果会高亮显示受支持文档中的匹配段落，方便在打开前判断是哪一份。
+
+<a href="docs/screenshots/zh-CN/global-search.png"><img src="docs/screenshots/zh-CN/global-search.png" alt="全局搜索同时显示文件名匹配和高亮的正文命中片段" width="100%"></a>
+
+**本地盘与 NAS**　文件管理器和启动器共用本地 NTFS 文件名索引与正文索引。更换关键词、重启后都能复用已索引的内容。SMB 共享和映射盘离线时仍可查找已索引的文件名，打开文件时会核对实际路径。
+
+**启动器**　按 <kbd>Alt+Space</kbd> 查找文件、文档正文和已安装的应用。按 <kbd>Enter</kbd> 打开所选结果，按 <kbd>Space</kbd> 预览支持的文件。没有选中时，操作作用于第一项。
+
+<p align="center"><a href="docs/screenshots/zh-CN/launcher-search.png"><img src="docs/screenshots/zh-CN/launcher-search.png" alt="启动器的搜索结果和空格预览提示" width="530"></a></p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**命令面板**
+
+<a href="docs/screenshots/zh-CN/command-palette.png"><img src="docs/screenshots/zh-CN/command-palette.png" alt="命令面板" width="100%"></a>
+
+按 <kbd>Ctrl+K</kbd> 输入操作名。在当前文件夹打开终端、复制完整路径、切换分栏或计算校验值，都可以在这里完成。
+
+</td>
+<td width="50%" valign="top">
+
+**常用目录直达**
+
+<a href="docs/screenshots/zh-CN/quick-jump.png"><img src="docs/screenshots/zh-CN/quick-jump.png" alt="常用目录直达" width="100%"></a>
+
+按 <kbd>Ctrl+J</kbd> 搜索常用目录。输入 `#标签名` 或 `@书签名` 缩小范围，按 <kbd>Enter</kbd> 跳转，按 <kbd>Ctrl+Enter</kbd> 在新标签中打开。
+
+</td>
+</tr>
+</table>
+
+## 内置皮肤
+
+从左下到右上，**Windows 11 原版配色**用深灰衬托蓝色高亮，**暖纸**搭配米白底色和棕色按钮，**青林**用墨绿底色配薄荷绿选区，**雾蓝**以淡蓝区分标签和侧栏。点击下方名称可查看完整窗口。
+
+<a href="docs/screenshots/zh-CN/skins.png"><img src="docs/screenshots/zh-CN/skins.png" alt="同一窗口的四款皮肤从左上角沿斜线分区展示" width="100%"></a>
+
+[Windows 11 深色](docs/screenshots/zh-CN/skin-explorer-dark.png) · [暖纸浅色](docs/screenshots/zh-CN/skin-warm-paper-light.png) · [青林深色](docs/screenshots/zh-CN/skin-grove-dark.png) · [雾蓝浅色](docs/screenshots/zh-CN/skin-mist-blue-light.png) · [雾蓝深色](docs/screenshots/zh-CN/skin-mist-blue-dark.png) · [暖纸深色](docs/screenshots/zh-CN/skin-warm-paper-dark.png)
+
+在 **设置 → 外观** 中选择更多皮肤，分别调整深浅模式配色、字体、字号和界面缩放。还可以选择窗口材质，调整透明度、背景图片和模糊程度，单独开关文件夹切换动画。
+
+## 文件工具
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**快速预览**
+
+<a href="docs/screenshots/zh-CN/quick-preview.png"><img src="docs/screenshots/zh-CN/quick-preview.png" alt="快速预览中带目录的 Markdown 文档" width="100%"></a>
+
+按 <kbd>Space</kbd> 查看文档、图片、音频和视频。阅读 Markdown 时可按目录跳转，查看 PDF 时可点缩略图翻页。按 <kbd>Alt+P</kbd> 打开右侧预览面板。
+
+</td>
+<td width="50%" valign="top">
+
+**批量重命名**
+
+<a href="docs/screenshots/zh-CN/batch-rename.png"><img src="docs/screenshots/zh-CN/batch-rename.png" alt="批量重命名里的原名和编号后的拟定名称" width="100%"></a>
+
+先设置编号与命名规则，对照原文件名和拟定名称，确认后再应用到所选文件。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**谁在占用**
+
+<a href="docs/screenshots/zh-CN/lock-owners.png"><img src="docs/screenshots/zh-CN/lock-owners.png" alt="展开占用进程后显示的文件路径列表" width="100%"></a>
+
+遇到文件无法移动或删除时，查看哪些进程打开了文件或文件夹。展开进程核对路径，再决定是否请求解除占用。
+
+</td>
+<td width="50%" valign="top">
+
+**文件树**
+
+<a href="docs/screenshots/zh-CN/tree-view.png"><img src="docs/screenshots/zh-CN/tree-view.png" alt="带有连续连接线的多层文件树" width="100%"></a>
+
+在当前列表中逐层展开文件夹，保留上下文。可以在设置中开关各层之间的连接线。
+
+</td>
+</tr>
+</table>
+
+- **图片与媒体**　滚轮切换同目录图片，自动跳过其他文件。按住 <kbd>Ctrl</kbd> 滚动可缩放。音视频预览支持同目录播放列表。
+- **压缩包**　在快速预览中查看 ZIP 内容，再选择解压到哪里。
+- **文件校验**　计算 MD5、SHA-1、SHA-256 或 SHA-512，粘贴发布方提供的校验值进行比对。
+
+### 同名文件对比与撤销
+
+批量复制遇到同名文件时，逐项检查冲突，左右对照新旧文本，再决定跳过、替换或保留两份。在同一目录复制时会自动生成带编号的副本。
+
+<p align="center"><a href="docs/screenshots/zh-CN/file-conflicts.png"><img src="docs/screenshots/zh-CN/file-conflicts.png" alt="同名项目清单和文本新旧双栏对照" width="710"></a></p>
+
+操作记录按项目保留结果，支持撤销的替换可以在这里还原。关闭窗口时为下次会话保留的标签不会计为手动关闭。
+
+## 收纳与远程传输
 
 <table>
 <tr>
@@ -26,32 +159,116 @@
 
 **收纳**
 
-<a href="docs/screenshots/zh-CN/collection.png"><img src="docs/screenshots/zh-CN/collection.png" width="100%" alt="深色模式下，收纳栏列出了来自项目和资料库的三个文件"></a>
+<a href="docs/screenshots/zh-CN/collection.png"><img src="docs/screenshots/zh-CN/collection.png" alt="深色模式下，收纳栏列出了来自项目和资料库的三个文件" width="100%"></a>
 
-把不同目录的文件加入收纳，再一起复制或移动。移出收纳不会删除原文件。
+把不同目录的文件拖到收纳栏，或点「加入所选」。切到目标目录后可全选并一起复制或移动。双击打开项目，移出收纳会保留原文件。
 
 </td>
 <td width="50%" valign="top">
 
 **远端文件抽屉**
 
-<a href="docs/screenshots/zh-CN/remote-drawer.png"><img src="docs/screenshots/zh-CN/remote-drawer.png" width="100%" alt="本地项目与 WebDAV 目录并排显示，右键菜单提供复制路径、编辑路径和粘贴并转向"></a>
+<a href="docs/screenshots/zh-CN/remote-drawer.png"><img src="docs/screenshots/zh-CN/remote-drawer.png" alt="本地项目与 WebDAV 目录并排显示，右键菜单提供复制路径、编辑路径和粘贴并转向" width="100%"></a>
 
-在本地与远端之间拖放文件。右键点击远程地址栏，可以复制路径、编辑路径或粘贴并转向。
+从主页或文件夹打开远端分栏，并排浏览本机与已连接的设备、WebDAV 或 SFTP 目录。栏宽不足时，类型、大小和日期会移到文件名下方。
 
 </td>
 </tr>
 </table>
 
-## 常用操作
+- **拖放落点**　拖到高亮的文件夹时存进该文件夹，拖到列表留白处则存入当前目录。
+- **跨设备传输**　在「设备与传输」中管理连接。支持局域网互传、扫码收发，以及上传到 WebDAV 或 SFTP。传输卡片显示进度。
+- **远程路径**　右键点击远程地址栏可复制、编辑路径，或选择「粘贴并转向」。长路径在窄栏中省略中间部分，复制时仍得到完整路径。
 
-- **搜索和预览**　按 <kbd>Alt</kbd> + <kbd>Space</kbd> 查找文件、文档正文或应用。选中文件后按 <kbd>Space</kbd> 预览支持的格式。
-- **切换和恢复标签**　用 <kbd>Ctrl</kbd> + <kbd>1</kbd> 至 <kbd>8</kbd> 切换顶部标签，<kbd>Ctrl</kbd> + <kbd>9</kbd> 跳到最后一个。从 **主页 → 最近关闭** 找回误关的标签。
-- **核对文件改动**　批量改名前预览新名称，遇到同名文件时并排比较内容。支持撤销的操作可在操作记录中还原。
-- **迁移配置**　在 **设置 → 文件与文件夹 → 备份与安全** 导出配置，换机后可恢复书签、标签、会话、皮肤和历史记录。导入前会自动备份当前配置。
+## 菜单、书签与标签
 
----
+<table>
+<tr>
+<td width="50%" valign="top">
 
-使用便携版时，解压到可写目录，运行 <code>filesmate-rust.exe</code>。设置和索引保存在旁边的 <code>FilesMateData</code> 目录。
+**右键菜单编辑**
 
-[源码构建 (Rust / GPUI)](docs/build.md) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [Kubai 图标许可](crates/desktop/assets/kubai-tag-icons/README.md)
+<a href="docs/screenshots/zh-CN/context-menu-editor.png"><img src="docs/screenshots/zh-CN/context-menu-editor.png" alt="显示命令和子菜单的右键菜单编辑器" width="100%"></a>
+
+调整命令的顺序、可见性和子菜单结构，把常用操作放在前面。需要扩展命令时可打开完整 Windows 右键菜单。
+
+</td>
+<td width="50%" valign="top">
+
+**工具栏布局**
+
+<a href="docs/screenshots/zh-CN/toolbar-layout.png"><img src="docs/screenshots/zh-CN/toolbar-layout.png" alt="工具栏布局" width="100%"></a>
+
+重新排列分组和按钮，修改按钮名称时实时预览，按自己的习惯安排新建、排序和视图等入口。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**书签与访问历史**
+
+<a href="docs/screenshots/zh-CN/bookmarks.png"><img src="docs/screenshots/zh-CN/bookmarks.png" alt="书签设置中左对齐的一级分类与嵌套文件夹" width="100%"></a>
+
+用多级文件夹整理书签，把常用位置放到书签栏。管理书签和访问历史时可以拖动框选，按 <kbd>Alt+A</kbd> 全选筛选结果。
+
+</td>
+<td width="50%" valign="top">
+
+**标签与图标**
+
+<a href="docs/screenshots/zh-CN/tag-icons.png"><img src="docs/screenshots/zh-CN/tag-icons.png" alt="标签与图标" width="100%"></a>
+
+用颜色和分类整理文件标签。为每类选一个 Kubai 线条图标，便于从侧栏辨认不同项目。
+
+</td>
+</tr>
+</table>
+
+## 设置与配置迁移
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**常规设置与搜索**
+
+<a href="docs/screenshots/zh-CN/settings-general.png"><img src="docs/screenshots/zh-CN/settings-general.png" alt="常规设置中对齐显示的启动选项和主页开关" width="100%"></a>
+
+设置启动位置、恢复上次会话，或调整主页显示的内容。搜索设置时，结果会显示所属分类，选中后可直接跳转到对应控件。
+
+</td>
+<td width="50%" valign="top">
+
+**配置导入与导出**
+
+<a href="docs/screenshots/zh-CN/profile-backup.png"><img src="docs/screenshots/zh-CN/profile-backup.png" alt="配置导入与导出" width="100%"></a>
+
+在 **设置 → 文件与文件夹 → 备份与安全** 导出配置。换电脑后可恢复设置、书签、文件标签、分栏会话、皮肤和历史记录。
+
+</td>
+</tr>
+</table>
+
+**系统文件对话框助手**　开启后，受支持应用的打开、另存为和选择文件夹窗口可以使用 FilesMate。助手沿用应用指定的位置和文件类型筛选，也可以随时切回 Windows 对话框。
+
+**导入前备份**　FilesMate 会先备份本机原配置。登录凭证、设备配对和 Windows 授权由各台电脑分别管理。
+
+## 下载与构建
+
+适用于 **Windows 11 x64**。
+
+- **安装版** · 运行发布页中的 Windows x64 `.exe` 安装程序。
+- **便携版** · 将 `*-Portable-x64.zip` 解压到可写入的文件夹，打开 `filesmate-rust.exe`。设置和搜索索引保存在同目录的 `FilesMateData` 文件夹中。
+
+FilesMate 使用 Rust 开发，通过 GPUI 提供 GPU 加速界面。
+
+[下载最新版](https://github.com/DieDust/FilesMate/releases/latest) · [从源码构建](docs/build.md) · [版本说明](release-notes/0.1.0-test-beta.20261212.polish390.md#简体中文)
+
+## 致谢
+
+标签图标选择器内置了 1,285 个 Kubai 线条图标。仓库包含各图标的 SVG 源文件和 MIT 许可证。
+
+[图标源文件与许可证](crates/desktop/assets/kubai-tag-icons/README.md)
+
+[Apache-2.0](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md) · [参与贡献](CONTRIBUTING.md) · [反馈问题](https://github.com/DieDust/FilesMate/issues)

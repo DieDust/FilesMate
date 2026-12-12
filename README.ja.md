@@ -2,7 +2,7 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <strong>日本語</strong></p>
 
-<p align="center">Windows 11 x64 向けのオープンソースのファイルマネージャー。分割表示、全文検索、リモート転送に対応しています。</p>
+<p align="center">分割ペイン、全文検索、クイックプレビュー、デバイス間転送に対応した Windows 11 x64 用のオープンソースのファイルマネージャー。</p>
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">インストーラー</a></strong> ·
@@ -16,9 +16,142 @@
   <img src="docs/screenshots/ja-JP/advanced-tabs.png" width="100%" alt="企画と資料室を左右に並べ、各ペインにフォルダータブを固定した画面">
 </picture>
 
-## フォルダーを並べて作業する
+<p align="center"><a href="#分割ペインとフォルダータブ">ペインとタブ</a> · <a href="#全体検索とランチャー">検索</a> · <a href="#テーマ">テーマ</a> · <a href="#ファイル操作">ファイル操作</a> · <a href="#コレクションとリモート転送">転送</a> · <a href="#メニューとブックマークとタグ">カスタマイズ</a> · <a href="#設定と移行">設定の移行</a> · <a href="#ダウンロードとビルド">ダウンロード</a></p>
 
-**設定 → 全般 → ウィンドウとタブ** で **高度なタブ機能** を有効にすると、右側に資料を開いたまま、左側で作業中のフォルダーを切り替えられます。上部のタブと各ペインのタブには個別に名前を付けられ、セッションを復元すると名前も戻ります。
+## 分割ペインとフォルダータブ
+
+右側に資料を開いたまま、左側で作業中のフォルダーを切り替えられます。**設定 → 全般 → ウィンドウとタブ** で **高度なタブ機能** を有効にすると、2 分割でも 3 分割でもペインごとにタブを使えます。上部のタブとペイン内のタブには個別に名前を付けられ、セッションの復元時に名前も戻ります。
+
+- **固定と新規タブ**　固定したタブは各ペインの先頭に並び、ペインを開き直すと元の位置に戻ります。固定タブから別のフォルダーを開くか、<kbd>Ctrl</kbd> を押しながらフォルダーを開くと、新しいタブに表示されます。
+- **複製と移動**　ペインのタブバーの空白をダブルクリックすると、表示中のフォルダータブを複製できます。通常のタブは別のペインやウィンドウにドラッグできます。ドラッグ中にタブの上で少し待つと、そのタブに切り替わります。
+- **切り替えと復元**　<kbd>Ctrl+1</kbd> ～ <kbd>Ctrl+8</kbd> で先頭から 8 番目までのタブに、<kbd>Ctrl+9</kbd> で最後のタブに移動します。ホームの「最近使用したタブ」と「最近閉じたタブ」は個別に表示でき、閉じたタブを選ぶと開き直せます。
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**タブバーの右クリックメニュー**
+
+<a href="docs/screenshots/ja-JP/tab-context-menu.png"><img src="docs/screenshots/ja-JP/tab-context-menu.png" alt="上部のタブバーに表示されたタブとウィンドウの操作メニュー" width="100%"></a>
+
+タブを右クリックして固定、名前の変更、既定名への復元ができます。プラスボタンの右側ではタブとウィンドウの操作が分かれており、5 分以上使っていない未固定のタブをまとめて閉じられます。
+
+</td>
+<td width="50%" valign="top">
+
+**アドレスバーと移動**
+
+<a href="docs/screenshots/ja-JP/address-bar.png"><img src="docs/screenshots/ja-JP/address-bar.png" alt="アドレスバーと移動" width="100%"></a>
+
+<kbd>Ctrl+L</kbd> でパス全体を編集したり、移動先を貼り付けたりできます。マウスのサイドボタンで現在のペインの履歴を前後に移動できます。一覧の空白をダブルクリックして上の階層に戻る設定もあります。
+
+</td>
+</tr>
+</table>
+
+## 全体検索とランチャー
+
+ファイル名を忘れても、覚えている一文から探せます。ファイル名、文書の本文、またはその両方を検索すると、対応する文書の抜粋に一致箇所が強調表示されます。
+
+<a href="docs/screenshots/ja-JP/global-search.png"><img src="docs/screenshots/ja-JP/global-search.png" alt="ファイル名の一致と強調表示された本文の抜粋が並ぶ全体検索の結果" width="100%"></a>
+
+**ローカルドライブと NAS**　ファイルマネージャーとランチャーは NTFS のファイル名インデックスとローカルの本文インデックスを共有します。検索語を変えた場合や再起動後も登録済みの本文を再利用できます。SMB 共有やネットワークドライブがオフラインでも登録済みのファイル名を検索でき、開くときに実際のパスを確認します。
+
+**ランチャー**　<kbd>Alt+Space</kbd> でファイル、文書の本文、インストール済みのアプリを検索できます。<kbd>Enter</kbd> で選択中の結果を開き、<kbd>Space</kbd> で対応するファイルをプレビューします。未選択なら先頭の結果が対象です。
+
+<p align="center"><a href="docs/screenshots/ja-JP/launcher-search.png"><img src="docs/screenshots/ja-JP/launcher-search.png" alt="検索結果と Space キーでプレビューする案内が表示されたランチャー" width="530"></a></p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**コマンドパレット**
+
+<a href="docs/screenshots/ja-JP/command-palette.png"><img src="docs/screenshots/ja-JP/command-palette.png" alt="コマンドパレット" width="100%"></a>
+
+<kbd>Ctrl+K</kbd> で操作名を入力します。現在のフォルダーでターミナルを開く、フルパスをコピーする、ペインを分割する、チェックサムを計算するといった操作を呼び出せます。
+
+</td>
+<td width="50%" valign="top">
+
+**よく使うフォルダーへ移動**
+
+<a href="docs/screenshots/ja-JP/quick-jump.png"><img src="docs/screenshots/ja-JP/quick-jump.png" alt="よく使うフォルダーへ移動" width="100%"></a>
+
+<kbd>Ctrl+J</kbd> でフォルダーを検索します。`#タグ名` や `@ブックマーク名` で絞り込み、<kbd>Enter</kbd> で移動、<kbd>Ctrl+Enter</kbd> で新しいタブに開きます。
+
+</td>
+</tr>
+</table>
+
+## テーマ
+
+左下から右上に向かって、濃いグレーに青が映える **Windows 11 の配色**、象牙色に茶色のボタンを合わせた **ウォームペーパー**、深緑にミント色を効かせた **木立**、タブやサイドバーが淡い青の **ミストブルー** を並べています。下の名前を選ぶとウィンドウ全体を確認できます。
+
+<a href="docs/screenshots/ja-JP/skins.png"><img src="docs/screenshots/ja-JP/skins.png" alt="同じウィンドウを左上から斜めに区切って 4 種類のテーマを比較" width="100%"></a>
+
+[Windows 11 ダーク](docs/screenshots/ja-JP/skin-explorer-dark.png) · [ウォームペーパー ライト](docs/screenshots/ja-JP/skin-warm-paper-light.png) · [木立 ダーク](docs/screenshots/ja-JP/skin-grove-dark.png) · [ミストブルー ライト](docs/screenshots/ja-JP/skin-mist-blue-light.png) · [ミストブルー ダーク](docs/screenshots/ja-JP/skin-mist-blue-dark.png) · [ウォームペーパー ダーク](docs/screenshots/ja-JP/skin-warm-paper-dark.png)
+
+**設定 → 外観** では、ほかのテーマの選択、ライトとダークの配色、フォント、文字サイズや表示倍率を変更できます。ウィンドウの素材、透明度、背景画像やぼかしの強さも調整できます。フォルダー切り替え時のアニメーションは個別に設定できます。
+
+## ファイル操作
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**クイックプレビュー**
+
+<a href="docs/screenshots/ja-JP/quick-preview.png"><img src="docs/screenshots/ja-JP/quick-preview.png" alt="アウトラインと Markdown 文書のプレビュー" width="100%"></a>
+
+<kbd>Space</kbd> で文書、画像、音声、動画をプレビューします。Markdown は見出しから、PDF はサムネイルから移動できます。<kbd>Alt+P</kbd> で右側のプレビューを開きます。
+
+</td>
+<td width="50%" valign="top">
+
+**一括名前変更**
+
+<a href="docs/screenshots/ja-JP/batch-rename.png"><img src="docs/screenshots/ja-JP/batch-rename.png" alt="変更前のファイル名と連番を付けた変更案の一覧" width="100%"></a>
+
+連番や命名ルールを設定し、元のファイル名と変更案を比較してから、選択したファイルに適用できます。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**使用中のプロセス**
+
+<a href="docs/screenshots/ja-JP/lock-owners.png"><img src="docs/screenshots/ja-JP/lock-owners.png" alt="使用中のプロセスと開いているファイルの一覧" width="100%"></a>
+
+移動や削除ができないときに、ファイルやフォルダーを使用中のプロセスを確認できます。項目を展開してパスを確認し、ロックの解除を要求できます。
+
+</td>
+<td width="50%" valign="top">
+
+**フォルダーツリー**
+
+<a href="docs/screenshots/ja-JP/tree-view.png"><img src="docs/screenshots/ja-JP/tree-view.png" alt="階層をガイド線でつないだフォルダーツリー" width="100%"></a>
+
+現在の一覧でフォルダーを順に展開できます。階層をつなぐガイド線の表示は設定で切り替えられます。
+
+</td>
+</tr>
+</table>
+
+- **画像とメディア**　ホイールで同じフォルダーの画像だけを順に表示します。<kbd>Ctrl</kbd> を押しながら回すと拡大・縮小できます。音声と動画では同じフォルダーのプレイリストを利用できます。
+- **アーカイブ**　クイックプレビューで ZIP の中身を確認し、展開先を選べます。
+- **ファイルの検証**　MD5、SHA-1、SHA-256、SHA-512 を計算し、配布元が提供する値を貼り付けて照合できます。
+
+### 同名ファイルの比較と取り消し
+
+一括コピーで同名のファイルが見つかったら、項目ごとに新旧のテキストを左右に並べ、スキップ、置き換え、両方を残す操作を選べます。同じフォルダーにコピーすると連番付きの複製が作成されます。
+
+<p align="center"><a href="docs/screenshots/ja-JP/file-conflicts.png"><img src="docs/screenshots/ja-JP/file-conflicts.png" alt="同名項目の一覧と新旧テキストの左右比較" width="710"></a></p>
+
+操作履歴には項目ごとの結果が残り、対応する置き換え操作を取り消せます。終了時に次回のために保存したタブは、手動で閉じたタブとして記録されません。
+
+## コレクションとリモート転送
 
 <table>
 <tr>
@@ -26,32 +159,116 @@
 
 **コレクション**
 
-<a href="docs/screenshots/ja-JP/collection.png"><img src="docs/screenshots/ja-JP/collection.png" width="100%" alt="企画と資料室のファイルを集めたダークモードのコレクション"></a>
+<a href="docs/screenshots/ja-JP/collection.png"><img src="docs/screenshots/ja-JP/collection.png" alt="企画と資料室のファイルを集めたダークモードのコレクション" width="100%"></a>
 
-複数のフォルダーからファイルを集め、まとめてコピーや移動ができます。コレクションから外しても元のファイルは残ります。
+複数のフォルダーからファイルをドラッグするか、選択中の項目を追加します。目的のフォルダーで全選択してまとめてコピーや移動ができます。ダブルクリックで開き、コレクションから外しても元のファイルは残ります。
 
 </td>
 <td width="50%" valign="top">
 
 **リモートドロワー**
 
-<a href="docs/screenshots/ja-JP/remote-drawer.png"><img src="docs/screenshots/ja-JP/remote-drawer.png" width="100%" alt="ローカルと WebDAV のフォルダーを並べてリモートのアドレスバーを右クリックした画面"></a>
+<a href="docs/screenshots/ja-JP/remote-drawer.png"><img src="docs/screenshots/ja-JP/remote-drawer.png" alt="ローカルと WebDAV のフォルダーを並べてリモートのアドレスバーを右クリックした画面" width="100%"></a>
 
-ローカルとリモートの間でファイルをドラッグして転送できます。アドレスバーを右クリックすると、パスをコピー・編集したり、貼り付けて移動したりできます。
+ホームやフォルダーからリモートペインを開き、接続したデバイス、WebDAV、SFTP とローカルを並べて閲覧できます。幅を狭めると種類、サイズ、日付がファイル名の下に移ります。
 
 </td>
 </tr>
 </table>
 
-## よく使う操作
+- **ドロップ先**　強調表示されたフォルダーにドロップするとその中に、一覧の空白にドロップすると現在のフォルダーに保存されます。
+- **デバイス間の転送**　「デバイスと転送」で接続を管理します。LAN 内の転送、QR コードでの送受信、WebDAV や SFTP へのアップロードに対応し、カードに進捗が表示されます。
+- **リモートパス**　アドレスバーを右クリックすると、パスのコピーや編集、「貼り付けて移動」ができます。長いパスの途中が省略されていても、コピーすると全体を取得できます。
 
-- **検索とプレビュー**　<kbd>Alt</kbd> + <kbd>Space</kbd> でファイル名、文書の本文、アプリを検索します。対応形式のファイルを選んで <kbd>Space</kbd> を押すとプレビューできます。
-- **タブの切り替えと復元**　<kbd>Ctrl</kbd> + <kbd>1</kbd> ～ <kbd>8</kbd> で先頭から 8 番目までのタブに、<kbd>Ctrl</kbd> + <kbd>9</kbd> で最後のタブに移動します。**ホーム → 最近閉じたタブ** から開き直せます。
-- **変更内容の確認**　一括で名前を変更する前に新しい名前を確認できます。同名ファイルは左右に並べて比較でき、対応する操作は履歴から元に戻せます。
-- **設定の移行**　**設定 → ファイルとフォルダー → バックアップと安全** で設定をエクスポートし、別の PC でブックマーク、タグ、タブ、スキン、履歴を復元できます。インポート前に現在の設定を自動でバックアップします。
+## メニューとブックマークとタグ
 
----
+<table>
+<tr>
+<td width="50%" valign="top">
 
-ZIP 版はインストール不要です。書き込み可能なフォルダーに展開し、<code>filesmate-rust.exe</code> を実行します。設定と検索インデックスは隣の <code>FilesMateData</code> フォルダーに保存されます。
+**右クリックメニューの編集**
 
-[ビルド手順 (Rust / GPUI)](docs/build.md) · [開発への参加](CONTRIBUTING.md) · [問題を報告](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [サードパーティの表記](THIRD-PARTY-NOTICES.md) · [Kubai アイコンのライセンス](crates/desktop/assets/kubai-tag-icons/README.md)
+<a href="docs/screenshots/ja-JP/context-menu-editor.png"><img src="docs/screenshots/ja-JP/context-menu-editor.png" alt="コマンドとサブメニューを表示する右クリックメニューの編集画面" width="100%"></a>
+
+コマンドの順序や表示を変え、サブメニューを整理できます。拡張機能のコマンドは Windows の完全な右クリックメニューから呼び出せます。
+
+</td>
+<td width="50%" valign="top">
+
+**ツールバーの配置**
+
+<a href="docs/screenshots/ja-JP/toolbar-layout.png"><img src="docs/screenshots/ja-JP/toolbar-layout.png" alt="ツールバーの配置" width="100%"></a>
+
+グループやボタンを並べ替え、新規作成、並べ替え、表示などの位置を調整できます。ボタン名の変更はその場で確認できます。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**ブックマークと閲覧履歴**
+
+<a href="docs/screenshots/ja-JP/bookmarks.png"><img src="docs/screenshots/ja-JP/bookmarks.png" alt="グループが左揃えで、入れ子のフォルダーが表示されたブックマーク設定" width="100%"></a>
+
+階層ごとに整理して、よく使う場所をブックマークバーに追加できます。ブックマークや閲覧履歴でドラッグして範囲選択するか、<kbd>Alt+A</kbd> で絞り込み後の項目をすべて選べます。
+
+</td>
+<td width="50%" valign="top">
+
+**タグとアイコン**
+
+<a href="docs/screenshots/ja-JP/tag-icons.png"><img src="docs/screenshots/ja-JP/tag-icons.png" alt="タグとアイコン" width="100%"></a>
+
+ファイルのタグを色や種類で整理し、種類ごとに Kubai のラインアイコンを割り当てて、サイドバーで見分けやすくできます。
+
+</td>
+</tr>
+</table>
+
+## 設定と移行
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**全般設定と設定検索**
+
+<a href="docs/screenshots/ja-JP/settings-general.png"><img src="docs/screenshots/ja-JP/settings-general.png" alt="起動時の選択肢とホームのスイッチが揃った全般設定" width="100%"></a>
+
+起動時に開く場所、前回のセッションの復元、ホームの表示内容を設定できます。検索結果にはカテゴリが表示され、選択すると該当する設定に移動します。
+
+</td>
+<td width="50%" valign="top">
+
+**設定のエクスポートとインポート**
+
+<a href="docs/screenshots/ja-JP/profile-backup.png"><img src="docs/screenshots/ja-JP/profile-backup.png" alt="設定のエクスポートとインポート" width="100%"></a>
+
+**設定 → ファイルとフォルダー → バックアップと安全** から設定を書き出します。別の PC で設定、ブックマーク、ファイルタグ、分割ペイン、テーマ、履歴を復元できます。
+
+</td>
+</tr>
+</table>
+
+**システムのファイルダイアログ補助**　対応アプリでファイルを開くとき、名前を付けて保存するとき、フォルダーを選ぶときに FilesMate を使えます。アプリが指定した場所とファイルの種類を引き継ぎ、Windows のダイアログにも切り替えられます。
+
+**インポート前のバックアップ**　現在の設定は読み込み前に自動でバックアップされます。ログイン情報、デバイスのペアリング、Windows のアクセス許可は PC ごとに管理されます。
+
+## ダウンロードとビルド
+
+対応環境は **Windows 11 x64** です。
+
+- **インストーラー版** · リリースに添付された Windows x64 の `.exe` を実行します。
+- **ポータブル版** · `*-Portable-x64.zip` を書き込み可能なフォルダーに展開し、`filesmate-rust.exe` を開きます。設定と検索インデックスは、同じ場所にある `FilesMateData` フォルダーに保存されます。
+
+Rust で開発し、GPU アクセラレーション対応の GPUI で画面を描画します。
+
+[最新版をダウンロード](https://github.com/DieDust/FilesMate/releases/latest) · [ソースからビルド（英語）](docs/build.md) · [リリースノート](release-notes/0.1.0-test-beta.20261212.polish390.md#日本語)
+
+## 謝辞
+
+タグのアイコン選択には 1,285 点の Kubai ラインアイコンを収録しています。各 SVG のソースと MIT ライセンスをリポジトリに同梱しています。
+
+[アイコンのソースとライセンス（英語）](crates/desktop/assets/kubai-tag-icons/README.md)
+
+[Apache-2.0](LICENSE) · [サードパーティーの通知（英語）](THIRD-PARTY-NOTICES.md) · [開発に参加（英語）](CONTRIBUTING.md) · [問題を報告](https://github.com/DieDust/FilesMate/issues)
