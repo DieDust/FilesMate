@@ -5,9 +5,9 @@
 <p align="center">An open-source file manager for Windows 11 x64 with split panes, full-text search and remote transfers.</p>
 
 <p align="center">
-  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">Windows installer</a></strong> ·
+  <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">Installer</a></strong> ·
   <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Polish390-Portable-x64.zip">Portable ZIP</a> ·
-  <a href="release-notes/0.1.0-test-beta.20261212.polish390.md#english">Release notes</a> ·
+  <a href="release-notes/0.1.0-test-beta.20261212.polish390.md#english">What’s new</a> ·
   <a href="https://github.com/DieDust/FilesMate/releases">All releases</a>
 </p>
 
@@ -20,17 +20,35 @@
 
 Turn on **Advanced tabs** in **Settings → General → Windows and tabs**. Switch projects on the left while keeping reference files open on the right. Rename the top tab and each pane’s tabs independently. Your names return when you restore the session.
 
-| Collection | Remote Drawer |
-| --- | --- |
-| <a href="docs/screenshots/en-US/collection.png"><img src="docs/screenshots/en-US/collection.png" width="440" alt="Collection in dark mode with files from Projects and Library"></a> | <a href="docs/screenshots/en-US/remote-drawer.png"><img src="docs/screenshots/en-US/remote-drawer.png" width="440" alt="Local files next to a WebDAV folder with the remote address menu open"></a> |
-| Gather files from different folders, then copy or move them together. Removing an item from Collection leaves the original in place. | Drag files between your PC and a remote folder. Right-click the remote address bar to copy or edit a path, or choose **Paste and go**. |
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Collection**
+
+<a href="docs/screenshots/en-US/collection.png"><img src="docs/screenshots/en-US/collection.png" width="100%" alt="Collection in dark mode with files from Projects and Library"></a>
+
+Collect files from several folders and copy or move them together. Removing a file from Collection leaves the original in place.
+
+</td>
+<td width="50%" valign="top">
+
+**Remote Drawer**
+
+<a href="docs/screenshots/en-US/remote-drawer.png"><img src="docs/screenshots/en-US/remote-drawer.png" width="100%" alt="Local files next to a WebDAV folder with the remote address menu open"></a>
+
+Drag files between your PC and a remote folder. Right-click the remote address bar to copy or edit a path, or choose **Paste and go**.
+
+</td>
+</tr>
+</table>
 
 ## Everyday tasks
 
-- **Find and preview** Press <kbd>Alt</kbd> + <kbd>Space</kbd> to search filenames, document text and apps. Select a supported file and press <kbd>Space</kbd> to preview it.
-- **Switch and reopen tabs** Use <kbd>Ctrl</kbd> + <kbd>1</kbd> through <kbd>8</kbd> for the first eight tabs and <kbd>Ctrl</kbd> + <kbd>9</kbd> for the last. Reopen a tab from **Home → Recently closed**.
-- **Review changes** Preview batch renames, compare same-name files side by side and undo supported operations from the history.
-- **Move to another PC** Export your profile from **Settings → Files and folders → Backup and safety**. Restore bookmarks, tags, tabs, themes and history on the new PC. FilesMate backs up the current profile before importing.
+- **Search** filenames, document text and apps with <kbd>Alt</kbd> + <kbd>Space</kbd>. Press <kbd>Space</kbd> to **preview** a supported file.
+- **Switch tabs** with <kbd>Ctrl</kbd> + <kbd>1</kbd> through <kbd>8</kbd> for the first eight tabs and <kbd>Ctrl</kbd> + <kbd>9</kbd> for the last. Reopen a tab from **Home → Recently closed**.
+- **Preview batch renames** and compare files with the same name side by side. You can undo supported actions from the history.
+- **Export your profile** from **Settings → Files and folders → Backup and safety**. Restore bookmarks, tags, tabs, themes and history on the new PC. FilesMate backs up the current profile before importing.
 
 ---
 

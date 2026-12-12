@@ -18,12 +18,30 @@
 
 ## 並排整理檔案
 
-在 **設定 → 一般 → 視窗與分頁** 開啟**進階分頁**。在左欄切換專案，右欄可以一直停在資料庫。頂端分頁和欄內分頁可以分別重新命名，下次還原時會保留名稱。
+在 **設定 → 一般 → 視窗與分頁** 開啟**進階分頁**。在左欄切換專案時，右欄可以一直顯示參考資料。頂端分頁和欄內分頁可以分別重新命名，下次還原時會保留名稱。
 
-| 收納 | 遠端檔案抽屜 |
-| --- | --- |
-| <a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" width="440" alt="深色模式下的收納列，顯示來自專案和資料庫的三個檔案"></a> | <a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" width="440" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單"></a> |
-| 把不同資料夾的檔案加入收納，選好目的地再一起複製或移動。移出收納只會移除參照，原始檔案會留在原處。 | 在本機與遠端之間拖放檔案。在遠端位址列按右鍵，即可複製路徑、編輯路徑或貼上並前往。 |
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**收納**
+
+<a href="docs/screenshots/zh-TW/collection.png"><img src="docs/screenshots/zh-TW/collection.png" width="100%" alt="深色模式下的收納列，顯示來自專案和資料庫的三個檔案"></a>
+
+將不同資料夾的檔案加入收納，再一起複製或移動。從收納移除時會保留原始檔案。
+
+</td>
+<td width="50%" valign="top">
+
+**遠端檔案抽屜**
+
+<a href="docs/screenshots/zh-TW/remote-drawer.png"><img src="docs/screenshots/zh-TW/remote-drawer.png" width="100%" alt="本機專案與 WebDAV 資料夾並排顯示，遠端位址列已開啟右鍵選單"></a>
+
+在本機與遠端之間拖放檔案。在遠端位址列按右鍵，即可複製路徑、編輯路徑或貼上並前往。
+
+</td>
+</tr>
+</table>
 
 ## 常用操作
 

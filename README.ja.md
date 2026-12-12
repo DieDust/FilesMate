@@ -6,9 +6,9 @@
 
 <p align="center">
   <strong><a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Rust-Polish390-Upgrade-x64.exe">インストーラー</a></strong> ·
-  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Polish390-Portable-x64.zip">ポータブル版 ZIP</a> ·
+  <a href="https://github.com/DieDust/FilesMate/releases/download/v0.1.0-test-beta.20261212.polish390/FilesMate-Polish390-Portable-x64.zip">ZIP 版</a> ·
   <a href="release-notes/0.1.0-test-beta.20261212.polish390.md#日本語">更新履歴</a> ·
-  <a href="https://github.com/DieDust/FilesMate/releases">すべてのリリース</a>
+  <a href="https://github.com/DieDust/FilesMate/releases">全リリース</a>
 </p>
 
 <picture>
@@ -20,10 +20,28 @@
 
 **設定 → 全般 → ウィンドウとタブ** で **高度なタブ機能** を有効にすると、右側に資料を開いたまま、左側で作業中のフォルダーを切り替えられます。上部のタブと各ペインのタブには個別に名前を付けられ、セッションを復元すると名前も戻ります。
 
-| コレクション | リモートドロワー |
-| --- | --- |
-| <a href="docs/screenshots/ja-JP/collection.png"><img src="docs/screenshots/ja-JP/collection.png" width="440" alt="企画と資料室のファイルを集めたダークモードのコレクション"></a> | <a href="docs/screenshots/ja-JP/remote-drawer.png"><img src="docs/screenshots/ja-JP/remote-drawer.png" width="440" alt="ローカルと WebDAV のフォルダーを並べてリモートのアドレスバーを右クリックした画面"></a> |
-| 別々のフォルダーからファイルを集め、まとめてコピーや移動ができます。コレクションから外しても元のファイルは残ります。 | ローカルとリモートの間でファイルをドラッグして転送できます。アドレスバーを右クリックすると、パスのコピー、編集、貼り付けて移動ができます。 |
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**コレクション**
+
+<a href="docs/screenshots/ja-JP/collection.png"><img src="docs/screenshots/ja-JP/collection.png" width="100%" alt="企画と資料室のファイルを集めたダークモードのコレクション"></a>
+
+複数のフォルダーからファイルを集め、まとめてコピーや移動ができます。コレクションから外しても元のファイルは残ります。
+
+</td>
+<td width="50%" valign="top">
+
+**リモートドロワー**
+
+<a href="docs/screenshots/ja-JP/remote-drawer.png"><img src="docs/screenshots/ja-JP/remote-drawer.png" width="100%" alt="ローカルと WebDAV のフォルダーを並べてリモートのアドレスバーを右クリックした画面"></a>
+
+ローカルとリモートの間でファイルをドラッグして転送できます。アドレスバーを右クリックすると、パスをコピー・編集したり、貼り付けて移動したりできます。
+
+</td>
+</tr>
+</table>
 
 ## よく使う操作
 
@@ -34,6 +52,6 @@
 
 ---
 
-ポータブル版は書き込み可能なフォルダーに展開し、<code>filesmate-rust.exe</code> を実行します。設定と検索インデックスは隣の <code>FilesMateData</code> フォルダーに保存されます。
+ZIP 版はインストール不要です。書き込み可能なフォルダーに展開し、<code>filesmate-rust.exe</code> を実行します。設定と検索インデックスは隣の <code>FilesMateData</code> フォルダーに保存されます。
 
 [ビルド手順 (Rust / GPUI)](docs/build.md) · [開発への参加](CONTRIBUTING.md) · [問題を報告](https://github.com/DieDust/FilesMate/issues) · [Apache-2.0](LICENSE) · [サードパーティの表記](THIRD-PARTY-NOTICES.md) · [Kubai アイコンのライセンス](crates/desktop/assets/kubai-tag-icons/README.md)
