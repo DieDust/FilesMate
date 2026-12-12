@@ -86,13 +86,26 @@
 
 ## 內建佈景主題
 
-從左下往右上，**Windows 11 原版配色**用深灰色襯托藍色重點，**暖紙**搭配米白底色與棕色按鈕，**青林**以薄荷綠標示深綠背景上的選取項目，**霧藍**以淡藍區分分頁與側欄。點選下方名稱可查看完整視窗。
+<table>
+<tr>
+  <th width="50%">霧藍</th>
+  <th width="50%">暖紙</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-TW/skin-mist-blue-light.png"><img src="docs/screenshots/zh-TW/skin-mist-blue-light.png" alt="FilesMate · 霧藍 · 淺色" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-TW/skin-warm-paper-light.png"><img src="docs/screenshots/zh-TW/skin-warm-paper-light.png" alt="FilesMate · 暖紙 · 淺色" width="340"></a></td>
+</tr>
+<tr>
+  <th>青林</th>
+  <th>Windows 11</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-TW/skin-grove-dark.png"><img src="docs/screenshots/zh-TW/skin-grove-dark.png" alt="FilesMate · 青林 · 深色" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-TW/skin-explorer-dark.png"><img src="docs/screenshots/zh-TW/skin-explorer-dark.png" alt="FilesMate · Windows 11 · 深色" width="340"></a></td>
+</tr>
+</table>
 
-<a href="docs/screenshots/zh-TW/skins.png"><img src="docs/screenshots/zh-TW/skins.png" alt="從左上角沿斜線分區，比較同一個視窗的四種佈景主題" width="100%"></a>
-
-[Windows 11 深色](docs/screenshots/zh-TW/skin-explorer-dark.png) · [暖紙淺色](docs/screenshots/zh-TW/skin-warm-paper-light.png) · [青林深色](docs/screenshots/zh-TW/skin-grove-dark.png) · [霧藍淺色](docs/screenshots/zh-TW/skin-mist-blue-light.png) · [霧藍深色](docs/screenshots/zh-TW/skin-mist-blue-dark.png) · [暖紙深色](docs/screenshots/zh-TW/skin-warm-paper-dark.png)
-
-在 **設定 → 外觀** 選擇更多佈景主題，自訂深淺模式配色、字型、字級與介面縮放。也能選擇視窗材質，調整透明度、背景圖片與模糊程度，單獨開關資料夾切換動畫。
+在 **設定 → 外觀** 切換佈景主題。
 
 ## 檔案工具
 

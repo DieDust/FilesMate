@@ -86,13 +86,26 @@
 
 ## テーマ
 
-左下から右上に向かって、濃いグレーに青が映える **Windows 11 の配色**、象牙色に茶色のボタンを合わせた **ウォームペーパー**、深緑にミント色を効かせた **木立**、タブやサイドバーが淡い青の **ミストブルー** を並べています。下の名前を選ぶとウィンドウ全体を確認できます。
+<table>
+<tr>
+  <th width="50%">ミストブルー</th>
+  <th width="50%">ウォームペーパー</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/ja-JP/skin-mist-blue-light.png"><img src="docs/screenshots/ja-JP/skin-mist-blue-light.png" alt="FilesMate · ミストブルー · ライト" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/ja-JP/skin-warm-paper-light.png"><img src="docs/screenshots/ja-JP/skin-warm-paper-light.png" alt="FilesMate · ウォームペーパー · ライト" width="340"></a></td>
+</tr>
+<tr>
+  <th>木立</th>
+  <th>Windows 11</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/ja-JP/skin-grove-dark.png"><img src="docs/screenshots/ja-JP/skin-grove-dark.png" alt="FilesMate · 木立 · ダーク" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/ja-JP/skin-explorer-dark.png"><img src="docs/screenshots/ja-JP/skin-explorer-dark.png" alt="FilesMate · Windows 11 · ダーク" width="340"></a></td>
+</tr>
+</table>
 
-<a href="docs/screenshots/ja-JP/skins.png"><img src="docs/screenshots/ja-JP/skins.png" alt="同じウィンドウを左上から斜めに区切って 4 種類のテーマを比較" width="100%"></a>
-
-[Windows 11 ダーク](docs/screenshots/ja-JP/skin-explorer-dark.png) · [ウォームペーパー ライト](docs/screenshots/ja-JP/skin-warm-paper-light.png) · [木立 ダーク](docs/screenshots/ja-JP/skin-grove-dark.png) · [ミストブルー ライト](docs/screenshots/ja-JP/skin-mist-blue-light.png) · [ミストブルー ダーク](docs/screenshots/ja-JP/skin-mist-blue-dark.png) · [ウォームペーパー ダーク](docs/screenshots/ja-JP/skin-warm-paper-dark.png)
-
-**設定 → 外観** では、ほかのテーマの選択、ライトとダークの配色、フォント、文字サイズや表示倍率を変更できます。ウィンドウの素材、透明度、背景画像やぼかしの強さも調整できます。フォルダー切り替え時のアニメーションは個別に設定できます。
+**設定 → 外観** でテーマを切り替えられます。
 
 ## ファイル操作
 

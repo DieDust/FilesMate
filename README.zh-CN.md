@@ -86,13 +86,26 @@
 
 ## 内置皮肤
 
-从左下到右上，**Windows 11 原版配色**用深灰衬托蓝色高亮，**暖纸**搭配米白底色和棕色按钮，**青林**用墨绿底色配薄荷绿选区，**雾蓝**以淡蓝区分标签和侧栏。点击下方名称可查看完整窗口。
+<table>
+<tr>
+  <th width="50%">雾蓝</th>
+  <th width="50%">暖纸</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-CN/skin-mist-blue-light.png"><img src="docs/screenshots/zh-CN/skin-mist-blue-light.png" alt="FilesMate · 雾蓝 · 浅色" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-CN/skin-warm-paper-light.png"><img src="docs/screenshots/zh-CN/skin-warm-paper-light.png" alt="FilesMate · 暖纸 · 浅色" width="340"></a></td>
+</tr>
+<tr>
+  <th>青林</th>
+  <th>Windows 11</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/zh-CN/skin-grove-dark.png"><img src="docs/screenshots/zh-CN/skin-grove-dark.png" alt="FilesMate · 青林 · 深色" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/zh-CN/skin-explorer-dark.png"><img src="docs/screenshots/zh-CN/skin-explorer-dark.png" alt="FilesMate · Windows 11 · 深色" width="340"></a></td>
+</tr>
+</table>
 
-<a href="docs/screenshots/zh-CN/skins.png"><img src="docs/screenshots/zh-CN/skins.png" alt="同一窗口的四款皮肤从左上角沿斜线分区展示" width="100%"></a>
-
-[Windows 11 深色](docs/screenshots/zh-CN/skin-explorer-dark.png) · [暖纸浅色](docs/screenshots/zh-CN/skin-warm-paper-light.png) · [青林深色](docs/screenshots/zh-CN/skin-grove-dark.png) · [雾蓝浅色](docs/screenshots/zh-CN/skin-mist-blue-light.png) · [雾蓝深色](docs/screenshots/zh-CN/skin-mist-blue-dark.png) · [暖纸深色](docs/screenshots/zh-CN/skin-warm-paper-dark.png)
-
-在 **设置 → 外观** 中选择更多皮肤，分别调整深浅模式配色、字体、字号和界面缩放。还可以选择窗口材质，调整透明度、背景图片和模糊程度，单独开关文件夹切换动画。
+在 **设置 → 外观** 中切换皮肤。
 
 ## 文件工具
 

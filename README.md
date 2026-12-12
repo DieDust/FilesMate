@@ -86,13 +86,26 @@ Press <kbd>Ctrl+J</kbd> to find frequent folders. Filter by `#tag` or `@bookmark
 
 ## Skins
 
-From bottom left to top right, **Windows 11 colors** pairs charcoal with blue, **Warm Paper** uses brown controls on ivory, **Grove** highlights deep green with mint, and **Mist Blue** tints the tabs and sidebar pale blue. Choose a name below to see the full window.
+<table>
+<tr>
+  <th width="50%">Mist Blue</th>
+  <th width="50%">Warm Paper</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/en-US/skin-mist-blue-light.png"><img src="docs/screenshots/en-US/skin-mist-blue-light.png" alt="FilesMate · Mist Blue · Light" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/en-US/skin-warm-paper-light.png"><img src="docs/screenshots/en-US/skin-warm-paper-light.png" alt="FilesMate · Warm Paper · Light" width="340"></a></td>
+</tr>
+<tr>
+  <th>Grove</th>
+  <th>Windows 11</th>
+</tr>
+<tr>
+  <td align="center"><a href="docs/screenshots/en-US/skin-grove-dark.png"><img src="docs/screenshots/en-US/skin-grove-dark.png" alt="FilesMate · Grove · Dark" width="340"></a></td>
+  <td align="center"><a href="docs/screenshots/en-US/skin-explorer-dark.png"><img src="docs/screenshots/en-US/skin-explorer-dark.png" alt="FilesMate · Windows 11 · Dark" width="340"></a></td>
+</tr>
+</table>
 
-<a href="docs/screenshots/en-US/skins.png"><img src="docs/screenshots/en-US/skins.png" alt="Four skins in a single window, divided diagonally from the top left" width="100%"></a>
-
-[Windows 11 dark](docs/screenshots/en-US/skin-explorer-dark.png) · [Warm Paper light](docs/screenshots/en-US/skin-warm-paper-light.png) · [Grove dark](docs/screenshots/en-US/skin-grove-dark.png) · [Mist Blue light](docs/screenshots/en-US/skin-mist-blue-light.png) · [Mist Blue dark](docs/screenshots/en-US/skin-mist-blue-dark.png) · [Warm Paper dark](docs/screenshots/en-US/skin-warm-paper-dark.png)
-
-In **Settings → Appearance**, choose more skins, edit light and dark colors, select fonts and adjust text size or interface scale. Pick a window material, change the opacity, add a background image or adjust the blur. Folder transitions have their own switch.
+Change skins in **Settings → Appearance**.
 
 ## Work with files
 
