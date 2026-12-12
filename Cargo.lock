@@ -1484,7 +1484,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "tempfile",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1612,8 +1612,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "windows 0.61.3",
- "windows-core 0.61.2",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -1643,8 +1643,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "windows 0.61.3",
- "windows-core 0.61.2",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -1664,7 +1664,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syntect",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1682,8 +1682,8 @@ dependencies = [
  "fm-contracts",
  "serde",
  "serde_json",
- "windows 0.61.3",
- "windows-core 0.61.2",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -1729,7 +1729,7 @@ dependencies = [
  "tokio-rustls",
  "url",
  "uuid",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
